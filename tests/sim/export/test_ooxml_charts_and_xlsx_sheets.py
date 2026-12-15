@@ -20,12 +20,12 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import pytest
+from _helpers import evaluate_clean_step
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec, AbiTensorArg
 from mindie_agent.contracts.ir.capability import CapabilityGap
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.export import matrix_writer, xlsx_exporter
+from mindie_agent.sim.export.bundle import ExportBundle as SurfaceExportBundle
 from mindie_agent.sim.export.ooxml import NS_CHART, NS_MAIN
 from mindie_agent.sim.ir.origin_receipt import (
     AccuracyGateVerdict,
@@ -47,8 +47,6 @@ from mindie_agent.sim.ir.workload_distribution import (
     WorkloadDistributionSpec,
     WorkloadQuantileBucket,
 )
-from mindie_agent.sim.public import reporting
-from mindie_agent.sim.public.origin import OriginExportBundle
 from mindie_agent.sim.schema.bench_matrix import (
     HardwareNominalSpec,
     MatrixSpec,
@@ -67,11 +65,8 @@ from mindie_agent.sim.schema.report import (
     SlaDimensionReceipt,
     StepKpiReceipt,
 )
-from mindie_agent.sim.schema.step import StepRequest
 from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 NS = {"s": NS_MAIN, "c": NS_CHART}
@@ -85,15 +80,20 @@ ZH_TABS = (
 
 
 @pytest.fixture(scope="module")
-def bundle() -> OriginExportBundle:
-    case = api.compose_case("qwen3-32b", "Ascend910B4", options={
-        "admission_mode": _PROBE,
-        "layers": 1, "num_devices": 1, "quant": "bf16", "prompt_tokens": 64,
-        "output_tokens": 16, "concurrency": 1,
-    })
-    origin = reporting.evaluate_origin(case, request=StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=64))
-    base = reporting.build_export_bundle(origin)
-    assert isinstance(base, OriginExportBundle)
+def bundle() -> SurfaceExportBundle:
+    evaluated_step = evaluate_clean_step(
+        "qwen3-32b",
+        "Ascend950DT_9582",
+        layers=1,
+        num_devices=1,
+        quant="bf16",
+        prompt_tokens=64,
+        output_tokens=16,
+        concurrency=1,
+        enrich=True,
+    )
+    base = evaluated_step.bundle
+    assert isinstance(base, SurfaceExportBundle)
     evaluated, = base.evaluated_origins
     # Use a sealed step with deterministic timing for the workbook formula caches.
     step_rate = 1 / 0.006

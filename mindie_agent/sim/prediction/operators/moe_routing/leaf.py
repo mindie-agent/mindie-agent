@@ -68,7 +68,6 @@ from mindie_agent.sim.prediction.runtime.primitive_program import (
     UB_BLOCK_BYTES,
     plan_sort32_mrgsort4,
 )
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import (
     ModelingError,
     align_up,
@@ -79,6 +78,7 @@ from mindie_agent.sim.schema.common import (
 from mindie_agent.sim.schema.json_wire import is_wire_null, wire_array, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.runtime_features import split_routing_features
 
 SORT_BLOCK_ROWS = 32

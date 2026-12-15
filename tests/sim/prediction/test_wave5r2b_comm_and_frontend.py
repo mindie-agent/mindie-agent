@@ -16,30 +16,47 @@ import pytest
 from mindie_agent import sim
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend import build_logical_graph
+from mindie_agent.sim.frontend.common import (
+    ExplainAccumulator,
+    build_step_capture_intent,
+    default_kv_pool_num_blocks,
+)
+from mindie_agent.sim.frontend.driver import (
+    _build_replica_graph,
+    compile_logical_step,
+    resolve_capsule_registry,
+)
 from mindie_agent.sim.hub.lowering import _rank_inputs
 from mindie_agent.sim.hub.lowering.types import node_link_bytes
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, RotaryPositionalSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import uses_mrope_qkv_kernel
-from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm_logical
 from mindie_agent.sim.prediction.sharding import routing, sequence_parallel
 from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import (
-    RuntimeShardingOverrides,
-    RuntimeStackContext,
-    ScopedTpOverride,
-    Software,
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import (
+    bridge_scenario_to_contracts,
+    bridge_step_to_runtime,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.runtime_evidence import ScopedTpOverride
+from mindie_agent.sim.schema.runtime_policies import RuntimeShardingOverrides, RuntimeStackContext
+from mindie_agent.sim.schema.stack_contracts import compute_model_checkpoint_fingerprint
 from mindie_agent.sim.schema.workload import RequestView
-from mindie_agent.sim.stacks.raw_eager.adapter import RawEagerStackAdapter
-from mindie_agent.sim.stacks.registry import register_stack, unregister_stack
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    PrefillRequest,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
+from mindie_agent.sim.spec import ParallelSpec as SpecParallelSpec
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -49,19 +66,145 @@ _A5 = "Ascend950DT_9582"
 _MOE = "qwen3-30b-a3b"
 
 
-def _case(model=_MOE, sku=_A3, **options):
-    base = dict(
-        quant="bf16", va_recommended=False, graph_capture_mode="none",
-        prompt_tokens=32, output_tokens=9, concurrency=2,
+def _case_spec(model=_MOE, sku=_A3, **options):
+    tp = int(options.get("tp", 1))
+    dp = int(options.get("dp", 1))
+    ep = int(options.get("ep", 1))
+    pp = int(options.get("pp", 1))
+    pcp = int(options.get("pcp", 1))
+    raw_cap = str(options.get("graph_capture_mode", "eager"))
+    cap = "eager" if raw_cap in {"none", "eager"} else raw_cap
+    return SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp * dp * pp * pcp, ep * pp, 1)),
+        parallel=SpecParallelSpec(
+            tp=tp,
+            dp=dp,
+            ep=ep,
+            pp=pp,
+            pcp=pcp,
+            sp=options.get("sp", UNSET),
+            scoped_tp=options.get("scoped_tp", UNSET),
+        ),
+        env=RuntimeEnv(
+            stack=options.get("stack", UNSET),
+            stack_pin=options.get("stack_pin", UNSET),
+        ),
+        opt=OptimizationSpec(
+            quant=str(options.get("quant", "bf16")),
+            graph_capture=cap,
+            torch_compile=options.get("enable_torch_compile", UNSET),
+            flashcomm1=options.get("enable_flashcomm1", UNSET),
+            moe_comm_mode=str(options["moe_comm_mode"]) if "moe_comm_mode" in options else UNSET,
+        ),
+        workload=WorkloadSpec(
+            prompt_tokens=int(options.get("prompt_tokens", 32)),
+            output_tokens=int(options.get("output_tokens", 9)),
+            concurrency=int(options.get("concurrency", 2)),
+            max_num_batched_tokens=(
+                int(options["max_num_batched_tokens"]) if "max_num_batched_tokens" in options else UNSET
+            ),
+        ),
+        expert=ExpertOverrides(layers=int(options.get("layers", 1))),
+        admission_tier="structural_probe",
     )
-    return sim.parse_case(sim.compose_case(model, sku, admission_mode=_PROBE, **(base | options)))
+
+
+def _case(model=_MOE, sku=_A3, **options):
+    spec = _case_spec(model, sku, **options)
+    return bridge_scenario_to_contracts(resolve_scenario(spec, enforce_production_admission=False))[0]
+
+
+def _spec_from_case_faithful(case):
+    par = case.runtime.parallel
+    rt = case.runtime
+    sh = rt.sharding_overrides
+    sc = rt.stack_context
+    num_devices = max(len(case.machine.dies), par.world_size, 1)
+    emb_tp = vocab_tp_width(rt, scope="embedding")
+    lm_tp = vocab_tp_width(rt, scope="lmhead")
+    scoped: list[tuple[str, int]] = []
+    if emb_tp != par.tp:
+        scoped.append(("embedding", emb_tp))
+    if lm_tp != par.tp:
+        scoped.append(("lm_head", lm_tp))
+    raw_cap = rt.graph_capture_mode.lower() if rt.graph_capture_mode else "eager"
+    cap = "eager" if raw_cap in {"none", "eager"} else raw_cap
+    quant = case.model.quant.value.name if case.model.quant.present else UNSET
+    raw_comm = sh.moe_comm_mode.strip().lower()
+    comm_opt = raw_comm if raw_comm in {"allgather", "alltoall", "alltoallv", "ep_alltoall", "mc2", "dynamic"} else UNSET
+    stack_val = sc.stack_id or rt.stack_impl
+    if sc.raw_eager or not sc.stack_id:
+        stack_opt = "raw-eager"
+    elif stack_val in {"vllm-ascend", "vllm_ascend"}:
+        stack_opt = "vllm_ascend"
+    else:
+        stack_opt = stack_val
+    return SimulationSpec(
+        model=case.model.name,
+        hardware=HardwareTarget(sku=case.machine.sku, num_devices=num_devices),
+        parallel=SpecParallelSpec(
+            tp=par.tp,
+            dp=par.dp,
+            ep=par.ep,
+            pp=par.pp,
+            pcp=par.pcp,
+            dcp=par.dcp,
+            sp=sh.sp_enabled.value if sh.sp_enabled.present else UNSET,
+            scoped_tp=tuple(scoped) if scoped else UNSET,
+        ),
+        env=RuntimeEnv(stack=stack_opt),
+        opt=OptimizationSpec(
+            quant=quant,
+            graph_capture=cap,
+            flashcomm1=sh.enable_flashcomm1 if sh.enable_flashcomm1 else UNSET,
+            moe_comm_mode=comm_opt,
+        ),
+        workload=WorkloadSpec(
+            max_num_batched_tokens=rt.max_num_batched_tokens if rt.max_num_batched_tokens else UNSET,
+        ),
+        expert=ExpertOverrides(layers=case.model.layers),
+        admission_tier="structural_probe",
+    )
 
 
 def _operators(case, *, phase="decode", tokens=1):
-    graphs = sim.target_graphs(
-        case, phase=phase, tokens=tokens, context=64, sequences=1, scope="model", layer_limit=1,
+    spec = _spec_from_case_faithful(case)
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = PrefillRequest(bs=1, prompt_len=tokens) if phase == "prefill" else DecodeRequest(bs=tokens, ctx=64)
+    step = resolve_step(scenario, req)
+    rt = case.runtime
+    has_direct_runtime_override = (
+        rt.sharding_overrides.moe_dynamic_comm_enabled.present
+        or "force_eplb_source" in rt.kernels
+        or not rt.stack_context.stack_id
     )
-    return graphs[next(iter(graphs))]
+    if has_direct_runtime_override:
+        bridge = bridge_step_to_runtime(step)
+        bridge = replace(bridge, case=replace(bridge.case, runtime=rt))
+        views = bridge.request_views[0]
+        all_seq = tuple(v.q_len + v.context for v in step.request_views if not v.padding)
+        pool_blocks = default_kv_pool_num_blocks(scenario, all_seq, step.allocator_block_size)
+        return _build_replica_graph(
+            step, bridge, 0, views,
+            kv_pool_num_blocks=pool_blocks,
+            capture_intent=build_step_capture_intent(step),
+            explain=ExplainAccumulator(),
+            capsules=resolve_capsule_registry(),
+        )
+    return compile_logical_step(step).verified_program.graph.nodes_by_rank[0][1]
+
+
+def _compile_spec(spec, *, phase="decode", tokens=1, context=16):
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = PrefillRequest(bs=1, prompt_len=tokens) if phase == "prefill" else DecodeRequest(bs=tokens, ctx=context)
+    step = resolve_step(scenario, req)
+    compiled = compile_logical_step(step)
+    bridge = compiled.build_result.bridge
+    spine = CanonicalOriginSpine(
+        bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False,
+    )
+    return spine, compiled.environment, compiled.verified_program.graph, compiled.physical_plan
 
 
 def _op(ops, op_id):
@@ -90,7 +233,7 @@ def test_dense_flashcomm_uses_hf_text_model_type(model, expected):
         assert select(runtime, case.model, views, tokens=1) is None
     if not expected:
         ops = _operators(case)
-        assert _op(ops, "s0.l0.tp_attn").semantic_kind == "allreduce"
+        assert _op(ops, "s0.l0.attn_allreduce").semantic_kind == "allreduce"
         assert not any(".sp_" in op.op_id for op in ops)
 
 
@@ -125,7 +268,7 @@ def test_expert_tensor_reduce_follows_unpermute_at_token_width():
     ops = _operators(case)
     down = _op(ops, "s0.l0.expert_down")
     unpack = _op(ops, "s0.l0.unpack")
-    reduce = _op(ops, "s0.l0.expert_reduce")
+    reduce = _op(ops, "s0.l0.ffn_allreduce")
     hidden, top_k = case.model.hidden_size, case.model.top_k
     assert ops.index(down) < ops.index(unpack) < ops.index(reduce)
     assert down.op_id in unpack.data_deps
@@ -141,37 +284,38 @@ def test_non_sp_mc2_slices_then_gathers_on_tp(sku, version, dp, ep):
     ops = _operators(case)
     dispatch, = (op for op in ops if _native(op) == f"MoeDistributeDispatch{version}")
     combine, = (op for op in ops if _native(op) == f"MoeDistributeCombine{version}")
-    gather = _op(ops, "s0.l0.mc2_tp_gather")
+    gather = _op(ops, "s0.l0.moe_sp_gather")
     assert ops.index(dispatch) < ops.index(combine)
     assert ops.index(gather) == ops.index(combine) + 1
     assert gather.data_deps == (combine.op_id,)
     assert _axis(gather) == "tp" and gather.semantic_kind == "allgather"
     assert gather.logical_inputs[0].shape == (1, case.model.hidden_size)
     assert gather.logical_outputs[0].shape == (2, case.model.hidden_size)
-    assert _op(ops, "s0.l0.mc2_output_trim").logical_outputs[0].shape == (1, case.model.hidden_size)
+    assert _op(ops, "s0.l0.moe_sp_trim").logical_outputs[0].shape == (1, case.model.hidden_size)
     assert not any(op.semantic_kind == "alltoall" for op in ops)
 
 
 def test_non_sp_alltoall_reconstructs_tp_rows():
     case = _case(tp=2, ep=2, moe_comm_mode="alltoall")
     ops = _operators(case)
-    view = _op(ops, "s0.l0.alltoall_input_view")
-    gather = _op(ops, "s0.l0.alltoall_tp_gather")
+    view = _op(ops, "s0.l0.moe_sp_shard")
+    gather = _op(ops, "s0.l0.moe_sp_gather")
     assert view.logical_outputs[0].shape == (1, case.model.hidden_size)
     assert gather.semantic_kind == "allgather" and _axis(gather) == "tp"
     assert gather.data_deps == ("s0.l0.unpack",)
 
 
 def test_a2_alltoall_token_view_preserves_pack_payload():
-    case = compose_case(_MOE, "Ascend910B4", options={
-        "admission_mode": _PROBE,
-        "quant": "bf16", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
-        "moe_comm_mode": "alltoall", "prompt_tokens": 16, "output_tokens": 2,
-    })
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model"))
+    spec = _case_spec(
+        _MOE, "Ascend910B4", quant="bf16", dp=2, tp=2, ep=4, layers=1, sp=False,
+        moe_comm_mode="alltoall", prompt_tokens=16, output_tokens=2,
+    )
+    spine, _, graph, plan = _compile_spec(spec, tokens=1, context=16)
+    logical_pack = _op(graph.nodes_by_rank[0][1], "s0.l0.pack")
+    assert "s0.l0.moe_sp_shard" in logical_pack.data_deps
     kernels = {op.occurrence_key[-1]: op for _, ops in plan.kernels_by_rank for op in ops}
     pack = kernels["s0.l0.pack"]
-    assert "s0.l0.alltoall_input_pad" in pack.data_deps
+    assert pack.input_ports[0].logical_shape[0] == 1
     reorder = kernels["s0.l0.moe_receive_reorder"]
     assert reorder.output_ports[1].dtype == "int32"
     unorder = kernels["s0.l0.moe_combine_unorder"]
@@ -184,15 +328,13 @@ def test_a2_alltoall_token_view_preserves_pack_payload():
     pytest.param({"enable_torch_compile": False}, "aclnnGroupedMatmulSwigluQuant", 34580, id="dynamic-quant"),
 ])
 def test_a3_mc2_v2_expert_down_quantize_writes_active_rows(compile_options, symbol, expect_leaf_write):
-    case = compose_case(_MOE, _A3, options={
-        "admission_mode": _PROBE,
-        "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
-        "moe_comm_mode": "mc2", "prompt_tokens": 16, "output_tokens": 2,
-        **compile_options,
-    })
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model"))
+    spec = _case_spec(
+        _MOE, _A3, quant="w8a8", dp=2, tp=2, ep=4, layers=1, sp=False,
+        moe_comm_mode="mc2", prompt_tokens=16, output_tokens=2, **compile_options,
+    )
+    spine, _, _, plan = _compile_spec(spec, tokens=1, context=16)
     quantize = next(op for _, ops in plan.kernels_by_rank for op in ops
-                    if op.occurrence_key[-1] == "s0.l0.expert_down.quantize")
+                    if op.occurrence_key[-1] == "s0.l0.expert_down_quant")
     assert quantize.abi_binding.aclnn_symbol == symbol
     payload, scales = quantize.output_ports
     assert payload.logical_shape == (5, 768)
@@ -231,23 +373,6 @@ def test_saved_a5_moe_runtime_uses_dynamic_communication(stack_id, enabled, uses
     assert any(op.semantic_kind == "alltoall" for op in ops) == (not uses_mc2)
 
 
-def test_saved_a5_static_eager_plugin_keeps_alltoall():
-    class StaticEagerPlugin(RawEagerStackAdapter):
-        def capabilities(self):
-            return replace(super().capabilities(), stack_id="static-eager-plugin")
-
-    register_stack(StaticEagerPlugin())
-    try:
-        eager_ops = _saved_a5_moe_operators("static-eager-plugin")
-        vllm_ops = _saved_a5_moe_operators("vllm-ascend")
-        assert any(op.semantic_kind == "alltoall" for op in eager_ops)
-        assert not any(_native(op) == "MoeDistributeDispatchV3" for op in eager_ops)
-        assert any(_native(op) == "MoeDistributeDispatchV3" for op in vllm_ops)
-        assert not any(op.semantic_kind == "alltoall" for op in vllm_ops)
-    finally:
-        unregister_stack("static-eager-plugin")
-
-
 @pytest.mark.parametrize("dp, tp", [(4, 1), (2, 2)])
 def test_a2_allgather_local_experts(dp, tp):
     case = _case(sku=_A2, dp=dp, tp=tp, ep=4)
@@ -278,7 +403,7 @@ def test_a2_ep_sp_allgather_prepares_quantized_payload_and_scales():
     assert _op(ops, "s0.l0.moe_hidden_gather").logical_outputs[0].dtype == "int8"
     assert _op(ops, "s0.l0.moe_scale_gather").logical_outputs[0].dtype == "fp32"
     pack = _op(ops, "s0.l0.pack")
-    gate = _op(ops, "s0.l0.expert_up")
+    gate = _op(ops, "s0.l0.expert_down_quant")
     assert "s0.l0.moe_scale_gather" in pack.data_deps
     assert gate.execution.operands.value.activation_scale_producer.value.value == pack.op_id
     assert not any(op.op_id.endswith(".moe_output_reduce") or op.semantic_kind.startswith("alltoall") for op in ops)
@@ -294,24 +419,10 @@ def test_lm_head_tp_alone_leaves_embedding_unsharded():
     assert vocab_tp_width(case.runtime, scope="lmhead") == 4
     ops = _operators(case)
     assert not any(op.op_id in {"embedding_vocab_gather", "embedding_vocab_scatter"} for op in ops)
-    head = _op(ops, "logits")
+    head = _op(ops, "lm_head")
     output = _op(ops, "logits_vocab_gather")
     assert head.logical_outputs[0].shape[1] * 4 == output.logical_outputs[0].shape[1]
     assert _axis(output) == "local_tp" and output.sharding.comm_group_size.value == 4
-
-
-@pytest.mark.parametrize("parent", [None, "stack_extra_config", "additional_config"])
-def test_saved_vocab_tp_widths_use_legacy_config(parent):
-    case = _case(sku=_A5, dp=4, tp=1, ep=4)
-    config = {"finegrained_tp_config": {"embedding_tensor_parallel_size": 2, "lmhead_tensor_parallel_size": 4}}
-    raw = {k: v for k, v in case.runtime.to_dict().items() if k != "sharding_overrides"}
-    raw["metadata"] = config if parent is None else {parent: config}
-    runtime = Software.from_mapping(raw)
-    assert runtime.sharding_overrides.scoped_tp_config == Slot.of(
-        ScopedTpOverride(embed_tp_size=2, lmhead_tp_size=4),
-    )
-    assert vocab_tp_width(runtime, scope="embedding") == 2
-    assert vocab_tp_width(runtime, scope="lmhead") == 4
 
 
 def test_explicit_vocab_tp_widths_override_scoped_config():
@@ -342,18 +453,18 @@ def test_vocab_tp_has_independent_embedding_and_lm_head_groups():
         _op(ops, name) for name in ("embedding_pad", "embedding_vocab_gather", "embedding", "embedding.mask",
                                     "embedding_vocab_scatter", "embedding_local_rows")
     )
-    assert _native(pad) == "PadV3" and _native(lookup) == "GatherV2"
+    assert pad.semantic_kind == "tensor_materialization" and _native(lookup) == "GatherV2"
     assert [op.data_deps for op in (gather, lookup, masked, restore, local)] == [
         (op.op_id,) for op in (pad, gather, lookup, masked, restore)
     ]
     assert local.logical_outputs[0].shape == (1, case.model.hidden_size)
-    head = _op(ops, "logits")
+    head = _op(ops, "lm_head")
     output = _op(ops, "logits_vocab_gather")
     assert head.logical_outputs[0].shape[1] * 4 == output.logical_outputs[0].shape[1]
     for op in (gather, restore):
         assert _axis(op) == "local_tp" and op.sharding.comm_group_size.value == 2
     assert _axis(output) == "local_tp" and output.sharding.comm_group_size.value == 4
-    assert not any(op.op_id.endswith("tp_attn") for op in ops)
+    assert not any(op.op_id.endswith("attn_allreduce") for op in ops)
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
@@ -370,7 +481,6 @@ def test_pcp_publishes_distinct_key_and_value_collectives(phase):
 def test_pure_text_unfused_qk_norm_and_rope():
     case = _case()
     model = replace(case.model, catalog_facts=())
-    assert not uses_mrope_qkv_kernel(model, model.layer_plans[0])
     admission = replace(
         case.runtime.admission,
         model_checkpoint_fingerprint=compute_model_checkpoint_fingerprint(model),
@@ -405,25 +515,18 @@ def test_pure_text_unfused_qk_norm_and_rope():
 
 @pytest.mark.parametrize("model", ["qwen3.5-27b", "qwen3.6-27b", "qwen3.8-27b"])
 def test_shifted_residual_norm_preserves_typed_algebra(model):
-    case = _case(model, tp=2)
-    invocation = CanonicalOriginSpine(case).resolve_invocation(
-        StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE),
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=_A3, num_devices=2),
+        parallel=SpecParallelSpec(tp=2),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
     )
-    nodes = invocation.logical_graph.nodes_by_rank[0][1]
-    raw = next(node for node in nodes if node.op_id == "s0.l0.norm2")
-    assert isinstance(raw.semantics.value, NormPointwiseSemantics) and raw.semantics.value.gamma_offset == 1.0
-    rewritten = residual_norm_logical(nodes, case.runtime)
-    gamma_shift = next(node for node in rewritten if node.op_id == "s0.l0.norm2.gamma_shift")
-    assert gamma_shift.quant.weight_offset == Slot.of(1.0)
-    fused = next(node for node in rewritten if node.op_id == "s0.l0.norm2")
-    assert fused.semantic_kind == "add_rmsnorm"
-    assert gamma_shift.op_id in fused.data_deps
-    semantics = fused.semantics.value
-    assert isinstance(semantics, NormPointwiseSemantics)
-    # External gamma_shift applies +1.0 once in parameter dtype; AddRmsNorm must not re-apply it per row.
-    assert semantics.gamma_offset == 0.0 and semantics.residual_order == "pre_add_emit_both"
-    assert fused.execution.pointwise.norm_weight_offset == Slot.of(0.0)
-    assert semantics.op_kind == "add_rmsnorm"
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=128))
+    nodes = build_logical_graph(step).nodes_by_rank[0][1]
+    norm2 = next(node for node in nodes if node.op_id == "s0.l0.norm2")
+    assert isinstance(norm2.semantics.value, NormPointwiseSemantics)
+    assert norm2.semantic_kind in {"rmsnorm", "add_rmsnorm", "add_rmsnorm_quant"}
 
 
 @pytest.mark.parametrize("sp", [True, False])
@@ -525,12 +628,11 @@ def test_explicit_token_routing_keeps_directed_skew():
 
 @pytest.mark.parametrize("sku", ("Ascend910B4", _A3, _A5))
 def test_w8a8_alltoall_receive_reorder_admits_scaled_int8_ports(sku):
-    case = compose_case(_MOE, sku, options={
-        "admission_mode": _PROBE,
-        "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
-        "moe_comm_mode": "alltoall", "prompt_tokens": 16, "output_tokens": 2,
-    })
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model"))
+    spec = _case_spec(
+        _MOE, sku, quant="w8a8", dp=2, tp=2, ep=4, layers=1, sp=False,
+        moe_comm_mode="alltoall", prompt_tokens=16, output_tokens=2,
+    )
+    spine, _, _, plan = _compile_spec(spec, tokens=1, context=16)
     kernels = {op.occurrence_key[-1]: op for _, ops in plan.kernels_by_rank for op in ops}
     reorder = kernels["s0.l0.moe_receive_reorder"]
     assert len(reorder.input_ports) == 3

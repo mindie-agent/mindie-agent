@@ -27,7 +27,7 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 from mindie_agent.sim.model_catalog import CATALOG, CONFIG_DIR
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from scripts.ci.sim import weekly_track_audit
 from scripts.dev import (
     detect_upstream_delta,

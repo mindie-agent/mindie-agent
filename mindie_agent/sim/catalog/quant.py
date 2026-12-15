@@ -170,7 +170,7 @@ def projection_quant(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
             "weight_format": quant.native_format,
             "activation_format": quant.native_format,
         }
-    if plan.attention == "gdn" and plan.hyper_connections and quant.name == "W8A8_MXFP8":
+    if plan.attention == "gdn" and plan.hyper_connections and quant.name.upper() in {"W8A8_MXFP8", "MXFP8"}:
         defaults["gdn"] = {
             "weight_format": quant.native_format,
             "activation_format": quant.native_format,

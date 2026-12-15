@@ -15,16 +15,24 @@ from __future__ import annotations
 from collections import Counter
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
 _A3_9382 = "Ascend910_9382"
 _RC1 = StackReleasePin.ASCEND_V0340RC1.value
@@ -50,10 +58,34 @@ _Q30B_K_HEADS = 1
 def _compile(
     model: str, sku: str, options: dict[str, object], *, sequences: int = _BATCH_FOUR,
 ) -> tuple[PhysicalKernelOp, ...]:
-    case = compose_case(model, sku, options={"admission_mode": _PROBE, **options})
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, _CTX, sequences, scope="model", admission_mode=_PROBE))
-    comp = spine.compile_invocation(inv.program, inv)
+    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
+    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
+    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    sp = options.get("sp")
+    layers = options.get("layers")
+    quant = options.get("quant")
+    kv_dtype = options.get("kv_cache_dtype")
+    flashcomm1 = options.get("enable_flashcomm1")
+    stack_pin = options.get("stack_version")
+    raw_cap = options.get("graph_capture_mode")
+    graph_capture = "full_decode_only" if raw_cap == "decode_only_graph_capture" else UNSET
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, sp=sp if isinstance(sp, bool) else UNSET),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin=stack_pin if isinstance(stack_pin, str) else UNSET),
+        opt=OptimizationSpec(
+            quant=quant if isinstance(quant, str) else UNSET,
+            kv_cache_dtype=kv_dtype if isinstance(kv_dtype, str) else UNSET,
+            flashcomm1=flashcomm1 if isinstance(flashcomm1, bool) else UNSET,
+            graph_capture=graph_capture,
+        ),
+        expert=ExpertOverrides(layers=layers if isinstance(layers, int) else UNSET),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=sequences, ctx=_CTX))
+    comp = compile_logical_step(step)
     comp.physical_plan.validate_executable_abis()
     assert comp.physical_plan.verify_work_conservation().value.is_clean
     return dict(comp.physical_plan.kernels_by_rank)[0]
@@ -137,5 +169,5 @@ def test_qwen3_30b_rmsnorm_launch_ports_emit_3d_singleton_and_packed_views(seque
         assert ins[0].physical_shape == (sequences, heads, _HEAD_DIM)
         assert outs[0].physical_shape == (sequences, heads, _HEAD_DIM)
     if sequences > _BATCH_ONE:
-        k_slice = by_id["s0.l0.k_norm.affine.before.key.0"]
-        assert k_slice.output_ports[0].physical_shape == (sequences, _Q30B_K_HEADS * _HEAD_DIM)
+        v_slice = by_id["s0.l0.kv_cache_store.affine.before.value.0"]
+        assert v_slice.output_ports[0].physical_shape == (sequences, _Q30B_K_HEADS, _HEAD_DIM)

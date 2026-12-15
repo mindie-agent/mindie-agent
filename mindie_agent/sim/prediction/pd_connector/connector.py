@@ -42,7 +42,7 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_object,
     wire_mapping,
 )
-from mindie_agent.sim.schema.stack import PdKvTransferSpec
+from mindie_agent.sim.schema.stack_contracts import PdKvTransferSpec
 
 from ..collectives.plans import _TopologyPlansMixin
 from ..collectives.transport import FabricTopologySpec, TransportPlan, chunk_size_at

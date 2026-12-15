@@ -15,6 +15,8 @@ from math import prod
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _access_stream, _typed_engine
@@ -37,8 +39,6 @@ from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRI
 from mindie_agent.sim.prediction.operators.sharedkv import SHAREDKV_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.sharedkv.leaf import SCFA_IMPLEMENTATION
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from scripts.ci.check_sim_total_typing import scan_tree
 
@@ -129,18 +129,18 @@ def test_qwen3_decode_stream_binds_packed_kv_cache():
     case = compose_case("qwen3-32b", _A5, options={"admission_mode": _PROBE, "tp": 4, "layers": 1, "quant": "bf16"})
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=4096, scope="body")
     _, env, _, plan = compile_origin_step(case, request)
-    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key == (0, 0, 0, "s0.l0.attention"))
+    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key == (0, 0, 0, "s0.l0.attn"))
     program = ATTENTION_LEAF_DESCRIPTOR.kernel.build_program(op, env.hardware)
     stream, = (stage for stage, _ in program.stage_runs() if stage.stage_id == "s2_decode_stream")
     reads = [access for access in stream.hbm_accesses if access.direction == "read"]
     assert len(reads) == 2
     assert _ports(reads) == {Slot.of(PortName("kv_cache"))}
     append, = (port for port in op.input_ports if port.port_name == "kv_cache")
-    assert (append.producer_op_id, append.producer_port_name) == ("s0.l0.cache", "output")
+    assert (append.producer_op_id, append.producer_port_name) == ("s0.l0.kv_cache_store", "output")
     # A full paged-history read must not alias the just-appended tokens at offset zero.
     assert all(access.logical_bytes > append.physical_bytes for access in reads)
     assert {_access_stream(op, stream, access, {})[2].backing_allocation for access in reads} == {
-        "history:0:0:s0.l0.attention:kv_cache",
+        "history:0:0:s0.l0.attn:kv_cache",
     }
 
 

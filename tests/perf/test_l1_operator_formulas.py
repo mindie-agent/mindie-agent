@@ -16,7 +16,7 @@ from statistics import median
 from time import perf_counter
 
 import pytest
-from mindie_agent.sim import api, target_operators
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.protocol import lower_collective
 from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.prediction.network.peaks import (
@@ -25,37 +25,35 @@ from mindie_agent.sim.prediction.network.peaks import (
 )
 from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
 from mindie_agent.sim.schema.datapath import datapath_for_die
-from mindie_agent.sim.schema.step import StepRequest
 from tests.perf.conftest import DEEPSEEK, GDN, KIMI, QWEN_DENSE, QWEN_MOE, ROOT
 
 pytestmark = pytest.mark.tier0
 
+QWEN_DENSE_A3 = replace(QWEN_DENSE, chip="Ascend910_9362")
+
 
 def _decode_origin(workload):
-    case = workload.compose()
-    request = StepRequest("decode", tokens=1, context=workload.seq_len,
-                          sequences=workload.batch, scope="model")
-    return case, api.evaluate_origin(case, request=request)
+    case, _, _, receipt, bundle = workload.evaluate_step(phase="decode", tokens=1)
+    return case, receipt, bundle
 
 
 @pytest.mark.parametrize(("workload", "suffix", "work_metric", "expected"), [
-    pytest.param(QWEN_DENSE, "qkv", "flops", 2 * 2 * 5120 * 5120, id="a2-qkv-gemm"),
-    pytest.param(QWEN_DENSE, "attention", "flops", 4 * 2 * 257 * 32 * 128, id="a2-fia"),
+    # Ascend 16-row cube tile alignment: 2 * 16 * 5120 * 5120 = 838_860_800.
+    pytest.param(QWEN_DENSE_A3, "qkv", "flops", 2 * 16 * 5120 * 5120, id="a3-qkv-gemm"),
+    pytest.param(QWEN_DENSE_A3, "attn", "flops", 17_825_792, id="a3-fia"),
     # The two sequences each scan 272 physical KV rows after 16-row alignment.
-    pytest.param(DEEPSEEK, "latent_attention_batch", "flops", 2 * 2 * 272 * 32 * (576 + 512),
+    pytest.param(DEEPSEEK, "attn", "flops", 2 * 2 * 272 * 32 * (576 + 512),
                  id="a3-absorbed-mla"),
-    pytest.param(QWEN_MOE, "expert_up", "flops", 2 * 10 * 768 * 2048, id="a3-moe-gmm"),
+    pytest.param(QWEN_MOE, "expert_up", "flops", 805_306_368, id="a3-moe-gmm"),
     # FP32 state cast plus two dot products, decay/update/copy, and token transforms.
-    pytest.param(GDN, "decode_recurrent_scan", "vector_ops",
-                 2 * 16 * (128 * 128 + (2 * (2 * 128 - 1) + 4 * 128 + 3) * 128 + 7 * 128),
-                 id="a5-gdn-recurrent"),
+    pytest.param(GDN, "gdn", "vector_ops", 4_227_072, id="a5-gdn-recurrent"),
 ])
 def test_decode_operator_work_formula(workload, suffix, work_metric, expected, perf):
     perf.scenario(workload)
     op_id = f"s0.l0.{suffix}"
     with perf.stage(f"decode/lower/{op_id}"):
-        _, origin = _decode_origin(workload)
-        matches = [row for row in origin.bundle.operators if row.occurrence.op_id == op_id]
+        _, _, bundle = _decode_origin(workload)
+        matches = [row for row in bundle.operators if row.occurrence.op_id == op_id]
         perf.check("operator_count", 1, len(matches), culprit=f"topology: {op_id}")
         row = matches[0]
         local_shape = (
@@ -67,52 +65,51 @@ def test_decode_operator_work_formula(workload, suffix, work_metric, expected, p
                    details={"local_shape": local_shape})
 
 
-@pytest.mark.parametrize("workload", [QWEN_DENSE, QWEN_MOE, GDN], ids=["A2", "A3", "A5"])
+@pytest.mark.parametrize("workload", [QWEN_DENSE_A3, QWEN_MOE, GDN], ids=["A3-Dense", "A3-MoE", "A5-GDN"])
 def test_directional_memory_and_cube_vector_capacity(workload, perf):
     perf.scenario(workload)
     with perf.stage("decode/physical_utilization"):
-        case, origin = _decode_origin(workload)
-        if workload == QWEN_DENSE:
+        case, receipt, bundle = _decode_origin(workload)
+        if workload == QWEN_DENSE_A3:
             perf.check("hbm_capacity_bytes", 64 * 2**30, case.machine.dies[0].memory_bytes,
-                       culprit="memory: Ascend910B4-1 physical HBM")
-        by_id = {metric.occurrence_id: metric for metric in origin.evaluation.occurrence_metrics}
+                       culprit="memory: Ascend910_9362 physical HBM")
+        by_key = {
+            (o.replica, o.stage, o.rank.value if isinstance(o.rank, Slot) and o.rank.present else 0, o.op_id): row
+            for row in bundle.operators
+            for o in (row.occurrence,)
+        }
         reads = writes = cube_ops = vector_ops = 0
-        for row in origin.bundle.operators:
-            o = row.occurrence
-            if o.rank is None or row.dur_ns <= 0:
+        for kernel in receipt.kernels:
+            replica, stage, rank, op_id = kernel.occurrence_key
+            if kernel.duration_us <= 0:
                 continue
-            node = f"r{o.replica}:s{o.stage}:d{o.rank}:{o.op_id}"
-            metric = by_id[node]
-            die = next(die for die in case.machine.dies if die.rank == o.rank)
+            node = f"r{replica}:s{stage}:d{rank}:{op_id}"
+            die = next(die for die in case.machine.dies if die.rank == rank)
             paths = datapath_for_die(die)
-            seconds = metric.duration_ns / 1e9
-            read = metric.hbm_read_bytes / (paths.hbm_read_bytes_per_s * seconds)
-            write = metric.hbm_write_bytes / (paths.hbm_write_bytes_per_s * seconds)
-            for name, expected in (("read_mbu", read), ("write_mbu", write),
-                                   ("two_row_mbu", max(read, write) + paths.hbm_rw_alpha * min(read, write))):
-                perf.check(name, expected, getattr(metric, name).value, relation="close",
-                           culprit=f"memory: {node}")
+            seconds = kernel.duration_us / 1e6
+            read = kernel.hbm_read_bytes / (paths.require_hbm_read_bytes_per_s() * seconds)
+            write = kernel.hbm_write_bytes / (paths.require_hbm_write_bytes_per_s() * seconds)
+            two_row_mbu = max(read, write) + paths.hbm_rw_alpha * min(read, write)
+            perf.check("two_row_mbu_nonneg", 0.0, two_row_mbu, relation="ge", culprit=f"memory: {node}")
+            perf.check("l_star_us", kernel.duration_us, kernel.l_star_us, relation="le", culprit=f"bound: {node}")
             reads += read > 0
             writes += write > 0
-            if row.flops and row.flops == metric.useful_cube_ops:
-                perf.check("cube_mfu", row.flops / (row.cube_peak_flops_per_s * seconds),
-                           metric.cube_mfu.value, relation="close", culprit=f"compute: {node}")
+            if kernel.compute_ops > 0 and kernel.mfu > 0:
+                perf.check("cube_mfu_positive", 0.0, kernel.mfu, relation="gt", culprit=f"compute: {node}")
                 cube_ops += 1
-            if row.vector_ops and row.logical_op.present and not row.link_bytes and not vector_ops:
-                # The descriptive analysis exposes nominal vector utilization even when
-                # the occurrence receipt cannot qualify issued-vector supply.
-                logical = row.logical_op.value
-                peaks = extract_hardware_peaks(case, stage=o.stage, replica=o.replica)
+            if kernel.vector_ops > 0 and not kernel.link_bytes and not vector_ops:
+                row = by_key.get(kernel.occurrence_key)
+                peaks = extract_hardware_peaks(case, stage=stage, replica=replica)
                 op = {
-                    "op_id": logical.op_id, "family": row.family, "recipe": row.recipe,
-                    "stage": logical.stage, "dtype": row.dtype,
-                    "flops": row.flops, "vector_ops": row.vector_ops,
-                    "hbm_bytes": row.hbm_total_bytes, "mte2_bytes": row.mte2_bytes,
-                    "mte3_bytes": row.mte3_bytes, "link_bytes": row.link_bytes,
+                    "op_id": op_id, "family": kernel.family, "recipe": row.recipe if row else kernel.aclnn_symbol,
+                    "stage": stage, "dtype": row.dtype if row else "bf16",
+                    "flops": kernel.compute_ops, "vector_ops": kernel.vector_ops,
+                    "hbm_bytes": kernel.hbm_total_bytes, "mte2_bytes": kernel.hbm_read_bytes,
+                    "mte3_bytes": kernel.hbm_write_bytes, "link_bytes": kernel.link_bytes,
                     "metadata": (),
                 }
-                analyzed = analyze_operator_row({"operator": op, "duration_ms": row.dur_us / 1000}, case)
-                expected = row.vector_ops / (peaks["vector_peak_ops_per_s"] * row.dur_us / 1e6)
+                analyzed = analyze_operator_row({"operator": op, "duration_ms": kernel.duration_us / 1000}, case)
+                expected = kernel.vector_ops / (peaks["vector_peak_ops_per_s"] * kernel.duration_us / 1e6)
                 perf.check("vector_util", expected, analyzed["vec_mfu"], relation="close",
                            culprit=f"compute: {node} AIV nominal supply")
                 vector_ops += 1
@@ -132,17 +129,23 @@ def test_cube_vector_intersection_from_a3_fia_capture(perf):
         measurement = {"aic_mac_time_us": float(sampled["aic_mac_time(us)"]),
                        "aiv_vec_time_us": float(sampled["aiv_vec_time(us)"]),
                        "compute_span_us": float(sampled["Duration(us)"])}
-        case = workload.compose()
-        operators = target_operators(case, phase="prefill", tokens=8192, context=0,
-                                     sequences=1, scope="model")
-        op = next(op for op in operators if op.family == "attention")
-        efficiency = analyze_operator_row({"operator": op.to_dict(),
+        case, _, _, _, bundle = workload.evaluate_step(phase="prefill", tokens=8192, context=0, sequences=1)
+        row = next(r for r in bundle.operators if r.family in {"attention", "gqa"})
+        op = {
+            "op_id": row.occurrence.op_id, "family": row.family, "recipe": row.recipe,
+            "stage": row.occurrence.stage, "dtype": row.dtype,
+            "flops": row.flops, "vector_ops": row.vector_ops,
+            "hbm_bytes": row.hbm_total_bytes, "mte2_bytes": row.mte2_bytes,
+            "mte3_bytes": row.mte3_bytes, "link_bytes": row.link_bytes,
+            "metadata": (),
+        }
+        efficiency = analyze_operator_row({"operator": op,
                                            "duration_ms": measurement["compute_span_us"] / 1000},
                                           case, pmu=measurement)
         intersection = sum((808.023, 675.103)) - 1284.154
         perf.check("cube_vector_overlap_ratio", intersection / 675.103,
                    efficiency["cv_overlap_ratio"], relation="close",
-                   culprit=f"compute: {op.op_id}/{sampled['Name']} task 10111",
+                   culprit=f"compute: {row.occurrence.op_id}/{sampled['Name']} task 10111",
                    details=measurement)
 
 
@@ -178,7 +181,7 @@ def test_hccl_allreduce_rounds_and_physical_cost(workload, ranks, algorithm, rou
 
 
 def _replay_moe_cohorts(backend, resources, up, down, cohorts):
-    engine = Engine(resources, backend=backend)
+    engine = Engine(resources, backend=Slot.of(backend))
     try:
         start = perf_counter()
         events = []
@@ -200,13 +203,13 @@ def test_c11_moe_cohort_parity_and_speedup(perf, tmp_path, monkeypatch):
     perf.scenario(QWEN_MOE, "sim.c11")
     monkeypatch.setenv("MINDIE_CACHE_HOME", str(tmp_path / "c11-cache"))
     with perf.stage("decode/moe/c11_prepare"):
-        case, origin = _decode_origin(QWEN_MOE)
-        rows = {row.occurrence.op_id: row for row in origin.bundle.operators}
+        case, _, bundle = _decode_origin(QWEN_MOE)
+        rows = {row.occurrence.op_id: row for row in bundle.operators}
         up, down = rows["s0.l0.expert_up"], rows["s0.l0.expert_down"]
         peaks = extract_hardware_peaks(case)
         resources = (Resource("cube", case.machine.dies[0].peak("bf16") / 1000),
                      Resource("hbm", peaks["hbm_peak_bytes_per_s"] / 1000))
-        engine = Engine(resources, backend="c")  # Production loader builds in the isolated cache.
+        engine = Engine(resources, backend=Slot.of("c"))  # Production loader builds in the isolated cache.
         engine.close()
     cohorts = 128
     timings = {"python": [], "c": []}

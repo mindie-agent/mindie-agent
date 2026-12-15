@@ -129,12 +129,21 @@ ANALYTICAL_TRANSFER_SOURCES = {
     "Ascend910B4-1": "Ascend910B4",
     "Ascend950PR_9579": "Ascend950DT_9582",
 }
-# B2 and B4 share Arch22 core-local geometry and have different core counts and L2.
-_BUNDLED_CALIBRATION_TRANSFERS = {"Ascend910B2": "Ascend910B4"}
-# The A3 alias shares identical per-die geometry. Preserve the measured SKU
-# and calibration clock for both kinds of transfer.
+# Arch22 A2/A3 SKUs share core-local geometry and may differ in core counts and L2 size.
+_BUNDLED_CALIBRATION_TRANSFERS = {
+    "Ascend910B1": "Ascend910B4",
+    "Ascend910B2": "Ascend910B4",
+    "Ascend910B2C": "Ascend910B4",
+    "Ascend910B3": "Ascend910B4",
+    "Ascend910B4-1": "Ascend910B4",
+    "Ascend910_9372": "Ascend910_9362",
+}
+# Exact per-die geometry aliases preserve the measured SKU and calibration clock.
 _BUNDLED_CALIBRATION_ALIASES = {
+    "Ascend910_9381": "Ascend910_9382",
+    "Ascend910_9391": "Ascend910_9382",
     "Ascend910_9392": "Ascend910_9382",
+    "Ascend950DT_9581": "Ascend950DT_9582",
     **_BUNDLED_CALIBRATION_TRANSFERS,
 }
 
@@ -489,7 +498,7 @@ def bind_loaded_primitive_table(
     source = table.source
     if table.sku != sku:
         aliases = (_bundled_sku_entries(_manifest_entries(load_manifest()), sku)
-                   if calibration_core_counts.present or sku in _BUNDLED_CALIBRATION_TRANSFERS else ())
+                   if calibration_core_counts.present or sku in _BUNDLED_CALIBRATION_ALIASES else ())
         if not any(entry.get("sku") == table.sku for entry in aliases):
             raise ModelingError(f"primitive_table_sku_mismatch:{table.sku}:{sku}")
     if not source.present:

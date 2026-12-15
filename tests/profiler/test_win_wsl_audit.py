@@ -416,4 +416,9 @@ def test_bug91_atomic_io_anchors_darwin_system_symlinks_while_blocking_child_sym
         assert atomic_io._anchor_for(Path("/etc/mindie/sub")) == (Path("/etc"), ("mindie", "sub"))
         assert atomic_io.validate_directory(Path("/var"), forbidden=(Path("/var"),)) is False
     else:
-        assert atomic_io._anchor_for(evil) == (Path("/"), evil.parts[1:])
+        # Linux anchors /tmp explicitly, including when pytest puts tmp_path there.
+        temp = Path("/tmp")
+        assert atomic_io._anchor_for(temp / "nested") == (temp, ("nested",))
+        assert atomic_io._anchor_for(Path("/var/mindie/sub")) == (Path("/"), ("var", "mindie", "sub"))
+        anchor = temp if evil.is_relative_to(temp) else Path("/")
+        assert atomic_io._anchor_for(evil) == (anchor, evil.relative_to(anchor).parts)

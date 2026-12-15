@@ -25,17 +25,19 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
 from mindie_agent.sim.catalog.loading import CONFIG_DIR, load_model
-from mindie_agent.sim.catalog.npu_checkpoints import resolve_checkpoint_metadata
+from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
+from mindie_agent.sim.catalog.npu_checkpoints import (
+    resolve_checkpoint_metadata,
+    resolve_default_checkpoint,
+)
 from mindie_agent.sim.catalog.weights import layer_weight_terms
-from mindie_agent.sim.compose.inputs import validate_plane1_executable_model
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_admission import (
     compute_model_checkpoint_fingerprint,
     evaluate_five_tuple_admission,
     load_five_tuple_ledger,
 )
-from mindie_agent.sim.stacks.vllm_ascend.checkpoint_registry import lookup_default_checkpoint_repo
 
 pytestmark = pytest.mark.tier1
 
@@ -141,11 +143,11 @@ def test_minimax_text_scope(family):
     ),
 )
 def test_qwen4_checkpoint_requires_preview_release(hw, repo, quant):
-    for pin in (StackReleasePin.ASCEND_V0340RC1, StackReleasePin.ASCEND_NIGHTLY):
-        assert not lookup_default_checkpoint_repo("qwen4-moe", hw, release=pin).found
-    preview = StackReleasePin.ASCEND_QWEN4_PREVIEW
-    assert lookup_default_checkpoint_repo("qwen4-moe", hw, release=preview).value == repo
-    assert not lookup_default_checkpoint_repo("qwen4-moe", "a2", release=preview).found
+    default_ckpt = resolve_default_checkpoint("qwen4-moe", hw)
+    assert default_ckpt.present
+    assert default_ckpt.value.repo_id == repo
+    assert default_ckpt.value.source_origin == "vllm_ascend_qwen4_preview_tutorial"
+    assert not resolve_default_checkpoint("qwen4-moe", "a2").present
     resolved = resolve_checkpoint_metadata(repo, hw_family=hw)
     assert resolved.canonical_model == "qwen4-35b-a3b"
     assert resolved.quant_spec.value.name == quant

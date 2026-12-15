@@ -25,6 +25,7 @@ from typing import Final, Literal, TypeAlias, get_args
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.hub.abi_resolver import SourceLogicalAbi
+from mindie_agent.sim.hub.lowering.ssa_ops import swiglu_boundary_logical
 from mindie_agent.sim.ir import bindings as _b
 from mindie_agent.sim.ir import domain_types as _dt
 from mindie_agent.sim.ir import hub_contracts as _hc
@@ -33,7 +34,6 @@ from mindie_agent.sim.ir import op_domain_contracts as _od
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir import op_semantics as _sem
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import swiglu_boundary_logical
 from mindie_agent.sim.prediction.operators.mc2.leaf import native_mc2_quant_mode
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.model import LayerPlan

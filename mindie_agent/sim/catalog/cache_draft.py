@@ -18,10 +18,10 @@ from dataclasses import replace
 from mindie_agent.sim.catalog.draft import BLOCK_DRAFT_METHODS
 from mindie_agent.sim.catalog.speculative_state import _declared_speculative_policy
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import CacheRegionFormatSpec, DraftSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from .cache_components import (
     _packed_mla_row_bytes,

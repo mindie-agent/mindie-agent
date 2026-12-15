@@ -1344,8 +1344,8 @@ def test_stage5_distinguishes_absence_from_broken_import_and_enforces_alignment(
         original_import = builtins.__import__
 
         def broken_facade(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "mindie_agent.sim.public.workflow_facade":
-                raise ModuleNotFoundError("injected facade import failure", name=name)
+            if name == "mindie_agent.sim.primitives":
+                raise ModuleNotFoundError("injected primitives import failure", name=name)
             return original_import(name, globals, locals, fromlist, level)
 
         monkeypatch.setattr(builtins, "__import__", broken_facade)

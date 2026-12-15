@@ -58,8 +58,7 @@ from mindie_agent.offload.router import (
     route_workload,
     select_cpu_offload_host,
 )
-from mindie_agent.sim.cli.matrix import build_matrix_parser
-from mindie_agent.sim.cli.parser import build_parser
+from mindie_agent.sim.cli import SIM_SUBCOMMANDS, build_parser
 from mindie_agent.workflows import cli as workflows_cli
 
 
@@ -436,7 +435,7 @@ def test_p2_5_heavy_local_workload_guard_flags_match_real_cli_contracts() -> Non
 
     # 1. All heavy sim routes lack --fast -> guard MUST NOT suggest --fast or --analytical-only anywhere!
     sim_parsers = build_parser()._subparsers._group_actions[0].choices
-    for sim_cmd in ("matrix", "sweep", "solve", "optimize"):
+    for sim_cmd in ("sweep", "compare", "predict", "reconcile"):
         policy = OffloadPolicy(tier=WorkloadTier.T2, command_domain="sim", command_name=sim_cmd, work_units=16)
         with pytest.raises(OffloadRoutingError) as exc_info:
             route_workload(policy, local_probe=small_mac, machines=())
@@ -454,7 +453,8 @@ def test_p2_5_heavy_local_workload_guard_flags_match_real_cli_contracts() -> Non
         assert "--force-local" in all_text
         assert "mindie host add" in all_text
 
-        parser = build_matrix_parser() if sim_cmd == "matrix" else sim_parsers[sim_cmd]
+    for sim_cmd in SIM_SUBCOMMANDS:
+        parser = sim_parsers[sim_cmd]
         opts = {option for action in parser._actions for option in action.option_strings}
         assert "--fast" not in opts
         assert "--analytical-only" not in opts

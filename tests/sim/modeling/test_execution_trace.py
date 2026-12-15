@@ -22,8 +22,11 @@ from mindie_agent.sim.modeling import (
     check_bounds,
 )
 from mindie_agent.sim.prediction.runtime import Engine, Event, ExecutionError, Resource
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compile_modeling_step,
+    make_step_workload,
+)
 
 
 def test_recording_is_opt_in_and_complete() -> None:
@@ -57,13 +60,11 @@ def test_recording_is_opt_in_and_complete() -> None:
 
 def test_evaluator_records_the_actual_plan() -> None:
     mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case("qwen3-32b", "A5", options={
-        "admission_mode": mode, "layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend",
-    })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest("decode", admission_mode=mode, tokens=1, context=16, scope="model")
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spec = build_modeling_spec(
+        "qwen3-32b", "A5", layers=1, tp=2, quant="bf16", capture="none", admission_mode=mode,
+    )
+    compiled = compile_modeling_step(spec, make_step_workload("decode", batch=1, context=16))
+    plan = compiled.physical_plan
     receipt, engine, table = evaluate_recorded_plan(plan)
     trace = engine.execution_trace()
     assert trace.span_ns == receipt.summary.step_span_ns
@@ -80,7 +81,7 @@ def test_evaluator_records_the_actual_plan() -> None:
     assert report.t_sim_ns == receipt.summary.step_span_ns
     attribution = report.attribution
     assert sum(ns for _, ns in attribution.by_resource_ns) == receipt.summary.step_span_ns
-    replay = ModelingReplay(plan, invocation.logical_graph, request.scope)
+    replay = ModelingReplay(plan, compiled.logical_graph, compiled.bridge.request.scope)
     enriched = build_modeling_report(captured, replay=Slot.of(replay))
     assert enriched.bounds == report.bounds
     assert enriched.attribution == report.attribution
@@ -100,14 +101,18 @@ def test_complete_recorded_rows(
     model: str, platform: str, quant: str, phase: str, layers: int, tp: int, dp: int, ep: int,
 ) -> None:
     mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case(model, platform, options={
-        "admission_mode": mode, "layers": layers, "tp": tp, "dp": dp, "ep": ep, "quant": quant,
-        "runtime_stack": "vllm_ascend",
-    })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest(phase, admission_mode=mode, tokens=16 if phase == "prefill" else 1, context=16, scope="model")
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spec = build_modeling_spec(
+        model, platform, layers=layers, tp=tp, dp=dp, ep=ep, quant=quant, admission_mode=mode,
+    )
+    workload = make_step_workload(
+        "prefill" if phase == "prefill" else "decode",
+        batch=dp,
+        tokens=16 if phase == "prefill" else 1,
+        context=16,
+    )
+    compiled = compile_modeling_step(spec, workload)
+    plan = compiled.physical_plan
+    spine = CanonicalOriginSpine(compiled.case)
     receipt, engine, table = evaluate_recorded_plan(plan)
     try:
         execution = capture_execution(engine, primitive_table=table)
@@ -115,5 +120,5 @@ def test_complete_recorded_rows(
         engine.close()
     report = build_modeling_report(execution)
     assert report.t_sim_ns == receipt.summary.step_span_ns
-    assert report.t_sim_ns == spine.evaluate(plan, request.scope).summary.step_span_ns
+    assert report.t_sim_ns == spine.evaluate(plan, compiled.bridge.request.scope).summary.step_span_ns
     assert check_bounds(execution, report.bounds)

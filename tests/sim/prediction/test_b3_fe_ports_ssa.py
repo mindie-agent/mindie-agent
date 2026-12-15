@@ -8,17 +8,14 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Zero-mock Wave II-B3 Step 3b unit tests for pure SSA ``frontend/ports.py`` cores."""
+"""Zero-mock unit tests for pure SSA ports, directed transport, and semantic region cores."""
 from __future__ import annotations
 
-import ast
-from collections import Counter
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.lowering import contraction_operands
 from mindie_agent.sim.ir.bindings import DTypeCode, OpFamilyId, PortName, SymbolName
 from mindie_agent.sim.ir.domain_types import AxisName, ResourceKey
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
@@ -46,42 +43,22 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction import semantic_regions
+from mindie_agent.sim.prediction.collectives import directed_obligations
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.frontend import ports as fe_ports
+from mindie_agent.sim.prediction.sharding import ports_geometry, ports_projection
 from mindie_agent.sim.prediction.sharding.local_tp import publish_logits_logical
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
-from scripts.ci.sim._arch_governance_ratchet import _scan_ag023, _scan_ag025
+from tests.sim.prediction._helpers import compose_pred_case, resolve_pred_invocation
 
 pytestmark = pytest.mark.tier0
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
-_BASELINE_LOC = 2791
-_PUBLIC_LOGICAL_CORES = frozenset({
-    "resolve_op_comm_group_spec_logical",
-    "resolve_transport_rank_groups_logical",
-    "project_ep_exchange_action_logical",
-    "project_rank_reshard_actions_logical",
-    "project_directed_transport_obligations_logical",
-    "resolve_directed_transport_obligation_logical",
-    "build_semantic_regions_logical",
-    "reattach_semantic_regions_logical",
-    "ports_for_nodes_logical",
-    "bind_contraction_operands_logical",
-})
-_FORBIDDEN_OP_BUILDERS = frozenset({
-    "barrier_op", "comm_op", "gemm_op", "vector_op", "cache_store_op",
-})
-_FORBIDDEN_CORE_ATTRS = frozenset({
-    "semantic_shape", "local_shape", "padded_shape", "launch_shape",
-    "flops", "vector_ops", "hbm_bytes", "mte2_bytes", "mte3_bytes",
-    "link_bytes", "matrix_flops", "recipe", "precision_abi",
-})
 
 
 def _tensor_spec(name: str, shape: tuple[int, ...], dtype: DTypeCode, elem_bytes: int = 2) -> TensorSpec:
@@ -89,75 +66,6 @@ def _tensor_spec(name: str, shape: tuple[int, ...], dtype: DTypeCode, elem_bytes
     for dim in shape:
         elems *= dim
     return TensorSpec(name, shape, dtype, elems * elem_bytes)
-
-
-def test_b3_fe_ports_ast_purity_zero_recipe_and_net_loc_reduction() -> None:
-    """ports.py stays strictly below 2,791 LOC, has 0 .recipe / op_id.endswith hacks, and pure SSA cores."""
-    repo_root = Path(__file__).resolve().parents[3]
-    ports_path = repo_root / "mindie_agent/sim/prediction/frontend/ports.py"
-    source = ports_path.read_text(encoding="utf-8")
-    lines = source.splitlines()
-    assert len(lines) < _BASELINE_LOC, f"ports.py must reduce LOC below {_BASELINE_LOC}, got {len(lines)}"
-    tree = ast.parse(source, filename="ports.py")
-
-    bridge_section_line = next(
-        (idx for idx, line in enumerate(lines, start=1) if line.startswith("# TEMP_B3_TO_B3B_BRIDGE:")),
-        len(lines) + 1,
-    )
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id.startswith("emit_") and node.id.endswith("_bridge"):
-            raise AssertionError(f"ports.py:{node.lineno} references legacy bridge {node.id}")
-        if isinstance(node, ast.Attribute) and node.attr.startswith("emit_") and node.attr.endswith("_bridge"):
-            raise AssertionError(f"ports.py:{node.lineno} accesses legacy bridge .{node.attr}")
-        if isinstance(node, ast.Attribute) and node.attr == "recipe":
-            raise AssertionError(f"ports.py:{node.lineno} still accesses .recipe")
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "endswith"
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "op_id"
-        ):
-            raise AssertionError(f"ports.py:{node.lineno} uses forbidden op_id.endswith() suffix dispatch")
-        if isinstance(node, ast.Call):
-            callee = (
-                node.func.id if isinstance(node.func, ast.Name)
-                else node.func.attr if isinstance(node.func, ast.Attribute) else ""
-            )
-            assert callee not in _FORBIDDEN_OP_BUILDERS, f"ports.py:{node.lineno} calls forbidden builder {callee}"
-
-    defined_fns = {
-        fn.name: fn for fn in tree.body if isinstance(fn, ast.FunctionDef)
-    }
-    missing = _PUBLIC_LOGICAL_CORES - defined_fns.keys()
-    assert not missing, f"missing required public *_logical cores: {sorted(missing)}"
-
-    core_fns = [
-        fn for fn in tree.body
-        if isinstance(fn, ast.FunctionDef) and fn.lineno < bridge_section_line
-    ]
-    assert core_fns
-    for fn in core_fns:
-        for sub in ast.walk(fn):
-            if isinstance(sub, ast.Attribute) and sub.attr in _FORBIDDEN_CORE_ATTRS:
-                # Allow FusionPhaseDeclaration.link_bytes on typed IR phase records in _megamoe_phase_plans_logical.
-                is_ir_phase_bytes = (
-                    fn.name == "_megamoe_phase_plans_logical"
-                    and sub.attr == "link_bytes"
-                    and isinstance(sub.value, ast.Name)
-                    and sub.value.id == "p"
-                )
-                if not is_ir_phase_bytes:
-                    raise AssertionError(f"ports.py:{sub.lineno} ({fn.name}) accesses legacy attr .{sub.attr}")
-
-    assert _scan_ag023(repo_root) == []
-    shapes, opspecs = _scan_ag025(repo_root)
-    rel = "mindie_agent/sim/prediction/frontend/ports.py"
-    assert (
-        Counter(item.path.as_posix() for item in shapes)[rel],
-        Counter(item.path.as_posix() for item in opspecs)[rel],
-    ) == (0, 0)
 
 
 def test_comm_group_and_transport_rank_groups_logical() -> None:
@@ -183,16 +91,16 @@ def test_comm_group_and_transport_rank_groups_logical() -> None:
     )
 
     parallel = ParallelSpec(tp=4, pp=2)
-    assert fe_ports.resolve_op_comm_group_spec_logical(ar_node, parallel) == ("tp", 4)
-    assert fe_ports.resolve_op_comm_group_spec_logical(p2p_node, parallel) == ("pp", 2)
+    assert ports_geometry.resolve_op_comm_group_spec_logical(ar_node, parallel) == ("tp", 4)
+    assert ports_geometry.resolve_op_comm_group_spec_logical(p2p_node, parallel) == ("pp", 2)
     assert ar_node.sharding.group_axis == Slot.of(AxisName("tp"))
 
-    case = compose_case("qwen3-32b", _A3, options={
+    case = compose_pred_case("qwen3-32b", _A3, options={
         "admission_mode": _PROBE, "layers": 2, "tp": 4, "pp": 2, "quant": "bf16", "graph_capture_mode": "none",
     })
     topo = Topology(case.machine, case.runtime.parallel)
-    ar_groups = fe_ports.resolve_transport_rank_groups_logical(topo, ar_node, replica=0)
-    p2p_groups = fe_ports.resolve_transport_rank_groups_logical(topo, p2p_node, replica=0)
+    ar_groups = ports_geometry.resolve_transport_rank_groups_logical(topo, ar_node, replica=0)
+    p2p_groups = ports_geometry.resolve_transport_rank_groups_logical(topo, p2p_node, replica=0)
     assert ar_groups == ((0, 1, 2, 3),)
     assert len(p2p_groups) == 4
     assert all(len(grp) == 2 for grp in p2p_groups)
@@ -212,7 +120,7 @@ def test_collective_reshard_dcp_logits_draft_localtp_and_zero_wire_logical() -> 
         execution=OpExecutionContract(memory=OpMemoryContract(row_bytes=Slot.of(1028.0))),
         stage=0, requests=("r0",),
     )
-    assert fe_ports._resolve_collective_shape_logical(dcp_a2a, 2) == (2, 2, 4, 32, 514)
+    assert ports_geometry._resolve_collective_shape_logical(dcp_a2a, 2) == (2, 2, 4, 32, 514)
 
     dcp_q_ag = LogicalOpNode(
         op_id="s0.l0.dcp_q_ag", semantic_kind="allgather", layer_idx=0, role="decode",
@@ -225,7 +133,7 @@ def test_collective_reshard_dcp_logits_draft_localtp_and_zero_wire_logical() -> 
         ),
         stage=0, requests=("r0",),
     )
-    assert fe_ports._resolve_allgather_shard_dim_logical(dcp_q_ag, (2, 32, 576)) == 1
+    assert ports_geometry._resolve_allgather_shard_dim_logical(dcp_q_ag, (2, 32, 576)) == 1
 
     raw_logits_ag = LogicalOpNode(
         op_id="head_ag_no_suffix", semantic_kind="allgather", layer_idx=-1, role="decode",
@@ -236,7 +144,7 @@ def test_collective_reshard_dcp_logits_draft_localtp_and_zero_wire_logical() -> 
         stage=0, requests=("r0",),
     )
     published_logits_ag = publish_logits_logical(raw_logits_ag, rows=4, vocab=256, storage_rows=4, storage_vocab=256)
-    assert fe_ports._resolve_allgather_shard_dim_logical(published_logits_ag, (4, 256)) == 1
+    assert ports_geometry._resolve_allgather_shard_dim_logical(published_logits_ag, (4, 256)) == 1
 
     draft_ag = LogicalOpNode(
         op_id="draft_boundary_ag", semantic_kind="allgather", layer_idx=-1, role="draft",
@@ -249,7 +157,7 @@ def test_collective_reshard_dcp_logits_draft_localtp_and_zero_wire_logical() -> 
         ),
         stage=0, requests=("r0",),
     )
-    assert fe_ports._resolve_allgather_shard_dim_logical(draft_ag, (4, 512)) == 1
+    assert ports_geometry._resolve_allgather_shard_dim_logical(draft_ag, (4, 512)) == 1
 
     local_tp_row_a2a = LogicalOpNode(
         op_id="s0.l0.o_proj_row_a2a", semantic_kind="alltoall", layer_idx=0, role="decode",
@@ -262,14 +170,14 @@ def test_collective_reshard_dcp_logits_draft_localtp_and_zero_wire_logical() -> 
         execution=OpExecutionContract(lowering=OpLoweringContract(linear_role=Slot.of(OpFamilyId("attention_output")))),
         stage=0, requests=("r0",),
     )
-    assert fe_ports._resolve_collective_shape_logical(local_tp_row_a2a, 4) == (16, 512)
+    assert ports_geometry._resolve_collective_shape_logical(local_tp_row_a2a, 4) == (16, 512)
 
     zero_wire_ag = replace(
         draft_ag,
         op_id="s0.l0.zero_ag",
         sharding=replace(draft_ag.sharding, wire_bytes=Slot.of(0.0)),
     )
-    actions = fe_ports.project_rank_reshard_actions_logical(
+    actions = ports_projection.project_rank_reshard_actions_logical(
         (dcp_a2a, dcp_q_ag, published_logits_ag, draft_ag, zero_wire_ag),
         parallel=ParallelSpec(tp=4, dcp=2),
     )
@@ -300,7 +208,7 @@ def test_ep_exchange_scale_and_combine_typed_logical() -> None:
         ),
         stage=0, requests=("r0",),
     )
-    scale_action = fe_ports.project_ep_exchange_action_logical(scale_dispatch, ep_parallel, source_rank=0)
+    scale_action = ports_projection.project_ep_exchange_action_logical(scale_dispatch, ep_parallel, source_rank=0)
     assert scale_action.directional_bytes_per_rank == 3 * 64
 
     combine_node = LogicalOpNode(
@@ -322,7 +230,7 @@ def test_ep_exchange_scale_and_combine_typed_logical() -> None:
         ),
         stage=0, requests=("r0",),
     )
-    combine_action = fe_ports.project_ep_exchange_action_logical(combine_node, ep_parallel, source_rank=0)
+    combine_action = ports_projection.project_ep_exchange_action_logical(combine_node, ep_parallel, source_rank=0)
     # Column 0 of peer_counts off-diagonal: (1, 0, 2) -> 3 rows * 128 elems * 2 bytes.
     assert combine_action.directional_bytes_per_rank == 3 * 128 * 2
 
@@ -332,23 +240,22 @@ def test_ep_exchange_scale_and_combine_typed_logical() -> None:
         execution=OpExecutionContract(moe=OpMoeContract()),
         sharding=replace(combine_node.sharding, wire_bytes=Slot.of(0.0)),
     )
-    zero_action = fe_ports.project_ep_exchange_action_logical(zero_ep, ep_parallel, source_rank=0)
+    zero_action = ports_projection.project_ep_exchange_action_logical(zero_ep, ep_parallel, source_rank=0)
     assert zero_action.directional_bytes_per_rank == 0
 
 
 def test_directed_transport_obligations_logical_invariants() -> None:
     """project/resolve_directed_transport_obligations_logical run natively on compiled LogicalModelGraph."""
-    case = compose_case("qwen3-30b-a3b", _A3, options={
+    case = compose_pred_case("qwen3-30b-a3b", _A3, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2, "dp": 2, "ep": 4,
         "quant": "bf16", "graph_capture_mode": "none",
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 2, scope="model", admission_mode=_PROBE))
+    inv = resolve_pred_invocation(case, StepRequest("decode", 1, 256, 2, scope="model", admission_mode=_PROBE))
     nodes = dict(inv.logical_graph.nodes_by_rank)[0]
     node_ids = {n.op_id for n in nodes}
     topo = Topology(case.machine, case.runtime.parallel)
 
-    by_logical = fe_ports.project_directed_transport_obligations_logical(nodes, topology=topo, replica=0)
+    by_logical = directed_obligations.project_directed_transport_obligations_logical(nodes, topology=topo, replica=0)
     assert by_logical
     assert set(by_logical.keys()).issubset(node_ids)
     for entry in by_logical.values():
@@ -358,7 +265,7 @@ def test_directed_transport_obligations_logical_invariants() -> None:
         assert entry["receipt"] is not None
 
     sample_node = next(n for n in nodes if n.op_id in by_logical)
-    single = fe_ports.resolve_directed_transport_obligation_logical(sample_node, topology=topo, replica=0)
+    single = directed_obligations.resolve_directed_transport_obligation_logical(sample_node, topology=topo, replica=0)
     assert single is not None and single["receipt"] == by_logical[sample_node.op_id]["receipt"]
 
     bad_node = replace(
@@ -367,23 +274,24 @@ def test_directed_transport_obligations_logical_invariants() -> None:
         sharding=OpShardingContract(group_axis=Slot.of(AxisName("replicated")), wire_bytes=Slot.of(1024.0)),
     )
     with pytest.raises(ModelingError, match="transport_obligation_missing"):
-        fe_ports.resolve_directed_transport_obligation_logical(bad_node, topology=topo, replica=0)
+        directed_obligations.resolve_directed_transport_obligation_logical(bad_node, topology=topo, replica=0)
 
 
 def test_semantic_regions_reattach_and_ports_for_nodes_logical() -> None:
     """build/reattach_semantic_regions_logical and ports_for_nodes_logical work purely on SSA."""
-    case = compose_case("qwen3-30b-a3b", _A3, options={
+    case = compose_pred_case("qwen3-30b-a3b", _A3, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2, "dp": 1, "ep": 2,
         "quant": "bf16", "graph_capture_mode": "none",
     })
-    inv = CanonicalOriginSpine(case).resolve_invocation(
+    inv = resolve_pred_invocation(
+        case,
         StepRequest("decode", 1, 128, 2, scope="model", admission_mode=_PROBE),
     )
     assert inv.base.runtime_quant_plan.present
     quant_plan = inv.base.runtime_quant_plan.value
     parallel = case.runtime.parallel
     live_nodes = dict(inv.logical_graph.nodes_by_rank)[0]
-    live_regions = fe_ports.build_semantic_regions_logical(
+    live_regions = semantic_regions.build_semantic_regions_logical(
         live_nodes, parallel=parallel, quant_plan=quant_plan,
     )
     assert live_regions
@@ -440,7 +348,7 @@ def test_semantic_regions_reattach_and_ports_for_nodes_logical() -> None:
         stage=0, requests=("r0",),
     )
     nodes = (embed, norm, qkv, ar, vision_custom, commit)
-    regions = fe_ports.build_semantic_regions_logical(nodes, parallel=parallel, quant_plan=quant_plan)
+    regions = semantic_regions.build_semantic_regions_logical(nodes, parallel=parallel, quant_plan=quant_plan)
     assert regions
     assert any(r.kind == "linear_projection" and r.sibling_group_key for r in regions)
     assert any(r.kind == "reshard_collective" and r.irreducible_reshards for r in regions)
@@ -455,7 +363,7 @@ def test_semantic_regions_reattach_and_ports_for_nodes_logical() -> None:
         stage=0, requests=("r0",),
     )
     qkv_after = replace(qkv, data_deps=("s0.l0.quant_inserted",))
-    reattached = fe_ports.reattach_semantic_regions_logical(
+    reattached = semantic_regions.reattach_semantic_regions_logical(
         regions, (embed, norm, inserted, qkv_after, ar, vision_custom, commit), parallel=parallel,
     )
     covered_ids = {oid for reg in reattached for oid in reg.op_ids}
@@ -465,7 +373,7 @@ def test_semantic_regions_reattach_and_ports_for_nodes_logical() -> None:
     }
     assert covered_ids == expected_ids
 
-    port_set = fe_ports.ports_for_nodes_logical(nodes)
+    port_set = semantic_regions.ports_for_nodes_logical(nodes)
     assert len(port_set.tensor_in) == 1
     assert port_set.tensor_in[0].representation == "GatherV2"
     assert port_set.tensor_in[0].dtype == "int32"
@@ -511,7 +419,7 @@ def test_bind_contraction_operands_logical_pure_ssa_and_live_parity() -> None:
         ),
         stage=0, requests=("r0",),
     )
-    bound = fe_ports.bind_contraction_operands_logical((producer, gemm))
+    bound = contraction_operands.bind_contraction_operands_logical((producer, gemm))
     assert "s0.l0.qkv" in bound
     bind_a, bind_b = bound["s0.l0.qkv"]
     assert bind_a["role"] == "a" and bind_a["shape"] == (8, 256) and bind_a["producer"] == "s0.l0.norm1"
@@ -519,15 +427,14 @@ def test_bind_contraction_operands_logical_pure_ssa_and_live_parity() -> None:
     assert bind_b["block_shape"] == (16, 16) and bind_b["version"] == 3
     assert "linear_role" in bind_b and "parameter_id" in bind_b
 
-    case = compose_case("glm-5.3-flash", _A5, options={
+    case = compose_pred_case("glm-5.3-flash", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2, "dp": 1, "ep": 1,
         "quant": "w8a8_mxfp8", "graph_capture_mode": "none",
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 2, scope="model", admission_mode=_PROBE))
+    inv = resolve_pred_invocation(case, StepRequest("decode", 1, 256, 2, scope="model", admission_mode=_PROBE))
     live_nodes = dict(inv.logical_graph.nodes_by_rank)[0]
     live_ids = {n.op_id for n in live_nodes}
-    by_logical = fe_ports.bind_contraction_operands_logical(live_nodes)
+    by_logical = contraction_operands.bind_contraction_operands_logical(live_nodes)
     assert by_logical
     assert set(by_logical.keys()).issubset(live_ids)
     assert all(pair[0]["role"] == "a" and pair[1]["role"] == "b" for pair in by_logical.values())

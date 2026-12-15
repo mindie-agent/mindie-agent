@@ -206,7 +206,7 @@ def expand_call_logical(
 
 
 HUB_BOUND_OPERATOR_FAMILIES = frozenset({
-    "attention", "mla", "paged_mla", "flash_mla", "compressed_attention", "indexed_attention", "qf", "mla_prolog", "sparse_indexer", "indexer",
+    "attention", "gqa", "mla", "paged_mla", "flash_mla", "compressed_attention", "indexed_attention", "qf", "mla_prolog", "sparse_indexer", "indexer",
     "index_pool", "dcp_logsumexp_attention_update", "attention_merge", "attention_residual", "attn_res_prefix", "activation", "add", "add_rmsnorm",
     "add_rmsnorm_quant", "cache_store", "candidate_blocks", "cast", "conv1d", "copy", "elementwise", "embedding", "engram_apply", "engram_gather",
     "engram_query", "fill", "geglu", "gdn_gating", "hbm_load", "histogram", "indexer_quant_cache", "kv_cache_write", "kv_cast", "kv_compress",

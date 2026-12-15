@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from _support.clean_step import build_clean_spec, compile_clean_step, compose_clean_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import (
     STAGE_E_OFFICIAL_TRACK_PINS,
@@ -21,19 +22,18 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.profiler.reconcile import read_kernel_details
 from mindie_agent.sim.catalog.loading import load_model
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.results import (
     _device_kernel_launches,
     resolve_operator_kernel_binding,
 )
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import _resolve_providers
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.schema.workload import RequestView
-from mindie_agent.sim.stacks.vllm_ascend.adapter import _resolve_provider_packages
-from scripts.dev.audit_stage_e_launch_parity import main
+from mindie_agent.sim.spec import HardwareTarget, RuntimeEnv, SimulationSpec, VerifyRequest
 
 pytestmark = pytest.mark.tier0
 
@@ -44,13 +44,14 @@ _FIXTURES = Path(__file__).resolve().parents[2] / "profiler" / "fixtures"
 
 
 def _plan(model, sku, *, stack_pin=None, evaluate=False, request=None, **options):
-    case = compose_case(model, sku, options={"layers": 1, "quant": "bf16", **options})
+    opts = {"admission_mode": _PROBE, "layers": 1, "quant": "bf16", **options}
     if stack_pin is not None:
-        case = replace(case, runtime=replace(case.runtime, stack_version=stack_pin.value))
-    spine = CanonicalOriginSpine(case)
-    request = request or StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+        opts["stack_version"] = stack_pin.value
+    case = compose_clean_case(model, sku, options=opts)
+    proposals = opts.get("mtp_proposal_tokens", 0)
+    tokens = 1 + int(proposals) if isinstance(proposals, int) and proposals > 0 else 1
+    request = request or StepRequest("decode", tokens, 4096, 1, scope="model", admission_mode=_PROBE)
+    spine, _, _, plan = compile_clean_step(case, request)
     plan.validate_executable_abis()
     if evaluate:
         assert spine.evaluate(plan, request.scope).summary.step_span_ns > 0
@@ -147,7 +148,7 @@ def test_kimi_packed_sparse_mla_keeps_its_caller(sku, dcp, cache_dtype, quant):
                  quant=quant, kv_cache_dtype=cache_dtype, indexer_kv_dtype=cache_dtype, stack_pin=pin, evaluate=True)
     for rank, kernels in plan.kernels_by_rank:
         launches = _device_kernel_launches(plan, rank)
-        attention, = (kernel for kernel in kernels if kernel.occurrence_key[-1].endswith(".latent_attention_batch"))
+        attention, = (kernel for kernel in kernels if kernel.occurrence_key[-1].endswith(".attn"))
         assert attention.abi_binding.device_kernel_expansion == ("KvQuantSparseFlashAttentionVllm",)
         assert attention.abi_binding.aclnn_symbol == symbols.KvQuantSparseFlashAttentionVllm
         if dcp > 1:
@@ -174,25 +175,23 @@ def test_kimi_pcp2_float_sparse_mla_publishes_output_only():
     launches = _device_kernel_launches(plan, 0)
     assert {"LayerNormV3", "RealDiv", "GatherV2"} <= set(launches)
     for _, kernels in plan.kernels_by_rank:
-        attention, = (kernel for kernel in kernels if kernel.occurrence_key[-1].endswith(".latent_attention_batch"))
+        attention, = (kernel for kernel in kernels if kernel.occurrence_key[-1].endswith(".attn"))
         assert attention.abi_binding.device_kernel_expansion == ("SparseFlashAttentionVllm",)
         assert tuple(port.port_name for port in attention.output_ports) == ("output",)
 
 
 @pytest.mark.parametrize(("enabled", "launch"), [(False, "RecurrentKda"), (True, "_kda_recoverssm_verify_kernel")])
 def test_kimi_recover_ssm_launch_follows_typed_switch(enabled, launch):
-    case = compose_case("kimi-k3.1", _A3, options={
-        "layers": 1, "quant": "bf16", "spec_method": "ngram", "mtp_proposal_tokens": 2, "recover_ssm": not enabled,
+    spec = build_clean_spec("kimi-k3.1", _A3, options={
+        "admission_mode": _PROBE, "layers": 1, "quant": "bf16", "spec_method": "dspark", "mtp_proposal_tokens": 2,
     })
-    runtime = replace(case.runtime, recover_ssm=enabled)
-    spine = CanonicalOriginSpine(replace(case, runtime=runtime))
-    view = RequestView("req", 3, 256, True, "decode", state_slot=Slot.of(1),
-                       draft_proposal_tokens=2, draft_advanced_tokens=2)
-    request = StepRequest("decode", 1, 256, 1, scope="model", requests=(view,), admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spec = replace(spec, speculation=replace(spec.speculation, recover_ssm=enabled))
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, VerifyRequest(bs=1, ctx=256, proposal_tokens=2)))
+    plan = compiled.physical_plan
+    suffix = ".recover_ssm" if enabled else ".recurrent_scan0"
     recurrent, = (kernel for kernel in plan.kernels_by_rank[0][1]
-                  if kernel.occurrence_key[-1].endswith(".recurrent_scan0"))
+                  if kernel.occurrence_key[-1].endswith(suffix))
     assert recurrent.abi_binding.device_kernel_expansion == (launch,)
     assert recurrent.spec.kind == "recurrent"
     assert recurrent.spec.recover_ssm.present is enabled
@@ -200,12 +199,26 @@ def test_kimi_recover_ssm_launch_follows_typed_switch(enabled, launch):
 
 @pytest.mark.parametrize("pin", STAGE_E_OFFICIAL_TRACK_PINS)
 def test_explicit_stack_pins_keep_provider_default(pin):
-    options = {"stack_revision": pin.value}
-    assert _resolve_provider_packages(options, track="shipping", modeled_megamoe=True).installed_providers == (
-        "cann_ops_transformer",
+    default_scenario = resolve_scenario(
+        SimulationSpec(
+            model="qwen3-8b",
+            hardware=HardwareTarget(sku=_A5, num_devices=1),
+            env=RuntimeEnv(stack="vllm-ascend", stack_pin=pin.value),
+            admission_tier="structural_probe",
+        ),
+        enforce_production_admission=False,
     )
-    explicit = {**options, "installed_providers": [], "installed_providers_declared": True}
-    assert not _resolve_provider_packages(explicit, track="shipping", modeled_megamoe=True).installed_providers
+    assert "cann_ops_transformer" in _resolve_providers(default_scenario).installed_providers
+    explicit_scenario = resolve_scenario(
+        SimulationSpec(
+            model="qwen3-8b",
+            hardware=HardwareTarget(sku=_A5, num_devices=1),
+            env=RuntimeEnv(stack="vllm-ascend", stack_pin=pin.value, installed_providers=frozenset()),
+            admission_tier="structural_probe",
+        ),
+        enforce_production_admission=False,
+    )
+    assert not _resolve_providers(explicit_scenario).installed_providers
 
 
 def test_deepseek_v41_classic_mtp_is_forbidden():
@@ -236,6 +249,8 @@ def test_audit_milestone_fails_closed_on_incomplete_negative_suite(tmp_path, cap
         "step": {"phase": "decode", "context": 4096, "scope": "model"},
         "expected_error": "speculative_contract_method_archetype_mismatch:mtp!=dspark",
     }]}), encoding="utf-8")
+    from scripts.dev.audit_stage_e_launch_parity import main
+
     assert main([str(manifest), "--require-milestone"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["negative_probes"] == 1

@@ -33,11 +33,13 @@ from mindie_agent.sim.modeling.opportunity_engine import (
     validate_replay_pair,
 )
 from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compare_modeling, compose_case
-from mindie_agent.sim.public.values import DeclarationValue
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    compile_modeling_step,
+)
 
 pytestmark = pytest.mark.tier0
 _MODE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -51,21 +53,41 @@ def _case(
     mc2: int = 0, moe_comm: str = "dynamic", capture: str = "full",
     shared_stream: bool = False, shared_dp: bool = False, concurrency: int | None = None,
     quant: str = "w8a8_mxfp8",
-) -> Case:
-    options: dict[str, DeclarationValue] = {
-        "admission_mode": _MODE, "layers": 1, "tp": tp, "dp": dp, "ep": ep, "sp": sp,
-        "quant": quant, "concurrency": dp * batch if concurrency is None else concurrency,
-        "prompt_tokens": context, "output_tokens": 128, "runtime_stack": "vllm_ascend",
-        "moe_comm_mode": moe_comm, "installed_providers": ["cann_ops_transformer"],
-        "enable_fused_mc2": mc2, "multistream_overlap_shared_expert": shared_stream,
-        "enable_shared_expert_dp": shared_dp, "graph_capture_mode": capture,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    }
-    return compose_case(_MODEL, _A5, options=options)
+) -> SimulationSpec:
+    return build_modeling_spec(
+        _MODEL,
+        _A5,
+        layers=1,
+        tp=tp,
+        dp=dp,
+        ep=ep,
+        sp=sp,
+        quant=quant,
+        concurrency=dp * batch if concurrency is None else concurrency,
+        prompt_tokens=context,
+        output_tokens=128,
+        moe_comm_mode=moe_comm,
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=mc2,
+        multistream_shared_expert=shared_stream,
+        shared_expert_dp=shared_dp,
+        capture=capture,
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=_MODE,
+    )
 
 
-def _req(sequences: int | tuple[int, ...], *, context: int = 4096) -> StepRequest:
-    return StepRequest("decode", tokens=1, sequences=sequences, context=context, scope="model", admission_mode=_MODE)
+def _req(sequences: int | tuple[int, ...], *, context: int = 4096) -> DecodeRequest:
+    if isinstance(sequences, int):
+        return DecodeRequest(bs=sequences, ctx=context)
+    if len(set(sequences)) == 1:
+        return DecodeRequest(bs=sequences[0], ctx=context)
+    views = tuple(
+        RequestView.create(f"r{replica}_dec_{idx}", 1, context, True, "decode")
+        for replica, count in enumerate(sequences)
+        for idx in range(count)
+    )
+    return DecodeRequest(bs=len(views), ctx=context, request_views=views)
 
 
 @lru_cache(maxsize=24)
@@ -75,9 +97,9 @@ def _compile(
     shared_dp: bool = False, sequences: tuple[int, ...] = (1, 1), concurrency: int | None = None,
     quant: str = "w8a8_mxfp8",
 ) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-    case = _case(batch, tp, dp, ep, sp, context, mc2, moe_comm, capture, shared_stream, shared_dp, concurrency, quant)
-    _, _, graph, plan = compile_origin_step(case, _req(sequences, context=context))
-    return graph, plan
+    spec = _case(batch, tp, dp, ep, sp, context, mc2, moe_comm, capture, shared_stream, shared_dp, concurrency, quant)
+    compiled = compile_modeling_step(spec, _req(sequences, context=context))
+    return compiled.logical_graph, compiled.physical_plan
 
 
 @lru_cache(maxsize=16)
@@ -268,9 +290,9 @@ def test_cross_topology_strictly_rejects_unequal_requests_seqlen_and_chips() -> 
             validate_replay_pair(base_replay, p_bad, lg_bad)
         with pytest.raises(ModelingError):
             validate_comparable(p_base, p_bad)
-    # Public SDK compare_modeling rejects unequal chip allocation (4 dies vs 2 dies).
+    # Clean-sheet comparison rejects unequal chip allocation (4 dies vs 2 dies).
     with pytest.raises(ModelingError, match="changed_workload_or_stack"):
-        compare_modeling(
+        compare_modeling_specs(
             _case(1), _req((1, 1)), alternatives=(("four_chip", _case(1, tp=2, dp=2, ep=2, sp=True)),),
             target_reduction_pct=10, local_fusion=False,
         )
@@ -278,8 +300,12 @@ def test_cross_topology_strictly_rejects_unequal_requests_seqlen_and_chips() -> 
 
 def test_iso_chip_iso_global_request_cross_topology_comparison_allowed() -> None:
     """TP1 DP2 EP2 (seqs=(1,1)) vs TP2 DP1 EP2 SP (seqs=(2,)) conserves 2 chips and 2x4096 requests."""
-    dp2 = _replay(1)
-    tp2 = _replay(2, tp=2, dp=1, ep=2, sp=True, sequences=(2,))
+    shared_views = tuple(RequestView.create(f"dec_{idx}", 1, 4096, True, "decode") for idx in range(2))
+    req = DecodeRequest(bs=2, ctx=4096, request_views=shared_views)
+    c_dp2 = compile_modeling_step(_case(1), req)
+    c_tp2 = compile_modeling_step(_case(2, tp=2, dp=1, ep=2, sp=True), req)
+    dp2 = ModelingReplay(c_dp2.physical_plan, c_dp2.logical_graph, "model")
+    tp2 = ModelingReplay(c_tp2.physical_plan, c_tp2.logical_graph, "model")
     assert dp2.plan.execution_envelope.value.placement_physics.die_count == 2
     assert tp2.plan.execution_envelope.value.placement_physics.die_count == 2
     assert dp2.plan.hardware_env == tp2.plan.hardware_env
@@ -288,8 +314,10 @@ def test_iso_chip_iso_global_request_cross_topology_comparison_allowed() -> None
     comp = compare_plans(dp2, (("tp2_dp1_ep2_sp", tp2),), target_reduction_pct=10, local_fusion=False)
     trial, = comp.trials
     assert trial.decision.net_gain_ns.value == comp.baseline.span_ns - trial.step.span_ns
-    sdk_comp = compare_modeling(
-        _case(1), _req((1, 1)), alternatives=(("tp2_dp1_ep2_sp", _case(2, tp=2, dp=1, ep=2, sp=True)),),
+    sdk_comp = compare_modeling_specs(
+        _case(1),
+        req,
+        alternatives=(("tp2_dp1_ep2_sp", _case(2, tp=2, dp=1, ep=2, sp=True)),),
         target_reduction_pct=10, local_fusion=False,
     )
     assert sdk_comp.trials[0].step.span_ns == trial.step.span_ns

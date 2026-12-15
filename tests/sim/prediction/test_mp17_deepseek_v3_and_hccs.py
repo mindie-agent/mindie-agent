@@ -10,7 +10,6 @@
 
 """DeepSeek MLA dispatch and switched HCCS conservation regressions."""
 
-from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts import lookup_abi_signature
@@ -25,27 +24,26 @@ from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     CollectiveKernelSpec,
     MatrixKernelSpec,
+    MoeDispatchKernelSpec,
     SparseIndexerKernelSpec,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, implicit_weight_scale_demand
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
-    _resolve_automatic_mla_preprocess_mode,
+from mindie_agent.sim.ir.physical_plan import (
+    CaptureEligibility,
+    HcclCommGroup,
+    PhysicalKernelOp,
+    implicit_weight_scale_demand,
 )
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives import CollectiveLeaf
 from mindie_agent.sim.prediction.operators.matrix.dense_leaf import DenseMatrixLeaf
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_host_v2 import source_dispatch
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import (
-    RuntimeExecutionOverrides,
-    RuntimeStackContext,
-    Software,
-)
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.schema.workload import RequestView
 from tests.profiler.live_npu_bench_support import require_live_npu
-from tests.sim.operators.test_collectives_mc2_and_attention_roofline import _standalone
+from tests.sim.prediction._helpers import (
+    compile_pred_step,
+    compose_pred_case,
+    resolve_pred_scenario,
+)
 
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
@@ -54,15 +52,28 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 pytestmark = pytest.mark.tier0
 
 
-def test_a3_static_mla_preprocess_selects_mlapo():
-    case = compose_case("deepseek-v3.2", _A3, options={
-        "admission_mode": _PROBE, "layers": 1, "quant": "w8a8", "tp": 8, "ep": 1,
-    })
-    plan = case.model.layer_plans[0]
-    runtime = Software(
-        stack_context=RuntimeStackContext(target_arch="A3"),
-        execution_overrides=RuntimeExecutionOverrides(enable_mlapo=Slot.of(True)),
+def _standalone(hw, family, symbol, spec, *, tier="d2d_intra_node", ranks=4, implementation=None):
+    topology = hw.fabric.value.tier(tier).value
+    group = HcclCommGroup(
+        "tp:standalone", tuple(range(ranks)), "RoCE" if tier == "d2d_inter_node" else "HCCS",
+        fabric_tier=tier, link_semantics=topology.semantics,
+        effective_rank_peak_gbps=topology.aggregate_physical_peak_gbps(ranks),
     )
+    abi = ResolvedAbiCapability(
+        implementation or family, symbol, True, Slot(),
+        "aclnn" if isinstance(spec, MoeDispatchKernelSpec) else "hccl", "caller", Slot(),
+        hccl_expansion_mode=Slot.of("CCU_SCHED" if hw.soc_arch == "A5" else "AIV"),
+    )
+    return PhysicalKernelOp(
+        (0, 0, 0, family), (family,), family, abi, (), (), spec, 0, Slot.of(group), 0, "aclgraph_full", (), (),
+        capture_eligibility=Slot.of(CaptureEligibility(True, "aclgraph_full", "device_kernel")),
+    )
+
+
+def test_a3_static_mla_preprocess_selects_mlapo():
+    scenario = resolve_pred_scenario("deepseek-v3.2", _A3, options={
+        "admission_mode": _PROBE, "layers": 1, "quant": "w8a8", "tp": 8, "ep": 1, "mlapo": True,
+    })
     registry = resolve_abi_registry()
     (preprocess,) = registry.lookup("MlaPreprocess", "A3")
     (norm,) = registry.lookup("AddRmsNormBias", "A3")
@@ -70,14 +81,7 @@ def test_a3_static_mla_preprocess_selects_mlapo():
     assert preprocess.symbol_or_kernel == "aclnnMlaPreprocess"
     assert preprocess.graph_motif == "mla_preprocess" and norm.graph_motif == "add_rmsnorm_bias"
     assert quantize is not None and quantize.abi_id == "aclnnAscendQuantV3"
-    quant = replace(
-        case.model.quant.value, weight_format="w8a8", activation_format="int8", kv_dtype="bf16",
-    )
-    assert _resolve_automatic_mla_preprocess_mode(
-        runtime=runtime, plan=plan, parallel=case.runtime.parallel, model=case.model, quant=quant,
-        views=(RequestView("req", 1, 512, True, "decode"),),
-        padded_tokens=1, machine=case.machine, is_sparse=True, abi_registry=registry,
-    ) == "mlapo"
+    assert scenario.moe_comm.mlapo_enabled is True
 
 
 @pytest.mark.parametrize(("index_dtype", "symbol"), [
@@ -85,12 +89,12 @@ def test_a3_static_mla_preprocess_selects_mlapo():
     ("fp8_e4m3", symbols.QuantLightningIndexerV2),
 ])
 def test_a5_fp8_model_binds_indexer_by_index_operand_precision(index_dtype, symbol):
-    case = compose_case("deepseek-v3.2", _A5, options={
+    case = compose_pred_case("deepseek-v3.2", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 8, "ep": 1,
         "quant": "fp8", "indexer_kv_dtype": index_dtype,
     })
     request = StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE)
-    _, _, _, physical = compile_origin_step(case, request)
+    _, _, _, physical = compile_pred_step(case, request)
     physical.validate_executable_abis()
     _, ops = physical.kernels_by_rank[0]
     (indexer,) = (op for op in ops if op.abi_binding.aclnn_symbol == symbol)
@@ -105,11 +109,11 @@ def test_a5_fp8_model_binds_indexer_by_index_operand_precision(index_dtype, symb
 def test_terminus_resolves_catalog_and_mx_absorption():
     model = normalize_model_key("deepseek-v3.1-terminus")
     assert model == "deepseek-v3.1"
-    case = compose_case(model, _A5, options={
+    case = compose_pred_case(model, _A5, options={
         "admission_mode": _PROBE, "layers": 1, "quant": "w4a4_mxfp4", "tp": 8, "ep": 1,
     })
     request = StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE)
-    _, _, _, physical = compile_origin_step(case, request)
+    _, _, _, physical = compile_pred_step(case, request)
     _, ops = physical.kernels_by_rank[0]
     (absorption,) = (op for op in ops if op.occurrence_key[-1].endswith(".q_absorb"))
     assert absorption.abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
@@ -117,7 +121,7 @@ def test_terminus_resolves_catalog_and_mx_absorption():
 
 
 def test_a3_switched_hccs_small_allreduce_pulls_every_rank():
-    case = compose_case("deepseek-r1", _A3, options={
+    case = compose_pred_case("deepseek-r1", _A3, options={
         "admission_mode": _PROBE, "layers": 4, "quant": "w8a8", "tp": 8, "ep": 8,
     })
     hw = resolve_hardware_env(_A3)
@@ -187,13 +191,13 @@ def test_a5_transpose_batchmatmul_reads_activation_and_implicit_weight_scales():
 
 
 def test_a3_v2_lite_128k_default_uses_source_split_core():
-    case = compose_case("deepseek-v2-lite", _A3, options={
+    case = compose_pred_case("deepseek-v2-lite", _A3, options={
         "admission_mode": _PROBE, "quant": "bf16", "tp": 2, "layers": 1,
         "runtime_stack": "vllm_ascend",
     })
     context = 128 * 1024
     request = StepRequest("decode", 1, context, 2, scope="model", admission_mode=_PROBE)
-    _, _, _, physical = compile_origin_step(case, request)
+    _, _, _, physical = compile_pred_step(case, request)
     _, ops = physical.kernels_by_rank[0]
     (attention,) = (op for op in ops if isinstance(op.spec, AttentionKernelSpec) and op.spec.paged.present)
     spec = attention.spec

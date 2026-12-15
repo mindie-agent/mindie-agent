@@ -24,8 +24,10 @@ from mindie_agent.core.platform import LocalRamCheckResult, PlatformKind
 from mindie_agent.integrations.profiler_adapter import load_env_fingerprint
 from mindie_agent.offload.executor import RemoteExecResult
 from mindie_agent.offload.router import LocalProbeSnapshot
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.model_catalog import load_model
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.spec import HardwareTarget, OptimizationSpec, SimulationSpec, WorkloadSpec
 from mindie_agent.workflows import calibrate_stack, cli, model_advisor, model_ceiling
 from mindie_agent.workflows.api import (
     CampaignState,
@@ -156,9 +158,18 @@ def test_s5_03_mxfp8_weight_alias_and_kv_are_independent():
     with pytest.raises(model_advisor.AdvisorUsageError, match="W4A8C8"):
         model_advisor._map_quant_for_sim({}, "auto", "W4A8C8")
     assert model_advisor._map_kv_dtype_for_sim("int8") == "int8"
-    case = compose_case("qwen3-32b", "a5", quant=quant, kv_cache_dtype="int8", prompt_tokens=8, output_tokens=2)
-    assert case["model"]["quant"]["weight_format"] == "fp8_e4m3"
-    assert case["model"]["quant"]["kv_dtype"] == "int8"
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+        opt=OptimizationSpec(quant=quant, kv_cache_dtype="int8"),
+        workload=WorkloadSpec(prompt_tokens=8, output_tokens=2),
+        admission_tier="structural_probe",
+    )
+    case, *_ = bridge_scenario_to_contracts(resolve_scenario(spec))
+    assert case.model.quant.present
+    assert case.model.quant.value.weight_format == "mxfp8"
+    assert case.model.quant.value.activation_format == "fp8_e4m3"
+    assert case.model.quant.value.kv_dtype == "int8"
 
 
 def test_s5_04_preserves_both_a3_topologies_and_pcie_sku():

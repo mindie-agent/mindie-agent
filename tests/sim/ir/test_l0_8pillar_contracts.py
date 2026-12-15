@@ -136,7 +136,6 @@ from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.primitive_program import invocation_dispatch_ms
 from mindie_agent.sim.primitives.loader import CalibratedDispatchEnvelope, load_primitives
 from mindie_agent.sim.primitives.schema import execution_band_mode
-from mindie_agent.sim.public.calibration_bundle import load_calibration_bundle
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
@@ -348,9 +347,7 @@ def test_calibration_custody_checks_seal_and_environment(tmp_path):
     receipt = verify_calibration_bundle(bundle)
     assert receipt.bundle_sha256 == doc["bundle_sha256"] and receipt.fabric_profile_path == member
     assert receipt.verified_members[0].role == "fabric_profile"
-    applied = load_calibration_bundle(bundle)
-    assert applied["bundle_sha256"] == receipt.bundle_sha256
-    assert applied["fabric_profile"] == fabric
+    assert json.loads(receipt.fabric_profile_path.read_text(encoding="utf-8")) == fabric
     member.write_bytes(b"changed")
     with pytest.raises(ValueError, match="member_sha256_mismatch"):
         verify_calibration_bundle(bundle)
@@ -369,24 +366,28 @@ def test_calibration_custody_checks_seal_and_environment(tmp_path):
     assert verify_calibration_bundle(bundle).driver_version == "26.1.1"
 
 
-def test_inline_calibration_is_diagnostic_without_verified_members(tmp_path):
+def test_inline_calibration_requires_sealed_bundle_digest(tmp_path):
     document = {
-        "schema": "mindie-calibration-bundle/1", "target_stack": {"sku": "Ascend910_9382"},
+        "schema_version": "mindie-calibration-bundle/2",
+        "env_fingerprint_id": "probe",
+        "target_stack": {
+            "sku": "Ascend910_9382",
+            "soc_arch": "A3",
+            "driver_version": "26.2.rc1",
+            "cann_version": "26.2.rc1",
+        },
         "fabric_profile": {"status": "calibrated", "usable_for_link_override": True},
+        "artifacts": [],
     }
-    unsealed = load_calibration_bundle(document, target_sku="Ascend910_9382")
-    assert unsealed["provenance"] == "user-calibration-diagnostic"
-    assert unsealed["fabric_profile"] is None and unsealed["bundle_sha256"] is None
-    assert unsealed["raw_bundle"]["fabric_profile"] == document["fabric_profile"]
-    assert unsealed["warnings"] == ["fabric_fit_diagnostic_only"]
     path = tmp_path / "bundle.json"
-    document["artifacts"] = []
     path.write_text(json.dumps(document), encoding="utf-8")
-    with pytest.raises(ModelingError, match="calibration_bundle_sha256_required"):
-        load_calibration_bundle(path)
+    with pytest.raises(ValueError, match="bundle_sha256"):
+        verify_calibration_bundle(path)
     document["bundle_sha256"] = canonical_bundle_sha256(document)
     path.write_text(json.dumps(document), encoding="utf-8")
-    assert load_calibration_bundle(path)["fabric_profile"] is None
+    verified = verify_calibration_bundle(path)
+    assert verified.bundle_sha256 == document["bundle_sha256"]
+    assert verified.fabric_profile_path is None
 
 
 def test_flattened_ir_contracts_have_zero_concrete_subclassing():

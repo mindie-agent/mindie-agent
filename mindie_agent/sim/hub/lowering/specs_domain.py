@@ -32,9 +32,9 @@ from mindie_agent.sim.ir import op_contracts as _oc
 from mindie_agent.sim.ir import op_extended_contracts as _oe
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.mc2.leaf import Mc2ProtocolDeclaration, native_peer_bytes
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.operators import operator_choice
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from . import types as _t
 from .specs_matrix_attn import make_routing_contract

@@ -31,14 +31,14 @@ SIM = "mindie_agent.sim"
 SIM_PATH = Path("mindie_agent/sim")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAYER_PATHS = (
-    ("ir/", "schema/"),
+    ("ir/", "schema/", "spec/"),
     (
         "catalog/", "backends/", "primitives/", "coverage/", "model_catalog.py",
         "hardware_derivation.py", "custom_hardware.py", "feature_mechanisms.py", "workload/",
     ),
     (
         "hub/__init__.py", "hub/hardware_env.py", "hub/abi_resolver.py", "hub/abi/",
-        "hub/quant_resolver.py", "hub/feature_resolver.py", "stacks/", "compose/",
+        "hub/quant_resolver.py", "hub/feature_resolver.py", "resolve/",
     ),
     (
         "prediction/operators/", "prediction/runtime/", "prediction/engine_periodic/",
@@ -52,25 +52,29 @@ LAYER_PATHS = (
         "hub/spine.py", "hub/lowering/", "hub/graph_rewrite.py",
         "hub/evaluator.py", "hub/roofline.py", "hub/leaf_registry.py", "prediction/",
     ),
-    ("modeling/", "sweep/", "solve.py"),
+    ("modeling/", "sweep/", "solve.py", "frontend/"),
     (
-        "export/", "structure/", "structure_values/", "structure_contracts.py",
+        "export/", "explain/", "structure/", "structure_values/", "structure_contracts.py",
         "structure_implementations.py", "structure_subgraphs.py", "observations/",
         "onboarding/", "calibration/", "reconciliation/", "reporting.py", "cohort_accuracy.py",
     ),
     (
-        "public/", "cli/", "api.py", "__init__.py", "__main__.py", "study.py",
+        "agent/", "cli/", "api.py", "__init__.py", "__main__.py", "study.py",
         "sku_comparison.py", "runtime_advisor.py", "dfx_trace.py", "subgraph_math.py",
         "structure/__init__.py",
     ),
 )
 PROJECTIONS = {
     f"{SIM}.{name}" for name in (
-        "export", "structure", "structure_values", "structure_contracts",
+        "export", "explain", "structure", "structure_values", "structure_contracts",
         "structure_implementations", "structure_subgraphs", "reporting",
     )
 }
-SURFACES = {f"{SIM}.public", f"{SIM}.cli", f"{SIM}.structure"}
+SURFACES = {f"{SIM}.agent", f"{SIM}.cli", f"{SIM}.structure"}
+FRONTEND_WALL_SOURCES = tuple(f"{SIM}.{name}" for name in (
+    "ir", "schema", "catalog", "resolve", "hub", "prediction", "modeling", "observations",
+))
+FRONTEND_WALL_TARGETS = (f"{SIM}.frontend", f"{SIM}.prediction.frontend")
 LOADER = f"{SIM}.primitives.loader"
 SINGLETON_NAMES = {
     "default_abi_registry", "_table_band_p50", "resolve_gather_cold_bw", "resolve_dispatch_envelope",
@@ -87,6 +91,7 @@ RULE_NAMES = {
     "D8": "CALIBRATION_FIREWALL_VIOLATION",
     "D9": "SINGLE_ABI_BINDING_OWNER",
     "A1": "ABI_DATA_PURITY",
+    "DAG-FE-WALL": "BACKEND_FRONTEND_IMPORT_FORBIDDEN",
     "SIM-PURITY-01": "OBLIGATION_DERIVER_FRONTEND_IMPORT",
 }
 
@@ -381,9 +386,9 @@ def extract(
         match node:
             case ast.Import() | ast.ImportFrom():
                 lazy, checking = contexts(node, parents, aliases)
-                kind = "lazy_import" if lazy else "import"
+                edge_kind = "lazy_import" if lazy else "import"
                 edges.update(
-                    Edge(module, node.lineno, target, kind, checking, member)
+                    Edge(module, node.lineno, target, edge_kind, checking, member)
                     for target, member in import_targets(node, package, modules)
                 )
             case ast.Call(func=func) if scan_singletons or last_identifier(func) in importer_names:
@@ -602,7 +607,7 @@ def tarjan(graph: dict[str, set[str]]) -> list[tuple[str, ...]]:
             elif target in active:
                 low[node] = min(low[node], index[target])
         if low[node] == index[node]:
-            component = []
+            component: list[str] = []
             while not component or component[-1] != node:
                 component.append(stack.pop())
                 active.remove(component[-1])
@@ -628,6 +633,10 @@ def forbidden_rules(edge: Edge, layers: dict[str, int]) -> list[str]:
     )
     firewall |= within(edge.src, f"{SIM}.schema") and within(target, PROFILER)
     rules = ["D8"] if firewall else []
+    if any(within(edge.src, src_pkg) for src_pkg in FRONTEND_WALL_SOURCES) and any(
+        within(target, dst_pkg) for dst_pkg in FRONTEND_WALL_TARGETS
+    ):
+        rules.append("DAG-FE-WALL")
     if within(edge.src, f"{SIM}.ir") and within(target, f"{SIM}.schema"):
         rules.append("D1_IR_SCHEMA_VIOLATION")
     elif impure_ir or (src is not None and dst is not None and src < dst):
@@ -641,9 +650,11 @@ def special_rules(edge: Edge, src: int, dst: int) -> list[str]:
     rules = []
     if src == 3 and dst != 0 and dst != 3:
         rules.append("D2")
-    if (src, dst) == (4, 5) or ((src, dst) == (5, 4) and not (
-        edge.dst == f"{SIM}.hub.spine" and edge.member in {"CanonicalOriginSpine", "StepEvaluator"}
-    )):
+    if (src, dst) == (4, 5) or (
+        (src, dst) == (5, 4)
+        and not within(edge.src, f"{SIM}.frontend")
+        and not (edge.dst == f"{SIM}.hub.spine" and edge.member in {"CanonicalOriginSpine", "StepEvaluator"})
+    ):
         rules.append("D3")
     if src in {0, 4} and any(within(edge.dst, package) for package in PROJECTIONS | SURFACES):
         rules.append("D4")
@@ -679,7 +690,7 @@ def obligation_deriver_imports(root: Path) -> Iterator[Edge]:
     """Follow local imports reachable from the source-obligation owner."""
     owner = f"{SIM}.catalog.obligation_deriver"
     banned = tuple(f"{SIM}.{part}" for part in (
-        "prediction", "hub", "modeling", "public", "export", "cli",
+        "prediction", "hub", "modeling", "frontend", "explain", "agent", "export", "cli",
     ))
     modules = {module_name(path, root): path for path in (root / "mindie_agent").rglob("*.py")}
     if owner not in modules:
@@ -690,7 +701,7 @@ def obligation_deriver_imports(root: Path) -> Iterator[Edge]:
     while pending:
         source = pending.pop()
         path = modules[source]
-        edges, _ = extract(ast.parse(path.read_bytes(), filename=str(path)), source, path, modules.keys())
+        edges, _ = extract(ast.parse(path.read_bytes(), filename=str(path)), source, path, set(modules.keys()))
         for edge in sorted(edges):
             target = f"{edge.dst}.{edge.member}" if edge.member else edge.dst
             if any(within(target, package) for package in banned):
@@ -743,8 +754,9 @@ def audit(root: Path, phase: Literal["hub", "all"], strict_leaf_purity: bool = F
     }
     all_edges = edges | implicit_pkg_edges | profiler_edges(root, module_names, errors)
 
-    graph = {module: set() for module, layer in layers.items() if phase == "all" or layer != 3}
-    forbidden, deferred = [], []
+    graph: dict[str, set[str]] = {module: set() for module, layer in layers.items() if phase == "all" or layer != 3}
+    forbidden: list[dict[str, str | int | bool]] = []
+    deferred: list[dict[str, str | int | bool]] = []
     for edge in sorted(all_edges):
         if edge.src in graph and edge.dst in graph:
             graph[edge.src].add(edge.dst)
@@ -756,7 +768,8 @@ def audit(root: Path, phase: Literal["hub", "all"], strict_leaf_purity: bool = F
             else:
                 forbidden.append(finding(edge, rule))
     singleton_findings = [finding(edge, "D6") for edge in sorted(singletons)]
-    d7_violations, deferred_d7_probes = [], []
+    d7_violations: list[dict[str, str | int | bool]] = []
+    deferred_d7_probes: list[dict[str, str | int | bool]] = []
     for edge in sorted(probes):
         enforced = strict_leaf_purity or _leaf_family_of(edge.src) in REFACTORED_LEAF_FAMILIES
         (d7_violations if enforced else deferred_d7_probes).append(finding(edge, "D7"))
@@ -804,19 +817,24 @@ def self_test() -> None:
         "__init__.py": '_LAZY = {"wire": (".export.wire", "encode")}\n',
         "ir/receipt.py": (
             'import importlib as il\nfrom typing import TYPE_CHECKING\n'
-            'if TYPE_CHECKING:\n    from ..stacks import policy\n'
+            'if TYPE_CHECKING:\n    from ..resolve import policy\n'
             'il.import_module("mindie_agent.sim.export.wire")\n'
         ),
         "ir/clean.py": "from dataclasses import dataclass\n",
         "catalog/data.py": "VALUE = 1\n",
-        "stacks/policy.py": "VALUE = 1\n",
+        "resolve/policy.py": "VALUE = 1\n",
         "hub/__init__.py": "from mindie_agent.sim.hub.spine import run\n",
         "hub/hardware_env.py": "VALUE = 1\n",
         "hub/spine.py": 'from mindie_agent.sim.prediction import implementation_registry\n'
         'def run():\n    from ..export import wire\n',
-        "stacks/registry.py": (
+        "resolve/registry.py": (
             'HANDLERS = {"x": "mindie_agent.sim.hub.spine"}\n'
             'def load():\n    return __import__("mindie_agent.sim.export.wire")\n'
+        ),
+        "frontend/builder.py": "from mindie_agent.sim.hub import spine\n",
+        "prediction/bad_fe_import.py": (
+            "from mindie_agent.sim.frontend import builder\n"
+            "from mindie_agent.sim.prediction.frontend import legacy_ports\n"
         ),
         "prediction/implementation_registry.py": 'REGISTRY = {"m": "mindie_agent.sim.ir.clean"}\n',
         "primitives/loader.py": "def lookup(): ...\n",
@@ -827,7 +845,7 @@ def self_test() -> None:
             "from typing import TYPE_CHECKING as CHECK\n"
             "from mindie_agent.sim.primitives import loader as tables\n"
             "from . import peer\n"
-            "if CHECK:\n    from mindie_agent.sim.stacks import policy\n"
+            "if CHECK:\n    from mindie_agent.sim.resolve import policy\n"
             "def run():\n    from mindie_agent.sim.catalog import data\n"
             "    from mindie_agent.sim.hub import spine\n"
             "    default_abi_registry()\n    tables.lookup()\n"
@@ -871,9 +889,14 @@ def self_test() -> None:
         hub_forbidden = {(item["src"], item["dst"], item["kind"], item["rule"]) for item in hub["forbidden_edges"]}
         assert {
             (f"{SIM}.hub", f"{SIM}.hub.spine", "import", "D1"),
-            (f"{SIM}.stacks.registry", f"{SIM}.hub.spine", "module_table", "D1"),
-            (f"{SIM}.stacks.registry", f"{SIM}.export.wire", "import_module", "D1"),
+            (f"{SIM}.resolve.registry", f"{SIM}.hub.spine", "module_table", "D1"),
+            (f"{SIM}.resolve.registry", f"{SIM}.export.wire", "import_module", "D1"),
+            (f"{SIM}.prediction.bad_fe_import", f"{SIM}.frontend.builder", "import", "DAG-FE-WALL"),
+            (f"{SIM}.prediction.bad_fe_import", f"{SIM}.prediction.frontend", "import", "DAG-FE-WALL"),
         } <= hub_forbidden
+        assert not any(
+            item["src"] == f"{SIM}.frontend.builder" for item in all_layers["forbidden_edges"]
+        )
         assert not any(
             item["src"] == f"{SIM}.prediction.operators.leaf" and item["dst"] == f"{SIM}.hub.spine"
             for item in hub["forbidden_edges"]
@@ -884,13 +907,15 @@ def self_test() -> None:
         }
         assert {
             (f"{SIM}.catalog.data", "lazy_import", False, "D2"),
-            (f"{SIM}.stacks.policy", "import", True, "D2"),
-            (f"{SIM}.stacks.policy", "import", True, "D1"),
+            (f"{SIM}.resolve.policy", "import", True, "D2"),
+            (f"{SIM}.resolve.policy", "import", True, "D1"),
             (f"{SIM}.hub.spine", "lazy_import", False, "D2"),
             (f"{SIM}.hub.spine", "import", False, "D3"),
             (f"{SIM}.hub.spine", "import", False, "D5"),
             (f"{SIM}.export.wire", "import_module", False, "D4"),
             (f"{SIM}.export.wire", "lazy_import", False, "D4"),
+            (f"{SIM}.frontend.builder", "import", False, "DAG-FE-WALL"),
+            (f"{SIM}.prediction.frontend", "import", False, "DAG-FE-WALL"),
         } <= forbidden
         assert not any(item["src"] == f"{SIM}.modeling.allowed" for item in all_layers["forbidden_edges"])
         for name in ("__init__.py", "prediction/implementation_registry.py"):

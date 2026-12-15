@@ -18,16 +18,19 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from _support.clean_step import build_clean_spec, compile_clean_step, compose_clean_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec, mx_quant_terms
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import VerifyRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 
 
@@ -94,17 +97,15 @@ def _plan(
     sku: str, pin: StackReleasePin, *, rows: int, quant: str = "bf16", tp: int = 2,
     model: str = "qwen3-32b", capture: bool = False, phase: Literal["decode", "prefill"] = "decode",
 ) -> PhysicalKernelPlan:
-    case = compose_case(model, sku, options={
+    case = compose_clean_case(model, sku, options={
         "admission_mode": _PROBE, "layers": 1, "tp": tp, "stack_version": pin.value,
         "quant": quant, "graph_capture_mode": "full" if capture else "none",
     })
-    spine = CanonicalOriginSpine(case)
     request = StepRequest(
         phase, tokens=rows if phase == "prefill" else 1, sequences=rows if phase == "decode" else 1,
         context=32, scope="model", admission_mode=_PROBE,
     )
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, _, plan = compile_clean_step(case, request)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     return plan
@@ -125,11 +126,11 @@ def test_tp_capture_bucket_matches_both_collective_launch_ports(
         if tp == 1:
             assert not reductions
             continue
-        assert {"embedding_allreduce", "s0.l0.tp_attn", "s0.l0.tp"} <= {k.occurrence_key[-1] for k in reductions}
+        assert {"embedding_allreduce", "s0.l0.attn_allreduce", "s0.l0.ffn_allreduce"} <= {k.occurrence_key[-1] for k in reductions}
         for k in reductions:
             assert k.input_ports[0].physical_shape == k.output_ports[0].physical_shape
             assert k.input_ports[0].physical_shape[0] == bucket
-        assert by_id["s0.l0.tp_attn"].input_ports[0].logical_shape[0] == active
+        assert by_id["s0.l0.attn_allreduce"].input_ports[0].logical_shape[0] == active
 
 
 @pytest.mark.tier0
@@ -138,7 +139,7 @@ def test_nightly_out_of_place_collective_and_rotary(pin: StackReleasePin) -> Non
     plan = _plan(_A3, pin, rows=512, phase="prefill")
     for _, kernels in plan.kernels_by_rank:
         by_id = {k.occurrence_key[-1]: k for k in kernels}
-        for name, parent in (("embedding_allreduce", "embedding.mask"), ("s0.l0.tp_attn", "s0.l0.output"), ("s0.l0.tp", "s0.l0.down")):
+        for name, parent in (("embedding_allreduce", "embedding.mask"), ("s0.l0.attn_allreduce", "s0.l0.o_proj"), ("s0.l0.ffn_allreduce", "s0.l0.down")):
             (dependency,) = by_id[name].data_deps
             if pin == _NIGHTLY:
                 copy = by_id[dependency]
@@ -213,7 +214,8 @@ def test_rotary_copies_independently_follow_device_copy_limit(rows: int, moved: 
         assert key.logical_shape == (rows, 4, 128)
         assert coefficients.logical_shape == (rows, 128)
         assert positions.logical_shape == (rows,)
-        assert rope.output_ports[0].logical_shape == (rows, 36, 128)
+        assert rope.output_ports[0].logical_shape == (rows, 32, 128)
+        assert rope.output_ports[1].logical_shape == (rows, 4, 128)
         assert tuple(
             p.port_name for p in (query, key)
             if by_id[p.producer_op_id].abi_binding.device_kernel_expansion == ("TensorMove",)
@@ -228,23 +230,21 @@ def test_consumer_views_do_not_duplicate_existing_situ_slice_bindings() -> None:
         gate = by_id["s0.l0.situ.gate"]
         (operand,) = gate.input_ports
         source = by_id[operand.producer_op_id]
-        assert operand.port_name == "gate_in"
+        assert operand.port_name == "output"
         assert source.data_deps == ("s0.l0.gate_up",)
         assert source.abi_binding.device_kernel_expansion == ("Slice",)
 
 
 @pytest.mark.tier0
 def test_partial_rotary_views_restore_tokens_after_flat_gemma_rmsnorm() -> None:
-    case = compose_case("minimax-m3", _A3, options={
+    spec = build_clean_spec("minimax-m3", _A3, options={
         "admission_mode": _PROBE, "layers": 4, "tp": 4, "ep": 4,
         "stack_version": _NIGHTLY.value, "quant": "bf16",
         "spec_method": "eagle3", "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.5,
-        "graph_capture_mode": "decode_only_graph_capture", "enable_flashcomm1": False, "sp": False,
+        "graph_capture_mode": "full_decode_only", "enable_flashcomm1": False, "sp": False,
     })
-    spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", sequences=4, context=528, scope="model", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    plan = compile_logical_step(resolve_step(scenario, VerifyRequest(bs=4, ctx=528, proposal_tokens=3))).physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -256,14 +256,15 @@ def test_partial_rotary_views_restore_tokens_after_flat_gemma_rmsnorm() -> None:
         assert key.logical_shape == (16, 1, 128)
         assert coefficients.logical_shape == (16, 64)
         assert positions.logical_shape == (16,)
-        assert rope.output_ports[0].logical_shape == (16, 17, 64)
+        assert rope.output_ports[0].logical_shape == (16, 16, 128)
+        assert rope.output_ports[1].logical_shape == (16, 1, 128)
 
 
 @pytest.mark.tier0
 def test_body_entry_shard_preserves_external_backing_and_rejects_missing_supply() -> None:
-    case = compose_case("qwen3.6-35b-a3b", "Ascend910_9362", options={
+    case = compose_clean_case("qwen3.6-35b-a3b", "Ascend910_9362", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 4, "ep": 4, "stack_version": _NIGHTLY.value,
-        "quant": "w8a8", "graph_capture_mode": "decode_only_graph_capture", "concurrency": 8,
+        "quant": "w8a8", "graph_capture_mode": "full_decode_only", "concurrency": 8,
         "prompt_tokens": 4096, "output_tokens": 8, "enable_flashcomm1": True, "sp": True,
     })
     spine = CanonicalOriginSpine(case)
@@ -287,20 +288,18 @@ def test_body_entry_shard_preserves_external_backing_and_rejects_missing_supply(
 @pytest.mark.tier0
 @pytest.mark.parametrize(("sku", "owners", "peak"), [("Ascend910_9362", 2, 82944), (_A5, 64, 2048)])
 def test_head_broadcast_partial_rotary_has_no_expanded_coefficient_tensor(sku: str, owners: int, peak: int) -> None:
-    case = compose_case("deepseek-v4-flash", sku, options={
+    case = compose_clean_case("deepseek-v4-flash", sku, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "ep": 1, "stack_version": _NIGHTLY.value,
-        "quant": "bf16", "graph_capture_mode": "decode_only_graph_capture", "concurrency": 2,
+        "quant": "bf16", "graph_capture_mode": "full_decode_only", "concurrency": 2,
         "prompt_tokens": 512, "output_tokens": 16,
     })
-    spine = CanonicalOriginSpine(case)
     request = StepRequest("decode", 1, 528, 2, scope="model", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spine, _, _, plan = compile_clean_step(case, request)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     (op,) = (k for k in plan.kernels_by_rank[0][1] if k.occurrence_key[-1] == "s0.l0.output_inverse_rotary")
-    assert op.input_ports[0].logical_shape == (2, 64, 512)
-    assert op.output_ports[0].logical_shape == (2, 64, 64)
+    assert op.input_ports[0].logical_shape == (2, 1, 64, 512)
+    assert op.output_ports[0].logical_shape == (2, 1, 64, 512)
     program = spine.lower_kernel(op, plan.hardware_env).source
     active = {owner for stage, _ in program.stage_runs() if stage.work.total_aiv_ops for owner in stage.placement[0].units}
     assert len(active) == owners

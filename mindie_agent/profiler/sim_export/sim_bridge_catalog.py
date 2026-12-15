@@ -1152,7 +1152,7 @@ def _parallel_overrides(
     overrides: Mapping[str, Any], run_meta: Mapping[str, Any], env: Mapping[str, str],
     bench: Mapping[str, Any], client: Mapping[str, Any], report: Mapping[str, Any],
     cell_tag: str | None, record: Mapping[str, Any], *, trace: Mapping[str, Any],
-    profiler_meta: Mapping[str, Any], launch_parallel: Mapping[str, int],
+    profiler_meta: Mapping[str, Any], launch_parallel: Mapping[str, int | str | bool],
 ) -> tuple[dict[str, int], dict[str, str]]:
     declared = _mapping(run_meta.get("parallelism")) or _mapping(run_meta.get("parallel"))
     scene = _mapping(report.get("scene"))
@@ -1566,12 +1566,14 @@ def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *,
     launch = (services.parse_launch(f"{cmd}\n")
               if stack == "vllm" and services and services.parse_launch else None)
     launch_graph = "eager" if command_flags.get("disable-cuda-graph") is True and stack == "sglang" else ""
-    launch_parallel = {
-        axis: command_flags[flag] for axis, flag in (
-            ("tp", "tensor-parallel-size"), ("dp", "data-parallel-size"), ("pp", "pipeline-parallel-size"),
-            ("cp", "decode-context-parallel-size"), ("pcp", "prefill-context-parallel-size"),
-        ) if flag in command_flags
-    }
+    launch_parallel: dict[str, int | str | bool] = {}
+    if launch is None:
+        launch_parallel = {
+            axis: command_flags[flag] for axis, flag in (
+                ("tp", "tensor-parallel-size"), ("dp", "data-parallel-size"), ("pp", "pipeline-parallel-size"),
+                ("cp", "decode-context-parallel-size"), ("pcp", "prefill-context-parallel-size"),
+            ) if flag in command_flags
+        }
     if stack == "sglang":
         for axis in ("tp", "dp", "pp", "ep"):
             if axis not in launch_parallel and (value := command_flags.get(f"{axis}-size")) is not None:
@@ -1590,18 +1592,25 @@ def _extract_facts(bundle: Mapping[str, Any], overrides: Mapping[str, Any], *,
         launch_flags = dict(launch.raw_stack_flags)
         env = {**dict(launch_flags["env_vars"]), **env}
         origins = dict(launch.field_origins)
+        parser_parallel = launch.parallel.to_dict()
         launch_parallel.update({
             ("cp" if axis == "dcp" else axis): size
-            for axis, size in launch.parallel.to_dict().items()
+            for axis, size in parser_parallel.items()
             if f"parallel.{axis}" in origins or (axis == "cp" and "parallel.dcp" in origins)
         })
-        launch_graph = ("eager" if "enforce_eager" in origins else
-                        _first_string(dict(launch_flags["compilation_config"]).get("cudagraph_mode")) or "")
+        comp_cfg = dict(launch_flags["compilation_config"])
+        launch_graph = (
+            "eager"
+            if "enforce_eager" in origins
+            else _first_string(comp_cfg.get("cudagraph_mode")) or ""
+        )
+        if comp_cfg and "capture_compilation" not in run_meta:
+            run_meta["capture_compilation"] = comp_cfg
         if "parallel.ep" in origins:
             # The parser's inferred EP degree embeds its TP/DP/PCP defaults.
             # Derive it below from resolved facts, including explicit overrides.
-            inferred_ep = launch_parallel.pop("ep")
-            parser_parallel = launch.parallel.to_dict()
+            launch_parallel.pop("ep")
+            inferred_ep = parser_parallel["ep"]
             launch_domain = parser_parallel["tp"] * parser_parallel["dp"] * parser_parallel["pcp"]
             launch_ep_enabled = inferred_ep > 1
             if inferred_ep == 1 and launch_domain > 1:

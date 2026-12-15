@@ -16,6 +16,7 @@ from random import Random
 from typing import get_args, get_type_hints
 
 import pytest
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import logical_graph, op_semantics
@@ -55,7 +56,6 @@ from mindie_agent.sim.ir.op_semantics import (
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import OneHopDirectDma
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema import operators
 from mindie_agent.sim.schema.operators import TensorPrecisionABI
 from mindie_agent.sim.schema.step import StepRequest

@@ -74,12 +74,12 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
-from mindie_agent.sim.schema.stack import StackPairs, StackValue
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.schema.stack_contracts import StackPairs, StackValue
 from mindie_agent.sim.schema.tensors import TensorValue
 from mindie_agent.sim.schema.workload import RequestView
 

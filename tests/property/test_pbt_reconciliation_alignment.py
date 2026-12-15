@@ -50,7 +50,6 @@ from mindie_agent.sim.ir.physical_plan import (
     SemanticRegion,
 )
 from mindie_agent.sim.ir.total_values import Metric, Slot
-from mindie_agent.sim.public.errors import CapabilityGap
 from mindie_agent.sim.reconciliation import (
     CaptureAccounting,
     ObservedKernel,
@@ -59,6 +58,7 @@ from mindie_agent.sim.reconciliation import (
 )
 from mindie_agent.sim.reconciliation.contracts import classify_observed_kernel_signature
 from mindie_agent.sim.reconciliation.projection import _project_hardware, project_expected_kernel
+from mindie_agent.sim.schema.common import CapabilityGap
 from tests.property._pbt import for_all
 
 Shape = tuple[int, ...]

@@ -138,7 +138,11 @@ def _check_stream(row: Mapping[str, object], first: int, last: int) -> int | Non
             previous = chunk[0]
             total += chunk[1]
         if chunks[0][0] != first or previous != last:
-            raise ProfilerUsageError("Chunk bounds disagree with first_ns or last_ns")
+            raise ProfilerUsageError(
+                "Chunk bounds disagree with first_ns or last_ns. Use the first and last token-bearing "
+                "arrivals. record_decode_requests writes both timing files. For DB phases only, "
+                "run inventory --phases without --decode-requests."
+            )
         counts.add(total)
     if "usage_tokens" in row:
         usage = row["usage_tokens"]

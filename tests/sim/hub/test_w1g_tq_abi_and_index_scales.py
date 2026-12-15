@@ -16,18 +16,16 @@ from dataclasses import replace
 from typing import Literal
 
 import pytest
+from _support.clean_step import compile_clean_step, compose_clean_case
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.backends.abi_registry import (
     AbiQueryKey,
     OperandPortSig,
     default_abi_registry,
 )
-from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.compose.case import decode_case
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, SourceLogicalAbi
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import (
-    CanonicalOriginSpine,
     SimulationAdmissionMode,
     StepRequest,
     evaluate_physical_plan,
@@ -60,29 +58,28 @@ def _compile_and_eval(
     kv_cache_dtype: str | None = None,
     indexer_kv_dtype: str | None = None,
 ):
-    raw = compose_case(
-        model,
-        hw,
-        tp=tp,
-        dp=dp,
-        ep=ep,
-        layers=layers,
-        quant=quant,
-        kv_cache_dtype=kv_cache_dtype,
-        indexer_kv_dtype=indexer_kv_dtype,
-    )
-    case = decode_case(raw)
+    options: dict[str, object] = {
+        "admission_mode": _PROBE,
+        "tp": tp,
+        "dp": dp,
+        "ep": ep,
+        "layers": layers,
+        "quant": quant,
+    }
+    if kv_cache_dtype is not None:
+        options["kv_cache_dtype"] = kv_cache_dtype
+    if indexer_kv_dtype is not None:
+        options["indexer_kv_dtype"] = indexer_kv_dtype
+    case = compose_clean_case(model, hw, options=options)
     step = StepRequest(
         phase="decode",
-        tokens=tokens,
+        tokens=1,
         context=context,
         sequences=tokens,
         scope="model",
         admission_mode=_PROBE,
     )
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(inv.program, inv)
+    _, _, _, plan = compile_clean_step(case, step)
     evaluate_physical_plan(plan)
     return plan
 
@@ -123,7 +120,7 @@ def test_turboquant_v4_routes_to_cann_mqsmla_end_to_end(model_id: str, bs: int) 
         indexer_kv_dtype="int8",
     )
     _, kernels = plan.kernels_by_rank[0]
-    attn_ops = [op for op in kernels if "latent_attention" in op.occurrence_key[-1]]
+    attn_ops = [op for op in kernels if op.occurrence_key[-1].endswith(".attn")]
     assert len(attn_ops) == 4
     for op in attn_ops:
         assert op.abi_binding.implementation_id == "cann_mixed_quant_sparse_flash_mla"
@@ -153,7 +150,7 @@ def test_turboquant_sfa_routes_to_cann_kv_quant_sfa_end_to_end(model_id: str, bs
         kv_cache_dtype="turboquant_4bit_nc",
     )
     _, kernels = plan.kernels_by_rank[0]
-    attn_ops = [op for op in kernels if "latent_attention" in op.occurrence_key[-1]]
+    attn_ops = [op for op in kernels if op.occurrence_key[-1].endswith(".attn")]
     assert len(attn_ops) == 4
     hw = resolve_hardware_env(_A3_9362)
     for op in attn_ops:
@@ -213,9 +210,9 @@ def test_turboquant_abi_and_leaf_guards_stay_fail_closed() -> None:
     assert reg.verify(bad_rope_q).status == "rejected_abi"
 
     # 3. Resolver MUST reject turboquant_v4 / turboquant_sfa on A5.
-    raw_a5 = compose_case("deepseek-v4-flash-0731", _A5_9582, tp=2, dp=1, ep=2, layers=2, quant="w4a8_mxfp4")
-    inv_a5 = CanonicalOriginSpine(decode_case(raw_a5)).resolve_invocation(
-        StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE),
+    raw_a5 = compose_clean_case("deepseek-v4-flash-0731", _A5_9582, options={"admission_mode": _PROBE, "tp": 2, "dp": 1, "ep": 2, "layers": 2, "quant": "w4a8_mxfp4"})
+    _, env_a5, _, _ = compile_clean_step(
+        raw_a5, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE),
     )
     resolver = DefaultAbiCapabilityResolver()
     modes: tuple[Literal["turboquant_v4", "turboquant_sfa"], ...] = ("turboquant_v4", "turboquant_sfa")
@@ -239,10 +236,10 @@ def test_turboquant_abi_and_leaf_guards_stay_fail_closed() -> None:
         with pytest.raises(UnmodeledCapabilityError, match=f"{mode}:requires_a2_or_a3"):
             resolver.resolve_abi(
                 logical_op=op,
-                hw=inv_a5.environment.hardware,
-                cann_abi_snapshot=inv_a5.environment.abi_snapshot,
-                stack_policy=inv_a5.environment.stack_policy,
-                quant_binding=inv_a5.environment.checkpoint_quant.layer_bindings[0],
+                hw=env_a5.hardware,
+                cann_abi_snapshot=env_a5.abi_snapshot,
+                stack_policy=env_a5.stack_policy,
+                quant_binding=env_a5.checkpoint_quant.layer_bindings[0],
                 requested_layout="TURBOQUANT_V4" if mode == "turboquant_v4" else "TURBOQUANT_SFA",
                 abi_query=EMPTY_SLOT,
             )
@@ -254,7 +251,7 @@ def test_turboquant_abi_and_leaf_guards_stay_fail_closed() -> None:
         tp=2, dp=2, ep=4, layers=4, quant="w8a8_dynamic",
         kv_cache_dtype="turboquant_4bit_nc", indexer_kv_dtype="int8",
     )
-    tq_op = next(op for op in a3_plan.kernels_by_rank[0][1] if "latent_attention" in op.occurrence_key[-1])
+    tq_op = next(op for op in a3_plan.kernels_by_rank[0][1] if op.occurrence_key[-1].endswith(".attn"))
     non_tq_spec = AttentionKernelSpec(
         variant="paged_mla", phase="decode", batch_size=1, query_tokens=1, num_q_heads=64, num_kv_heads=1,
         head_dim=512, v_head_dim=512, sequences=((1, 512),), kv_dtype=DTypeCode.FP8_E4M3,
@@ -309,14 +306,14 @@ def test_non_turboquant_mla_and_non_e8m0_scales_unchanged() -> None:
         "deepseek-v4-pro-0813", _A3_9382, tokens=4, context=512,
         tp=2, dp=2, ep=4, layers=4, quant="w8a8_dynamic", kv_cache_dtype="bf16",
     )
-    attn_v4 = [op for op in dsv4_bf16.kernels_by_rank[0][1] if "latent_attention" in op.occurrence_key[-1]]
+    attn_v4 = [op for op in dsv4_bf16.kernels_by_rank[0][1] if op.occurrence_key[-1].endswith(".attn")]
     assert attn_v4 and all(op.abi_binding.aclnn_symbol == cann_symbols.FusedInferAttentionScore for op in attn_v4)
 
     glm_bf16 = _compile_and_eval(
         "glm-5.2", _A3_9362, tokens=4, context=512,
         tp=2, dp=2, ep=4, layers=4, quant="w8a8_dynamic", kv_cache_dtype="bf16",
     )
-    attn_glm = [op for op in glm_bf16.kernels_by_rank[0][1] if "latent_attention" in op.occurrence_key[-1]]
+    attn_glm = [op for op in glm_bf16.kernels_by_rank[0][1] if op.occurrence_key[-1].endswith(".attn")]
     assert attn_glm and all(op.abi_binding.aclnn_symbol == cann_symbols.SparseFlashAttentionVllm for op in attn_glm)
 
     a5_fp16_idx = _compile_and_eval(
@@ -324,9 +321,9 @@ def test_non_turboquant_mla_and_non_e8m0_scales_unchanged() -> None:
         tp=2, dp=1, ep=2, layers=4, quant="w4a8_mxfp4",
     )
     iq = next(op for op in a5_fp16_idx.kernels_by_rank[0][1] if op.occurrence_key[-1].endswith(".index_query_quantize"))
-    scales = next(port for port in iq.output_ports if port.port_name == "index_scales")
+    scales = next(port for port in iq.output_ports if port.port_name == "activation_scales")
     assert scales.dtype is DTypeCode.FP16
-    assert scales.logical_shape == scales.physical_shape == (64, 1)
+    assert scales.logical_shape == scales.physical_shape == (1, 64, 1)
     assert scales.physical_bytes == 128
 
 

@@ -8,718 +8,474 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Unified CLI route resolver and argument parser for ``mindie sim``.
+"""Clean-sheet CLI argument parser for the 7 canonical ``mindie sim`` commands.
 
-[Role] Define ``CliRoute``, ``resolve_route`` and ``build_parser`` covering
-  turnkey commands (``report``, ``quickstart``, ``solve``, ``export``,
-  ``catalog``), all legacy commands, and canonical multi-word subcommands
-  (``predict service|step|tiers|call``, ``inspect case|structure``, ``compare
-  cohorts|skus|study``, ``obs ...``, ``calibrate record|bind-profiler``,
-  ``doctor remote``), organized into 4 workflow groups in ``--help``.
-[Invariants] Canonical subcommand tokens are reserved before argument parsing.
-  Use ``--`` before a flat prediction or inspection path matching a subcommand.
-[Timeouts & Locks] Pure argument-vector parsing; no I/O or locks.
-[Side-Effect Policy] Zero side effects.
+[Role] Construct an ``argparse.ArgumentParser`` with unified orthogonal input
+  flags (``--from-script`` or ``--model`` + ``--hardware`` + overrides) and
+  unified output flags (``--format text|md|json``, ``--out``, ``--json``) for
+  ``explain``, ``predict``, ``compare``, ``reconcile``, ``sweep``, ``catalog``,
+  and ``calibrate``.
+[Invariants] Strictly typed ``SimCliArgs`` namespace avoids ``Any`` under
+  ``sim-total-mypy.ini``. Parser construction performs zero I/O or model loads.
+[Timeouts & Locks] Pure stdlib argparse construction; no I/O or locks.
+[Side-Effect Policy] None.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from dataclasses import dataclass
-from pathlib import Path
-from typing import TypeVar
+from typing import Final
 
-from mindie_agent.sim.schema.defaults import (
-    DEFAULT_WATERFALL_CONTEXT,
-    DEFAULT_WATERFALL_SEQUENCES,
+SIM_SUBCOMMANDS: Final[tuple[str, ...]] = (
+    "explain",
+    "predict",
+    "compare",
+    "reconcile",
+    "sweep",
+    "catalog",
+    "calibrate",
 )
 
-from .delegated_schema import add_diff_campaign_arguments
-from .export import add_export_commands
-from .extensions import add_prediction_extension_arguments
-from .matrix import add_matrix_arguments
-from .onboarding import add_onboarding_commands, onboarding_owns_target
-from .options import (
-    MTP_ACCEPT_HELP,
-    STEP_PHASES,
-    SimArgumentParser,
-    add_admission_mode,
-    add_execution_arguments,
-    add_runtime_arguments,
-    add_stdout_only_argument,
-    parse_mtp_accept,
-    positive_budget,
-)
-from .report_arguments import REPORT_CACHE_DTYPES, normalize_kv_cache_dtype
-from .sku import add_sku_commands
 
-_ParserT = TypeVar("_ParserT", bound=argparse.ArgumentParser)
+class SimCliArgs(argparse.Namespace):
+    """Typed argparse namespace declaring every ``mindie sim`` CLI option."""
 
-DEFAULT_TRACE_LIMIT = 2
-DEFAULT_PROFILER_ROW_LIMIT = 50
-DEFAULT_MAX_PREDICTIONS = 512
-DEFAULT_MAX_CONDITIONS = 4096
-DEFAULT_SWEEP_MAX_SEQUENCES = 256
-DEFAULT_EFF_CONTEXT = 4096
-DEFAULT_OPTIMIZE_MAX_TRIALS = 16
+    command: str = ""
+    # Unified input selectors
+    from_script: str | None = None
+    model: str | None = None
+    hardware: str | None = None
+    num_devices: int | None = None
+    ranks_per_node: int | None = None
+    topology_preset: str | None = None
+    superpod_size: int | None = None
+    # Parallel group
+    tp: int | None = None
+    dp: int | None = None
+    ep: int | None = None
+    pp: int | None = None
+    pcp: int | None = None
+    dcp: int | None = None
+    sp: bool | None = None
+    shared_expert_dp: bool | None = None
+    # RuntimeEnv group
+    stack: str | None = None
+    stack_pin: str | None = None
+    cann_version: str | None = None
+    hccl_op_expansion_mode: str | None = None
+    task_queue_level: int | None = None
+    # Optimization group
+    quant: str | None = None
+    kv_cache_dtype: str | None = None
+    indexer_kv_dtype: str | None = None
+    graph_capture: str | None = None
+    torch_compile: bool | None = None
+    npugraph_ex: bool | None = None
+    flashcomm1: bool | None = None
+    fused_mc2: int | None = None
+    prefill_mc2: bool | None = None
+    force_eplb: bool | None = None
+    mlapo: bool | None = None
+    multistream_shared_expert: bool | None = None
+    moe_comm_mode: str | None = None
+    # Speculation group
+    spec_method: str | None = None
+    draft_model: str | None = None
+    proposal_tokens: int | None = None
+    acceptance_length: float | None = None
+    recover_ssm: bool | None = None
+    # Workload group
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
+    concurrency: int | None = None
+    prefix_tokens: int | None = None
+    block_size: int | None = None
+    max_model_len: int | None = None
+    max_num_seqs: int | None = None
+    max_num_batched_tokens: int | None = None
+    role: str | None = None
+    ttft_slo_ms: float | None = None
+    tpot_slo_ms: float | None = None
+    # Expert & admission
+    layers: int | None = None
+    n_routed_experts: int | None = None
+    num_experts_per_tok: int | None = None
+    admission_tier: str | None = None
+    overrides: list[str]
+    # Dynamic step controls
+    phase: str = "decode"
+    bs: int | None = None
+    ctx: int | None = None
+    prompt_len: int | None = None
+    prefix_len: int | None = None
+    draft_tokens: int | None = None
+    denoise_steps: int | None = None
+    kv_pool_num_blocks: int | None = None
+    # Predict mode
+    step: bool = False
+    service: bool = False
+    # Explain options
+    spec_field: str | None = None
+    kernel_id: str | None = None
+    bottleneck: str | None = None
+    against_trace: str | None = None
+    # Compare options
+    arms: list[str]
+    combines: list[str]
+    interventions: str | None = None
+    target_reduction_pct: float = 10.0
+    # Reconcile options
+    trace: str | None = None
+    case: str | None = None
+    capture: str | None = None
+    kernel_csv: str | None = None
+    scope: str = "model"
+    dvfs_mode: str = "scalar_callback"
+    no_scorecard: bool = False
+    fit_capture: list[str]
+    tokens: int = 1
+    sequences: int = 1
+    # Sweep options
+    tp_grid: str | None = None
+    dp_grid: str | None = None
+    ep_grid: str | None = None
+    pp_grid: str | None = None
+    batch_grid: str | None = None
+    quant_grid: str | None = None
+    graph_capture_grid: str | None = None
+    mode: str = "step"
+    rank_by: str = "step_time_ns"
+    budget_s: float | None = None
+    allow_slow_local: bool = False
+    # Catalog options
+    name: str | None = None
+    models: bool = False
+    hardware_list: bool = False
+    presets: bool = False
+    quant_list: bool = False
+    search: str | None = None
+    # Calibrate options
+    sku: str | None = None
+    bundle: str | None = None
+    fit_captures: list[str]
+    campaign_id: str = "cli_calibration"
+    # Shared output & protocol options
+    output_format: str = "text"
+    out: str | None = None
+    as_json: bool = False
+    stdout_only: bool = False
+    schema: bool = False
 
-CLI_HELP_DESCRIPTION = (
-    "MindIE-Sim — Causal Ascend NPU Performance Engine (A2 / A3 / A5)\n\n"
-    "Workflow Groups:\n"
-    "  1. Turnkey Evaluation & Export (start here):\n"
-    "       report        One-shot deployment solve + Before/After .xlsx, trace_view.json & agent_brief.json\n"
-    "       solve         Deployment solver (colocated or P/D disaggregated) with HBM budget & latency breakdown\n"
-    "       export        Fixed-parallelism scenario export (.html, .xlsx, or msprof trace_view.json)\n"
-    "       matrix        Multi-model operator matrix, msprof trace bundle & deduplicated benchmark plan\n"
-    "       quickstart    Runnable examples for composition, prediction, optimization and reports\n"
-    "       catalog       List built-in models, hardware SKUs (--hardware), presets (--presets) & quant (--quant)\n"
-    "  2. Calibration & Hardware Onboarding:\n"
-    "       onboard-sku / onboard-operator / observations / accuracy / validate / obs / calibrate\n"
-    "  3. Solvers & Comparative Analysis:\n"
-    "       sweep / sla / screen / efficiency / feature-tracks / compare (skus|study|cohorts) / optimize / headroom\n"
-    "  4. Low-Level Primitives & Readiness:\n"
-    "       compose / predict (service|step|tiers|call) / graph / operators / inspect (case|structure) / build-accel / doctor / remote-guide / extensions"
-)
-
-CLI_HELP_EPILOG = "Run 'mindie sim quickstart' for complete report commands with their inputs."
-
-PUBLIC_COMMANDS = frozenset({
-    "extensions", "structure", "compare-cohorts", "headroom",
-})
-
-DELEGATED_COMMANDS = frozenset({
-    "structure", "compare-cohorts", "extensions",
-    "scoreboard", "subgraph-parity",
-    "bench-packets",
-})
-
-
-@dataclass(frozen=True, slots=True)
-class CliRoute:
-    """Resolved CLI route mapping user argv tokens to one internal command."""
-
-    path: tuple[str, ...]
-    command: str
-
-
-def _split_double_dash(argv: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    for idx, tok in enumerate(argv):
-        if tok == "--":
-            return tuple(argv[:idx]), tuple(argv[idx:])
-    return tuple(argv), ()
-
-
-def resolve_route(argv: Sequence[str], /, *, describe: bool = False) -> tuple[CliRoute, tuple[str, ...]]:
-    """Resolve canonical and legacy command paths without touching the filesystem."""
-    head, tail = _split_double_dash(argv)
-    command_index = 0
-    while command_index < len(head):
-        flag = head[command_index]
-        if flag in {"--local", "--force-local", "--quiet", "--stdout-only"} or flag.startswith("--target="):
-            command_index += 1
-        elif flag == "--target" and command_index + 1 < len(head) and not head[command_index + 1].startswith("-"):
-            command_index += 2
-        else:
-            break
-    prefix, head = head[:command_index], head[command_index:]
-    if not head:
-        return CliRoute((), ""), ()
-    first = head[0]
-    rest = (*prefix, *head[1:], *tail)
-
-    if first == "predict" and len(head) >= 2:
-        sub, after = head[1], (*prefix, *head[2:], *tail)
-        predict_map = {"service": "predict-service", "step": "predict-step", "tiers": "predict-tiers", "call": "call"}
-        if sub in predict_map:
-            return CliRoute(("predict", sub), predict_map[sub]), after
-
-    if first == "inspect" and len(head) >= 2:
-        sub, after = head[1], (*prefix, *head[2:], *tail)
-        if sub == "case":
-            return CliRoute(("inspect", "case"), "inspect"), after
-        if sub == "structure":
-            return CliRoute(("inspect", "structure"), "structure"), after
-
-    if first == "compare" and len(head) >= 2:
-        sub, after = head[1], (*prefix, *head[2:], *tail)
-        compare_map = {"cohorts": "compare-cohorts", "skus": "compare-skus", "study": "study"}
-        if sub in compare_map:
-            return CliRoute(("compare", sub), compare_map[sub]), after
-
-    if first == "obs" and len(head) >= 2:
-        sub, after = head[1], (*prefix, *head[2:], *tail)
-        if sub == "find":
-            route = CliRoute(("obs", "find"), "observations")
-            if describe:
-                return route, after
-            if len(head) >= 4:
-                return route, (*prefix, head[2], "--find", head[3], *head[4:], *tail)
-        obs_map = {
-            "compare-calls": "compare-calls", "inventory": "observations",
-            "index": "observations", "rows": "profiler-rows",
-            "validate": "validate", "accuracy": "accuracy",
-            "scoreboard": "scoreboard", "subgraph-parity": "subgraph-parity",
-            "bench-packets": "bench-packets",
-            "diff-campaigns": "diff-campaigns",
-        }
-        if sub in obs_map:
-            return CliRoute(("obs", sub), obs_map[sub]), after
-
-    if first == "calibrate" and len(head) >= 2 and head[1] in {"record", "bind-profiler"}:
-        return CliRoute(("calibrate", head[1]), "calibrate"), rest
-
-    if first == "doctor" and len(head) >= 2 and head[1] == "remote":
-        return CliRoute(("doctor", "remote"), "remote-guide"), (*prefix, *head[2:], *tail)
-
-    return CliRoute((first,), first), rest
-
+    def __init__(self) -> None:
+        super().__init__()
+        self.overrides = []
+        self.arms = []
+        self.combines = []
+        self.fit_capture = []
+        self.fit_captures = []
 
 
-
-def _add_step_request_arguments(parser: argparse.ArgumentParser, *, serving: bool = False) -> None:
-    parser.add_argument("--phase", choices=STEP_PHASES)
-    parser.add_argument("--tokens", type=int, help="target verification rows per sequence")
-    parser.add_argument("--context", type=int)
-    parser.add_argument("--sequences", type=int, help="sequences per participating DP replica")
-    scopes = ("body", "model", "serving") if serving else ("body", "model")
-    parser.add_argument("--scope", choices=scopes)
-    parser.add_argument("--step-id", help="select a saved profiler step from the Case")
-    add_admission_mode(parser)
-
-
-def _add_prediction_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("case")
-    parser.add_argument("--primitives")
-    parser.add_argument("--event-limit", type=int, default=0, help="Limit captured events in serving replay")
-    parser.add_argument("--trace-limit", type=int, default=DEFAULT_TRACE_LIMIT,
-                        help="Display at most this many saved serving step traces")
-    _add_step_request_arguments(parser, serving=True)
-    parser.add_argument("--output", "-o")
-
-
-def _add_sdk_step_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
-    pred_svc = sub.add_parser("predict-service", help="evaluate serving workload via SDK")
-    _add_prediction_arguments(pred_svc)
-
-    pred_step = sub.add_parser("predict-step", help="evaluate fixed step via PredictionSpine")
-    pred_step.add_argument("case")
-    _add_step_request_arguments(pred_step)
-    add_prediction_extension_arguments(pred_step)
-    pred_step.add_argument("--media-tokens-per-sequence", type=int)
-    pred_step.add_argument("--draft-prepare", action="store_true")
-    pred_step.add_argument("--view", choices=("step", "operators", "graph", "efficiency"), default="step")
-    pred_step.add_argument("--isolated", action="store_true", help="Include isolated costs in the graph view")
-    pred_step.add_argument("--include-submission", action="store_true",
-                           help="Include submission costs in the graph and efficiency views")
-    pred_step.add_argument("--event-limit", type=int, default=0, help="Limit captured events in the graph view")
-    pred_step.add_argument("--primitives")
-    pred_step.add_argument("--output", "-o")
-
-    pred_tiers = sub.add_parser(
-        "predict-tiers",
-        help="evaluate unmerge / mainline / constructive should_achieve via PredictionSpine",
+def _add_output_args(sub: argparse.ArgumentParser) -> None:
+    group = sub.add_argument_group("output")
+    group.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "md", "json"),
+        default="text",
+        help="Render output as one-screen text, Markdown, or JSON (default: text).",
     )
-    pred_tiers.add_argument("case")
-    _add_step_request_arguments(pred_tiers)
-    pred_tiers.add_argument("--isolated", action="store_true")
-    pred_tiers.add_argument("--event-limit", type=int, default=0)
-    pred_tiers.add_argument("--primitives")
-    pred_tiers.add_argument("--output", "-o")
-
-    opt = sub.add_parser("optimize", help="report resource limits and replay optimization candidates on the same engine")
-    opt.add_argument("case")
-    opt.add_argument("--phase", choices=STEP_PHASES, default="decode")
-    opt.add_argument("--tokens", type=int, default=1)
-    opt.add_argument("--context", type=int, default=0)
-    opt.add_argument("--sequences", type=int, default=1)
-    opt.add_argument("--scope", choices=("body", "model"), default="model")
-    opt.add_argument("--stack", default=None, help="assert the expected stack ID of this case")
-    opt.add_argument("--max-trials", type=int, default=DEFAULT_OPTIMIZE_MAX_TRIALS)
-    opt.add_argument("--primitives", help="sealed primitive table path")
-    opt.add_argument("--output", "-o")
-    add_admission_mode(opt)
-
-    headroom = sub.add_parser("headroom", help="compare simulator latency, ideal-target latency, and the physical roofline")
-    headroom.add_argument("--model", required=True)
-    headroom.add_argument("--hardware", required=True)
-    headroom.add_argument("--phase", choices=STEP_PHASES, default="decode")
-    headroom.add_argument("--tokens", type=int, default=1)
-    headroom.add_argument("--context", type=int, default=0)
-    headroom.add_argument("--sequences", type=int, default=1)
-    headroom.add_argument("--scope", choices=("body", "model"), default="model")
-    for flag in ("--tp", "--dp", "--ep", "--pp"):
-        headroom.add_argument(flag, type=int, default=1)
-    headroom.add_argument("--quant")
-    headroom.add_argument("--language-model-only", action="store_true")
-    headroom.add_argument("--json", action="store_true", help="emit the result as JSON")
-    add_admission_mode(headroom)
-
-
-def _add_kv_transfer_rate(parser: argparse.ArgumentParser) -> None:
-    rate = parser.add_mutually_exclusive_group()
-    rate.add_argument("--kv-transfer-bw-gbps", type=positive_budget, help="override the KV transfer rate in decimal GB/s")
-    rate.add_argument("--kv-transfer-bytes-per-s", type=positive_budget, help="override the KV transfer rate in bytes/s")
-
-
-def _add_speculation_method(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--spec-method")
-
-
-def _add_catalog_and_solve_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
-    solve = sub.add_parser(
-        "solve",
-        help="one-shot deployment solver: capacity ledger, PD/colocated optimum, 4-track waterfall, roofline",
+    group.add_argument(
+        "--out",
+        "--output",
+        dest="out",
+        default=None,
+        help="Write rendered output atomically to a file path.",
     )
-    solve.add_argument("--model", required=True)
-    add_admission_mode(solve)
-    solve.add_argument("--hardware", default="a3")
-    solve.add_argument("--num-devices", type=int, default=None)
-    solve.add_argument("--prompt-tokens", type=int, default=None)
-    solve.add_argument("--output-tokens", type=int, default=None)
-    solve.add_argument("--tpot-slo-ms", type=float, default=None)
-    solve.add_argument("--ttft-slo-ms", type=float, default=None)
-    solve.add_argument("--mtp-tokens", type=int, default=None)
-    solve.add_argument("--mtp-accept", type=parse_mtp_accept, help=MTP_ACCEPT_HELP)
-    _add_speculation_method(solve)
-    solve.add_argument("--kv-pooling", dest="kv_pooling", default="auto",
-                       help="KV pooling mode: auto|off|pooled_dram_ssd|layerwise_overlap_d2d|direct_blocking_d2d")
-    solve.add_argument("--no-kv-pooling", dest="kv_pooling", action="store_const", const="off")
-    solve.add_argument(
-        "--deployment", "--deployment-mode", dest="deployment",
-        choices=("colocated", "pd_disaggregated", "pd_prefill", "pd_decode"), default=None,
+    group.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=False,
+        help="Emit canonical mindie.result/1 JSON envelope on stdout.",
     )
-    solve.add_argument("--stack", default=None, help="runtime stack name or manifest path (domain-aware default when omitted)")
-    solve.add_argument("--quant", default=None)
-    solve.add_argument("--kv-cache-dtype", type=normalize_kv_cache_dtype, choices=REPORT_CACHE_DTYPES)
-    solve.add_argument("--indexer-kv-dtype", default=None)
-    solve.add_argument("--topology-preset", default=None)
-    solve.add_argument("--ranks-per-node", type=int, default=None)
-    solve.add_argument("--layers", type=int, default=None)
-    solve.add_argument("--max-sequences-per-dp", type=int, default=None)
-    solve.add_argument("--max-concurrency", type=int, help="maximum active requests across the fleet")
-    solve.add_argument("--pool-dram-ratio", type=float, default=None)
-    solve.add_argument("--pool-ssd-ratio", type=float, default=0.0)
-    solve.add_argument("--pool-prefix-hit-ratio", type=float, default=0.0)
-    solve.add_argument("--ddr-bw-gbps", type=float, default=None)
-    solve.add_argument("--ssd-bw-gbps", type=float, default=None)
-    _add_kv_transfer_rate(solve)
-    solve.add_argument("--arrival-rps", type=positive_budget, help="offered PD request arrivals per second")
-    solve.add_argument("--raw-eager", action="store_true")
-    solve.add_argument("--ablate-prs", action="store_true")
-    solve.add_argument("--xlsx", default=None, help="optional Before-vs-After comparison .xlsx output path")
-    solve.add_argument("--trace", default=None, help="optional msprof trace_view.json output path")
-    solve.add_argument("--compare-track", default=None,
-                       choices=("eager", "shipping", "proposed", "target"))
-    solve.add_argument("--target-track", default=None,
-                       choices=("eager", "shipping", "proposed", "target"))
-    solve.add_argument("--mode", choices=("modeling", "simulation"), default="modeling",
-                       help="modeling (Before sim vs After SLA target ceiling) or simulation (Layer-2 bound ops only)")
-    solve.add_argument("--jobs", default=None,
-                       help="worker budget for parallel candidate evaluation (positive integer or 'auto')")
-    solve.add_argument("--output", "-o")
-    add_execution_arguments(solve)
-
-    catalog = sub.add_parser("catalog", help="list models, hardware SKUs, topology presets, and quant modes")
-    catalog.add_argument("name", nargs="?")
-    catalog.add_argument("--hardware", action="store_true", help="list hardware SKUs with HBM GiB, peaks, and aliases")
-    catalog.add_argument("--presets", action="store_true", help="list topology presets and link fabrics")
-    catalog.add_argument("--quant", action="store_true", help="list quantization presets and aliases")
-    catalog.add_argument("--output", "-o")
-
-
-def _add_eval_and_obs_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
-    _add_prediction_arguments(sub.add_parser("predict"))
-    inspect = sub.add_parser("inspect", help="inspect case|structure")
-    inspect.add_argument("case")
-    inspect.add_argument("--output", "-o")
-
-    operators = sub.add_parser("operators", help="isolated target-body device program costs")
-    operators.add_argument("case")
-    operators.add_argument("--phase", choices=STEP_PHASES, required=True)
-    operators.add_argument("--tokens", type=int, required=True)
-    operators.add_argument("--sequences", type=int, default=1)
-    operators.add_argument("--scope", choices=("body", "model"), default="model")
-    operators.add_argument("--context", type=int, default=0)
-    operators.add_argument("--media-tokens-per-sequence", type=int)
-    operators.add_argument("--draft-prepare", action="store_true",
-                           help="include declared draft cache preparation after model prefill")
-    operators.add_argument("--no-body-defaults", dest="apply_body_defaults", action="store_false")
-    operators.add_argument("--output", "-o")
-
-    graph = sub.add_parser("graph", help="compose a pure target graph on shared device resources")
-    graph.add_argument("case")
-    graph.add_argument("--phase", choices=STEP_PHASES, required=True)
-    graph.add_argument("--tokens", type=int, required=True, help="tokens per sequence")
-    graph.add_argument("--sequences", type=int, default=1, help="sequences per participating DP replica")
-    graph.add_argument("--scope", choices=("body", "model"), default="model")
-    graph.add_argument("--context", type=int, default=0)
-    graph.add_argument("--media-tokens-per-sequence", type=int)
-    graph.add_argument("--draft-prepare", action="store_true",
-                       help="include declared draft cache preparation after model prefill")
-    graph.add_argument("--input-ready-ms", type=float, default=0)
-    graph.add_argument("--include-submission", action="store_true")
-    graph.add_argument("--replay-scope", choices=("none", "full", "piecewise"),
-                       help="override the target frontend's selected capture scope")
-    graph.add_argument("--skip-isolated", action="store_true")
-    graph.add_argument("--primitives")
-    graph.add_argument("--event-limit", type=int, default=0)
-    graph.add_argument("--no-body-defaults", dest="apply_body_defaults", action="store_false")
-    graph.add_argument("--export-structure", help="also write the same geometry's structure export JSON here")
-    graph.add_argument("--output", "-o")
-
-    structure = sub.add_parser("structure", help="export declared operator structure without timing", add_help=False)
-    structure.add_argument("arguments", nargs=argparse.REMAINDER)
-    cohorts = sub.add_parser("compare-cohorts", help="compare declared cohort variants of one case", add_help=False)
-    cohorts.add_argument("arguments", nargs=argparse.REMAINDER)
-    scoreboard = sub.add_parser("scoreboard", help="project a profiler native comparison into the sim scoreboard", add_help=False)
-    scoreboard.add_argument("arguments", nargs=argparse.REMAINDER)
-    subgraph_parity = sub.add_parser("subgraph-parity", help="verify causal 3-layer Ascend NPU subgraph parity", add_help=False)
-    subgraph_parity.add_argument("arguments", nargs=argparse.REMAINDER)
-    bench_packets = sub.add_parser("bench-packets", help="compile profiler observation JSONL into fit/calibrate/accuracy packets", add_help=False)
-    bench_packets.add_argument("arguments", nargs=argparse.REMAINDER)
-    observations = sub.add_parser("observations")
-    observations.add_argument("index")
-    scan_default: list[str] = []
-    observations.add_argument("--scan", action="append", default=scan_default)
-    observations.add_argument("--attach-profiler")
-    observations.add_argument("--find")
-    observations.add_argument("--output", "-o")
-
-    rows = sub.add_parser("profiler-rows")
-    rows.add_argument("source")
-    rows.add_argument("--after")
-    rows.add_argument("--limit", type=int, default=DEFAULT_PROFILER_ROW_LIMIT)
-    rows.add_argument("--output", "-o")
-
-    calibration = sub.add_parser("calibrate", help="record samples or bind profiler observations")
-    verbs = calibration.add_subparsers(dest="calibration_verb", required=True)
-    calibrate = verbs.add_parser("record")
-    calibrate.add_argument("store")
-    calibrate.add_argument("samples", help="JSONL: key, duration_ms, run_id, repeat_index, source, split")
-    calibrate.add_argument("--output", "-o")
-
-    bind = verbs.add_parser("bind-profiler")
-    bind.add_argument("catalogue")
-    bind.add_argument("store")
-    bind.add_argument("bindings", help="JSONL with variant, key, run_id, split")
-    bind.add_argument("--output", "-o")
-
-    validate = sub.add_parser("validate")
-    validate.add_argument("prediction")
-    validate.add_argument("observation")
-    validate.add_argument("--boundary", required=True)
-    validate.add_argument("--output", "-o")
-
-
-    study = sub.add_parser("study", help="compare explicit candidates across operator or graph probes")
-    study.add_argument("manifest")
-    add_admission_mode(study, default=None)
-    study.add_argument("--primitives")
-    study.add_argument("--output", "-o")
-
-    accuracy = sub.add_parser("accuracy", help="independent matched-boundary accuracy and trend report")
-    accuracy.add_argument("packet")
-    accuracy.add_argument("--output", "-o")
-
-    call = sub.add_parser("call", help="compose a complete declared callback and repetition protocol")
-    call.add_argument("case")
-    call.add_argument("declaration", help="builder, arguments and optional protocol mapping")
-    add_prediction_extension_arguments(call)
-    call.add_argument("--include-submission", action="store_true")
-    call.add_argument("--output", "-o")
-
-    alignment = sub.add_parser("compare-calls", help="conditional historical event/call boundary comparison")
-    alignment.add_argument("case")
-    alignment.add_argument("protocol")
-    alignment.add_argument("--root", default=".", help="base for protocol source paths")
-    alignment.add_argument("--include-submission", action="store_true",
-                           help="also evaluate a separately declared host submission scenario")
-    alignment.add_argument("--submission", help="JSON host submission declaration, never a timing fit")
-    alignment.add_argument("--max-predictions", type=int, default=DEFAULT_MAX_PREDICTIONS)
-    alignment.add_argument("--max-conditions", type=int, default=DEFAULT_MAX_CONDITIONS)
-    alignment.add_argument("--output", "-o")
-
-
-def _add_compose_and_waterfall_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
-    compose = sub.add_parser("compose", help="deterministically synthesize a complete simulation Case")
-    compose.add_argument("--model")
-    compose.add_argument("--hardware")
-    compose.add_argument("--language-model-only", action="store_true")
-    add_admission_mode(compose)
-    for flag in ("--tp", "--dp", "--ep", "--pp", "--pcp", "--dcp", "--concurrency"):
-        compose.add_argument(flag, type=int)
-    compose.add_argument("--sp", action=argparse.BooleanOptionalAction, default=None)
-    for flag in ("--num-devices", "--ranks-per-node", "--layers", "--max-num-seqs",
-                 "--max-num-batched-tokens", "--max-model-len"):
-        compose.add_argument(flag, type=int)
-    compose.add_argument("--quant", "--quant-scheme")
-    compose.add_argument("--experts", type=int, dest="experts")
-    compose.add_argument("--top-k", type=int, dest="top_k")
-    compose.add_argument("--prompt-tokens", type=int, default=None)
-    compose.add_argument("--output-tokens", type=int, default=None)
-    compose.add_argument("--prefix-tokens", type=int)
-    compose.add_argument("--async-scheduling", action=argparse.BooleanOptionalAction, default=None)
-    compose.add_argument("--graph-mode", choices=("none", "full", "piecewise"), default=None)
-    compose.add_argument("--mtp-tokens", type=int, default=None)
-    compose.add_argument("--mtp-accept", type=parse_mtp_accept, help=MTP_ACCEPT_HELP)
-    _add_speculation_method(compose)
-    compose.add_argument("--ttft-slo-ms", type=float, default=None)
-    compose.add_argument("--tpot-slo-ms", type=float, default=None)
-    compose.add_argument("--va-recommended", action=argparse.BooleanOptionalAction, default=None,
-                         help="enable or disable the recommended serving-stack preset (default ON)")
-    compose.add_argument("--raw-eager", action="store_true",
-                         help="disable all optional production fusions and offloading")
-    compose.add_argument("--engram-cpu-offload", action=argparse.BooleanOptionalAction, default=None)
-    compose.add_argument("--multistream-overlap-shared-expert", action=argparse.BooleanOptionalAction, default=None)
-    compose.add_argument("--enable-shared-expert-dp", action=argparse.BooleanOptionalAction, default=None)
-    compose.add_argument("--parallel", choices=("auto", "fixed"), default=None)
-    compose.add_argument(
-        "--deployment", "--deployment-mode", dest="deployment",
-        choices=("colocated", "pd_disaggregated", "pd_prefill", "pd_decode"), default=None,
+    group.add_argument(
+        "--stdout-only",
+        dest="stdout_only",
+        action="store_true",
+        default=False,
+        help="Suppress artifact/spill writes and emit strictly on stdout.",
     )
-    compose.add_argument("--role", choices=("colocated", "pd_prefill", "pd_decode"), default=None)
-    compose.add_argument("--topology-preset", default=None)
-    compose.add_argument("--kv-cache-dtype", type=normalize_kv_cache_dtype, choices=REPORT_CACHE_DTYPES)
-    compose.add_argument("--indexer-kv-dtype", default=None)
-    compose.add_argument("--structure-only", action="store_true",
-                         help="allow graph/structure composition without serving prompt/output lengths")
-    compose.add_argument("--stack", default=None, help="registered runtime stack name or manifest path (domain-aware default when omitted)")
-    compose.add_argument("--stack-manifest", default=None, help="explicit JSON stack manifest path")
-    compose.add_argument("--feature-track", default="shipping",
-                         choices=("eager", "shipping", "proposed", "target"))
-    enable_opt_default: list[str] = []
-    compose.add_argument("--enable-opt", action="append", default=enable_opt_default, help="enable individual OptimizationMechanism ID")
-    disable_opt_default: list[str] = []
-    compose.add_argument("--disable-opt", action="append", default=disable_opt_default, help="exclude individual OptimizationMechanism ID")
-    compose.add_argument("--block-size", type=int, default=None, help="explicit KV block size (auto-resolved when omitted)")
-    compose.add_argument("--output", "-o")
-    add_stdout_only_argument(compose)
-    add_runtime_arguments(compose, command="compose")
-
-    ft = sub.add_parser("feature-tracks", help="4-level waterfall (eager -> shipping -> proposed -> target -> roofline)")
-    add_admission_mode(ft)
-    ft.add_argument("--model", required=True)
-    ft.add_argument("--hardware", default="a3")
-    ft.add_argument("--stack", default=None)
-    ft.add_argument("--stack-manifest", default=None)
-    ft.add_argument("--phase", choices=STEP_PHASES, default="decode")
-    ft.add_argument("--tokens", type=int, default=1)
-    ft.add_argument("--context", type=int, default=DEFAULT_WATERFALL_CONTEXT)
-    ft.add_argument("--sequences", type=int, default=DEFAULT_WATERFALL_SEQUENCES)
-    ft.add_argument("--scope", choices=("body", "model"), default="model")
-    for flag in ("--tp", "--dp", "--ep", "--pp", "--pcp", "--dcp",
-                 "--num-devices", "--ranks-per-node", "--layers", "--mtp-tokens"):
-        ft.add_argument(flag, type=int, default=None)
-    ft.add_argument("--mtp-accept", type=parse_mtp_accept, help=MTP_ACCEPT_HELP)
-    _add_speculation_method(ft)
-    ft.add_argument("--quant", default=None)
-    ft.add_argument("--kv-cache-dtype", type=normalize_kv_cache_dtype, choices=REPORT_CACHE_DTYPES)
-    ft.add_argument("--indexer-kv-dtype", default=None)
-    ft.add_argument("--topology-preset", default=None)
-    ft.add_argument("--no-ablate-prs", dest="ablate_prs", action="store_false")
-    ft.add_argument("--output", "-o")
-
-
-def _add_sweep_efficiency_sla_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
-    sweep = sub.add_parser("sweep", help="multi-topology parallel sharding and P/D disaggregation Pareto solver")
-    sweep.add_argument("case")
-    sweep.add_argument("--mode", choices=("topology", "pd", "auto"), default="topology")
-    sweep.add_argument("--decode-case")
-    sweep.add_argument("--num-devices", type=int, default=None)
-    sweep.add_argument("--sla-ms", type=float, default=None)
-    sweep.add_argument("--ttft-sla-ms", type=float, default=None)
-    sweep.add_argument("--tpot-sla-ms", type=float, default=None)
-    sweep.add_argument("--context", type=int, default=None)
-    sweep.add_argument("--prompt-tokens", type=int, default=None)
-    sweep.add_argument("--output-tokens", type=int, default=None)
-    sweep.add_argument("--output-budget", type=int, default=None)
-    sweep.add_argument(
-        "--deployment", "--deployment-mode", dest="deployment",
-        choices=("colocated", "pd_disaggregated", "pd_prefill", "pd_decode"), default=None,
+    group.add_argument(
+        "--schema",
+        dest="schema",
+        action="store_true",
+        default=False,
+        help="Emit unified mindie-cli-schema/1 JSON and exit.",
     )
-    sweep.add_argument("--pd-transfer-mode",
-                       choices=("auto", "direct_blocking_d2d", "layerwise_overlap_d2d", "pooled_dram_ssd"), default=None)
-    _add_kv_transfer_rate(sweep)
-    sweep.add_argument("--arrival-rps", type=positive_budget, help="offered PD request arrivals per second")
-    sweep.add_argument("--pool-dram-ratio", type=float, default=None)
-    sweep.add_argument("--pool-ssd-ratio", type=float, default=0.0)
-    sweep.add_argument("--pool-prefix-hit-ratio", type=float, default=0.0)
-    sweep.add_argument("--ddr-bw-gbps", type=float, default=None)
-    sweep.add_argument("--ssd-bw-gbps", type=float, default=None)
-    sweep.add_argument("--phase", choices=STEP_PHASES, default="decode")
-    sweep.add_argument("--scope", choices=("body", "model"), default="model")
-    sweep.add_argument("--allow-pp", dest="allow_pp", action="store_true", default=True)
-    sweep.add_argument("--no-pp", dest="allow_pp", action="store_false")
-    sweep.add_argument("--allow-pcp", dest="allow_pcp", action="store_true", default=True)
-    sweep.add_argument("--no-pcp", dest="allow_pcp", action="store_false")
-    sweep.add_argument("--allow-dcp", dest="allow_dcp", action="store_true", default=True)
-    sweep.add_argument("--no-dcp", dest="allow_dcp", action="store_false")
-    sweep.add_argument("--dcp-candidates", default=None, help="comma-separated DCP degrees")
-    sweep.add_argument("--num-devices-grid", default=None, help="comma-separated device counts, e.g. 2,4,8")
-    sweep.add_argument("--tokens-per-seq", type=int)
-    sweep.add_argument("--max-sequences-per-dp", type=int, default=DEFAULT_SWEEP_MAX_SEQUENCES)
-    sweep.add_argument("--candidates", default=None, help="JSON list of explicit candidate mappings")
-    sweep.add_argument("--two-stage", dest="two_stage", action="store_true", default=True)
-    sweep.add_argument("--no-two-stage", dest="two_stage", action="store_false")
-    sweep.add_argument("--finalist-top-k", type=int, default=None)
-    sweep.add_argument("--candidate-timeout-s", type=float, default=None)
-    sweep.add_argument("--output-jsonl", default=None)
-    sweep.add_argument("--checkpoint-jsonl", default=None)
-    sweep.add_argument("--isolate-workers", action="store_true")
-    sweep.add_argument("--resume", action="store_true")
-    sweep.add_argument("--progress", action="store_true")
-    sweep.add_argument("--output", "-o")
-    add_runtime_arguments(sweep, command="sweep")
-    sweep.add_argument("--jobs", default="auto", help="worker budget for independent topology candidates")
-    sweep.add_argument("--hardware-derivations", default=None, help="JSON file with named derivation records")
-    add_execution_arguments(sweep)
-    add_admission_mode(sweep)
-
-    eff = sub.add_parser("efficiency", help="operator-level MBU/MFU decomposition and physical roofline analysis")
-    eff.add_argument("case")
-    eff.add_argument("--phase", choices=STEP_PHASES, default="decode")
-    eff.add_argument("--tokens", type=int, default=1)
-    eff.add_argument("--context", type=int, default=DEFAULT_EFF_CONTEXT)
-    eff.add_argument("--sequences", type=int, default=1)
-    eff.add_argument("--scope", choices=("body", "model"), default="model")
-    eff.add_argument("--fit-targets", action="store_true")
-    eff.add_argument("--observed-durations")
-    eff.add_argument("--pmu")
-    eff.add_argument("--skip-graph", action="store_true")
-    eff.add_argument("--output", "-o")
-    add_admission_mode(eff)
-
-    sla = sub.add_parser("sla", help="SLA-constrained concurrency and hardware scaling solver")
-    sla.add_argument("case")
-    sla.add_argument("--sla-ms", type=float, default=None)
-    sla.add_argument("--context", type=int, default=None)
-    sla.add_argument("--phase", choices=STEP_PHASES, default="decode")
-    sla.add_argument("--scope", choices=("body", "model"), default="model")
-    sla.add_argument("--tokens-per-seq", type=int)
-    sla.add_argument("--emitted-tokens-per-seq", type=float)
-    sla.add_argument("--max-sequences-per-dp", type=int, default=DEFAULT_SWEEP_MAX_SEQUENCES)
-    sla.add_argument("--output-budget", type=int, default=None)
-    for flag in ("--hbm-bw-scale", "--cube-flops-scale", "--vector-ops-scale",
-                 "--link-bw-scale", "--hbm-capacity-scale"):
-        sla.add_argument(flag, type=float)
-    sla.add_argument("--scenarios")
-    sla.add_argument("--sensitivity", choices=("baseline", "full"), default="baseline",
-                     help="baseline = one counterfactual (fast default); full = all documented counterfactuals")
-    sla.add_argument("--jobs", default="auto", help="worker budget for the flat (sku, scenario) pool")
-    sla.add_argument("--output", "-o")
-    add_runtime_arguments(sla, command="sla")
-    add_execution_arguments(sla)
-    add_admission_mode(sla)
 
 
-def parse_placement(command: str, rest: Sequence[str]) -> tuple[argparse.Namespace, tuple[str, ...]]:
-    """Consume product placement flags without loading the placement service."""
-    head, tail = _split_double_dash(rest)
-    parser = SimArgumentParser(add_help=False)
-    parser.set_defaults(target=None)
-    if not onboarding_owns_target(command, head):
-        parser.add_argument("--target")
-    parser.add_argument("--force-local", "--local", action="store_true")
-    placement, native = parser.parse_known_args(head)
-    return placement, (*native, *tail)
+def _add_spec_args(sub: argparse.ArgumentParser) -> None:
+    inp = sub.add_argument_group("scenario input")
+    inp.add_argument("--from-script", dest="from_script", default=None, help="Zero-execution launch script path (or '-' for stdin).")
+    inp.add_argument("--model", dest="model", default=None, help="Catalog model ID or local HuggingFace config directory.")
+    inp.add_argument("--hardware", "--sku", dest="hardware", default=None, help="Target Ascend SKU or alias (e.g. a3, a5, Ascend910_9362).")
+    inp.add_argument("--num-devices", dest="num_devices", type=int, default=None, help="Total Ascend device count.")
+    inp.add_argument("--ranks-per-node", dest="ranks_per_node", type=int, default=None, help="Ranks per node.")
+    inp.add_argument("--topology-preset", dest="topology_preset", default=None, help="Cluster interconnect topology preset.")
+    inp.add_argument("--superpod-size", dest="superpod_size", type=int, default=None, help="Superpod die count.")
 
-
-def _add_report_and_matrix_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
-    add_export_commands(sub)
-    export = sub.choices["export"]
-    export.add_argument("--accept-len", "--mtp-accept", dest="accept_len", default=1.0,
-                        type=parse_mtp_accept, help=MTP_ACCEPT_HELP)
-    for command in ("export", "export-xlsx"):
-        leaf = sub.choices[command]
-        cache = leaf._option_string_actions["--cache-dtype"]
-        cache.option_strings = [*cache.option_strings, "--kv-cache-dtype"]
-        leaf._option_string_actions["--kv-cache-dtype"] = cache
-        cache.type = normalize_kv_cache_dtype
-        cache.choices = REPORT_CACHE_DTYPES
-    proposals = export._option_string_actions["--spec-tokens"]
-    proposals.option_strings = [*proposals.option_strings, "--mtp-tokens"]
-    export._option_string_actions["--mtp-tokens"] = proposals
-    export._option_string_actions["--spec-method"].choices = None
-    matrix = sub.add_parser("matrix", help="multi-model operator matrix and bench-plan export", conflict_handler="resolve")
-    add_matrix_arguments(matrix)
-    matrix.add_argument("--mtp-accept", type=parse_mtp_accept, help=MTP_ACCEPT_HELP)
-    report_accept = sub.choices["report"]._option_string_actions["--mtp-accept"]
-    report_accept.type = parse_mtp_accept
-    report_accept.help = MTP_ACCEPT_HELP
-    report = sub.choices["report"]
-    report._option_string_actions["--spec-method"].choices = None
-    report.add_argument("--no-kv-pooling", dest="kv_pooling", action="store_const", const="off")
-
-
-def build_parser(*, prog: str = "mindie sim") -> argparse.ArgumentParser:
-    """Build the complete argument parser organized with turnkey commands first."""
-    root = SimArgumentParser(
-        prog=prog,
-        description=CLI_HELP_DESCRIPTION,
-        epilog=CLI_HELP_EPILOG.replace("mindie sim", prog),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+    par = sub.add_argument_group("parallel overrides")
+    par.add_argument("--tp", type=int, default=None, help="Tensor parallel degree.")
+    par.add_argument("--dp", type=int, default=None, help="Data parallel degree.")
+    par.add_argument("--ep", type=int, default=None, help="Expert parallel degree.")
+    par.add_argument("--pp", type=int, default=None, help="Pipeline parallel degree.")
+    par.add_argument("--pcp", type=int, default=None, help="Prefill context parallel degree.")
+    par.add_argument("--dcp", type=int, default=None, help="Decode context parallel degree.")
+    par.add_argument("--sp", action=argparse.BooleanOptionalAction, default=None, help="Enable or disable sequence parallelism.")
+    par.add_argument(
+        "--shared-expert-dp",
+        dest="shared_expert_dp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable shared-expert data parallelism.",
     )
-    sub = root.add_subparsers(dest="command", required=True)
-    _add_report_and_matrix_parsers(sub)
-    screen = sub.add_parser("screen", help="screen candidate configurations against modeled capacity and timing")
-    add_admission_mode(screen)
-    screen.add_argument("--input-file", required=True, help="JSON candidate array or '-' for stdin")
-    screen.add_argument("--metric-name", default="throughput_tok_s")
-    screen.add_argument("--direction", choices=("maximize", "minimize"), default="maximize")
-    screen.add_argument("--unit")
-    screen.add_argument("--calibration-profile", type=Path)
-    screen.add_argument("--json", action="store_true")
-    screen.add_argument("--output", "-o", help="write a screening result for experiment import")
-    _add_catalog_and_solve_parsers(sub)
-    add_onboarding_commands(sub)
-    add_sku_commands(sub)
-    _add_sweep_efficiency_sla_parsers(sub)
-    _add_compose_and_waterfall_parsers(sub)
-    _add_sdk_step_parsers(sub)
-    _add_eval_and_obs_parsers(sub)
-    add_diff_campaign_arguments(sub.add_parser("diff-campaigns", help="compare two sealed benchmark campaigns"))
-    for command in ("reconcile", "diff-trace"):
-        reconcile = sub.add_parser(command, help="compare a canonical step with a scoped profiler capture")
-        case_input = reconcile.add_mutually_exclusive_group(required=True)
-        case_input.add_argument("case", nargs="?", help="JSON simulation case")
-        case_input.add_argument("--case", dest="case_option", help="JSON simulation case")
-        reconcile.add_argument("--kernel-csv", required=True, help="profiler kernel_details.csv")
-        reconcile.add_argument("--capture", required=True, help="JSON capture boundary and accounting metadata")
-        reconcile.add_argument("--trace", help="optional trace_view.json with event and region metadata")
-        reconcile.add_argument("--phase", choices=STEP_PHASES, required=True)
-        reconcile.add_argument("--scope", choices=("model", "body"), default="model")
-        reconcile.add_argument("--tokens", type=int, required=True)
-        reconcile.add_argument("--context", type=int, required=True)
-        reconcile.add_argument("--sequences", type=int, default=1)
-        fit_capture_default: list[str] = []
-        reconcile.add_argument("--fit-capture", action="append", default=fit_capture_default, help="capture URI used for calibration")
-        reconcile.add_argument(
-            "--dvfs-mode", choices=("auto", "piecewise", "scalar_callback"), default="auto",
-            help="choose how to replay the expected step at the observed clock",
-        )
-        reconcile.add_argument("--no-scorecard", action="store_true", help="omit the 3D scorecard")
-        reconcile.add_argument("--quiet", action="store_true", help="disable progress heartbeats")
-        add_stdout_only_argument(reconcile)
-        reconcile.add_argument("--output", "-o")
 
-    for command, choices in (
-        ("compare", ("skus", "study", "cohorts")),
-        ("obs", ("inventory", "index", "find", "rows", "validate", "accuracy", "compare-calls", "scoreboard",
-                 "subgraph-parity", "bench-packets", "diff-campaigns")),
-    ):
-        group = sub.add_parser(command, help=f"Available {command} routes: {', '.join(choices)}")
-        group.add_argument("subcommand", choices=choices)
+    opt = sub.add_argument_group("runtime & optimization overrides")
+    opt.add_argument("--stack", default=None, help="Serving stack profile identifier.")
+    opt.add_argument("--stack-pin", dest="stack_pin", default=None, help="Pinned serving stack release.")
+    opt.add_argument("--cann-version", dest="cann_version", default=None, help="CANN release version (e.g. 9.3).")
+    opt.add_argument("--hccl-op-expansion-mode", dest="hccl_op_expansion_mode", default=None, help="HCCL op expansion mode (aiv|aicpu|host).")
+    opt.add_argument("--task-queue-level", dest="task_queue_level", type=int, default=None, help="TASK_QUEUE_ENABLE level (0|1|2).")
+    opt.add_argument("--quant", default=None, help="Quantization recipe (bf16|w8a8|w8a8_dynamic|w4a8|mxfp8|mxfp4|fp8).")
+    opt.add_argument("--kv-cache-dtype", dest="kv_cache_dtype", default=None, help="KV cache dtype.")
+    opt.add_argument("--indexer-kv-dtype", dest="indexer_kv_dtype", default=None, help="DSA indexer KV dtype.")
+    opt.add_argument("--graph-capture", dest="graph_capture", default=None, help="Graph capture mode (eager|piecewise|full|decode_only_graph_capture|full_and_piecewise).")
+    opt.add_argument("--torch-compile", dest="torch_compile", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable torch.compile.")
+    opt.add_argument("--npugraph-ex", dest="npugraph_ex", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable npugraph_ex.")
+    opt.add_argument("--flashcomm1", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable FlashComm1.")
+    opt.add_argument("--fused-mc2", dest="fused_mc2", type=int, default=None, help="Fused MC2 level (0|1|2|3).")
+    opt.add_argument("--prefill-mc2", dest="prefill_mc2", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable prefill MC2.")
+    opt.add_argument("--force-eplb", dest="force_eplb", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable force EPLB.")
+    opt.add_argument("--mlapo", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable MLAPO.")
+    opt.add_argument(
+        "--multistream-shared-expert",
+        dest="multistream_shared_expert",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable multistream shared-expert overlap.",
+    )
+    opt.add_argument("--moe-comm-mode", dest="moe_comm_mode", default=None, help="MoE communication mode (auto|allgather|alltoall|mc2).")
 
-    accel = sub.add_parser("build-accel", help="compile or verify the C11 runtime kernel")
-    accel.add_argument("--force", action="store_true", help="recompile even when cached")
-    accel.add_argument("--check", action="store_true", help="verify cached artifact without compiling")
-    accel.add_argument("--output", "-o")
+    spec_wl = sub.add_argument_group("speculation, workload & expert overrides")
+    spec_wl.add_argument("--spec-method", dest="spec_method", default=None, help="Speculation method (none|mtp|eagle|eagle3|dflash|dflash2|dspark).")
+    spec_wl.add_argument("--draft-model", dest="draft_model", default=None, help="Draft model ID/path.")
+    spec_wl.add_argument("--proposal-tokens", dest="proposal_tokens", type=int, default=None, help="Speculative proposal token count.")
+    spec_wl.add_argument("--acceptance-length", dest="acceptance_length", type=float, default=None, help="Expected speculative acceptance length.")
+    spec_wl.add_argument("--recover-ssm", dest="recover_ssm", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable SSM rollback recovery.")
+    spec_wl.add_argument("--prompt-tokens", dest="prompt_tokens", type=int, default=None, help="Workload prompt length.")
+    spec_wl.add_argument("--output-tokens", dest="output_tokens", type=int, default=None, help="Workload output length.")
+    spec_wl.add_argument("--concurrency", "--batch", dest="concurrency", type=int, default=None, help="Serving concurrency / batch size.")
+    spec_wl.add_argument("--prefix-tokens", dest="prefix_tokens", type=int, default=None, help="Cached prefix length.")
+    spec_wl.add_argument("--block-size", dest="block_size", type=int, default=None, help="KV cache allocator block size.")
+    spec_wl.add_argument("--max-model-len", dest="max_model_len", type=int, default=None, help="Maximum sequence length.")
+    spec_wl.add_argument("--max-num-seqs", dest="max_num_seqs", type=int, default=None, help="Maximum concurrent sequences.")
+    spec_wl.add_argument("--max-num-batched-tokens", dest="max_num_batched_tokens", type=int, default=None, help="Maximum batched tokens per step.")
+    spec_wl.add_argument("--role", default=None, help="Serving role (colocated|prefill|decode|pd_prefill|pd_decode|pd_disaggregated).")
+    spec_wl.add_argument("--ttft-slo-ms", dest="ttft_slo_ms", type=float, default=None, help="TTFT SLO ceiling in ms.")
+    spec_wl.add_argument("--tpot-slo-ms", dest="tpot_slo_ms", type=float, default=None, help="TPOT SLO ceiling in ms.")
+    spec_wl.add_argument("--layers", type=int, default=None, help="Expert override: layer count (requires non-certified tier).")
+    spec_wl.add_argument("--n-routed-experts", dest="n_routed_experts", type=int, default=None, help="Expert override: routed expert count.")
+    spec_wl.add_argument("--num-experts-per-tok", dest="num_experts_per_tok", type=int, default=None, help="Expert override: active top-k experts.")
+    spec_wl.add_argument(
+        "--admission-tier",
+        dest="admission_tier",
+        choices=("certified_shipping", "structural_probe", "counterfactual_hypothesis"),
+        default=None,
+        help="Explicit admission tier.",
+    )
+    spec_wl.add_argument(
+        "--override",
+        dest="overrides",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="Dotted canonical spec override KEY=VALUE (repeatable; validates canonical names).",
+    )
+
+
+def _add_step_args(sub: argparse.ArgumentParser) -> None:
+    step = sub.add_argument_group("step workload")
+    step.add_argument("--phase", choices=("decode", "prefill", "verify", "denoise"), default="decode", help="Step execution phase.")
+    step.add_argument("--bs", type=int, default=None, help="Step batch size override.")
+    step.add_argument("--ctx", "--context", dest="ctx", type=int, default=None, help="KV context length for decode/verify.")
+    step.add_argument("--prompt-len", dest="prompt_len", type=int, default=None, help="Prompt length for prefill step.")
+    step.add_argument("--prefix-len", dest="prefix_len", type=int, default=None, help="Cached prefix length for prefill step.")
+    step.add_argument("--draft-tokens", dest="draft_tokens", type=int, default=None, help="Draft proposal tokens for verify step.")
+    step.add_argument("--denoise-steps", dest="denoise_steps", type=int, default=None, help="Denoise step count for diffusion.")
+    step.add_argument("--kv-pool-num-blocks", dest="kv_pool_num_blocks", type=int, default=None, help="Override physical KV pool block count.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the clean-sheet ``mindie sim`` root ArgumentParser."""
+    root = argparse.ArgumentParser(
+        prog="mindie sim",
+        description="Causal Ascend NPU performance simulator, counterfactual comparator, and trace reconciler.",
+        allow_abbrev=False,
+    )
+    root.add_argument("--json", dest="as_json", action="store_true", default=False, help="Emit canonical mindie.result/1 JSON.")
+    root.add_argument("--schema", dest="schema", action="store_true", default=False, help="Emit unified mindie-cli-schema/1 JSON and exit.")
+    subparsers = root.add_subparsers(dest="command", metavar="<subcommand>")
+
+    # 1. explain
+    p_explain = subparsers.add_parser(
+        "explain",
+        help="Explain causal Spec -> Policy -> Op -> Kernel -> Bottleneck attribution (supports --against-trace).",
+        allow_abbrev=False,
+    )
+    _add_spec_args(p_explain)
+    _add_step_args(p_explain)
+    eg = p_explain.add_argument_group("causal explanation")
+    eg.add_argument("--spec-field", dest="spec_field", default=None, help="Forward impact trace from a Spec field (e.g. opt.fused_mc2).")
+    eg.add_argument("--kernel-id", dest="kernel_id", default=None, help="Backward root-cause trace from a physical kernel ID.")
+    eg.add_argument("--bottleneck", dest="bottleneck", default=None, help="Backward root-cause trace from a bottleneck resource.")
+    eg.add_argument("--against-trace", dest="against_trace", default=None, help="Compare ordered kernels against observed trace CSV/JSON.")
+    _add_output_args(p_explain)
+
+    # 2. predict
+    p_predict = subparsers.add_parser(
+        "predict",
+        help="Predict single-step latency/bottlenecks (--step) or serving KPIs (--service).",
+        allow_abbrev=False,
+    )
+    _add_spec_args(p_predict)
+    _add_step_args(p_predict)
+    mode_grp = p_predict.add_mutually_exclusive_group()
+    mode_grp.add_argument("--step", action="store_true", default=False, help="Run single-step prediction (default).")
+    mode_grp.add_argument("--service", action="store_true", default=False, help="Run serving TTFT/TPOT/throughput prediction.")
+    _add_output_args(p_predict)
+
+    # 3. compare
+    p_compare = subparsers.add_parser(
+        "compare",
+        help="Run controlled counterfactual interventions against a baseline step.",
+        allow_abbrev=False,
+    )
+    _add_spec_args(p_compare)
+    _add_step_args(p_compare)
+    cg = p_compare.add_argument_group("counterfactual interventions")
+    cg.add_argument(
+        "--arm",
+        dest="arms",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="Counterfactual arm 'name:field=val[,field2=val2]' (repeatable).",
+    )
+    cg.add_argument(
+        "--combine",
+        dest="combines",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="Combined counterfactual 'combo:arm1+arm2' (repeatable).",
+    )
+    cg.add_argument("--interventions", default=None, help="JSON file defining counterfactual arms.")
+    cg.add_argument("--target-reduction-pct", dest="target_reduction_pct", type=float, default=10.0, help="Target step-time reduction percentage.")
+    _add_output_args(p_compare)
+
+    # 4. reconcile
+    p_reconcile = subparsers.add_parser(
+        "reconcile",
+        help="Reconcile predicted physical kernels against an observed device trace or capture.",
+        allow_abbrev=False,
+    )
+    _add_spec_args(p_reconcile)
+    _add_step_args(p_reconcile)
+    rg = p_reconcile.add_argument_group("trace reconciliation")
+    rg.add_argument("--trace", default=None, help="Observed kernel_details.csv or trace JSON for ordered launch reconciliation.")
+    rg.add_argument("--case", default=None, help="Optional capture case JSON for 4-layer profiler reconciliation.")
+    rg.add_argument("--capture", default=None, help="Optional capture metadata JSON for 4-layer profiler reconciliation.")
+    rg.add_argument("--kernel-csv", dest="kernel_csv", default=None, help="Optional profiler kernel_details.csv for 4-layer reconciliation.")
+    rg.add_argument("--scope", choices=("model", "body", "subgraph"), default="model", help="Reconciliation scope.")
+    rg.add_argument("--dvfs-mode", dest="dvfs_mode", choices=("auto", "piecewise", "scalar_callback"), default="scalar_callback", help="DVFS clock replay mode.")
+    rg.add_argument("--no-scorecard", dest="no_scorecard", action="store_true", default=False, help="Omit 3D scorecard in capture reconciliation.")
+    rg.add_argument("--fit-capture", dest="fit_capture", action="append", default=argparse.SUPPRESS, help="Fit capture URI excluded for disjointness audit.")
+    rg.add_argument("--tokens", type=int, default=1, help="Query tokens for capture reconciliation.")
+    rg.add_argument("--sequences", type=int, default=1, help="Active sequence count for capture reconciliation.")
+    _add_output_args(p_reconcile)
+
+    # 5. sweep
+    p_sweep = subparsers.add_parser(
+        "sweep",
+        help="Sweep parallel/batch/quantization grids while preserving OOM and failure records.",
+        allow_abbrev=False,
+    )
+    _add_spec_args(p_sweep)
+    _add_step_args(p_sweep)
+    sg = p_sweep.add_argument_group("sweep grid")
+    sg.add_argument("--tp-grid", dest="tp_grid", default=None, help="Comma-separated TP degrees (e.g. 1,2,4).")
+    sg.add_argument("--dp-grid", dest="dp_grid", default=None, help="Comma-separated DP degrees (e.g. 1,2).")
+    sg.add_argument("--ep-grid", dest="ep_grid", default=None, help="Comma-separated EP degrees (e.g. 1,2,4).")
+    sg.add_argument("--pp-grid", dest="pp_grid", default=None, help="Comma-separated PP degrees (e.g. 1,2).")
+    sg.add_argument("--batch-grid", dest="batch_grid", default=None, help="Comma-separated batch sizes (e.g. 1,4,8).")
+    sg.add_argument("--quant-grid", dest="quant_grid", default=None, help="Comma-separated quantization recipes.")
+    sg.add_argument("--graph-capture-grid", dest="graph_capture_grid", default=None, help="Comma-separated graph capture modes.")
+    sg.add_argument("--mode", choices=("step", "service"), default="step", help="Evaluate each candidate in step or service mode.")
+    sg.add_argument(
+        "--rank-by",
+        dest="rank_by",
+        choices=("step_time_ns", "tpot_ms", "throughput_tokens_per_s"),
+        default="step_time_ns",
+        help="Ranking metric for feasible candidates.",
+    )
+    sg.add_argument("--budget-s", dest="budget_s", type=float, default=None, help="Time budget in seconds for bounded sweep execution.")
+    sg.add_argument("--allow-slow-local", dest="allow_slow_local", action="store_true", default=False, help="Allow large local sweeps.")
+    _add_output_args(p_sweep)
+
+    # 6. catalog
+    p_catalog = subparsers.add_parser(
+        "catalog",
+        help="Inspect bundled models, Ascend hardware SKUs, architecture presets, and quantization recipes.",
+        allow_abbrev=False,
+    )
+    p_catalog.add_argument("name", nargs="?", default=None, help="Optional model ID or hardware SKU to inspect.")
+    p_catalog.add_argument("--models", action="store_true", default=False, help="Include bundled model catalog.")
+    p_catalog.add_argument("--hardware", dest="hardware_list", action="store_true", default=False, help="Include Ascend hardware SKUs.")
+    p_catalog.add_argument("--presets", action="store_true", default=False, help="Include architecture presets.")
+    p_catalog.add_argument("--quant", dest="quant_list", action="store_true", default=False, help="Include quantization presets.")
+    p_catalog.add_argument("--search", default=None, help="Filter catalog entries by substring.")
+    _add_output_args(p_catalog)
+
+    # 7. calibrate
+    p_calibrate = subparsers.add_parser(
+        "calibrate",
+        help="Inspect SKU primitive calibration status, verify bundles, or fit primitives from captures.",
+        allow_abbrev=False,
+    )
+    p_calibrate.add_argument("--sku", default=None, help="Inspect calibration badge and primitive table for one SKU.")
+    p_calibrate.add_argument("--bundle", default=None, help="Verify and summarize a sealed calibration bundle directory.")
+    p_calibrate.add_argument(
+        "--fit",
+        dest="fit_captures",
+        action="append",
+        default=argparse.SUPPRESS,
+        help="Fit primitives from one or more capture JSON files (repeatable).",
+    )
+    p_calibrate.add_argument("--campaign-id", dest="campaign_id", default="cli_calibration", help="Campaign ID when sealing a calibration bundle.")
+    _add_output_args(p_calibrate)
+
     return root
 
 
+def parse_cli_args(argv: Sequence[str]) -> SimCliArgs:
+    """Parse ``argv`` into a strictly typed ``SimCliArgs`` instance."""
+    ns = SimCliArgs()
+    return build_parser().parse_args(list(argv), namespace=ns)
+
+
+parser = build_parser
+
 __all__ = [
-    "CliRoute",
-    "DELEGATED_COMMANDS",
+    "SIM_SUBCOMMANDS",
+    "SimCliArgs",
     "build_parser",
-    "resolve_route",
+    "parse_cli_args",
+    "parser",
 ]

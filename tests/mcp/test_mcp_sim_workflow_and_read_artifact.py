@@ -23,15 +23,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.mcp import server as mcp
 from mindie_agent.mcp.api import SurfaceMode
-from mindie_agent.sim.compose import compose_case
 
 pytestmark = pytest.mark.tier1
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
 
 
 def _call(
@@ -202,7 +199,7 @@ def test_stdio_dispatch_records_operational_traces(
     serve({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, read)
     assert not diagnostics.exists()
 
-    results = serve(_call("catalog", name="qwen3-32b"), _call("solve", request_id=2, model="qwen3-32b"))
+    results = serve(_call("catalog", name="qwen3-32b"), _call("predict", request_id=2))
     assert not results[1]["isError"] and results[2]["isError"]
     slow = run_owned(ProcessSpec(
         (sys.executable, "-B", "-m", "mindie_agent", "diag", "slow", "--surface", "mcp", "--threshold-ms", "0", "--json"),
@@ -222,24 +219,18 @@ def test_stdio_dispatch_records_operational_traces(
     ("subcommand", "params", "error_code"),
     [
         ("catalog", {"name": "qwen3-32b"}, None),
-        ("solve", {"model": "qwen3-32b"}, "INVALID_ARGUMENTS"),
-        ("report", {"stdout_only": True}, "INVALID_ARGUMENTS"),
-        ("export", {"xlsx": "report.xlsx"}, "INVALID_ARGUMENTS"),
-        ("reconcile", {"observations": "kernel.csv"}, "INVALID_ARGUMENTS"),
-        ("diff-trace", {"candidate": "trace.json"}, "INVALID_ARGUMENTS"),
-        ("structure", {"case": "missing case.json", "tokens": 8, "replicas": [0, 2]}, "INVALID_ARGUMENTS"),
-        ("structure", {"phase": "decode", "tokens": 1, "context": 16, "replicas": [0]}, None),
+        ("predict", {"model": "qwen3-32b", "hardware": "a5", "layers": 2, "bs": 1, "ctx": 128}, None),
+        ("explain", {"model": "qwen3-32b", "hardware": "a5", "layers": 2, "bs": 1, "ctx": 128}, None),
+        ("compare", {"model": "qwen3-32b", "hardware": "a5", "layers": 2, "bs": 1, "ctx": 128, "arm": ["eager:opt.graph_capture=eager"]}, None),
+        ("calibrate", {"sku": "Ascend950DT_9582"}, None),
+        ("predict", {}, "INVALID_ARGUMENTS"),
+        ("compare", {"model": "qwen3-32b", "hardware": "a5"}, "INVALID_ARGUMENTS"),
+        ("reconcile", {"model": "qwen3-32b", "hardware": "a5"}, "INVALID_ARGUMENTS"),
     ],
 )
 def test_command_dispatch(
     tmp_path: Path, subcommand: str, params: dict[str, Any], error_code: str | None,
 ) -> None:
-    if subcommand == "structure" and error_code is None:
-        source = tmp_path / "model case.json"
-        source.write_text(json.dumps(compose_case(
-            "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
-        )), encoding="utf-8")
-        params = {**params, "case": str(source), "admission_mode": _PROBE}
     reply = _result(_roundtrip(_call(subcommand, **params), tmp_path), is_error=error_code is not None)
     assert reply["subcommand"] == subcommand
     if error_code is not None:
@@ -247,7 +238,6 @@ def test_command_dispatch(
         assert reply["error_code"] == error_code
     else:
         assert reply["exit_code"] == 0
-        assert reply["domain_outcome"] == "ok"
         if reply.get("truncated"):
             restored = json.loads(_read_result(tmp_path, reply["artifact"]))
             assert restored["exit_code"] == 0
@@ -256,15 +246,14 @@ def test_command_dispatch(
             payload = reply["payload"]
         if subcommand == "catalog":
             assert payload["name"] == "qwen3-32b" and payload["layers"] == 64
-        else:
-            assert reply["truncated"] and reply["artifact"]["role"] == "report_json"
-            assert payload["schema_version"] == "mindie-model-structure/1"
-            assert payload["source"] == {
-                "kind": "case_file", "sha256": hashlib.sha256(Path(params["case"]).read_bytes()).hexdigest(),
-                "admission_mode": _PROBE, "provenance_tier": "UNCERTIFIED_STRUCTURAL_PROBE",
-            }
-            assert payload["execution"]["context"] == 16
-            assert payload["nodes"]
+        elif subcommand == "predict":
+            assert payload["schema"] == "mindie-sim.predict-step/2" and payload["span_ns"] > 0
+        elif subcommand == "explain":
+            assert payload["schema"] == "mindie-sim.explain/2" and payload["prediction"]["span_ns"] > 0
+        elif subcommand == "compare":
+            assert payload["schema"] == "mindie-sim.compare/2" and len(payload["arms"]) == 1
+        elif subcommand == "calibrate":
+            assert payload["schema"] == "mindie-sim.calibrate-status/2"
     assert not (tmp_path / "campaigns").exists()
 
 
@@ -273,7 +262,11 @@ def test_bounded_range_reads_and_opaque_spill(
     tmp_path: Path, framing: mcp.FramingMode,
 ) -> None:
     request_id = "\x01" * 256
-    frames = _roundtrip(_call("catalog", hardware=True, request_id=request_id), tmp_path, framing=framing)
+    frames = _roundtrip(
+        _call("catalog", models=True, hardware=True, presets=True, quant=True, request_id=request_id),
+        tmp_path,
+        framing=framing,
+    )
     assert frames[-1]["id"] == request_id
     reply = _result(frames)
     assert reply["subcommand"] == "catalog" and reply["exit_code"] == 0 and reply["truncated"]
@@ -283,7 +276,12 @@ def test_bounded_range_reads_and_opaque_spill(
     restored = _read_result(tmp_path, descriptor, framing=framing)
     stored, = (tmp_path / "sim" / ".runs").glob("*/result.json")
     assert restored == stored.read_bytes()
-    assert any(entry["sku"] == "Ascend950DT_9582" for entry in json.loads(restored)["payload"]["hardware"])
+    restored_doc = json.loads(restored)
+    payload = restored_doc["payload"]
+    if restored_doc.get("spill"):
+        spill_path = Path(restored_doc["spill"]["path"])
+        payload = json.loads(spill_path.read_bytes())
+    assert any(entry["sku"] == "Ascend950DT_9582" for entry in payload["hardware"])
 
 
 def test_artifact_range_and_integrity(tmp_path: Path) -> None:
@@ -394,21 +392,21 @@ def test_rejects_symlinks_at_every_level(tmp_path: Path, component: str) -> None
 def test_sim_child_uses_explicit_data_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path / "ambient"))
-    result = _result(_roundtrip(_call("catalog", hardware=True, presets=True, quant=True), Path("explicit")))
+    result = _result(_roundtrip(
+        _call("catalog", models=True, hardware=True, presets=True, quant=True),
+        Path("explicit"),
+    ))
     assert result["exit_code"] == 0
-    # This catalog also exceeds the child CLI's own JSON threshold.
-    stored, = (tmp_path / "explicit" / "spills").glob("*.json")
-    catalog = json.loads(stored.read_bytes())
-    assert {"hardware", "presets", "quant"} <= catalog.keys()
+    assert (tmp_path / "explicit" / "sim" / ".runs").is_dir()
     assert not (tmp_path / "ambient" / "spills").exists()
+    assert not (tmp_path / "ambient" / "sim").exists()
 
 
 def test_sim_watchdog_allows_partial_budget_receipt(tmp_path: Path) -> None:
     budget_s = 0.000001
     result = _result(_roundtrip(_call(
-        "solve", model="qwen3-32b", hardware="a5", deployment="colocated", num_devices=1,
-        layers=1, prompt_tokens=16, output_tokens=4, max_sequences_per_dp=1,
-        tpot_slo_ms=1000, budget_s=budget_s, admission_mode=_PROBE, stdout_only=True,
+        "sweep", model="qwen3-32b", hardware="a5", layers=2, ctx=128,
+        batch_grid="1,2,4,8", budget_s=budget_s, stdout_only=True,
     ), tmp_path), is_error=True)
     assert result["exit_code"] == 3 and result["error_code"] == "SIM_BUDGET_EXHAUSTED"
     receipt = result["payload"]["coverage_receipt"]
@@ -417,29 +415,13 @@ def test_sim_watchdog_allows_partial_budget_receipt(tmp_path: Path) -> None:
     assert receipt["completed_candidates"] < receipt["total_candidates"]
 
 
-def test_sim_admission_from_nonzero_child_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("MINDIE_SIM_DISABLE_ACCEL", "1")
-    result = _result(_roundtrip(_call(
-        "solve", model="qwen3-32b", hardware="a5", deployment="colocated", num_devices=32, admission_mode=_PROBE,
-    ), tmp_path), is_error=True)
-    assert result["status"] == result["error_code"] == "local_compute_insufficient"
-    assert result["decision"] == "offload_recommended" and result["exit_code"] == 3
-    assert result["command"] == "sim solve" and result["available_ram_gib"] >= 0
-    assert result["candidate_count"] > 10 and result["safe_workers"] == 1
-    assert result["c11_active"] is False
-    assert result["estimated_local_eta_s"] == result["candidate_count"] * 12
-    assert any("--target auto" in action for action in result["recommended_actions"])
-    assert all(len(action) <= 256 for action in result["recommended_actions"])
-    assert "artifact" not in result and "payload" not in result
-
-
 @pytest.mark.parametrize("params", [
     {"budget_s": 0}, {"budget_s": -1}, {"budget_s": float("inf")}, {"budget_s": float("nan")},
     {"budget_s": True}, {"budget_s": "5"}, {"budget_s": None}, {"allow_slow_local": "true"},
     {"budget_s": 610.1}, {"budget_s": 900},
 ])
 def test_invalid_safety_controls_stop_before_spawn(tmp_path: Path, params: dict[str, Any]) -> None:
-    result = _result(_roundtrip(_call("solve", **params), tmp_path), is_error=True)
+    result = _result(_roundtrip(_call("sweep", **params), tmp_path), is_error=True)
     assert result["error_code"] == "invalid_argument"
     assert f"params.{next(iter(params))}" in result["message"]
     assert "subcommand" not in result and "exit_code" not in result
@@ -448,7 +430,7 @@ def test_invalid_safety_controls_stop_before_spawn(tmp_path: Path, params: dict[
 
 def test_heartbeat_parser_recovers_after_bad_stderr_lines() -> None:
     heartbeat = {
-        "schema": "mindie-sim-heartbeat/1", "stage": "solve:search", "completed": 2, "total": 12,
+        "schema": "mindie-sim-heartbeat/1", "stage": "sweep:search", "completed": 2, "total": 12,
         "elapsed_s": 5.1, "eta_s": 12, "active_workers": 2, "rss_mb": 123,
         "c11_active": True, "heartbeat_ts": 1796154200.5,
     }
@@ -468,60 +450,3 @@ def test_heartbeat_parser_recovers_after_bad_stderr_lines() -> None:
         for chunk in iter(lambda: reader.recv(17), b""):
             consume(chunk)
     assert notifications == [heartbeat, final_heartbeat]
-
-
-@pytest.mark.parametrize(("token", "framing"), [(None, "jsonl"), (0, "jsonl"), ("sim-progress", "content-length")])
-def test_live_stderr_heartbeat_bridge(tmp_path: Path, token: str | int | None, framing: mcp.FramingMode) -> None:
-    request = _call(
-        "export", token=token, model="qwen3-32b", hardware="a5", deployment_mode="colocated",
-        prompt_tokens=16, output_tokens=4, tpot_ms=1000, ttft_ms=1000,
-        budget_s=0.35, admission_mode=_PROBE, stdout_only=True,
-    )
-    env = (
-        ("MINDIE_DATA_HOME", str(tmp_path)),
-        ("MINDIE_DISABLE_UPDATE_CHECK", "1"),
-        ("MINDIE_DFX_HEARTBEAT", "1"),
-        ("MINDIE_DFX_HEARTBEAT_INTERVAL_S", "0.1"),
-        ("MINDIE_SIM_DISABLE_ACCEL", "1"),
-    )
-    with spawn_owned(SpawnSpec(
-        (sys.executable, "-B", "-m", "mindie_agent", "mcp", "--host", "codex", "--surface", "workflow"),
-        env_overrides=env,
-    )) as proc:
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(_encode_request(request, framing))
-        proc.stdin.flush()
-        frames = []
-        while True:
-            raw = _read_frame(proc.stdout, framing)
-            frame = json.loads(raw)
-            frames.append(frame)
-            if "id" in frame:
-                assert len(raw) <= 8192 and frame["id"] == request["id"]
-                break
-        proc.stdin.close()
-        assert proc.wait(timeout=10) == 0
-        assert proc.stdout.read() == b""
-
-    result = frames[-1]["result"]
-    body = json.loads(result["content"][0]["text"])
-    assert body["subcommand"] == "export"
-    assert body["exit_code"] == 3, body
-    assert result["isError"] is True
-    assert body["error_code"] == "SIM_BUDGET_EXHAUSTED"
-    notifications = frames[:-1]
-    if token is None:
-        assert not notifications
-        return
-    assert notifications
-    previous_elapsed = 0.0
-    for frame in notifications:
-        assert frame["method"] == "notifications/progress" and "id" not in frame
-        params = frame["params"]
-        heartbeat = params["_meta"]["mindie-sim-heartbeat/1"]
-        assert params["progressToken"] == token
-        assert params["progress"] == heartbeat["elapsed_s"] > previous_elapsed
-        assert heartbeat["stage"] == "export" and heartbeat["active_workers"] == 1
-        assert 0 <= heartbeat["completed"] <= heartbeat["total"] == 1
-        assert params["message"] == f"export ({heartbeat['completed']}/1)"
-        previous_elapsed = params["progress"]

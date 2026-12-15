@@ -22,15 +22,21 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.physical_mechanisms import StreamEvent, StreamId, StreamLane
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import LoweringRequest, ResolvedBase, StepRequest
 from mindie_agent.sim.schema.step import _SequenceContext as _SequenceContext
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
-from .body_defaults import LogicalTargetGraphSet
+from .semantic_regions import (
+    build_semantic_regions_logical as build_semantic_regions_logical,
+)
+from .semantic_regions import (
+    reattach_semantic_regions_logical as reattach_semantic_regions_logical,
+)
 from .streams import StreamPlan, lower_stream_edges
+from .structure_types import LogicalTargetGraphSet
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
@@ -237,9 +243,9 @@ def _cohort_replica_inputs(
         synchronize_moe_allgather_cohort,
     )
     from mindie_agent.sim.prediction.execution.rank_ledger import ep_replica_group
-    from mindie_agent.sim.prediction.frontend.body import _verify_query_len
     from mindie_agent.sim.prediction.graph import graph_padded_idle
     from mindie_agent.sim.prediction.operator_analysis import _ep_routing_geometry_by_replica
+    from mindie_agent.sim.prediction.structure_types import _verify_query_len
     from mindie_agent.sim.schema.workload import selected_mode
 
     routing_geometry: Callable[
@@ -326,7 +332,7 @@ class RewritePipeline:
         target_graphs: LogicalTargetGraphSet | LogicalModelGraphSet | None = None,
     ) -> RewrittenStep:
         """Pure SSA per-rank resource fusion and rule rewrite."""
-        from .body_defaults import consume_target_declaration
+        from .structure_types import consume_target_declaration
         from .transforms import apply_resource_fusion_logical
 
         step = base.request.step
@@ -377,44 +383,8 @@ class RewritePipeline:
     def _apply_iterations_logical(
         self, base: ResolvedBase, request: LoweringRequest, stream_by_rank: Mapping[int, StreamPlan], streams: tuple[StreamPlan, ...],
     ) -> RewrittenStep:
-        from mindie_agent.sim.prediction.execution.cohort_traffic import bind_cohort_traffic_logical
-        from mindie_agent.sim.prediction.frontend.driver import (
-            Frontend,
-            attention_policy_from_fields,
-        )
-        from mindie_agent.sim.prediction.sharding.local_tp import (
-            lower_local_projection_tp_cohort_logical,
-        )
-
-        frontend = Frontend(attention_policy=attention_policy_from_fields(base.case.runtime.attention_policy))
-        iterations, by_replica, groups, sharding, has_cohort = _plan_iteration_cohorts(base, request, stream_by_rank)
-        request_views: dict[int, tuple[RequestView, ...]] = {}
-        padded_tokens: dict[int, int] = {}
-        raw_nodes: dict[int, tuple[LogicalOpNode, ...]] = {}
-        for group in groups:
-            if len(group) == 1 and sharding is None:
-                r = group[0]
-                lw = frontend.lower_iteration_logical(by_replica[r], base.case.model, base.case.runtime, base.case.machine, replica=r)
-                request_views[r], padded_tokens[r], nodes = lw.plan.requests, lw.padded_tokens, lw.nodes
-                if base.case.runtime.parallel.ep > 1:
-                    nodes = bind_cohort_traffic_logical(base.case, {r: nodes})[r]
-                raw_nodes[r] = nodes
-                continue
-            cohort_nodes: dict[int, tuple[LogicalOpNode, ...]] = {}
-            for r, plan_in, kw in _cohort_replica_inputs(base, group, by_replica, has_cohort_realization=has_cohort):
-                lw = frontend.lower_iteration_logical(plan_in, base.case.model, base.case.runtime, base.case.machine, replica=r, **kw)
-                request_views[r], padded_tokens[r], cohort_nodes[r] = lw.plan.requests, lw.padded_tokens, lw.nodes
-            cohort_nodes = bind_cohort_traffic_logical(base.case, cohort_nodes)
-            raw_nodes.update(lower_local_projection_tp_cohort_logical(
-                cohort_nodes, model=base.case.model, runtime=base.case.runtime, machine=base.case.machine, policy=sharding,
-            ))
-        rule_cache: _LogicalRuleCache = {}
-        logical_rows = tuple((r, raw_nodes[r]) for r, _ in iterations)
-        exec_rows = tuple((r, self._run_rules_logical_cached(raw_nodes[r], base, stream_by_rank.get(r), rule_cache)) for r, _ in iterations)
-        return RewrittenStep(
-            base=base, streams=tuple(streams),
-            request_views=request_views, padded_tokens=padded_tokens, logical_nodes=logical_rows, executable_nodes=exec_rows,
-        )
+        del base, request, stream_by_rank, streams
+        raise ModelingError("clean_slate_frontend_iteration_lowering_required")
 
     def apply(self, base: ResolvedBase, /, *, streams: tuple[StreamPlan, ...] = ()) -> RewrittenStep:
         """Emit pure-SSA logical and executable graphs for ``base`` in one pass."""
@@ -430,4 +400,6 @@ __all__ = (
     "RewritePipeline",
     "RewriteRule",
     "RewrittenStep",
+    "build_semantic_regions_logical",
+    "reattach_semantic_regions_logical",
 )

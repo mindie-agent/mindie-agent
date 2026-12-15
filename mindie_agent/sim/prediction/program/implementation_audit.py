@@ -30,9 +30,9 @@ from mindie_agent.sim.ir.op_contracts import PortBindingRecord
 from mindie_agent.sim.ir.op_domain_contracts import FusionBoundaryDeclaration
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import JsonObject, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import project_json
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.structure_native import WireValue
 
 _AuditValue: TypeAlias = "WireValue | CaptureSegmentKey | None | Sequence[_AuditValue] | Mapping[str, _AuditValue]"

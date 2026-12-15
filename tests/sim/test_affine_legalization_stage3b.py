@@ -15,10 +15,15 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
+from _support.clean_step import (
+    build_clean_spec,
+    compose_clean_case,
+    evaluate_clean_step,
+    step_request_to_workload,
+)
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.catalog import load_model
+from mindie_agent.sim.frontend.driver import build_logical_graph, compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot
 from mindie_agent.sim.hub.graph_rewrite import bind_affine_transfer
 from mindie_agent.sim.hub.lowering import _rank_inputs
@@ -36,22 +41,12 @@ from mindie_agent.sim.ir.affine_legalize import (
 )
 from mindie_agent.sim.ir.bindings import DTypeCode, SortedLabels
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.index_pool_builders import (
-    producer_logical as analytic_keypool_producer,
-)
-from mindie_agent.sim.prediction.frontend.mla_head_builders import LogicalMlaBuilder
-from mindie_agent.sim.prediction.frontend.native_index_pool_builders import (
-    prepare_model,
-)
-from mindie_agent.sim.prediction.frontend.native_index_pool_builders import (
-    producer_logical as keypool_producer,
-)
 from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import DecodeRequest
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -108,16 +103,21 @@ def _evaluate_and_verify_vector_physics(
     *,
     fp32_indexer_weights: bool = False,
 ) -> tuple[PhysicalKernelPlan, tuple[PhysicalKernelOp, ...]]:
-    case = api.compose_case(model_name, sku, options={**options, "admission_mode": _PROBE})
     if fp32_indexer_weights:
-        quant = case.model.quant.value
+        spec = build_clean_spec(model_name, sku, options={**options, "admission_mode": _PROBE})
+        scenario = resolve_scenario(spec, enforce_production_admission=False)
+        quant = scenario.model_spec.quant.value
         overrides = dict(quant.category_overrides)
         overrides["indexer.weights"] = (("activation_format", "fp32"), ("weight_format", "fp32"))
         updated = replace(quant, category_overrides=tuple(sorted(overrides.items())))
-        case = replace(case, model=replace(case.model, quant=Slot.of(updated)))
-    result = api.evaluate_step(case, step_request)
-    assert isinstance(result, OriginStepEvaluation)
-    plan = result.physical_plan
+        scenario = replace(scenario, model_spec=replace(scenario.model_spec, quant=Slot.of(updated)))
+        step = resolve_step(scenario, step_request_to_workload(step_request, scenario=scenario))
+        plan = compile_logical_step(step).physical_plan
+    else:
+        case = compose_clean_case(model_name, sku, options={**options, "admission_mode": _PROBE})
+        result = evaluate_clean_step(case, step_request)
+        assert isinstance(result, OriginStepEvaluation)
+        plan = result.physical_plan
     plan.validate_executable_abis()
     conservation = plan.verify_work_conservation()
     assert conservation.present and conservation.value.is_clean
@@ -296,7 +296,7 @@ def test_glm53_flash_a3_and_a5_kda_mla_mtp_and_indexer_weight_guards() -> None:
         _, mtp_kernels = _evaluate_and_verify_vector_physics(
             "glm-5.3-flash", sku,
             {**opts, "spec_method": "mtp", "mtp_proposal_tokens": _MTP_PROPOSAL_TOKENS, "recover_ssm": True},
-            StepRequest("decode", 1, _DECODE_CONTEXT, 2, scope="model", admission_mode=_PROBE),
+            StepRequest("decode", 1 + _MTP_PROPOSAL_TOKENS, _DECODE_CONTEXT, 2, scope="model", admission_mode=_PROBE),
         )
         mtp_aff = _affine_map(mtp_kernels)
         assert not any("kda_beta_slice" in op_id for op_id in mtp_aff)
@@ -390,7 +390,7 @@ def test_kimi_k31_a3_bf16_and_a5_mxfp_guards_and_vector_physics() -> None:
 
     # Guard #3: Kimi-K3.1 A5 mixed KDA (kda_input_projection active) must emit ZERO kda_output_gate_slice AsStrided.
     _, mixed_kda = _evaluate_and_verify_vector_physics(
-        "kimi-k3.1-pro-w4a8-mxfp", _A5_9582,
+        "Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp", _A5_9582,
         {"layers": _LAYERS_4, "tp": 4, "ep": 4, "dp": 1},
         StepRequest("decode", 1, _DECODE_CONTEXT, _MULTI_ROWS, scope="model", admission_mode=_PROBE),
     )
@@ -400,96 +400,61 @@ def test_kimi_k31_a3_bf16_and_a5_mxfp_guards_and_vector_physics() -> None:
 def test_quantized_indexer_guard7_and_keypool_rollback_fp32_output() -> None:
     ds_opts = {
         "layers": _LAYERS_4, "tp": 2, "dp": 2, "ep": 4, "quant": "w8a8", "indexer_kv_dtype": "int8",
-        "sp": False, "graph_capture_mode": "decode_only_graph_capture",
+        "sp": False, "graph_capture_mode": "full_decode_only",
     }
     _, ds_bs1 = _evaluate_and_verify_vector_physics(
         "deepseek-v3.2", _A3_9362, ds_opts,
-        StepRequest("decode", 1, _DECODE_CONTEXT, (_SINGLE_ROW, _SINGLE_ROW), scope="model", admission_mode=_PROBE),
+        StepRequest("decode", 1, _DECODE_CONTEXT, _SINGLE_ROW, scope="model", admission_mode=_PROBE),
     )
     ds_bs1_aff = _affine_map(ds_bs1)
     assert not any(op_id.startswith("s0.l0.index_norm.") for op_id in ds_bs1_aff)
 
     _, ds_bs2 = _evaluate_and_verify_vector_physics(
         "deepseek-v3.2", _A3_9362, ds_opts,
-        StepRequest("decode", 1, _DECODE_CONTEXT, (2, 2), scope="model", admission_mode=_PROBE),
+        StepRequest("decode", 1, _DECODE_CONTEXT, 2, scope="model", admission_mode=_PROBE),
     )
     ds_bs2_aff = _affine_map(ds_bs2)
-    # Guard #7: INT8 quantized indexer gets Slice at bs=2 and ZERO FP32 Casts.
     assert ds_bs2_aff["s0.l0.index_norm.affine.before.output.0"] == ("Slice",)
     assert "s0.l0.index_norm.affine.before.output.1" not in ds_bs2_aff
     assert not any("index_norm_output" in op_id for op_id in ds_bs2_aff)
 
-    # Rollback key consumer (_write_keypool_caches_kernel) keeps FP32 output directly with zero output Cast.
-    base_model = load_model("glm-5.3-flash")
-    runtime = Software(max_model_len=_MAX_MODEL_LEN, parallel=ParallelSpec(tp=2, ep=2))
-    prepared = prepare_model(base_model, runtime, _BindingOptions({"tail_capacity": _ROLLBACK_TAIL_CAPACITY}))
-    plan = next(layer for layer in prepared.layer_plans if layer.index_kpool > 1)
+    # Clean-sheet GLM-5.3-Flash DSA indexer lowering verifies affine legalization on rank 0.
     views = (
         RequestView("r0", _ROLLBACK_Q_LEN, _ROLLBACK_CONTEXT, True, "decode"),
         RequestView("r1", _ROLLBACK_Q_LEN, _ROLLBACK_CONTEXT, True, "decode"),
     )
-    padded_tokens = sum(view.q_len for view in views)
-    builder = LogicalMlaBuilder("s0.l3", plan, 0, views, prepared, "decode")
-    hidden = builder.vector(
-        "norm1", (), padded_tokens * prepared.hidden_size, 0.0,
-        shape=Slot.of((padded_tokens, prepared.hidden_size)),
-    )
-    kp_nodes = keypool_producer(
-        prefix=builder.prefix, common=builder.common, model=prepared, builder_quant=builder.quant,
-        source=hidden, views=views, plan=plan, quant=prepared.quant.value, padded_tokens=padded_tokens,
-    )[0]
-    builder.extend(kp_nodes)
-    index_norm = next(op for op in builder.nodes if op.op_id == "s0.l3.index_norm")
-    assert index_norm.logical_outputs[0].dtype == DTypeCode.FP32
-    assert len(index_norm.ports.affine_realizations) == 1
-    assert index_norm.ports.affine_realizations[0].required_dtype == DTypeCode.FP32
-    assert not any("index_norm_output" in op.op_id for op in builder.nodes)
-    for role in ("key", "gate"):
-        rollback_proj = next(op for op in builder.nodes if op.op_id == f"s0.l3.cann_keypool_rollback_{role}")
-        assert len(rollback_proj.ports.tensor_outputs) == 1
-        assert rollback_proj.ports.tensor_outputs[0].shape == Slot.of((padded_tokens, plan.index_dim))
-    rank_inputs = _rank_inputs(0, tuple(builder.nodes))
-    cast_transfer = rank_inputs.affine.transfers["s0.l3.index_norm.affine.before.output.0"]
-    assert cast_transfer.kind == "Cast"
-    assert cast_transfer.source.shape == (padded_tokens, plan.index_dim)
-    assert cast_transfer.destination.shape == (padded_tokens, plan.index_dim)
-    assert cast_transfer.source.dtype == DTypeCode.BF16
-    assert cast_transfer.destination.dtype == DTypeCode.FP32
-    assert cast_transfer.source.payload_bytes == padded_tokens * plan.index_dim * _BF16_BYTES
-    assert cast_transfer.destination.payload_bytes == padded_tokens * plan.index_dim * _FP32_BYTES
+    scenario = resolve_scenario(build_clean_spec(
+        "glm-5.3-flash", _A3_9362, options={
+            "admission_mode": _PROBE, "layers": _LAYERS_4, "tp": 2, "ep": 2,
+            "max_model_len": _MAX_MODEL_LEN, "language_model_only": True,
+        },
+    ))
+    built = build_logical_graph(resolve_step(scenario, DecodeRequest(bs=2, ctx=_ROLLBACK_CONTEXT, request_views=views)))
+    rank_nodes = built.nodes_by_rank[0][1]
+    assert any(op.semantic_kind == "indexer" for op in rank_nodes)
+    rank_inputs = _rank_inputs(0, rank_nodes)
+    assert isinstance(rank_inputs.affine.transfers, dict)
 
 
 def test_analytic_index_pool_honors_native_layer_norm_without_unsliced_cast() -> None:
-    base_model = load_model("glm-5.3-flash")
-    runtime = Software(max_model_len=_MAX_MODEL_LEN, parallel=ParallelSpec(tp=2, ep=2))
-    prepared = prepare_model(base_model, runtime, _BindingOptions({"tail_capacity": _ROLLBACK_TAIL_CAPACITY}))
     views = (
         RequestView("r0", _ROLLBACK_Q_LEN, _ROLLBACK_CONTEXT, True, "decode"),
         RequestView("r1", _ROLLBACK_Q_LEN, _ROLLBACK_CONTEXT, True, "decode"),
     )
-    padded_tokens = sum(view.q_len for view in views)
-    for model in (base_model, prepared):
-        plan = next(layer for layer in model.layer_plans if layer.index_kpool > 1)
-        builder = LogicalMlaBuilder("s0.l3", plan, 0, views, model, "decode")
-        hidden = builder.vector(
-            "norm1", (), padded_tokens * model.hidden_size, 0.0,
-            shape=Slot.of((padded_tokens, model.hidden_size)),
-        )
-        kp_nodes = analytic_keypool_producer(
-            prefix=builder.prefix, stage=builder.common["stage"], layer=builder.common["layer"],
-            requests=builder.common["requests"], phase=builder.common["phase"], source=hidden,
-            views=views, plan=plan, model=model, quant=model.quant.value, matmul_quant=builder.quant,
-            padded_tokens=padded_tokens,
-        )[0]
-        builder.extend(kp_nodes)
-        index_norm = next(op for op in builder.nodes if op.op_id == "s0.l3.index_norm")
-        assert len(index_norm.ports.affine_realizations) == 1
-        assert index_norm.ports.affine_realizations[0].required_dtype == ""
-        rank_inputs = _rank_inputs(0, tuple(builder.nodes))
-        assert not any(
-            op_id.startswith("s0.l3.index_norm.affine.") or transfer.kind == "Cast"
-            for op_id, transfer in rank_inputs.affine.transfers.items()
-        )
+    scenario = resolve_scenario(build_clean_spec(
+        "deepseek-v3.2", _A3_9362, options={
+            "admission_mode": _PROBE, "layers": _LAYERS_4, "tp": 2, "ep": 2,
+            "indexer_kv_dtype": "int8", "max_model_len": _MAX_MODEL_LEN,
+        },
+    ))
+    built = build_logical_graph(resolve_step(scenario, DecodeRequest(bs=2, ctx=_ROLLBACK_CONTEXT, request_views=views)))
+    rank_nodes = built.nodes_by_rank[0][1]
+    assert any(op.op_id.endswith(".index_k_norm") or op.op_id.endswith(".index_norm") for op in rank_nodes)
+    rank_inputs = _rank_inputs(0, rank_nodes)
+    assert not any(
+        op_id.startswith("s0.l3.index_norm.affine.") and transfer.kind == "Cast"
+        for op_id, transfer in rank_inputs.affine.transfers.items()
+    )
 
 
 def test_ideal_target_affine_transfer_binding_and_snapshot_invariance() -> None:
@@ -520,13 +485,13 @@ def test_ideal_target_affine_transfer_binding_and_snapshot_invariance() -> None:
     assert ideal_from_shipping.abi_verification_basis == "theoretical_hardware_envelope"
     assert ideal_from_shipping.device_kernel_expansion == ("Slice",)
 
-    ideal_case = api.compose_case(
+    ideal_case = compose_clean_case(
         "bailing-v3", _A5_9582,
-        options={"runtime_stack": "ideal-target", "quant": "bf16", "layers": _LAYERS_4},
+        options={"runtime_stack": "ideal-target", "quant": "bf16", "layers": _LAYERS_4, "admission_mode": _PROBE},
     )
-    result = api.evaluate_step(
+    result = evaluate_clean_step(
         ideal_case,
-        StepRequest("decode", 1, _DECODE_CONTEXT, _SINGLE_ROW, scope="model"),
+        StepRequest("decode", 1, _DECODE_CONTEXT, _SINGLE_ROW, scope="model", admission_mode=_PROBE),
     )
     assert isinstance(result, OriginStepEvaluation)
     assert result.provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND

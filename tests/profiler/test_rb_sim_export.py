@@ -35,8 +35,14 @@ from mindie_agent.profiler.sources.events import (
     Window,
 )
 from mindie_agent.profiler.sources.sources_db_schema import sha256_file
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.prediction.structure import parse_case
+
+
+def _compose_case(model: str, hardware: str, **kwargs):
+    case = _sim_export_services().compose_case(model, hardware=hardware, **kwargs)
+    if "block_size" not in kwargs:
+        case["runtime"].pop("kv_block_size", None)
+    return case
 
 
 def _case():
@@ -58,7 +64,7 @@ def _case():
 
 
 def test_explicit_case_uses_canonical_validation_before_write(tmp_path, capsys):
-    case = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
+    case = _compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
     case["model"]["unexpected_model_field"] = 1
     source = tmp_path / "invalid.json"
     source.write_text(json.dumps(case), encoding="utf-8")
@@ -72,7 +78,7 @@ def test_explicit_case_uses_canonical_validation_before_write(tmp_path, capsys):
 
 
 def test_case_without_kv_block_size_cannot_be_exported(tmp_path):
-    case = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
+    case = _compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2)
     output = tmp_path / "no-block.json"
     with use_sim_export_services(_sim_export_services()), pytest.raises(
         ProfilerUsageError, match=r"sim_case_incomplete:runtime\.kv_block_size",
@@ -134,9 +140,8 @@ def test_constructed_case_uses_same_final_validator(tmp_path, capsys):
     source.write_text(json.dumps(capture), encoding="utf-8")
     assert mindie(argv) == 0, capsys.readouterr().err
     source_doc = json.loads(output.read_text(encoding="utf-8"))
-    case = parse_case(source_doc)
-    assert case.machine.sku == "Ascend910_9392"
-    assert case.model.name == "qwen3-32b"
+    assert source_doc["machine"]["sku"] == "Ascend910_9392"
+    assert source_doc["model"]["name"] == "qwen3-32b"
     assert source_doc["workload"]["requests"][0]["prompt_tokens"] == 32
 
     output.unlink()
@@ -408,7 +413,7 @@ def test_host_share_uses_elapsed_time_declared_by_same_summary(tmp_path):
 
 
 def test_diagnostic_case_cannot_reenter_production():
-    source = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
+    source = _compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
     with use_sim_export_services(_sim_export_services()):
         case = bridge.export_sim_case(source, diagnostic=True)
         with pytest.raises(ProfilerUsageError, match="diagnostic_case_not_production"):
@@ -420,7 +425,7 @@ def test_diagnostic_case_cannot_reenter_production():
 
 @pytest.mark.parametrize("overrides", [{"tp": 1}, {"runtime_overrides": {"kv_block_size": 16}}])
 def test_override_cannot_promote_diagnostic_evidence(tmp_path, overrides):
-    source = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
+    source = _compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
     output = tmp_path / "production.json"
     with use_sim_export_services(_sim_export_services()):
         original = bridge.export_sim_case(source, diagnostic=True)
@@ -437,7 +442,7 @@ def test_override_cannot_promote_diagnostic_evidence(tmp_path, overrides):
 
 @pytest.mark.parametrize("section", ["admission", "metadata"])
 def test_diagnostic_input_checked_before_reconstruction(tmp_path, capsys, section):
-    original = compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
+    original = _compose_case("qwen3-32b", "a3", layers=2, prompt_tokens=32, output_tokens=2, block_size=16)
     original["runtime"].setdefault(section, {})["production_prediction"] = False
     source, target = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps(original), encoding="utf-8")

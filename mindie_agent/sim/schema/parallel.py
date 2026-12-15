@@ -404,10 +404,7 @@ class ParallelSpec(_ParallelSpecFields):
 
     @classmethod
     def from_mapping(cls, value: JsonValue | Mapping[str, JsonValue], prefix: str = "parallel") -> ParallelSpec:
-        from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
-
         raw = _mapping(normalize_json(value), f"{prefix}_invalid")
-        raw = stack_wire_codec().normalize_wire(raw)
         # Upstream vLLM / vLLM-Ascend spellings are first-class aliases; a
         # repeated declaration must agree instead of one value silently
         # winning.

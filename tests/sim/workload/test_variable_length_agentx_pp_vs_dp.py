@@ -12,8 +12,8 @@
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.ir.origin_receipt import CohortIterationPlan, MemoryBindings
 from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec, PrefixLineage
 from mindie_agent.sim.prediction.engine import Engine

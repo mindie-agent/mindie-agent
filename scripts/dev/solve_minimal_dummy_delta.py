@@ -33,7 +33,7 @@ from mindie_agent.contracts.stage_e_admission import (
     StackReleasePin,
     is_supported_effective_quant_class,
 )
-from mindie_agent.sim.compose.inputs import validate_plane1_executable_model
+from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
 from mindie_agent.sim.ir.logical_graph import ParallelTopology
 from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.sim.schema.common import ModelingError
@@ -44,7 +44,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_array,
     wire_mapping,
 )
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_contracts import (
     compute_model_checkpoint_fingerprint,
     evaluate_five_tuple_admission,
     load_five_tuple_ledger,

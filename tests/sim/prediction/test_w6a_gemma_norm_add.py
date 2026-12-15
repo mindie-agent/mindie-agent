@@ -15,21 +15,53 @@ import os
 from collections import Counter
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
+from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest, VerifyRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    SpeculationSpec,
+)
 from tests.profiler.live_npu_bench_support import require_live_npu
 
-_PROBE, _RC1 = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE, StackReleasePin.ASCEND_V0340RC1.value
+_RC1 = StackReleasePin.ASCEND_V0340RC1.value
 _A3, _A5 = "Ascend910_9382", "Ascend950DT_9582"
 
 
-def _compile(model: str, sku: str, quant: str, **extra: object) -> tuple[dict[str, object], Counter[str], list[object]]:
-    opts: dict[str, object] = {"admission_mode": _PROBE, "stack_version": _RC1, "layers": 4, "tp": 4, "dp": 1, "quant": quant, **extra}
-    spine = CanonicalOriginSpine(compose_case(model, sku, options=opts))
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
-    comp = spine.compile_invocation(inv.program, inv)
+def _compile(
+    model: str, sku: str, quant: str, **extra: object,
+) -> tuple[dict[str, PhysicalKernelOp], Counter[str], list[PhysicalKernelOp]]:
+    tp = int(extra.get("tp", 4)) if isinstance(extra.get("tp"), int) else 4
+    dp = int(extra.get("dp", 1)) if isinstance(extra.get("dp"), int) else 1
+    ep = int(extra.get("ep", 1)) if isinstance(extra.get("ep"), int) else 1
+    layers = int(extra.get("layers", 4)) if isinstance(extra.get("layers"), int) else 4
+    spec_method = extra.get("spec_method")
+    proposals = extra.get("mtp_proposal_tokens")
+    has_spec = isinstance(spec_method, str) and isinstance(proposals, int) and proposals > 0
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin=_RC1),
+        opt=OptimizationSpec(quant=quant),
+        speculation=SpeculationSpec(
+            method=spec_method if has_spec else UNSET,
+            proposal_tokens=proposals if has_spec else UNSET,
+        ),
+        expert=ExpertOverrides(layers=layers),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = VerifyRequest(bs=1, ctx=512, proposal_tokens=proposals) if has_spec else DecodeRequest(bs=1, ctx=512)
+    comp = compile_logical_step(resolve_step(scenario, req))
     comp.physical_plan.validate_executable_abis()
     assert comp.physical_plan.verify_work_conservation().value.is_clean
     ks = {k.occurrence_key[-1]: k for k in comp.physical_plan.kernels_by_rank[0][1]}

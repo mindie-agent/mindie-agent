@@ -27,13 +27,13 @@ from typing import TypedDict, TypeVar
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonTree
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 
-from ..body_defaults import LogicalTargetGraphSet
 from ..operator_analysis import target_graphs_logical
 from ..structure import parse_case
+from ..structure_types import LogicalTargetGraphSet
 from .analysis import (
     _efficiency_number,
     _json_row,

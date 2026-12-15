@@ -1323,8 +1323,9 @@ def test_baseline_uses_w0_paths_for_line_limit(
 ) -> None:
     assert not (locked_tree / ".git").exists()
     git_args = ("--git-repo", str(ROOT)) if full_git else ()
-    write(locked_tree, W0_SOURCE, "# Grandfathered path\n" * 901)
-    write(locked_tree, POST_W0_SOURCE, "# Post-W0 path\n" * 900)
+    limit = gate.MAX_NEW_FILE_LOC
+    write(locked_tree, W0_SOURCE, "# Grandfathered path\n" * (limit + 1))
+    write(locked_tree, POST_W0_SOURCE, "# Post-W0 path\n" * limit)
     scan = gate.scan_tree(locked_tree, git_root=ROOT if full_git else None)
     publisher = legacy_baseline if schema == gate.SCHEMA else gate.baseline_data
     baseline = publisher(scan, gate.W0_COMMIT, [gate.SIM_PATH], locked_tree / gate.CONFIG)
@@ -1333,7 +1334,7 @@ def test_baseline_uses_w0_paths_for_line_limit(
     write(locked_tree, gate.BASELINE, json.dumps(baseline))
     assert report(locked_tree, capsys, *git_args)[0] == 0
 
-    write(locked_tree, POST_W0_SOURCE, "# Post-W0 path\n" * 901)
+    write(locked_tree, POST_W0_SOURCE, "# Post-W0 path\n" * (limit + 1))
     code, result = report(locked_tree, capsys, *git_args)
     assert code == 1
     assert not result["errors"]
@@ -1444,11 +1445,12 @@ def test_new_file_and_duplicate_occurrence_fail(repo: Path, partial_lock: list[s
 
 
 def test_new_python_file_line_limit(repo: Path, capsys: pytest.CaptureFixture) -> None:
-    write(repo, f"{gate.SIM_PATH}/ir/__init__.py", "# Existing path\n" * 901)
-    write(repo, f"{gate.SIM_PATH}/at_limit.py", "# Exactly the limit\n" * 900)
-    write(repo, f"{gate.SIM_PATH}/type_stub.pyi", "# Stub\n" * 901)
+    limit = gate.MAX_NEW_FILE_LOC
+    write(repo, f"{gate.SIM_PATH}/ir/__init__.py", "# Existing path\n" * (limit + 1))
+    write(repo, f"{gate.SIM_PATH}/at_limit.py", "# Exactly the limit\n" * limit)
+    write(repo, f"{gate.SIM_PATH}/type_stub.pyi", "# Stub\n" * (limit + 1))
     oversized = f"{gate.SIM_PATH}/oversized.py"
-    write(repo, oversized, "# New path\n" * 901)
+    write(repo, oversized, "# New path\n" * (limit + 1))
     git_options = ("--git-repo", str(ROOT))
     code, generated = report(repo, capsys, *git_options, "--generate-baseline", str(repo / gate.BASELINE))
     assert code == 0
@@ -1464,7 +1466,7 @@ def test_new_python_file_line_limit(repo: Path, capsys: pytest.CaptureFixture) -
 
 
 def test_scan_without_w0_git_tree(tree: Path) -> None:
-    write(tree, SOURCE, "# Source archive\n" * 900 + "value = getattr(x, 'key')\n")
+    write(tree, SOURCE, "# Source archive\n" * gate.MAX_NEW_FILE_LOC + "value = getattr(x, 'key')\n")
     assert scan_rules(tree) == {"TT03", gate.MAX_NEW_FILE_LOC_RULE}
 
 
@@ -1477,8 +1479,9 @@ def test_shallow_clone_checks_new_file_line_limit(repo: Path, capsys: pytest.Cap
     gate.git(repo, "clone", "--quiet", "--depth=1", repo.as_uri(), str(clone))
     assert gate.git(clone, "rev-parse", "--is-shallow-repository").strip() == b"true"
     repo = clone
-    write(repo, W0_SOURCE, "# Grandfathered path\n" * 901)
-    write(repo, POST_W0_SOURCE, "# Post-W0 path\n" * 901)
+    over = gate.MAX_NEW_FILE_LOC + 1
+    write(repo, W0_SOURCE, "# Grandfathered path\n" * over)
+    write(repo, POST_W0_SOURCE, "# Post-W0 path\n" * over)
     code, result = report(repo, capsys, "--verify")
     assert code == 1
     assert not result["errors"]

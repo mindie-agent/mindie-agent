@@ -15,8 +15,6 @@ from dataclasses import replace
 import pytest
 from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import (
     _cohort_engine,
     _cold_read_floor,
@@ -70,7 +68,6 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
 )
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
-from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.step import (
@@ -80,6 +77,9 @@ from mindie_agent.sim.schema.step import (
     StageReceipt,
     StepRequest,
 )
+from tests.sim.hub._fixtures import compile_hub_step as compile_origin_step
+from tests.sim.hub._fixtures import compose_hub_case, evaluate_hub_step
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -346,8 +346,8 @@ def test_overlapping_stages_lease_distinct_limits_until_join() -> None:
 
 
 def test_capped_matrix_store_reaches_same_die_consumer() -> None:
-    case = api.compose_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
-    result = api.evaluate_step(case, StepRequest("prefill", tokens=512, context=0, sequences=1, admission_mode=_PROBE))
+    case = compose_hub_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
+    result = evaluate_hub_step(case, StepRequest("prefill", tokens=512, context=0, sequences=1, admission_mode=_PROBE))
     rows = {row.occurrence_key[-1]: row for row in result.evaluated_origin.kernels if row.occurrence_key[2] == 0}
     producer = rows["s0.l0.gate_up"]
     consumer = rows["s0.l0.swiglu"]
@@ -389,8 +389,8 @@ def _assert_exposure_and_native_rollup(origin: EvaluatedOriginReceipt) -> None:
 
 
 def test_streamed_swiglu_pays_one_cold_read_rtt() -> None:
-    case = api.compose_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
-    origin = api.evaluate_step(case, StepRequest("prefill", tokens=8192, context=0, sequences=1, admission_mode=_PROBE)).evaluated_origin
+    case = compose_hub_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
+    origin = evaluate_hub_step(case, StepRequest("prefill", tokens=8192, context=0, sequences=1, admission_mode=_PROBE)).evaluated_origin
     swiglu = next(row for row in origin.kernels if row.occurrence_key[2:] == (0, "s0.l0.swiglu"))
     assert swiglu.hbm_read_bytes > 0
     assert 210 <= swiglu.duration_us <= 220
@@ -416,7 +416,7 @@ def test_a5_copy_service_modes_scale_with_observed_clock() -> None:
 
 
 def test_a5_decode_live_store_preserves_read_floor_and_fixpipe_bytes() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8, "layers": 1})
+    case = compose_hub_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8, "layers": 1})
     request = StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     hw = plan.hardware_env
@@ -516,11 +516,11 @@ def test_sub_burst_read_retains_rounded_hbm_service() -> None:
 
 
 def test_aclgraph_replay_keeps_scoped_stars_pacing_out_of_host_submit() -> None:
-    case = api.compose_case("qwen3-8b", "A3", options={
+    case = compose_hub_case("qwen3-8b", "A3", options={
         "admission_mode": _PROBE,
         "tp": 2, "layers": 1, "graph_capture_mode": "decode_only_graph_capture",
     })
-    origin = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
+    origin = evaluate_hub_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
     norm = next(row for row in origin.kernels if row.occurrence_key[2:] == (0, "s0.l0.norm1"))
     assert norm.capture_lineage.value.capture.effective_capture_mode == "aclgraph_full"
     assert norm.host_submit_ns == 1153
@@ -528,8 +528,8 @@ def test_aclgraph_replay_keeps_scoped_stars_pacing_out_of_host_submit() -> None:
 
 
 def test_a3_moe_exposure_conserves_step_span() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "A3", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8, "layers": 1})
-    origin = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
+    case = compose_hub_case("qwen3-30b-a3b", "A3", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8, "layers": 1})
+    origin = evaluate_hub_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
     _assert_exposure_and_native_rollup(origin)
 
 
@@ -646,8 +646,8 @@ def test_stars_placeholder_uses_net_calibrated_dispatch(monkeypatch):
 
 
 def test_settled_grouped_gemm_preserves_hbm_bound() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8})
-    result = api.evaluate_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE))
+    case = compose_hub_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 1, "tp": 8, "ep": 8})
+    result = evaluate_hub_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE))
     expert_up = next(row for row in result.evaluated_origin.kernels
                      if row.occurrence_key[2:] == (0, "s0.l0.expert_up"))
     assert expert_up.implementation_id == "grouped_gemm"
@@ -655,7 +655,7 @@ def test_settled_grouped_gemm_preserves_hbm_bound() -> None:
 
 
 def test_settled_grouped_gemm_preserves_hbm_bound_at_observed_clock() -> None:
-    case = api.compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={
+    case = compose_hub_case("qwen3-30b-a3b", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
         "dp": 1, "tp": 8, "ep": 8, "quant": "bf16", "sp": False,
         "graph_capture_mode": "decode_only_graph_capture",

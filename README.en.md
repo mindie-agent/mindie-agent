@@ -203,7 +203,7 @@ flowchart TB
 
   subgraph Surface["🔌 Zero-Binding Unified Surfaces (Single Stable Entry Shim)"]
     MCP["Aggregated MCP Gateway (11 Resident Native-Dialect Tools + Opt-In workflow)"]
-    CLI["Ultra-Thin Lazy CLI (mindie / mindie-agent · 22 Canonical Subcommands)"]
+    CLI["Ultra-Thin Lazy CLI (mindie / mindie-agent · 23 Canonical Subcommands)"]
   end
 
   subgraph Core["⚙️ Single-Package Acyclic Core & Engines (Zero Daemon · Zero Control-Plane torch)"]
@@ -287,7 +287,7 @@ Every guide is maintained in **Simplified Chinese (`.md`, default)** and **Engli
 | **Documentation Portal** | [Docs Portal](./docs/README.en.md) | [文档中心首页](./docs/README.md) | Curated reading paths for Agent Users, Ascend Developers, Performance Engineers & Contributors |
 | **Install, Updates & 8 Hosts** | [Install & Host Setup](./docs/install-and-update.en.md) | [安装与客户端集成](./docs/install-and-update.md) | One-step bootstrap, Dual-Slot Atomic Upgrade/Rollback, runtime layout & 8-host setup |
 | **Enterprise Network & Air-Gap** | [Enterprise & Air-Gap](./docs/install/enterprise-network.en.md) | [企业网络与离线指南](./docs/install/enterprise-network.md) | Corporate HTTP(S) proxies, custom PEM root CAs, internal mirrors & offline bundles |
-| **CLI & MCP Reference** | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | Natural-language prompt recipes, 11 MCP tools, 22 CLI subcommands & exit codes |
+| **CLI & MCP Reference** | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | Natural-language prompt recipes, 11 MCP tools, 23 CLI subcommands & exit codes |
 | **System Architecture** | [System Architecture](./docs/architecture.en.md) | [系统架构说明](./docs/architecture.md) | Single-Package Acyclic Architecture, core contracts, remote/cluster control plane & lifecycle |
 | **Agent Integration Architecture** | [Agent Integration](./docs/architecture/agent-integration.en.md) | [Agent 集成架构](./docs/architecture/agent-integration.md) | Zero-Binding MCP invocation, silent progressive disclosure, token budgets & native escape routes |
 | **Causal Simulator Architecture** | [MindIE-Sim Architecture](./docs/architecture/mindie-sim.en.md) | [MindIE-Sim 架构](./docs/architecture/mindie-sim.md) | Five-Layer Causal Modeling Pipeline, hardware primitives, C11 engine, calibration & SLA solvers |

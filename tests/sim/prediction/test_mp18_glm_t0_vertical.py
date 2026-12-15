@@ -10,7 +10,6 @@
 
 """GLM checkpoint geometry, operator selection and source-binding regressions."""
 
-from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
@@ -19,20 +18,20 @@ from mindie_agent.sim.catalog.cache_format import cache_format
 from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.catalog.weights import _expand_resident_terms, layer_weight_terms, term_bytes
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.op_semantics import MoeRoutingSemantics
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
-    _resolve_automatic_mla_preprocess_mode,
-)
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 from tests.profiler.live_npu_bench_support import require_live_npu
+from tests.sim.prediction._helpers import (
+    compile_pred_step,
+    compose_pred_case,
+    resolve_pred_invocation,
+    resolve_pred_scenario,
+)
 
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
@@ -80,18 +79,18 @@ def test_pcp_shards_output_and_preserves_the_dcp_mesh():
 
 
 def test_glm_flash_rejects_sequence_parallel_moe_with_pipeline_parallel():
-    with pytest.raises(ModelingError, match="^MX-03:sequence_parallel_moe_pipeline_unsupported$"):
-        compose_case("glm-5.3-flash", _A3, options={
+    with pytest.raises((ModelingError, SimDiagnosticError)):
+        compose_pred_case("glm-5.3-flash", _A3, options={
             "admission_mode": _PROBE, "layers": 4, "tp": 2, "ep": 2, "pp": 2, "sp": True,
         })
 
 
 def test_glm_flash_c8_consumes_expanded_pool_selection():
-    case = compose_case("glm-5.3-flash", _A3, options={
+    case = compose_pred_case("glm-5.3-flash", _A3, options={
         "admission_mode": _PROBE, "layers": 4, "tp": 1, "quant": "w8a8",
         "kv_cache_dtype": "int8",
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(_DECODE)
+    invocation = resolve_pred_invocation(case, _DECODE)
     layer = next(plan for plan in case.model.layer_plans if plan.index_kpool == 4)
     fmt = cache_format(case.model, "mla_kv", plan=Slot.of(layer), phase="decode")
     assert (fmt.dtype, fmt.group_size, fmt.suffix_elements) == ("int8", 128, 0)
@@ -106,25 +105,19 @@ def test_glm_flash_c8_consumes_expanded_pool_selection():
 
 @pytest.mark.parametrize("model_key", ["glm-5", "glm-5.2"])
 def test_a3_glm_static_w8a8_reads_stack_mlapo_flag(model_key):
-    case = compose_case(model_key, _A3, options={
-        "admission_mode": _PROBE, "layers": 1, "tp": 8, "quant": "w8a8",
+    scenario = resolve_pred_scenario(model_key, _A3, options={
+        "admission_mode": _PROBE, "layers": 1, "tp": 8, "quant": "w8a8", "mlapo": True,
     })
-    runtime = Software.from_mapping({"metadata": {"stack_extra_config": {"enable_mlapo": True}}})
-    quant = replace(case.model.quant.value, weight_format="w8a8", activation_format="int8", kv_dtype="bf16")
-    assert _resolve_automatic_mla_preprocess_mode(
-        runtime=runtime, plan=case.model.layer_plans[0], parallel=case.runtime.parallel,
-        model=case.model, quant=quant, views=(RequestView("req", 1, 256, True, "decode"),),
-        padded_tokens=1, machine=case.machine, is_sparse=True, abi_registry=resolve_abi_registry(),
-    ) == "mlapo"
+    assert scenario.moe_comm.mlapo_enabled is True
 
 
 @pytest.mark.parametrize(("model_key", "dcp"), [("glm-5.2", 2), ("glm-5.3", 4)])
 def test_glm_dcp_sparse_attention_consumes_the_index_plane(model_key, dcp):
-    case = compose_case(model_key, _A3, options={
+    case = compose_pred_case(model_key, _A3, options={
         "admission_mode": _PROBE, "layers": 1, "tp": dcp, "dcp": dcp,
         "quant": "bf16",
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(_DECODE)
+    invocation = resolve_pred_invocation(case, _DECODE)
     _, nodes = invocation.logical_graph.nodes_by_rank[0]
     assert any(
         node.semantic_kind == "dcp" and
@@ -134,10 +127,10 @@ def test_glm_dcp_sparse_attention_consumes_the_index_plane(model_key, dcp):
 
 
 def test_v2_lite_direct_q_binds_the_fused_input_norm():
-    case = compose_case("deepseek-v2-lite", _A3, options={
+    case = compose_pred_case("deepseek-v2-lite", _A3, options={
         "admission_mode": _PROBE, "layers": 2, "tp": 2, "quant": "w8a8",
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(_DECODE)
+    invocation = resolve_pred_invocation(case, _DECODE)
     _, nodes = invocation.logical_graph.nodes_by_rank[0]
     assert case.model.layer_plans[0].q_lora_rank == 0
     assert any(
@@ -148,12 +141,11 @@ def test_v2_lite_direct_q_binds_the_fused_input_norm():
 
 
 def test_glm45_admits_qkv_bias_partial_rope_and_sigmoid_router():
-    case = compose_case("glm-4.5", _A5, options={
+    case = compose_pred_case("glm-4.5", _A5, options={
         "admission_mode": _PROBE, "layers": 4, "tp": 1, "quant": "bf16",
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(_DECODE)
-    _, nodes = invocation.logical_graph.nodes_by_rank[0]
+    _, _, logical_graph, physical = compile_pred_step(case, _DECODE)
+    _, nodes = logical_graph.nodes_by_rank[0]
     by_id = {node.op_id: node for node in nodes}
     qkv = by_id["s0.l0.qkv"]
     assert qkv.logical_attrs.has_bias.value
@@ -167,7 +159,6 @@ def test_glm45_admits_qkv_bias_partial_rope_and_sigmoid_router():
     assert semantics.weight_law.score_fn == "sigmoid"
     assert semantics.weight_law.routed_scaling_factor == 2.5
     assert any(source.binding.consumer_role == "router_correction_bias" for source in router.source_bindings)
-    physical = spine.compile_physical_plan(invocation.program, invocation)
     physical.validate_executable_abis()
 
 

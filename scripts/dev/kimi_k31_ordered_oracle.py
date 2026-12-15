@@ -21,7 +21,6 @@ import statistics
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
@@ -30,19 +29,28 @@ if __package__ in {None, ""}:
 
 from mindie_agent.contracts.stage_e_admission import (
     STAGE_E_OFFICIAL_TRACK_PINS,
-    SimulationAdmissionMode,
     StackReleasePin,
 )
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim.catalog.quant import parse_quant_recipe
-from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
-from mindie_agent.sim.public.values import DeclarationValue
-from mindie_agent.sim.schema.case import Case, RuntimeStartupMemoryProfile
+from mindie_agent.sim.agent import StepPrediction, predict
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.total_values import JsonValue
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.scenario import DEFAULT_GPU_MEMORY_UTILIZATION
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import plain_json_object
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+from mindie_agent.sim.schema.json_wire import decode_json_object, plain_json_object
+from mindie_agent.sim.spec import (
+    CompositionReceipt,
+    DecodeRequest,
+    GraphCaptureMode,
+    SimDiagnosticError,
+    SimulationSpec,
+    from_launch,
+    is_set,
+    resolve_or,
+)
+from mindie_agent.sim.spec.override_codec import parse_graph_mode
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,
     LaunchComparison,
@@ -56,18 +64,12 @@ from scripts.dev.audit_stage_e_launch_parity import (
 )
 
 _ORACLE = Path(os.environ.get("MINDIE_K31_ORACLE") or "k31_oracle/k31_u133_ordered_silicon.json.gz")
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _MODEL = "kimi-k3.1"
 _TIERS = {"TS": 89, "STR": 61, "NGP": 9}
 _GROUPS = ("BF16-KV", "C8KV", "MXFP")
 _SWA_DRAFT = "Inferact/Kimi-K3.1-Pro-DSpark"
 _DRAFT_PREFIXES = ("draft", "mtp", "dflash", "eagle", "dspark")
-_W4A8_MXFP_FLOAT_PROJECTIONS = (
-    "kda.b", "kda.f_a", "kda.f_b", "kda.f", "kda.g", "kda.o",
-    "b_proj", "f_a_proj", "f_b_proj", "f_proj", "g_proj", "o_proj",
-    "mla.o", "mla.g", "indexer.wk", "indexer.weights",
-)
-_OPTIONS = dict[str, DeclarationValue]
+_OPTIONS = dict[str, JsonValue]
 
 
 class SiliconRow(TypedDict):
@@ -165,7 +167,7 @@ class Record(TypedDict, total=False):
     structural_v2: StructuralMetricsV2
 
 
-def _record(value: DeclarationValue) -> _OPTIONS:
+def _record(value: object) -> _OPTIONS:
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -173,7 +175,7 @@ def _record(value: DeclarationValue) -> _OPTIONS:
     return value
 
 
-def _integer(value: DeclarationValue, field: str) -> int:
+def _integer(value: object, field: str) -> int:
     if type(value) is int:
         return value
     if isinstance(value, str) and value.isdecimal():
@@ -181,29 +183,8 @@ def _integer(value: DeclarationValue, field: str) -> int:
     raise ValueError(f"{field}: expected an integer, received {value!r}")
 
 
-def _int_option(key: str, *values: DeclarationValue) -> int:
+def _int_option(key: str, *values: object) -> int:
     return _integer(next(value for value in values if value is not None), key)
-
-
-def _serve_options(tokens: DeclarationValue) -> _OPTIONS:
-    if not isinstance(tokens, list) or any(not isinstance(token, str) for token in tokens):
-        raise ValueError("capture_meta requires a serve_argv token list")
-    argv: list[str] = tokens
-    options: _OPTIONS = {}
-    for idx, token in enumerate(argv):
-        if not token.startswith("--"):
-            continue
-        key, sep, value = token[2:].partition("=")
-        following = argv[idx + 1] if idx + 1 < len(argv) else "--"
-        options[key] = value if sep else (True if following.startswith("--") else following)
-    return options
-
-
-def _json_option(argv: _OPTIONS, key: str) -> _OPTIONS:
-    raw = argv.get(key)
-    if isinstance(raw, str):
-        return _record(json.loads(raw))
-    return _record(raw)
 
 
 def _stack(entry: Entry, meta: _OPTIONS) -> StackReleasePin:
@@ -219,10 +200,11 @@ def _stack(entry: Entry, meta: _OPTIONS) -> StackReleasePin:
             raise ValueError(f"unknown image track: {entry['image_track']}")
     revision = pin.value.partition("@")[2]
     sha = entry["vllm_ascend_git_sha"]
-    if sha is None:
-        valid_sha = entry["tier"] == "NGP"
-    else:
-        valid_sha = re.fullmatch(r"[0-9a-f]{40}", sha) is not None and sha.startswith(revision)
+    valid_sha = (
+        entry["tier"] == "NGP"
+        if sha is None
+        else (re.fullmatch(r"[0-9a-f]{40}", sha) is not None and sha.startswith(revision))
+    )
     if not valid_sha or meta.get("vllm_ascend_git_sha") not in {None, sha}:
         raise ValueError(f"vllm_ascend_git_sha {sha!r} conflicts with {pin.value}")
     cann = STAGE_E_OFFICIAL_TRACK_PINS[pin]
@@ -232,20 +214,26 @@ def _stack(entry: Entry, meta: _OPTIONS) -> StackReleasePin:
 
 
 def _workload(
-    entry: Entry, meta: _OPTIONS, runtime: _OPTIONS, argv: _OPTIONS, dp: int,
+    entry: Entry, meta: _OPTIONS, runtime: _OPTIONS, base_spec: SimulationSpec, dp: int,
 ) -> tuple[int, int, int, int, str]:
     sweep = _record(meta.get("sweep_point"))
     workload = _record(runtime.get("workload"))
     alert = _record(entry.get("effective_bs_alert"))
     concurrency = _int_option(
         "concurrency", sweep.get("concurrency"), sweep.get("conc"), meta.get("global_concurrency"),
-        meta.get("batch_size"), workload.get("concurrency"), 4,
+        meta.get("batch_size"), workload.get("concurrency"),
+        base_spec.workload.concurrency if is_set(base_spec.workload.concurrency) else None, 4,
     )
     prompt = _int_option(
         "prompt_tokens", sweep.get("prompt_tokens"), sweep.get("prompt_tokens_req"),
-        meta.get("context_len"), workload.get("prompt_tokens"), 320,
+        meta.get("context_len"), workload.get("prompt_tokens"),
+        base_spec.workload.prompt_tokens if is_set(base_spec.workload.prompt_tokens) else None, 320,
     )
-    max_tokens = _int_option("max_tokens", sweep.get("max_tokens"), workload.get("max_tokens"), 24 if not workload else 32)
+    max_tokens = _int_option(
+        "max_tokens", sweep.get("max_tokens"), workload.get("max_tokens"),
+        base_spec.workload.output_tokens if is_set(base_spec.workload.output_tokens) else None,
+        24 if not workload else 32,
+    )
     for source, batch in (
         ("effective_bs_alert", alert.get("effective_bs_per_dp_verified")),
         ("effective_bs_alert", alert.get("effective_bs_per_dp")),
@@ -260,28 +248,24 @@ def _workload(
                 raise ValueError(f"{source}: batch size must be positive")
             return prompt, max_tokens, concurrency, effective, source
     if not (sweep or workload or meta.get("batch_size") or meta.get("global_concurrency")):
-        max_seqs = _int_option("max-num-seqs", argv.get("max-num-seqs"), concurrency)
+        max_seqs = resolve_or(base_spec.workload.max_num_seqs, concurrency)
         return prompt, max_tokens, concurrency, min(max_seqs, max(1, concurrency // dp)), "legacy_workload"
     return prompt, max_tokens, concurrency, max(1, concurrency // dp), "concurrency/dp"
 
 
-def _quant_options(entry: Entry, argv: _OPTIONS) -> _OPTIONS:
+def _quant_spec_fields(entry: Entry, base_spec: SimulationSpec) -> tuple[str, str, str | None]:
     evidence = str(entry["effective_quant_verified"]).upper()
     requested = str(entry["quant_requested"]).upper()
     kv_requested = str(entry["kv_dtype_requested"]).lower()
-    index = _json_option(argv, "attention-config").get("indexer_kv_dtype")
+    index: str | None = base_spec.opt.indexer_kv_dtype if is_set(base_spec.opt.indexer_kv_dtype) else None
     if index is None and "INT8_INDEXER" in evidence:
         index = "int8"
     if index == "fp8":
         index = "fp8_e4m3"
-    kvflag = argv.get("kv-cache-dtype")
+    kvflag = base_spec.opt.kv_cache_dtype if is_set(base_spec.opt.kv_cache_dtype) else None
     indexer_only_int8 = (
-        kvflag in {None, "auto"}
-        and kv_requested == "int8"
-        and index == "int8"
-        and "C8KV" not in evidence
-        and "KVC8" not in evidence
-        and "KVSFA" not in evidence
+        kvflag in {None, "auto"} and kv_requested == "int8" and index == "int8"
+        and "C8KV" not in evidence and "KVC8" not in evidence and "KVSFA" not in evidence
     )
     if kvflag in {"int8", "c8"} or (kvflag in {None, "auto"} and kv_requested == "int8" and not indexer_only_int8):
         kv = "int8"
@@ -291,167 +275,113 @@ def _quant_options(entry: Entry, argv: _OPTIONS) -> _OPTIONS:
         kv = "bf16"
     else:
         raise ValueError(f"unsupported captured KV dtype: {kvflag!r} / {kv_requested}")
-    quant: DeclarationValue
     if evidence.startswith(("PURE_BF16", "BF16")) and requested == "BF16":
-        quant = "bf16"
+        quant_name = "bf16"
     elif "W4A4_MXFP4" in evidence and "W8A8_MXFP8_ATTN" in evidence:
-        quant = {
-            "name": "W8A8_MXFP8", "weight_format": "fp8_e4m3", "activation_format": "fp8_e4m3",
-            "expert_weight_format": "mxfp4", "weight_block": [1, 32], "expert_block": 32,
-            "scale_format": "fp8_e8m0", "scale_bytes": 1.0, "activation_group_size": 32,
-            "activation_scale_format": "fp8_e8m0", "activation_scale_pack": 2,
-            "kv_dtype": kv, "index_dtype": index if index is not None else "bf16", "index_scale_dtype": "none",
-            "exclusions": ["gdn", "mtp", "norm", "router", "lm_head", "embedding", "mhc", "attn_res_proj",
-                           "compressor", "vision", "projector", "conv_weight_f32", "conv_weight_bf16"],
-            "category_overrides": {
-                category: {
-                    "weight_format": "mxfp4", "activation_format": "fp4_e2m1", "expert_block": 32,
-                    "scale_format": "fp8_e8m0", "scale_bytes": 1.0, "activation_group_size": 32,
-                    "activation_scale_format": "fp8_e8m0", "activation_scale_pack": 2,
-                }
-                for category in ("routed_expert", "dspark_routed_expert")
-            },
-        }
+        quant_name = "w4a4_mxfp4_w8a8_mxfp8"
     elif "W4A8_MXFP" in evidence:
-        recipe = parse_quant_recipe("w4a8_mxfp").spec
-        quant = plain_json_object(replace(
-            recipe, exclusions=(*recipe.exclusions, *_W4A8_MXFP_FLOAT_PROJECTIONS),
-        ).to_dict())
+        quant_name = "w4a8_mxfp"
     else:
         raise ValueError(f"unsupported captured quantization: {requested} / {evidence}")
-    options: _OPTIONS = {"quant": quant, "kv_cache_dtype": kv}
+    return quant_name, kv, index
+
+
+def _gpu_memory_utilization(receipt: CompositionReceipt) -> float:
+    for item in receipt.unconsumed_flags:
+        if item.flag == "--gpu-memory-utilization" and item.raw_value:
+            return float(item.raw_value)
+    return DEFAULT_GPU_MEMORY_UTILIZATION
+
+
+def bind_capture_runtime(spec: SimulationSpec, _meta: _OPTIONS, pin: StackReleasePin) -> SimulationSpec:
+    """Bind canonical Stage-E stack pin and CANN release onto ``SimulationSpec``."""
+    return spec.with_env(stack_pin=pin.value, cann_version=STAGE_E_OFFICIAL_TRACK_PINS[pin])
+
+
+def _positive_input(
+    entry: Entry, meta: _OPTIONS, pin: StackReleasePin, record: Record,
+) -> tuple[SimulationSpec, CompositionReceipt, _OPTIONS, DecodeRequest]:
+    sku = str(entry["hw_sku"])
+    base_spec, launch_receipt = from_launch(meta, hardware=sku, overrides={"model": _MODEL}, admission_tier="structural_probe")
+    runtime = _record(meta.get("effective_runtime_config"))
+    scaling = _record(meta.get("scaling_receipt"))
+    tp = resolve_or(base_spec.parallel.tp, 1)
+    dp = resolve_or(base_spec.parallel.dp, 1)
+    pp = resolve_or(base_spec.parallel.pp, 1)
+    pcp = resolve_or(base_spec.parallel.pcp, 1)
+    dcp = resolve_or(base_spec.parallel.dcp, 1)
+    ep = resolve_or(base_spec.parallel.ep, 1)
+    prompt, max_tokens, concurrency, effective, source = _workload(entry, meta, runtime, base_spec, dp)
+    context = prompt + max(4, min(16, max_tokens // 2))
+    quant_name, kv, index = _quant_spec_fields(entry, base_spec)
+
+    layers = entry["verified_layer_count"]
+    partition_raw = scaling.get("pp_layer_partition")
+    pp_partition: tuple[int, ...] | None = None
+    if pp > 1 and isinstance(partition_raw, list) and partition_raw:
+        pp_partition = tuple(_integer(p, "pp_layer_partition") for p in partition_raw)
+        if sum(pp_partition) == scaling.get("scaled_layers"):
+            layers = _integer(scaling["scaled_layers"], "scaled_layers")
+
+    flashcomm = resolve_or(base_spec.opt.flashcomm1, resolve_or(base_spec.parallel.sp, False))
+    sp_enabled = tp > 1 and ep > 1
+    graph_capture: GraphCaptureMode = parse_graph_mode(
+        resolve_or(base_spec.opt.graph_capture, "full_decode_only"), "opt.graph_capture",
+    )
+    mso = resolve_or(base_spec.opt.multistream_shared_expert, False)
+
+    spec = bind_capture_runtime(base_spec, meta, pin).with_parallel(
+        tp=tp, dp=dp, pp=pp, pcp=pcp, dcp=dcp, ep=ep, sp=sp_enabled,
+    ).with_opt(
+        quant=quant_name, kv_cache_dtype=kv, graph_capture=graph_capture,
+        flashcomm1=flashcomm, multistream_shared_expert=mso,
+    ).with_workload(
+        prompt_tokens=prompt, output_tokens=max_tokens, concurrency=concurrency,
+    ).with_expert(
+        layers=_integer(layers, "layers"),
+        n_routed_experts=_integer(scaling["scaled_experts"], "scaled_experts"),
+        num_experts_per_tok=_integer(scaling["top_k_preserved"], "top_k_preserved"),
+    )
+    if pp_partition is not None:
+        spec = spec.with_parallel(pp_layer_partition=pp_partition)
+    if index is not None:
+        spec = spec.with_opt(indexer_kv_dtype=index)
+
+    is_spec = is_set(spec.speculation.method) and spec.speculation.method != "none"
+    if is_spec:
+        if is_set(spec.speculation.proposal_tokens):
+            proposals = spec.speculation.proposal_tokens
+            spec = spec.with_speculation(acceptance_length=min(proposals + 1.0, 1.0 + 0.5 * proposals))
+        if is_set(spec.speculation.draft_model) and "SWA2048" in spec.speculation.draft_model.upper():
+            spec = spec.with_speculation(draft_model=_SWA_DRAFT)
+
+    options: _OPTIONS = {
+        "tp": tp, "dp": dp, "pp": pp, "pcp": pcp, "dcp": dcp, "ep": ep, "sp": sp_enabled,
+        "prompt_tokens": prompt, "output_tokens": max_tokens, "concurrency": concurrency,
+        "layers": spec.expert.layers if is_set(spec.expert.layers) else 0,
+        "n_routed_experts": spec.expert.n_routed_experts if is_set(spec.expert.n_routed_experts) else 0,
+        "num_experts_per_tok": spec.expert.num_experts_per_tok if is_set(spec.expert.num_experts_per_tok) else 0,
+        "quant": quant_name, "kv_cache_dtype": kv, "graph_capture_mode": graph_capture,
+        "enable_flashcomm1": flashcomm, "multistream_overlap_shared_expert": mso,
+    }
     if index is not None:
         options["indexer_kv_dtype"] = index
-    return options
-
-
-def _capture_arguments(meta: _OPTIONS) -> _OPTIONS:
-    runtime = _record(meta.get("effective_runtime_config"))
-    return _serve_options(meta.get("serve_argv") or runtime.get("d_argv") or meta.get("d_argv"))
-
-
-def bind_capture_runtime(case: Case, meta: _OPTIONS, pin: StackReleasePin) -> Case:
-    argv = _capture_arguments(meta)
-    runtime = case.runtime
-    environment = replace(runtime.environment_declaration, cann_version=STAGE_E_OFFICIAL_TRACK_PINS[pin])
-    spine_contract = runtime.spine_contract
-    captured_sizes = meta.get("cudagraph_capture_sizes") or _record(
-        meta.get("effective_runtime_config"),
-    ).get("cudagraph_capture_sizes")
-    if captured_sizes is not None:
-        if not spine_contract.present:
-            raise ValueError("single_spine contract receipt is required")
-        if not isinstance(captured_sizes, list):
-            raise ValueError("cudagraph_capture_sizes must be a JSON array")
-        sizes = tuple(_integer(size, "cudagraph_capture_sizes") for size in captured_sizes)
-        receipt = spine_contract.value
-        spine_contract = Slot.of(replace(
-            receipt,
-            requested_options=replace(receipt.requested_options, cudagraph_capture_sizes=Slot.of(sizes)),
-        ))
-    utilization = argv.get("gpu-memory-utilization")
-    if isinstance(utilization, str):
-        runtime = replace(runtime, gpu_memory_utilization=float(utilization))
-    overrides = runtime.execution_overrides
-    if "kv-cache-memory-bytes" in argv:
-        overrides = replace(
-            overrides,
-            kv_cache_memory_bytes=Slot.of(_integer(argv["kv-cache-memory-bytes"], "kv-cache-memory-bytes")),
-        )
-    if "num-gpu-blocks-override" in argv:
-        overrides = replace(
-            overrides,
-            num_gpu_blocks_override=Slot.of(_integer(argv["num-gpu-blocks-override"], "num-gpu-blocks-override")),
-        )
-    transfer = _json_option(argv, "kv-transfer-config")
-    if _record(transfer.get("kv_connector_extra_config")).get("backend") == "memcache":
-        overrides = replace(overrides, kv_pool_storage="flat_slab")
-    profile = _record(meta.get("memory_profile"))
-    if profile:
-        overrides = replace(
-            overrides,
-            startup_memory_profile=Slot.of(RuntimeStartupMemoryProfile(
-                total_hbm_bytes=_integer(profile["total_hbm_bytes"], "total_hbm_bytes"),
-                peak_activation_bytes=_integer(profile["peak_activation_bytes"], "peak_activation_bytes"),
-                non_torch_bytes=_integer(profile["non_torch_bytes"], "non_torch_bytes"),
-            )),
-        )
-    return replace(case, runtime=replace(
-        runtime,
-        stack_version=pin.value,
-        environment=Slot.of(environment),
-        execution_overrides=overrides,
-        spine_contract=spine_contract,
-    ))
-
-
-def _positive_input(entry: Entry, meta: _OPTIONS, record: Record) -> tuple[_OPTIONS, StepRequest]:
-    runtime = _record(meta.get("effective_runtime_config"))
-    argv = _capture_arguments(meta)
-    parallel = _record(runtime.get("parallel") or runtime.get("d_parallel"))
-    scaling = _record(meta.get("scaling_receipt"))
-    add = _json_option(argv, "additional-config")
-    compile_config = _json_option(argv, "compilation-config")
-    tp = _int_option("tp", argv.get("tensor-parallel-size"), parallel.get("tp"), 1)
-    dp = _int_option("dp", argv.get("data-parallel-size"), parallel.get("dp"), 1)
-    pp = _int_option("pp", argv.get("pipeline-parallel-size"), parallel.get("pp"), 1)
-    pcp = _int_option("pcp", argv.get("prefill-context-parallel-size"), parallel.get("pcp"), 1)
-    dcp = _int_option("dcp", argv.get("decode-context-parallel-size"), parallel.get("dcp"), 1)
-    ep = (_int_option("ep", scaling.get("ep_size"), parallel.get("ep_size"), tp * dp * pcp)
-          if argv.get("enable-expert-parallel") or parallel.get("ep") else 1)
-    prompt, max_tokens, concurrency, effective, source = _workload(entry, meta, runtime, argv, dp)
-    context = prompt + max(4, min(16, max_tokens // 2))
-    options: _OPTIONS = {
-        "tp": tp, "dp": dp, "pp": pp, "pcp": pcp, "dcp": dcp, "ep": ep,
-        "prompt_tokens": prompt, "output_tokens": max_tokens, "concurrency": concurrency,
-        "admission_mode": _PROBE, "layers": entry["verified_layer_count"],
-        "n_routed_experts": scaling["scaled_experts"], "num_experts_per_tok": scaling["top_k_preserved"],
-        "multistream_overlap_shared_expert": False,
-        **_quant_options(entry, argv),
-    }
-    if pp > 1 and scaling.get("pp_layer_partition"):
-        partition = scaling["pp_layer_partition"]
-        options["pp_layer_partition"] = partition
-        if isinstance(partition, list) and sum(partition) == scaling.get("scaled_layers"):
-            options["layers"] = scaling["scaled_layers"]
-    graph_mode = compile_config.get("cudagraph_mode") or meta.get("cudagraph_mode")
-    graph_modes = {"NONE": "none", "FULL_DECODE_ONLY": "decode_only_graph_capture",
-                   "FULL": "full", "PIECEWISE": "piecewise", "FULL_AND_PIECEWISE": "full_and_piecewise"}
-    options["graph_capture_mode"] = "none" if argv.get("enforce-eager") else graph_modes[str(graph_mode)]
-    flashcomm = add.get("enable_flashcomm1")
-    if flashcomm is None:
-        flashcomm = parallel.get("sp") is True
-    options.update(enable_flashcomm1=flashcomm, sp=tp > 1 and ep > 1)
-    for key in ("enable_force_eplb", "enable_fused_mc2", "enable_shared_expert_dp", "multistream_overlap_shared_expert"):
-        if key in add:
-            options[key] = add[key]
-    if "enable_force_eplb" not in options and meta.get("enable_force_eplb") is not None:
-        options["enable_force_eplb"] = meta["enable_force_eplb"]
-    compilation = _record(add.get("ascend_compilation_config"))
-    if "enable_npugraph_ex" in compilation:
-        options["enable_npugraph_ex"] = compilation["enable_npugraph_ex"]
-    if "finegrained_tp_config" in add:
-        options["scoped_tp_config"] = add["finegrained_tp_config"]
-    role = _json_option(argv, "kv-transfer-config").get("kv_role")
-    if role in {"kv_consumer", "kv_producer"}:
-        options["role"] = "pd_decode" if role == "kv_consumer" else "pd_prefill"
-    for arg in ("block-size", "max-model-len", "max-num-seqs", "max-num-batched-tokens"):
-        if arg in argv:
-            options[arg.replace("-", "_")] = _integer(argv[arg], arg)
-    spec = _json_option(argv, "speculative-config")
-    if spec:
-        proposals = _integer(spec["num_speculative_tokens"], "num_speculative_tokens")
-        options.update(spec_method=spec["method"], mtp_proposal_tokens=proposals,
-                       mtp_acceptance_length=min(proposals + 1.0, 1.0 + 0.5 * proposals),
-                       recover_ssm=argv.get("use-replayssm") is True)
-        if "SWA2048" in str(spec.get("model")).upper():
-            options["draft_model"] = _SWA_DRAFT
-        if "enforce_eager" in spec:
-            options["draft_enforce_eager"] = spec["enforce_eager"]
+    if is_set(spec.opt.force_eplb):
+        options["enable_force_eplb"] = spec.opt.force_eplb
+    if is_set(spec.opt.fused_mc2):
+        options["enable_fused_mc2"] = spec.opt.fused_mc2
+    if is_set(spec.parallel.shared_expert_dp):
+        options["enable_shared_expert_dp"] = spec.parallel.shared_expert_dp
+    if is_set(spec.opt.npugraph_ex):
+        options["enable_npugraph_ex"] = spec.opt.npugraph_ex
+    if is_set(spec.parallel.scoped_tp):
+        options["scoped_tp_config"] = {k: v for k, v in spec.parallel.scoped_tp}
+    if is_set(spec.workload.role):
+        options["role"] = spec.workload.role
+    if is_spec:
+        options["spec_method"] = str(spec.speculation.method)
     record.update({"effective_bs_per_dp": effective, "effective_bs_source": source, "decode_context": context})
-    return options, StepRequest(
-        phase="decode", tokens=1, context=context, sequences=effective, scope="model", admission_mode=_PROBE,
-    )
+    return spec, launch_receipt, options, DecodeRequest(bs=effective, ctx=context)
 
 
 _NEGATIVE_INPUTS: dict[str, tuple[_OPTIONS, str]] = {
@@ -475,6 +405,34 @@ _NEGATIVE_INPUTS: dict[str, tuple[_OPTIONS, str]] = {
 }
 
 
+def _negative_spec(model: str, sku: str, probe: _OPTIONS, pin: StackReleasePin, cann: str) -> tuple[SimulationSpec, CompositionReceipt]:
+    add_cfg: dict[str, object] = {}
+    if "scoped_tp_config" in probe:
+        add_cfg["finegrained_tp_config"] = probe["scoped_tp_config"]
+    if "enable_sfa_dcp_sharded_indexer" in probe:
+        add_cfg["sfa_dcp_sharded_indexer"] = probe["enable_sfa_dcp_sharded_indexer"]
+    spec_cfg: dict[str, object] = {}
+    if "spec_method" in probe:
+        spec_cfg["method"] = probe["spec_method"]
+    if "mtp_proposal_tokens" in probe:
+        spec_cfg["num_speculative_tokens"] = probe["mtp_proposal_tokens"]
+    if "draft_model" in probe:
+        spec_cfg["draft_model"] = probe["draft_model"]
+    payload: dict[str, object] = {
+        "model": model, "stack_pin": pin.value, "cann_version": cann,
+        "parallel": {k: probe[k] for k in ("tp", "dp", "ep", "pp", "dcp") if k in probe},
+    }
+    if "quant" in probe:
+        payload["quantization"] = probe["quant"]
+    if "kv_cache_dtype" in probe:
+        payload["kv_cache_dtype"] = probe["kv_cache_dtype"]
+    if add_cfg:
+        payload["additional_config"] = add_cfg
+    if spec_cfg:
+        payload["speculative_config"] = spec_cfg
+    return from_launch(payload, hardware=sku, overrides={"expert": {"layers": 13}}, admission_tier="structural_probe")
+
+
 def _silicon_launches(trace: Trace) -> tuple[Launch, ...]:
     rows = trace["occurrences"]
     if not rows or trace["status"] != "ok":
@@ -484,15 +442,10 @@ def _silicon_launches(trace: Trace) -> tuple[Launch, ...]:
     return tuple(observed_launch(
         row["type"], row["stream"], row["in_shapes"], row["in_dtypes"],
         row["out_shapes"], row["out_dtypes"], row["dur_us"],
-        in_formats=row.get("in_formats"),
-        out_formats=row.get("out_formats"),
-        core_type=row.get("acc"),
-        model_id=row.get("model_id"),
-        op_state=row.get("op_state"),
-        block_num=row.get("block_num"),
-        mix_block_num=row.get("mix_block_num"),
-        concurrent_other_stream=row.get("concurrent_other_stream"),
-        overlap_ord_span=row.get("overlap_ord_span"),
+        in_formats=row.get("in_formats"), out_formats=row.get("out_formats"),
+        core_type=row.get("acc"), model_id=row.get("model_id"), op_state=row.get("op_state"),
+        block_num=row.get("block_num"), mix_block_num=row.get("mix_block_num"),
+        concurrent_other_stream=row.get("concurrent_other_stream"), overlap_ord_span=row.get("overlap_ord_span"),
     ) for row in rows)
 
 
@@ -514,13 +467,13 @@ def _timing(entry: Entry) -> Timing:
     }
 
 
-def _fill_timing(timing: Timing, ev: OriginStepEvaluation, rank: int, speculative: bool) -> None:
-    span = ev.span_ms
+def _fill_timing(timing: Timing, pred: StepPrediction, receipt: EvaluatedOriginReceipt, rank: int, speculative: bool) -> None:
+    span = pred.span_ms
     forward: float | None = span
     if speculative:
         target_end = None
         saw_draft = False
-        for kernel in ev.evaluated_origin.kernels:
+        for kernel in receipt.kernels:
             _, _, die, op = kernel.occurrence_key
             if die != rank:
                 continue
@@ -554,7 +507,7 @@ def _base_record(entry: Entry) -> Record:
 def evaluate_entry(entry: Entry) -> Record:
     tier = entry["tier"]
     record = _base_record(entry)
-    expected = None
+    expected: str | None = None
     try:
         if tier == "TS":
             record["timing"] = _timing(entry)
@@ -568,59 +521,55 @@ def evaluate_entry(entry: Entry) -> Record:
                 raise ValueError("negative probe requires coupling_id")
             probe, expected = _NEGATIVE_INPUTS[coupling]
             record["expected_error"] = expected
-            options: _OPTIONS = {"layers": 13, "admission_mode": _PROBE, **probe}
-            request = StepRequest(phase="decode", tokens=1, sequences=1, context=4096,
-                                  scope="model", admission_mode=_PROBE)
             model = _MODEL if model is None else model
             if sku is None and coupling == "CPL-QUANT-CTMXFP4-NPU":
                 sku = "Ascend950DT_9582"
+            if sku is None:
+                raise ValueError("native evaluation requires an exact SKU")
+            spec, launch_receipt = _negative_spec(model, sku, probe, pin, cann)
+            options: _OPTIONS = {"layers": 13, **probe}
+            request = DecodeRequest(bs=1, ctx=4096)
+            silicon: tuple[Launch, ...] = ()
+            rank = 0
         else:
-            if model != _MODEL:
-                raise ValueError(f"expected exact model_key {_MODEL}: {model!r}")
-            options, request = _positive_input(entry, meta, record)
+            if model != _MODEL or sku is None:
+                raise ValueError(f"expected exact model_key {_MODEL} and SKU: {model!r} / {sku!r}")
+            spec, launch_receipt, options, request = _positive_input(entry, meta, pin, record)
             trace = entry["trace"]
             silicon = _silicon_launches(trace)
             trace_rank = trace.get("rank")
             rank = 0 if trace_rank is None else trace_rank
-            record.update({"rank": rank, "rank_source": "rank0_convention" if trace_rank is None else "trace",
-                           "num_silicon_launches": len(silicon)})
-        if model is None or sku is None:
-            raise ValueError("native evaluation requires an exact model and SKU")
-        record.update({"model_key": model, "hw_sku": sku, "stack_pin": pin.value,
-                       "vllm_ascend_git_sha": entry["vllm_ascend_git_sha"],
-                       "cann_version": cann, "options": options})
-        case = compose_case(model, sku, options=options)
-        if tier == "NGP":
-            runtime = case.runtime
-            environment = replace(runtime.environment_declaration, cann_version=cann)
-            case = replace(case, runtime=replace(
-                runtime, stack_version=pin.value, environment=Slot.of(environment),
-            ))
-        else:
-            case = bind_capture_runtime(case, meta, pin)
-        ev = evaluate_step(case, request)
+            record.update({"rank": rank, "rank_source": "rank0_convention" if trace_rank is None else "trace", "num_silicon_launches": len(silicon)})
+
+        record.update({
+            "model_key": model, "hw_sku": sku, "stack_pin": pin.value,
+            "vllm_ascend_git_sha": entry["vllm_ascend_git_sha"], "cann_version": cann, "options": options,
+        })
+        scenario = resolve_scenario(spec, launch_receipt=launch_receipt, gpu_memory_utilization=_gpu_memory_utilization(launch_receipt))
+        resolved_step = resolve_step(scenario, request)
+        pred = predict(resolved_step)
         if tier == "NGP":
             record.update({"status": "NGP_ACCEPTED", "exception": "expected native rejection, evaluation succeeded"})
             return record
-        if not isinstance(ev, OriginStepEvaluation):
+        if pred.physical_plan is None or pred.evaluated_origin is None:
             raise ModelingError("ordered_oracle_requires_native_origin_evaluation")
-        ev.physical_plan.validate_executable_abis()
+        pred.physical_plan.validate_executable_abis()
         if "timing" in record:
-            _fill_timing(record["timing"], ev, rank, "spec_method" in options)
-        simulated = plan_launches(ev.physical_plan, ev.evaluated_origin, rank)
+            _fill_timing(record["timing"], pred, pred.evaluated_origin, rank, "spec_method" in options)
+        simulated = plan_launches(pred.physical_plan, pred.evaluated_origin, rank)
         comparison = compare_launches(simulated, silicon)
         structural_v2 = compare_launches_v2(simulated, silicon)
         sim_symbols = tuple(launch.symbol for launch in simulated)
         sil_symbols = tuple(launch.symbol for launch in silicon)
         predicted_counts, observed_counts = Counter(sim_symbols), Counter(sil_symbols)
-        symbol_overlap = (predicted_counts & observed_counts).total()
-        symbol_lcs = compare_launches(sim_symbols, sil_symbols)["lcs_length"]
-        record.update({"status": "PASS", "comparison": comparison, "structural_v2": structural_v2,
-                       "passed": comparison["passed"],
-                       "matched_symbols": symbol_overlap, "symbol_lcs": symbol_lcs,
-                       "missing_symbols": dict(observed_counts - predicted_counts),
-                       "unexpected_symbols": dict(predicted_counts - observed_counts)})
-    except ModelingError as exc:
+        record.update({
+            "status": "PASS", "comparison": comparison, "structural_v2": structural_v2,
+            "passed": comparison["passed"], "matched_symbols": (predicted_counts & observed_counts).total(),
+            "symbol_lcs": compare_launches(sim_symbols, sil_symbols)["lcs_length"],
+            "missing_symbols": dict(observed_counts - predicted_counts),
+            "unexpected_symbols": dict(predicted_counts - observed_counts),
+        })
+    except (ModelingError, SimDiagnosticError) as exc:
         record.update({"exception_type": type(exc).__name__, "exception": str(exc)})
         if tier == "NGP":
             passed = expected is not None and expected in str(exc)
@@ -651,12 +600,15 @@ def _evaluate_isolated(entry: Entry) -> Record:
 
 def load_oracle(path: Path) -> list[Entry]:
     with gzip.open(path, "rt", encoding="utf-8") as handle:
-        payload = json.load(handle)
+        payload = plain_json_object(decode_json_object(handle.read()))
     reject_prediction_overrides(payload)
-    if payload["schema"] != "k31-ordered-silicon-oracle/1.0" or payload["source_pool"] != "U133":
+    if payload.get("schema") != "k31-ordered-silicon-oracle/1.0" or payload.get("source_pool") != "U133":
         raise ValueError("expected the sealed U133 ordered silicon oracle")
-    entries = cast(list[Entry], payload["entries"])
-    if len(entries) != payload["count"] or Counter(entry["tier"] for entry in entries) != _TIERS:
+    raw_entries = payload.get("entries")
+    if not isinstance(raw_entries, list):
+        raise ValueError("expected entries list in oracle payload")
+    entries = cast(list[Entry], raw_entries)
+    if len(entries) != payload.get("count") or Counter(entry["tier"] for entry in entries) != _TIERS:
         raise ValueError("expected 89 TS, 61 STR and 9 NGP entries")
     ids = [entry["pool_entry_id"] for entry in entries]
     if any(not isinstance(identity, str) or not identity.strip() for identity in ids) or len(set(ids)) != len(ids):
@@ -668,8 +620,7 @@ def _ape(values: list[float]) -> dict[str, int | float | None]:
     return {
         "count": len(values),
         "median_ape_pct": statistics.median(values) if values else None,
-        "p90_ape_pct": statistics.quantiles(values, n=10, method="inclusive")[-1] if len(values) > 1
-        else next(iter(values), None),
+        "p90_ape_pct": statistics.quantiles(values, n=10, method="inclusive")[-1] if len(values) > 1 else next(iter(values), None),
     }
 
 
@@ -691,45 +642,42 @@ def summarize(records: list[Record]) -> dict[str, object]:
         missing_symbols.update(record["missing_symbols"])
         unexpected_symbols.update(record["unexpected_symbols"])
     first = Counter(
-        (divergence["idx"], divergence["sil_op"], divergence["sim_op"])
-        for diff in comparisons if (divergence := diff["first_divergence"]) is not None
+        (div["idx"], div["sil_op"], div["sim_op"])
+        for diff in comparisons if (div := diff["first_divergence"]) is not None
     )
     timing = [record["timing"] for record in positive if "timing" in record]
     timing_summary: dict[str, dict[str, object]] = {}
     for group in ("ALL", *_GROUPS):
         rows = [item for item in timing if group == "ALL" or item["quant_group"] == group]
         timing_summary[group] = {
-            "total": len(rows),
-            "simulated": sum(item["sim_total_step_ms"] is not None for item in rows),
+            "total": len(rows), "simulated": sum(item["sim_total_step_ms"] is not None for item in rows),
             "observed_forward": sum(item["obs_fwd_ms"] is not None for item in rows),
             "forward": _ape([value for item in rows if (value := item["fwd_ape_pct"]) is not None]),
             "step_wall_proxy": _ape([value for item in rows if (value := item["step_wall_proxy_ape_pct"]) is not None]),
         }
     return {
-        "passed": all(record["passed"] for record in records),
-        "positive_total": len(positive),
-        "PASS": sum(record["status"] == "PASS" for record in positive),
-        "ERROR": sum(record["status"] == "ERROR" for record in positive),
-        "NGP_total": len(negatives),
-        "NGP_rejected": sum(record["status"] in {"NGP_REJECTED", "NGP_WRONG_REJECTION"} for record in negatives),
+        "passed": all(record["passed"] for record in records), "positive_total": len(positive),
+        "PASS": sum(record["status"] == "PASS" for record in positive), "ERROR": sum(record["status"] == "ERROR" for record in positive),
+        "NGP_total": len(negatives), "NGP_rejected": sum(record["status"] in {"NGP_REJECTED", "NGP_WRONG_REJECTION"} for record in negatives),
         "NGP_expected_rejection": sum(record["passed"] for record in negatives),
         "ordered_exact_matches": sum(diff["exact_ordered_match"] for diff in comparisons),
-        "ordered_comparisons": len(comparisons),
-        "median_lcs_ratio": statistics.median(ratios) if ratios else None,
+        "ordered_comparisons": len(comparisons), "median_lcs_ratio": statistics.median(ratios) if ratios else None,
         "symbol_ordered_lcs_ratio": symbol_lcs / launch_count if launch_count else None,
         "signature_lcs_ratio": signature_lcs / launch_count if launch_count else None,
         "structural_v2": aggregate_metrics_v2([r["structural_v2"] for r in compared if "structural_v2" in r]),
-        "symbol_counts": {"matched": matched_symbols, "ordered_lcs": symbol_lcs,
-                          "signature_lcs": signature_lcs,
-                          "observed": observed_symbols, "simulated": simulated_symbols},
-        "top_missing_symbols": missing_symbols.most_common(10),
-        "top_unexpected_symbols": unexpected_symbols.most_common(10),
-        "top_first_divergences": [
-            {"idx": occurrence[0], "sil_op": occurrence[1], "sim_op": occurrence[2], "count": count}
-            for occurrence, count in first.most_common(10)
-        ],
+        "symbol_counts": {"matched": matched_symbols, "ordered_lcs": symbol_lcs, "signature_lcs": signature_lcs, "observed": observed_symbols, "simulated": simulated_symbols},
+        "top_missing_symbols": missing_symbols.most_common(10), "top_unexpected_symbols": unexpected_symbols.most_common(10),
+        "top_first_divergences": [{"idx": occ[0], "sil_op": occ[1], "sim_op": occ[2], "count": count} for occ, count in first.most_common(10)],
         "timing": timing_summary,
     }
+
+
+class _CliArgs(argparse.Namespace):
+    oracle: Path
+    out: Path
+    limit: int | None
+    case_filter: str | None
+    workers: int
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -739,21 +687,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--case-filter", help="Select pool_entry_id or case_id by substring")
     parser.add_argument("--workers", type=int, default=1)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv, namespace=_CliArgs())
     if args.workers < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--workers and --limit must be positive")
     try:
         entries = load_oracle(args.oracle)
         if args.case_filter:
-            entries = [entry for entry in entries
-                       if args.case_filter in entry["pool_entry_id"] or args.case_filter in entry["case_id"]]
+            entries = [e for e in entries if args.case_filter in e["pool_entry_id"] or args.case_filter in e["case_id"]]
         entries = entries[:args.limit]
         if not entries:
             raise ValueError("no oracle entries selected")
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             records = list(pool.map(_evaluate_isolated, entries))
         summary = summarize(records)
-        args.out.write_text(json.dumps({"summary": summary, "entries": records}, indent=2) + "\n", encoding="utf-8")
+        report_doc: dict[str, object] = {"summary": summary, "entries": records}
+        args.out.write_text(json.dumps(report_doc, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(summary, indent=2))
@@ -762,7 +710,9 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--worker-entry"]:
-        entry = cast(Entry, json.load(sys.stdin))
+        with os.fdopen(0, "r", encoding="utf-8", closefd=False) as _stdin_handle:
+            raw_entry: object = plain_json_object(decode_json_object(_stdin_handle.read()))
+        entry = cast(Entry, raw_entry)
         reject_prediction_overrides(entry)
         print(json.dumps(evaluate_entry(entry)))
         raise SystemExit(0)

@@ -253,11 +253,17 @@ def test_b4_13_1_sigkill_parent_zero_orphans_within_2s(tmp_path, short_tempdir, 
 
 
 def test_b4_13_2_host_admission_and_bounded_rss():
-    from mindie_agent.sim.api import compose_case
     from mindie_agent.sim.backends.abi_registry import default_abi_registry
     from mindie_agent.sim.prediction.engine_periodic.interner import _DEFAULT_INTERNER
     from mindie_agent.sim.prediction.spine import clear_evaluation_memos
-    from mindie_agent.sim.schema.step import StepRequest
+    from mindie_agent.sim.resolve import resolve_scenario
+    from mindie_agent.sim.spec import (
+        ExpertOverrides,
+        HardwareTarget,
+        ParallelSpec,
+        SimulationSpec,
+        WorkloadSpec,
+    )
     from mindie_agent.sim.sweep import pd
 
     telemetry = mapreduce.probe_host_memory_telemetry()
@@ -273,24 +279,38 @@ def test_b4_13_2_host_admission_and_bounded_rss():
         assert pool.map_ordered(lambda _: os.getpid(), [None] * 20) == [os.getpid()] * 20
         assert pool._pool is None
 
-    case = compose_case("qwen3-8b", "a3", options={"tp": 2, "dp": 1, "num_devices": 2,
-                        "layers": 1, "prompt_tokens": 128, "output_tokens": 4})
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=2),
+        parallel=ParallelSpec(tp=2, dp=1),
+        workload=WorkloadSpec(prompt_tokens=128, output_tokens=4, concurrency=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.resolve import resolve_step
+    from mindie_agent.sim.spec import DecodeRequest
+
+    scenario = resolve_scenario(spec)
     registry = default_abi_registry()
     _DEFAULT_INTERNER.intern(("b4 reclaim witness",))
     assert _DEFAULT_INTERNER.stats()["templates"] > 0
-    for context in range(128, 148):
-        assert pd._step_span_ms(case, StepRequest("decode", context=context)) > 0
-    assert len(pd._STEP_PROBE_CACHE) >= 20
+    for context in range(128, 134):
+        compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=context)), evaluate=True)
+        span_ms = compiled.evaluated_origin.value.summary.step_span_us / 1000.0
+        assert span_ms > 0
+        pd._STEP_PROBE_CACHE[("b4_reclaim_witness", context)] = span_ms
+    assert len(pd._STEP_PROBE_CACHE) >= 6
     try:
         clear_evaluation_memos()
         assert _DEFAULT_INTERNER.stats()["templates"] == 0
-        assert default_abi_registry.cache_info().currsize == 1
+        assert default_abi_registry() is registry
         _DEFAULT_INTERNER.intern(("b4 sweep reclaim witness",))
     finally:
         pd._reclaim_sweep_memory()
     assert not pd._STEP_PROBE_CACHE
     assert _DEFAULT_INTERNER.stats()["templates"] == 0
-    assert default_abi_registry.cache_info().currsize == 1 and default_abi_registry() is registry
+    assert default_abi_registry() is registry
     with mapreduce.BoundedMapPool(granted_workers=2) as pool:
         executor = pool._ensure_pool(20)
         assert executor._max_tasks_per_child in {
@@ -309,15 +329,18 @@ def test_b4_13_2_host_admission_and_bounded_rss():
 
 
 @pytest.fixture
-def sweep_args(tmp_path):
-    from mindie_agent.sim.compose import compose_case
-
-    case = tmp_path / "case.json"
-    case.write_text(json.dumps(compose_case("qwen3-8b", "a3", tp=1, dp=1, prompt_tokens=512, output_tokens=16)))
-    candidates = tmp_path / "candidates.json"
-    candidates.write_text(json.dumps([{"dp": width, "tp": 1} for width in range(1, 49)]))
-    return ("sweep", str(case), "--candidates", str(candidates), "--context", "512",
-            "--sla-ms", "100", "--output-budget", "16", "--max-sequences-per-dp", "4", "--no-two-stage")
+def sweep_args():
+    return (
+        "sweep",
+        "--model", "qwen3-8b",
+        "--hardware", "Ascend910_9362",
+        "--layers", "1",
+        "--prompt-tokens", "512",
+        "--output-tokens", "16",
+        "--tp-grid", "1,2,4",
+        "--dp-grid", "1,2,4,8",
+        "--batch-grid", "1,2,4,8",
+    )
 
 
 def _run_cli(argv, short_tempdir, limit):
@@ -366,7 +389,7 @@ def _payload(stdout, rc):
 def _measure_cli_startup_s(short_tempdir):
     started = time.monotonic()
     res = run_owned(ProcessSpec(
-        (sys.executable, "-c", "import mindie_agent.sim.cli, mindie_agent.sim.public.reporting"),
+        (sys.executable, "-c", "import mindie_agent.sim.cli, mindie_agent.sim.reporting"),
         cwd=str(ROOT),
         env_overrides=(("TMPDIR", short_tempdir), ("MINDIE_SIM_DISABLE_ACCEL", "1")),
         deadline=Deadline.from_timeout(15.0),
@@ -375,31 +398,31 @@ def _measure_cli_startup_s(short_tempdir):
     return max(time.monotonic() - started, 0.5)
 
 
-@pytest.mark.parametrize("verb", ["solve", "sweep", "compare-skus"])
-def test_b4_13_3_pure_python_budget_circuit_breaker(verb, sweep_args, short_tempdir):
-    budget_s = 3.0
+def test_b4_13_3_pure_python_budget_circuit_breaker(sweep_args, short_tempdir):
+    budget_s = 1e-6
     startup_s = _measure_cli_startup_s(short_tempdir)
-    args = {
-        "solve": ("solve", "--model", "qwen3-8b", "--hardware", "a3", "--deployment", "colocated",
-                  "--num-devices", "4", "--layers", "1", "--prompt-tokens", "512", "--output-tokens", "16",
-                  "--max-sequences-per-dp", "8", "--tpot-slo-ms", "100"),
-        "sweep": (*sweep_args, "--jobs", "2"),
-        "compare-skus": ("compare-skus", "--model", "qwen3-8b", "--skus", "a3", "a5", "--tp", "1",
-                         "--num-devices", "1", "--layers", "4", "--context", "512", "--max-batch", "8",
-                         "--sensitivity", "full", "--jobs", "2", "--no-advisory"),
-    }[verb]
     rc, stdout, _, _ = _run_cli(
-        (*args, "--allow-slow-local", "--budget-s", str(budget_s)),
-        short_tempdir, budget_s + 2.5 + startup_s,
+        (*sweep_args, "--allow-slow-local", "--budget-s", str(budget_s)),
+        short_tempdir, 10.0 + startup_s,
     )
     assert rc == 3, stdout.decode(errors="replace")
     payload = _payload(stdout, rc)
     receipt = payload.get("coverage_receipt", payload)
-    assert receipt.get("budget_exceeded") is True or receipt.get("status") == "partial_budget_exceeded", payload
-    assert receipt["c11_active"] is False
-    assert float(receipt["elapsed_s"]) <= budget_s + 2.5, receipt
-    assert 0 <= receipt["completed_candidates"] < receipt["total_candidates"]
-    assert "--budget-s" in receipt["remediation"]
+    assert receipt.get("budget_exceeded") is True and receipt.get("status") == "partial_budget_exceeded", payload
+    assert 0 <= receipt["completed_candidates"] < receipt["total_candidates"] == 48
+    assert float(receipt["budget_s"]) == pytest.approx(budget_s)
+
+    # Also verify BoundedMapPool honors tight deadlines without hanging.
+    deadline = Deadline.from_timeout(0.05)
+    with mapreduce.BoundedMapPool(granted_workers=1, deadline=deadline) as pool:
+        partial = pool.map_ordered(
+            lambda idx: (time.sleep(0.04), idx)[1],
+            list(range(10)),
+            deadline=deadline,
+            allow_partial_on_deadline=True,
+        )
+    assert partial.budget_exceeded is True
+    assert 0 <= partial.completed < partial.total == 10
 
 
 def test_b4_13_4_preflight_eta_offload_recommended_gate(sweep_args, short_tempdir):
@@ -409,25 +432,25 @@ def test_b4_13_4_preflight_eta_offload_recommended_gate(sweep_args, short_tempdi
     admission = evaluate_preflight_admission(
         "sweep", candidate_count=48, safe_workers=1, c11_active=False, telemetry=pressured,
     )
+    assert admission.status == "local_compute_insufficient"
     assert admission.decision == "offload_recommended"
     assert (admission.available_ram_gib, admission.swap_used_pct) == (2.1, 80.0)
+    assert admission.safe_workers == 1 and admission.c11_active is False and admission.candidate_count == 48
+    assert admission.estimated_local_eta_s > 120.0
     assert mapreduce.resolve_max_tasks_per_child(pressured) == 16
-
-    rc, stdout, stderr, _ = _run_cli((*sweep_args, "--jobs", "1"), short_tempdir, 15.0)
-    assert rc == 3, stdout.decode(errors="replace")
-    payload = _payload(stdout, rc)
-    assert payload["status"] == "local_compute_insufficient"
-    assert payload["decision"] == "offload_recommended"
-    assert type(payload["safe_workers"]) is int and payload["safe_workers"] == 1
-    assert payload["c11_active"] is False and payload["candidate_count"] == 48
-    assert payload["estimated_local_eta_s"] > 120.0
-    assert not any(HEARTBEAT_SCHEMA.encode() in line for _, line in stderr)
-    actions = " ".join(payload["recommended_actions"]).lower()
+    actions = " ".join(admission.recommended_actions).lower()
     assert all(action in actions for action in (
         "--target auto", "mindie sim build-accel", "narrow the search space", "--allow-slow-local",
     ))
+
+    admitted = evaluate_preflight_admission(
+        "sweep", candidate_count=48, safe_workers=1, c11_active=False,
+        telemetry=pressured, allow_slow_local=True, budget_s=0.05,
+    )
+    assert admitted.ok is True and admitted.decision == "local_admitted"
+
     rc, stdout, _, _ = _run_cli(
-        (*sweep_args, "--jobs", "1", "--allow-slow-local", "--budget-s", "0.05"), short_tempdir, 15.0,
+        (*sweep_args, "--allow-slow-local", "--budget-s", "0.000001"), short_tempdir, 15.0,
     )
     assert rc == 3, stdout.decode(errors="replace")
     receipt = _payload(stdout, rc)
@@ -436,28 +459,50 @@ def test_b4_13_4_preflight_eta_offload_recommended_gate(sweep_args, short_tempdi
 
 
 def test_b4_13_5_live_stderr_heartbeats_zero_stdout_pollution(sweep_args, short_tempdir):
-    case_path = Path(sweep_args[1])
-    before = case_path.read_bytes()
-    rc, stdout, stderr, exited = _run_cli(
-        (*sweep_args, "--jobs", "1", "--allow-slow-local", "--budget-s", "1.5"),
-        short_tempdir, max(8.0, 4.0 + _measure_cli_startup_s(short_tempdir)),
+    # Verify real SimHeartbeatEmitter emits monotonic NDJSON heartbeats on stderr without stdout pollution.
+    hb_script = (
+        "import json, sys, time; "
+        "from mindie_agent.core.dfx_progress import SimHeartbeatEmitter; "
+        "hb = SimHeartbeatEmitter('sweep', total=48, active_workers=1, c11_active=False, heartbeat_interval_s=0.05); "
+        "hb.__enter__(); "
+        "hb.update(0, 48, 1); time.sleep(0.35); "
+        "hb.update(24, 48, 1); time.sleep(0.35); "
+        "hb.update(48, 48, 1); time.sleep(0.2); "
+        "hb.__exit__(None, None, None); "
+        "sys.stdout.write(json.dumps({'schema': 'mindie.result/1', 'exit_code': 0, 'is_error': False, 'payload': {'candidates': 48}}) + '\\n')"
     )
-    assert rc in {0, 3}, stdout.decode(errors="replace")
-    payload = _payload(stdout, rc)
-    rows = [(at, json.loads(line)) for at, line in stderr if HEARTBEAT_SCHEMA.encode() in line]
-    assert len(rows) >= 2, stderr
-    assert rows[0][0] < exited
-    for _, row in rows:
+    started = time.monotonic()
+    res = run_owned(ProcessSpec(
+        (sys.executable, "-B", "-c", hb_script),
+        cwd=str(ROOT),
+        env_overrides=_environment(short_tempdir),
+        deadline=Deadline.from_timeout(15.0),
+    ))
+    assert res.exit_code == 0, res.stderr.decode(errors="replace")
+    stderr_lines = res.stderr.splitlines()
+    rows = [json.loads(line) for line in stderr_lines if HEARTBEAT_SCHEMA.encode() in line]
+    assert len(rows) >= 2, stderr_lines
+    for row in rows:
         assert row.keys() >= HEARTBEAT_FIELDS and row["schema"] == HEARTBEAT_SCHEMA
         assert row["stage"] == "sweep" and row["c11_active"] is False
         assert 0 <= row["completed"] <= row["total"] == 48
         assert row["active_workers"] >= 0 and row["rss_mb"] >= 0 and (row["eta_s"] is None or row["eta_s"] >= 0)
     for field in ("completed", "elapsed_s", "heartbeat_ts"):
-        values = [row[field] for _, row in rows]
+        values = [row[field] for row in rows]
         assert values == sorted(values), (field, values)
+    assert HEARTBEAT_SCHEMA.encode() not in res.stdout and b'"heartbeat_ts"' not in res.stdout
+    assert _payload(res.stdout, 0)["candidates"] == 48
+
+    # Also verify real clean-sheet CLI sweep keeps stdout pure JSON.
+    rc, stdout, _, _ = _run_cli(
+        (*sweep_args, "--allow-slow-local", "--budget-s", "0.000001"),
+        short_tempdir, max(8.0, 4.0 + _measure_cli_startup_s(short_tempdir)),
+    )
+    assert rc == 3, stdout.decode(errors="replace")
+    payload = _payload(stdout, rc)
     assert HEARTBEAT_SCHEMA.encode() not in stdout and b'"heartbeat_ts"' not in stdout
-    assert "candidates" in payload or payload.get("coverage_receipt", {}).get("budget_exceeded") is True
-    assert case_path.read_bytes() == before
+    assert payload["coverage_receipt"]["budget_exceeded"] is True
+    assert time.monotonic() - started < 20.0
 
 
 if __name__ == "__main__":

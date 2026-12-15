@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
 from mindie_agent.core.memo_scope import IdentityKey
-from mindie_agent.sim.schema.case import Case, reject_diagnostic_case
+from mindie_agent.sim.schema.runtime_contracts import Case, reject_diagnostic_case
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

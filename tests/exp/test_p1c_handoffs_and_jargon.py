@@ -120,19 +120,21 @@ def test_exp_parsers_unwrap_mindie_result_envelopes_directly() -> None:
 
 @pytest.mark.tier0
 def test_skills_and_cli_help_contain_zero_internal_jargon_and_valid_handoffs() -> None:
-    """Verify both SKILL.md files & exp/workflow CLI help texts contain zero internal spec jargon."""
+    """Verify SKILL.md files, progressive guides, & CLI help contain zero internal spec jargon."""
+    from mindie_agent.cli.guide import GUIDE_TOPICS, load_guide
+
     opt_skill = (REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md").read_text(encoding="utf-8")
     wf_skill = (REPO_ROOT / "skills" / "mindie-workflows" / "SKILL.md").read_text(encoding="utf-8")
 
-    # Verify T3 job-ID wait -> artifact fetch -> lease release handoff in mindie-optimize/SKILL.md.
-    assert "lease acquire" in opt_skill
-    assert "--lease-file lease.json" in opt_skill
-    assert "lease release" in opt_skill
-    assert "mindie.result/1" in opt_skill
+    # Verify lean coordinator handoff + progressive worker guide references in mindie-optimize/SKILL.md.
+    assert "mindie-agent guide show" in opt_skill
+    for topic, _ in GUIDE_TOPICS:
+        assert topic in opt_skill
 
     help_corpus = [
         ("skills/mindie-optimize/SKILL.md", opt_skill),
         ("skills/mindie-workflows/SKILL.md", wf_skill),
+        *[(f"guide:{topic}", load_guide(topic)) for topic, _ in GUIDE_TOPICS],
         ("exp --help", build_exp_parser().format_help()),
         ("workflow profile-capture --help", _build_profile_capture_parser().format_help()),
         ("workflow calibrate-stack --help", _build_calibrate_stack_parser().format_help()),

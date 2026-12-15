@@ -170,19 +170,13 @@ def test_g1_recursive_cli_tree_help_fast_zero_gate_and_zero_writes(
 
     # Explicit nested leaves that MUST always be reachable for `--help` without gates.
     for explicit in (
-        ("sim", "report"),
-        ("sim", "solve"),
-        ("sim", "export"),
-        ("sim", "quickstart"),
-        ("sim", "optimize"),
-        ("sim", "structure"),
-        ("sim", "doctor"),
-        ("sim", "doctor", "remote"),
+        ("sim", "explain"),
+        ("sim", "predict"),
         ("sim", "compare"),
-        ("sim", "onboard-sku"),
-        ("sim", "onboard-sku", "probe-soc"),
-        ("sim", "onboard-operator"),
-        ("sim", "onboard-operator", "generate-cliff-plan"),
+        ("sim", "reconcile"),
+        ("sim", "sweep"),
+        ("sim", "catalog"),
+        ("sim", "calibrate"),
         ("profiler", "analyze"),
         ("profiler", "correlate"),
         ("profiler", "capture"),
@@ -243,12 +237,13 @@ def test_g1_recursive_leaf_schema_unified_zero_io_and_leaf_specific(
         ("remote", "artifact", "push"),
         ("update", "status"),
         ("sharing", "allow-root"),
-        ("sim", "report"),
-        ("sim", "export"),
-        ("sim", "quickstart"),
-        ("sim", "onboard-sku"),
-        ("sim", "onboard-sku", "probe-soc"),
-        ("sim", "onboard-operator", "generate-cliff-plan"),
+        ("sim", "explain"),
+        ("sim", "predict"),
+        ("sim", "compare"),
+        ("sim", "reconcile"),
+        ("sim", "sweep"),
+        ("sim", "catalog"),
+        ("sim", "calibrate"),
         ("profiler", "analyze"),
         ("profiler", "aclgraph", "sq-budget"),
         ("profiler", "capture", "http"),
@@ -294,8 +289,8 @@ def test_g1_recursive_leaf_schema_unified_zero_io_and_leaf_specific(
 
     # Invalid subcommand under strict sim group exits 2 INVALID_ARGUMENTS on `--help` and `--schema`.
     for bad_argv in (
-        ["sim", "onboard-sku", "bogus", "--help"],
-        ["sim", "onboard-sku", "bogus", "--schema"],
+        ["sim", "bogus", "--help"],
+        ["sim", "bogus", "--schema"],
     ):
         rc_bad = main(bad_argv)
         cap_bad = capsys.readouterr()
@@ -327,9 +322,9 @@ def test_root_schema_lists_all_canonical_routes(
         ["profiler", "capture", "--warmup-s", "notanumber", "--json"],
         ["profiler", "analyze", "--step-window", "--json"],
         ["profiler", "aclgraph", "sq-budget", "--op_count", "2400", "--json"],
-        ["sim", "report", "--deployment-mode", "--json"],
-        ["sim", "export", "--format", "bogus", "--json"],
-        ["sim", "solve", "--deployment-mode", "colocated", "--bogus-flag", "--json"],
+        ["sim", "predict", "--model", "--json"],
+        ["sim", "explain", "--format", "bogus", "--json"],
+        ["sim", "compare", "--model", "qwen3-8b", "--bogus-flag", "--json"],
         ["check", "publication-check", "--json"],  # RT-LIVE-014
     ],
 )
@@ -373,7 +368,7 @@ def test_g1_zero_duplicate_stdout_text_when_result_is_structured(
 
     for argv in (
         ["sim", "catalog", "--json"],
-        ["sim", "quickstart", "--json"],
+        ["sim", "explain", "--model", "qwen3-8b", "--hardware", "Ascend910_9362", "--json"],
         ["profiler", "doctor", "--json"],
         ["profiler", "version", "--json"],
         ["profiler", "inventory", "--target", "local", "--root", str(FIXTURE_SFA_DIR), "--json"],

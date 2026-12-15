@@ -20,7 +20,6 @@ from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import default_abi_registry, default_sku_for_arch
 from mindie_agent.sim.catalog.checkpoint_reader import read_hf_quantization_config
-from mindie_agent.sim.feature_mechanisms import load_runtime_stack_manifest
 from mindie_agent.sim.hub.abi_resolver import (
     NEG_ABI_ID,
     DefaultAbiCapabilityResolver,
@@ -43,14 +42,15 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
-    KV_QUANT_FP8,
-    build_mqsmla_abi_query,
-)
-from mindie_agent.sim.public import sdk
+from mindie_agent.sim.resolve.stack_rules import TRAIT_IMPLEMENTATION_RULES, resolve_stack_profile
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
-from mindie_agent.sim.stacks.vllm_ascend.profiles import MANIFEST_PATH as VLLM_ASCEND_MANIFEST_PATH
+from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.hub._fixtures import (
+    KV_QUANT_FP8,
+    compile_hub_step,
+    compose_hub_case,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3_SKU = "Ascend910_9362"
@@ -60,6 +60,8 @@ _LAYERS_THREE, _LAYERS_FOUR, _LAYER_TWO, _SINGLE_RANK = 3, 4, 2, 1
 _PREFILL_TOKENS, _DECODE_TOKENS, _CONTEXT_512 = 16, 1, 512
 _HEADS_64, _HEADS_32, _HEAD_DIM_512, _ROPE_DIM_64 = 64, 32, 512, 64
 _TOPK_128, _TOPK_6, _EXPERTS_384, _BLOCK_128, _ROW_544 = 128, 6, 384, 128, 544
+_ROW_320, _ROW_608, _META_2048 = 320, 608, 2048
+_FP8_GRP_32, _FP4_GRP_16, _CANN_GRP_64 = 32, 16, 64
 _FP32_BYTES, _HBM_CAP_SHIFT, _HBM_UTIL = 4, 36, 0.9
 _QUANT_BF16 = LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default")
 
@@ -95,6 +97,65 @@ def _query(
     )
 
 
+def _mqsmla_query(
+    *,
+    soc_arch: str = "A5",
+    sku_id: str = _A5_SKU,
+    pr_track: str = "shipping",
+    quant_mode: str | None = KV_QUANT_FP8,
+    active_q: int = _DECODE_TOKENS,
+    heads: int = _HEADS_64,
+    batch: int = _SINGLE_RANK,
+    compressed_cache: bool = True,
+    topk_present: bool = False,
+    topk: int = 0,
+) -> AbiQueryKey:
+    is_dsl = quant_mode is None
+    abi_id = "tilelang_dsl.mixed_quant_sparse_flash_mla" if is_dsl else cann_symbols.MixedQuantSparseFlashMla
+    motif = "mixed_quant_sparse_flash_mla_dsl" if is_dsl else "mixed_quant_sparse_flash_mla"
+    if is_dsl:
+        ori = OperandPortSig.create("ori_kv", "fp8_e4m3fn", "PA_BBND", False, (_SINGLE_RANK, _BLOCK_128, _SINGLE_RANK, _ROW_544), "per_group_fp8", (_FP8_GRP_32,), "bf16", ())
+        cmp_kv = OperandPortSig.create("cmp_kv", "fp4_e2m1", "PA_BBND", False, (_SINGLE_RANK, _BLOCK_128, _SINGLE_RANK, _ROW_320), "per_group_fp4", (_FP4_GRP_16,), "bf16", ())
+    else:
+        ori = OperandPortSig.create("ori_kv", "fp8_e4m3fn", "PA_BBND", False, (_SINGLE_RANK, _BLOCK_128, _SINGLE_RANK, _ROW_608), "packed_kv_608", (_CANN_GRP_64,), "bf16", ())
+        cmp_kv = OperandPortSig.create("cmp_kv", "fp8_e4m3fn", "PA_BBND", False, (_SINGLE_RANK, _BLOCK_128, _SINGLE_RANK, _ROW_608), "packed_kv_608", (_CANN_GRP_64,), "bf16", ())
+    q_port = OperandPortSig.create("q", "bf16", "ND", False, (active_q, heads, _HEAD_DIM_512), "dense", (), "none", ())
+    bt = OperandPortSig.create("ori_block_table", "int32", "ND", False, (batch, _SINGLE_RANK), "none", (), "none", ())
+    cuq = OperandPortSig.create("cu_seqlens_q", "int32", "ND", False, (batch + _SINGLE_RANK,), "none", (), "none", ())
+    sqo = OperandPortSig.create("seqused_ori_kv", "int32", "ND", False, (batch,), "none", (), "none", ())
+    snk = OperandPortSig.create("sinks", "fp32", "ND", False, (heads,), "dense", (), "none", ())
+    meta = OperandPortSig.create("metadata", "int32", "ND", False, (_META_2048,), "none", (), "none", ())
+    operands: list[OperandPortSig] = [q_port, ori]
+    if compressed_cache:
+        operands.append(cmp_kv)
+        if topk_present:
+            operands.append(OperandPortSig.create("cmp_sparse_indices", "int32", "ND", False, (active_q, _SINGLE_RANK, max(_SINGLE_RANK, topk)), "none", (), "none", ()))
+        operands.extend((
+            bt,
+            OperandPortSig.create("cmp_block_table", "int32", "ND", False, (batch, _SINGLE_RANK), "none", (), "none", ()),
+            cuq,
+            sqo,
+            OperandPortSig.create("seqused_cmp_kv", "int32", "ND", False, (batch,), "none", (), "none", ()),
+            snk,
+            meta,
+        ))
+    else:
+        operands.extend((bt, cuq, sqo, snk, meta))
+    outputs = (OperandPortSig.create("attn_out", "bf16", "ND", False, (active_q, heads, _HEAD_DIM_512), "dense", (), "none", ()),)
+    snap = resolve_abi_registry().get_snapshot(soc_arch)
+    return AbiQueryKey.create(
+        soc_arch=soc_arch, sku_id=sku_id, abi_id=abi_id, graph_motif=motif, model_scope="target",
+        draft_quant_mode="none", pr_track=pr_track, operands=tuple(operands), outputs=outputs,
+        rank_placement="local", world_size=_SINGLE_RANK, comm_group_id="none", comm_domain_width=_SINGLE_RANK,
+        comm_dtype="none", reduction_kind="none", activation_kind="none", activation_params=(),
+        has_bias=False, has_active_mask=False, dispatch_quant_mode=-1, shared_experts_per_rank=0,
+        top_k=max(0, topk), moe_expert_num=0, qk_rope_head_dim=_ROPE_DIM_64, mla_variant="latent_mla",
+        sfa_dcp_active=False, pcp_size=_SINGLE_RANK, kv_cache_dtype="fp8_e4m3fn", has_kpool_indexer=False,
+        dcp_size=_SINGLE_RANK, is_act_and_mul=False, enabled_stack_passes=frozenset(),
+        stack_or_cann_version=snap.stack_or_cann_version,
+    )
+
+
 def _compile_kernels(
     model: str, sku: str, *, quant: str, kv_cache_dtype: str, phase: str,
     layers: int = _LAYERS_THREE, enable_mlapo: bool | None = None,
@@ -105,14 +166,12 @@ def _compile_kernels(
     }
     if enable_mlapo is not None:
         opts["enable_mlapo"] = enable_mlapo
-    case = sdk.compose_case(model, sku, options=opts)
-    spine = CanonicalOriginSpine(case)
+    case = compose_hub_case(model, sku, options=opts)
     tokens = _PREFILL_TOKENS if phase == "prefill" else _DECODE_TOKENS
     context = 0 if phase == "prefill" else _CONTEXT_512
-    step = sdk.StepRequest(phase, tokens=tokens, context=context, scope="model", admission_mode=_PROBE)
-    inv = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(inv.program, inv)
-    return {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}, inv
+    step = StepRequest(phase, tokens=tokens, context=context, scope="model", admission_mode=_PROBE)
+    _, env, _, plan = compile_hub_step(case, step)
+    return {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}, env
 
 
 def test_d2_moe_gating_topk_hash_sqrtsoftplus_and_glm_regression() -> None:
@@ -146,9 +205,9 @@ def test_d2_moe_gating_topk_hash_sqrtsoftplus_and_glm_regression() -> None:
 
 
 def test_d3_mqsmla_dsl_promoted_ngp_guard_and_a3_rc1_vs_nightly() -> None:
-    profile = load_runtime_stack_manifest(VLLM_ASCEND_MANIFEST_PATH)
-    (mqs_binding,) = (b for b in profile.bindings if b.mechanism_id == "mqsmla_dsl_544_320")
-    assert mqs_binding.state == "merged"
+    profile = resolve_stack_profile("vllm-ascend", "v0.34.0-rc1")
+    assert profile.stack_id == "vllm_ascend"
+    assert TRAIT_IMPLEMENTATION_RULES
 
     (dsl_row,) = default_abi_registry().lookup("tilelang_dsl.mixed_quant_sparse_flash_mla", "A5")
     assert (dsl_row.upstream_track, dsl_row.device_kernel_expansion) == ("merged", ("MqsmlaKernel",))
@@ -157,7 +216,7 @@ def test_d3_mqsmla_dsl_promoted_ngp_guard_and_a3_rc1_vs_nightly() -> None:
     resolver = DefaultAbiCapabilityResolver()
     a5_snap = load_cann_abi_snapshot("A5", installed_providers=frozenset({"tilelang"}))
     policy = StackBindingPolicy("vllm-ascend", "decode", "colocated")
-    q_ok = build_mqsmla_abi_query(
+    q_ok = _mqsmla_query(
         soc_arch="A5", sku_id=_A5_SKU, pr_track="shipping", quant_mode=None,
         active_q=_DECODE_TOKENS, heads=_HEADS_64, batch=_SINGLE_RANK,
         compressed_cache=True, topk_present=True, topk=_TOPK_128,
@@ -176,7 +235,7 @@ def test_d3_mqsmla_dsl_promoted_ngp_guard_and_a3_rc1_vs_nightly() -> None:
     )
     assert (bound_a5.abi_id, bound_a5.device_kernel_expansion) == ("tilelang_dsl.mixed_quant_sparse_flash_mla", ("MqsmlaKernel",))
 
-    q_bad = build_mqsmla_abi_query(
+    q_bad = _mqsmla_query(
         soc_arch="A5", sku_id=_A5_SKU, pr_track="shipping", quant_mode=None,
         active_q=_DECODE_TOKENS, heads=_HEADS_32, batch=_SINGLE_RANK,
         compressed_cache=True, topk_present=True, topk=_TOPK_128,
@@ -225,7 +284,7 @@ def test_d4_scatter_nd_sk_and_a5_kv_compress_epilog_v2() -> None:
     resolver = DefaultAbiCapabilityResolver()
     a5_snap = load_cann_abi_snapshot("A5")
     policy = StackBindingPolicy("vllm-ascend", "decode", "colocated")
-    base_q = build_mqsmla_abi_query(
+    base_q = _mqsmla_query(
         quant_mode=KV_QUANT_FP8, active_q=_DECODE_TOKENS, heads=_HEADS_64,
         batch=_SINGLE_RANK, compressed_cache=True, topk_present=True, topk=_TOPK_128,
     )
@@ -274,8 +333,8 @@ def test_d5_d7_and_d1c_dynamic_quant_grouped_swiglu_and_aclnn_neg() -> None:
 
     w4_kernels, _ = _compile_kernels(_DSV41, _A3_SKU, quant="w4a8_dynamic", kv_cache_dtype="bf16", phase="decode")
     w8_kernels, _ = _compile_kernels(_DSV41, _A3_SKU, quant="w8a8_dynamic", kv_cache_dtype="bf16", phase="decode")
-    w4_abi = w4_kernels["s0.l2.expert_down.quantize"].abi_binding
-    w8_abi = w8_kernels["s0.l2.expert_down.quantize"].abi_binding
+    w4_abi = w4_kernels["s0.l2.expert_down_quant"].abi_binding
+    w8_abi = w8_kernels["s0.l2.expert_down_quant"].abi_binding
     assert (w4_abi.abi_id, w4_abi.device_kernel_expansion) == (cann_symbols.GroupedMatmulSwigluQuantV2, ("GroupedMatmulSwigluQuantV2",))
     assert (w8_abi.abi_id, w8_abi.device_kernel_expansion) == (cann_symbols.GroupedMatmulSwigluQuant, ("GroupedMatmulSwigluQuant",))
 
@@ -325,22 +384,22 @@ def test_gate_a_checkpoint_kv_a5_auto_kv_and_mlapo_eligibility() -> None:
         )
 
     base_opts = {"layers": _LAYERS_THREE, "tp": _SINGLE_RANK, "ep": _SINGLE_RANK, "admission_mode": _PROBE}
-    assert sdk.compose_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "fp8_e4m3"
-    assert sdk.compose_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic", "kv_cache_dtype": "auto"}).model.quant.value.kv_dtype == "fp8_e4m3"
-    assert sdk.compose_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic", "kv_cache_dtype": "bf16"}).model.quant.value.kv_dtype == "bf16"
-    assert sdk.compose_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "bf16"}).model.quant.value.kv_dtype == "bf16"
-    assert sdk.compose_case("deepseek-v3.2", _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "bf16"
-    assert sdk.compose_case("deepseek-v4-flash-0731", _A5_SKU, options={**base_opts, "quant": "fp8"}).model.quant.value.kv_dtype == "bf16"
-    assert sdk.compose_case("kimi-k3.1", _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "bf16"
+    assert compose_hub_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "fp8_e4m3"
+    assert compose_hub_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic", "kv_cache_dtype": "auto"}).model.quant.value.kv_dtype == "fp8_e4m3"
+    assert compose_hub_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic", "kv_cache_dtype": "bf16"}).model.quant.value.kv_dtype == "bf16"
+    assert compose_hub_case(_DSV41, _A5_SKU, options={**base_opts, "quant": "bf16"}).model.quant.value.kv_dtype == "bf16"
+    assert compose_hub_case("deepseek-v3.2", _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "bf16"
+    assert compose_hub_case("deepseek-v4-flash-0731", _A5_SKU, options={**base_opts, "quant": "fp8"}).model.quant.value.kv_dtype == "bf16"
+    assert compose_hub_case("kimi-k3.1", _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "bf16"
 
     _, inv = _compile_kernels(_DSV41, _A3_SKU, quant="w4a8_dynamic", kv_cache_dtype="bf16", phase="decode", enable_mlapo=True)
     assert inv.environment.feature_plan.fusions.mla_prolog_enabled is False
     assert any(d.rule == "MX-06" for d in inv.environment.feature_plan.diagnostics)
 
     with pytest.raises(ModelingError, match="MX-06"):
-        qwen_case = sdk.compose_case("qwen3-8b", _A3_SKU, options={
+        qwen_case = compose_hub_case("qwen3-8b", _A3_SKU, options={
             "layers": _SINGLE_RANK, "tp": _SINGLE_RANK, "enable_mlapo": True, "admission_mode": _PROBE,
         })
         CanonicalOriginSpine(qwen_case).resolve_environment(
-            sdk.StepRequest("decode", tokens=_DECODE_TOKENS, context=_CONTEXT_512, scope="model", admission_mode=_PROBE),
+            StepRequest("decode", tokens=_DECODE_TOKENS, context=_CONTEXT_512, scope="model", admission_mode=_PROBE),
         )

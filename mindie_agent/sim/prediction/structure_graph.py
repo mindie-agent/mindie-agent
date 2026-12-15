@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import struct
 import sys
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -33,7 +34,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeVar
 
 from mindie_agent.sim.catalog import implementation_evidence as _ie
-from mindie_agent.sim.compose import structure_subgraphs as _ss
+from mindie_agent.sim.ir.bindings import canonical_json_value
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import StructureMembership
@@ -54,14 +55,15 @@ from mindie_agent.sim.schema.structure_native import StructureOperator, wire_arr
 from mindie_agent.sim.schema.structure_values.layouts import ValueContext
 from mindie_agent.sim.schema.subgraph_math import attach_subgraph_math
 
+from . import structure_subgraphs as _ss
 from .structure_physical import _node_program_label, node_physical, subgraph_physical
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.device_input import TransferChannels
     from mindie_agent.sim.schema.hardware import Device
     from mindie_agent.sim.schema.hardware_links import Link
     from mindie_agent.sim.schema.json_wire import JsonValue, PlainJsonValue
+    from mindie_agent.sim.schema.runtime_contracts import Case
     from mindie_agent.sim.schema.step import Phase, Scope
     from mindie_agent.sim.schema.structure_native import (
         Contract,
@@ -71,11 +73,11 @@ if TYPE_CHECKING:
         WireValue,
     )
 
-    from .body_defaults import BodySelection
     from .evaluation import ExecutionProgramSelection
     from .mechanism import Geometry
     from .native_binding import NativeCallBinding, _NativeValue
     from .program.binding import Recipe
+    from .structure_types import BodySelection
 
 
 class _ComparisonScope(Protocol):
@@ -896,13 +898,46 @@ def _collect_resource_geometries(
 
 
 def _consume_target_graphs(case: Case, graphs: Mapping[int, Sequence[LogicalOpNode]]) -> tuple[Case, BodySelection | None]:
-    from mindie_agent.sim.prediction import body_defaults as _bd
+    from mindie_agent.sim.prediction import structure_types as _bd
 
     if isinstance(graphs, _bd.LogicalTargetGraphSet):
         return _bd.consume_target_declaration(case, graphs), graphs.default_selection
     return _bd.consume_target_declaration(
         case, {r: ops if isinstance(ops, _bd.LogicalTargetOperators) else tuple(ops) for r, ops in graphs.items()},
     ), None
+
+
+def _plain_canonical_mapping(value: Mapping[str, JsonValue]) -> _LegacyValue:
+    match value:
+        case {"$f64": str(bits)}:
+            return float(struct.unpack(">d", bytes.fromhex(bits.removeprefix("0x")))[0])
+        case {"$tuple": list(items)} | {"$frozenset": list(items)}:
+            return [_plain_canonical_value(item) for item in items]
+        case {"$slot": True, "v": inner} | {"$metric": "present", "v": inner} | {"$enum": _, "v": inner}:
+            return _plain_canonical_value(inner)
+        case {"$slot": _} | {"$metric": _}:
+            return None
+        case {"$map": list(pairs)} | {"$type": _, "fields": list(pairs)}:
+            return {
+                str(k): _plain_canonical_value(v)
+                for pair in pairs if isinstance(pair, list) and len(pair) == 2 for k, v in (pair,)
+            }
+        case _:
+            return {str(k): _plain_canonical_value(v) for k, v in value.items()}
+
+
+def _plain_canonical_value(value: JsonValue) -> _LegacyValue:
+    match value:
+        case None | JsonNull.NULL:
+            return None
+        case bool() | int() | float() | str():
+            return value
+        case list():
+            return [_plain_canonical_value(item) for item in value]
+        case Mapping():
+            return _plain_canonical_mapping(value)
+        case _:
+            return None
 
 
 def structure_inputs_from_graphs(
@@ -927,8 +962,9 @@ def structure_inputs_from_graphs(
         selected_graphs = {r: graphs[r] for r in chosen}
     selected_physical: dict[int, Sequence[LogicalOpNode]] = {r: physical_graphs[r] for r in selected_graphs}
     geometries = _collect_resource_geometries(case, selected_graphs, selected_physical)
-    software = case.runtime.to_dict()
-    selected = {k: software[k] for k in _SOFTWARE_FIELDS if k in software}
+    raw_software = _plain_canonical_value(canonical_json_value(case.runtime))
+    software = raw_software if isinstance(raw_software, Mapping) else {}
+    selected: dict[str, _LegacyValue] = {k: software[k] for k in _SOFTWARE_FIELDS if k in software}
     if "speculative_input" in software:
         selected["speculative_input"] = software["speculative_input"]
     selected["pp_microbatches"], selected["kernels"] = case.runtime.pp_microbatches, case.runtime.kernels

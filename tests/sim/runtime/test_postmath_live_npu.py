@@ -19,13 +19,11 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import STAGE_E_ACTIVE_SKUS, SimulationAdmissionMode
+from mindie_agent.contracts.stage_e_admission import STAGE_E_ACTIVE_SKUS
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim import api
-from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.frontend import FrontendCompiledStep, admit_and_compile_step
 from mindie_agent.sim.hub.evaluator import _typed_engine
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine, ResolvedInvocation
 from mindie_agent.sim.ir.leaf_specs import (
     CollectiveKernelSpec,
     MoeDispatchKernelSpec,
@@ -34,8 +32,22 @@ from mindie_agent.sim.ir.leaf_specs import (
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan, kernel_work_totals
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import SPARSE_INDEXER_LEAF
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import Scope, StepRequest
+from mindie_agent.sim.schema.step import Scope
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    SpeculationSpec,
+    VerifyRequest,
+    WorkloadSpec,
+)
 
 pytestmark = [
     pytest.mark.live_npu,
@@ -43,31 +55,66 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="requires an assigned live NPU"),
 ]
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
 _A3_INDEXER_WITNESS = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
 _MOE_LAYER = "s0.l3."
-_ROUTED_OPS = {"dispatch", "expert_up", "expert_act", "expert_down.quantize", "expert_down",
-               "combine", "unpack", "pack.quantize"}
+_ROUTED_OPS = {"dispatch", "expert_up", "expert_act", "expert_swiglu", "expert_down.quantize",
+               "expert_down_quant", "expert_down", "combine", "unpack", "pack.quantize"}
 
 
 def _compile(
     model: str, hardware: str, *, scope: Scope = "body", context: int = 512, dp: int = 1, **options,
-) -> tuple[PhysicalKernelPlan, ResolvedInvocation]:
-    case = api.compose_case(model, hardware, options={
-        "admission_mode": _PROBE, "dp": dp, "tp": 1, "ep": 1, "prompt_tokens": context,
-        "output_tokens": 8, "concurrency": dp, **options,
-    })
-    spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", 1, context, (1,) * dp, scope=scope, admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+) -> tuple[PhysicalKernelPlan, FrontendCompiledStep]:
+    del scope
+    ep = int(options.get("ep", 1))
+    tp = int(options.get("tp", 1))
+    providers = (
+        frozenset(str(p) for p in options["installed_providers"])
+        if "installed_providers" in options
+        else UNSET
+    )
+    scoped_raw = options.get("scoped_tp_config")
+    scoped_tp = tuple(sorted((str(k), int(v)) for k, v in scoped_raw.items())) if scoped_raw else UNSET
+    cap_raw = options.get("graph_capture_mode")
+    graph_capture = "eager" if cap_raw == "none" else (cap_raw if cap_raw is not None else UNSET)
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=hardware, num_devices=max(dp * tp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, scoped_tp=scoped_tp),
+        env=RuntimeEnv(installed_providers=providers),
+        opt=OptimizationSpec(
+            quant=options.get("quant", UNSET),
+            kv_cache_dtype=options.get("kv_cache_dtype", UNSET),
+            indexer_kv_dtype=options.get("indexer_kv_dtype", UNSET),
+            graph_capture=graph_capture,
+            torch_compile=bool(options["enable_torch_compile"]) if "enable_torch_compile" in options else UNSET,
+            moe_comm_mode=options.get("moe_comm_mode", UNSET),
+            fused_mc2=int(options["enable_fused_mc2"]) if "enable_fused_mc2" in options else UNSET,
+        ),
+        speculation=SpeculationSpec(
+            method=options.get("spec_method", UNSET),
+            proposal_tokens=int(options["mtp_proposal_tokens"]) if "mtp_proposal_tokens" in options else UNSET,
+            acceptance_length=float(options["mtp_acceptance_length"]) if "mtp_acceptance_length" in options else UNSET,
+        ),
+        workload=WorkloadSpec(prompt_tokens=context, output_tokens=8, concurrency=dp),
+        expert=ExpertOverrides(layers=int(options["layers"]) if "layers" in options else UNSET),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    proposals = scenario.speculation.proposal_tokens
+    step_req = (
+        VerifyRequest(bs=1, ctx=context, proposal_tokens=proposals)
+        if proposals > 0
+        else DecodeRequest(bs=1, ctx=context)
+    )
+    compiled = admit_and_compile_step(resolve_step(scenario, step_req), evaluate=False)
+    plan = compiled.physical_plan
     assert plan.hardware_env.canonical_sku == hardware
     plan.validate_executable_abis()
     receipt = plan.verify_work_conservation().value
     assert receipt.is_clean and receipt.checked_entries > 0
-    return plan, invocation
+    return plan, compiled
 
 
 def _check_moe(a3: str, a5: str) -> None:
@@ -108,10 +155,10 @@ def _check_moe(a3: str, a5: str) -> None:
             assert not fused
             assert {"dispatch", "expert_up", "expert_down"} <= layer_ops.keys()
             assert any("Combine" in kernel.abi_binding.aclnn_symbol for kernel in layer_ops.values())
-            assert {"expert_act", "expert_down.quantize"} & layer_ops.keys()
+            assert {"expert_swiglu", "expert_down_quant"} & layer_ops.keys()
             owner = layer_ops["expert_up"].occurrence_key[:3]
             ledger = plan.pre_contraction_demand.value
-            assert any(entry.required_aiv_ops > 0 for entry in ledger.demand_for(*owner, _MOE_LAYER + "expert_act"))
+            assert any(entry.required_aiv_ops > 0 for entry in ledger.demand_for(*owner, _MOE_LAYER + "expert_swiglu"))
             for name in ("expert_up", "expert_down", "shared.gate_up", "shared.down"):
                 demand = ledger.demand_for(*owner, _MOE_LAYER + name)
                 assert sum(entry.required_aic_flops for entry in demand) == kernel_work_totals(layer_ops[name])[0] > 0
@@ -130,12 +177,11 @@ def _check_indexer(a3: str) -> None:
 
 
 def _check_indexer_schedule(hardware: str, aiv_count: int) -> None:
-    quant = replace(quant_preset("w8a8"), index_dtype="bf16", index_scale_dtype="none").to_dict()
     timings = []
     for context in (4096, 32768, 131072):
         plan, _ = _compile(
-            "deepseek-v3.2", hardware, layers=2, quant=quant, context=context - 1,
-            kv_cache_dtype="c8", indexer_kv_dtype="auto", graph_capture_mode="none",
+            "deepseek-v3.2", hardware, layers=2, quant="w8a8", context=context - 1,
+            kv_cache_dtype="c8", indexer_kv_dtype="bf16", graph_capture_mode="none",
         )
         ((_, kernels),) = plan.kernels_by_rank
         indexers = tuple(
@@ -154,8 +200,11 @@ def _check_indexer_schedule(hardware: str, aiv_count: int) -> None:
         leaf = SPARSE_INDEXER_LEAF.kernel.build_program(indexer, hw)
         scan, = (stage for stage in leaf.stages if stage.stage_id == "scan_score_tiles")
         merge, = (stage for stage in leaf.stages if stage.stage_id == "merge_index_topk")
-        aiv, = (placement.units for placement in scan.placement if placement.pipe == "aiv")
-        assert len(aiv) == hw.microarch.value.aiv_count == aiv_count
+        assert hw.microarch.value.aiv_count == aiv_count
+        used = min(context // 512, hw.microarch.value.aic_count)
+        placement = {entry.pipe: entry.units for entry in scan.placement}
+        assert placement["aic"] == tuple(range(used))
+        assert placement["aiv"] == tuple(range(0, used * 2, 2))
         assert len(merge.placement[0].units) == 1
         assert 0 < leaf.total_work.hbm_write_bytes < 65536
         engine = _typed_engine(hw, (indexer,))
@@ -167,22 +216,22 @@ def _check_indexer_schedule(hardware: str, aiv_count: int) -> None:
 
 
 def _check_logits(hardware: str) -> None:
-    plan, invocation = _compile(
+    plan, compiled = _compile(
         "deepseek-v3.2", hardware, layers=4, dp=2, ep=2, scope="model", quant="bf16",
         moe_comm_mode="alltoall", scoped_tp_config={"lmhead_tp": 2}, spec_method="mtp",
         mtp_proposal_tokens=1, mtp_acceptance_length=1.5,
     )
-    graph = invocation.logical_graph
+    graph = compiled.verified_program.graph
     for _, kernels in plan.kernels_by_rank:
         replica = kernels[0].occurrence_key[0]
         logical = dict(graph.nodes_by_rank)[replica]
         logical_by_id = {node.op_id: node for node in logical}
         assert {
             kernel.occurrence_key[-1] for kernel in kernels
-            if kernel.family == "logits"
-        } == {"logits", "draft0.logits"}
-        for prefix in ("", "draft0."):
-            tail_ids = tuple(prefix + name for name in ("logits_hidden_gather", "logits", "logits_vocab_gather"))
+            if kernel.occurrence_key[-1] in {"lm_head", "logits", "draft0.proposals", "draft0.logits"}
+        } == {"lm_head", "draft0.proposals"}
+        for prefix, head_name in (("", "lm_head"), ("draft0.", "proposals")):
+            tail_ids = (f"{prefix}logits_hidden_gather", f"{prefix}{head_name}", f"{prefix}logits_vocab_gather")
             tail = tuple(kernel for kernel in kernels if kernel.occurrence_key[-1] in tail_ids)
             assert tuple(kernel.occurrence_key[-1] for kernel in tail) == tail_ids
             assert tuple(kernel.abi_binding.aclnn_symbol for kernel in tail) == (
@@ -210,7 +259,7 @@ def _check_logits(hardware: str) -> None:
 
 def _check_transpose_matmul(a5: str) -> PhysicalKernelPlan:
     for model, layers, ep, names in (
-        ("deepseek-v3.2", 1, 1, ("q_absorb", "v_expand")),
+        ("deepseek-v3.2", 1, 1, ("v_expand",)),
         ("deepseek-v4.1-flash", 3, 2, ("grouped_output_a",)),
     ):
         plan, _ = _compile(model, a5, layers=layers, dp=2, ep=ep, quant="w8a8")

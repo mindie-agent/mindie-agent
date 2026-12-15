@@ -35,7 +35,7 @@ from .fleet import (
 from .fleet import (
     CORE_MODEL_ALIASES as MODEL_ALIASES,
 )
-from .npu_checkpoints import normalize_model_key
+from .npu_checkpoints import lookup_eco_tech_repo, normalize_model_key
 from .specs import build_model_spec
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "_data" / "model_configs"
@@ -171,10 +171,17 @@ def load_model(key: str, *, config_root: Slot[Path] = EMPTY_SLOT) -> ModelSpec:
     if path.is_dir():
         path = path / "config.json"
     if key not in entries and not path.is_file():
-        if "/" in key and lookup_curated_checkpoint(key).present:
-            canonical = normalize_model_key(key)
+        curated = lookup_curated_checkpoint(key)
+        repo_id = key
+        if not curated.present:
+            eco_repo = lookup_eco_tech_repo(key)
+            if eco_repo.present:
+                repo_id = eco_repo.value
+                curated = lookup_curated_checkpoint(repo_id)
+        if curated.present:
+            canonical = normalize_model_key(repo_id)
             if has_builtin_model(canonical):
-                return load_model(canonical, config_root=config_root)
+                return replace(load_model(canonical, config_root=config_root), checkpoint_repo_id=repo_id)
         pool = sorted(set(entries) | set(MODEL_ALIASES) | set(ARCHITECTURE_PRESET_ALIASES) | set(CHECKPOINT_MODELS))
         matches = difflib.get_close_matches(key.lower(), pool, n=3, cutoff=0.45) or sorted(CATALOG)[:3]
         raise ModelCatalogMiss(

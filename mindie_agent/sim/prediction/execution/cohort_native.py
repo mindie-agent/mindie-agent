@@ -43,9 +43,9 @@ if TYPE_CHECKING:
 
     from mindie_agent.sim.schema.hardware_links import Link
 
+    from ..collectives.directed_obligations import DirectedTransportProjection
     from ..collectives.launch import Mc2LaunchView
     from ..collectives.topology import Topology
-    from ..frontend.ports import DirectedTransportProjection
     from ..program.binding import RecipeContext
     from ..program.stages import (
         NativeProgram,

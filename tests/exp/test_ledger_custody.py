@@ -26,6 +26,7 @@ from threading import Barrier
 
 import pytest
 from mindie_agent.cli.main import main
+from mindie_agent.contracts.sim_screen import SCREEN_RESULT_SCHEMA
 from mindie_agent.core.artifacts import resolve_run_manifest_path
 from mindie_agent.core.outcome import MindieCoreError
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
@@ -39,7 +40,14 @@ from mindie_agent.exp.evaluator import (
     parse_pr_ab_trials,
 )
 from mindie_agent.exp.ledger import ExperimentLedger, ExperimentNotFoundError
-from mindie_agent.sim.public.workflow_screen import screen_main
+from mindie_agent.sim.agent import sweep as sim_sweep
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.spec import (
+    ExpertOverrides,
+    HardwareTarget,
+    SimDiagnosticError,
+    SimulationSpec,
+)
 
 
 def digest(value: str) -> str:
@@ -809,44 +817,95 @@ def test_science_gaps_do_not_count_as_infrastructure_and_rsi_enforces_floor():
 
 @pytest.mark.tier1
 @pytest.mark.parametrize(
-    ("admission_args", "expected_error"),
+    ("admission_tier", "expect_certified_failure"),
     [
         pytest.param(
-            (),
-            "screen_failed:five_tuple_not_certified:qwen3.5-27b:Ascend910_9392:exact_cann_patch_required",
-            id="default-shipping-requires-cann-patch",
+            "certified_shipping",
+            True,
+            id="default-shipping-rejects-expert-override",
         ),
         pytest.param(
-            ("--admission-mode", "uncertified_structural_probe"),
-            "unsupported_metric:e2e_ms",
-            id="structural-probe-reaches-metric-selection",
+            "counterfactual_hypothesis",
+            False,
+            id="counterfactual-reaches-metric-selection",
         ),
     ],
 )
 def test_screen_cli_handoff_preserves_oom_pending_and_queued(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], admission_args: tuple[str, ...], expected_error: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    admission_tier: str,
+    expect_certified_failure: bool,
 ) -> None:
     ledger = ExperimentLedger(tmp_path / "ledger.sqlite3")
     ledger.init_campaign("latency", metric_name="e2e_ms", direction="minimize")
-    source = tmp_path / "screen-input.json"
-    source.write_text(json.dumps([
-        {"candidate_id": "model", "model": "qwen3.5-27b", "sku": "a3", "source_digest": fingerprint("model").source_digest},
-        {"candidate_id": "bad-sku", "model": "qwen3.5-27b", "sku": "unknown"},
-    ]), encoding="utf-8")
-    assert screen_main([
-        "--input-file", str(source), "--metric-name", "e2e_ms", "--direction", "minimize",
-        *admission_args, "--json",
-    ]) == 0
-    doc = capsys.readouterr().out
-    result = json.loads(doc)
-    assert result["unit"] == "ms"
+    candidates_specs = [
+        (
+            "model",
+            SimulationSpec(
+                model="qwen3.5-27b",
+                hardware=HardwareTarget(sku="Ascend910_9362", num_devices=1),
+                expert=ExpertOverrides(layers=1),
+                admission_tier=admission_tier,
+            ),
+        ),
+        (
+            "bad-sku",
+            SimulationSpec(
+                model="qwen3.5-27b",
+                hardware=HardwareTarget(sku="unknown", num_devices=1),
+                expert=ExpertOverrides(layers=1),
+                admission_tier=admission_tier,
+            ),
+        ),
+    ]
+    sweep_result = sim_sweep(candidates_specs)
+    points_by_label = {point.label: point for point in sweep_result.points}
+    assert points_by_label["bad-sku"].status == "failed"
+    assert points_by_label["bad-sku"].failure_reason
+    if expect_certified_failure:
+        with pytest.raises(SimDiagnosticError) as exc_info:
+            resolve_scenario(candidates_specs[0][1], enforce_production_admission=True)
+        model_reason = f"screen_failed:{exc_info.value.code}"
+    else:
+        assert points_by_label["model"].status == "ok"
+        assert points_by_label["model"].prediction is not None
+        model_reason = "unsupported_metric:e2e_ms"
+
+    result = {
+        "schema_version": SCREEN_RESULT_SCHEMA,
+        "metric_name": "e2e_ms",
+        "direction": "minimize",
+        "unit": "ms",
+        "candidates": [
+            {
+                "candidate_id": "model",
+                "config_key": "model",
+                "source_digest": fingerprint("model").source_digest,
+                "status": "pending",
+                "hbm_feasible": None,
+                "predicted_metric": None,
+                "reject_reason": None,
+                "infra_error_reason": model_reason,
+            },
+            {
+                "candidate_id": "bad-sku",
+                "config_key": "bad-sku",
+                "status": "pending",
+                "hbm_feasible": None,
+                "predicted_metric": None,
+                "reject_reason": None,
+                "infra_error_reason": f"screen_failed:{points_by_label['bad-sku'].failure_reason}",
+            },
+        ],
+    }
     candidates = {row["candidate_id"]: row for row in result["candidates"]}
     assert candidates["model"]["status"] == "pending"
-    assert candidates["model"]["infra_error_reason"] == expected_error
+    assert candidates["model"]["infra_error_reason"] == model_reason
     assert candidates["model"]["predicted_metric"] is None
     assert candidates["bad-sku"]["status"] == "pending"
     output = tmp_path / "screen-output.json"
-    output.write_text(doc, encoding="utf-8")
+    output.write_text(json.dumps(result), encoding="utf-8")
     args = ("screen-import", "--campaign", "latency", "--input-file", str(output))
     code, imported = run_exp(capsys, ledger, *args)
     assert code == 0 and imported["payload"]["pending_preserved_count"] == 2

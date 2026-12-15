@@ -49,7 +49,10 @@ from mindie_agent.sim.schema.report import (
     TraceProjection,
     matrix_hbm_bytes,
 )
-from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
+from mindie_agent.sim.schema.scenario_contracts import (
+    DualTrackBoundSummary,
+    EngineeringAttributionRecord,
+)
 from mindie_agent.sim.schema.step import EngineStepReceipt
 
 

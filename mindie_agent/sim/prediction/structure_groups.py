@@ -44,7 +44,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import project_json
-from mindie_agent.sim.schema.stack import STACK_HOOKS, StackValue
+from mindie_agent.sim.schema.stack_contracts import STACK_HOOKS, StackValue
 
 if TYPE_CHECKING:
     from collections.abc import MutableSequence

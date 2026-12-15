@@ -16,7 +16,6 @@ from dataclasses import replace
 import pytest
 from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import build_typed_replay, evaluate_plan, leaf_occurrence
 from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -83,6 +82,7 @@ from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -91,26 +91,12 @@ def _case(model="qwen3-32b", **parallel):
     return compose_case(model, "A3", admission_mode=_PROBE, layers=1, prompt_tokens=16, output_tokens=2, **parallel)
 
 
-def _projection_scope(nodes):
-    allowed = {node.op_id for node in nodes if node.semantic_kind == "allreduce" or node.op_id in {"s0.l0.norm1", "logits"}}
-    return tuple(
-        replace(
-            node,
-            data_deps=tuple(dep for dep in node.data_deps if dep in allowed),
-            control_deps=tuple(dep for dep in node.control_deps if dep in allowed),
-        )
-        for node in nodes if node.op_id in allowed
-    )
-
-
-def _compile(case, request=None, *, project=True, **options):
+def _compile(case, request=None, **options):
     spine = CanonicalOriginSpine(parse_case(case), **options)
     step = request or StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
     env = spine.resolve_environment(step)
     invocation = spine.resolve_invocation(step, environment=env)
     graph = invocation.logical_graph
-    if project:
-        invocation.logical_graphs.update({replica: _projection_scope(nodes) for replica, nodes in invocation.logical_graphs.items()})
     compiled = spine.compile_invocation(invocation.program, invocation)
     return spine, env, graph, compiled.physical_plan, compiled
 
@@ -138,12 +124,19 @@ def _spec(compiled, family, shape, *, phase="decode", feature_plan=None, graph=N
 
 def test_launch_environment_controls_collectives_and_memory():
     case = _case(tp=2)
-    case["runtime"]["metadata"]["env_vars"] = {
-        "HCCL_OP_EXPANSION_MODE": "HOST", "HCCL_BUFFSIZE": "31", "HCCL_BUFFSIZE_EP": "47",
-        "HCCL_ALGO": "AllReduce:ring", "TASK_QUEUE_ENABLE": "1",
-        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:False,max_split_size_mb:128",
-    }
-    spine, env, _, plan, _ = _compile(case, project=False)
+    env_decl = replace(
+        case.runtime.environment_declaration,
+        expansion_mode="HOST",
+        hccl_buffsize_mib=31,
+        configured_hccl_buffsize_mib=Slot.of(31),
+        hccl_buffsize_ep_mib=Slot.of(47),
+        hccl_algorithms=Slot.of("AllReduce:ring"),
+        hccl_algo_overrides=(("AllReduce", "ring"),),
+        task_queue_level=1,
+        allocator_settings="expandable_segments:False,max_split_size_mb:128",
+    )
+    case = replace(case, runtime=replace(case.runtime, environment=Slot.of(env_decl)))
+    spine, env, _, plan, _ = _compile(case)
     runtime = env.hardware.runtime_env.value
     assert (runtime.hccl_op_expansion_mode, runtime.hccl_op_expansion_origin, runtime.task_queue_level) == (
         "HOST", "env_explicit", 1,
@@ -260,8 +253,8 @@ def _rewritten_graph(case, request, **options):
     source = spine.resolve_invocation(request, environment=env)
     graph = source.logical_graph
     rewritten = spine._prediction.rewrite.rewrite_step_graphs_logical(
-        source.base, source.logical_graphs, resource_fusion=False,
-        request_views=source.logical_graphs.request_views, target_graphs=source.logical_graphs,
+        source.base, dict(graph.nodes_by_rank), resource_fusion=False,
+        request_views=source.request_views,
     )
     return env, graph, rewritten
 
@@ -351,7 +344,7 @@ class _Leaf:
 
 
 def test_canonical_registry_rejects_unregistered_occurrences_before_lowering():
-    _, _, _, plan, _ = _compile(_case(tp=2), project=False)
+    _, _, _, plan, _ = _compile(_case(tp=2))
     embedding = next(op for _, ops in plan.kernels_by_rank for op in ops if op.family == "embedding")
     default_registry = DefaultLeafFamilyRegistry()
     registry = DefaultLeafFamilyRegistry((default_registry.lookup(leaf_occurrence(embedding, default_registry)),))

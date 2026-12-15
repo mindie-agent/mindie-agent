@@ -15,7 +15,6 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.subgraph_obligations import project_subgraph_demand
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _directed_cuts, build_typed_replay
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.lowering import _kernel_spec
@@ -82,10 +81,11 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import load_primitives
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import RuntimeStackContext, Software
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -393,7 +393,7 @@ def test_typed_replay_uses_executed_leaf_work_and_shared_precedence(pipeline):
     ops = (
         replace(norm, data_deps=(), control_deps=()),
         replace(by_id["embedding_allreduce"], data_deps=("s0.l0.norm1",), control_deps=()),
-        replace(by_id["logits"], data_deps=("embedding_allreduce",), control_deps=()),
+        replace(by_id["lm_head"], data_deps=("embedding_allreduce",), control_deps=()),
     )
     ops = tuple(replace(op, capture_mode="aclgraph_full", stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main")),
                         capture_eligibility=Slot.of(CaptureEligibility(True, "aclgraph_full", "device_kernel"))) for op in ops)
@@ -456,9 +456,13 @@ def test_typed_collective_uses_directed_transport_cut(pipeline):
 
 
 def test_compilation_request_grid_and_ep_disabled_expert_tp():
-    runtime = Software.from_mapping({"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY",
-                                    "decode_cudagraph_capture_request_sizes": [6, 3, 6]}})
+    runtime = Software(
+        graph_capture_mode="full",
+        decode_cudagraph_capture_request_sizes=(3, 6),
+        stack_context=RuntimeStackContext(captured_execution_mode="DECODE_ONLY_GRAPH_CAPTURE"),
+    )
     assert runtime.decode_cudagraph_capture_request_sizes == (3, 6)
+    assert runtime.supports_full_decode_capture and not runtime.supports_full_prefill_capture
     requests = tuple(RequestView.create(str(i), 1, 32, True, "decode") for i in range(4))
     assert GraphPolicy().select(requests, runtime) == (6, "full")
     assert ParallelSpec.from_mapping({"tp": 8, "ep": 1, "etp": 2}).etp == 2

@@ -27,10 +27,10 @@ from typing import Protocol
 
 from mindie_agent.sim.catalog.context_parallel import pcp_rank_chunk_ranges
 from mindie_agent.sim.prediction.topology import Topology
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
 
 

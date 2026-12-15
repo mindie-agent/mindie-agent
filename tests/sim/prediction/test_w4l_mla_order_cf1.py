@@ -12,25 +12,50 @@ from __future__ import annotations
 
 from collections import Counter
 
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.public.values import DeclarationValue
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 
 def _eval_plan(
-    model: str, sku: str, options: dict[str, DeclarationValue], *, sequences: int = 4,
+    model: str, sku: str, options: dict[str, object], *, sequences: int = 4,
 ) -> PhysicalKernelPlan:
-    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = compose_case(model, sku, options={**options, "admission_mode": mode})
-    request = StepRequest(
-        phase="decode", tokens=1, sequences=sequences, context=4096, scope="model", admission_mode=mode,
+    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
+    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
+    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    layers = options.get("layers")
+    quant = options.get("quant")
+    kv_dtype = options.get("kv_cache_dtype")
+    idx_dtype = options.get("indexer_kv_dtype")
+    stack_pin = options.get("stack_version")
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin=stack_pin if isinstance(stack_pin, str) else UNSET),
+        opt=OptimizationSpec(
+            quant=quant if isinstance(quant, str) else UNSET,
+            kv_cache_dtype=kv_dtype if isinstance(kv_dtype, str) else UNSET,
+            indexer_kv_dtype=idx_dtype if isinstance(idx_dtype, str) else UNSET,
+        ),
+        expert=ExpertOverrides(layers=layers if isinstance(layers, int) else UNSET),
+        admission_tier="structural_probe",
     )
-    _, _, _, plan = compile_origin_step(case, request)
-    plan.validate_executable_abis()
-    return plan
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=sequences, ctx=4096))
+    compiled = compile_logical_step(step)
+    compiled.physical_plan.validate_executable_abis()
+    return compiled.physical_plan
 
 
 def test_mla_sibling_order_and_c8kv_rotary_split() -> None:

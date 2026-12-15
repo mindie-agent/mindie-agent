@@ -31,13 +31,13 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     read_checkpoint_quant_map,
     read_hf_quantization_config,
 )
+from mindie_agent.sim.catalog.model_validation import stage_e_quant_class
 from mindie_agent.sim.catalog.specs import build_model_spec
-from mindie_agent.sim.compose import _stage_e_quant_class
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import decode_json_object
-from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
+from mindie_agent.sim.schema.stack_contracts import compute_model_checkpoint_fingerprint
 
 
 def sync_lightweight_configs(source: Path, dest: Path, *, dry_run: bool = False) -> dict[str, object]:
@@ -78,7 +78,7 @@ def sync_lightweight_configs(source: Path, dest: Path, *, dry_run: bool = False)
                 raise ValueError("standalone and inline quantization disagree")
             checkpoint = standalone
     quant = quant_spec_from_checkpoint_map(checkpoint, base_config=config)
-    effective = _stage_e_quant_class(replace(model, quant=Slot.of(quant), quantization=quant.name))
+    effective = stage_e_quant_class(replace(model, quant=Slot.of(quant), quantization=quant.name))
     if not is_supported_effective_quant_class(effective):
         raise ValueError(f"unsupported effective quantization: {effective}")
     if not dry_run:

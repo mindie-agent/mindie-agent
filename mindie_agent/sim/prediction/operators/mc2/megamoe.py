@@ -73,7 +73,7 @@ from mindie_agent.sim.prediction.operators.vector.leaf import (
 )
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.datapath import ArchId, DatapathCapabilitySpec, SourceRef
-from mindie_agent.sim.schema.scenario import PhysicalFeasibilityVerdict
+from mindie_agent.sim.schema.scenario_contracts import PhysicalFeasibilityVerdict
 from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
 
 from .ep_dispatch_combine import (

@@ -39,7 +39,8 @@ _READ_BATCH = 4096
 _PROGRESS_OPS = 20_000
 _DEFAULT_ROWS = 1_000_000
 _MAX_DISCOVERY_DIRS = 4096
-_DB_TIMEOUT_S = 5.0
+# A phase scan decodes every device launch, unlike a metadata inventory.
+DEFAULT_PHASE_TIMEOUT_S = 20.0
 _VARIANT_PREVIEW = 8
 _PREVIEW_FIELD_BYTES = 512
 _NS_PER_MS = 1_000_000
@@ -61,6 +62,7 @@ class _Batch:
     size: int
     geometry: tuple[int, ...]
     evidence: tuple[str, ...]
+    embedding_rows: int | None = None
 
 
 class _RankPhases(TypedDict):
@@ -133,16 +135,17 @@ def _scheduled(
 def _device_scan(
     con: sqlite3.Connection, tables: set[str], max_rows: int, deadline: float,
     calls: RepeatedCalls | None = None,
-) -> tuple[TraceStructure, dict[int, str]]:
+) -> tuple[TraceStructure, dict[int, str], dict[int, int]]:
     """Stream a narrow projection. No PMU join, event objects, CSV export or full string dictionary."""
     detector = StructureDetector()
     signals: dict[int, str] = {}
+    embeddings: dict[int, int] = {}
     if not {"TASK", "COMPUTE_TASK_INFO"} <= tables:
-        return detector.finish(), signals
+        return detector.finish(), signals, embeddings
     tasks = _table_columns(con, "TASK")
     compute = _table_columns(con, "COMPUTE_TASK_INFO")
     if not {"globalTaskId", "startNs", "endNs"} <= tasks or not {"globalTaskId", "opType", "name"} <= compute:
-        return detector.finish(), signals
+        return detector.finish(), signals, embeddings
     attrs = [f"t.{key}" if key in tasks else "NULL" for key in ("deviceId", "streamId")]
     fields = [f"c.{key}" if key in compute else "NULL" for key in _SHAPE_FIELDS]
     rows = con.execute(
@@ -181,12 +184,14 @@ def _device_scan(
             native = event.native_type.casefold().removeprefix("aclnn")
             if native in _PREFILL or native in _DECODE:
                 signals[index] = native
+            if event.role == "embedding" and event.vocab_width and event.output_rows:
+                embeddings[index] = event.output_rows
             detector.add(event)
             index += 1
-    return detector.finish(), signals
+    return detector.finish(), signals, embeddings
 
 
-def _device_batches(trace: TraceStructure, signals: dict[int, str]) -> list[_Batch]:
+def _device_batches(trace: TraceStructure, signals: dict[int, str], embeddings: dict[int, int]) -> list[_Batch]:
     forwards = trace.forwards
     indices = [i for i, f in enumerate(forwards) if f.component == "backbone" and f.complete]
     batches: list[_Batch] = []
@@ -200,7 +205,10 @@ def _device_batches(trace: TraceStructure, signals: dict[int, str]) -> list[_Bat
         ops = {signals[i] for i in main.row_indices if i in signals}
         work = _work(bool(ops & _PREFILL), bool(ops & _DECODE))
         if geometry:
-            batches.append(_Batch(main.start_ns, end, work, geometry[-1], geometry, tuple(sorted(ops))))
+            # A long prompt and the next decode can project the same number of logits.
+            # Only the primary opening matters. A draft can have its own embedding.
+            entry_rows = embeddings.get(main.row_indices[0]) if main.row_indices else None
+            batches.append(_Batch(main.start_ns, end, work, geometry[-1], geometry, tuple(sorted(ops)), entry_rows))
         elif end > main.start_ns:
             batches.append(_Batch(main.start_ns, end, "unknown", 0, (), ()))
     return batches
@@ -215,7 +223,7 @@ def _wave_intervals(
     peak_start = next(b.start_ns for b in batches if b.size == peak)
     peak_end = next(b.end_ns for b in reversed(batches) if b.size == peak)
 
-    def key(batch: _Batch) -> tuple[str, str, tuple[int, ...], tuple[str, ...]]:
+    def key(batch: _Batch) -> tuple[str, str, tuple[int, ...], tuple[str, ...], int | None]:
         load = "unknown"
         work = batch.work
         if overlap is not None:
@@ -238,10 +246,10 @@ def _wave_intervals(
                 load = "peak"
             else:
                 load = "transition"
-        return work, load, batch.geometry, batch.evidence
+        return work, load, batch.geometry, batch.evidence, batch.embedding_rows
 
     result: list[dict[str, object]] = []
-    for (work, load, geometry, evidence), group in groupby(batches, key):
+    for (work, load, geometry, evidence, embedding_rows), group in groupby(batches, key):
         members = list(group)
         inside = load == "overlap"
         if load in {"peak", "overlap"}:
@@ -257,6 +265,8 @@ def _wave_intervals(
                            geometry, strict=True))
         else:
             row["lm_head_rows"] = list(geometry)
+            if embedding_rows is not None:
+                row["embedding_rows"] = embedding_rows
         if overlap is not None:
             row["inside_request_overlap"] = inside
         result.append(row)
@@ -310,9 +320,17 @@ def _preview_variants(
 ) -> _ReplayPreview | None:
     """Offer immediate replay inputs for one device interval, without PMU or semantic attribution."""
     steady = [row for row in intervals if row["steady_decode_candidate"]]
-    if not steady:
+    # Without timing or scheduler evidence, matching input/output rows allow
+    # a shape preview only. Do not promote these intervals to decode.
+    candidates = steady or [
+        row for row in intervals
+        if row["workload"] == "unknown" and row["load"] == "stable"
+        and "inside_request_overlap" not in row and "embedding_rows" in row
+        and row["embedding_rows"] == cast(list[int], row["lm_head_rows"])[0]
+    ]
+    if not candidates:
         return None
-    target = max(steady, key=lambda row: cast(int, row["count"]))
+    target = max(candidates, key=lambda row: cast(int, row["count"]))
     columns = _table_columns(con, "COMPUTE_TASK_INFO")
     fields, joins = [], []
     for i, key in enumerate(("name", *_SHAPE_FIELDS[:3])):
@@ -344,7 +362,10 @@ def _preview_variants(
         return None
     lo, hi = cast(int, target["start_ns"]), cast(int, target["end_ns"])
     return {
-        "variant_window": {"rank_id": rank_id, "start_ns": lo, "end_ns": hi},
+        "variant_window": {
+            "rank_id": rank_id, "start_ns": lo, "end_ns": hi,
+            "workload": str(target["workload"]), "steady_decode_candidate": bool(steady),
+        },
         "top_variants": preview,
         "repeated_sequences": compute.preview([
             (b.start_ns, b.end_ns) for b in batches if lo <= b.start_ns and b.end_ns <= hi
@@ -367,8 +388,7 @@ def _rank_phases(
         else:
             table = "TASK"
             calls = RepeatedCalls() if single_rank else None
-            trace, signals = _device_scan(con, tables, max_rows, deadline, calls)
-            batches = _device_batches(trace, signals)
+            batches = _device_batches(*_device_scan(con, tables, max_rows, deadline, calls))
         scheduled = table != "TASK"
         intervals = _timeline(batches, overlap, scheduled=scheduled)
         preview = _preview_variants(con, tables, rank_id, intervals, batches, calls) if calls is not None else None
@@ -385,7 +405,7 @@ def _rank_phases(
 
 def inventory_phases(
     root: str | Path, *, ranks: Sequence[str] | None = None, decode_requests: str | Path | None = None,
-    max_dirs: int = _MAX_DISCOVERY_DIRS, max_rows: int = _DEFAULT_ROWS, timeout_s: float = _DB_TIMEOUT_S,
+    max_dirs: int = _MAX_DISCOVERY_DIRS, max_rows: int = _DEFAULT_ROWS, timeout_s: float = DEFAULT_PHASE_TIMEOUT_S,
     jobs: int | None = None,
 ) -> dict[str, Any]:
     """Report compact, rank-local workload and load intervals without materializing a trace."""
@@ -405,6 +425,11 @@ def inventory_phases(
             return _rank_phases(source.db_path, source.rank_id, timeout_s=timeout_s, max_rows=max_rows,
                                 overlap=overlap, single_rank=len(sources) == 1)
         except sqlite3.Error as exc:
+            if isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                raise ProfilerQueryError(
+                    f"Phase projection for {source.rank_id} exceeded --timeout-s {timeout_s:g}. "
+                    "Increase the per-DB deadline or select a smaller capture."
+                ) from exc
             raise ProfilerQueryError(f"DB phase projection failed for {source.rank_id}: {exc}") from exc
 
     projections = parallel_map(sources, project, jobs=jobs)

@@ -12,8 +12,10 @@
 
 import json
 
+from _support.clean_step import compose_clean_case, evaluate_clean_step
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import analyze_network_efficiency, api
+from mindie_agent.sim import analyze_network_efficiency
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.prediction.network.analysis import _receipt_graph_report
 from mindie_agent.sim.schema.report import US_PER_MS
 from mindie_agent.sim.schema.step import StepRequest
@@ -24,9 +26,11 @@ _SKU = "Ascend950DT_9582"
 
 
 def test_network_overlays_preserve_modeled_work_without_receipt_identity():
-    case = api.compose_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1, "runtime_stack": "vllm_ascend"})
-    step = api.evaluate_step(case, StepRequest("decode", admission_mode=_PROBE, context=64, scope="model"))
-    origin = step.evaluated_origin
+    case = compose_clean_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1, "runtime_stack": "vllm_ascend"})
+    request = StepRequest("decode", admission_mode=_PROBE, context=64, scope="model")
+    step = evaluate_clean_step(case, request)
+    _, origin, _ = CanonicalOriginSpine.analyze_network_efficiency(case, request)
+    assert origin.summary.step_span_us == step.evaluated_origin.summary.step_span_us
     baseline = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model")
     kernel = next(row for row in baseline["operators"] if row["operator_kind"] == "cv_fused")
     op_id = kernel["op_id"]
@@ -54,12 +58,13 @@ def test_network_overlays_preserve_modeled_work_without_receipt_identity():
 
 
 def test_network_external_graph_cannot_claim_canonical_receipt():
-    case = api.compose_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1})
+    case = compose_clean_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1})
     request = StepRequest("decode", admission_mode=_PROBE, context=64, scope="model")
-    step = api.evaluate_step(case, request)
-    origin = step.evaluated_origin
+    step = evaluate_clean_step(case, request)
+    plan, origin, _ = CanonicalOriginSpine.analyze_network_efficiency(case, request)
+    assert origin.summary.step_span_us == step.evaluated_origin.summary.step_span_us
     baseline = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model")
-    graph = _receipt_graph_report(step.physical_plan, origin, None)
+    graph = _receipt_graph_report(plan, origin, None)
     first, *_ = graph["timeline"]
     truncated_graph = {**graph, "timeline": [first], "duration_ms": first["complete_ms"]}
 

@@ -32,7 +32,6 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.json_wire import (
     PlainJsonValue,
@@ -41,6 +40,7 @@ from mindie_agent.sim.schema.json_wire import (
     project_json,
 )
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.structure_native import WireValue, is_wire_array
 
 _CaseDeclaration = Case | ModelSpec | Mapping[str, WireValue]

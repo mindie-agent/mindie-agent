@@ -416,7 +416,7 @@ def _inventory_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
     parser.add_argument("--max-dirs", type=int, default=4096, help="bounded directory walk (default 4096)")
     parser.add_argument("--phases", action="store_true", help=(
         "read workload and load intervals from DB, with replay inputs and repeated compute sequences "
-        "for device-inferred steady decode on a single rank"
+        "for single-rank device intervals. Stable shapes alone leave the workload unknown"
     ))
     parser.add_argument("--request-kind", metavar="KIND",
                         help="use --root FILE.jsonl or --root DIR containing requests.jsonl for per-group throughput")
@@ -424,7 +424,7 @@ def _inventory_parser(*, out_stream: Any = None, err_stream: Any = None) -> argp
     parser.add_argument("--decode-requests", metavar="PATH",
                         help="--phases timing directory or its profile-requests.json or clock-pairs.json")
     parser.add_argument("--max-rows", type=int, help="--phases projection row budget per DB")
-    parser.add_argument("--timeout-s", type=float, default=5.0, help="per-DB inventory deadline")
+    parser.add_argument("--timeout-s", type=float, help="per-DB deadline (20s with --phases, otherwise 5s)")
     parser.add_argument("--jobs", type=_jobs_value, default=None,
                         help="bounded rank-parallel jobs (an integer, or 'auto')")
     parser.add_argument(
@@ -808,7 +808,7 @@ def _run_inventory(
     stderr: Any = None,
     deadline_monotonic: float | None = None,
 ) -> int:
-    from ..analyze.inventory import INVENTORY_SCHEMA, inventory_profile
+    from ..analyze.inventory import DEFAULT_INVENTORY_TIMEOUT_S, INVENTORY_SCHEMA, inventory_profile
 
     parser = _inventory_parser(out_stream=stdout, err_stream=stderr)
     if list(argv) == ["--schema"]:
@@ -881,17 +881,20 @@ def _run_inventory(
         else:
             emit_report(payload, None, stdout=stdout)
         return 0 if verified.total_bundles > 0 and verified.rejected_count == 0 else 1
-    timeout_s = _remaining_budget(deadline_monotonic, float(args.timeout_s))
     if args.phases:
-        from ..analyze.phases import inventory_phases
+        from ..analyze.phases import DEFAULT_PHASE_TIMEOUT_S, inventory_phases
         from ..sources.request_timings import timing_directory
 
+        limit = DEFAULT_PHASE_TIMEOUT_S if args.timeout_s is None else args.timeout_s
+        timeout_s = _remaining_budget(deadline_monotonic, limit)
         report = inventory_phases(
             args.root, ranks=args.rank, max_dirs=args.max_dirs,
             decode_requests=timing_directory(args.decode_requests, args.output),
             timeout_s=timeout_s, jobs=args.jobs, **({"max_rows": args.max_rows} if args.max_rows is not None else {}),
         )
     else:
+        limit = DEFAULT_INVENTORY_TIMEOUT_S if args.timeout_s is None else args.timeout_s
+        timeout_s = _remaining_budget(deadline_monotonic, limit)
         report = inventory_profile(args.root, max_dirs=args.max_dirs, timeout_s=timeout_s, jobs=args.jobs)
     _check_deadline(deadline_monotonic)
     summary = {

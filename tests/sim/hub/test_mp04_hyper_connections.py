@@ -17,16 +17,28 @@ from importlib import import_module
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import api
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.graph_rewrite import text_gated_admitted
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, kernel_work_totals
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.profiler.live_npu_bench_support import require_live_npu
+from tests.sim.hub._fixtures import compose_hub_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
@@ -34,7 +46,7 @@ _A5 = "Ascend950DT_9582"
 
 
 def _plan(model, hardware, layers, *, quant, scope="model", phase="decode", tp=4, ep=4, dp=1, resource_fusion=True):
-    case = api.compose_case(model, hardware, options={
+    case = compose_hub_case(model, hardware, options={
         "admission_mode": _PROBE, "layers": layers, "quant": quant, "tp": tp, "ep": ep, "dp": dp,
         "prompt_tokens": 128, "output_tokens": 4, "concurrency": dp,
     })
@@ -189,20 +201,26 @@ def test_a3_text_gated_admitted_and_fuses_hc_with_split_fallback():
 
 @pytest.mark.parametrize("pin", [StackReleasePin.ASCEND_NIGHTLY, StackReleasePin.ASCEND_QWEN4_PREVIEW])
 def test_p253_mso_superkernel_markers_preserve_hc_text_gated_fusion(pin: StackReleasePin) -> None:
-    case = api.compose_case("qwen3.8-flash-next", _A5, options={
-        "admission_mode": _PROBE, "layers": 4, "quant": "w4a8_mxfp",
-        "dp": 4, "tp": 2, "ep": 8, "pp": 1,
-        "prompt_tokens": 512, "output_tokens": 8, "concurrency": 16,
-        "graph_capture_mode": "decode_only_graph_capture",
-        "stack_version": pin.value,
-        "multistream_overlap_shared_expert": True,
-        "enable_flashcomm1": True, "sp": True, "enable_fused_mc2": 0,
-        "enable_shared_expert_dp": True,
-    })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest("decode", 1, 512, 4, scope="model", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spec = SimulationSpec(
+        model="qwen3.8-flash-next",
+        hardware=HardwareTarget(sku=_A5, num_devices=8),
+        parallel=ParallelSpec(dp=4, tp=2, ep=8, pp=1, sp=True, shared_expert_dp=True),
+        env=RuntimeEnv(stack_pin=pin.value),
+        opt=OptimizationSpec(
+            quant="w4a8_mxfp",
+            graph_capture="full_decode_only",
+            multistream_shared_expert=True,
+            flashcomm1=True,
+            fused_mc2=0,
+        ),
+        workload=WorkloadSpec(prompt_tokens=512, output_tokens=8, concurrency=16),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    compiled = compile_logical_step(
+        resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=4, ctx=512)),
+    )
+    plan = compiled.physical_plan
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
         launches = {kernel.abi_binding.implementation_id for kernel in kernels}
@@ -265,7 +283,7 @@ def test_hc_query_ports_deleted_and_logical_ssa_rewrites_conserve_contracts() ->
 
     assert not hasattr(graph_rewrite, "hc_query_ports")
 
-    case = api.compose_case("deepseek-v4.1-flash", _A3, options={
+    case = compose_hub_case("deepseek-v4.1-flash", _A3, options={
         "admission_mode": _PROBE, "layers": 1, "quant": "w4a8", "tp": 1, "ep": 2, "dp": 2,
         "prompt_tokens": 128, "output_tokens": 4, "concurrency": 2,
     })

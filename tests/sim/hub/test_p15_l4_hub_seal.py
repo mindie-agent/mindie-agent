@@ -14,7 +14,6 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
@@ -65,6 +64,7 @@ from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 

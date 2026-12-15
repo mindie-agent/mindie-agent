@@ -31,7 +31,7 @@ from mindie_agent.sim.schema.report import (
     ServingPlanReceipt,
     StepKpiReceipt,
 )
-from mindie_agent.sim.schema.stack import validate_admission_commitment
+from mindie_agent.sim.schema.stack_contracts import validate_admission_commitment
 from mindie_agent.sim.schema.step import NS_PER_SECOND
 
 from .bundle import ExportBundle as SurfaceBundle

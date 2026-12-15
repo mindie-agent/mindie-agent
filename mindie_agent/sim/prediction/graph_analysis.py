@@ -54,7 +54,6 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.physical_plan import PhysicalCaptureDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.fusion_regions import lookup_or, node_primary_dtype
-from mindie_agent.sim.schema.case import Case, RuntimeExecutionOverrides
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.hardware import Device
@@ -65,6 +64,7 @@ from mindie_agent.sim.schema.json_wire import (
     project_json,
 )
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
+from mindie_agent.sim.schema.runtime_contracts import Case, RuntimeExecutionOverrides
 from mindie_agent.sim.schema.workload import IterationPlan, RecoverSsmBoundary, RequestView
 
 from .execution.cohort import CollectiveParticipant, DedupCohort
@@ -148,6 +148,7 @@ if TYPE_CHECKING:
 
     from .capacity import Memory
     from .capacity.contracts import MemoryPolicy
+    from .collectives.directed_obligations import DirectedTransportProjection
     from .collectives.launch import Mc2LaunchView
     from .collectives.protocol import LoweredCollective
     from .collectives.topology import Topology
@@ -161,9 +162,6 @@ if TYPE_CHECKING:
     from .execution.context import StageProfile
     from .execution.operator_replay import _CohortCostReport
     from .execution.streams import _LedgerBoundCost, _MetadataValue
-    from .frontend.diffusion_builders import _DenoisingCost
-    from .frontend.iteration import LogicalIterationWork
-    from .frontend.ports import DirectedTransportProjection
     from .native_binding import _NativeValue
     from .network.cost import CostLedger, CostModel
     from .offload import StateAccess
@@ -173,6 +171,7 @@ if TYPE_CHECKING:
     from .runtime.engine_types import _MemoryBindings
     from .runtime.exposed_observer import ExposedObserver
     from .runtime.state import _AllocationTraceRecord, _TaskTraceRecord
+    from .structure_types import LogicalIterationWork, _DenoisingCost
 
 
 _StageKey: TypeAlias = tuple[int, int]
@@ -1853,7 +1852,7 @@ def _collective_comm_groups(
     execution: DeclaredGraphReplay, op: LogicalOpNode, replica: int,
 ) -> tuple[tuple[int, ...], ...]:
     """Resolve an op's actual communicator rank group(s) on ``replica`` via SSA ports."""
-    from .frontend.ports import resolve_transport_rank_groups_logical
+    from .sharding.ports_projection import resolve_transport_rank_groups_logical
 
     return resolve_transport_rank_groups_logical(execution.topology, op, replica)
 
@@ -3153,7 +3152,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         ):
             return
         from .collectives.band_plan import BandCollectivePlan
-        from .frontend.ports import resolve_directed_transport_obligation_logical
+        from .collectives.directed_obligations import resolve_directed_transport_obligation_logical
 
         binding = context.collective_plan
         plan = binding.plan if isinstance(binding, _CollectivePlanBinding) else None
@@ -3215,9 +3214,9 @@ def _run_graph(
     cohort_layer_deltas_out: _LayerDeltas | None = None,
 ) -> tuple[DeclaredGraphReplay, Engine, list[_GraphRecord], _ReplicaSteps, _StreamPlans | None, int, ExposedObserver]:
     from .evaluation import select_program_logical
-    from .frontend.iteration import LogicalIterationWork as _LogicalIterationWork
     from .network.cost import CostLedger
     from .runtime.exposed_observer import ExposedObserver
+    from .structure_types import LogicalIterationWork as _LogicalIterationWork
 
     records: list[_GraphRecord] = []
     streams: dict[tuple[int, int, str], str] = {}
@@ -4257,9 +4256,8 @@ def graph_costs(
     cohort_probe_sinks: Mapping[Hashable, frozenset[str]] | None = None, expanded: bool = False,
 ) -> _GraphResult:
     """Run a declared DAG or replica->DAG mapping without a request scheduler."""
-    from .body_defaults import consume_target_declaration
     from .evaluation import context_for
-    from .frontend.diffusion_builders import DenoiserCostSummary
+    from .structure_types import DenoiserCostSummary, consume_target_declaration
 
     case = consume_target_declaration(parse_case(case), _target_declaration(ops))
     if input_ready_ms < 0 or not math.isfinite(input_ready_ms):

@@ -42,9 +42,9 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import NativeSelection
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.hardware_links import Link
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 if TYPE_CHECKING:

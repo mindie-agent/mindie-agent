@@ -78,7 +78,7 @@ from mindie_agent.sim.schema.common import (
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, KernelBufferUse
 from mindie_agent.sim.schema.json_wire import normalize_json_object
 from mindie_agent.sim.schema.physical_mechanisms import DAV_3510_PRESET
-from mindie_agent.sim.schema.scenario import PhysicalFeasibilityVerdict
+from mindie_agent.sim.schema.scenario_contracts import PhysicalFeasibilityVerdict
 from mindie_agent.sim.schema.workload import RequestView
 
 from .paged_mla_host_v2 import FD_SOFTMAX_STATE_SCALARS, SourceDispatch, source_dispatch

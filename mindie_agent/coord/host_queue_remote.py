@@ -275,15 +275,29 @@ def _akey(r, t):
 
 def _pick_pool(cands, cnt, hw):
     cs = set(cands)
+    if cnt == 1:
+        # Best-fit anti-fragmentation: fill broken 2-die pairs first, then broken 4-die quads,
+        # preserving intact power-of-2 topology blocks (A3 dual-die pairs, TP2/TP4/TP8).
+        for p in cands:
+            if (p ^ 1) not in cs:
+                return [p]
+        for p in cands:
+            q0 = (p // 4) * 4
+            if any((q0 + i) not in cs for i in range(4)):
+                return [p]
+        return [cands[0]]
     if cnt > 0 and (cnt & (cnt - 1)) == 0:
-        for s in cands:
-            if s % cnt == 0 and all((s + i) in cs for i in range(cnt)):
-                return [s + i for i in range(cnt)]
+        aligned = [s for s in cands if s % cnt == 0 and all((s + i) in cs for i in range(cnt))]
+        if aligned:
+            blk = cnt * 2
+            for s in aligned:
+                b0 = (s // blk) * blk
+                if any((b0 + i) not in cs for i in range(blk)):
+                    return [s + i for i in range(cnt)]
+            return [aligned[0] + i for i in range(cnt)]
     if any(hw[p].chip_family == "A3" for p in cands):
         pairs = [(p, p + 1) for p in cands if p % 2 == 0 and (p + 1) in cs]
         sing = [p for p in cands if p not in {x for pr in pairs for x in pr}]
-        if cnt == 1 and sing:
-            return [sing[0]]
         ch = [p for pr in pairs for p in pr][: (cnt // 2) * 2]
         for p in sing + [x for pr in pairs for x in pr]:
             if len(ch) < cnt and p not in ch:
@@ -489,12 +503,24 @@ def _status(db, req, end=None, now=None):
         if int(req.get("protocol_version", 0)) < mpv:
             return _perr(mpv)
         lid = req.get("lease_id")
-        rows = q("SELECT * FROM leases WHERE lease_id=?" if lid else "SELECT * FROM leases ORDER BY queued_at,lease_id", (str(lid),) if lid else ()).fetchall()
+        active_only = bool(req.get("active_only")) and lid is None
+        if lid:
+            rows = q("SELECT * FROM leases WHERE lease_id=?", (str(lid),)).fetchall()
+            hist_cnt = None
+        elif active_only:
+            rows = q("SELECT * FROM leases WHERE state IN('active','queued','orphaned_busy') ORDER BY queued_at,lease_id").fetchall()
+            hist_cnt = int(q("SELECT COUNT(*) FROM leases WHERE state NOT IN('active','queued','orphaned_busy')").fetchone()[0])
+        else:
+            rows = q("SELECT * FROM leases ORDER BY queued_at,lease_id").fetchall()
+            hist_cnt = None
         observed_at = time.time() if now is None else float(now)
-        return {"ok": True, "initialized": True, "coordination_epoch": meta["coordination_epoch"] if meta else None, "min_protocol_version": mpv,
+        res = {"ok": True, "initialized": True, "coordination_epoch": meta["coordination_epoch"] if meta else None, "min_protocol_version": mpv,
                "leases": [_ser(q, r, observed_at) for r in rows],
                "ports": [{"port": p[0], "lease_id": p[1]} for p in q("SELECT port,lease_id FROM ports ORDER BY port")],
                "compile_slots": [{"lease_id": x[0], "slots": x[1], "jobs_per_slot": x[2]} for x in q("SELECT lease_id,slots,jobs_per_slot FROM compile_slots")]}
+        if hist_cnt is not None:
+            res["history_count"] = hist_cnt
+        return res
     finally:
         c.close()
 

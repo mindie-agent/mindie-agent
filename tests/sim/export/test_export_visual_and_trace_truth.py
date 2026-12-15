@@ -13,13 +13,11 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 
 import pytest
-from _support.kernel_invocation import probe_admission
-from mindie_agent.contracts.stage_e_admission import CertificationScope, SimulationAdmissionMode
-from mindie_agent.sim import api
+from _helpers import seal_synthetic_bundle
 from mindie_agent.sim.export.trace_exporter import export_msprof_trace
 from mindie_agent.sim.export.trace_projection import (
     MAX_COUNTER_SAMPLES,
@@ -27,15 +25,10 @@ from mindie_agent.sim.export.trace_projection import (
     TracePidAllocator,
     iter_msprof_trace_events,
 )
-from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.origin_receipt import (
-    EvaluatedOriginReceipt,
-    MemoryCapacityReceipt,
     NonKernelRecord,
     NonKernelRecordLedger,
     StepStreamSyncEdge,
-    StepSummaryMetrics,
 )
 from mindie_agent.sim.ir.pipeline_schedule import (
     KernelMicroarchTelemetry,
@@ -46,22 +39,14 @@ from mindie_agent.sim.ir.pipeline_schedule import (
     RationalTick,
 )
 from mindie_agent.sim.ir.total_values import Metric, Slot
-from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.origin import OriginExportBundle
-from mindie_agent.sim.public.reporting import export_msprof_trace as export_report_trace
 from mindie_agent.sim.reporting import prepare_trace
-from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.report import (
     GIB_BYTES,
-    NS_PER_US,
     ExportBundle,
     LayerArchetypeSpec,
     TraceScheduleEntry,
 )
-from mindie_agent.sim.schema.step import NS_PER_MS, NS_PER_SECOND
 from test_html_json_brief2_parity import build_export_fixture
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -69,65 +54,6 @@ pytestmark = pytest.mark.tier0
 @pytest.fixture(name="bundle")
 def _export_fixture() -> ExportBundle:
     return build_export_fixture()
-
-
-def seal_synthetic_bundle(bundle: ExportBundle) -> OriginExportBundle:
-    """Back the synthetic operator rows and KPI claims with a consistent receipt."""
-    kpis = bundle.kpi_receipt.value
-    span_ns = kpis.step_span_ns
-    tokens = bundle.tokens_per_seq * bundle.sequences
-    cluster_tps = tokens / (span_ns / NS_PER_SECOND)
-    per_die_tps = cluster_tps / kpis.allocated_dies
-    summary = StepSummaryMetrics(
-        step_span_us=span_ns / NS_PER_US, l_star_step_us=kpis.step_l_star_ns / NS_PER_US,
-        overlap_efficiency=0, mfu=0, mbu=0, link_util=0, effective_tokens_per_step=tokens,
-        tpot_ms=Metric.unobserved(), ttft_ms=Metric.not_applicable(),
-        goodput_prefill_tps_per_die=0, goodput_decode_tps_per_die=per_die_tps,
-        step_span_ns=span_ns, idle_or_wait_ns=kpis.idle_or_wait_ns,
-        exposed_cube_us=kpis.exposed_cube_ns / NS_PER_US, exposed_vector_us=kpis.exposed_vector_ns / NS_PER_US,
-        exposed_hbm_us=kpis.exposed_hbm_ns / NS_PER_US, exposed_comm_us=kpis.exposed_comm_ns / NS_PER_US,
-        exposed_aicpu_us=kpis.exposed_aicpu_ns / NS_PER_US,
-        exposed_host_bubble_us=kpis.exposed_host_bubble_ns / NS_PER_US,
-        allocated_dies=kpis.allocated_dies, used_dies=kpis.used_dies,
-        goodput_cluster_tps=cluster_tps, goodput_tps_per_allocated_die=per_die_tps,
-        goodput_tps_per_used_die=cluster_tps / kpis.used_dies,
-    )
-    case = parse_case(api.compose_case("qwen3-8b", bundle.hardware_sku, options={"admission_mode": _PROBE, "tp": kpis.allocated_dies, "layers": 1}))
-    hardware = resolve_hardware_env(case.machine)
-    graph_id = canonical_sha256(project_json(bundle.operators))
-    phase = "prefill" if bundle.phase == "prefill" else "decode"
-    width = (bundle.tokens_per_seq, bundle.tokens_per_seq)
-    scope = CertificationScope(
-        f"tp={kpis.allocated_dies}", phase, "eager", (), 1, (bundle.sequences, bundle.sequences),
-        (bundle.context_tokens, bundle.context_tokens), width if phase == "decode" else (0, 0),
-        width if phase == "prefill" else (0, 0),
-    )
-    admission = probe_admission(bundle.model_name, graph_id, hardware.canonical_sku, scope)
-    memory = bundle.memory_ledger
-    receipt = EvaluatedOriginReceipt(
-        graph_id, hardware, "model", (),
-        MemoryCapacityReceipt(
-            memory.die_hbm_capacity_bytes, memory.usable_hbm_bytes, 0, 0, 0, memory.max_stage_hbm_bytes,
-            memory.max_stage_hbm_bytes, memory.usable_hbm_bytes - memory.max_stage_hbm_bytes, memory.fits_hbm,
-        ),
-        summary, Metric.unobserved(),
-        admission_mode=admission.admission_mode, provenance_tier=admission.provenance_tier,
-        five_tuple_key=Slot.of(admission.five_tuple_key), scope_sha256=admission.scope_sha256,
-        ledger_sha256=admission.ledger_sha256,
-    )
-    kpis = replace(
-        kpis, step_latency_ms=Metric.present(span_ns / NS_PER_MS), goodput_cluster_tps=Metric.present(cluster_tps),
-        goodput_tps_per_allocated_die=Metric.present(per_die_tps),
-        goodput_tps_per_used_die=Metric.present(summary.goodput_tps_per_used_die),
-    )
-    values = {field.name: getattr(bundle, field.name) for field in fields(ExportBundle)}
-    values.update(
-        graph_id=graph_id, step_span_ns=span_ns, step_span_us=summary.step_span_us, throughput_tokens_per_s=cluster_tps,
-        throughput_per_die_tokens_per_s=per_die_tps, kpi_receipt=Slot.of(kpis),
-        origin_receipt_sha256=receipt.receipt_sha256, winner_origin_sha256=receipt.receipt_sha256,
-        evaluated_origins=(receipt,),
-    )
-    return OriginExportBundle(**values)
 
 
 def _flows(events):
@@ -154,7 +80,7 @@ def test_ascend_processes_have_only_active_threads_and_no_fabricated_pipes(bundl
     bundle = replace(bundle, operators=(aic, aiv, dma, collective), graph_capture_mode="FULL_DECODE_ONLY")
     bundle = seal_synthetic_bundle(bundle)
     target = tmp_path / "trace_view.json"
-    receipt = export_report_trace(bundle, target)
+    receipt = export_msprof_trace(prepare_trace(bundle), target)
     events = json.loads(target.read_bytes())
     names = {event["pid"]: event["args"]["name"] for event in events if event["name"] == "process_name"}
     assert names[0] == "Neutral Stack"

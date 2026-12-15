@@ -91,7 +91,7 @@ from mindie_agent.sim.ir.op_semantics import (
     VectorTermBinding,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.matrix_replay import matrix_kernel_spec_logical
+from mindie_agent.sim.prediction.execution.matrix_replay import matrix_kernel_spec_logical
 from mindie_agent.sim.prediction.ssa_builder import (
     CollectiveParams,
     DynamicQuantParams,
@@ -1684,17 +1684,17 @@ def test_emit_logical_nodes_all_primitives_recipe_independence_and_contracts() -
 def test_emit_logical_nodes_direct_to_stage3_compile_logical_program() -> None:
     """Zero-mock end-to-end: LogicalGraphBuilder.emit_logical_nodes -> admit -> compile_logical_program -> evaluate."""
     from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-    from mindie_agent.sim.compose import compose_case
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
     from mindie_agent.sim.ir.conservation import VerifiedLogicalProgram
     from mindie_agent.sim.prediction.structure import parse_case
     from mindie_agent.sim.schema.step import StepRequest
+    from tests.sim.hub._fixtures import compose_hub_case, resolve_hub_environment
 
     probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = parse_case(compose_case("qwen3-32b", "a3", admission_mode=probe, tp=1, layers=1))
+    case = parse_case(compose_hub_case("qwen3-32b", "a3", admission_mode=probe, tp=1, layers=1))
     spine = CanonicalOriginSpine(case)
     request = StepRequest(admission_mode=probe, phase="decode", tokens=1, context=16, sequences=1, scope="subgraph")
-    environment = spine.resolve_environment(request)
+    environment = resolve_hub_environment(case, request)
     hidden = case.model.hidden_size
 
     builder = LogicalGraphBuilder(prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=("req0",))

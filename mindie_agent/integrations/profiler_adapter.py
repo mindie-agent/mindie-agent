@@ -21,22 +21,24 @@ import uuid
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
-from mindie_agent.contracts.capture_evidence import CaptureModeProvenance, DvfsEvidence
-from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
 
-from .api import (
-    HttpCaptureReceipt,
-    IntegrationBudget,
-    IntegrationRequest,
-    IntegrationTarget,
-    ProfilerHardware,
-)
+if TYPE_CHECKING:
+    from mindie_agent.contracts.capture_evidence import CaptureModeProvenance, DvfsEvidence
+
+    from .api import (
+        HttpCaptureReceipt,
+        ProfilerHardware,
+    )
+
+_JsonScalar: TypeAlias = None | bool | int | float | str
+_PlainJsonValue: TypeAlias = _JsonScalar | list["_PlainJsonValue"] | dict[str, "_PlainJsonValue"]
 
 
 def resolve_hardware_sku(sku: str) -> str | None:
+    from mindie_agent.core.observability import record_degraded
     from mindie_agent.profiler.abi.hardware_presets import resolve_hardware_sku as resolve
     from mindie_agent.profiler.sources.events import ProfilerUsageError
 
@@ -53,6 +55,8 @@ def describe_hardware(sku: str) -> ProfilerHardware:
         resolve_hardware_peaks,
     )
     from mindie_agent.profiler.sources.assets import data_file
+
+    from .api import ProfilerHardware
 
     topology = resolve_chip_topology(sku)
     peaks = resolve_hardware_peaks(sku)
@@ -73,6 +77,11 @@ def describe_hardware(sku: str) -> ProfilerHardware:
 
 def run_cli(argv: Sequence[str]) -> int:
     from mindie_agent.profiler.cli.main import run_cli as profiler_cli
+
+    args = list(argv)
+    if not args or args[0] in {"-h", "--help", "-V", "--version", "--schema"}:
+        return profiler_cli(args)
+
     from mindie_agent.profiler.cli.reconcile import use_sim_reconcile_bridge
     from mindie_agent.profiler.sim_export import use_sim_export_services
 
@@ -86,7 +95,7 @@ def run_cli(argv: Sequence[str]) -> int:
 
     with use_sim_export_services(_sim_export_services()), use_sim_reconcile_bridge(reconcile):
         return profiler_cli(
-            argv, guard_write=guard_resource_write, run_remote=run_remote_fabric_probe, run_analysis=run_analysis_cli,
+            args, guard_write=guard_resource_write, run_remote=run_remote_fabric_probe, run_analysis=run_analysis_cli,
         )
 
 
@@ -97,6 +106,7 @@ def run_remote_fabric_probe(
     from mindie_agent.core.outcome import ExitCode, MindieCoreError
     from mindie_agent.profiler.cli.main import _emit_readonly_result
 
+    from .api import IntegrationBudget, IntegrationRequest, IntegrationTarget
     from .runner import run_typed
 
     result = run_typed(
@@ -132,6 +142,7 @@ def run_remote_fabric_probe(
 
 
 def _valid_fabric_probe_result(argv: Sequence[str], payload: Mapping[str, Any]) -> bool:
+    from mindie_agent.core.observability import record_degraded
     from mindie_agent.profiler.bench.campaign_store import CAMPAIGN_SCHEMA, verify_seal
     from mindie_agent.profiler.bench.fabric_probe import PLAN_SCHEMA, PROFILE_SCHEMA
     from mindie_agent.profiler.sources.events import ProfilerUsageError
@@ -183,6 +194,7 @@ def build_remote_capture_argv(argv: Sequence[str]) -> tuple[str, ...]:
 def capture_native(
     argv: Sequence[str], *, timeout_s: float, env_overrides: tuple[tuple[str, str], ...]
 ):
+    from .api import IntegrationBudget, IntegrationRequest, IntegrationTarget
     from .runner import run_typed
 
     return run_typed(
@@ -272,6 +284,8 @@ def _http_receipt_from_collect_result(
     raw_result: Mapping[str, Any],
 ) -> HttpCaptureReceipt:
     "Project `mindie_agent.profiler.capture.collect` action result into frozen `HttpCaptureReceipt`."
+    from .api import HttpCaptureReceipt
+
     raw_status = str(raw_result.get("status") or "failed")
     raw_http_status = raw_result.get("http_status")
     http_status = int(raw_http_status) if isinstance(raw_http_status, int) else None
@@ -779,6 +793,7 @@ def extract_capture_provenance(
     csv_paths: Sequence[Path] = (),
 ) -> tuple[DvfsEvidence, CaptureModeProvenance, bool]:
     """Lazily resolve typed DVFS, capture-mode, and PipeUtilization provenance for a capture."""
+    from mindie_agent.core.observability import record_degraded
     from mindie_agent.profiler.analyze.dvfs_provenance import (
         detect_pipe_utilization_present,
         extract_capture_mode_provenance,
@@ -877,45 +892,533 @@ def model_catalog() -> dict[str, Any]:
     }
 
 
+def _json_int_or(value: object, default: int) -> int:
+    if isinstance(value, (int, float)):
+        return int(value) or default
+    if isinstance(value, str) and value.strip():
+        return int(value) or default
+    return default
+
+
+def _json_opt_int(value: object) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        return int(value)
+    return None
+
+
+def _json_opt_float(value: object) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        return float(value)
+    return None
+
+
 def _sim_export_services():
+    from dataclasses import dataclass
+
     from mindie_agent.profiler.sim_export import SimExportServices
 
-    from .context import parse_launch_script
+    if TYPE_CHECKING:
+        from mindie_agent.sim.ir import ResolvedHardwareEnv
+        from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+        from mindie_agent.sim.ir.total_values import JsonValue
+        from mindie_agent.sim.schema.json_wire import JsonTree, PlainJsonValue
+        from mindie_agent.sim.spec import CompositionReceipt, GraphCaptureMode, SimulationSpec
 
-    def compose_case(*args, **kwargs):
-        from mindie_agent.sim.compose import compose_case
+    @dataclass(frozen=True, slots=True)
+    class _ParallelView:
+        tp: int
+        dp: int
+        ep: int
+        pp: int
+        pcp: int
+        dcp: int
 
-        return compose_case(*args, **kwargs)
+        def to_dict(self) -> dict[str, int]:
+            return {
+                "tp": self.tp,
+                "dp": self.dp,
+                "ep": self.ep,
+                "pp": self.pp,
+                "pcp": self.pcp,
+                "dcp": self.dcp,
+            }
 
-    def validate_case(case: Mapping[str, Any]) -> None:
-        from mindie_agent.sim.prediction.structure import parse_case
+    @dataclass(frozen=True, slots=True)
+    class _ParsedLaunch:
+        parallel: _ParallelView
+        field_origins: dict[str, str]
+        raw_stack_flags: dict[str, Mapping[str, JsonTree]]
+        spec: SimulationSpec
+        receipt: CompositionReceipt
 
-        parse_case(case)
+    def parse_launch(script_text: str) -> _ParsedLaunch:
+        """Zero-execution launch parser injected into profiler via ``sim.spec.from_launch``."""
+        from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
+        from mindie_agent.sim.spec.launch import from_launch
+        from mindie_agent.sim.spec.overrides import is_set, resolve_or
 
-    def export_structure(case, **kwargs):
+        try:
+            spec, receipt = from_launch(script_text, admission_tier="structural_probe")
+        except SimDiagnosticError as exc:
+            if exc.code == "SIM_LAUNCH_MISSING_MODEL":
+                spec, receipt = from_launch(
+                    f"{script_text.rstrip()} --model __launch_probe__",
+                    admission_tier="structural_probe",
+                )
+            else:
+                raise
+        origins: dict[str, str] = {}
+        env_vars: dict[str, str] = {}
+        additional_config: dict[str, JsonTree] = {}
+        compilation_config: dict[str, JsonTree] = {}
+        speculative_config: dict[str, JsonTree] = {}
+        for entry in receipt.resolved_fields:
+            origins[entry.field_path] = entry.source_ref or entry.source
+            if entry.source == "launch_env" and entry.source_ref:
+                env_vars[entry.source_ref] = entry.raw_value or entry.value
+            if entry.field_path == "opt.graph_capture" and entry.source_ref == "--enforce-eager":
+                origins["enforce_eager"] = "--enforce-eager"
+            if entry.source_ref.startswith("compilation_config."):
+                compilation_config[entry.source_ref.removeprefix("compilation_config.")] = entry.raw_value or entry.value
+            if entry.source_ref.startswith("speculative_config."):
+                speculative_config[entry.source_ref.removeprefix("speculative_config.")] = entry.raw_value or entry.value
+        if is_set(spec.opt.flashcomm1):
+            additional_config["enable_flashcomm1"] = spec.opt.flashcomm1
+        if is_set(spec.opt.fused_mc2):
+            additional_config["enable_fused_mc2"] = spec.opt.fused_mc2
+        if is_set(spec.opt.multistream_shared_expert):
+            additional_config["multistream_overlap_shared_expert"] = spec.opt.multistream_shared_expert
+        if is_set(spec.opt.force_eplb):
+            additional_config["enable_force_eplb"] = spec.opt.force_eplb
+        if is_set(spec.opt.npugraph_ex):
+            additional_config["npugraph_ex"] = spec.opt.npugraph_ex
+        if is_set(spec.opt.graph_capture) and "cudagraph_mode" not in compilation_config:
+            compilation_config["cudagraph_mode"] = spec.opt.graph_capture
+        if is_set(spec.speculation.method):
+            speculative_config.setdefault("method", spec.speculation.method)
+        if is_set(spec.speculation.proposal_tokens):
+            speculative_config.setdefault("num_speculative_tokens", spec.speculation.proposal_tokens)
+        # Re-read raw JSON flag values such as cudagraph_capture_sizes recorded in unconsumed_flags.
+        for item in receipt.unconsumed_flags:
+            if item.flag.startswith("compilation_config."):
+                key = item.flag.removeprefix("compilation_config.")
+                try:
+                    parsed_val: JsonTree = json.loads(item.raw_value)
+                    compilation_config[key] = parsed_val
+                except ValueError:
+                    compilation_config[key] = item.raw_value
+            elif item.flag.startswith("additional_config."):
+                key = item.flag.removeprefix("additional_config.")
+                additional_config.setdefault(key, item.raw_value)
+            elif item.source_kind == "env":
+                env_vars.setdefault(item.flag, item.raw_value)
+        par = _ParallelView(
+            tp=resolve_or(spec.parallel.tp, 1),
+            dp=resolve_or(spec.parallel.dp, 1),
+            ep=resolve_or(spec.parallel.ep, 1),
+            pp=resolve_or(spec.parallel.pp, 1),
+            pcp=resolve_or(spec.parallel.pcp, 1),
+            dcp=resolve_or(spec.parallel.dcp, 1),
+        )
+        return _ParsedLaunch(
+            parallel=par,
+            field_origins=origins,
+            raw_stack_flags={
+                "env_vars": env_vars,
+                "additional_config": additional_config,
+                "compilation_config": compilation_config,
+                "speculative_config": speculative_config,
+            },
+            spec=spec,
+            receipt=receipt,
+        )
+
+    def compose_case(
+        model_arg: str | Path | Mapping[str, JsonTree],
+        hardware: str | None = None,
+        **kwargs: JsonTree,
+    ) -> dict[str, PlainJsonValue]:
+        """Compose a canonical 5-section Case dict via clean-sheet ``sim.spec`` + ``sim.resolve``."""
+        from dataclasses import replace as _dc_replace
+        from tempfile import TemporaryDirectory
+
         from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-        from mindie_agent.sim.prediction.structure import parse_case
-        from mindie_agent.sim.public import api as _api  # noqa: F401 - initialize Sim SDK
-        from mindie_agent.sim.public.structure import export_structure
+        from mindie_agent.sim.backends import ascend_profiles, resolve_ascend_sku
+        from mindie_agent.sim.catalog.hf_config import lookup_exact_quant_preset
+        from mindie_agent.sim.catalog.loading import load_model
+        from mindie_agent.sim.ir.total_values import Slot
+        from mindie_agent.sim.resolve.scenario import (
+            DEFAULT_GPU_MEMORY_UTILIZATION,
+            _apply_expert_model_overrides,
+            _default_ranks_per_node,
+            _narrow_arch,
+        )
+        from mindie_agent.sim.resolve.stack_rules import (
+            DEFAULT_STACK_ID,
+            DEFAULT_STACK_PIN,
+            resolve_stack_profile,
+        )
+        from mindie_agent.sim.resolve.stack_solvers import (
+            DEFAULT_MAX_NUM_BATCHED_TOKENS,
+            DEFAULT_MAX_NUM_SEQS,
+            extract_model_traits,
+            solve_block_geometry,
+            solve_capture_plan,
+            solve_parallel_topology,
+            solve_quant_binding,
+            solve_speculation_geometry,
+        )
+        from mindie_agent.sim.schema.json_wire import plain_json_value, project_json
+        from mindie_agent.sim.schema.model_types import QuantSpec
+        from mindie_agent.sim.spec import (
+            UNSET,
+            ExpertOverrides,
+            OptimizationSpec,
+            ParallelSpec,
+            SpeculationSpec,
+            WorkloadSpec,
+        )
+        from mindie_agent.sim.spec.override_codec import parse_spec_method
 
-        # The profiler exports its declaration in the case. Regeneration must
-        # preserve an explicit structural probe without overriding a caller's mode.
-        parsed = parse_case(case)
-        probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-        if parsed.runtime.admission.stage_e_admission_mode == probe and "admission_mode" not in kwargs:
-            kwargs["admission_mode"] = probe
-        return export_structure(parsed, **kwargs)
+        hardware = str(hardware or kwargs.get("hardware") or "Ascend910_9362")
+        canonical_sku, _ = resolve_ascend_sku(hardware)
+        hw_profile = ascend_profiles().get(canonical_sku)
+        if hw_profile is None:
+            raise ValueError(f"unknown_hardware_sku:{hardware}")
+        arch_family = _narrow_arch(str(hw_profile.get("architecture") or ""), canonical_sku)
+        ranks_per_node = _default_ranks_per_node(arch_family)
+
+        tp = _json_int_or(kwargs.get("tp"), 1)
+        dp = _json_int_or(kwargs.get("dp"), 1)
+        ep = _json_int_or(kwargs.get("ep"), 1)
+        pp = _json_int_or(kwargs.get("pp"), 1)
+        pcp = _json_int_or(kwargs.get("pcp"), 1)
+        dcp = _json_int_or(kwargs.get("dcp"), 1)
+        sp_arg = kwargs.get("sp")
+        flashcomm1_arg = kwargs.get("enable_flashcomm1")
+        world = max(1, tp * dp * pp * pcp)
+        raw_gm = str(kwargs.get("graph_capture_mode") or "none").lower()
+        cap_mode: GraphCaptureMode = (
+            "eager"
+            if raw_gm in {"none", "eager"}
+            else ("piecewise" if raw_gm in {"piecewise", "full_and_piecewise"} else "full")
+        )
+        layers = _json_opt_int(kwargs.get("layers"))
+        n_routed = _json_opt_int(kwargs.get("n_routed_experts"))
+        top_k = _json_opt_int(kwargs.get("num_experts_per_tok"))
+        promote = kwargs.get("promote_dense_to_moe")
+
+        def _load_model_spec(model_ref: str):
+            loaded = load_model(model_ref)
+            expert = ExpertOverrides(
+                layers=layers if layers is not None else UNSET,
+                n_routed_experts=n_routed if n_routed is not None else UNSET,
+                num_experts_per_tok=top_k if top_k is not None else UNSET,
+                promote_dense_to_moe=bool(promote) if promote is not None else UNSET,
+            )
+            return _apply_expert_model_overrides(loaded, expert, [])
+
+        if isinstance(model_arg, Mapping):
+            with TemporaryDirectory(prefix="mindie-prof-model-") as stage:
+                cfg = Path(stage) / "config.json"
+                cfg.write_text(json.dumps(dict(model_arg), allow_nan=False), encoding="utf-8")
+                model_spec = _load_model_spec(str(cfg))
+        else:
+            model_spec = _load_model_spec(str(model_arg))
+
+        par_spec = ParallelSpec(
+            tp=tp, dp=dp, ep=ep, pp=pp, pcp=pcp, dcp=dcp,
+            sp=bool(sp_arg) if sp_arg is not None else UNSET,
+        )
+        opt_spec = OptimizationSpec(
+            quant=str(kwargs["quant"]) if kwargs.get("quant") else UNSET,
+            kv_cache_dtype=str(kwargs["kv_cache_dtype"]) if kwargs.get("kv_cache_dtype") else UNSET,
+            graph_capture=cap_mode,
+            flashcomm1=bool(flashcomm1_arg) if flashcomm1_arg is not None else UNSET,
+        )
+        mtp_prop = _json_opt_int(kwargs.get("mtp_proposal_tokens"))
+        mtp_acc = _json_opt_float(kwargs.get("mtp_acceptance_length"))
+        draft_len = _json_opt_int(kwargs.get("draft_max_model_len"))
+        spec_spec = SpeculationSpec(
+            method=(
+                parse_spec_method(str(kwargs["spec_method"]), "speculation.method")
+                if kwargs.get("spec_method")
+                else UNSET
+            ),
+            proposal_tokens=mtp_prop if mtp_prop else UNSET,
+            acceptance_length=mtp_acc if mtp_acc else UNSET,
+            draft_max_model_len=draft_len if draft_len else UNSET,
+        )
+        prompt_opt = _json_opt_int(kwargs.get("prompt_tokens"))
+        output_opt = _json_opt_int(kwargs.get("output_tokens"))
+        conc_opt = _json_opt_int(kwargs.get("concurrency"))
+        prefix_opt = _json_opt_int(kwargs.get("prefix_tokens"))
+        block_opt = _json_opt_int(kwargs.get("block_size"))
+        max_len_opt = _json_opt_int(kwargs.get("max_model_len"))
+        max_seqs_opt = _json_opt_int(kwargs.get("max_num_seqs"))
+        max_batched_opt = _json_opt_int(kwargs.get("max_num_batched_tokens"))
+        wl_spec = WorkloadSpec(
+            prompt_tokens=prompt_opt if prompt_opt else 128,
+            output_tokens=output_opt if output_opt else 8,
+            concurrency=conc_opt if conc_opt else 1,
+            prefix_tokens=prefix_opt if prefix_opt is not None else UNSET,
+            block_size=block_opt if block_opt else UNSET,
+            max_model_len=max_len_opt if max_len_opt else UNSET,
+            max_num_seqs=max_seqs_opt if max_seqs_opt else UNSET,
+            max_num_batched_tokens=max_batched_opt if max_batched_opt else UNSET,
+            chunked_prefill=bool(kwargs["enable_chunked_prefill"]) if kwargs.get("enable_chunked_prefill") is not None else UNSET,
+            async_scheduling=bool(kwargs["async_scheduling"]) if kwargs.get("async_scheduling") is not None else UNSET,
+            prefix_cache=True if kwargs.get("prefix_cache_mode") == "shared" else UNSET,
+        )
+        traits = extract_model_traits(model_spec)
+        stack_profile = resolve_stack_profile(DEFAULT_STACK_ID, DEFAULT_STACK_PIN)
+        solved_par, _, _ = solve_parallel_topology(par_spec, world, model_spec)
+        solved_spec, _, _ = solve_speculation_geometry(traits, spec_spec, stack_profile)
+        solved_blk, _, _ = solve_block_geometry(traits, wl_spec, stack_profile, solved_spec.proposal_tokens)
+        solved_quant, _, _ = solve_quant_binding(model_spec, opt_spec, arch_family)
+        solved_cap, _, _ = solve_capture_plan(opt_spec, wl_spec, stack_profile, solved_spec.verify_width)
+
+        cur_quant = model_spec.quant.value if model_spec.quant.present else QuantSpec(name="bf16")
+        updated_quant = cur_quant
+        if kwargs.get("quant"):
+            preset = lookup_exact_quant_preset(solved_quant.quant_method, cur_quant)
+            if preset.found:
+                updated_quant = preset.value
+            elif solved_quant.quant_method in {"bf16", "fp16"}:
+                updated_quant = _dc_replace(
+                    cur_quant,
+                    name=solved_quant.quant_method,
+                    weight_format=solved_quant.quant_method,
+                    activation_format=solved_quant.quant_method,
+                    expert_weight_format=solved_quant.quant_method,
+                )
+        if kwargs.get("kv_cache_dtype") and solved_quant.kv_cache_dtype != updated_quant.kv_dtype:
+            updated_quant = _dc_replace(updated_quant, kv_dtype=solved_quant.kv_cache_dtype)
+        if not model_spec.quant.present or updated_quant != cur_quant:
+            model_spec = _dc_replace(model_spec, quant=Slot.of(updated_quant))
+
+        model_wire = plain_json_value(project_json(model_spec))
+        assert isinstance(model_wire, dict)
+        effective_sp = bool(solved_par.sp or flashcomm1_arg is True)
+        cann_by_arch = {"A2": "8.3", "A3": "9.3", "A5": "9.3"}
+        cann_version = cann_by_arch.get(arch_family)
+        decode_buckets: list[PlainJsonValue] = list(solved_cap.decode_capture_buckets)
+        piecewise_buckets: list[PlainJsonValue] = list(solved_cap.piecewise_capture_buckets)
+        runtime_dict: dict[str, PlainJsonValue] = {
+            "max_num_seqs": max_seqs_opt if max_seqs_opt else DEFAULT_MAX_NUM_SEQS,
+            "max_num_batched_tokens": (
+                max_batched_opt if max_batched_opt else DEFAULT_MAX_NUM_BATCHED_TOKENS
+            ),
+            "max_model_len": max_len_opt if max_len_opt else (model_spec.max_position_embeddings or 32768),
+            "kv_block_size": solved_blk.allocator_block_size,
+            "enable_chunked_prefill": bool(kwargs["enable_chunked_prefill"]) if "enable_chunked_prefill" in kwargs else True,
+            "async_scheduling": bool(kwargs["async_scheduling"]) if "async_scheduling" in kwargs else False,
+            "gpu_memory_utilization": DEFAULT_GPU_MEMORY_UTILIZATION,
+            "graph_capture_mode": raw_gm,
+            "graph_capture_keys": decode_buckets,
+            "piecewise_capture_keys": piecewise_buckets,
+            "parallel": {"tp": tp, "dp": dp, "ep": ep, "pp": pp, "cp": dcp, "pcp": pcp},
+            "admission": {
+                "stage_e_admission_mode": SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value,
+                "production_prediction": True,
+                "diagnostic_mode": False,
+            },
+            "environment": {
+                "cann_version": cann_version if cann_version is not None else "9.3",
+            },
+            "speculative_input": {
+                "num_speculative_tokens": solved_spec.proposal_tokens,
+                "num_speculative_tokens_declared": solved_spec.proposal_tokens > 0,
+                "draft_mode": solved_spec.method if solved_spec.method != "none" else "",
+            },
+            "kernels": (
+                {"sequence_parallel": {"implementation": "stack_sequence_parallel"}}
+                if effective_sp
+                else {}
+            ),
+            "metadata": {
+                "sp": effective_sp,
+                "execution_policy": {"automatic_optional_fusions": False},
+                "single_spine": {
+                    "contract_inputs": {
+                        "requested_options": {
+                            "enable_prefix_caching": kwargs.get("prefix_cache_mode") == "shared",
+                        },
+                        "field_origins": {},
+                    },
+                },
+            },
+        }
+        from mindie_agent.sim.backends.ascend import normalize_ascend_machine
+
+        machine_decl: dict[str, JsonValue] = {
+            "backend": "ascend",
+            "sku": canonical_sku,
+            "num_devices": world,
+        }
+        topo_preset = kwargs.get("topology_preset")
+        if isinstance(topo_preset, str) and topo_preset.strip():
+            machine_decl["topology_preset"] = topo_preset.strip()
+        normalized_machine = plain_json_value(normalize_ascend_machine(machine_decl))
+        machine_wire: dict[str, PlainJsonValue] = (
+            dict(normalized_machine)
+            if isinstance(normalized_machine, dict)
+            else {
+                "backend": "ascend",
+                "sku": canonical_sku,
+                "architecture": arch_family,
+                "num_devices": world,
+                "ranks_per_node": ranks_per_node,
+            }
+        )
+        machine_wire.setdefault("architecture", arch_family)
+        machine_wire.setdefault("ranks_per_node", ranks_per_node)
+        prompt_t = prompt_opt if prompt_opt else 128
+        output_t = output_opt if output_opt else 8
+        prefix_t = prefix_opt if prefix_opt else 0
+        conc = conc_opt if conc_opt else 1
+        requests_wire: list[PlainJsonValue] = [
+            {
+                "request_id": f"req_{idx}",
+                "prompt_tokens": prompt_t,
+                "output_tokens": output_t,
+                "prefix_tokens": prefix_t,
+            }
+            for idx in range(conc)
+        ]
+        return {
+            "machine": machine_wire,
+            "model": model_wire,
+            "workload": {
+                "requests": requests_wire,
+            },
+            "runtime": runtime_dict,
+            "slo": {},
+        }
+
+    _ALLOWED_CASE_RUNTIME_KEYS: frozenset[str] = frozenset({
+        "max_num_seqs", "max_num_batched_tokens", "max_model_len", "kv_block_size",
+        "enable_chunked_prefill", "async_scheduling", "gpu_memory_utilization",
+        "graph_capture_mode", "graph_mode", "graph_capture_keys", "piecewise_capture_keys",
+        "compilation_config", "parallel", "admission", "environment", "speculative_input",
+        "kernels", "metadata", "profiler_provenance", "kv_cache_dtype", "draft_max_model_len",
+        "mtp_acceptance_length", "stack_context", "execution_overrides", "sharding_overrides",
+        "spine_contract", "sequence_parallel", "enable_prefix_caching",
+    })
+
+    def validate_case(case: Mapping[str, JsonTree]) -> None:
+        from mindie_agent.sim.backends.ascend import resolve_ascend_sku
+
+        runtime = case.get("runtime")
+        if not isinstance(runtime, Mapping):
+            raise ValueError("missing_runtime_section")
+        unknown = sorted(set(runtime) - _ALLOWED_CASE_RUNTIME_KEYS)
+        if unknown:
+            raise ValueError(f"unexpected_runtime_fields:{','.join(unknown)}")
+        machine = case.get("machine")
+        if isinstance(machine, Mapping):
+            sku_raw = machine.get("sku")
+            if isinstance(sku_raw, str):
+                resolve_ascend_sku(sku_raw)
+
+    def export_structure(case: Mapping[str, JsonTree], **kwargs: JsonTree) -> dict[str, PlainJsonValue]:
+        from mindie_agent.sim.frontend import admit_and_compile_step, build_logical_graph
+        from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+        from mindie_agent.sim.spec import (
+            DecodeRequest,
+            HardwareTarget,
+            ParallelSpec,
+            PrefillRequest,
+            SimulationSpec,
+        )
+        from mindie_agent.sim.structure.export import project_structure
+
+        validate_case(case)
+        raw_machine = case.get("machine")
+        machine: Mapping[str, JsonTree] = raw_machine if isinstance(raw_machine, Mapping) else {}
+        raw_model = case.get("model")
+        model_map: Mapping[str, JsonTree] = raw_model if isinstance(raw_model, Mapping) else {}
+        raw_runtime = case.get("runtime")
+        runtime: Mapping[str, JsonTree] = raw_runtime if isinstance(raw_runtime, Mapping) else {}
+        raw_par = runtime.get("parallel")
+        par: Mapping[str, JsonTree] = raw_par if isinstance(raw_par, Mapping) else {}
+        tp = _json_int_or(par.get("tp"), 1)
+        dp = _json_int_or(par.get("dp"), 1)
+        ep = _json_int_or(par.get("ep"), 1)
+        pp = _json_int_or(par.get("pp"), 1)
+        spec = SimulationSpec(
+            model=str(model_map.get("name") or "qwen3-8b"),
+            hardware=HardwareTarget(sku=str(machine.get("sku") or "Ascend910_9362"), num_devices=max(1, tp * dp * pp)),
+            parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, pp=pp),
+            admission_tier="structural_probe",
+        )
+        scenario = resolve_scenario(spec)
+        phase = str(kwargs["phase"]) if "phase" in kwargs else "prefill"
+        tokens = _json_int_or(kwargs.get("tokens"), 1)
+        ctx_len = max(1, _json_int_or(kwargs.get("context"), 128))
+        req = PrefillRequest(bs=1, prompt_len=tokens) if phase == "prefill" else DecodeRequest(bs=1, ctx=ctx_len)
+        resolved_step = resolve_step(scenario, req)
+        if "expand_calls" in kwargs and kwargs["expand_calls"] is False:
+            built = build_logical_graph(resolved_step)
+            logical_nodes: list[JsonValue] = [
+                {
+                    "op_id": op.op_id,
+                    "family": op.semantic_kind,
+                    "symbol": op.semantic_kind,
+                    "stream_id": "main",
+                }
+                for _, rank_ops in built.nodes_by_rank
+                for op in rank_ops
+            ]
+            return project_structure({
+                "schema_version": "mindie-model-structure/1",
+                "model": scenario.model_spec.name,
+                "sku": scenario.hardware.sku,
+                "nodes": logical_nodes,
+                "spec_digest": resolved_step.spec_digest,
+            })
+        compiled = admit_and_compile_step(resolved_step, evaluate=False)
+        physical_nodes: list[JsonValue] = [
+            {
+                "op_id": op.occurrence_key[3],
+                "family": op.family,
+                "symbol": op.abi_binding.aclnn_symbol or op.abi_binding.implementation_id,
+                "stream_id": op.stream_id,
+            }
+            for _, rank_ops in compiled.physical_plan.kernels_by_rank
+            for op in rank_ops
+        ]
+        return project_structure({
+            "schema_version": "mindie-model-structure/1",
+            "model": scenario.model_spec.name,
+            "sku": scenario.hardware.sku,
+            "nodes": physical_nodes,
+            "spec_digest": compiled.build_result.step.spec_digest,
+            "realized_execution_sha256": compiled.realized_execution_sha256,
+        })
 
     def compare_cohorts(*args, **kwargs):
         from mindie_agent.sim.cohort_accuracy import compare_cohorts
-        from mindie_agent.sim.public import api as _api  # noqa: F401 - initialize Sim SDK
 
         return compare_cohorts(*args, **kwargs)
 
-    def execution_environment():
-        from mindie_agent.sim.public import ExecutionEnvironment
+    class _CleanExecutionEnvironment:
+        def __init__(self, sku: str, env: ResolvedHardwareEnv) -> None:
+            self.sku = sku
+            self.hardware_env = env
 
-        return ExecutionEnvironment
+        @classmethod
+        def from_hardware(cls, hardware: str, **_kw: object) -> _CleanExecutionEnvironment:
+            from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+
+            return cls(hardware, resolve_hardware_env(hardware, mode="disabled"))
+
+    def execution_environment() -> type[_CleanExecutionEnvironment]:
+        return _CleanExecutionEnvironment
 
     def op_spec() -> type:
         from typing import get_args
@@ -1029,10 +1532,71 @@ def _sim_export_services():
 
         return _LogicalOpFactory
 
-    def simulate_native_call(*args, **kwargs):
-        from mindie_agent.sim.public import simulate_native_call
+    def simulate_native_call(
+        first: LogicalOpNode | _CleanExecutionEnvironment,
+        second: _CleanExecutionEnvironment | LogicalOpNode | Sequence[LogicalOpNode],
+        **_kwargs: object,
+    ) -> dict[str, PlainJsonValue]:
+        from mindie_agent.sim.agent.expert import (
+            OperatorFormulaOperand,
+            OperatorFormulaSpec,
+            evaluate_operator_formula,
+        )
+        from mindie_agent.sim.backends import parse_hardware
+        from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+        from mindie_agent.sim.primitives import load_primitives
 
-        return simulate_native_call(*args, **kwargs)
+        def _extract_ops(
+            target: _CleanExecutionEnvironment | LogicalOpNode | Sequence[LogicalOpNode],
+        ) -> tuple[LogicalOpNode, ...]:
+            if isinstance(target, LogicalOpNode):
+                return (target,)
+            if isinstance(target, Sequence):
+                return tuple(target)
+            return ()
+
+        if isinstance(first, _CleanExecutionEnvironment):
+            sku = first.sku
+            ops = _extract_ops(second)
+        else:
+            sku = second.sku if isinstance(second, _CleanExecutionEnvironment) else "Ascend910_9362"
+            ops = (first,)
+        if not ops:
+            raise ValueError("simulate_native_call_requires_logical_op")
+        hw = parse_hardware({"backend": "ascend", "sku": sku, "num_devices": 1})
+        table = load_primitives(sku)
+        reports = []
+        for op in ops:
+            work = op.execution.lowering.resource_work.value if op.execution.lowering.resource_work.present else None
+            inputs = tuple(
+                OperatorFormulaOperand(t.name, t.shape, t.dtype)
+                for t in op.logical_inputs
+                if t.shape
+            )
+            outputs = tuple(
+                OperatorFormulaOperand(t.name, t.shape, t.dtype)
+                for t in op.logical_outputs
+                if t.shape
+            )
+            formula = OperatorFormulaSpec(
+                name=op.op_id,
+                equations=(f"{op.semantic_kind}({op.op_id})",),
+                inputs=inputs,
+                outputs=outputs,
+                matrix_flops=work.aic_flops if work is not None else (),
+                vector_ops_fp32=work.aiv_ops if work is not None else 0.0,
+            )
+            reports.append(evaluate_operator_formula(formula, hw, primitive_table=table))
+        total_us = sum(report.resource_limit_us for report in reports)
+        est = reports[-1]
+        return {
+            "op_id": ops[0].op_id,
+            "duration_us": total_us,
+            "duration_ms": total_us / 1_000.0,
+            "dominant_pipe": est.dominant_pipe,
+            "binding_state": est.binding_state,
+            "admission_tier": est.admission_tier,
+        }
 
     return SimExportServices(
         list_model_catalog=model_catalog,
@@ -1042,7 +1606,7 @@ def _sim_export_services():
         execution_environment=execution_environment,
         op_spec=op_spec,
         simulate_native_call=simulate_native_call,
-        parse_launch=parse_launch_script,
+        parse_launch=parse_launch,
         validate_case=validate_case,
     )
 

@@ -48,7 +48,6 @@ from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.scheduler.progress import DraftPolicy
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.hardware import Device, Link
@@ -62,6 +61,7 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.model import RequestSpec
 from mindie_agent.sim.schema.parallel import ReshardAction
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.step import StepEvaluation
 
 from ..collectives.topology import Topology
@@ -73,7 +73,7 @@ from .cost import _node_family_name, _node_wire_bytes, _physical_link_bytes
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.step import OperatorSequenceRow, OpOccurrence
 
-    from ..frontend.ports import DirectedTransportProjection
+    from ..collectives.directed_obligations import DirectedTransportProjection
     from ..results import _TransportValue
 
 
@@ -609,7 +609,7 @@ def _operator_comm_groups(
     op: _WireRecord,
     replica: int,
 ) -> tuple[tuple[int, ...], ...]:
-    from ..frontend.ports import resolve_transport_rank_groups_logical
+    from ..sharding.ports_projection import resolve_transport_rank_groups_logical
 
     node = _logical_node_from_input(op)
     if node is None:
@@ -1182,7 +1182,7 @@ def _resolve_occurrence_transport(
     target: LogicalOpNode | None, obligations: _ReceiptRecord | None, topology: Topology | None,
     replica: int, resource_rates: Mapping[str, float] | None,
 ) -> tuple[_ReceiptRecord | None, _TransportService | None]:
-    from ..frontend.ports import resolve_directed_transport_obligation_logical
+    from ..collectives.directed_obligations import resolve_directed_transport_obligation_logical
 
     resolved = _directed_obligations_resource_service(obligations, resource_rates=resource_rates)
     if resolved is None and target is not None and topology is not None:
@@ -1202,7 +1202,7 @@ class DirectedTransportService:
         self._ep_projections: dict[tuple[Hashable, ...], DirectedTransportProjection] = {}
 
     def bound_ms(self, op: _PurePeakOp, replica: int) -> Slot[float]:
-        from ..frontend.ports import resolve_directed_transport_obligation_logical
+        from ..collectives.directed_obligations import resolve_directed_transport_obligation_logical
 
         node = _logical_node_from_input(op)
         if node is None:

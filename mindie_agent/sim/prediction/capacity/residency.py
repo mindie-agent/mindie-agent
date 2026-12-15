@@ -44,13 +44,13 @@ from mindie_agent.sim.ir.linear_sharding import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from ..runtime.contracts import Event, LocalBoundaryToken, ReaderKey
 from ..runtime.engine_types import _MemoryField
@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
     from mindie_agent.sim.ir.total_values import JsonObject
     from mindie_agent.sim.schema.hardware import Device, PhysicalRankMap
-    from mindie_agent.sim.schema.stack import PreparedWeightSpec
+    from mindie_agent.sim.schema.stack_contracts import PreparedWeightSpec
 
     from ..evaluation import ReportValue
     from ..runtime.contracts import (

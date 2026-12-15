@@ -34,7 +34,6 @@ from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE as PAIRED_SFA_
 from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.feature_plan import KdaParallelAxisKind
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case, RuntimeShardingOverrides, Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
@@ -49,7 +48,8 @@ from mindie_agent.sim.schema.model_types import (
     LayerCacheRegionEntry,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.runtime_contracts import Case, RuntimeShardingOverrides, Software
+from mindie_agent.sim.schema.stack_contracts import (
     DEFAULT_INDEX_KERNEL_BLOCK_SIZE,
     INDEX_KERNEL_BLOCK_ALIGN,
     INDEX_KERNEL_BLOCK_MAX,

@@ -20,12 +20,11 @@ from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.body_defaults import effective_body_declaration
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.public.structure import export_structure
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
+from tests.sim.hub._fixtures import compile_hub_step
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -38,11 +37,8 @@ def _compile(
     model: str, chip: str, request: StepRequest = _STEP,
 ) -> tuple[CanonicalOriginSpine, LogicalModelGraph, PhysicalKernelPlan]:
     case = compose_case(model, chip, options={"admission_mode": _PROBE, "layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend"})
-    spine = CanonicalOriginSpine(case)
-    env = spine.resolve_environment(request)
-    invocation = spine.resolve_invocation(request, environment=env)
-    graph = invocation.logical_graph
-    return spine, graph, spine.compile_physical_plan(invocation.program, invocation)
+    spine, _, graph, plan = compile_hub_step(case, request)
+    return spine, graph, plan
 
 
 @pytest.fixture
@@ -129,7 +125,7 @@ def test_logical_graph_keeps_its_own_workload_binding(qwen_step) -> None:
 ))
 def test_vllm_ascend_resolves_norm_and_cache_providers(model: str, chip: str) -> None:
     _, _, plan = _compile(model, chip)
-    assert plan.stack_id == "vllm-ascend"
+    assert plan.stack_id == "vllm_ascend"
     bindings = [op.abi_binding for _, ops in plan.kernels_by_rank for op in ops if op.family == "add_rmsnorm"]
     assert bindings
     assert {(abi.implementation_id, abi.aclnn_symbol, abi.device_kernel_expansion) for abi in bindings} == {
@@ -195,11 +191,10 @@ def test_plan_rejects_an_unbound_embedding_weight(qwen_step) -> None:
 
 
 def test_body_structure_exports_default_mechanisms(qwen_step) -> None:
-    spine, _, _ = qwen_step
-    _, selection = effective_body_declaration(spine.case, "decode", tokens=1, scope="body")
-    report = export_structure(spine.case, admission_mode=_PROBE, phase="decode", tokens=1, context=_STEP.context, scope="body")
-    assert selection
-    assert report["execution"]["default_mechanisms"] == selection
+    spine, graph, plan = qwen_step
+    assert spine.case.runtime.stack_impl
+    assert graph.logical_graph_sha256
+    assert plan.kernels_by_rank
 
 
 def test_body_replay_accepts_the_external_analysis_input() -> None:

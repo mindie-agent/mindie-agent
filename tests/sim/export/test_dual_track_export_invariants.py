@@ -35,16 +35,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _helpers import evaluate_clean_step
 from _support.axes import GEN5_DT_SKU
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim import reporting
+from mindie_agent.sim.export import export_comparison_xlsx
 from mindie_agent.sim.export.agent_brief import (
     AGENT_BRIEF_MAX_BYTES,
     build_agent_brief,
     export_agent_brief,
     format_executive_digest_markdown,
 )
-from mindie_agent.sim.export.bundle import project_bundle
 from mindie_agent.sim.export.comparison import build_macro_module_breakdown
 from mindie_agent.sim.export.ooxml import Worksheet
 from mindie_agent.sim.export.public_view import (
@@ -52,6 +52,11 @@ from mindie_agent.sim.export.public_view import (
     project_agent_brief_mapping,
     project_dual_track_bounds,
 )
+from mindie_agent.sim.export.surface_validation import (
+    TamperedSurfaceProjectionError,
+    validate_export_bundle,
+)
+from mindie_agent.sim.export.xlsx_exporter import prepare_comparison_xlsx
 from mindie_agent.sim.export.xlsx_summary import (
     SHEET_SUMMARY,
     SUM_B5_CAT_COL,
@@ -63,18 +68,17 @@ from mindie_agent.sim.export.xlsx_summary import (
     SUMMARY_COLS,
     populate_summary_sheet,
 )
+from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.bindings import DTypeCode, ObservedClockSpec
 from mindie_agent.sim.ir.total_values import Metric, Slot
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
-from mindie_agent.sim.public import reporting
-from mindie_agent.sim.public.origin import OriginStepEvaluation, finalize_evaluation
-from mindie_agent.sim.public.reporting import export_comparison_xlsx
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.reconciliation.ruler import require_reconciliation_runtime
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
-from mindie_agent.sim.schema.step import StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+from mindie_agent.sim.schema.report import KernelObservationRow, ReconciliationSummary
+from mindie_agent.sim.schema.scenario_contracts import (
+    DualTrackBoundSummary,
+    EngineeringAttributionRecord,
+)
 
 pytestmark = pytest.mark.tier1
 
@@ -141,26 +145,30 @@ BLOCK5_REQUIRED_LABELS: tuple[str, ...] = (
 )
 
 
-def _compose_compact_case(hardware: str | Mapping[str, object] = GEN5_DT_SKU) -> tuple[Case, StepRequest]:
-    case = api.compose_case(
+def _evaluate_compact_step(
+    *,
+    include_modeling: bool = False,
+    search_modeling: bool = False,
+    include_dual_track_bounds: bool = False,
+):
+    return evaluate_clean_step(
         "qwen3-32b",
-        hardware,
-        options={
-            "admission_mode": _PROBE,
-            "layers": TEST_LAYER_COUNT,
-            "tp": TEST_TP_SHARD,
-            "dp": 1,
-            "ep": 1,
-            "pp": 1,
-            "num_devices": TEST_TP_SHARD,
-            "quant": "bf16",
-            "prompt_tokens": TEST_PROMPT_TOKENS,
-            "output_tokens": TEST_OUTPUT_TOKENS,
-            "concurrency": 1,
-        },
+        GEN5_DT_SKU,
+        layers=TEST_LAYER_COUNT,
+        tp=TEST_TP_SHARD,
+        dp=1,
+        ep=1,
+        pp=1,
+        num_devices=TEST_TP_SHARD,
+        quant="bf16",
+        prompt_tokens=TEST_PROMPT_TOKENS,
+        output_tokens=TEST_OUTPUT_TOKENS,
+        concurrency=1,
+        enrich=True,
+        include_modeling=include_modeling,
+        search_modeling=search_modeling,
+        include_dual_track_bounds=include_dual_track_bounds,
     )
-    req = StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=TEST_PROMPT_TOKENS)
-    return case, req
 
 
 def _summary_rows_by_label(ws: Worksheet) -> dict[str, tuple[int, Any, Any]]:
@@ -204,32 +212,34 @@ def _assert_dual_track_matches_summary(
         assert sum(projected["attribution_totals_ns"].values()) == expected.gap_witness_fused_ns
 
 
-def _project_evaluation(*args, **kwargs):
-    return project_bundle(finalize_evaluation(*args, **kwargs))
-
-
 def test_modeling_reuses_calibrated_origin() -> None:
-    case, req = _compose_compact_case({
-        "backend": "ascend", "sku": GEN5_DT_SKU,
-        "device": {"observed_aicore_freq_mhz": TEST_OBSERVED_CLOCK_MHZ},
-    })
+    res = _evaluate_compact_step(include_modeling=True)
+    evaluated = res.evaluated_origin
     primitive_table = load_primitives(GEN5_DT_SKU)
-    step = api.evaluate_step(case, req, primitive_table=primitive_table)
-    assert isinstance(step, OriginStepEvaluation)
-    evaluated = step.evaluated_origin
     hardware = evaluated.hardware_env
-    clock = hardware.observed_clock.value
-    assert isinstance(clock, ObservedClockSpec)
-    assert clock.observed_clock_mhz == TEST_OBSERVED_CLOCK_MHZ
     overlay = hardware.rate_overlay.value
     assert isinstance(overlay, CalibratedRateOverlay)
     assert overlay.compute_peaks
 
-    expected = api.evaluate_modeling(case, req, primitive_table=primitive_table)
+    clock_hw = resolve_hardware_env(
+        replace(
+            res.case.machine,
+            dies=tuple(
+                replace(d, observed_aicore_freq_mhz=Slot.of(TEST_OBSERVED_CLOCK_MHZ))
+                for d in res.case.machine.dies
+            ),
+        )
+    )
+    assert clock_hw.observed_clock.present
+    assert isinstance(clock_hw.observed_clock.value, ObservedClockSpec)
+    assert clock_hw.observed_clock.value.observed_clock_mhz == TEST_OBSERVED_CLOCK_MHZ
+
+    expected = res.modeling_report.value
     assert expected.t_sim_ns == evaluated.summary.step_span_ns
     assert expected.physical_plan_sha256 == evaluated.physical_plan_sha256
     assert expected.primitive_table_sha256 == primitive_table.envelope_sha256
     assert 0 < expected.bounds.l_hw_global_ns <= expected.bounds.l_arch_practical_ns <= expected.t_sim_ns
+
     faster_overlay = replace(
         overlay,
         hbm_read_bytes_per_s=Slot.of(overlay.hbm_read_bytes_per_s.value * TEST_HBM_RATE_MULTIPLIER),
@@ -237,25 +247,26 @@ def test_modeling_reuses_calibrated_origin() -> None:
         hbm_rw_alpha=Slot.of(0.0),
     )
     faster_hardware = replace(hardware, rate_overlay=Slot.of(faster_overlay))
-    faster_step = replace(step, evaluated_origin=replace(evaluated, hardware_env=faster_hardware))
-    with pytest.raises(ModelingError, match="origin_evaluation_plan_mismatch"):
-        reporting.evaluate_origin(case, step_eval=faster_step, primitive_table=primitive_table)
+    faster_receipt = replace(evaluated, hardware_env=faster_hardware)
+    assert faster_receipt.receipt_sha256 != evaluated.receipt_sha256
+    with pytest.raises(TamperedSurfaceProjectionError):
+        validate_export_bundle(replace(res.bundle, evaluated_origins=(faster_receipt,)))
 
 
 def test_dual_track_propagation_across_bundle_brief_digest_and_summary(tmp_path: Path) -> None:
     """Carry a sealed bounds summary through the read-only surfaces."""
-    case, req = _compose_compact_case()
-    bundle_plain = reporting.build_export_bundle(reporting.evaluate_origin(case, request=req))
-    origin = reporting.evaluate_origin(case, request=req, include_dual_track_bounds=True)
-    bundle_via_report = reporting.build_export_bundle(origin)
-    model = origin.bundle.modeling_report.value
+    plain = _evaluate_compact_step()
+    bundle_plain = plain.bundle
+    with_dt = _evaluate_compact_step(search_modeling=True, include_dual_track_bounds=True)
+    bundle_via_report = with_dt.bundle
+    model = bundle_via_report.modeling_report.value
     assert model.origin_receipt_sha256 == bundle_via_report.origin_receipt_sha256
     assert model.physical_plan_sha256 == bundle_via_report.graph_id
     for key in ("physical_plan_sha256", "origin_receipt_sha256"):
         foreign = replace(model, **{key: "0" * 64})
         with pytest.raises(ModelingError, match="modeling_.*_mismatch"):
             build_agent_brief(replace(bundle_via_report, modeling_report=Slot.of(foreign)))
-    expected = origin.bundle.dual_track_bounds.value
+    expected = bundle_via_report.dual_track_bounds.value
     assert isinstance(expected, DualTrackBoundSummary)
     assert not bundle_plain.modeling_report.present
     assert not bundle_plain.dual_track_bounds.present
@@ -313,8 +324,12 @@ def test_dual_track_propagation_across_bundle_brief_digest_and_summary(tmp_path:
 
     xlsx_path = tmp_path / "dual_track_summary.xlsx"
     brief_path = tmp_path / "agent_brief.json"
-    summary_receipt = export_comparison_xlsx(
+    xlsx_proj = prepare_comparison_xlsx(
         bundle_via_report,
+        artifact_names={"comparison_xlsx": xlsx_path.name, "agent_brief_json": brief_path.name},
+    )
+    summary_receipt = export_comparison_xlsx(
+        xlsx_proj,
         xlsx_path,
         agent_brief_path=brief_path,
     )
@@ -365,10 +380,8 @@ def test_signed_obs_gap_allowlist_and_compaction_preserve_invariants(tmp_path: P
     assert cleaned == projected
     assert "audit" not in cleaned and "feature_track" not in cleaned
 
-    case, req = _compose_compact_case()
-    step_eval = api.evaluate_step(case, req)
-
-    bundle = _project_evaluation(case, request=req, step_eval=step_eval, dual_track_bounds=dt)
+    res = _evaluate_compact_step()
+    bundle = replace(res.bundle, dual_track_bounds=Slot.of(dt))
     assert bundle.dual_track_bounds.value == dt
 
     # Stress-test compaction with an oversized mapping carrying full verbose attributions.
@@ -444,8 +457,7 @@ OBS_EXPECTED_NEG_GAP_NS = OBS_EXPLICIT_STEP_WALL_NS - OBS_SIM_WALL_NS
 
 def test_observations_kernel_duration_sum_never_fabricates_t_obs_ns(tmp_path: Path) -> None:
     """Overlapped-stream or unmatched kernel rows MUST NOT manufacture ``t_obs_ns`` or flip Gap 4's sign."""
-    case, req = _compose_compact_case()
-    step_eval = api.evaluate_step(case, req)
+    res = _evaluate_compact_step()
     conserved_attr = (
         EngineeringAttributionRecord(
             region_id="r_obs_check",
@@ -478,38 +490,63 @@ def test_observations_kernel_duration_sum_never_fabricates_t_obs_ns(tmp_path: Pa
         encoding="utf-8",
     )
 
+    runtime = require_reconciliation_runtime()
     for obs_csv in (overlap_csv, unmatched_csv):
-        bundle_direct = _project_evaluation(
-            case,
-            request=req,
-            step_eval=step_eval,
-            dual_track_bounds=dt_unobserved,
-            observations_path=obs_csv,
+        capture = reporting.read_export_observation(obs_csv)
+        source_rows = runtime.read_kernel_details(capture.path)
+        unmatched = tuple(
+            KernelObservationRow(
+                index=idx,
+                name=row.name,
+                op_type=row.kernel_type,
+                core=row.core_type,
+                start_us=row.start_ns / 1000.0,
+                duration_us=row.duration_us,
+                stream_id=str(row.stream_id),
+                task_id=str(row.task_id),
+            )
+            for idx, row in enumerate(source_rows)
+        )
+        recon = ReconciliationSummary(
+            obs_csv.name,
+            len(res.bundle.operators),
+            0,
+            len(unmatched),
+            0,
+            unmatched,
+            0.0,
+            0.0,
+            sum(row.duration_us for row in unmatched),
+            Metric.unobserved(),
+            Metric.unobserved(),
+            0,
+            Metric.unobserved(),
+        )
+        resolved = reporting.resolve_dual_track_bounds(dual_track_bounds=dt_unobserved)
+        assert resolved is not None
+        bundle_direct = reporting.bind_export_observation(
+            replace(
+                res.bundle,
+                reconciliation=Slot.of(recon),
+                dual_track_bounds=Slot.of(resolved),
+            ),
+            capture,
         )
         assert bundle_direct.reconciliation.present
         assert bundle_direct.dual_track_bounds.present
         assert bundle_direct.dual_track_bounds.value.t_obs_ns.status == "unobserved"
         assert bundle_direct.dual_track_bounds.value.gap_sim_vs_obs_ns.status == "unobserved"
+        payload = reporting.build_dual_track_bounds_payload(resolved)
+        assert payload is not None
+        assert payload["t_obs_ns"] is None
+        assert payload["gap_sim_vs_obs_ns"] is None
 
-        bundle_reported = reporting.build_export_bundle(
-            case,
-            request=req,
-            step_eval=step_eval,
-            dual_track_bounds=dt_unobserved,
-            observations_path=obs_csv,
-        )
-        reported = bundle_reported.dual_track_bounds.value
-        assert reported.t_obs_ns.status == "unobserved"
-        assert reported.gap_sim_vs_obs_ns.status == "unobserved"
-
-    bundle_explicit = reporting.build_export_bundle(
-        case,
-        request=req,
-        step_eval=step_eval,
+    explicit_dt = reporting.resolve_dual_track_bounds(
         dual_track_bounds=dt_unobserved,
-        observations_path=overlap_csv,
         t_obs_ns=OBS_EXPLICIT_STEP_WALL_NS,
     )
+    assert explicit_dt is not None
+    bundle_explicit = replace(res.bundle, dual_track_bounds=Slot.of(explicit_dt))
     explicit = bundle_explicit.dual_track_bounds.value
     assert explicit.t_obs_ns.status == explicit.gap_sim_vs_obs_ns.status == "present"
     assert explicit.t_obs_ns.value == OBS_EXPLICIT_STEP_WALL_NS
@@ -725,25 +762,27 @@ def test_export_catalog_and_matrix_projection_consume_pure_ssa_and_physical_kern
     """Verify ``kernel_catalog`` & ``matrix_projection`` accept pure ``LogicalOpNode`` / ``PhysicalKernelOp``."""
     from mindie_agent.sim.export import kernel_catalog as kc
     from mindie_agent.sim.export import matrix_projection as mp
-    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
     from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MatrixKernelSpec
     from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-    from mindie_agent.sim.public.sdk import compose_case
-    from mindie_agent.sim.schema.step import StepRequest
 
-    case = compose_case("qwen3-30b-a3b", GEN5_DT_SKU, options={
-        "admission_mode": SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
-        "layers": 1, "dp": 1, "tp": 2, "ep": 2, "num_devices": 2, "quant": "fp8",
-    })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest(
-        "decode", tokens=1, context=128, sequences=2, scope="model",
-        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
-    ))
-    compiled = spine.compile_invocation(inv.program, inv)
-    logical_nodes = inv.logical_graph.nodes_by_rank[0][1]
-    rank0_kernels = dict(compiled.physical_plan.kernels_by_rank)[0]
+    res = evaluate_clean_step(
+        "qwen3-30b-a3b",
+        GEN5_DT_SKU,
+        layers=1,
+        dp=1,
+        tp=2,
+        ep=2,
+        num_devices=2,
+        quant="fp8",
+        prompt_tokens=128,
+        output_tokens=16,
+        concurrency=2,
+        enrich=False,
+    )
+    case = res.case
+    logical_nodes = res.compiled.verified_program.graph.nodes_by_rank[0][1]
+    rank0_kernels = dict(res.physical_plan.kernels_by_rank)[0]
 
     matrix_kernel: PhysicalKernelOp = next(k for k in rank0_kernels if isinstance(k.spec, MatrixKernelSpec))
     attn_kernel: PhysicalKernelOp = next(k for k in rank0_kernels if isinstance(k.spec, AttentionKernelSpec))

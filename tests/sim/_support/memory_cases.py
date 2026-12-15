@@ -32,8 +32,8 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory, MemoryPolicy
-from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
 
 from _support import axes

@@ -151,7 +151,7 @@ from mindie_agent.sim.ir.subgraph_conservation import (
     SubgraphConservationReceipt,
     verify_declared_work_and_scale_conservation,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, scalar_present
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Metric, Slot, scalar_present
 from mindie_agent.sim.prediction import fusion_regions as fr
 from mindie_agent.sim.prediction.capacity.ledger import (
     ScheduledLeafMemory,
@@ -234,9 +234,10 @@ from mindie_agent.sim.schema.device_input import (
 )
 from mindie_agent.sim.schema.export_format import EXPOSED_BUCKET_MAP
 from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.hardware_links import CollectiveBandSpec
 from mindie_agent.sim.schema.json_wire import decode_json_object
 from mindie_agent.sim.schema.overrides import Override
-from mindie_agent.sim.schema.stack import validate_admission_commitment
+from mindie_agent.sim.schema.stack_contracts import validate_admission_commitment
 from mindie_agent.sim.schema.workload import PrefixIdentity, RecoverSsmBoundary, RequestView
 
 if TYPE_CHECKING:
@@ -294,7 +295,7 @@ class PeriodicLeafLowering:
         self._owners = {implementation: descriptor.family_name for descriptor in registry.descriptors()
                         for implementation in descriptor.owned_implementation_ids}
         self._entries: dict[tuple[tuple[int, int, int], int], tuple[Slot[HcclCommGroup], LoweredLeafProgram]] = {}
-        self._local_templates: dict[tuple[str, int, tuple[int, ...]], LoweredLeafProgram] = {}
+        self._local_templates: dict[tuple[str, int], LoweredLeafProgram] = {}
         self._ports: dict[int, tuple[tuple[TensorPortContract, ...], tuple[TensorPortContract, ...]]] = {}
         self._geometries: dict[_LeafGeometryKey, int] = {}
         self._geometry_ids: dict[_LeafGeometryKey, tuple[int, _LeafGeometryKey]] = {}
@@ -333,7 +334,10 @@ class PeriodicLeafLowering:
         family = self._owners.get(physical.abi_binding.implementation_id, physical.family)
         spec = physical.spec
         local = not physical.hccl_group.present and (
-            family in {"matrix", "grouped_moe", "attention", "moe_routing", "vector"}
+            family in {
+                "matrix", "mx_quant_matrix", "grouped_moe",
+                "attention", "mla", "moe_routing", "vector", "rotary",
+            }
             or (family == "sparse_indexer" and spec.kind == "cache_commit"
                 and spec.state_plane == "gqa_kv" and not spec.transfer.present
                 and spec.variant not in {"sparse_kv_offload", "pd_kv_handoff_cast"})
@@ -343,18 +347,20 @@ class PeriodicLeafLowering:
                                             "moe_allgather_dispatch", "moe_reducescatter_combine"})
         # Allreduce consumes its sealed spec and communicator. The same rank
         # and stream can share the stage program across layers.
-        allreduce = family == "collectives" and spec.kind == "collective" and spec.collective == "allreduce"
+        allreduce = (
+            family == "collectives"
+            and spec.kind == "collective"
+            and spec.collective in {"allreduce", "allgather", "reduce_scatter"}
+        )
         if not (local or exchange or allreduce):
             return _bind_fabric(hw, physical, self._lower(physical, hw), resources)
         replica, stage, die, op_id = physical.occurrence_key
         key = (replica, stage, die), self._geometry(physical, exchange=exchange)
         template_key = None
-        if share_local and local and replica == die and stage == 0:
+        if share_local and local and stage == 0:
             # Local builders put the die only in their HBM addresses. The
             # shadow's service template is used only for proof and projection.
-            objects = (physical.abi_binding, spec, physical.input_ports, physical.output_ports,
-                       physical.capture_eligibility.value if physical.capture_eligibility.present else None, physical.stream_overlap.value if physical.stream_overlap.present else None)
-            template_key = op_id, key[1], tuple(map(id, objects))
+            template_key = op_id, key[1]
             if (template := self._local_templates.get(template_key)) is not None:
                 return physical, template
         if (binding := self._entries.get(key)) is None:
@@ -362,7 +368,7 @@ class PeriodicLeafLowering:
             binding = self._entries[key] = physical.hccl_group, leaf
         group, entry = binding
         source = entry.source
-        if (template_key is not None and not group.present and not entry._resource_lowering.present
+        if (template_key is not None and not group.present
                 and not source.branches and not source.native_peer.present
                 and not source.stream_overlap.signal_events and not source.stream_overlap.wait_events):
             self._local_templates[template_key] = entry
@@ -709,11 +715,113 @@ def _iter_rank_logical_nodes(executable: _RankSource) -> Iterator[tuple[int, tup
         yield replica, tuple(nodes)
 
 
+_IntraLinkSignature: TypeAlias = tuple[
+    tuple[int, ...], str, float, float, str, int, int, int, int,
+    float, float, float, float, tuple[tuple[int, float], ...],
+    str, str, tuple[CollectiveBandSpec, ...], str, str, str, float,
+    tuple[CollectiveBandSpec, ...],
+]
+
+
+def _symmetric_tp_replica_map(topology: Topology) -> dict[tuple[int, int], int]:
+    """Map single-node DP replicas with isomorphic intra-replica sub-topologies to a template replica."""
+    parallel = topology.parallel
+    dp = max(1, int(parallel.external_dp) * int(parallel.dp))
+    pp = max(1, int(parallel.pp))
+    if dp <= 1 or not topology.machine.dies:
+        return {}
+    ranks_by_coord: dict[tuple[int, int], tuple[int, ...]] = {}
+    rank_owner: dict[int, tuple[int, int, int]] = {}
+    for replica in range(dp):
+        for stage in range(pp):
+            ranks = topology.ranks(replica, stage)
+            if len(ranks) <= 1:
+                continue
+            nodes = {topology._node_of(r) for r in ranks}
+            if len(nodes) != 1:
+                continue
+            ranks_by_coord[replica, stage] = ranks
+            for pos, r in enumerate(ranks):
+                rank_owner[r] = (replica, stage, pos)
+    if not ranks_by_coord:
+        return {}
+    intra_links: dict[tuple[int, int], list[_IntraLinkSignature]] = defaultdict(list)
+    for link in topology.links.values():
+        if not link.members:
+            continue
+        first_owner = rank_owner.get(link.members[0])
+        if first_owner is None:
+            continue
+        coord = (first_owner[0], first_owner[1])
+        positions: list[int] = []
+        same_coord = True
+        for member in link.members:
+            owner = rank_owner.get(member)
+            if owner is None or owner[0] != coord[0] or owner[1] != coord[1]:
+                same_coord = False
+                break
+            positions.append(owner[2])
+        if not same_coord:
+            continue
+        link_scope = topology._link_scope.get(link.name)
+        channel_rail = topology._channel_rail.get(link.channel)
+        channel_startup = topology._channel_startup_ms.get(link.channel)
+        channel_bands = topology._channel_bands.get(link.channel)
+        intra_links[coord].append((
+            tuple(sorted(positions)),
+            link.channel,
+            link.capacity_bytes_per_ms,
+            link.latency_us,
+            link.semantics,
+            link.transaction_bytes.value_or(-1),
+            link.alignment_bytes,
+            link.protocol_overhead_bytes,
+            link.switch_hops,
+            link.switch_hop_latency_us.value_or(-1.0),
+            link.switch_capacity_bytes_per_ms.value_or(-1.0),
+            link.bw_utilization,
+            link.peak_capacity_bytes_per_ms.value_or(-1.0),
+            tuple(sorted((rank_owner[m][2], rate) for m, rate in link.endpoint_rates if m in rank_owner)),
+            link.scope.value_or(""),
+            str(link.rail_id),
+            link.protocol_bands,
+            link.protocol,
+            link_scope if link_scope is not None else "",
+            str(channel_rail) if channel_rail is not None else "",
+            channel_startup if channel_startup is not None else 0.0,
+            channel_bands if channel_bands is not None else (),
+        ))
+    template_by_sig: dict[Hashable, int] = {}
+    canonical: dict[tuple[int, int], int] = {}
+    dies = topology.machine.dies
+    for coord, ranks in ranks_by_coord.items():
+        replica, stage = coord
+        base_pkg = topology._package_key(ranks[0])[1]
+        die_sig = tuple(
+            (
+                topology._package_key(r)[1] - base_pkg,
+                dies[topology._rank_device[r]].memory_bytes,
+                dies[topology._rank_device[r]].rates,
+                dies[topology._rank_device[r]].launch_us,
+            )
+            for r in ranks
+        )
+        coord_links = intra_links.get(coord)
+        link_sig = tuple(sorted(coord_links if coord_links is not None else (), key=repr))
+        sig: Hashable = (stage, len(ranks), die_sig, link_sig, topology._matches_p18_scope(ranks))
+        canonical[coord] = template_by_sig.setdefault(sig, replica)
+    return canonical
+
+
 def _directed_cuts(
     topology: Slot[Topology], executable: _RankSource, typed: Collection[ReplayKey],
 ) -> dict[ReplayKey, float]:
     cuts: dict[ReplayKey, float] = {}
     memo: Slot[TransportShapeMemo[Slot[float]]] = EMPTY_SLOT
+    tp_canonical: dict[tuple[int, int], int] = (
+        _symmetric_tp_replica_map(topology.value) if topology.present else {}
+    )
+    ep_canonical: dict[tuple[int, tuple[tuple[int, ...], ...]], int] = {}
     for replica, nodes in _iter_rank_logical_nodes(executable):
         for node in nodes:
             key = replica, node.op_id
@@ -722,7 +830,38 @@ def _directed_cuts(
             if not memo.present:
                 service = DirectedTransportService(topology)
                 memo = Slot.of(TransportShapeMemo(partial(_directed_cut_us, service)))
-            result, _ = memo.value.resolve(node, replica)
+            coord = replica
+            lookup_node = node
+            if topology.present and not node.execution.moe.megamoe_geometry.present:
+                axis_name = node.sharding.group_axis.value.value if node.sharding.group_axis.present else ""
+                src_stage = node.sharding.source_stage.value_or(node.stage)
+                if (
+                    tp_canonical
+                    and (node.semantic_kind == "tp_allreduce" or axis_name == "tp")
+                    and (mapped := tp_canonical.get((replica, src_stage))) is not None
+                ):
+                    ranks = topology.value.ranks(replica, src_stage)
+                    if (
+                        (not node.sharding.group_ranks or node.sharding.group_ranks == ranks)
+                        and (
+                            not node.sharding.comm_group_size.present
+                            or node.sharding.comm_group_size.value <= len(ranks)
+                        )
+                    ):
+                        coord = mapped
+                        if mapped != replica and node.sharding.group_ranks:
+                            lookup_node = replace(
+                                node,
+                                sharding=replace(
+                                    node.sharding,
+                                    group_ranks=topology.value.ranks(mapped, src_stage),
+                                ),
+                            )
+                elif axis_name == "ep" and not node.sharding.group_ranks:
+                    ep_groups = topology.value.groups("ep", replica, src_stage)
+                    if ep_groups:
+                        coord = ep_canonical.setdefault((src_stage, ep_groups), replica)
+            result, _ = memo.value.resolve(lookup_node, coord)
             if result.present:
                 cuts[key] = result.value
     return cuts
@@ -2253,6 +2392,7 @@ class _SubmittedIteration:
     forward_ends: Mapping[ReplayKey, Event]
     dispatch_intervals: Sequence[DispatchInterval]
     subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
+    replay_replicas: Mapping[int, int] = field(default_factory=dict)
 
 
 def _normalized_replica_ports(ports: tuple[TensorPortContract, ...], die: int) -> tuple[TensorPortContract, ...]:
@@ -2264,7 +2404,7 @@ def _normalized_replica_ports(ports: tuple[TensorPortContract, ...], die: int) -
     )
 
 
-_HCCL_WIRE_DELIVERIES = frozenset({"hccl_tx_bytes", "hccl_rx_bytes"})
+_HCCL_WIRE_DELIVERIES = frozenset({"hccl_tx_bytes", "hccl_rx_bytes", "hccl_reduce_elements"})
 
 
 def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowered: Mapping[ReplayKey, LoweredLeafProgram], declarations: Mapping[ReplayKey, PhysicalCaptureDeclaration], cuts: Mapping[ReplayKey, float], fabric_resources: Mapping[str, Resource]) -> dict[int, int]:
@@ -2275,6 +2415,12 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
     port_owners: dict[str, int] = {}
     port_views: dict[int, dict[str, _PortSignature]] = defaultdict(dict)
     active_ranks = {kernel.occurrence_key[2] for kernel in by_key.values()}
+    die_to_replica: dict[int, int] = {}
+    replica_to_die: dict[int, int] = {}
+    for op in by_key.values():
+        replica, stage, die, _ = op.occurrence_key
+        if stage or die_to_replica.setdefault(die, replica) != replica or replica_to_die.setdefault(replica, die) != die:
+            return {}
     local_stages: dict[int, tuple[Hashable, ...]] = {}
     checked_stages = set()
     for key, op in by_key.items():
@@ -2293,11 +2439,12 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
         source = leaf.source
         service_die = source.occurrence_key[2]
         overlap = source.stream_overlap
-        if (stage or replica != die or source.native_peer.present or source.branches
+        if (stage or source.native_peer.present or source.branches
                 or overlap.signal_events or overlap.wait_events or op.capture_mode == "aclgraph_piecewise"):
             return {}
         if service_die != die:
-            owner = lowered.get((service_die, op_id))
+            service_replica = die_to_replica.get(service_die)
+            owner = lowered.get((service_replica, op_id)) if service_replica is not None else None
             if owner is None or source is not owner.source:
                 return {}
 
@@ -2308,7 +2455,7 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
             if stage_key in checked_stages:
                 continue
             unreplayable_deliveries = bool(stage_spec.deliveries) and not (
-                source.family == "moe_transport"
+                source.family in {"moe_transport", "collectives"}
                 and all(delivery.counter_id in _HCCL_WIRE_DELIVERIES for delivery in stage_spec.deliveries)
             )
             if (unreplayable_deliveries or any(access.die != service_die for access in stage_spec.hbm_accesses)
@@ -2341,11 +2488,12 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
                     extended.append(term)
                     continue
                 extended.append((term.pipe, term.amount, term.unit, ports[term.fabric.value.port.engine_resource_name]))
-            caps = tuple(
-                (port_sig if (port_sig := ports.get(cap.pipe_name)) is not None else cap.pipe_name,
-                 cap.max_rate, cap.rate_scope)
+            caps = tuple(sorted(
+                ((0, port_sig, cap.max_rate, cap.rate_scope)
+                 if (port_sig := ports.get(cap.pipe_name)) is not None
+                 else (1, cap.pipe_name, cap.max_rate, cap.rate_scope))
                 for cap in stage.caps
-            )
+            ))
             work = replace(stage.work, extended=()) if extended else stage.work
             accesses = tuple(replace(access, die=0) for access in stage.hbm_accesses)
             normalized = (replace(stage, work=work, caps=(), hbm_accesses=()), tuple(extended), caps, accesses)
@@ -2534,7 +2682,7 @@ def submit_iteration_plan(
     fabric_resources: dict[str, Resource] = {}
     share_local = (reuse_replay and owns_engine and not external_events and not predecessor_events and not die_map.present
                    and replay_context.present and replay_context.value.parallel.ep > 1
-                   and replay_context.value.parallel.tp == replay_context.value.parallel.pcp == 1)
+                   and replay_context.value.parallel.pcp == 1 and replay_context.value.parallel.pp == 1)
     def bind(
         op: PhysicalKernelOp, hardware: ResolvedHardwareEnv, resources: dict[str, Resource],
     ) -> tuple[PhysicalKernelOp, LoweredLeafProgram]:
@@ -2824,9 +2972,11 @@ def submit_iteration_plan(
             )
             lowered[key] = replace(lower_leaf_program(source, hw), dispatch_ms=leaf.dispatch_ms)
     completion = {key: clock.future(f"{name}:complete") for key, name in names.items()}
+    replay_replicas: dict[int, int] = {}
     if replay_dies:
+        replay_replicas = {die: key[0] for key, die in ranks.items()}
         for key, die in ranks.items():
-            completion[key] = completion[replay_dies[die], key[1]]
+            completion[key] = completion[replay_replicas[replay_dies[die]], key[1]]
     envelope = hw.dispatch_envelope.value if hw.dispatch_envelope.present else None
     cold_read_ms = _cold_read_floor(hw, primitive_table)
     # Multi-layer serial prefill shares the timing probe's residency and
@@ -3232,7 +3382,8 @@ def submit_iteration_plan(
                                                 graph_replays=len(graph_launches) * max(1, len(replay_dies)),
                                                 updates=sum(map(len, updates_by_graph.values()))), replay_dies,
                                tuple(result_ready), traffic, native_status, dram_by_occurrence,
-                               start_ns, forward_ends, dispatch_intervals, conservation)
+                               start_ns, forward_ends, dispatch_intervals, conservation,
+                               MappingProxyType(replay_replicas))
 
 
 def _sync_edges(submitted: _SubmittedIteration, segments: Mapping[OccurrenceKey, CaptureSegmentKey]) -> tuple[StepStreamSyncEdge, ...]:
@@ -3312,6 +3463,12 @@ class _StepObserver(Protocol):
     def __call__(self, engine: Engine, table: PrimitiveTable, /) -> None: ...
 
 
+class _AccelStatusObserver(Protocol):
+    """Receive the Engine acceleration telemetry snapshot after replay advances."""
+
+    def __call__(self, status: JsonObject, /) -> None: ...
+
+
 def build_typed_replay(
     plan: PhysicalKernelPlan, kernels: tuple[PhysicalKernelOp, ...],
     lower: _LowerLeaf | PeriodicLeafLowering, *,
@@ -3319,6 +3476,7 @@ def build_typed_replay(
     primitive_table: Slot[PrimitiveTable] = EMPTY_SLOT,
     external_events: Mapping[str, float | Event] = MappingProxyType({}), reuse_replay: bool = False,
     step_observer: Slot[_StepObserver] = EMPTY_SLOT,
+    accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
 ) -> _Replay:
     """[Cohesive-Pipeline] Replay scheduled occurrences and collect their timing and resource receipts."""
     if not kernels:
@@ -3330,6 +3488,8 @@ def build_typed_replay(
                                       runner_step=None, record_execution=step_observer.present)
     engine = submitted.engine
     engine.advance()
+    if accel_observer.present:
+        accel_observer.value(engine.accel_status())
     if unresolved := tuple(key for key, event in submitted.completion.items() if event.time is None):
         raise ModelingError(f"physical_plan_completion_unresolved:{unresolved}")
     segments = dict(plan.capture_segments)
@@ -3346,7 +3506,7 @@ def build_typed_replay(
     cube_times: CubeTimes = {}
     for key, op in submitted.occurrences.items():
         die = op.occurrence_key[2]
-        template_key = (submitted.replay_dies.get(die, key[0]), key[1])
+        template_key = (submitted.replay_replicas[submitted.replay_dies[die]], key[1]) if submitted.replay_dies else key
         ready, done, source = submitted.events[template_key]
         start, end = event_time(ready), event_time(done)
         segment = segments.get(op.occurrence_key) if op.capture_mode != "eager" else None
@@ -3371,10 +3531,33 @@ def build_typed_replay(
             source = settled_sources[template_key]
             original = submitted.leaves[key].source
             template_op = submitted.occurrences[template_key]
-            if (original is submitted.leaves[template_key].source and op.spec is template_op.spec
-                    and op.input_ports is template_op.input_ports and op.hccl_group == template_op.hccl_group
-                    and op.family == template_op.family and op.abi_binding is template_op.abi_binding
-                    and key not in submitted.cuts):
+            template_src = submitted.leaves[template_key].source
+            same_source = original is template_src or (
+                original.total_work == template_src.total_work
+                and original.useful_flops == template_src.useful_flops
+                and original.hbm_bus_policy == template_src.hbm_bus_policy
+                and original.family == template_src.family
+                and original.core_type == template_src.core_type
+                and original.floor == template_src.floor
+                and original.lineage.capture == template_src.lineage.capture
+                and original.lineage.aclnn_symbol == template_src.lineage.aclnn_symbol
+                and original.lineage.implementation_id == template_src.lineage.implementation_id
+                and original.lineage.core_type == template_src.lineage.core_type
+                and original.lineage.theoretical_bound == template_src.lineage.theoretical_bound
+            )
+            same_hccl = (
+                op.hccl_group == template_op.hccl_group
+                or (
+                    op.hccl_group.present
+                    and template_op.hccl_group.present
+                    and op.hccl_group.value.fabric_tier == template_op.hccl_group.value.fabric_tier
+                    and len(op.hccl_group.value.ranks) == len(template_op.hccl_group.value.ranks)
+                    and op.hccl_group.value.effective_rank_peak_gbps == template_op.hccl_group.value.effective_rank_peak_gbps
+                )
+            )
+            if (same_source and op.spec == template_op.spec and same_hccl
+                    and op.family == template_op.family and op.abi_binding == template_op.abi_binding
+                    and submitted.cuts.get(key) == submitted.cuts.get(template_key)):
                 # The shared local leaf has the same physical work, live L2
                 # service and timestamps. Rebind only occurrence evidence.
                 prior, work = rooflines[template_key]
@@ -3476,6 +3659,15 @@ def build_typed_replay(
         max(_ns(event_time(done)) for done in submitted.forward_ends.values()),
         step_span_ns, submitted.dispatch_intervals,
     )
+    if submitted.replay_dies:
+        die_mult = len(submitted.replay_dies)
+        obs_wall = replace(
+            obs_wall,
+            host_dispatch_work_ns=obs_wall.host_dispatch_work_ns * die_mult,
+            stars_issue_service_ns=obs_wall.stars_issue_service_ns * die_mult,
+            stream_sync_service_ns=obs_wall.stream_sync_service_ns * die_mult,
+            d2h_barrier_service_ns=obs_wall.d2h_barrier_service_ns * die_mult,
+        )
     serviced: Mapping[str, float] = engine.serviced
     floors = dict(zip(submitted.occurrences, (receipt.l_star_us for receipt in receipts), strict=True))
     exposure, buckets = _exposed_buckets(
@@ -3603,6 +3795,7 @@ def _evaluate_admitted_plan(
     registry: LeafFamilyRegistry, lower: _LowerLeaf | PeriodicLeafLowering,
     primitive_table: Slot[PrimitiveTable], reuse_replay: bool,
     step_observer: Slot[_StepObserver] = EMPTY_SLOT,
+    accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
 ) -> EvaluatedOriginReceipt:
     kernels = tuple(kernel for _, planned in plan.kernels_by_rank for kernel in planned)
     context = plan.replay_context.value
@@ -3618,7 +3811,8 @@ def _evaluate_admitted_plan(
         registry.lookup(leaf_occurrence(kernel, registry))
         admitted.add(key)
     replay = build_typed_replay(plan, kernels, lower, primitive_table=primitive_table,
-                                reuse_replay=reuse_replay, step_observer=step_observer)
+                                reuse_replay=reuse_replay, step_observer=step_observer,
+                                accel_observer=accel_observer)
     duration = replay.duration_us
     prefill = sum(view.logical_q_len for requests in requests_by_replica.values()
                   for view in requests if view.phase == "prefill" and not view.padding)
@@ -3947,12 +4141,13 @@ def replay_primitive_table(plan: PhysicalKernelPlan) -> Slot[PrimitiveTable]:
 
 def evaluate_physical_plan(
     plan: PhysicalKernelPlan, *, scope: ReceiptScope | None = None, reuse_replay: bool = False,
+    accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
 ) -> EvaluatedOriginReceipt:
     """Replay a byte-sealed plan under INV-CASE-FREE-REPLAY."""
     _validate_plan_admission(plan)
     if not plan.replay_context.present:
         raise ModelingError("physical_plan_replay_context_required")
-    return _evaluate_physical_plan(plan, scope=scope, reuse_replay=reuse_replay)
+    return _evaluate_physical_plan(plan, scope=scope, reuse_replay=reuse_replay, accel_observer=accel_observer)
 
 
 def evaluate_recorded_plan(
@@ -3988,6 +4183,7 @@ def evaluate_recorded_plan(
 def _evaluate_physical_plan(
     plan: PhysicalKernelPlan, *, scope: ReceiptScope | None, reuse_replay: bool,
     step_observer: Slot[_StepObserver] = EMPTY_SLOT,
+    accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
 ) -> EvaluatedOriginReceipt:
     check_active_deadline()
     registry, lower = _plan_lowering(plan)
@@ -3995,7 +4191,7 @@ def _evaluate_physical_plan(
         plan, scope if scope is not None else plan.execution_envelope.value.replay_scope.step_scope,
         registry=registry, lower=lower, primitive_table=replay_primitive_table(plan),
         reuse_replay=reuse_replay and not (plan.sealed_leaf_programs or plan.sealed_region_programs),
-        step_observer=step_observer,
+        step_observer=step_observer, accel_observer=accel_observer,
     )
 
 
@@ -4205,8 +4401,7 @@ def settled_port_dram(
         totals: defaultdict[tuple[OccurrenceKey, Literal["read", "write"], str], float] = defaultdict(float)
         for key, op in submitted.occurrences.items():
             die = op.occurrence_key[2]
-            replay_die = submitted.replay_dies[die] if die in submitted.replay_dies else key[0]
-            template_key = (replay_die, key[1])
+            template_key = (submitted.replay_replicas[submitted.replay_dies[die]], key[1]) if submitted.replay_dies else key
             source = submitted.events[template_key][2]
             stats = submitted.traffic.get(template_key)
             access_stats = stats.accesses if stats is not None else None

@@ -99,7 +99,7 @@ def _make_synthetic_wheel(
     requires_dist: tuple[str, ...] = ("PyYAML>=6.0,<7", "packaging>=24.0"),
     extra_files: dict[str, bytes] | None = None,
     compress_type: int = zipfile.ZIP_DEFLATED,
-    bootstrap: str = "builtin = mindie_agent.sim.stacks.registry:register_stack_hooks",
+    bootstrap: str = "builtin = mindie_agent.sim.resolve.runtime_bridge:register_stack_hooks",
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     whl_path = dest_dir / f"mindie_agent-{version}-py3-none-any.whl"
@@ -1164,7 +1164,7 @@ def test_r7_wheel_smoke_rejects_corrupt_stdout_wheel(tmp_path: Path) -> None:
 
 
 @pytest.mark.tier0
-@pytest.mark.parametrize("bootstrap", ["", "builtin = mindie_agent.sim.stacks.registry:wrong_hook"])
+@pytest.mark.parametrize("bootstrap", ["", "builtin = mindie_agent.sim.resolve.runtime_bridge:wrong_hook"])
 def test_wheel_audit_rejects_missing_or_wrong_sim_bootstrap(tmp_path: Path, bootstrap: str) -> None:
     wheel = _make_synthetic_wheel(tmp_path, bootstrap=bootstrap)
     with pytest.raises(build_release_mod.ReleaseBuildError, match=r"mindie_agent\.sim\.bootstrap"):

@@ -896,7 +896,7 @@ def build_coord_parser(
     p_l_acq.add_argument(
         "--service-port",
         default=None,
-        help=f"Service port ('auto' or integer in {SERVICE_PORT_MIN}..{SERVICE_PORT_MAX})",
+        help=f"Service port ('auto', 'auto:N', or comma-separated integers in {SERVICE_PORT_MIN}..{SERVICE_PORT_MAX})",
     )
     p_l_acq.add_argument("--shared", action="store_true", help="Acquire a shared (non-exclusive) NPU lease")
     p_l_acq.add_argument("--ttl", type=float, default=DEFAULT_HEARTBEAT_TTL_S, help="Lease heartbeat TTL in seconds")
@@ -910,10 +910,17 @@ def build_coord_parser(
     p_l_acq.add_argument("--owner", default="", help="Lease owner identity string")
     _add_lease_common_flags(p_l_acq)
 
-    p_l_st = lease_sub.add_parser("status", help="Read-only HostQueue lease status")
+    p_l_st = lease_sub.add_parser("status", help="Read-only HostQueue lease status (active/queued by default)")
     p_l_st.add_argument("alias_or_lease_id", help="Host alias, 'default', or lease ID")
     p_l_st.add_argument("--lease-id", default=None, help="Filter status to a specific lease ID")
     p_l_st.add_argument("--target", default=None, help="Host alias override when querying by lease ID")
+    p_l_st.add_argument(
+        "--all",
+        "--include-history",
+        dest="include_history",
+        action="store_true",
+        help="Include historical released/expired leases in status output",
+    )
     _add_lease_common_flags(p_l_st)
 
     p_l_list = lease_sub.add_parser("list", help="List locally indexed active and cached leases")
@@ -941,6 +948,12 @@ def build_coord_parser(
     p_l_run.add_argument("--count", type=int, help="Number of NPU dies to allocate")
     p_l_run.add_argument("--devices", default=None, help="Explicit comma-separated physical NPU IDs")
     p_l_run.add_argument("--per-die-hbm-mb", type=int, help="Required free HBM per die in MiB")
+    p_l_run.add_argument(
+        "--service-port",
+        default=None,
+        help=f"Service port ('auto', 'auto:N', or comma-separated integers in {SERVICE_PORT_MIN}..{SERVICE_PORT_MAX})",
+    )
+    p_l_run.add_argument("--wait", type=float, default=None, help="Maximum seconds to wait in FIFO queue")
     p_l_run.add_argument("--shared", action="store_true", default=None, help="Acquire a shared (non-exclusive) NPU lease")
     p_l_run.add_argument(
         "--background",
@@ -1337,7 +1350,7 @@ def _handle_host(
             }
             for a in sorted(reg.machines)
         ]
-        payload: dict[str, Any] = {
+        payload = {
             "ok": True,
             "command": "host list",
             "default_alias": default_a,
@@ -1821,6 +1834,36 @@ def _require_nonnegative_finite(value: float, *, flag: str) -> float:
     return float(value)
 
 
+def _parse_service_port_spec(raw: str | None) -> tuple[int, tuple[int, ...]]:
+    if raw is None:
+        return (0, ())
+    sp = str(raw).strip().lower()
+    if sp == "auto":
+        return (1, ())
+    if sp.startswith("auto:"):
+        count_s = sp[5:].strip()
+        if not count_s.isdigit():
+            raise _CliArgumentError(f"Invalid --service-port {raw!r}; use `auto`, `auto:N`, or port number(s).")
+        n = int(count_s)
+        if not (1 <= n <= 64):
+            raise _CliArgumentError(f"--service-port count {n} outside [1, 64].")
+        return (n, ())
+    parts = [part.strip() for part in sp.split(",") if part.strip()]
+    if not parts or not all(part.isdigit() for part in parts):
+        raise _CliArgumentError(f"Invalid --service-port {raw!r}; use `auto`, `auto:N`, or port number(s).")
+    ports: list[int] = []
+    for part in parts:
+        port_val = int(part)
+        if not (SERVICE_PORT_MIN <= port_val <= SERVICE_PORT_MAX):
+            raise _CliArgumentError(
+                f"--service-port {port_val} outside [{SERVICE_PORT_MIN}, {SERVICE_PORT_MAX}]."
+            )
+        if port_val in ports:
+            raise _CliArgumentError(f"Duplicate port {port_val} in --service-port {raw!r}.")
+        ports.append(port_val)
+    return (0, tuple(ports))
+
+
 def _handle_lease(
     ns: argparse.Namespace,
     deps: CoordCliDeps,
@@ -1841,21 +1884,7 @@ def _handle_lease(
         count = int(ns.count) if ns.count is not None else len(devices)
         if count <= 0 and not devices:
             raise _CliArgumentError("lease acquire requires `--count <N>` or `--devices <id,id>`.")
-        service_port_count = 0
-        requested_ports: tuple[int, ...] = ()
-        if ns.service_port is not None:
-            sp = str(ns.service_port).strip().lower()
-            if sp == "auto":
-                service_port_count = 1
-            elif sp.isdigit():
-                port_val = int(sp)
-                if not (SERVICE_PORT_MIN <= port_val <= SERVICE_PORT_MAX):
-                    raise _CliArgumentError(
-                        f"--service-port {port_val} outside [{SERVICE_PORT_MIN}, {SERVICE_PORT_MAX}]."
-                    )
-                requested_ports = (port_val,)
-            else:
-                raise _CliArgumentError(f"Invalid --service-port {ns.service_port!r}; use `auto` or port number.")
+        service_port_count, requested_ports = _parse_service_port_spec(ns.service_port)
 
         ttl_s = _require_positive_finite(float(ns.ttl), flag="--ttl")
         est_s = _require_positive_finite(float(ns.estimated_duration), flag="--estimated-duration")
@@ -1950,7 +1979,8 @@ def _handle_lease(
                             f"Lease {explicit_lid!r} is indexed on {idx_entry.host_alias}, not {resolved_a}",
                         )
                     client = _rebind_hq_client_if_needed(client, deps, reg, idx_entry.host_state_dir)
-        st = client.status(resolved_a, lease_id=lid_query)
+        active_only = lid_query is None and not bool(ns.include_history)
+        st = client.status(resolved_a, lease_id=lid_query, active_only=active_only)
         if not isinstance(st, Mapping) or type(st.get("ok")) is not bool:
             raise HostQueueError("host_queue_invalid_response", "Lease status requires a boolean ok field")
         leases = st.get("leases")
@@ -1959,11 +1989,13 @@ def _handle_lease(
         if st["ok"]:
             client.project_status(resolved_a, st)
         payload = {"command": "lease status", **st}
+        hist_count = st.get("history_count")
+        hist_note = f" ({hist_count} historical omitted; pass --all)" if isinstance(hist_count, int) and hist_count > 0 else ""
         _emit_result(
             payload,
             as_json=ns.as_json,
             human_text=(
-                f"HostQueue {resolved_a}: {len(leases)} lease(s)"
+                f"HostQueue {resolved_a}: {len(leases)} {'active/queued' if active_only else ''} lease(s){hist_note}".replace("  ", " ")
                 if st["ok"] else f"HostQueue {resolved_a} status failed ({st.get('error_code')})"
             ),
             stdout=stdout,
@@ -2050,12 +2082,14 @@ def _handle_lease(
     if action == "run":
         resolved_a = _resolve_alias_or_default(ns.alias, mpath)
         if ns.lease_id is not None:
-            if any(value is not None for value in (ns.count, ns.devices, ns.per_die_hbm_mb, ns.shared, ns.ttl)):
-                raise _CliArgumentError("--lease-id cannot be combined with --count, --devices, --per-die-hbm-mb, --shared, or --ttl.")
+            if any(value is not None for value in (ns.count, ns.devices, ns.per_die_hbm_mb, ns.service_port, ns.wait, ns.shared, ns.ttl)):
+                raise _CliArgumentError("--lease-id cannot be combined with --count, --devices, --per-die-hbm-mb, --service-port, --wait, --shared, or --ttl.")
             indexed = lookup_lease_entry(ns.lease_id, data_home=deps.data_home)
             if indexed is not None and explicit_state_dir is None:
                 client = _rebind_hq_client_if_needed(client, deps, reg, indexed.host_state_dir)
         devices = _requested_device_ids(ns.devices, flag_name="--devices")
+        service_port_count, requested_ports = _parse_service_port_spec(ns.service_port)
+        run_wait_s = 0.0 if ns.wait is None else _require_nonnegative_finite(float(ns.wait), flag="--wait")
         cmd_tokens = list(ns.command or [])
         if cmd_tokens and cmd_tokens[0] == "--":
             cmd_tokens = cmd_tokens[1:]
@@ -2072,9 +2106,12 @@ def _handle_lease(
             count=1 if ns.count is None else int(ns.count),
             devices=devices,
             per_die_hbm_mb=int(ns.per_die_hbm_mb or 0),
+            service_port_count=service_port_count,
+            requested_ports=requested_ports,
             shared=bool(ns.shared),
             background=bool(ns.background),
             cwd=ns.cwd,
+            wait_s=run_wait_s,
             timeout_s=timeout_s,
             heartbeat_ttl_s=ttl_s,
             heartbeat_interval_s=hb_interval_s,

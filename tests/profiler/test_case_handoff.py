@@ -15,20 +15,193 @@ from __future__ import annotations
 import ast
 import json
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median
 
 import pytest
 from mindie_agent.cli.main import main
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.ir.provenance import OpaqueProvenance, export_provenance_records
+from mindie_agent.sim.agent import predict
+from mindie_agent.sim.agent.case_bridge import case_and_request_to_resolved_step
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.provenance import (
+    OpaqueProvenance,
+    export_provenance_records,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.sdk import evaluate_step
-from mindie_agent.sim.schema.case import ProfileStepGeometrySpec, RuntimeAdmissionPolicy
+from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import (
+    bridge_scenario_to_contracts,
+    bridge_step_to_runtime,
+)
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import ProfileStepEvidence, resolve_step_request
+from mindie_agent.sim.schema.runtime_contracts import RuntimeAdmissionPolicy
+from mindie_agent.sim.schema.runtime_evidence import (
+    ProfileReplicaAssignmentEntry,
+    ProfilerProvenance,
+    ProfileStepEntry,
+    ProfileStepGeometrySpec,
+    ProfileStepSequenceEntry,
+)
+from mindie_agent.sim.schema.step import ProfileStepEvidence, StepRequest, resolve_step_request
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    HardwareTarget,
+    OptimizationSpec,
+    PrefillRequest,
+    SimulationSpec,
+    WorkloadSpec,
+)
+from mindie_agent.sim.spec.profiler_evidence import decode_profiler_evidence
+
+_SCENARIOS: dict[int, ResolvedScenario] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _StepReceipt:
+    span_ms: float
+    request: StepRequest
+
+
+def evaluate_step(case, request: StepRequest) -> _StepReceipt:
+    from mindie_agent.sim.hub.spine import _stage_e_mode
+
+    scenario = _SCENARIOS.get(id(case))
+    if scenario is not None:
+        seqs = (
+            sum(request.sequences)
+            if isinstance(request.sequences, tuple)
+            else max(1, int(request.sequences))
+        )
+        wl_req = (
+            PrefillRequest(bs=seqs, prompt_len=max(1, int(request.tokens)))
+            if request.phase == "prefill"
+            else DecodeRequest(bs=seqs, ctx=max(1, int(request.context)))
+        )
+        resolved_step = resolve_step(scenario, wl_req)
+    else:
+        resolved_step = case_and_request_to_resolved_step(case, request)
+    bridge = bridge_step_to_runtime(resolved_step)
+    _stage_e_mode(case, request.admission_mode, bridge.scenario_contract.stack_id)
+    CanonicalOriginSpine(case).resolve_environment(
+        request,
+        scenario=bridge.scenario_contract,
+        quant_plan=bridge.quant_plan,
+        lowering=bridge.lowering_plan,
+    )
+    pred = predict(resolved_step, mode="step")
+    return _StepReceipt(span_ms=pred.span_ms, request=request)
+
+
+def _decode_exported_case(payload: dict, model_ref: str):
+    machine = payload["machine"]
+    runtime = payload["runtime"]
+    par = runtime.get("parallel") or {}
+    reqs = (payload.get("workload") or {}).get("requests") or []
+    prompt_t = int(reqs[0].get("prompt_tokens", 19)) if reqs else 19
+    output_t = int(reqs[0].get("output_tokens", 2)) if reqs else 2
+    spec = SimulationSpec(
+        model=model_ref,
+        hardware=HardwareTarget(sku=machine["sku"], num_devices=max(1, int(machine.get("num_devices", 1)))),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        workload=WorkloadSpec(
+            prompt_tokens=prompt_t,
+            output_tokens=output_t,
+            concurrency=max(1, len(reqs)),
+            max_num_seqs=int(runtime.get("max_num_seqs", 4)),
+            max_num_batched_tokens=int(runtime.get("max_num_batched_tokens", 128)),
+            max_model_len=int(runtime.get("max_model_len", 128)),
+            block_size=int(runtime.get("kv_block_size", 16)),
+            chunked_prefill=bool(runtime.get("enable_chunked_prefill", False)),
+        ),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    case, *_ = bridge_scenario_to_contracts(scenario)
+    adm_raw = runtime.get("admission") or {}
+    meta_raw = runtime.get("metadata") or {}
+    admission = RuntimeAdmissionPolicy(
+        stage_e_admission_mode=str(
+            adm_raw.get("stage_e_admission_mode")
+            or SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
+        ),
+        production_prediction=bool(adm_raw.get("production_prediction", True)),
+        diagnostic_mode=bool(adm_raw.get("diagnostic_mode", False)),
+        diagnostic_gaps=tuple(adm_raw.get("diagnostic_gaps") or ()),
+    )
+    step_raw = meta_raw.get("profile_step") or {}
+    step_geom = EMPTY_SLOT
+    if step_raw:
+        q_raw = step_raw.get("query_tokens", 1)
+        c_raw = step_raw.get("context_tokens", 0)
+        q_tuple = tuple(int(v) for v in q_raw) if isinstance(q_raw, list) else (int(q_raw),)
+        c_tuple = tuple(int(v) for v in c_raw) if isinstance(c_raw, list) else (int(c_raw),)
+        seq_raw = step_raw.get("sequences") or ()
+        if isinstance(seq_raw, list) and seq_raw:
+            seq_entries = tuple(
+                ProfileStepSequenceEntry(
+                    request_id=str(item.get("request_id", f"req_{idx}"))
+                    if isinstance(item, dict)
+                    else str(item),
+                )
+                for idx, item in enumerate(seq_raw)
+            )
+        else:
+            seq_entries = tuple(
+                ProfileStepSequenceEntry(request_id=f"req_{idx}")
+                for idx in range(max(1, len(reqs)))
+            )
+        rep_raw = step_raw.get("replica_assignment")
+        if isinstance(rep_raw, dict) and rep_raw:
+            rep_entries = tuple(
+                ProfileReplicaAssignmentEntry(request_id=str(k), replica=int(v))
+                for k, v in rep_raw.items()
+            )
+        else:
+            rep_entries = tuple(
+                ProfileReplicaAssignmentEntry(request_id=entry.request_id, replica=0)
+                for entry in seq_entries
+            )
+        step_geom = Slot.of(
+            ProfileStepGeometrySpec(
+                steps=(
+                    ProfileStepEntry(
+                        step_id=str(step_raw.get("step_id", "")),
+                        selection_basis=str(step_raw.get("selection_basis", "")),
+                        scenario=str(step_raw.get("scenario", "")),
+                        phase=str(step_raw.get("phase", "")),
+                        scope=str(step_raw.get("scope", "model")),
+                        query_tokens=q_tuple,
+                        context_tokens=c_tuple,
+                        sequences=seq_entries,
+                        replica_assignment=rep_entries,
+                    ),
+                ),
+            )
+        )
+    prov = ProfilerProvenance(
+        source_kind="capture",
+        profile_step=OpaqueProvenance.from_pairs(
+            tuple((k, str(v)) for k, v in step_raw.items() if isinstance(v, (str, int, float, bool)))
+        ),
+        profile_step_geometry=step_geom,
+    )
+    _ = par
+    raw_name = str((payload.get("model") or {}).get("name") or "")
+    model_name = "qwen3-4b" if not raw_name or raw_name.endswith(".json") else raw_name
+    result = replace(
+        case,
+        model=replace(case.model, name=model_name),
+        runtime=replace(
+            case.runtime,
+            admission=admission,
+            profiler_provenance=Slot.of(prov),
+        ),
+    )
+    _SCENARIOS[id(result)] = replace(scenario, model_spec=replace(scenario.model_spec, name=model_name))
+    return result
 
 _WAVE_DENSE = "a5_w14_qwen3_4b_real_tp1_bs1_full_decode"
 _WAVE_PREFILL = "a5_w14_qwen3_30b_a3b_moe_bf16_tp1_prefill2048"
@@ -216,7 +389,7 @@ def production_case(tmp_path):
         "num_attention_heads": 4, "num_key_value_heads": 2, "num_hidden_layers": 2,
         "intermediate_size": 512, "vocab_size": 512, "head_dim": 64, "torch_dtype": "bfloat16",
     }), encoding="utf-8")
-    return parse_case(_export(capture, tmp_path / "production.json"))
+    return _decode_exported_case(_export(capture, tmp_path / "production.json"), str(capture))
 
 
 def test_decoded_case_reaches_simulator_sdk(production_case):
@@ -258,7 +431,7 @@ def test_saved_observed_step_selection_is_explicit_and_preserves_chunk(productio
     }
     other = {**first, "step_id": "4"}
     steps_payload = {"steps": [first, other]}
-    step_geom = ProfileStepGeometrySpec.from_mapping(steps_payload)
+    step_geom = decode_profiler_evidence({"multi_step": True, "steps": [first, other]})
     assert step_geom.multi_step and len(step_geom.steps) == 2
     evidence = ProfileStepEvidence(production=True, geometry=Slot.of(steps_payload))
     with pytest.raises(ModelingError, match="--step-id"):
@@ -282,8 +455,8 @@ def test_decoder_preserves_explicit_replica_assignment(production_case):
         "sequences": [{"request_id": rid} for rid in ("a", "b", "c")],
         "replica_assignment": {"a": 0, "b": 1, "c": 0},
     }
-    step_geom = ProfileStepGeometrySpec.from_mapping(step)
-    assert {entry.request_id: entry.replica for entry in step_geom.steps[0].replica_assignment} == {
+    step_geom = decode_profiler_evidence({"steps": [{**step, "query_tokens": [1]}]})
+    assert dict(step_geom.steps[0].replica_assignment) == {
         "a": 0, "b": 1, "c": 0,
     }
     selection = resolve_step_request(case, evidence=ProfileStepEvidence(production=True, geometry=Slot.of(step)))

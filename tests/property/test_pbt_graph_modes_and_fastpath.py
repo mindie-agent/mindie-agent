@@ -32,30 +32,44 @@ from time import monotonic
 from typing import Literal
 
 import pytest
-from mindie_agent.sim.api import compose_case, evaluate_step
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub import evaluator
+from mindie_agent.sim.hub import spine as spine_mod
 from mindie_agent.sim.hub.evaluator import _directed_cuts
-from mindie_agent.sim.ir.bindings import canonical_sha256
-from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
-from mindie_agent.sim.prediction.collectives import band_plan
-from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.engine import Engine
-from mindie_agent.sim.prediction.frontend import ports
-from mindie_agent.sim.prediction.frontend.ports import (
-    project_directed_transport_obligations_logical,
-)
-from mindie_agent.sim.prediction.network.peaks import occurrence_transport_bound_ms
-from mindie_agent.sim.prediction.runtime.accel_build import build_accel
-from mindie_agent.sim.public.api_support import (
-    compile_origin_step,
-    evaluate_origin_step,
+from mindie_agent.sim.hub.spine import (
+    CanonicalOriginSpine,
+    ResolvedStepEnvironment,
     project_origin_step,
 )
-from mindie_agent.sim.public.origin import OriginStepEvaluation
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.collectives import band_plan, directed_obligations
+from mindie_agent.sim.prediction.collectives.directed_obligations import (
+    project_directed_transport_obligations_logical,
+)
+from mindie_agent.sim.prediction.collectives.topology import Topology
+from mindie_agent.sim.prediction.engine import Engine
+from mindie_agent.sim.prediction.network.peaks import occurrence_transport_bound_ms
+from mindie_agent.sim.prediction.runtime.accel_build import build_accel
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import SimulationDeadlineExceeded
 from mindie_agent.sim.schema.json_codec import freeze_json
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
+)
 from tests.property._pbt import for_all, get_examples, get_seed
 
 _Mode = Literal["none", "piecewise", "full_decode_only"]
@@ -84,41 +98,66 @@ class Decode:
     ep: int = 1
     ranks_per_node: int = 8
 
-    def case(self, mode: _Mode) -> Case:
+    def spec(self, mode: _Mode) -> SimulationSpec:
         # BF16 is supported across A2/A3/A5. A fixed one-token decode avoids
         # draft/verify work and comparing different logical batch geometries.
-        case = compose_case(
-            self.model,
-            self.sku,
-            options={
-                "tp": self.tp,
-                "dp": self.dp,
-                "ep": self.ep,
-                "pp": 1,
-                "num_devices": self.tp * self.dp,
-                "ranks_per_node": self.ranks_per_node,
-                "layers": self.layers,
-                "quant": "bf16",
-                "prompt_tokens": self.context,
-                "output_tokens": 2,
-                "concurrency": self.batch,
-                "mtp_proposal_tokens": 0,
-                "graph_capture_mode": mode,
-            },
+        graph_capture: Literal["eager", "piecewise", "full_decode_only"] = "eager" if mode == "none" else mode
+        return SimulationSpec(
+            model=self.model,
+            hardware=HardwareTarget(
+                sku=self.sku,
+                num_devices=self.tp * self.dp,
+                ranks_per_node=self.ranks_per_node,
+            ),
+            parallel=ParallelSpec(tp=self.tp, dp=self.dp, ep=self.ep, pp=1),
+            env=RuntimeEnv(cann_version="9.3"),
+            opt=OptimizationSpec(quant="bf16", graph_capture=graph_capture),
+            speculation=SpeculationSpec(proposal_tokens=0),
+            workload=WorkloadSpec(
+                prompt_tokens=self.context,
+                output_tokens=2,
+                concurrency=self.batch,
+            ),
+            expert=ExpertOverrides(layers=self.layers),
+            admission_tier="structural_probe",
         )
-        assert case.model.layers == self.layers
-        parallel = case.runtime.parallel
-        assert (parallel.tp, parallel.dp, parallel.ep) == (self.tp, self.dp, self.ep)
-        assert parallel.world_size == len(case.machine.dies) == self.tp * self.dp
-        return case
-
-    def request(self) -> StepRequest:
-        # sequences is a per-DP-replica count for symmetric cohorts.
-        return StepRequest(phase="decode", tokens=1, context=self.context, sequences=self.batch)
 
 
-def _evaluate(case: Case, request: StepRequest, *, deadline: float | None = None) -> OriginStepEvaluation:
-    step = evaluate_step(case, request, replay=ReplayOptions(deadline_mono=deadline))
+def _compile_decode(
+    sample: Decode, mode: _Mode,
+) -> tuple[Case, StepRequest, CanonicalOriginSpine, ResolvedStepEnvironment, LogicalModelGraph, PhysicalKernelPlan]:
+    scenario = resolve_scenario(sample.spec(mode), enforce_production_admission=False)
+    resolved_step = resolve_step(scenario, DecodeRequest(bs=sample.batch, ctx=sample.context))
+    compiled = compile_logical_step(resolved_step)
+    bridge = compiled.build_result.bridge
+    case = bridge.case
+    assert case.model.layers == sample.layers
+    parallel = case.runtime.parallel
+    assert (parallel.tp, parallel.dp, parallel.ep) == (sample.tp, sample.dp, sample.ep)
+    assert parallel.world_size == len(case.machine.dies) == sample.tp * sample.dp
+    spine = CanonicalOriginSpine(case, primitive_table=Slot.of(bridge.primitive_table))
+    return (
+        case,
+        bridge.request,
+        spine,
+        compiled.environment,
+        compiled.verified_program.graph,
+        compiled.physical_plan,
+    )
+
+
+def _evaluate(sample: Decode, mode: _Mode) -> OriginStepEvaluation:
+    case, request, spine, environment, logical_graph, plan = _compile_decode(sample, mode)
+    receipt = spine.evaluate(plan, request.scope, reuse_periodic_lowering=True)
+    step = project_origin_step(
+        case,
+        request,
+        environment,
+        plan,
+        receipt,
+        primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
+        logical_nodes=logical_graph.nodes_by_rank,
+    )
     assert isinstance(step, OriginStepEvaluation)
     assert isfinite(step.span_ms) and step.span_ms > 0.0, step.span_ms
     assert len(step.operators) > 1, "ordering and parity require a multi-kernel decode"
@@ -174,10 +213,9 @@ def _mode_spans(spans: tuple[float, float, float]) -> str:
 @pytest.mark.tier0
 def test_graph_mode_ordering(sku: str) -> None:
     def check(sample: Decode) -> None:
-        request = sample.request()
-        eager = _evaluate(sample.case(_EAGER), request)
-        piecewise = _evaluate(sample.case(_PIECEWISE), request)
-        full = _evaluate(sample.case(_FULL), request)
+        eager = _evaluate(sample, _EAGER)
+        piecewise = _evaluate(sample, _PIECEWISE)
+        full = _evaluate(sample, _FULL)
         spans = eager.span_ms, piecewise.span_ms, full.span_ms
         assert spans[0] >= spans[1] >= spans[2], _mode_spans(spans)
 
@@ -210,9 +248,8 @@ class HostDelta:
 
 
 def _eager_delta(sample: Decode) -> HostDelta:
-    request = sample.request()
-    eager = _evaluate(sample.case(_EAGER), request)
-    full = _evaluate(sample.case(_FULL), request)
+    eager = _evaluate(sample, _EAGER)
+    full = _evaluate(sample, _FULL)
     return HostDelta(
         eager.span_ms - full.span_ms,
         eager.evaluated_origin.summary.host_dispatch_work_us
@@ -331,12 +368,16 @@ def _step_deadline(deadline: float) -> Iterator[None]:
 
 
 def _timed_ep_step(sample: Decode) -> float:
-    case, request = sample.case(_FULL), sample.request()
+    scenario = resolve_scenario(sample.spec(_FULL), enforce_production_admission=False)
     started = monotonic()
     deadline = started + _STEP_LIMIT_S
     try:
         with _step_deadline(deadline):
-            step = _evaluate(case, request, deadline=deadline)
+            resolved_step = resolve_step(scenario, DecodeRequest(bs=sample.batch, ctx=sample.context))
+            compiled = compile_logical_step(resolved_step)
+            bridge = compiled.build_result.bridge
+            spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table))
+            receipt = spine.evaluate(compiled.physical_plan, bridge.request.scope, reuse_periodic_lowering=True)
     except SimulationDeadlineExceeded as exc:
         elapsed = monotonic() - started
         raise AssertionError(
@@ -350,9 +391,12 @@ def _timed_ep_step(sample: Decode) -> float:
     print(f"EP{sample.ep} {sample.model} {sample.layers}L B{sample.batch}: {elapsed:.9f}s")
     # Make a fast one-rank shortcut or a partial-cohort result fail even
     # when it happens to satisfy the time bound.
-    summary = step.evaluated_origin.summary
+    summary = receipt.summary
     assert summary.used_dies == sample.ep, summary
-    return step.span_ms
+    span_ms = summary.step_span_us / 1000.0
+    assert isfinite(span_ms) and span_ms > 0.0, span_ms
+    assert len(receipt.kernels) > 1
+    return span_ms
 
 
 @pytest.mark.parametrize("ep", (8, 16), ids=("ep8", "ep16"))
@@ -385,9 +429,9 @@ def test_periodic_fastpath_latency_and_scaling(ep: int) -> None:
 @pytest.mark.tier0
 def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest.MonkeyPatch) -> None:
     sample = replace(_ep_minimum(16).base, layers=2)
-    case, request = sample.case(_FULL), sample.request()
-    spine, environment, logical_graph, plan = compile_origin_step(case, request)
-    assert plan.physical_plan_sha256 == canonical_sha256(plan)
+    case, request, spine, environment, logical_graph, plan = _compile_decode(sample, _FULL)
+    assert plan.physical_plan_sha256 == plan.realized_execution_sha256
+    assert len(plan.physical_plan_sha256) == 64
     reuse = evaluator._replica_replay_sources
 
     def verify_reuse(*args):
@@ -398,9 +442,9 @@ def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest
 
     with monkeypatch.context() as reference:
         reference.setattr(evaluator, "_replica_replay_sources", verify_reuse)
-        receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
+        receipt = spine.evaluate(plan, request.scope, reuse_periodic_lowering=True)
         reference.setattr(evaluator, "_replica_replay_sources", lambda *_: {})
-        full_replay = evaluate_origin_step(spine, plan, request, ReplayOptions())
+        full_replay = spine.evaluate(plan, request.scope, reuse_periodic_lowering=False)
     assert canonical_sha256(receipt) == canonical_sha256(full_replay)
     projections = []
     lowerings = []
@@ -421,18 +465,27 @@ def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest
             bound_plan=bound_plan, ep_projections=ep_projections,
         )
 
+    directed_obligations._cached_ep_band_groups.cache_clear()
     with monkeypatch.context() as probe:
-        probe.setattr(ports, "project_directed_transport_obligations_logical", observe)
+        probe.setattr(spine_mod, "engine_project_directed_transport_obligations", observe)
         probe.setattr(band_plan, "build_band_collective_plan_from_reshard", observe_lowering)
-        step = project_origin_step(case, request, environment, plan, receipt,
-                                   rewritten=plan.execution, primitive_table=spine.primitive_table)
-    assert len(projections) == 2 * case.runtime.parallel.dp
+        step = project_origin_step(
+            case,
+            request,
+            environment,
+            plan,
+            receipt,
+            primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
+            logical_nodes=logical_graph.nodes_by_rank,
+        )
+    nodes_by_rep = dict(logical_graph.nodes_by_rank)
+    assert 0 in nodes_by_rep
+    assert len(projections) == 4 * len(nodes_by_rep)
     assert len(lowerings) == 2
     rows = {(row.occurrence.replica, row.occurrence.op_id): row for row in step.operators}
-    cuts = _directed_cuts(case, plan.execution, rows)
     topology = Topology(case.machine, case.runtime.parallel)
-    nodes_by_rep = dict(logical_graph.nodes_by_rank)
-    for replica in (0, 8):
+    cuts = _directed_cuts(Slot.of(topology), logical_graph.nodes_by_rank, rows)
+    for replica in sorted(nodes_by_rep):
         nodes = tuple(
             node for node in nodes_by_rep[replica]
             if node.sharding.wire_bytes.present and node.sharding.wire_bytes.value > 0
@@ -445,8 +498,10 @@ def test_ep16_periodic_transport_preserves_directed_receipts(monkeypatch: pytest
             raw = reference[node.op_id]
             assert len(raw["receipt"]["participants"]) == 16
             assert len(raw["receipt"]["source_resource_demands"]) > 2
-            assert row.transport_obligations == freeze_json(raw["receipt"])
-            assert row.reshard_action.op_id == node.op_id
+            assert row.transport_obligations.present
+            assert row.transport_obligations.value == freeze_json(raw["receipt"])
+            assert row.reshard_action.present
+            assert row.reshard_action.value.op_id == node.op_id
             expected = occurrence_transport_bound_ms(raw)
             assert expected is not None
             _same_float(node.op_id, cuts[key], expected[0] * 1000)
@@ -598,13 +653,10 @@ def test_c11_python_exact_decode_parity(
         return receipt, tuple(engine_runs)
 
     def check(sample: ParityStep) -> None:
-        case, request = sample.decode.case(sample.mode), sample.decode.request()
-        # The SDK performs these same calls. Reuse its physical plan so
-        # a lowering difference cannot masquerade as a backend difference.
-        spine, _, _, plan = compile_origin_step(case, request)
+        _, request, spine, _, _, plan = _compile_decode(sample.decode, sample.mode)
 
         def replay() -> EvaluatedOriginReceipt:
-            return evaluate_origin_step(spine, plan, request, ReplayOptions())
+            return spine.evaluate(plan, request.scope, reuse_periodic_lowering=True)
 
         python, python_runs = run(replay, "python")
         native, native_runs = run(replay, "c")

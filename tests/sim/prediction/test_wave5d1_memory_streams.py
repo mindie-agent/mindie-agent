@@ -11,7 +11,6 @@
 from dataclasses import replace
 
 import pytest
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog.ops import _vector_logical
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -49,19 +48,20 @@ from mindie_agent.sim.prediction.streams import (
 )
 from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
 from mindie_agent.sim.prediction.transactions import QueuedStore
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import ArchId, ComputeArchIdentity, DatapathCapabilitySpec
 from mindie_agent.sim.schema.invocation import InvocationTiming
 from mindie_agent.sim.schema.physical_mechanisms import MemoryHierarchySpec
+from mindie_agent.sim.schema.runtime_contracts import Case
+from tests.sim.hub._fixtures import compose_hub_case
 
 pytestmark = pytest.mark.tier0
 
 
 @pytest.fixture(scope="module")
 def case() -> Case:
-    return api.compose_case("qwen3-32b", "Ascend910_9362", options={
-        "layers": 2, "quant": "bf16", "va_recommended": False,
+    return compose_hub_case("qwen3-32b", "Ascend910_9362", options={
+        "layers": 2, "quant": "bf16",
         "prompt_tokens": 32, "output_tokens": 8, "concurrency": 1,
     })
 

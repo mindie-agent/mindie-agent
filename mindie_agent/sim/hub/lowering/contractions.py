@@ -27,6 +27,13 @@ from mindie_agent.contracts.abi_registry.hccl_mc2 import DISPATCH_FFN_COMBINE_BF
 from mindie_agent.sim.catalog.ops import precision_abi_for_gemm
 from mindie_agent.sim.hub import abi_resolver as _ar
 from mindie_agent.sim.hub import graph_rewrite as _gr
+from mindie_agent.sim.hub.lowering import ssa_ops as _sh
+from mindie_agent.sim.hub.lowering.ssa_ops import (
+    MX32_SCALE_GROUP,
+    grouped_swiglu_candidate_logical,
+    rms_terms,
+    situ_vector_semantics,
+)
 from mindie_agent.sim.ir import affine_legalize as _af
 from mindie_agent.sim.ir import bindings as _b
 from mindie_agent.sim.ir import conservation as _cs
@@ -42,22 +49,17 @@ from mindie_agent.sim.ir import op_semantics as _sem
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir import subgraph_conservation as _sc
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend import gdn_call_builders
-from mindie_agent.sim.prediction.frontend.gated_activation import situ_vector_semantics
-from mindie_agent.sim.prediction.frontend.moe_ffn_rewrite import grouped_swiglu_candidate_logical
-from mindie_agent.sim.prediction.frontend.moe_router_builders import MX32_SCALE_GROUP
-from mindie_agent.sim.prediction.frontend.native_norm_builders import rms_terms
 from mindie_agent.sim.prediction.fusion_regions import fold_fusion_execution_logical
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_SITU_IMPLEMENTATION
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL
 from mindie_agent.sim.prediction.operators.rotary import common as _rot
 from mindie_agent.sim.prediction.values.uses import consumer_index_logical
 from mindie_agent.sim.schema.abi import AbiQueryKey
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.operators import operator_choice
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 from . import abi_query as _aq
 from . import semantics as _sm
@@ -235,7 +237,7 @@ def resolve_op_abi(
             logical_outputs=tuple(_lg.TensorSpec(p.role, p.shape, _t.dt_code(p.dtype), pt.payload_bytes) for p, pt in zip(abi_out, out_ports, strict=True)),
         )
         query = replace(query, operands=abi_in, outputs=abi_out) if query is not None else None
-    ev_q = gdn_call_builders.gdn_state_abi_evidence(query, _t.kernels(op).recurrent) if query and not ideal else query
+    ev_q = _sh.gdn_state_abi_evidence(query, _t.kernels(op).recurrent) if query and not ideal else query
     abi = resolver.resolve_abi(
         logical_op=abi_node, hw=hw, cann_abi_snapshot=snap, stack_policy=loc_pol,
         quant_binding=q_bind, requested_layout=layout, abi_query=_t.slot_opt(ev_q), feature_plan=feat,

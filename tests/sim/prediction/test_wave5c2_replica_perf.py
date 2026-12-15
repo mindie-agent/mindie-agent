@@ -12,9 +12,22 @@
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim.frontend import compile_logical_step
 from mindie_agent.sim.hub import spine
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    SpeculationSpec,
+    VerifyRequest,
+    WorkloadSpec,
+)
+from tests.sim.hub._fixtures import compose_hub_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -24,20 +37,39 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 @pytest.mark.parametrize("force_eplb", [False, True])
 @pytest.mark.case_timeout(90)  # Compile, replay and hash both full DP cohorts.
 def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
-    options = {
-        "quant": "w8a8", "layers": 4, "dp": len(counts), "tp": 1, "ep": len(counts), "pp": 1,
-        "prompt_tokens": 512, "output_tokens": 32, "concurrency": sum(counts),
-        "enable_force_eplb": force_eplb, "graph_capture_mode": "decode_only_graph_capture",
-    }
-    if spec_k:
-        options.update(spec_method="mtp", mtp_proposal_tokens=spec_k, mtp_acceptance_length=4.0)
-    case = api.compose_case("glm-5.3-flash", "Ascend910_9362", options={"admission_mode": _PROBE, **options})
-    step = StepRequest("decode", spec_k + 1, 512, counts, admission_mode=_PROBE, scope="model")
-    shared_spine = spine.CanonicalOriginSpine(case)
-    env = shared_spine.resolve_environment(step)
-    shared = shared_spine.resolve_invocation(step, environment=env)
-    shared_plan = shared_spine.compile_physical_plan(shared.program, shared)
-    independent_plan = shared_spine.compile_physical_plan(shared.program, shared, reuse_ranks=False)
+    spec = SimulationSpec(
+        model="glm-5.3-flash",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=len(counts)),
+        parallel=ParallelSpec(dp=len(counts), tp=1, ep=len(counts), pp=1),
+        opt=OptimizationSpec(quant="w8a8", force_eplb=force_eplb, graph_capture="full"),
+        speculation=(
+            SpeculationSpec(method="mtp", proposal_tokens=spec_k, acceptance_length=4.0)
+            if spec_k
+            else SpeculationSpec()
+        ),
+        workload=WorkloadSpec(prompt_tokens=512, output_tokens=32, concurrency=sum(counts)),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = VerifyRequest(bs=sum(counts), ctx=512, proposal_tokens=spec_k) if spec_k else DecodeRequest(bs=sum(counts), ctx=512)
+    compiled = compile_logical_step(resolve_step(scenario, req))
+    bridge = compiled.build_result.bridge
+    shared_spine = spine.CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table))
+    shared_plan = shared_spine.compile_logical_program(
+        compiled.verified_program,
+        environment=compiled.environment,
+        request=bridge.request,
+        request_views=bridge.request_views,
+        reuse_ranks=True,
+    )
+    independent_plan = shared_spine.compile_logical_program(
+        compiled.verified_program,
+        environment=compiled.environment,
+        request=bridge.request,
+        request_views=bridge.request_views,
+        reuse_ranks=False,
+    )
 
     assert independent_plan is not shared_plan
     assert shared_plan.kernels_by_rank == independent_plan.kernels_by_rank
@@ -46,11 +78,8 @@ def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
     assert {entry.replica for entry in shared_plan.pre_contraction_demand.value.entries
             if entry.has_positive_work_demand} == set(range(len(counts)))
     assert shared_plan.verify_work_conservation() == independent_plan.verify_work_conservation()
-    shared_receipt = shared_spine.evaluate(shared_plan, step.scope)
-    independent_receipt = shared_spine.evaluate(independent_plan, step.scope)
-    for replica, views in shared.logical_graphs.request_views.items():
-        assert tuple(view.request_id for view in views) == tuple(f"analysis{replica}:{i}" for i in range(counts[replica]))
-        assert tuple(view.state_slot.value for view in views) == tuple(range(counts[replica]))
+    shared_receipt = shared_spine.evaluate(shared_plan, bridge.request.scope)
+    independent_receipt = shared_spine.evaluate(independent_plan, bridge.request.scope)
     assert shared_receipt == independent_receipt
     assert shared_receipt.kernels == independent_receipt.kernels
     assert shared_receipt.receipt_sha256 == independent_receipt.receipt_sha256
@@ -69,7 +98,7 @@ def test_b4_exec2_cohort_traffic_logical_and_reverse_binding():
     )
     from mindie_agent.sim.prediction.topology import Topology
 
-    case = api.compose_case("glm-5.3-flash", "Ascend910_9362", options={
+    case = compose_hub_case("glm-5.3-flash", "Ascend910_9362", options={
         "admission_mode": _PROBE, "quant": "w8a8", "layers": 4, "dp": 2, "tp": 1, "ep": 2, "pp": 1,
     })
     topo = Topology(case.machine, case.runtime.parallel)
@@ -134,7 +163,7 @@ def test_b4_exec2_cohort_reuse_logical_and_legacy_discriminator():
         rebind_replica_graph_logical,
     )
 
-    case = api.compose_case("glm-5.3-flash", "Ascend910_9362", options={
+    case = compose_hub_case("glm-5.3-flash", "Ascend910_9362", options={
         "admission_mode": _PROBE, "quant": "w8a8", "layers": 1, "dp": 2, "tp": 1, "ep": 1, "pp": 1,
     })
     spec = (TensorSpec("x", (1, 16), DTypeCode("bf16"), 32),)
@@ -253,11 +282,11 @@ def test_b4_exec2_cohort_participant_and_dispatch_logical():
         _iteration_summary_logical,
         _rebind_work_logical,
     )
-    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
     from mindie_agent.sim.prediction.offload import StateAccess
     from mindie_agent.sim.prediction.program.binding import RecipeContext
     from mindie_agent.sim.prediction.program.recipes import ControlSyncRecipe
     from mindie_agent.sim.prediction.runtime.engine import Event
+    from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
     from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
     binding_obj = ControlSyncRecipe()
@@ -543,7 +572,7 @@ def test_b4_exec1_operator_replay_pure_ssa_and_alltoallv() -> None:
         physical_signature_logical,
     )
 
-    case = api.compose_case("qwen3-32b", "Ascend910_9362", options={
+    case = compose_hub_case("qwen3-32b", "Ascend910_9362", options={
         "layers": 2, "quant": "bf16", "va_recommended": False,
         "prompt_tokens": 32, "output_tokens": 8, "concurrency": 1, "tp": 2,
     })

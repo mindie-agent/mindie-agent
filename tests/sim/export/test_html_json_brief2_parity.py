@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
+from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.export.agent_brief import (
     build_agent_brief_v2,
     encode_agent_brief,
@@ -36,7 +37,6 @@ from mindie_agent.sim.ir.workload_distribution import (
     WorkloadDistributionSpec,
     WorkloadQuantileBucket,
 )
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS, ns_to_ms_exact
 from mindie_agent.sim.schema.json_wire import json_payload
 from mindie_agent.sim.schema.memory import MemoryCalculatorLedger, StageBudgetRow
@@ -236,7 +236,7 @@ def test_infeasible_variant_has_only_diagnostic_metrics(bundle: ExportBundle, tm
 
 
 def test_qwen_gqa_dcp_requires_tp_kv_replication() -> None:
-    model = compose_case("qwen3-32b", "A3").model
+    model = load_model("qwen3-32b")
     arms, skipped = enumerate_parallel_arms(model, "A3")
     assert model.num_kv_heads == 8 and arms
     assert all(arm.dcp == 1 or arm.tp > model.num_kv_heads for arm in arms)
@@ -244,7 +244,7 @@ def test_qwen_gqa_dcp_requires_tp_kv_replication() -> None:
 
 
 def test_deepseek_local_tp_requires_dp_groups() -> None:
-    model = compose_case("deepseek-v3.2", "A3").model
+    model = load_model("deepseek-v3.2")
     arms, skipped = enumerate_parallel_arms(model, "A3")
     assert any(arm.dp == 1 and arm.tp == 8 and arm.ep == 8 for arm in arms)
     assert all(arm.arm_id != "local_tp8_sh8" for arm in arms)
@@ -252,7 +252,7 @@ def test_deepseek_local_tp_requires_dp_groups() -> None:
 
 
 def test_deepseek_two_layer_prefix_has_no_moe_arms() -> None:
-    model = compose_case("deepseek-v3.2", "A3").model
+    model = load_model("deepseek-v3.2")
     assert any(plan.ffn == "moe" for plan in model.layer_plans[2:])
     arms, _ = enumerate_parallel_arms(model, "A3", layers=2)
     assert arms and all(arm.ep == 1 for arm in arms)

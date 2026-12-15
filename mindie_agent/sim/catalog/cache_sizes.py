@@ -13,8 +13,8 @@ from __future__ import annotations
 
 from fractions import Fraction
 
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 MX_GROUP_SIZE = 32
 

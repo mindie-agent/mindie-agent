@@ -16,36 +16,57 @@ from importlib import import_module
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.physical_plan import abi_cube_work
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.hyper_connections.leaf import (
     HYPER_CONNECTIONS_DESCRIPTOR,
 )
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 from tests.profiler.live_npu_bench_support import require_live_npu
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 
 
 def _decode_kernels(sku, model):
-    options = dict(layers=4, tp=2, ep=4, dp=2, quant="w8a8_mxfp8" if sku == _A5 else "w8a8",
-                   kv_cache_dtype="bf16", stack_version=StackReleasePin.ASCEND_V0340RC1.value,
-                   admission_mode=_PROBE)
-    if model == "glm-5.3-flash":
-        options.update(sp=True, enable_flashcomm1=True, enable_npugraph_ex=True, enable_shared_expert_dp=True)
-        if sku == _A5:
-            options["enable_fused_mc2"] = 3
-    case = compose_case(model, sku, options=options)
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    is_glm = model == "glm-5.3-flash"
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=4),
+        parallel=ParallelSpec(
+            tp=2,
+            dp=2,
+            ep=4,
+            sp=True if is_glm else UNSET,
+            shared_expert_dp=True if is_glm else UNSET,
+        ),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin="rc1"),
+        opt=OptimizationSpec(
+            quant="w8a8_mxfp8" if sku == _A5 else "w8a8",
+            kv_cache_dtype="bf16",
+            flashcomm1=True if is_glm else UNSET,
+            npugraph_ex=True if is_glm else UNSET,
+            fused_mc2=3 if (is_glm and sku == _A5) else UNSET,
+        ),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=8, ctx=4096))
+    plan = admit_and_compile_step(step, evaluate=False).physical_plan
     return plan.hardware_env, plan.kernels_by_rank[0][1]
 
 

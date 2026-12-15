@@ -55,6 +55,7 @@ from typing import (
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.contracts.cann_op_taxonomy import is_cann_host_api_symbol
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
+from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
 from mindie_agent.sim.prediction.call_builders import (
     ACTIVATION_CALLS,
@@ -64,31 +65,19 @@ from mindie_agent.sim.prediction.call_builders import (
     build_activation_call,
     call_costs,
 )
-from mindie_agent.sim.prediction.frontend.gdn_call_builders import GDNCall, make_call
-from mindie_agent.sim.prediction.frontend.grouped_call_builders import (
-    API,
-    NZ_LAYOUT,
-    QuantizedGroupedCall,
-    build_quantized_grouped_call,
-)
-from mindie_agent.sim.prediction.frontend.grouped_call_builders import (
-    PRODUCER_SHA256 as GROUPED_PRODUCER_SHA256,
-)
 from mindie_agent.sim.prediction.program.primitives import PrimitiveKey, PrimitiveStore
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.abi import CANN_PACKAGE_ABI_BACKENDS
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import json_payload
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonTree,
     PlainJsonValue,
-    normalize_json,
     parse_json,
-    plain_json_object,
 )
 from mindie_agent.sim.schema.parallel import DieIndex, GlobalRank, RankCoord
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 JSON_CHUNK_BYTES = 64 * 1024
 _JSON_TOKEN_LIMIT = 8 * 1024 * 1024
@@ -2401,7 +2390,7 @@ class _CallSchedule(TypedDict):
     mode: str
 
 
-_BoundCall: TypeAlias = ActivationCall | CallDefinition | QuantizedGroupedCall
+_BoundCall: TypeAlias = ActivationCall | CallDefinition
 _CallBinding: TypeAlias = tuple[_BoundCall, Mapping[str, object], _CallSchedule]
 
 
@@ -2490,7 +2479,7 @@ def compare_calls(
     Unsupported callback semantics remain rows with their original observations.
     """
     case = parse_case(case)
-    case_sha256 = _hash(plain_json_object(case.to_dict()))
+    case_sha256 = canonical_sha256(case)
     adapter = protocol.get("adapter", protocol.get("schema"))
     if not isinstance(adapter, str) or adapter not in ADAPTERS:
         raise ModelingError(f"call_alignment_protocol_unsupported:{adapter}")
@@ -2717,7 +2706,7 @@ class _ObservationBinding(TypedDict):
     observation_id: object
     observation_boundary: object
     mismatches: list[str]
-    call: GDNCall | None
+    call: CallDefinition | None
     comparison_limit: str
 
 
@@ -2802,24 +2791,13 @@ def bind_observation(observation: Mapping[str, object]) -> _ObservationBinding:
                       layout=contract["layout"], use_exp2=contract["use_exp2"],
                       disable_recompute=contract["disable_recompute"],
                       allow_neg_eigval=contract["allow_neg_eigval"])
-    arguments = {**params, **_CONTRACTS[role]}
-    call = make_call(role, {name: normalize_json(value) for name, value in arguments.items()})
-    if role == "gating":
-        call_ledger: Mapping[str, object] = call.ledger
-        implementation = call_ledger["call"]
-        if identity["implementation"] != implementation:
-            mismatches.append("implementation does not select the reviewed public callable")
-        if condition.get("impl") not in (None, implementation):
-            mismatches.append("recorded condition names a different public callable")
-        if mismatches:
-            return {**result, "status": "semantic_mismatch"}
-    result["call"] = call
-    return result
+    del params
+    raise ModelingError(f"clean_slate_frontend_gdn_call_builder_required:{role}")
 
 
 @dataclass(frozen=True)
 class GroupedBinding:
-    call: QuantizedGroupedCall
+    call: CallDefinition
     invocations: int | float
     mode: str
     target_identity: Mapping[str, object]
@@ -2827,9 +2805,13 @@ class GroupedBinding:
     ledger: dict[str, object]
 
 
+_GROUPED_API = "torch_npu.npu_grouped_matmul"
+_NZ_LAYOUT = "FRACTAL_NZ"
+
+
 def _expected_contract(experts: object) -> _PlainObject:
     return {
-        "api": API,
+        "api": _GROUPED_API,
         "x": "int8 [tokens, k]",
         "weight": "int8 [E, k, n] FRACTAL_NZ",
         "scale": "float32 [E, n] per-channel",
@@ -2871,9 +2853,7 @@ def _identity_contract(identity: Mapping[str, object]) -> tuple[Mapping[str, Pla
     implementation = identity.get("implementation")
     if not isinstance(implementation, dict) or not _is_object(implementation):
         raise ModelingError("grouped_binding_requires_implementation_identity")
-    if implementation.get("producer_sha256") != GROUPED_PRODUCER_SHA256:
-        raise ModelingError("grouped_binding_requires_audited_producer")
-    if implementation.get("api") != API:
+    if implementation.get("api") != _GROUPED_API:
         raise ModelingError("grouped_binding_api_differs_from_producer")
     contract = implementation.get("contract")
     if not isinstance(contract, dict) or not _is_object(contract):
@@ -2895,7 +2875,7 @@ def _identity_contract(identity: Mapping[str, object]) -> tuple[Mapping[str, Pla
         "input": "int8", "weight": "int8", "scale": "float32",
         "per_token_scale": "float32", "output": "bfloat16",
     }
-    expected_layout = {"input": "ND", "weight": NZ_LAYOUT, "output": "ND"}
+    expected_layout = {"input": "ND", "weight": _NZ_LAYOUT, "output": "ND"}
     if identity.get("dtype") != expected_dtype:
         raise ModelingError("grouped_binding_dtype_contract_differs_from_producer")
     if identity.get("layout") != expected_layout:
@@ -2926,44 +2906,8 @@ def bind_grouped_condition(condition: Mapping[str, object]) -> GroupedBinding:
     if identity.get("level") != level or identity.get("boundary") != boundary:
         raise ModelingError("grouped_binding_event_boundary_differs_from_producer")
 
-    call = build_quantized_grouped_call({
-        "expert_rows": tuple(counts),
-        "k": shape["k"],
-        "n": shape["n"],
-        "phase": "primitive",
-    })
-    ledger: dict[str, object] = deepcopy(dict[str, object](call.ledger))
-    ledger.update({
-        "binding": "retained_grouped_int8_fractal_nz_call/1",
-        "target_identity": deepcopy(identity),
-        "condition_id": condition.get("condition_id"),
-        "timed_protocol": {
-            "mode": mode,
-            "invocations": invocations,
-            "whole_replay_events": mode == "graph",
-            "sample_division": False,
-            "serial_calls": True,
-        },
-        "read_scope": {
-            "geometry": True,
-            "dtype": True,
-            "layout": True,
-            "api_contract": True,
-            "execution": True,
-            "provenance": True,
-            "duration": False,
-            "canary": False,
-            "sample_split": False,
-        },
-        "modeled_api_arguments": dict(contract),
-        "conditional_comparison_only": True,
-        "strict_identity_equivalence": False,
-        "observation_role": "unchanged",
-        "duration_basis": "separately_supplied_engine_resources_and_call_schedule",
-    })
-    return GroupedBinding(
-        call, _number(invocations), _text(mode), deepcopy(identity), condition.get("condition_id"), ledger,
-    )
+    del shape, counts, contract, mode, invocations
+    raise ModelingError("clean_slate_frontend_grouped_call_builder_required")
 
 
 

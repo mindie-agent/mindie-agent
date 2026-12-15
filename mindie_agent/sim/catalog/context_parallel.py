@@ -35,7 +35,7 @@ from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.runtime_contracts import Software
 
 #: DCP strategy (kept as the historical string because plan consumers already
 #: report it).  It shards KV and merges (out, LSE); DSA indexers are replicated.

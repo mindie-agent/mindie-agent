@@ -203,7 +203,7 @@ flowchart TB
 
   subgraph Surface["🔌 零前置绑定统一入口层 (Single Stable Entry Shim)"]
     MCP["聚合 MCP 网关 (11 个常驻原生方言工具 + 可选 workflow)"]
-    CLI["超轻量懒加载 CLI (mindie / mindie-agent · 22 个子命令)"]
+    CLI["超轻量懒加载 CLI (mindie / mindie-agent · 23 个子命令)"]
   end
 
   subgraph Core["⚙️ 单包无环核心服务与双引擎 (Zero Daemon · Zero Control-Plane torch)"]
@@ -287,7 +287,7 @@ MindIE-Agent `v0.2.0` 的因果性能仿真与对账体系已在昇腾 **A2 / A3
 | **文档中心与阅读路线** | [文档中心首页](./docs/README.md) | [Documentation Portal](./docs/README.en.md) | AI 助手用户、昇腾研发、性能建模工程师与开源贡献者的分角色学习路径 |
 | **安装、升级与 8 大客户端** | [安装与客户端集成](./docs/install-and-update.md) | [Install & Host Setup](./docs/install-and-update.en.md) | 一键安装、双槽位原子升级/回滚、目录布局与 8 款客户端配置 |
 | **企业内网、代理与离线部署** | [企业网络与离线指南](./docs/install/enterprise-network.md) | [Enterprise & Air-Gap](./docs/install/enterprise-network.en.md) | 企业 HTTP(S) 代理、自定义 PEM 根证书、内网镜像与纯离线包部署 |
-| **CLI 与 MCP 完整参考手册** | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | 自然语言提示词配方、11 个 MCP 工具、22 个 CLI 子命令与标准退出码 |
+| **CLI 与 MCP 完整参考手册** | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | 自然语言提示词配方、11 个 MCP 工具、23 个 CLI 子命令与标准退出码 |
 | **系统总体架构** | [系统架构说明](./docs/architecture.md) | [System Architecture](./docs/architecture.en.md) | 单包无环分层、核心契约、远端与集群控制面、可观测与生命周期设计 |
 | **AI 助手原生集成架构** | [Agent 集成架构](./docs/architecture/agent-integration.md) | [Agent Integration](./docs/architecture/agent-integration.en.md) | 零前置绑定 MCP 网关、静默按需挂载、Token 预算治理与原生逃生通道 |
 | **因果性能仿真架构** | [MindIE-Sim 架构](./docs/architecture/mindie-sim.md) | [MindIE-Sim Architecture](./docs/architecture/mindie-sim.en.md) | 五层因果性能仿真管线、硬件原语、C11 编译加速、实测校准与配比求解 |

@@ -58,7 +58,7 @@ from mindie_agent.sim.prediction.fusion_regions import (
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import JsonNull, JsonObject, PlainJsonValue
-from mindie_agent.sim.schema.stack import StackValue
+from mindie_agent.sim.schema.stack_contracts import StackValue
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.op_execution_contracts import OpLoweringContract

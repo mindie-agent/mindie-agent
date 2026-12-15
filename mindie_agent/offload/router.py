@@ -311,6 +311,12 @@ def _installed_package_version(dist_name: str) -> str | None:
 
 
 def _installed_package_metadata(dist_name: str) -> tuple[str | None, tuple[str, ...]]:
+    bundled_module = {
+        "mindie-sim": "mindie_agent.sim",
+        "mindie-profiler": "mindie_agent.profiler",
+    }.get(dist_name)
+    if bundled_module is not None and _has_local_module(bundled_module):
+        return _installed_package_version(dist_name), ()
     try:
         dist = importlib.metadata.distribution(dist_name)
     except importlib.metadata.PackageNotFoundError:

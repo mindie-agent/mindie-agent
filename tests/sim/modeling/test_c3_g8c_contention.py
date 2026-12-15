@@ -44,30 +44,43 @@ from mindie_agent.sim.modeling.fusion_finder import (
 )
 from mindie_agent.sim.modeling.opportunity_engine import local_optimization_trials
 from mindie_agent.sim.modeling.report_builder import record_plan_execution
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    compile_modeling_step,
+)
 
 pytestmark = pytest.mark.tier0
 _MODE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A5 = "Ascend950DT_9582"
 
 
-def _qwen_case(batch: int, *, quant: str, mso: bool) -> Case:
-    return sdk.compose_case("qwen3.6-35b-a3b", _A5, options={
-        "admission_mode": _MODE, "layers": 1, "tp": 1, "dp": 2, "ep": 2, "quant": quant,
-        "concurrency": 2 * batch, "prompt_tokens": 4096, "output_tokens": 128, "runtime_stack": "vllm_ascend",
-        "moe_comm_mode": "dynamic", "installed_providers": ["cann_ops_transformer"], "enable_fused_mc2": 0,
-        "multistream_overlap_shared_expert": mso, "graph_capture_mode": "full",
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    })
+def _qwen_case(batch: int, *, quant: str, mso: bool) -> SimulationSpec:
+    return build_modeling_spec(
+        "qwen3.6-35b-a3b",
+        _A5,
+        layers=1,
+        tp=1,
+        dp=2,
+        ep=2,
+        quant=quant,
+        concurrency=2 * batch,
+        prompt_tokens=4096,
+        output_tokens=128,
+        moe_comm_mode="dynamic",
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=0,
+        multistream_shared_expert=mso,
+        capture="full",
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=_MODE,
+    )
 
 
 def _compile(batch: int, *, quant: str, mso: bool, context: int = 1024) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-    req = StepRequest("decode", tokens=1, sequences=(batch, batch), context=context, scope="model", admission_mode=_MODE)
-    _, _, graph, plan = compile_origin_step(_qwen_case(batch, quant=quant, mso=mso), req)
-    return graph, plan
+    compiled = compile_modeling_step(_qwen_case(batch, quant=quant, mso=mso), DecodeRequest(bs=batch, ctx=context))
+    return compiled.logical_graph, compiled.physical_plan
 
 
 def _retile_op(
@@ -278,9 +291,9 @@ def test_critical_path_shift_interval_union_and_t0_conservation() -> None:
 def test_public_compare_modeling_mso_subadditivity_and_shared_expert_visibility() -> None:
     # At B=16, dual-stream MSO moves shared_expert off the critical path yet saves strictly less than
     # shared_expert's service because overlapped streams share pipe capacity, making MSO + retile non-additive.
-    req = StepRequest("decode", tokens=1, sequences=(16, 16), context=4096, scope="model", admission_mode=_MODE)
+    req = DecodeRequest(bs=16, ctx=4096)
     overlapped, serial = _qwen_case(16, quant="w8a8_mxfp8", mso=True), _qwen_case(16, quant="w8a8_mxfp8", mso=False)
-    result = sdk.compare_modeling(
+    result = compare_modeling_specs(
         overlapped, req, alternatives=(("serial", serial),), target_reduction_pct=10,
         local_fusion=False, local_trials=True,
     )

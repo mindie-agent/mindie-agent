@@ -71,7 +71,7 @@ from mindie_agent.sim.schema.abi import (
     resolve_l1_backend_kind,
 )
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
-from mindie_agent.sim.schema.stack import ManifestBinding, StackTrack
+from mindie_agent.sim.schema.stack_contracts import ManifestBinding, StackTrack
 
 from .port_projection import project_caller_query
 from .rule_engine import (
@@ -163,8 +163,11 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
         layered = (len(parts) == _LAYERED_OP_ID_PARTS and parts[0].startswith("s") and parts[0][1:].isdigit()
                    and parts[1].startswith("l") and parts[1][1:].isdigit())
         stack_pin_slot = binding_for(features.value.resolved_abi_pins, op) if features.present else binding_for(policy.stack_bindings, op)
+        op_key = parts[2] if layered else op.op_id
+        if op.semantic_kind == "gated_rmsnorm" and (rk := op.execution.recurrent.recurrent_attention_kind.text_or("")):
+            op_key = f"{op_key}:{rk}"
         return (
-            op.semantic_kind, op.role, layered, parts[2] if layered else op.op_id, len(op.logical_inputs),
+            op.semantic_kind, op.role, layered, op_key, len(op.logical_inputs),
             has_metadata_input(op), op.logical_attrs, tuple(dep.rsplit(".", 1)[-1] for dep in op.data_deps if "." in dep),
             binding_for(policy.caller_pins, op), stack_pin_slot,
             quant.activation_dtype, routed_activation_dtype(quant), quant.ffn_routed_weight, collective_rank_count(op),
@@ -315,6 +318,14 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             enabled_passes |= {"norm_quant_fusion"}
 
         candidates, rejection = select_candidates(call, abi_query)
+        if logical_op.semantic_kind == "gated_rmsnorm" and not rejection:
+            gdn_norm_gate = SPEC.desc("gdn_norm_gate")
+            kda_norm_gate = SPEC.desc("kda_norm_gate")
+            rec_kind = call.abi.recurrent_attention_kind.text_or("") or logical_op.execution.recurrent.recurrent_attention_kind.text_or("")
+            if rec_kind == "gdn" or call.native_kind == gdn_norm_gate.symbol:
+                candidates = (gdn_norm_gate,)
+            elif rec_kind == "kda" or call.native_kind == kda_norm_gate.symbol:
+                candidates = (kda_norm_gate,)
         boundary = call.swiglu_boundary
         contracted = (logical_op.semantic_kind == "megamoe" or boundary.present
                       or SPEC.desc("swiglu_quantize") in candidates or SPEC.desc("swiglu_group_quant") in candidates)

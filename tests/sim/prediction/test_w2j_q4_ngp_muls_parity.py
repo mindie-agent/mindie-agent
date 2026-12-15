@@ -14,29 +14,76 @@ from __future__ import annotations
 from collections import Counter
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import _DECLARED_TRITON_ABIS
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest, VerifyRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    SpeculationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3, _A5 = "Ascend910_9362", "Ascend950DT_9582"
 _RC1, _NIGHTLY = StackReleasePin.ASCEND_V0340RC1.value, StackReleasePin.ASCEND_NIGHTLY.value
 
 
 def _launch_counts(model: str, hw: str, options: dict[str, object]) -> Counter[str]:
-    case = compose_case(model, hw, options={**options, "admission_mode": _PROBE})
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
-    plan.validate_executable_abis()
+    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
+    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
+    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    sp = options.get("sp")
+    flashcomm1 = options.get("enable_flashcomm1")
+    layers = options.get("layers")
+    n_routed = options.get("n_routed_experts")
+    quant = options.get("quant")
+    kv_dtype = options.get("kv_cache_dtype")
+    stack_pin = options.get("stack_version")
+    torch_compile = options.get("enable_torch_compile")
+    raw_cap = options.get("graph_capture_mode")
+    graph_capture = "eager" if raw_cap == "none" else UNSET
+    spec_method = options.get("spec_method")
+    proposals = options.get("mtp_proposal_tokens")
+    has_mtp = isinstance(proposals, int) and proposals > 0
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=hw, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, sp=sp if isinstance(sp, bool) else UNSET),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin=stack_pin if isinstance(stack_pin, str) else UNSET),
+        opt=OptimizationSpec(
+            quant=quant if isinstance(quant, str) else UNSET,
+            kv_cache_dtype=kv_dtype if isinstance(kv_dtype, str) else UNSET,
+            graph_capture=graph_capture,
+            torch_compile=torch_compile if isinstance(torch_compile, bool) else UNSET,
+            flashcomm1=flashcomm1 if isinstance(flashcomm1, bool) else UNSET,
+        ),
+        speculation=SpeculationSpec(
+            method=(spec_method if isinstance(spec_method, str) else "mtp") if has_mtp else UNSET,
+            proposal_tokens=proposals if has_mtp else UNSET,
+        ),
+        expert=ExpertOverrides(
+            layers=layers if isinstance(layers, int) else UNSET,
+            n_routed_experts=n_routed if isinstance(n_routed, int) else UNSET,
+        ),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = VerifyRequest(bs=1, ctx=512, proposal_tokens=proposals) if has_mtp else DecodeRequest(bs=1, ctx=512)
+    step = resolve_step(scenario, req)
+    compiled = compile_logical_step(step)
+    compiled.physical_plan.validate_executable_abis()
     counts: Counter[str] = Counter()
-    for kernel in plan.kernels_by_rank[0][1]:
+    for kernel in compiled.physical_plan.kernels_by_rank[0][1]:
         for sym in kernel.abi_binding.device_kernel_expansion:
             counts[sym] += 1
     return counts
@@ -52,15 +99,12 @@ def test_qwen38_flash_next_non_mtp_vs_mtp_and_ngp17() -> None:
         "spec_method": "qwen3_5_mtp", "mtp_proposal_tokens": 3, "stack_version": _NIGHTLY,
     })
     assert (mtp["QuantBatchMatmulV3"], mtp["DequantSwigluQuant"], mtp["SwiGlu"]) == (3, 0, 10)
-    tp8_case = compose_case("qwen3.8-flash-next", _A3, options={
-        "layers": 24, "n_routed_experts": 64, "tp": 8, "ep": 8,
-        "sp": True, "enable_flashcomm1": True, "quant": "w8a8_dynamic",
-        "stack_version": _RC1, "admission_mode": _PROBE,
-    })
     with pytest.raises(ModelingError, match=r"NGP#17:.*lastdim=160:requires_multiple_of_64"):
-        spine = CanonicalOriginSpine(tp8_case)
-        inv = spine.resolve_invocation(StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
-        spine.compile_physical_plan(inv.program, inv)
+        _launch_counts("qwen3.8-flash-next", _A3, {
+            "layers": 24, "n_routed_experts": 64, "tp": 8, "ep": 8,
+            "sp": True, "enable_flashcomm1": True, "quant": "w8a8_dynamic",
+            "stack_version": _RC1,
+        })
     q4 = _launch_counts("qwen4-35b-a3b", _A3, {
         "layers": 4, "tp": 2, "dp": 1, "ep": 2, "quant": "w8a8_dynamic",
         "stack_version": StackReleasePin.ASCEND_QWEN4_PREVIEW.value,

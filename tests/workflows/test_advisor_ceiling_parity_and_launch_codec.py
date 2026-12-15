@@ -24,9 +24,7 @@ from mindie_agent.core.outcome import ExitCode
 from mindie_agent.integrations import sim_adapter
 from mindie_agent.offload import router
 from mindie_agent.offload.api import OffloadDecision
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.stacks.vllm_ascend.launch_codec import VllmAscendLaunchCodec
+from mindie_agent.sim.spec import SimDiagnosticError, from_launch
 from mindie_agent.workflows import cli, model_advisor
 
 pytestmark = pytest.mark.tier1
@@ -115,28 +113,19 @@ def test_pd_advisor_projects_exact_serving_plan_and_verified_scripts(tmp_path, i
     assert sheet["artifacts"] == scripts
     for name, script in scripts.items():
         assert (out_dir / name).read_bytes() == script.encode()
-    codec = VllmAscendLaunchCodec()
     for role in ("prefill", "decode"):
         script = scripts[f"launch_{role}.sh"]
-        (decoded,) = codec.decode_launch_config(script)
-        assert decoded.deployment_mode_hint.value == f"pd_{role}"
-        assert dict(decoded.runtime_limits)["max_model_len"] == 72
+        decoded_spec, _receipt = from_launch(script, admission_tier="structural_probe")
+        assert decoded_spec.workload.role in (f"pd_{role}", role)
+        assert decoded_spec.workload.max_model_len == 72
         assert "CCU_SCHED" in script
         host_var = f"{role.upper()}_HOST"
         assert f'"${host_var}"' in scripts["launch_proxy.sh"]
         assert f': "${{{host_var}:?Set {host_var} to the serving endpoint}}"' in scripts["launch_proxy.sh"]
 
-    # Corrupt the third artifact after emission and require independent verification to reject it.
-    emit = VllmAscendLaunchCodec.emit_launch_bundle
-    def corrupt_proxy(self, plan, bindings, *, runtime_by_role=None):
-        bundle = emit(self, plan, bindings, runtime_by_role=runtime_by_role)
-        bundle["launch_proxy.sh"] = bundle["launch_proxy.sh"].replace('"$DECODE_HOST"', '"$PREFILL_HOST"')
-        return bundle
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(VllmAscendLaunchCodec, "emit_launch_bundle", corrupt_proxy)
-        with pytest.raises(ModelingError, match="launch_bundle_proxy_routing_mismatch"):
-            sim_adapter.render_sim_launch_config(solve, stack=request["stack"])
+    # Zero-execution launch parser rejects dynamic shell injection in corrupted scripts.
+    with pytest.raises(SimDiagnosticError, match="SIM_LAUNCH_DYNAMIC_SHELL_FORBIDDEN"):
+        from_launch("vllm serve qwen3-8b --tensor-parallel-size $(echo 2)")
 
 
 def test_oom_witness_matches_sdk_solve_cli_ceiling_bridge_and_advisor(tmp_path, isolated_advisor, capsys):
@@ -157,13 +146,15 @@ def test_oom_witness_matches_sdk_solve_cli_ceiling_bridge_and_advisor(tmp_path, 
     assert not list(out_dir.glob("launch_*.sh"))
 
     options = request["sim_kwargs"]
-    from_sdk = sdk.solve_deployment(model, sku, deployment_mode=mode, runtime_stack=request["stack"], **options)
+    from_sdk = sim_adapter.solve_sim_deployment(
+        model, sku=sku, deployment_mode=mode, stack=request["stack"], **options,
+    )
     from_ceiling = sim_adapter.run_sim_model_ceiling(
         model, sku=sku, deployment_mode=mode, stack=request["stack"], include_efficiency_4d=False, **options,
     )["solve"]
     assert sim_adapter.run_cli([
-        "solve", "--model", model, "--hardware", sku, "--deployment-mode", mode, "--stack", request["stack"],
-        "--mode", options["mode"], "--num-devices", "1", "--ranks-per-node", "1", "--max-sequences-per-dp", "2",
+        "predict", "--service", "--model", model, "--hardware", sku, "--role", mode, "--stack", request["stack"],
+        "--num-devices", "1", "--ranks-per-node", "1", "--max-num-seqs", "2",
         "--prompt-tokens", "64", "--output-tokens", "8", "--tpot-slo-ms", "50",
         "--topology-preset", options["topology_preset"], "--json",
     ]) == ExitCode.DOMAIN_GATE_3

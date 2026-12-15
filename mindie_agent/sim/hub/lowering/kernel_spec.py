@@ -33,24 +33,22 @@ from mindie_agent.sim.ir import op_semantics as _os
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT as _ES
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import (
-    swiglu_boundary_logical as _swb,
-)
 from mindie_agent.sim.prediction.operators.grouped_moe import leaf as _gm
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL as _PCP_SP
 from mindie_agent.sim.prediction.operators.paged_mla import paged_mla_dispatch as _pmd
 from mindie_agent.sim.prediction.operators.rotary.common import ROTARY_MUL_ABI as _ROT_ABI
 from mindie_agent.sim.prediction.operators.triton import ALL_TRITON_IMPLEMENTATION_IDS as _TRI_IDS
 from mindie_agent.sim.prediction.operators.triton import profiles as _tp
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError as _ME
 from mindie_agent.sim.schema.common import dtype_bytes as _db
 from mindie_agent.sim.schema.operators import operator_choice as _oc
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 from . import specs_domain as _sd
 from . import specs_matrix_attn as _sm
 from . import types as _t
 from .semantics import semantic_kind as _sk
+from .ssa_ops import swiglu_boundary_logical as _swb
 from .types import RANK_2 as _R2
 from .types import RANK_3 as _R3
 from .types import Graph, Node, Values
@@ -173,6 +171,7 @@ def _cache_sp(c: _Ctx) -> _ls.CacheCommitKernelSpec:
         rb = round(ex.memory.cache_row_bytes.value) if ex.memory.cache_row_bytes.present else (ceil(prod(rsh) * _db(sz_dt)) if csh else 0)
     else:
         dt = sdt
+        r = c.d.write_rows.value_or(sh[0] if len(sh) >= _R3 else r)
         wb = _t.declared_cache_write_bytes(n, by_id=c.bid, output_dtype=odt) if r else None
         rb = (
             0 if not r else round(wb / r) if wb is not None

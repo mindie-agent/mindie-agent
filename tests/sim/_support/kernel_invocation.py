@@ -52,13 +52,13 @@ from mindie_agent.sim.ir.physical_plan import (
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.operator_replay import OperatorProgramReplay
-from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.mechanism import OperatorPlan, PlannedRecipe, Work
 from mindie_agent.sim.prediction.program import KernelProgram, Stage
 from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_contracts import (
     AdmissionDecision,
     evaluate_five_tuple_admission,
     load_five_tuple_ledger,

@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.frontend.driver import admit_and_compile_step
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, OpFamilyId, PortName
 from mindie_agent.sim.ir.domain_types import AxisName
 from mindie_agent.sim.ir.graph_rewriter import build_def_use_index
@@ -47,10 +47,19 @@ from mindie_agent.sim.ir.op_semantics import CollectiveSemantics, VectorSemantic
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.sharding import local_tp, sequence_parallel
 from mindie_agent.sim.prediction.topology import Topology
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.parallel import LinearShardingPlan
 from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    SimulationSpec,
+)
+from mindie_agent.sim.spec.types import ParallelSpec as SpecParallelSpec
+from tests.sim.hub._fixtures import compose_hub_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _SHARDING_DIR = Path(__file__).resolve().parents[3] / "mindie_agent" / "sim" / "prediction" / "sharding"
@@ -198,7 +207,7 @@ def test_sequence_parallel_logical_constructors_and_reshard_bytes() -> None:
 
 
 def test_sequence_parallel_close_output_logical_pad_and_mmrs_fusion() -> None:
-    case = compose_case("qwen3-32b", "Ascend910_9382", options={
+    case = compose_hub_case("qwen3-32b", "Ascend910_9382", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 4, "dp": 1, "ep": 1, "quant": "bf16",
     })
     plan_pad = _sp_plan(tokens_global=8, input_rows=5, tp=4, sp_pad_provider="cat_zeros")
@@ -238,7 +247,7 @@ def test_sequence_parallel_close_output_logical_pad_and_mmrs_fusion() -> None:
 
 
 def test_local_tp_logical_column_shared_gather_row_prequant_and_paired_ffn() -> None:
-    case = compose_case("qwen3-32b", "Ascend910_9382", options={
+    case = compose_hub_case("qwen3-32b", "Ascend910_9382", options={
         "admission_mode": _PROBE, "layers": 1, "dp": 2, "tp": 1, "ep": 1, "quant": "bf16",
     })
     parallel = replace(case.runtime.parallel, linear_sharding=LinearShardingPlan((
@@ -318,7 +327,7 @@ def test_local_tp_logical_column_shared_gather_row_prequant_and_paired_ffn() -> 
 
 
 def test_local_tp_cohort_logical_vocab_alignment_and_idle_synthesis() -> None:
-    case = compose_case("qwen3-32b", "Ascend910_9382", options={
+    case = compose_hub_case("qwen3-32b", "Ascend910_9382", options={
         "admission_mode": _PROBE, "layers": 1, "dp": 2, "tp": 1, "ep": 1, "quant": "bf16",
     })
     parallel = replace(case.runtime.parallel, linear_sharding=LinearShardingPlan((("dense_mlp", 2),)))
@@ -451,22 +460,25 @@ def test_tp_mc2_overlap_fusion_logical_agmm_and_mmrs_preserve_fusion_contracts()
 
 def test_local_tp_situ_mxfp_paired_ffn_work_conservation() -> None:
     """Paired FFN MXFP8 quantizer after SiTU preserves SituMxQuant contraction algebra."""
-    from mindie_agent.sim.schema.step import StepRequest
-
-    case = compose_case("kimi-k3.1-pro-w4a8-mxfp", "Ascend950DT_9582", options={
-        "admission_mode": _PROBE,
-        "layers": 1, "tp": 1, "dp": 4, "ep": 1, "graph_capture_mode": "none",
-        "linear_sharding": LinearShardingPlan((
-            ("dense_mlp", 4), ("attention_output", 4), ("attention_input", 4),
-        )),
-    })
-    spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", tokens=8, context=128, sequences=8, admission_mode=_PROBE)
-    span_ms = spine.measure_step_span_ms(step)
+    spec = SimulationSpec(
+        model="kimi-k3.1",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+        parallel=SpecParallelSpec(
+            tp=1, dp=4, ep=1,
+            linear_sharding=(("dense_mlp", 4), ("attention_output", 4), ("attention_input", 4)),
+        ),
+        opt=OptimizationSpec(quant="w4a8_mxfp", graph_capture="eager"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    resolved_step = resolve_step(scenario, DecodeRequest(bs=8, ctx=128))
+    compiled = admit_and_compile_step(resolved_step)
+    span_ms = compiled.evaluated_origin.value.summary.step_span_us / 1000.0
     assert span_ms > 0.0
-    inv = spine.resolve_invocation(step)
-    down_quant = next(n for n in inv.logical_graph.nodes_by_rank[0][1] if n.op_id == "s0.l0.down.quantize")
-    gate_quant = next(n for n in inv.logical_graph.nodes_by_rank[0][1] if n.op_id == "s0.l0.gate_up:local_tp:quantize")
+    rank0_nodes = compiled.verified_program.graph.nodes_by_rank[0][1]
+    down_quant = next(n for n in rank0_nodes if n.op_id == "s0.l0.down_quant")
+    gate_quant = next(n for n in rank0_nodes if n.op_id == "s0.l0.gate_up_quant")
     assert not (down_quant.semantics.present and isinstance(down_quant.semantics.value, VectorSemantics))
     assert gate_quant.semantics.present and isinstance(gate_quant.semantics.value, VectorSemantics)
 

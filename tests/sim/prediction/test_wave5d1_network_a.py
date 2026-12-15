@@ -15,14 +15,15 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from _support.memory_cases import budget_memory, case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.capacity import Memory, MemoryPolicy
 from mindie_agent.sim.prediction.network.capacity_window import (
     _vram_max_sequences_per_dp,
     capacity_window,
@@ -51,21 +52,61 @@ from mindie_agent.sim.prediction.network.unmodeled_gate import (
 from mindie_agent.sim.prediction.scheduler.progress import Progress
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
-from mindie_agent.sim.schema.model import RequestSpec, SloSpec
+from mindie_agent.sim.schema.model import ModelSpec, RequestSpec, SloSpec, WorkloadSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
 from mindie_agent.sim.schema.step import (
     OperatorSequenceRow,
     OpOccurrence,
     StepEvaluation,
     StepRequest,
 )
+from tests.sim.hub._fixtures import compose_hub_case, evaluate_hub_step
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
 
+def _declared_case(*, dp: int = 1, tp: int = 1, pp: int = 1, ep: int = 1, prompt: int = 4, output: int = 3) -> Case:
+    ranks = dp * tp * pp
+    machine = parse_hardware({
+        "name": "declared-gpu", "architecture": "declared", "num_devices": ranks,
+        "device": {"memory_bytes": 1024 ** 3, "compute_peaks": {"bf16": 1e9, "fp32": 1e9},
+                   "rates": {"memory": 1e9, "vector": 1e9}, "compute_units": 4},
+        "links": [{"name": "fabric", "capacity_bytes_per_ms": 1000,
+                   "members": list(range(ranks)), "semantics": "shared"}],
+    })
+    model = ModelSpec(
+        name="geometry", layers=2, hidden_size=32, num_heads=4,
+        head_dim=8, intermediate_size=64, vocab_size=128, num_kv_heads=2,
+    )
+    workload = WorkloadSpec((RequestSpec("r", 0.0, prompt, output),))
+    runtime = Software(parallel=ParallelSpec(dp=dp, tp=tp, pp=pp, ep=ep), max_num_batched_tokens=16)
+    return parse_case(Case(machine=machine, model=model, workload=workload, runtime=runtime))
+
+
+def _budget_memory(budget_bytes: int) -> Memory:
+    base = _declared_case()
+    tuned = replace(
+        base,
+        runtime=replace(
+            base.runtime,
+            kv_block_size=1,
+            gpu_memory_utilization=1.0,
+            memory={"derive_workspace": False},
+        ),
+    )
+    weights = Memory(tuned).weights
+    dies = tuple(
+        replace(die, memory_bytes=int(weights[index % len(weights)] + budget_bytes))
+        for index, die in enumerate(tuned.machine.dies)
+    )
+    return Memory(replace(tuned, machine=replace(tuned.machine, dies=dies)), MemoryPolicy(derive_workspace=False))
+
+
 def test_capacity_search_agrees_with_rank_window_admission() -> None:
-    memory = budget_memory(2200)
+    memory = _budget_memory(2200)
     sizing = {"context": 4, "tokens_per_seq": 1, "output_budget": 3, "async_scheduling": False}
     windows = [
         capacity_window(memory.case, sequences=batch, **sizing)
@@ -82,7 +123,7 @@ def test_capacity_search_agrees_with_rank_window_admission() -> None:
 
 
 def test_hardware_scales_and_serialized_operator_work() -> None:
-    parsed = parse_case(case(tp=2))
+    parsed = _declared_case(tp=2)
     base = extract_hardware_peaks(parsed)
     scaled_case = scale_case_hardware(parsed, hbm_bw_scale=2.0, vector_ops_scale=3.0, link_bw_scale=2.0)
     scaled = extract_hardware_peaks(scaled_case)
@@ -150,9 +191,7 @@ def test_transport_receipt_deduplicates_shared_source_views() -> None:
 
 
 def test_sla_report_preserves_capacity_and_baseline_metrics() -> None:
-    from mindie_agent.sim import api
-
-    parsed = api.compose_case("qwen3-32b", "a3", options={
+    parsed = compose_hub_case("qwen3-32b", "a3", options={
         "admission_mode": _PROBE,
         "layers": 1, "tp": 1, "prompt_tokens": 16, "output_tokens": 2,
     })
@@ -162,6 +201,7 @@ def test_sla_report_preserves_capacity_and_baseline_metrics() -> None:
     report = CanonicalOriginSpine.solve_sla_sizing(
         parsed, admission_mode=_PROBE, sla_ms=100.0, context=16, max_sequences_per_dp=1, output_budget=2,
         scenarios=DEFAULT_SLA_SCENARIOS[:1], fast_span_probes=False,
+        evaluate_step=lambda c, req: evaluate_hub_step(c, req).evaluated_origin,
     )
     baseline, = report["scenarios"]
     assert baseline["scenario_id"] == "baseline"
@@ -211,7 +251,6 @@ def test_unmodeled_report_and_declaration_publish_same_onboarding_schema() -> No
 
 
 def test_peaks_transport_accepts_native_logical_and_physical_kernels() -> None:
-    from mindie_agent.sim import api
     from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability
     from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId
     from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
@@ -225,7 +264,7 @@ def test_peaks_transport_accepts_native_logical_and_physical_kernels() -> None:
     from mindie_agent.sim.prediction.collectives.topology import Topology
     from mindie_agent.sim.prediction.network.peaks import _logical_node_from_input
 
-    parsed = api.compose_case("qwen3-32b", "a3", options={"tp": 2, "layers": 1, "quant": "bf16"})
+    parsed = compose_hub_case("qwen3-32b", "a3", options={"tp": 2, "layers": 1, "quant": "bf16"})
     topo = Topology(parsed.machine, parsed.runtime.parallel)
     logical_op = LogicalOpNode(
         op_id="s0.l3.tp_ar",

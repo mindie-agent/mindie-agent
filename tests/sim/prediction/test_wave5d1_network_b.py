@@ -13,7 +13,6 @@
 from dataclasses import replace
 
 import pytest
-from mindie_agent.sim import api
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import Slot
@@ -44,6 +43,7 @@ from mindie_agent.sim.prediction.runtime.host_submission import ScheduledIterati
 from mindie_agent.sim.prediction.runtime.stage import Stage
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.schema.step import MS_PER_SECOND
+from tests.sim.hub._fixtures import compose_hub_case
 
 _SKU = "Ascend950DT_9582"
 _FIXPIPE = "fixpipe@r0:s0"
@@ -52,7 +52,7 @@ _MEMORY = "memory@r0:s0"
 
 @pytest.fixture(scope="module")
 def case():
-    return api.compose_case("qwen3-32b", _SKU, options={
+    return compose_hub_case("qwen3-32b", _SKU, options={
         "tp": 1, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
     })
 
@@ -238,7 +238,7 @@ def test_cost_pricing_and_primitive_key_on_logical_and_physical_ops() -> None:
     from mindie_agent.sim.observations.bench_packets import PRIMITIVE_KEY_FIELDS
     from mindie_agent.sim.prediction.network.cost import primitive_key
 
-    parsed = api.compose_case("qwen3-32b", _SKU, options={
+    parsed = compose_hub_case("qwen3-32b", _SKU, options={
         "tp": 1, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
     })
     cost = CostModel(parsed)
@@ -369,7 +369,7 @@ def test_analysis_receipt_row_and_attribution_plan_on_native_ir() -> None:
     from mindie_agent.sim.prediction.network.analysis import _receipt_operator_row
     from mindie_agent.sim.prediction.network.attribution import _declared_plan_work
 
-    parsed = api.compose_case("qwen3-32b", _SKU, options={
+    parsed = compose_hub_case("qwen3-32b", _SKU, options={
         "tp": 1, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
     })
     logical_node = LogicalOpNode(

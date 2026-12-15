@@ -25,9 +25,9 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 from tests.sim.live_npu_arch import require_live_arch
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE

@@ -11,11 +11,11 @@
 """PD physical capacity, generation fences, and offload byte accounting."""
 
 import os
-from fractions import Fraction
 
 import pytest
+from _support.clean_step import build_clean_spec, compose_clean_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
 from mindie_agent.sim.prediction.capacity import MemoryPolicy
 from mindie_agent.sim.prediction.disaggregated.serving import (
@@ -24,13 +24,13 @@ from mindie_agent.sim.prediction.disaggregated.serving import (
     predict_pd,
 )
 from mindie_agent.sim.prediction.evaluation import context_for
-from mindie_agent.sim.prediction.frontend.sparse_offload_builders import (
-    OFFLOAD_COLD_FIRST_DECODE,
-    OFFLOAD_INACTIVE_REQUEST,
-    OFFLOAD_STEADY_LONG_DECODE,
-    _classify_decode_requests,
-)
 from mindie_agent.sim.prediction.graph_analysis import DeclaredGraphReplay
+from mindie_agent.sim.prediction.memory_traffic import (
+    AttentionAccessSpec,
+    AttentionSchedule,
+    plan_attention_traffic,
+    require_machine_memory_hierarchy,
+)
 from mindie_agent.sim.prediction.offload.kv import _PreemptOffload, _schedule_memcache_import
 from mindie_agent.sim.prediction.pd_connector import PDConnector, PDHandoff, PDTransfer
 from mindie_agent.sim.prediction.runtime.contracts import Event
@@ -38,11 +38,12 @@ from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.runtime.engine_types import Resource
 from mindie_agent.sim.prediction.runtime.host_submission import ScheduledIteration
 from mindie_agent.sim.prediction.runtime.ledger import Ledger
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.stack_solvers import validate_sparse_kv_offload
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import plain_json_object, project_json
-from mindie_agent.sim.schema.stack import PdKvTransferSpec
-from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.schema.stack_scheduling import PdKvTransferSpec
 
 pytestmark = pytest.mark.tier0
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -144,39 +145,72 @@ def test_v1_timeout_never_releases_before_protocol_and_reader_fences(protocol_bo
     assert not domain.grants
 
 
-@pytest.mark.parametrize(("miss_rate", "steady_bytes"), ((0, 0), (0.07, 112), (Fraction(7, 100), 112)))
-def test_sparse_tri_state_uses_exact_miss_rows(miss_rate: float | Fraction, steady_bytes: int) -> None:
-    views = (
-        RequestView("short", 1, 99, True, "decode"),
-        RequestView("cold", 2, 200, True, "decode"),
-        RequestView("steady", 2, 200, True, "decode"),
-        RequestView("capped", 20, 200, True, "decode"),
+def test_sparse_kv_offload_p22_guards_and_attention_traffic(small_case: Case) -> None:
+    glm = load_model("glm-5.3-flash")
+    validate_sparse_kv_offload(glm, "A3", sparse_kv_offload=True, kv_cache_dtype="bf16")
+    with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_a2_a3_only"):
+        validate_sparse_kv_offload(glm, "A5", sparse_kv_offload=True, kv_cache_dtype="bf16")
+    with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_requires_uncompressed_index_topk"):
+        validate_sparse_kv_offload(load_model("qwen3-8b"), "A3", sparse_kv_offload=True, kv_cache_dtype="bf16")
+    pp2_parallel = resolve_scenario(build_clean_spec(
+        "glm-5.3-flash", "Ascend910_9362", options={
+            "admission_mode": _PROBE, "layers": 4, "pp": 2, "tp": 1, "num_devices": 2, "language_model_only": True,
+        },
+    )).parallel
+    with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_requires_pcp_dcp_pp_1"):
+        validate_sparse_kv_offload(
+            glm,
+            "A3",
+            sparse_kv_offload=True,
+            kv_cache_dtype="bf16",
+            parallel=pp2_parallel,
+        )
+    with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_buffer_below_topk"):
+        validate_sparse_kv_offload(
+            glm, "A3", sparse_kv_offload=True, kv_cache_dtype="bf16", topk_buffer_size=128,
+        )
+    hierarchy = require_machine_memory_hierarchy(small_case.machine)
+    zero = plan_attention_traffic(
+        AttentionAccessSpec((1,), (200,), row_bytes=8, topk=100, selected_rows_known=True),
+        hierarchy,
+        AttentionSchedule(),
     )
-    result = _classify_decode_requests(
-        views, topk_buffer_size=100, topk_width=100, block_size=1, kv_row_bytes=8, miss_rate=miss_rate,
-        slot_ready_by_request={"cold": False, "steady": True, "capped": True}, slot_residency_by_request=None,
+    active = plan_attention_traffic(
+        AttentionAccessSpec((1,), (200,), row_bytes=8, topk=100, selected_rows_known=False),
+        hierarchy,
+        AttentionSchedule(),
     )
-    assert result["request_states"] == (
-        OFFLOAD_INACTIVE_REQUEST, OFFLOAD_COLD_FIRST_DECODE,
-        OFFLOAD_STEADY_LONG_DECODE, OFFLOAD_STEADY_LONG_DECODE,
-    )
-    assert {key: row["miss_h2d_bytes"] for key, row in result["per_request_offload"].items()} == {
-        "short": 0, "cold": 800, "steady": steady_bytes, "capped": min(800, steady_bytes * 10),
-    }
-    assert result["per_request_offload"]["steady"]["miss_pairs"] == (14 if miss_rate else 0)
+    assert zero.logical_read_bytes == zero.hbm_read_bytes == 0
+    assert active.logical_read_bytes > 0 and active.hbm_read_bytes > 0
 
 
 @pytest.fixture(scope="module")
 def small_case() -> Case:
-    return api.compose_case("qwen3-8b", "a5", options={
+    return compose_clean_case("qwen3-8b", "a5", options={
         "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": 32, "output_tokens": 2, "concurrency": 1, "tp": 1, "num_devices": 1,
     })
 
 
 def test_pd_serving_releases_source_through_the_ack_boundary(small_case: Case) -> None:
+    raw_case = {
+        "machine": plain_json_object(small_case.machine.to_dict()),
+        "model": plain_json_object(small_case.model.to_dict()),
+        "workload": plain_json_object(small_case.workload.to_dict()),
+        "runtime": {
+            "parallel": plain_json_object(small_case.runtime.parallel.to_dict()),
+            "max_num_seqs": small_case.runtime.max_num_seqs,
+            "max_num_batched_tokens": small_case.runtime.max_num_batched_tokens,
+            "max_model_len": small_case.runtime.max_model_len,
+            "kv_block_size": small_case.runtime.kv_block_size,
+            "graph_capture_mode": small_case.runtime.graph_capture_mode,
+            "submission": plain_json_object(small_case.runtime.submission),
+            "admission": plain_json_object(project_json(small_case.runtime.admission)),
+        },
+        "slo": plain_json_object(small_case.slo.to_dict()),
+    }
     report = plain_json_object(project_json(predict_pd(
-        {**plain_json_object(small_case.to_dict()),
+        {**raw_case,
          "pools": {"prefill": {"slo": {"ttft_ms": 100}}, "decode": {"slo": {"tpot_ms": 100}}},
          "connector": {"bytes_per_s": 12.5e9, "receive_storage": "staging"}},
         transfer_spec=PdKvTransferSpec("blocking", protocol="v2", transport_path="ubmem"),

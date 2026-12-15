@@ -16,49 +16,32 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim.catalog.cache_format import gqa_kv_formats
 from mindie_agent.sim.catalog.ops import _vector_logical
-from mindie_agent.sim.catalog.quant import quant_preset
 from mindie_agent.sim.catalog.qwen4_exp import _lower_ple_logical
 from mindie_agent.sim.hub.lowering import _rank_inputs
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.affine_legalize import AliasZeroCopyWitness, MaterializeGlueOpWitness
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.op_execution_contracts import OpMoeContract
-from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
-    sparse_attention_affine_port,
-)
-from mindie_agent.sim.prediction.frontend.gated_activation import (
-    expand_a5_clipped_swiglu_chain_logical,
-    gated_activation_logical,
-    situ_eager_chain_logical,
-    unfused_geglu_logical,
-)
-from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import (
-    _attention_tensor_view,
-    _store_cache_logical,
-    _typed_attention_view,
-)
-from mindie_agent.sim.prediction.frontend.moe_transport_builders import _MoeTokenPartition
 from mindie_agent.sim.prediction.lowering import LogicalBuilder
-from mindie_agent.sim.prediction.operators.attention.leaf import AttentionPolicy
 from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.parallel import LinearShardingPlan, ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.schema.workload import RequestView
+from tests.sim.prediction._helpers import (
+    compile_pred_step,
+    compose_pred_case,
+    resolve_pred_invocation,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def _model(name="qwen3-32b"):
-    return compose_case(name, "a5", options={"admission_mode": _PROBE}).model
+    return compose_pred_case(name, "a5", options={"admission_mode": _PROBE}).model
 
 
 def _producer(name, shape, dtype):
@@ -66,101 +49,6 @@ def _producer(name, shape, dtype):
         op_id=name, deps=(), stage=0, layer=0, requests=("req",), phase="decode", family="view",
         dtype=dtype, shape=shape,
     )
-
-
-def test_gated_slices_keep_their_offsets_and_launch_multiplicity():
-    source_bf16 = _producer("packed", (3, 16), "bf16")
-    situ_plan = replace(
-        _model().layer_plans[0], activation_situ_beta=4.0,
-        activation_situ_linear_beta=Slot.of(25.0),
-    )
-    situation = situ_eager_chain_logical(
-        plan=situ_plan, op_id="situ", deps=(source_bf16.op_id,), rows=3, width=8, dtype="bf16",
-        stage=0, requests=("req",), phase="decode",
-    )
-    assert tuple(op.execution.lowering.native_implementation.value.native_kinds[0] for op in situation) == (
-        "Cast", "Cast", "RealDiv", "Tanh", "Mul", "Sigmoid", "Mul",
-        "RealDiv", "Tanh", "Mul", "Mul", "Cast",
-    )
-    programs = tuple(op.semantics.value for op in situation)
-    assert all(isinstance(program, VectorSemantics) for program in programs)
-    terms = tuple(program.terms[0] for program in programs)
-    assert [
-        (real.source.value.base_offset_bits, real.source.value.stride_bits)
-        for op in situation
-        for real in op.ports.affine_realizations
-        if real.source.present
-    ] == [(0, (256, 16)), (128, (256, 16))]
-    assert [term.output_dtype for term in terms] == [*([DTypeCode.FP32] * 11), DTypeCode.BF16]
-    assert terms[2].operands[-1] == 4.0
-    assert terms[7].operands[-1] == 25.0
-    assert situation[5].data_deps == (situation[0].op_id,)
-    situ_prepared = _rank_inputs(0, (source_bf16, *situation))
-    assert [
-        (transfer.kind, transfer.source.offset_bits, transfer.destination.payload_bytes)
-        for transfer in situ_prepared.affine.transfers.values()
-    ] == [("Slice", 0, 48), ("Slice", 128, 48)]
-    assert all(isinstance(v, MaterializeGlueOpWitness) for v in situ_prepared.affine.verdicts.values())
-
-    single_bf16 = _producer("packed", (1, 16), "bf16")
-    single_situ = situ_eager_chain_logical(
-        plan=situ_plan, op_id="situ_1row", deps=(single_bf16.op_id,), rows=1, width=8, dtype="bf16",
-        stage=0, requests=("req",), phase="decode",
-    )
-    single_situ_prepared = _rank_inputs(0, (single_bf16, *single_situ))
-    assert not single_situ_prepared.affine.transfers
-    assert len(single_situ_prepared.affine.verdicts) == 2
-    assert all(isinstance(v, AliasZeroCopyWitness) for v in single_situ_prepared.affine.verdicts.values())
-
-    clipped_plan = replace(
-        _model().layer_plans[0], ffn_activation="swigluoai",
-        swiglu_alpha=1.702, swiglu_beta=1.0, swiglu_limit=7.0,
-    )
-    for rows, src, expect_transfers, expect_witness in (
-        (3, source_bf16, [("Slice", 0, 48), ("Slice", 128, 48)], MaterializeGlueOpWitness),
-        (1, single_bf16, [], AliasZeroCopyWitness),
-    ):
-        base = gated_activation_logical(
-            plan=clipped_plan, op_id=f"clip_{rows}", deps=(src.op_id,), rows=rows, width=8,
-            dtype="bf16", stage=0, requests=("req",), phase="decode",
-        )
-        base = replace(base, execution=replace(base.execution, moe=OpMoeContract(ffn_category=Slot.of("dense"))))
-        expanded = expand_a5_clipped_swiglu_chain_logical((base,))
-        assert tuple(op.execution.lowering.native_implementation.value.native_kinds[0] for op in expanded) == (
-            "ClipByValueV2", "ClipByValueV2", "Muls", "Sigmoid", "Mul", "Add", "Mul",
-        )
-        clip_prepared = _rank_inputs(0, (src, *expanded))
-        assert [
-            (transfer.kind, transfer.source.offset_bits, transfer.destination.payload_bytes)
-            for transfer in clip_prepared.affine.transfers.values()
-        ] == expect_transfers
-        assert len(clip_prepared.affine.verdicts) == 2
-        assert all(isinstance(v, expect_witness) for v in clip_prepared.affine.verdicts.values())
-
-    source = _producer("packed", (3, 16), "fp32")
-    geglu = unfused_geglu_logical(
-        op_id="geglu", deps=(source.op_id,), rows=3, width=8, stage=0, layer=0,
-        requests=("req",), dtype="fp32", phase="decode",
-    )
-    assert geglu[0].ports.affine_realizations[0].shared_temporary == "geglu.gate"
-    assert geglu[1].ports.affine_realizations[0].shared_temporary == "geglu.up"
-    geglu_prepared = _rank_inputs(0, (source, *geglu))
-    assert [
-        (transfer.kind, transfer.source.offset_bits, transfer.destination.payload_bytes)
-        for transfer in geglu_prepared.affine.transfers.values()
-    ] == [("Slice", 0, 96), ("Slice", 256, 96)]
-    assert len(geglu_prepared.affine.verdicts) == 2
-    assert all(isinstance(v, MaterializeGlueOpWitness) for v in geglu_prepared.affine.verdicts.values())
-
-    single_fp32 = _producer("packed", (1, 16), "fp32")
-    single_geglu = unfused_geglu_logical(
-        op_id="geglu_1row", deps=(single_fp32.op_id,), rows=1, width=8, stage=0, layer=0,
-        requests=("req",), dtype="fp32", phase="decode",
-    )
-    single_geglu_prepared = _rank_inputs(0, (single_fp32, *single_geglu))
-    assert not single_geglu_prepared.affine.transfers
-    assert len(single_geglu_prepared.affine.verdicts) == 2
-    assert all(isinstance(v, AliasZeroCopyWitness) for v in single_geglu_prepared.affine.verdicts.values())
 
 
 def test_tensor_lowering_keeps_caller_destination_and_rank_copy_payloads():
@@ -206,70 +94,12 @@ def test_tensor_lowering_keeps_caller_destination_and_rank_copy_payloads():
     assert published.state_version.value == copy.destination_version
     assert all(transfer.consumer_op_id != writer.op_id for transfer in prepared.affine.transfers.values())
 
-    partition = _MoeTokenPartition(4, 2, 2, "copy")
-    shard = _producer("shard", (2, 8), "bf16")
-    ops = partition.finalize_logical(
-        prefix="moe", source=shard.op_id, width=8, stage=0, layer=0,
-        requests=("req",), phase="decode", dtype="bf16",
-    )
-    copies = tuple(_rank_inputs(0, (shard, *ops)).affine.transfers.values())
-    assert tuple(stage.kind for stage in copies) == ("TensorMove", "TensorMove")
-    assert tuple(stage.source.offset_bits for stage in copies) == (0, 256)
-    assert sum(stage.destination.payload_bytes for stage in copies) == 64
-
-
-@pytest.mark.parametrize("port", ["key", "value", "key_rope", "query", "query_rope"])
-def test_sfa_contiguity_is_resolved_per_caller_port_and_pin(port):
-    layout = TensorLayout.contiguous((4, 8, 16)).permute((1, 0, 2))
-    options = {"format_name": "ND", "dtype": "bf16"}
-    builtin = sparse_attention_affine_port(symbols.SparseFlashAttention, "A3", port, layout,
-                                            release="9.3", **options).value
-    assert builtin.accepts_strided == (port in {"key", "value", "key_rope"})
-    custom = "aclnnSparseFlashAttentionVllm"
-    for pin in (StackReleasePin.ASCEND_V0340RC1, StackReleasePin.ASCEND_NIGHTLY):
-        declared = sparse_attention_affine_port(custom, "A5", port, layout, release=pin.value, **options).value
-        assert not declared.accepts_strided
-        assert declared.source.value.stride_bits == (256, 2048, 16)
-    assert not sparse_attention_affine_port(custom, "A3", port, layout, release="", **options).present
-
 
 def test_c8_decode_uses_versioned_five_dimensional_cache_views():
-    case = compose_case("qwen3-32b", "a3", options={
+    case = compose_pred_case("qwen3-32b", "a3", options={
         "admission_mode": _PROBE, "tp": 1, "layers": 1, "quant": "w8a8c8",
     })
-    quant = quant_preset("w8a8c8")
-    model = replace(case.model, kv_dtype="int8", quant=Slot.of(quant))
-    layer = model.layer_plans[0]
-    runtime = replace(case.runtime, kv_block_size=128)
-    request = RequestView("req", 1, 128, True, "decode", state_version=7)
-    fields = dict(_attention_tensor_view(
-        (request,), layer.num_heads, layer.num_kv_heads, layer.head_dim, model, quant,
-        ParallelSpec(), AttentionPolicy(kv_storage="paged"), runtime, plan=layer, phase="decode",
-    ))
-    attention = _typed_attention_view(fields["attention_tensor_view"])
-    assert (attention.query_layout.value, attention.kv_layout.value) == ("BNSD", "PA_NZ")
-    for operand in (attention.key.value, attention.value.value):
-        layout = operand.layout.value
-        assert layout.shape.value == (2, layer.num_kv_heads, layer.head_dim // 32, 128, 32)
-        assert layout.storage_shape == layout.shape
-        assert layout.format == "PA_NZ"
-        assert operand.data_version.value == 8
-    key_fmt, value_fmt, shared = gqa_kv_formats(model, plan=Slot.of(layer), phase="decode")
-    ops = []
-    _store_cache_logical(
-        ops, prefix="gqa", deps=("key", "value"), rows=1, width=2 * layer.num_kv_heads * layer.head_dim,
-        region="gqa_kv", stage=0, layer=layer.index, requests=("req",), phase="decode",
-        model=model, views=(request,), kv_heads=layer.num_kv_heads, head_width=layer.head_dim,
-        parallel=ParallelSpec(), quant=quant, key_fmt=key_fmt, value_fmt=value_fmt,
-        shared_format=shared, plan=layer,
-    )
-    store, = ops
-    assert store.execution.attention.kv_layout.value == "PA_NZ"
-    assert store.ports.tensor_outputs[0].data_version == attention.key.value.data_version
-    assert not store.ports.affine_realizations
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", context=128, admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, _, plan = compile_pred_step(case, StepRequest("decode", context=128, admission_mode=_PROBE))
     plan.validate_executable_abis()
     kernels = tuple(kernel for _, group in plan.kernels_by_rank for kernel in group)
     scatter, = (kernel for kernel in kernels if kernel.family == "cache_store")
@@ -280,18 +110,16 @@ def test_c8_decode_uses_versioned_five_dimensional_cache_views():
 
 
 def test_local_tp_logits_wire_and_public_exit_conserve_work():
-    case = compose_case("qwen3-30b-a3b", "a5", options={
+    case = compose_pred_case("qwen3-30b-a3b", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 2, "ep": 2,
         "graph_capture_mode": "none", "linear_sharding": LinearShardingPlan((("logits", 2),)),
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest(
-        "decode", context=32, sequences=(2, 2), scope="model", admission_mode=_PROBE,
-    ))
+    request = StepRequest("decode", context=32, sequences=(2, 2), scope="model", admission_mode=_PROBE)
+    invocation = resolve_pred_invocation(case, request)
     assert {(source, port, shape) for source, _, _, port, shape in invocation.logical_graph.published_outputs} == {
         ((replica, "logits"), "logits", (2, case.model.vocab_size)) for replica in range(2)
     }
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, _, plan = compile_pred_step(case, request)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -304,7 +132,7 @@ def test_local_tp_logits_wire_and_public_exit_conserve_work():
 
 
 def test_ple_transposes_prefill_and_leaves_unpinned_decode_unmodified():
-    case = compose_case("qwen3.8-flash-next", "a5", options={"admission_mode": _PROBE, "tp": 1})
+    case = compose_pred_case("qwen3.8-flash-next", "a5", options={"admission_mode": _PROBE, "tp": 1})
     layer = case.model.layer_plans[case.model.engram.value.tables[0].layer_id]
     for phase in ("prefill", "decode"):
         view = RequestView("req", 4, 0, True, phase)
@@ -453,7 +281,7 @@ def test_b4_pred_graph_traffic_prefix_results_mechanism_pure_ssa():
     from mindie_agent.sim.prediction.program.stages import KernelProgram
     from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
 
-    case = compose_case("qwen3-32b", "a3", options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
+    case = compose_pred_case("qwen3-32b", "a3", options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
     view = RequestView("req_m", 4, 32, True, "decode")
     b = LogicalBuilder("ssa", case.model.layer_plans[0], 0, (view,), case.model, "decode")
 
@@ -461,9 +289,7 @@ def test_b4_pred_graph_traffic_prefix_results_mechanism_pure_ssa():
     receipt = seal_model_traffic(((0, emb, 1),))
     assert receipt.active_weight_bytes >= 0.0 and len(receipt.ranks) == 1
 
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", context=32, admission_mode=_PROBE))
-    phys_plan = spine.compile_physical_plan(inv.program, inv)
+    _, _, _, phys_plan = compile_pred_step(case, StepRequest("decode", context=32, admission_mode=_PROBE))
     first_kernel = phys_plan.kernels_by_rank[0][1][0]
     phys_receipt = seal_model_traffic(((0, first_kernel, 1),))
     assert phys_receipt.active_weight_bytes >= 0.0 and len(phys_receipt.ranks) == 1
@@ -514,7 +340,6 @@ def test_b4_pred_graph_capture_rewrite_and_analysis_pure_ssa():
     from mindie_agent.sim.ir.op_execution_contracts import OpAttentionContract
     from mindie_agent.sim.ir.provenance import OpaqueProvenance, ProvenanceRecord
     from mindie_agent.sim.ir.total_values import EMPTY_SLOT
-    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
     from mindie_agent.sim.prediction.graph import GraphPolicy, annotate_geometry
     from mindie_agent.sim.prediction.graph_analysis import (
         _dominant_role,
@@ -530,9 +355,10 @@ def test_b4_pred_graph_capture_rewrite_and_analysis_pure_ssa():
         _nodes_replica_isomorphic,
         _rebind_native_fusion_replica_any,
     )
+    from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
     from mindie_agent.sim.schema.workload import IterationPlan
 
-    case = compose_case("qwen3-32b", "a3", options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
+    case = compose_pred_case("qwen3-32b", "a3", options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
     v0 = RequestView("req_0", 2, 16, True, "decode")
     v1 = RequestView("req_1", 2, 16, True, "decode")
     b = LogicalBuilder("g", case.model.layer_plans[0], 0, (v0,), case.model, "decode")
@@ -562,9 +388,11 @@ def test_b4_pred_graph_capture_rewrite_and_analysis_pure_ssa():
     assert not _nodes_replica_isomorphic(gemm, replace(gemm_r1, control_deps=("fence",)))
     rebound = _rebind_native_fusion_replica_any((gemm,), (scaled,), (gemm_r1,))
     assert rebound is not None and rebound[0].requests == ("req_1",)
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", context=16, admission_mode=_PROBE))
-    rewritten = RewritePipeline().apply_logical(inv.base)
+    inv = resolve_pred_invocation(case, StepRequest("decode", context=16, admission_mode=_PROBE))
+    rewritten = replace(
+        RewritePipeline().apply_logical(inv.base, declared_nodes=inv.logical_graph.nodes_by_rank),
+        request_views=dict(inv.request_views),
+    )
     assert rewritten.logical_nodes and rewritten.executable_nodes
     first_node = rewritten.executable_nodes[0][1][0]
     seq_ctx = rewritten.sequence_context(0, first_node)

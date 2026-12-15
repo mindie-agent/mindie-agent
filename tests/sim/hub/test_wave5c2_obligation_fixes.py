@@ -15,19 +15,19 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.conservation import DeadObligationNodeError, admit_logical_graph
 from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.hub._fixtures import compile_hub_step as compile_origin_step
+from tests.sim.hub._fixtures import compose_hub_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def test_unfused_minimax_router_binds_each_correction_bias() -> None:
-    case = api.compose_case("minimax-m3", "Ascend910_9362", options={
+    case = compose_hub_case("minimax-m3", "Ascend910_9362", options={
         "admission_mode": _PROBE,
         "language_model_only": True,
         "dp": 2, "tp": 2, "ep": 4, "quant": "w8a8", "layers": 16,
@@ -50,7 +50,7 @@ def test_unfused_minimax_router_binds_each_correction_bias() -> None:
 
 
 def test_v41_only_pooled_owners_have_compressor_state() -> None:
-    case = api.compose_case("deepseek-v4.1-flash", "Ascend910_9362", options={
+    case = compose_hub_case("deepseek-v4.1-flash", "Ascend910_9362", options={
         "admission_mode": _PROBE,
         "dp": 4, "tp": 4, "ep": 16, "quant": "w8a8", "concurrency": 1,
         "graph_capture_mode": "decode_only_graph_capture", "prompt_tokens": 256, "output_tokens": 32,
@@ -72,7 +72,7 @@ def test_v41_only_pooled_owners_have_compressor_state() -> None:
 
 
 def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+    case = compose_hub_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
         "dp": 1, "tp": 1, "ep": 1, "quant": "mxfp8", "graph_capture_mode": "decode_only_graph_capture",
         "concurrency": 1, "prompt_tokens": 256, "output_tokens": 32,
@@ -110,7 +110,7 @@ def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
 
 
 def test_unfused_mtp_draft_normalizes_weights_through_the_default_spine() -> None:
-    case = api.compose_case("deepseek-v3.2", "Ascend910_9362", options={
+    case = compose_hub_case("deepseek-v3.2", "Ascend910_9362", options={
         "admission_mode": _PROBE,
         "dp": 4, "tp": 1, "ep": 4, "quant": "w8a8", "layers": 4,
         "graph_capture_mode": "decode_only_graph_capture", "concurrency": 8, "prompt_tokens": 512, "output_tokens": 32,

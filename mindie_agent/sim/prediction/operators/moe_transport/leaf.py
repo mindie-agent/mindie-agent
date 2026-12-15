@@ -66,7 +66,7 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
 from mindie_agent.sim.schema.abi import OperandPortSig, SocArch, validate_soc_arch
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.scenario import ResolvedLayerGeometry
+from mindie_agent.sim.schema.scenario_contracts import ResolvedLayerGeometry
 
 _MX_GROUP_SIZE: Final = 32
 _URMA_ROWS_PER_WQE: Final = 6

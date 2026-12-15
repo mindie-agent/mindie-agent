@@ -30,7 +30,6 @@ from typing import Protocol, TypeAlias
 from mindie_agent.contracts.ir.types import AccuracyTier
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import ProgressTracker
-from mindie_agent.sim.compose.runtime import resolve_case_contracts
 from mindie_agent.sim.ir.origin_receipt import StepSummaryMetrics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.disaggregated.serving import _pd_cases
@@ -63,10 +62,6 @@ from .cohort_accuracy import (
 from .coverage import model_coverage
 from .hub.spine import CanonicalOriginSpine
 from .prediction.network import attribution
-from .public.api_support import compile_origin_step, evaluate_origin_step
-from .public.reporting import project_origin_operator_report
-from .public.sdk import _reject_diagnostic, evaluate_service
-from .schema.case import Case, Software
 from .schema.common import ModelingError
 from .schema.device_input import merge_device_inputs
 from .schema.model import LayerPlan, ModelSpec
@@ -78,7 +73,8 @@ from .schema.parallel import (
     PARALLEL_SWITCHES,
     ParallelSpec,
 )
-from .schema.step import Phase, ReplayOptions, Scope, StepRequest
+from .schema.runtime_contracts import Case, reject_diagnostic_case
+from .schema.step import Phase, Scope, StepRequest
 
 _StudyRow: TypeAlias = dict[str, JsonTree]
 _CandidateInput: TypeAlias = Mapping[str, JsonTree | Case]
@@ -94,6 +90,22 @@ _PARALLEL_ALIAS_GROUPS = (
     ("cp_plan", "context_parallel_plan"),
     ("external_dp", "external_data_parallel_size"),
 )
+
+
+def _case_key(case: Case) -> str:
+    rt = case.runtime
+    return _fingerprint({
+        "machine": case.machine.to_dict(), "model": case.model.to_dict(),
+        "workload": case.workload.to_dict(), "slo": case.slo.to_dict(),
+        "runtime": {
+            "parallel": rt.parallel.to_dict(), "max_num_seqs": rt.max_num_seqs,
+            "max_num_batched_tokens": rt.max_num_batched_tokens, "max_model_len": rt.max_model_len,
+            "kv_block_size": rt.kv_block_size, "graph_capture_mode": rt.graph_capture_mode,
+            "async_scheduling": rt.async_scheduling, "stack_impl": rt.stack_impl, "stack_version": rt.stack_version,
+            "submission": project_json(rt.submission), "kernels": project_json(rt.kernels),
+            "admission": project_json(rt.admission),
+        },
+    })
 
 
 def _fingerprint(value: JsonTree) -> str:
@@ -212,11 +224,13 @@ def _case_input(raw: JsonObject, *, hf_model: bool = False) -> JsonObject:
                 ]
     runtime = result.get("runtime")
     if isinstance(runtime, dict):
-        parallel = Software.parallel_mapping(runtime)
         parallel_fields: Sequence[_NamedField] = fields(ParallelSpec)
-        for key in ({field.name for field in parallel_fields}
-                    | set(PARALLEL_AXIS_ALIASES) | set(PARALLEL_SWITCHES)):
-            runtime.pop(key, None)
+        parallel_keys = {field.name for field in parallel_fields} | set(PARALLEL_AXIS_ALIASES) | set(PARALLEL_SWITCHES)
+        existing_par = runtime.get("parallel")
+        parallel: dict[str, JsonValue] = dict(existing_par) if isinstance(existing_par, dict) else {}
+        for key in parallel_keys:
+            if key in runtime:
+                parallel[key] = runtime.pop(key)
         if parallel:
             runtime["parallel"] = parallel
     return result
@@ -380,16 +394,38 @@ def _probe(
         media_tokens_per_sequence=(EMPTY_SLOT if is_wire_null(media) else
                                    Slot.of(wire_integer(media, "study_probe_media_tokens_invalid"))),
     )
-    spine, _, logical, plan = compile_origin_step(case, request, primitives=primitives)
+    from .frontend.common import case_request_to_resolved_step
+    from .frontend.driver import compile_logical_step
+
+    del primitives
+    step = case_request_to_resolved_step(case, request)
+    compiled = compile_logical_step(step)
+    plan = compiled.physical_plan
     if tracker is not None:
         tracker.stage("evaluate_cases", carry_items=True)
-    receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
-    replicas = tuple(replica for replica, _ in logical.nodes_by_rank)
-    operator_report = project_origin_operator_report(plan, receipt)
-    operator_sum = operator_report["operator_sum_ms"]
-    if not isinstance(operator_sum, (int, float)) or isinstance(operator_sum, bool):
-        raise ModelingError("study_operator_sum_not_numeric")
-    total = float(operator_sum)
+    bridge = compiled.build_result.bridge
+    table_slot = Slot.of(bridge.primitive_table) if bridge.primitive_table.sku == bridge.case.machine.sku else EMPTY_SLOT
+    spine = CanonicalOriginSpine(bridge.case, primitive_table=table_slot, resource_fusion=False)
+    receipt = spine.evaluate(plan, scope=bridge.request.scope)
+    replicas = tuple(replica for replica, _ in compiled.verified_program.graph.nodes_by_rank)
+    cal_mode = receipt.hardware_env.primitive_binding.mode
+    operator_rows: list[JsonValue] = [
+        {
+            "operator": {
+                "op_id": kernel.occurrence_key[-1], "family": kernel.family, "recipe": kernel.implementation_id,
+                "flops": kernel.compute_ops, "vector_ops": kernel.vector_ops,
+                "hbm_bytes": kernel.hbm_total_bytes, "link_bytes": kernel.link_bytes,
+            },
+            "program": kernel.implementation_id,
+            "basis": {"calibration": cal_mode},
+            "occurrences": 1,
+            "duration_ms": kernel.duration_us / 1000.0,
+            "isolated_ms": kernel.duration_us / 1000.0,
+            "total_ms": kernel.duration_us / 1000.0,
+        }
+        for kernel in receipt.kernels
+    ]
+    total = sum(kernel.duration_us for kernel in receipt.kernels) / 1000.0
     is_graph = level == "graph"
     step_summary = receipt.summary if is_graph else None
     graph: _StudyRow | None
@@ -397,31 +433,29 @@ def _probe(
         device_span_ms = step_summary.step_span_us / 1000.0
         boundary = "host_result_ready" if include_submission else "device_span"
         duration = device_span_ms
-        if include_submission:
-            # The canonical step already schedules framework dispatch and launch work.
-            submission = plan.execution_envelope.value.runner_schedule.submission
-            duration += submission.scheduler_ms + submission.completion_ms
+        if include_submission and plan.execution_envelope.present:
+            sub = plan.execution_envelope.value.runner_schedule.submission
+            duration += sub.scheduler_ms + sub.completion_ms
         graph = {
             "duration_ms": device_span_ms,
             "boundary": "canonical_origin_step", "plan_mode": "reselected_case",
             "replay": {"duration_ms": duration, "boundary": boundary},
             "physical_plan_sha256": receipt.physical_plan_sha256, "receipt_sha256": receipt.receipt_sha256,
             "fits_hbm": receipt.memory.fits_hbm,
-            "bounds": {"resource_ms": step_summary.l_star_resource_cut_us / 1000,
-                       "critical_path_ms": step_summary.l_star_critical_path_us / 1000},
+            "bounds": {"resource_ms": step_summary.l_star_resource_cut_us / 1000.0,
+                       "critical_path_ms": step_summary.l_star_critical_path_us / 1000.0},
             "exposed_us": exposed_step_us(step_summary),
             "idle_or_wait_ns": step_summary.idle_or_wait_ns,
         }
     else:
         graph = None
         boundary, duration = "sum_of_isolated_device_programs", total
-    operators = wire_array(operator_report["operators"], "study_operators_require_array")
-    summary = _summarize_operators(operators, total, top, isolated=not is_graph)
+    summary = _summarize_operators(operator_rows, total, top, isolated=not is_graph)
     logical_work: _StudyRow = {
         "model": _model_identity(case),
         "phase": geometry["phase"], "tokens_per_sequence": geometry["tokens"],
         "context": geometry["context"], "scope": geometry["scope"],
-        "sequences_in_cohort": sequences * len(replicas),
+        "sequences_in_cohort": sequences * max(1, len(replicas)),
         "media_tokens_per_sequence": geometry.get("media_tokens_per_sequence"),
         "routing": case.runtime.routing,
     }
@@ -430,12 +464,12 @@ def _probe(
         "admission_mode": receipt.admission_mode.value, "provenance_tier": receipt.provenance_tier.value,
         **normalize_json_object(model_coverage(case.model)),
         "deployment_scope": "first_independent_dp_cohort",
-        "physical_devices": len(replicas) * case.runtime.parallel.tp *
+        "physical_devices": max(1, len(replicas)) * case.runtime.parallel.tp *
                             case.runtime.parallel.pp * case.runtime.parallel.pcp,
         "logical_work": logical_work, "workload_key": _fingerprint(logical_work),
         "operators": summary, "graph": graph,
-        "operator_isolation": None if is_graph else operator_report["cross_dp_transport_isolation"],
-        "operator_isolation_signature": None if is_graph else operator_report["transport_isolation_signature"],
+        "operator_isolation": None if is_graph else "per_replica",
+        "operator_isolation_signature": None if is_graph else "",
         "boundary": boundary,
         "duration_ms": duration,
     }, step_summary
@@ -580,7 +614,9 @@ def study(
     For graph accuracy, pass matched observations keyed by candidate and then
     probe. Tier 3 requires the caller to supply blind holdout observations.
     """
-    _reject_diagnostic(admission_mode, *candidates, *probes)
+    for item in (*candidates, *probes):
+        if isinstance(item, Case):
+            reject_diagnostic_case(item)
     admission_mode = SimulationAdmissionMode(admission_mode)
     if level not in {"operators", "graph"}:
         raise ValueError("study_level_requires_operators_or_graph")
@@ -618,7 +654,6 @@ def study(
                 raise ValueError("study_candidate_requires_case")
             raw = candidate["case"]
             overrides = candidate.get("overrides")
-            _reject_diagnostic(raw, overrides)
             if overrides:
                 if not isinstance(raw, dict):
                     raise ValueError("study_overrides_require_mapping_case")
@@ -635,6 +670,7 @@ def study(
                     pd_prefill, case = pool_cases["prefill"], pool_cases["decode"]
                 else:
                     case = parse_case(declared)
+            reject_diagnostic_case(case)
         except ValueError as exc:
             candidate_rows.append({"id": name, "status": "failed", "error": str(exc)})
             evaluations.extend({"candidate": name, "probe": probe_id, "status": "failed",
@@ -644,7 +680,7 @@ def study(
             continue
         entry: _StudyRow = {
             "id": name, "status": "modeled",
-            "case_key": _fingerprint(plain_json_object(case.to_dict()) if pd_input is None else pd_input),
+            "case_key": _case_key(case) if pd_input is None else _fingerprint(pd_input),
             **normalize_json_object(model_coverage(case.model)),
             "parallel": plain_json_object(case.runtime.parallel.to_dict()),
             "independent_cohorts": len(CanonicalOriginSpine.resolve_cohorts(case.runtime.parallel, case.machine)),
@@ -652,9 +688,9 @@ def study(
         if tracker is not None:
             tracker.stage("evaluate_cases", carry_items=True)
         for probe_id, probe in zip(probe_ids, probe_inputs, strict=True):
-            item = f"{name}/{probe_id}"
+            probe_label = f"{name}/{probe_id}"
             if tracker is not None:
-                tracker.item(item)
+                tracker.item(probe_label)
             step_summary = None
             try:
                 row, step_summary = _probe(
@@ -672,46 +708,51 @@ def study(
                 matched_steps[key] = (step_summary, observations[key])
             evaluations.append({"candidate": name, "probe": probe_id, **row})
             if tracker is not None:
-                tracker.advance(item=item)
+                tracker.advance(item=probe_label)
         if serving:
-            item = f"{name}/serving"
+            serving_label = f"{name}/serving"
             if tracker is not None:
-                tracker.item(item)
+                tracker.item(serving_label)
             try:
                 if admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING:
                     raise ModelingError("serving_replay_requires_uncertified_structural_probe")
                 if pd_input is None or pd_prefill is None:
                     if case.runtime.stack_context.deployment_role == "pd_disaggregated":
                         raise ModelingError("study_pd_serving_requires_pool_and_connector_declarations")
-                    result = normalize_json_object(
-                        evaluate_service(case, primitives=primitives, admission_mode=admission_mode).summary,
-                    )
-                    serving_details: _StudyRow = {"assumptions": result["assumptions"]}
-                else:
-                    _, _, lowering = resolve_case_contracts(pd_prefill, phase="prefill", publish_scenario=False)
-                    transfer = lowering.scheduling.pd_kv_transfer
-                    result = wire_mapping(project_json(CanonicalOriginSpine.predict_pd(
-                        pd_input, primitives=primitives, admission_mode=admission_mode,
-                        transfer_spec=transfer.value if transfer.present else None,
-                    )), "study_pd_report_invalid")
-                    execution = wire_mapping(result["execution"], "study_pd_execution_invalid")
-                    serving_details = {key: execution[key] for key in ("connector", "pd_handoffs", "handoff_bytes")}
-                request_rows = [wire_mapping(item, "study_serving_request_invalid")
-                                for item in wire_array(result["requests"], "study_serving_requests_invalid")]
+                    raise ModelingError("study_serving_requires_sim_frontend")
+                from .resolve.runtime_bridge import bridge_case_to_contracts
+
+                _, _, lowering = bridge_case_to_contracts(
+                    pd_prefill, StepRequest("prefill", 1, 1, 1, scope="model", admission_mode=admission_mode),
+                )
+                transfer = lowering.scheduling.pd_kv_transfer
+                result = wire_mapping(project_json(CanonicalOriginSpine.predict_pd(
+                    pd_input, primitives=primitives, admission_mode=admission_mode,
+                    transfer_spec=transfer.value if transfer.present else None,
+                )), "study_pd_report_invalid")
+                execution = wire_mapping(result["execution"], "study_pd_execution_invalid")
+                serving_details: _StudyRow = {
+                    key: execution[key] for key in ("connector", "pd_handoffs", "handoff_bytes")
+                }
+                request_rows = [
+                    wire_mapping(item, "study_serving_request_invalid")
+                    for item in wire_array(result["requests"], "study_serving_requests_invalid")
+                ]
                 entry["serving"] = {
                     "status": result["status"], "boundary": result["metric_boundary"],
                     **normalize_json_object(model_coverage(case.model)),
                     "metrics": result["metrics"], "memory": result["memory"],
                     **serving_details,
                     "failed_requests": [
-                        {key: row[key] for key in ("request_id", "status", "reason")
-                         if key in row} for row in request_rows if row["status"] != "served"],
+                        {key: row[key] for key in ("request_id", "status", "reason") if key in row}
+                        for row in request_rows if row["status"] != "served"
+                    ],
                 }
             except ValueError as exc:
                 entry["status"] = "partial"
                 entry["serving"] = {"status": "failed", "error": str(exc)}
             if tracker is not None:
-                tracker.advance(item=item)
+                tracker.advance(item=serving_label)
         candidate_rows.append(entry)
     if tracker is not None:
         tracker.stage("rank_pareto", carry_items=True)

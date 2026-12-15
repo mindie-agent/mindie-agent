@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.catalog.ops import _comm_logical
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.lowering import contraction_operands
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import AxisName
 from mindie_agent.sim.ir.op_contracts import (
@@ -35,17 +35,17 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpMemoryContract,
     OpMoeContract,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend import mla_resource_fusion, shared_expert_builders
-from mindie_agent.sim.prediction.frontend import ports as frontend_ports
-from mindie_agent.sim.prediction.frontend.collective_builders import vocab_collective_logical
-from mindie_agent.sim.prediction.frontend.context_parallel_ops import emit_pcp_kv_allgather_logical
-from mindie_agent.sim.prediction.sharding import sequence_parallel
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.sharding import (
+    ports_geometry,
+    ports_projection,
+    sequence_parallel,
+)
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from scripts.ci.sim._arch_governance_ratchet import _scan_ag023, _scan_ag025
+from tests.sim.prediction._helpers import compose_pred_case, evaluate_pred_step
 
 pytestmark = pytest.mark.tier0
 
@@ -88,105 +88,144 @@ def test_fusion_ports_shim_deleted_and_callers_import_schema_operators() -> None
     repo_root = Path(__file__).resolve().parents[3]
     shim_path = repo_root / "mindie_agent/sim/prediction/fusion/ports.py"
     assert not shim_path.exists()
-
     for rel_path in (
-        "mindie_agent/sim/prediction/frontend/mla_resource_fusion.py",
-        "mindie_agent/sim/prediction/frontend/shared_expert_builders.py",
+        "mindie_agent/sim/prediction/collectives/port_geometry.py",
+        "mindie_agent/sim/prediction/collectives/reshard_projection.py",
+        "mindie_agent/sim/prediction/sharding/ports_geometry.py",
+        "mindie_agent/sim/prediction/sharding/ports_projection.py",
     ):
         source = (repo_root / rel_path).read_text(encoding="utf-8")
         assert "fusion.ports" not in source
 
-    assert callable(vars(mla_resource_fusion)["_node_consumed_ports"])
-    assert callable(vars(mla_resource_fusion)["lower_native_fusions_logical"])
-    assert callable(vars(shared_expert_builders)["_node_control_dep_names"])
-    assert callable(vars(shared_expert_builders)["_node_input_port_producers"])
-    assert callable(vars(shared_expert_builders)["lower_shared_experts_logical"])
 
-
-def test_dead_ports_helpers_deleted_and_hygiene_zero() -> None:
+def test_dead_ports_geometry_deleted_and_hygiene_zero() -> None:
     repo_root = Path(__file__).resolve().parents[3]
-    ports_path = repo_root / "mindie_agent/sim/prediction/frontend/ports.py"
-    ports_tree = ast.parse(ports_path.read_text(encoding="utf-8"))
-    defined = {
-        node.name
-        for node in ports_tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    }
-    assigned = {
-        target.id
-        for node in ports_tree.body
-        if isinstance(node, ast.Assign)
-        for target in node.targets
-        if isinstance(target, ast.Name)
-    } | {
-        node.target.id
-        for node in ports_tree.body
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-    }
-    assert not (_RETIRED_DEAD_SYMBOLS & (defined | assigned))
-    assert not (_RETIRED_DEAD_SYMBOLS & set(vars(frontend_ports)))
+    for rel in (
+        "mindie_agent/sim/prediction/collectives/port_geometry.py",
+        "mindie_agent/sim/prediction/collectives/reshard_projection.py",
+        "mindie_agent/sim/prediction/sharding/ports_geometry.py",
+        "mindie_agent/sim/prediction/sharding/ports_projection.py",
+    ):
+        ports_path = repo_root / rel
+        ports_tree = ast.parse(ports_path.read_text(encoding="utf-8"))
+        defined = {
+            node.name
+            for node in ports_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        assigned = {
+            target.id
+            for node in ports_tree.body
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        } | {
+            node.target.id
+            for node in ports_tree.body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        }
+        assert not (_RETIRED_DEAD_SYMBOLS & (defined | assigned))
+    assert not (_RETIRED_DEAD_SYMBOLS & set(vars(ports_geometry)))
+    assert not (_RETIRED_DEAD_SYMBOLS & set(vars(ports_projection)))
 
     ag023_hits = _scan_ag023(repo_root)
     assert ag023_hits == []
     shapes, opspecs = _scan_ag025(repo_root)
     shape_counts = Counter(item.path.as_posix() for item in shapes)
     op_counts = Counter(item.path.as_posix() for item in opspecs)
-    ports_rel = "mindie_agent/sim/prediction/frontend/ports.py"
-    assert (shape_counts[ports_rel], op_counts[ports_rel]) == (0, 0)
+    for rel in (
+        "mindie_agent/sim/prediction/collectives/port_geometry.py",
+        "mindie_agent/sim/prediction/collectives/reshard_projection.py",
+        "mindie_agent/sim/prediction/sharding/ports_geometry.py",
+        "mindie_agent/sim/prediction/sharding/ports_projection.py",
+    ):
+        assert (shape_counts[rel], op_counts[rel]) == (0, 0)
 
 
 def test_typed_geometry_collective_reshard_without_legacy_input_output_shape() -> None:
     parallel_local = ParallelSpec(tp=1, dp=_RANKS_4, ep=_RANKS_4)
 
-    # 1. vocab_collective_logical (allgather, reduce_scatter, alltoall) with legacy input_shape/output_shape stripped.
-    (ag,) = vocab_collective_logical(
-        op_id="embedding_vocab_gather", deps=("embedding_pad",), stage=0, requests=("req",),
-        phase="decode", dtype="int32", ranks=_RANKS_4, rows=_ROWS_8, width=1,
-        family="allgather", stride=1,
+    # 1. Local-TP vocab collectives (allgather, reduce_scatter, alltoall) with typed ports only.
+    ag_typed = _comm_logical(
+        op_id="embedding_vocab_gather", deps=("embedding_pad",), stage=0, layer=-1, requests=("req",),
+        family="allgather", phase="decode", dtype="int32",
+        shape=(_ROWS_32, 1),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("local_tp")), comm_group_size=Slot.of(_RANKS_4),
+            local_tp_applied=Slot.of(True),
+        ),
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(DTypeCode.INT32), Slot.of((_ROWS_8, 1))),),
+            tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.INT32), Slot.of((_ROWS_32, 1))),),
+        ),
     )
-    ag_typed = replace(ag, ports=replace(ag.ports, input_shape=EMPTY_SLOT, output_shape=EMPTY_SLOT))
-    assert frontend_ports._resolve_collective_shape_logical(ag_typed, _RANKS_4) == (_ROWS_32, 1)
-    assert frontend_ports._resolve_allgather_shard_dim_logical(ag_typed, (_ROWS_32, 1)) == 0
-    ag_action = frontend_ports._reshard_for_collective_node_logical(ag_typed, parallel_local)
+    assert ports_geometry._resolve_collective_shape_logical(ag_typed, _RANKS_4) == (_ROWS_32, 1)
+    assert ports_geometry._resolve_allgather_shard_dim_logical(ag_typed, (_ROWS_32, 1)) == 0
+    ag_action = ports_projection._reshard_for_collective_node_logical(ag_typed, parallel_local)
     assert ag_action is not None
     assert (ag_action.kind, ag_action.axis, ag_action.group_width) == ("allgather", "local_tp", _RANKS_4)
     assert ag_action.directional_bytes_per_rank == (_RANKS_4 - 1) * _ROWS_8 * _INT32_BYTES
 
-    (rs,) = vocab_collective_logical(
-        op_id="embedding_vocab_scatter", deps=("embedding",), stage=0, requests=("req",),
-        phase="decode", dtype="bf16", ranks=_RANKS_4, rows=_ROWS_8, width=_WIDTH_64,
-        family="reduce_scatter", stride=1,
+    rs_typed = _comm_logical(
+        op_id="embedding_vocab_scatter", deps=("embedding",), stage=0, layer=-1, requests=("req",),
+        family="reduce_scatter", phase="decode", dtype="bf16",
+        shape=(_ROWS_8, _WIDTH_64),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("local_tp")), comm_group_size=Slot.of(_RANKS_4),
+            local_tp_applied=Slot.of(True),
+        ),
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(DTypeCode.BF16), Slot.of((_ROWS_32, _WIDTH_64))),),
+            tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((_ROWS_8, _WIDTH_64))),),
+        ),
     )
-    rs_typed = replace(rs, ports=replace(rs.ports, input_shape=EMPTY_SLOT, output_shape=EMPTY_SLOT))
-    assert frontend_ports._resolve_collective_shape_logical(rs_typed, _RANKS_4) == (_ROWS_32, _WIDTH_64)
-    rs_action = frontend_ports._reshard_for_collective_node_logical(rs_typed, parallel_local)
+    assert ports_geometry._resolve_collective_shape_logical(rs_typed, _RANKS_4) == (_ROWS_32, _WIDTH_64)
+    rs_action = ports_projection._reshard_for_collective_node_logical(rs_typed, parallel_local)
     assert rs_action is not None
     assert (rs_action.kind, rs_action.axis, rs_action.group_width) == ("reduce_scatter", "local_tp", _RANKS_4)
     assert rs_action.directional_bytes_per_rank == (_RANKS_4 - 1) * _ROWS_8 * _WIDTH_64 * _BF16_BYTES
 
-    (a2a,) = vocab_collective_logical(
-        op_id="logits_vocab_gather", deps=("logits",), stage=0, requests=("req",),
-        phase="decode", dtype="bf16", ranks=_RANKS_4, rows=_ROWS_8, width=_WIDTH_128,
-        family="alltoall", stride=1,
+    a2a_no_flag = _comm_logical(
+        op_id="logits_vocab_gather", deps=("logits",), stage=0, layer=-1, requests=("req",),
+        family="alltoall", phase="decode", dtype="bf16",
+        shape=(_ROWS_8, _RANKS_4 * _WIDTH_128),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("local_tp")), comm_group_size=Slot.of(_RANKS_4),
+        ),
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(DTypeCode.BF16), Slot.of((_ROWS_32, _WIDTH_128))),),
+            tensor_outputs=(
+                TensorGeometry(
+                    PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((_ROWS_8, _RANKS_4 * _WIDTH_128)),
+                ),
+            ),
+        ),
     )
-    a2a_no_flag = replace(a2a, sharding=replace(a2a.sharding, local_tp_applied=EMPTY_SLOT))
-    assert frontend_ports._resolve_collective_shape_logical(a2a_no_flag, _RANKS_4) == (
+    assert ports_geometry._resolve_collective_shape_logical(a2a_no_flag, _RANKS_4) == (
         _ROWS_32, _RANKS_4 * _WIDTH_128,
     )
-    a2a_action = frontend_ports._reshard_for_collective_node_logical(a2a_no_flag, parallel_local)
+    a2a_action = ports_projection._reshard_for_collective_node_logical(a2a_no_flag, parallel_local)
     assert a2a_action is not None
     assert (a2a_action.kind, a2a_action.axis, a2a_action.group_width) == ("alltoall", "local_tp", _RANKS_4)
     assert a2a_action.directional_bytes_per_rank == (_RANKS_4 - 1) * _ROWS_8 * _WIDTH_128 * _BF16_BYTES
 
-    # 2. emit_pcp_kv_allgather_logical with legacy input_shape/output_shape stripped.
-    pcp_ag = emit_pcp_kv_allgather_logical(
-        op_id="s0.l0.kv_gather", source="s0.l0.rope", stage=0, layer=0,
-        requests=("req",), phase="prefill", rows=_ROWS_64, width=_WIDTH_128, pcp=_RANKS_2, dtype="bf16",
+    # 2. PCP KV allgather with typed ports only.
+    pcp_typed = _comm_logical(
+        op_id="s0.l0.kv_gather", deps=("s0.l0.rope",), stage=0, layer=0, requests=("req",),
+        family="allgather", phase="prefill", dtype="bf16",
+        shape=(_ROWS_64 * _RANKS_2, _WIDTH_128),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("pcp")), comm_axis=Slot.of(AxisName("pcp")),
+            comm_group_size=Slot.of(_RANKS_2),
+        ),
+        ports=OpPortContract(
+            tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(DTypeCode.BF16), Slot.of((_ROWS_64, _WIDTH_128))),),
+            tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((_ROWS_64 * _RANKS_2, _WIDTH_128))),),
+        ),
     )
-    pcp_typed = replace(pcp_ag, ports=replace(pcp_ag.ports, input_shape=EMPTY_SLOT, output_shape=EMPTY_SLOT))
-    assert frontend_ports._resolve_collective_shape_logical(pcp_typed, _RANKS_2) == (_ROWS_64 * _RANKS_2, _WIDTH_128)
-    assert frontend_ports._resolve_allgather_shard_dim_logical(pcp_typed, (_ROWS_64 * _RANKS_2, _WIDTH_128)) == 0
-    pcp_action = frontend_ports._reshard_for_collective_node_logical(
+    assert ports_geometry._resolve_collective_shape_logical(pcp_typed, _RANKS_2) == (_ROWS_64 * _RANKS_2, _WIDTH_128)
+    assert ports_geometry._resolve_allgather_shard_dim_logical(pcp_typed, (_ROWS_64 * _RANKS_2, _WIDTH_128)) == 0
+    pcp_action = ports_projection._reshard_for_collective_node_logical(
         pcp_typed, ParallelSpec(tp=_RANKS_2, pcp=_RANKS_2),
     )
     assert pcp_action is not None
@@ -208,7 +247,7 @@ def test_typed_geometry_collective_reshard_without_legacy_input_output_shape() -
             ),
         ),
     )
-    assert frontend_ports._resolve_allgather_shard_dim_logical(col_ag, (_ROWS_8, _RANKS_4 * _WIDTH_64)) == 1
+    assert ports_geometry._resolve_allgather_shard_dim_logical(col_ag, (_ROWS_8, _RANKS_4 * _WIDTH_64)) == 1
 
     # 4. Padded output_layout.storage_shape takes precedence over logical view shape for wire transport.
     padded_ag = _comm_logical(
@@ -225,7 +264,7 @@ def test_typed_geometry_collective_reshard_without_legacy_input_output_shape() -
             ),
         ),
     )
-    assert frontend_ports._resolve_collective_shape_logical(padded_ag, _RANKS_2) == (_ROWS_32, _WIDTH_128)
+    assert ports_geometry._resolve_collective_shape_logical(padded_ag, _RANKS_2) == (_ROWS_32, _WIDTH_128)
 
     # 5. matmul_reduce_scatter resolves (M, N) (not activation (M, K) from tensor_inputs[0]).
     mrs = _comm_logical(
@@ -240,15 +279,15 @@ def test_typed_geometry_collective_reshard_without_legacy_input_output_shape() -
             ),
         ),
     )
-    assert frontend_ports._resolve_collective_shape_logical(mrs, _RANKS_4) == (_ROWS_32, _HIDDEN_5120)
-    mrs_action = frontend_ports._reshard_for_collective_node_logical(mrs, ParallelSpec(tp=_RANKS_4))
+    assert ports_geometry._resolve_collective_shape_logical(mrs, _RANKS_4) == (_ROWS_32, _HIDDEN_5120)
+    mrs_action = ports_projection._reshard_for_collective_node_logical(mrs, ParallelSpec(tp=_RANKS_4))
     assert mrs_action is not None
     assert mrs_action.directional_bytes_per_rank == _MRS_DIR_BYTES_32_5120_TP4
 
     # Post-scatter output fallback scales dim 0 by width when neither input_shape nor 3D shape is set.
     mrs_out_only = replace(mrs, logical_outputs=())
-    assert frontend_ports._resolve_collective_shape_logical(mrs_out_only, _RANKS_4) == (_ROWS_32, _HIDDEN_5120)
-    mrs_out_action = frontend_ports._reshard_for_collective_node_logical(mrs_out_only, ParallelSpec(tp=_RANKS_4))
+    assert ports_geometry._resolve_collective_shape_logical(mrs_out_only, _RANKS_4) == (_ROWS_32, _HIDDEN_5120)
+    mrs_out_action = ports_projection._reshard_for_collective_node_logical(mrs_out_only, ParallelSpec(tp=_RANKS_4))
     assert mrs_out_action is not None
     assert mrs_out_action.directional_bytes_per_rank == _MRS_DIR_BYTES_32_5120_TP4
 
@@ -279,7 +318,7 @@ def test_explicit_ssa_scale_ports_and_l0_quant_format_reshard() -> None:
             ),
         ),
     )
-    ssa_action = frontend_ports._reshard_for_collective_node_logical(ssa_mxfp8_ag, parallel_tp4)
+    ssa_action = ports_projection._reshard_for_collective_node_logical(ssa_mxfp8_ag, parallel_tp4)
     assert ssa_action is not None
     expected_mxfp8_dir = (_RANKS_4 - 1) * _ROWS_8 * (_HIDDEN_4096 * _FP8_BYTES + _SCALE_GROUPS_128)
     assert ssa_action.directional_bytes_per_rank == expected_mxfp8_dir
@@ -303,7 +342,7 @@ def test_explicit_ssa_scale_ports_and_l0_quant_format_reshard() -> None:
             ),
         ),
     )
-    w8a8_action = frontend_ports._reshard_for_collective_node_logical(ssa_w8a8_rs, parallel_tp4)
+    w8a8_action = ports_projection._reshard_for_collective_node_logical(ssa_w8a8_rs, parallel_tp4)
     assert w8a8_action is not None
     assert w8a8_action.directional_bytes_per_rank == (_RANKS_4 - 1) * _ROWS_8 * (_HIDDEN_4096 + _FP32_BYTES)
 
@@ -329,7 +368,7 @@ def test_explicit_ssa_scale_ports_and_l0_quant_format_reshard() -> None:
                     requests=("req",), phase="decode", width=_HIDDEN_4096, dtype=dt,
                 )
             )
-            action = frontend_ports._reshard_for_collective_node_logical(sp_node, parallel_tp4)
+            action = ports_projection._reshard_for_collective_node_logical(sp_node, parallel_tp4)
             assert action is not None
             assert action.directional_bytes_per_rank == expected_wire
             assert action.steps
@@ -350,7 +389,7 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
             ),
         ),
     )
-    assert frontend_ports._resolve_ep_payload_spec_logical(
+    assert ports_projection._resolve_ep_payload_spec_logical(
         scale_only, shape=(_ROWS_16, _SCALE_GROUPS_128), is_combine=False,
     ) == (float(_FP8_BYTES), _SCALE_GROUPS_128, 0.0, 0, 0)
 
@@ -378,10 +417,10 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
             ),
         ),
     )
-    assert frontend_ports._resolve_ep_payload_spec_logical(
+    assert ports_projection._resolve_ep_payload_spec_logical(
         paired_ep, shape=(_ROWS_8, _HIDDEN_3584), is_combine=False,
     ) == (float(_FP8_BYTES), _HIDDEN_3584, float(_FP32_BYTES), 1, 0)
-    ep_action = frontend_ports.project_ep_exchange_action_logical(paired_ep, ParallelSpec(ep=_RANKS_4), source_rank=0)
+    ep_action = ports_projection.project_ep_exchange_action_logical(paired_ep, ParallelSpec(ep=_RANKS_4), source_rank=0)
     assert ep_action.directional_bytes_per_rank == (_RANKS_4 - 1) * (_HIDDEN_3584 + _FP32_BYTES)
 
     # 3. Typed quant.activation_scale_shape resolves without needing row_bytes arithmetic.
@@ -396,14 +435,14 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
         ),
         execution=OpExecutionContract(memory=OpMemoryContract()),
     )
-    assert frontend_ports._resolve_ep_payload_spec_logical(
+    assert ports_projection._resolve_ep_payload_spec_logical(
         typed_scale_ep, shape=(_ROWS_32, _HIDDEN_4096), is_combine=False,
     ) == (float(_FP8_BYTES), _HIDDEN_4096, float(_FP8_BYTES), _SCALE_GROUPS_128, 0)
 
     # 4. Every ScaleFormat literal normalizes cleanly without raising unsupported_dtype in dtype_bytes().
     scale_formats: tuple[ScaleFormat, ...] = (*DTypeCode, "none")
     for scale_fmt in scale_formats:
-        resolved = frontend_ports._scale_dtype_text(OpQuantContract(activation_scale_format=Slot.of(scale_fmt)))
+        resolved = ports_geometry._scale_dtype_text(OpQuantContract(activation_scale_format=Slot.of(scale_fmt)))
         if scale_fmt == "none":
             assert resolved == ""
         elif scale_fmt is DTypeCode.HF32:
@@ -411,7 +450,7 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
         else:
             assert dtype_bytes(resolved) > 0.0
     assert (
-        frontend_ports._scale_dtype_text(
+        ports_geometry._scale_dtype_text(
             OpQuantContract(activation_scale_format=Slot.of(parse_scale_format("ue8m0"))),
         )
         == "fp8_e8m0"
@@ -426,7 +465,7 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
                 activation_scale_shape=Slot.of((_ROWS_32, _SCALE_GROUPS_64, _SCALE_PACK_2)),
             ),
         )
-        assert frontend_ports._resolve_ep_payload_spec_logical(
+        assert ports_projection._resolve_ep_payload_spec_logical(
             fmt_ep, shape=(_ROWS_32, _HIDDEN_4096), is_combine=False,
         ) == (float(_FP8_BYTES), _HIDDEN_4096, float(_FP8_BYTES), _SCALE_GROUPS_128, 0)
 
@@ -445,7 +484,7 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
             ),
         ),
     )
-    assert frontend_ports._resolve_ep_payload_spec_logical(
+    assert ports_projection._resolve_ep_payload_spec_logical(
         mixed_ep, shape=(_ROWS_8, _HIDDEN_3584), is_combine=False,
     ) == (float(_FP8_BYTES), _HIDDEN_3584, float(_FP8_BYTES), _SCALE_GROUPS_112, 0)
 
@@ -461,38 +500,38 @@ def test_live_glm53_and_k31_models_compile_evaluate_and_project_reshards(
     kind: str,
 ) -> None:
     if kind == "local_tp_mxfp8":
-        case = compose_case(model, sku, options={
+        case = compose_pred_case(model, sku, options={
             "admission_mode": _PROBE, "layers": 4, "dp": _RANKS_4, "tp": 1, "ep": _RANKS_4,
             "quant": "w8a8_mxfp8", "scoped_tp_config": {"embedding_tp": _RANKS_4, "lmhead_tp": _RANKS_4},
         })
         step = StepRequest("decode", 1, 512, _RANKS_4, scope="model", admission_mode=_PROBE)
     elif kind == "dcp2_c8kv":
-        case = compose_case(model, sku, options={
+        case = compose_pred_case(model, sku, options={
             "admission_mode": _PROBE, "layers": 4, "tp": _RANKS_2, "dp": 1, "ep": _RANKS_2, "dcp": _RANKS_2,
             "kv_cache_dtype": "fp8", "indexer_kv_dtype": "fp8",
             "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "graph_capture_mode": "none",
         })
         step = StepRequest("decode", 1, 1024, _RANKS_4, scope="model", admission_mode=_PROBE)
     else:
-        case = compose_case(model, sku, options={
+        case = compose_pred_case(model, sku, options={
             "admission_mode": _PROBE, "layers": 4, "tp": _RANKS_4, "ep": _RANKS_4, "quant": "bf16",
             "graph_capture_mode": "none", "spec_method": "dspark",
             "mtp_proposal_tokens": 6, "mtp_acceptance_length": 4.0,
         })
         step = StepRequest("decode", 1, 1024, 1, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(inv.program, inv)
+    result = evaluate_pred_step(case, step)
+    inv = result.invocation
+    plan = result.physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
-    evaluated = spine.evaluate(plan, step.scope)
+    evaluated = result.evaluated_origin
     assert evaluated.summary.step_span_ns > 0.0
     rank0_nodes = inv.logical_graph.nodes_by_rank[0][1]
-    actions = frontend_ports.project_rank_reshard_actions_logical(rank0_nodes, parallel=case.runtime.parallel)
+    actions = ports_projection.project_rank_reshard_actions_logical(rank0_nodes, parallel=case.runtime.parallel)
     assert actions
     assert plan.semantic_regions
     contraction_nodes = tuple(
         node for node in rank0_nodes
         if all(geom.dtype.present for geom in node.ports.tensor_outputs)
     )
-    assert frontend_ports.bind_contraction_operands_logical(contraction_nodes)
+    assert contraction_operands.bind_contraction_operands_logical(contraction_nodes)

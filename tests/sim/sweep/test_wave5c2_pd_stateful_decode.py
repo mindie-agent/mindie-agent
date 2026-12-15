@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 
 import pytest
+from _support.clean_step import compose_clean_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.ir.bindings import ResourceKey
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.sweep.pd import (
@@ -195,7 +195,7 @@ def test_reject_invalid_realized_increment(invalid: str) -> None:
 @pytest.mark.case_timeout(120)
 def test_public_sweep_drains_long_decode_on_shared_engine() -> None:
     output = 128
-    case = api.compose_case("qwen3-8b", "a5", options={
+    case = compose_clean_case("qwen3-8b", "a5", options={
         "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": PROMPT, "output_tokens": output,
     })

@@ -238,7 +238,7 @@ def _geometry(
         if (len(input_shape) == 2 and left == right and _shape(rest.partition(";")[0])
                 and len(dtype) > 1 and dtype[1].casefold().removeprefix("dt_") in {"int32", "int64"}):
             vocab = input_shape[0]
-    output_rows = prod(output_shape[:-1]) if role == "matrix" and len(output_shape) > 1 else None
+    output_rows = prod(output_shape[:-1]) if role in {"matrix", "embedding"} and len(output_shape) > 1 else None
     return left, right, weight, vocab, output_rows
 
 

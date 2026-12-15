@@ -16,7 +16,6 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub import graph_rewrite
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import op_contracts
 from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_specs import (
@@ -40,8 +39,8 @@ from mindie_agent.sim.prediction.operators.triton.profiles import (
     profile_triton_kernel,
     triton_program_for_op,
 )
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 pytestmark = pytest.mark.tier0
 
@@ -148,13 +147,13 @@ def test_small_grid_triton_emits_p12_intracore_sync_and_compliant_floor(
 def test_nightly_rotary_small_d2d_clones_accounted_without_double_counting(hw_a5: ResolvedHardwareEnv) -> None:
     """ASCEND_NIGHTLY Q/K <= 400_000 B take CopyNpuToNpu D2D inline without fake TensorMove or double counting."""
     def _compile_rope(rows: int) -> tuple[dict[str, PhysicalKernelOp], PhysicalKernelOp]:
-        case = compose_case("qwen3-32b", _A5, options={
+        case = compose_pred_case("qwen3-32b", _A5, options={
             "admission_mode": _PROBE, "layers": 1, "tp": 2,
             "stack_version": _NIGHTLY.value, "quant": "bf16", "graph_capture_mode": "none",
         })
-        spine = CanonicalOriginSpine(case)
-        inv = spine.resolve_invocation(StepRequest("prefill", tokens=rows, sequences=1, context=32, scope="model", admission_mode=_PROBE))
-        plan = spine.compile_physical_plan(inv.program, inv)
+        _, _, _, plan = compile_pred_step(
+            case, StepRequest("prefill", tokens=rows, sequences=1, context=32, scope="model", admission_mode=_PROBE),
+        )
         plan.validate_executable_abis()
         assert plan.verify_work_conservation().value.is_clean
         by_id = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
@@ -193,13 +192,14 @@ def test_nightly_rotary_small_d2d_clones_accounted_without_double_counting(hw_a5
 
 def test_graph_rewrite_allreduce_respects_capture_bucket_and_release_pin() -> None:
     """Captured AllReduce crossing 400_000 B via bucket padding emits TensorMove on ASCEND_NIGHTLY only."""
-    case = compose_case("qwen3-32b", _A5, options={
+    case = compose_pred_case("qwen3-32b", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2,
         "stack_version": _NIGHTLY.value, "quant": "bf16", "graph_capture_mode": "none",
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", tokens=1, sequences=1, context=32, scope="model", admission_mode=_PROBE))
-    feature_plan = spine.compile_physical_plan(inv.program, inv).feature_plan.value
+    _, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", tokens=1, sequences=1, context=32, scope="model", admission_mode=_PROBE),
+    )
+    feature_plan = plan.feature_plan.value
 
     src = LogicalOpNode(
         op_id="s0.l0.output", semantic_kind="gemm", layer_idx=0, role="decode",
@@ -259,13 +259,13 @@ def test_fused_gdn_prepare_triton_profile_and_inplace_copy_binding(hw_a5: Resolv
     assert wide_fp32.grid_programs == 16
 
     # Real compiled PhysicalKernelOp has implementation_id='aclnnInplaceCopy', aclnn_symbol='fused_gdn_prepare_kernel'.
-    case = compose_case("qwen3.8-27b", _A5, options={
+    case = compose_pred_case("qwen3.8-27b", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 4,
         "stack_version": _NIGHTLY.value, "quant": "w8a8_dynamic", "graph_capture_mode": "none",
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", tokens=1, sequences=2, context=32, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    _, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", tokens=1, sequences=2, context=32, scope="model", admission_mode=_PROBE),
+    )
     prep_op = next(k for k in plan.kernels_by_rank[0][1] if k.abi_binding.aclnn_symbol == "fused_gdn_prepare_kernel")
     assert prep_op.abi_binding.implementation_id == "aclnnInplaceCopy"
     assert prep_op.abi_binding.launch_path == "triton"

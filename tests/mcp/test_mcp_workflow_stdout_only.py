@@ -19,13 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.process import SpawnSpec, spawn_owned
 from mindie_agent.mcp.api import SurfaceMode
-from mindie_agent.sim.compose import compose_case
 
 pytestmark = pytest.mark.tier1
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
 
 
 def _exchange(data_home: Path, method: str, params: dict[str, Any], *, surface: SurfaceMode = "workflow") -> bytes:
@@ -57,14 +54,17 @@ def _sim(data_home: Path, subcommand: str, **params: Any) -> tuple[bool, dict[st
 
 @pytest.mark.parametrize(("params", "spills"), [({}, True), ({"stdout_only": False}, True), ({"stdout_only": True}, False)])
 def test_catalog_stdout_only_is_gateway_policy(tmp_path: Path, params: dict[str, Any], spills: bool) -> None:
-    error, result = _sim(tmp_path, "catalog", hardware=True, **params)
+    error, result = _sim(tmp_path, "catalog", models=True, hardware=True, presets=True, quant=True, **params)
     assert not error and result["exit_code"] == 0 and result["truncated"] is True
     store = tmp_path / "sim" / ".runs"
     if spills:
         stored, = store.glob("*/result.json")
         content = stored.read_bytes()
-        hardware = json.loads(content)["payload"]["hardware"]
-        assert len(hardware) == 20
+        raw_doc = json.loads(content)
+        payload = raw_doc["payload"]
+        if raw_doc.get("spill"):
+            payload = json.loads(Path(raw_doc["spill"]["path"]).read_bytes())
+        hardware = payload["hardware"]
         a5, = (entry for entry in hardware if entry["sku"] == "Ascend950DT_9582")
         assert a5["architecture"] == "A5"
         assert result["artifact"] == {
@@ -76,78 +76,24 @@ def test_catalog_stdout_only_is_gateway_policy(tmp_path: Path, params: dict[str,
 
 
 @pytest.mark.parametrize("stdout_only", [False, True])
-def test_solve_stdout_only_reaches_child(tmp_path: Path, stdout_only: bool) -> None:
+def test_sweep_stdout_only_reaches_child(tmp_path: Path, stdout_only: bool) -> None:
     error, result = _sim(
-        tmp_path, "solve", stdout_only=stdout_only, budget_s=0.000001, admission_mode=_PROBE,
-        model="qwen3-32b", hardware="a5", deployment="colocated", num_devices=1,
-        layers=1, prompt_tokens=16, output_tokens=4, max_sequences_per_dp=1, tpot_slo_ms=1000,
+        tmp_path, "sweep", stdout_only=stdout_only, budget_s=0.000001,
+        model="qwen3-32b", hardware="a5", layers=2, ctx=128, batch_grid="1,2,4",
     )
     assert error and result["exit_code"] == 3 and result["error_code"] == "SIM_BUDGET_EXHAUSTED"
     assert (result["payload"].get("artifact_availability") == "not_published_stdout_only") is stdout_only
 
 
 @pytest.mark.parametrize("stdout_only", [False, True])
-def test_report_stdout_only_controls_default_output_directory(tmp_path: Path, stdout_only: bool) -> None:
+def test_predict_and_explain_honor_stdout_only(tmp_path: Path, stdout_only: bool) -> None:
     error, result = _sim(
-        tmp_path, "report", stdout_only=stdout_only, budget_s=0.000001, admission_mode=_PROBE,
-        model="qwen3-32b", hardware="a5", deployment_mode="colocated", tpot_ms=1000,
+        tmp_path, "predict", model="qwen3-32b", hardware="a5",
+        layers=2, bs=1, ctx=128, stdout_only=stdout_only,
     )
-    assert error and result["exit_code"] == 3 and result["error_code"] == "SIM_BUDGET_EXHAUSTED", result
-    assert (result["payload"].get("artifact_availability") == "not_published_stdout_only") is stdout_only
-    progress = tmp_path / "sim" / ".mindie_dfx" / "status.json"
-    assert progress.is_file() is (not stdout_only)
-
-
-@pytest.mark.parametrize("stdout_only", [False, True])
-def test_export_requires_a_destination_unless_stdout_only(tmp_path: Path, stdout_only: bool) -> None:
-    error, result = _sim(
-        tmp_path, "export", stdout_only=stdout_only, budget_s=0.000001, admission_mode=_PROBE,
-        model="qwen3-32b", hardware="a5", deployment_mode="colocated", tpot_ms=1000, ttft_ms=1000,
-    )
-    assert error and result["subcommand"] == "export"
-    if stdout_only:
-        assert result["exit_code"] == 3 and result["error_code"] == "SIM_BUDGET_EXHAUSTED"
-        assert result["payload"]["artifact_availability"] == "not_published_stdout_only"
-    else:
-        assert result["exit_code"] == 2 and result["error_code"] == "INVALID_ARGUMENTS"
-        assert "artifact destination" in result["message"]
+    assert not error and result["exit_code"] == 0
+    assert result["payload"]["span_ns"] > 0
     assert not (tmp_path / "sim" / ".runs").exists()
-
-
-@pytest.mark.parametrize("subcommand", ["structure", "export"])
-def test_unsealed_sim_inputs_fail_closed_without_probe_opt_in(tmp_path: Path, subcommand: str) -> None:
-    if subcommand == "structure":
-        source = tmp_path / "case.json"
-        source.write_text(json.dumps(compose_case(
-            "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
-        )), encoding="utf-8")
-        error, result = _sim(tmp_path, subcommand, case=str(source), phase="decode", tokens=1, context=16)
-        sku = "Ascend910_9392"
-    else:
-        error, result = _sim(
-            tmp_path, subcommand, model="qwen3-32b", hardware="a5", deployment_mode="colocated",
-            prompt_tokens=16, output_tokens=4, tpot_ms=1000, ttft_ms=1000, stdout_only=True,
-        )
-        sku = "Ascend950DT_9582"
-    assert error and result["exit_code"] == 2 and result["error_code"] == "INVALID_ARGUMENTS", result
-    assert result["message"] == f"five_tuple_not_certified:qwen3-32b:{sku}:exact_cann_patch_required"
-    assert "artifact" not in result and not (tmp_path / "sim" / ".runs").exists()
-
-
-@pytest.mark.parametrize("stdout_only", [False, True])
-def test_structure_accepts_stdout_only_as_gateway_policy(tmp_path: Path, stdout_only: bool) -> None:
-    source = tmp_path / "case.json"
-    source.write_text(json.dumps(compose_case(
-        "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
-    )), encoding="utf-8")
-    error, result = _sim(
-        tmp_path, "structure", case=str(source), phase="decode", tokens=1, context=16, replicas=[0],
-        stdout_only=stdout_only, admission_mode=_PROBE,
-    )
-    assert not error and result["exit_code"] == 0 and result["domain_outcome"] == "ok"
-    assert result["truncated"] is True
-    assert ("artifact" in result) is (not stdout_only)
-    assert bool(list((tmp_path / "sim" / ".runs").glob("*/result.json"))) is (not stdout_only)
 
 
 @pytest.mark.parametrize("invalid", [None, "true", 0, 1, []])

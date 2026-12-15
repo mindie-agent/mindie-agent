@@ -18,12 +18,14 @@ from dataclasses import asdict, replace
 import pytest
 from mindie_agent.contracts.reconciliation import RaggedRowGeometryWitness
 from mindie_agent.core.io import sha256_file
-from mindie_agent.integrations.reconciliation_bridge import install_reconciliation_runtime
-from mindie_agent.sim import api
+from mindie_agent.integrations.reconciliation_bridge import (
+    default_capture_prediction_api,
+    install_reconciliation_runtime,
+)
 from mindie_agent.sim.observations.captures import CaptureCaseMetadata, load_capture_cases
 from mindie_agent.sim.reconciliation import ruler
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 
 _A3 = "Ascend910_9382"
@@ -69,16 +71,17 @@ def _write_metadata(case, metadata):
 
 class _RecordingPrediction:
     def __init__(self):
+        self._api = default_capture_prediction_api()
         self.options: list[dict[str, ruler.CaptureOption]] = []
         self.requests: list[StepRequest] = []
 
     def compose_case(self, model: str, hardware: str, *, options: Mapping[str, ruler.CaptureOption]) -> Case:
         self.options.append(dict(options))
-        return api.compose_case(model, hardware, options=options)
+        return self._api.compose_case(model, hardware, options=options)
 
     def evaluate_step(self, case: Case, request: StepRequest, /):
         self.requests.append(request)
-        return api.evaluate_step(case, request)
+        return self._api.evaluate_step(case, request)
 
 
 @pytest.mark.parametrize(("label", "model"), (
@@ -157,7 +160,7 @@ def test_only_selected_csv_active_batch_declaration_requires_geometry(tmp_path, 
     else:
         metadata["kernel_csvs"].append({"file": "kernel_details_rank1.csv", "active_batch_size": 3})
     _write_metadata(case, metadata)
-    evaluation = evaluate_capture(case, prediction_api=api)
+    evaluation = evaluate_capture(case, prediction_api=default_capture_prediction_api())
     if selected_rank:
         assert evaluation.report is None
         assert evaluation.reason == "missing_profiled_row_geometry_evidence"
@@ -169,9 +172,10 @@ def test_ep1_capture_ignores_server_force_eplb_default(tmp_path, evaluate_captur
     case, metadata = _capture(tmp_path)
     case = replace(case, model_key="qwen3-30b-a3b", tp=2, quant="bf16")
     _write_metadata(case, {**metadata, "additional_config": {"enable_force_eplb": True}})
+    pred_api = default_capture_prediction_api()
     with pytest.raises(ModelingError, match="force_eplb_requires_compatible_communicator"):
-        api.compose_case(case.model_key, _A5, options={"tp": 2, "ep": 1, "enable_force_eplb": True})
-    evaluation = evaluate_capture(case, prediction_api=api)
+        pred_api.compose_case(case.model_key, _A5, options={"tp": 2, "ep": 1, "enable_force_eplb": True})
+    evaluation = evaluate_capture(case, prediction_api=pred_api)
     assert evaluation.report is not None, evaluation.reason
 
 

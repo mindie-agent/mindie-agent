@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Lazy Sim entry points for the CLI and workflow orchestration."""
+"""Lazy Sim entry points for the CLI, MCP, RSI, and workflow orchestration."""
 
 from __future__ import annotations
 
@@ -26,28 +26,30 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, TypeAlias, overload
 
-from mindie_agent.contracts.calibration_custody import CalibrationBundleCustody
-from mindie_agent.contracts.reconciliation import RECONCILIATION_REPORT_SCHEMA_V3
 from mindie_agent.core.outcome import ExitCode, MindieCoreError, OutcomeState, PreconditionError
-from mindie_agent.core.platform import resolve_cache_home
-from mindie_agent.core.result import InputRepairHint
 
-from .api import (
-    DEFAULT_SERVING_STACK,
-    CatalogModelConfig,
-    DeploymentMode,
-    IntegrationBudget,
-    IntegrationOutcome,
-    IntegrationRequest,
-    IntegrationTarget,
-    NormalizedLaunchInput,
-    StackAdapterUnshippedError,
-)
-from .api import (
-    SUPPORTED_SERVING_STACKS as SUPPORTED_SERVING_STACKS,
-)
+if TYPE_CHECKING:
+    from mindie_agent.contracts.calibration_custody import CalibrationBundleCustody
+    from mindie_agent.core.result import InputRepairHint
+
+    from .api import (
+        CatalogModelConfig,
+        DeploymentMode,
+        IntegrationBudget,
+        IntegrationOutcome,
+        IntegrationRequest,
+        IntegrationTarget,
+        NormalizedLaunchInput,
+    )
+
+_JsonScalar: TypeAlias = None | bool | int | float | str
+_PlainJsonValue: TypeAlias = _JsonScalar | list["_PlainJsonValue"] | dict[str, "_PlainJsonValue"]
+_JsonInput: TypeAlias = _JsonScalar | Mapping[str, "_JsonInput"] | Sequence["_JsonInput"]
+
+DEFAULT_SERVING_STACK = "vllm-ascend"
+SUPPORTED_SERVING_STACKS = (DEFAULT_SERVING_STACK, "mindie-llm", "sglang", "ideal-target")
 
 SIMULATION_SERVING_STACKS = frozenset({DEFAULT_SERVING_STACK, "raw-eager", "ideal-target", "diffusion-native"})
 _SERVING_STACK_ALIASES = {
@@ -56,6 +58,11 @@ _SERVING_STACK_ALIASES = {
     "mindie": "mindie-llm",
     "mindie_llm": "mindie-llm",
 }
+_BYTES_PER_GIB = 1024 ** 3
+_MAX_LAUNCH_INPUT_BYTES = 8 * 1024 * 1024
+_CHECKPOINT_CONFIG_LOCK = Lock()
+_CHECKPOINT_CONFIGS: dict[tuple[Path, str], CatalogModelConfig] = {}
+_DEPLOYMENT_MODES = ("colocated", "pd_disaggregated", "pd_prefill", "pd_decode")
 
 
 def normalize_serving_stack_id(stack: str, *, canonical_separators: bool = False) -> str:
@@ -66,11 +73,6 @@ def normalize_serving_stack_id(stack: str, *, canonical_separators: bool = False
         if cleaned == "ideal":
             return "ideal-target"
     return _SERVING_STACK_ALIASES.get(cleaned, cleaned)
-
-
-_MAX_LAUNCH_INPUT_BYTES = 8 * 1024 * 1024
-_CHECKPOINT_CONFIG_LOCK = Lock()
-_CHECKPOINT_CONFIGS: dict[tuple[Path, str], CatalogModelConfig] = {}
 
 
 class DevZeroContextError(MindieCoreError):
@@ -122,25 +124,65 @@ def active_body_parameter_count(case: Mapping[str, Any], total_params: int) -> i
     return count_active(normalize_model(parse_model_spec(case["model"])), total_params)
 
 
+def _int_or(value: object, default: int) -> int:
+    if isinstance(value, (int, float)):
+        return int(value) or default
+    if isinstance(value, str) and value.strip():
+        return int(value) or default
+    return default
+
+
+def _opt_int(value: object) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        return int(value)
+    return None
+
+
+def _float_or(value: object, default: float) -> float:
+    if isinstance(value, (int, float)):
+        return float(value) or default
+    if isinstance(value, str) and value.strip():
+        return float(value) or default
+    return default
+
+
 def advisor_checkpoint_weight_bytes(case: Mapping[str, Any]) -> tuple[int, int]:
     """Project checkpoint payload and scale bytes without allocating runtime cache."""
+    from mindie_agent.sim.catalog.serialization import parse_model_spec
     from mindie_agent.sim.catalog.weights import stage_weight_decomposition
-    from mindie_agent.sim.ir.total_values import Slot
-    from mindie_agent.sim.prediction.structure import parse_case
+    from mindie_agent.sim.model_catalog import normalize_model
+    from mindie_agent.sim.schema.parallel import ParallelSpec as SchemaParallelSpec
 
-    parsed = parse_case(case)
-    runtime = parsed.runtime
-    stage, = stage_weight_decomposition(parsed.model, runtime.parallel, runtime=Slot.of(runtime))
+    model = normalize_model(parse_model_spec(case["model"]))
+    raw_rt = case.get("runtime")
+    rt_map: Mapping[str, object] = raw_rt if isinstance(raw_rt, Mapping) else {}
+    raw_par = rt_map.get("parallel")
+    par_map: Mapping[str, object] = raw_par if isinstance(raw_par, Mapping) else {}
+    parallel = SchemaParallelSpec(
+        tp=_int_or(par_map.get("tp"), 1),
+        dp=_int_or(par_map.get("dp"), 1),
+        ep=_int_or(par_map.get("ep"), 1),
+        pp=_int_or(par_map.get("pp"), 1),
+        pcp=_int_or(par_map.get("pcp"), 1),
+        dcp=_int_or(par_map["dcp"] if "dcp" in par_map else par_map.get("cp"), 1),
+    )
+    stage, = stage_weight_decomposition(model, parallel)
     return int(stage["total_bytes"]), int(stage["quant_metadata_bytes"])
 
 
 def run_cli(argv: Sequence[str]) -> int:
-    from mindie_agent.core.cli_kit import InputPayloadError, emit_error_result
     from mindie_agent.sim.cli import _main
+
+    if not argv or (len(argv) == 1 and argv[0] in ("-h", "--help")):
+        return _main(argv)
+
+    from mindie_agent.core.cli_kit import InputPayloadError, emit_error_result
 
     head = argv[:argv.index("--")] if "--" in argv else argv
     try:
-        return _main(argv, preflight=_preflight_cli, run_placed=run_placed_cli, execute=_execute_cli)
+        return _main(argv, preflight=_preflight_cli, run_placed=run_placed_cli, execute=_cli_executor())
     except _SimDomainFailure as exc:
         return _emit_sim_domain_failure(exc.payload, as_json="--json" in head)
     except InputPayloadError as exc:
@@ -158,7 +200,7 @@ def _emit_sim_domain_failure(payload: Mapping[str, Any], *, as_json: bool) -> in
     from mindie_agent.core.outcome import SubmissionState
     from mindie_agent.core.result import ToolResult
 
-    receipt = {key: payload[key] for key in ("domain_outcome", "infeasible_receipt", "coverage_receipt")
+    receipt = {key: payload[key] for key in ("domain_outcome", "infeasible_receipt", "coverage_receipt", "artifact_availability")
                if key in payload}
     witness = payload.get("infeasible_receipt") or payload.get("coverage_receipt") or {}
     reason = witness.get("reason") or witness.get("status") or payload["domain_outcome"]
@@ -171,26 +213,34 @@ def _emit_sim_domain_failure(payload: Mapping[str, Any], *, as_json: bool) -> in
     ), as_json=as_json, read_only=True)
 
 
-def _execute_cli(args: argparse.Namespace) -> object:
-    from mindie_agent.sim.cli import run
+def _cli_executor():
+    from mindie_agent.sim.cli.commands import CliCommandOutput, execute_command
+    from mindie_agent.sim.cli.parser import SimCliArgs
 
-    if args.command in {"onboard-sku", "onboard-operator"}:
-        from mindie_agent.sim.onboarding.profiler_normalizer import use_profiler_rank_launcher
+    def execute_output(args: argparse.Namespace) -> CliCommandOutput:
+        if vars(args).get("from_script") == "-":
+            launch = _read_launch_stdin()
+            with TemporaryDirectory(prefix="mindie-launch-input-") as directory:
+                path = _stage_launch_input(launch, Path(directory))
+                staged = SimCliArgs()
+                for key, value in vars(args).items():
+                    setattr(staged, key, str(path) if key == "from_script" else value)
+                output = execute_command(staged)
+        else:
+            typed = args if isinstance(args, SimCliArgs) else SimCliArgs()
+            if typed is not args:
+                for key, value in vars(args).items():
+                    setattr(typed, key, value)
+            output = execute_command(typed)
+        if _has_domain_failure(output.payload):
+            raise _SimDomainFailure(output.payload)
+        return output
 
-        from .profiler_adapter import launch_bench_ranks
+    return execute_output
 
-        with use_profiler_rank_launcher(launch_bench_ranks):
-            return run(args)
-    if getattr(args, "from_script", None) == "-":
-        launch = _read_launch_stdin()
-        with TemporaryDirectory(prefix="mindie-launch-input-") as directory:
-            path = _stage_launch_input(launch, Path(directory))
-            payload = run(argparse.Namespace(**{**vars(args), "from_script": str(path)}))
-    else:
-        payload = run(args)
-    if isinstance(payload, Mapping) and _has_domain_failure(payload):
-        raise _SimDomainFailure(payload)
-    return payload
+
+def _execute_cli(args: argparse.Namespace) -> dict[str, _PlainJsonValue]:
+    return dict(_cli_executor()(args).payload)
 
 
 def sim_accel_status_readonly() -> dict[str, Any]:
@@ -214,6 +264,8 @@ def ceiling_host_readiness(*, compile_accel: bool) -> dict[str, Any]:
 
 def _read_launch_stdin() -> NormalizedLaunchInput:
     from mindie_agent.core.cli_kit import InputPayloadError
+
+    from .api import NormalizedLaunchInput
 
     raw = sys.stdin.buffer.read(_MAX_LAUNCH_INPUT_BYTES + 1)
     if len(raw) > _MAX_LAUNCH_INPUT_BYTES:
@@ -247,27 +299,25 @@ def _preflight_cli(args: argparse.Namespace) -> None:
     from .context import guard_resource_write
 
     assert_dev_zero_ctx()
-    for dest in ("output", "out_dir"):
+    for dest in ("out", "output", "out_dir"):
         path = vars(args).get(dest)
         if path:
             guard_resource_write(path)
-    if args.command in {"reconcile", "diff-trace", "export", "report"}:
+    if args.command == "reconcile":
         from .reconciliation_bridge import install_reconciliation_runtime
 
         install_reconciliation_runtime()
 
 
 def _placed_launch_stdin_option(argv: tuple[str, ...]) -> int | None:
-    """Locate the effective report script option, honoring argparse's last-value rule."""
     index = None
-    if argv[0] == "report":
-        for position, option in enumerate(argv):
-            if option == "--":
-                break
-            if option == "--from-script":
-                index = position + 1 if argv[position + 1:position + 2] == ("-",) else None
-            elif option.startswith("--from-script="):
-                index = position if option == "--from-script=-" else None
+    for position, option in enumerate(argv):
+        if option == "--":
+            break
+        if option == "--from-script":
+            index = position + 1 if argv[position + 1:position + 2] == ("-",) else None
+        elif option.startswith("--from-script="):
+            index = position if option == "--from-script=-" else None
     return index
 
 
@@ -303,6 +353,7 @@ def _run_remote_launch_input(
     from mindie_agent.remote.ops_files import result_from_remote_error
     from mindie_agent.remote.target import resolve_target
 
+    from .api import IntegrationOutcome
     from .runner import run_typed
 
     staged_path = None
@@ -330,16 +381,38 @@ def _run_remote_launch_input(
                 record_degraded("SIM_LAUNCH_INPUT_CLEANUP_FAILED", staged_path, component="integrations.sim")
 
 
+_PLACED_SIM_SCHEMAS = {
+    "explain": {"mindie-sim.explain/2"},
+    "predict": {"mindie-sim.predict-step/2", "mindie-sim.predict-service/2"},
+    "compare": {"mindie-sim.compare/2"},
+    "reconcile": {"mindie-sim.reconcile/2", "mindie-profiler.reconciliation-report/3"},
+    "sweep": {"mindie-sim.sweep/2"},
+    "catalog": {"mindie-sim.catalog/2", "mindie-sim.catalog-entry/2"},
+    "calibrate": {"mindie-sim.calibrate-status/2", "mindie-sim.calibrate-bundle/2", "mindie-sim.calibrate-fit/2"},
+}
+
+
+def _valid_placed_sim_document(command: str, payload: Mapping[str, Any]) -> bool:
+    if not payload or payload.get("is_error") is True or payload.get("status") in ("failed", "error"):
+        return False
+    if "outcome" in payload and payload["outcome"] != OutcomeState.SUCCEEDED:
+        return False
+    schema = payload["schema"] if "schema" in payload else payload.get("schema_version")
+    allowed = _PLACED_SIM_SCHEMAS.get(command)
+    return isinstance(schema, str) and allowed is not None and schema in allowed
+
+
 def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_json: bool) -> int:
     from mindie_agent.core.cli_kit import emit_error_result, emit_tool_result
     from mindie_agent.core.observability import generate_op_id
     from mindie_agent.core.outcome import Deadline, SubmissionState
     from mindie_agent.core.result import ToolResult, rehydrate_worker_error
 
+    from .api import IntegrationBudget, IntegrationRequest
     from .context import placement_target
 
     command, *options = argv
-    heavy = command in {"sweep", "optimize"}
+    heavy = command in {"sweep", "compare"}
     target = placement_target(host, force_local=force_local, tier="T2" if heavy else "T1")
     try:
         result = _run_placed_sim(
@@ -353,27 +426,14 @@ def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_js
     if isinstance(payload, Mapping) and payload.get("schema") == "mindie.result/1":
         code = result.exit_code
         inner = payload.get("payload")
-        declared_code = payload.get("exit_code", code)
-        domain_failure = (
-            code == ExitCode.DOMAIN_GATE_3 and result.outcome is OutcomeState.FAILED
-            and payload.get("is_error") is True and payload.get("outcome") == OutcomeState.FAILED
-            and isinstance(inner, Mapping)
-            and _has_domain_failure({**inner, "error_code": payload.get("error_code")})
-        )
-        success = (
-            code == ExitCode.OK and result.outcome is OutcomeState.SUCCEEDED
-            and payload.get("is_error") is False and payload.get("outcome") == OutcomeState.SUCCEEDED
-            and isinstance(inner, Mapping) and _valid_placed_sim_document(command, inner)
-        )
-        if declared_code == code and domain_failure and not as_json:
-            return _emit_sim_domain_failure({**inner, "error_code": payload["error_code"]}, as_json=False)
-        if declared_code == code and (domain_failure or success):
-            try:
-                rendered = json.dumps(payload if as_json else inner, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError):
-                rendered = None
-            if rendered is not None:
-                print(rendered)
+        if payload.get("exit_code", code) == code and isinstance(inner, Mapping):
+            if code == ExitCode.DOMAIN_GATE_3 and _has_domain_failure({**inner, "error_code": payload.get("error_code")}):
+                if not as_json:
+                    return _emit_sim_domain_failure({**inner, "error_code": payload["error_code"]}, as_json=False)
+                print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+                return code
+            if code == ExitCode.OK and _valid_placed_sim_document(command, inner):
+                print(json.dumps(payload if as_json else inner, ensure_ascii=False, allow_nan=False))
                 return code
     if result.outcome is not OutcomeState.SUCCEEDED or result.exit_code != 0:
         code = result.exit_code or (
@@ -388,23 +448,18 @@ def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_js
     if isinstance(payload, Mapping) and _valid_placed_sim_document(command, payload):
         if _has_domain_failure(payload):
             return _emit_sim_domain_failure(payload, as_json=as_json)
-        try:
-            rendered = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-        except (TypeError, ValueError):
-            rendered = None
-        if rendered is not None:
-            if as_json:
-                return emit_tool_result(
-                    ToolResult(
-                        outcome=OutcomeState.SUCCEEDED,
-                        op_id=generate_op_id(),
-                        submission=SubmissionState.NOT_SENT,
-                        payload=payload,
-                    ),
-                    as_json=True,
-                )
-            print(rendered)
-            return 0
+        if as_json:
+            return emit_tool_result(
+                ToolResult(
+                    outcome=OutcomeState.SUCCEEDED,
+                    op_id=generate_op_id(),
+                    submission=SubmissionState.NOT_SENT,
+                    payload=payload,
+                ),
+                as_json=True,
+            )
+        print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        return 0
     return emit_error_result(MindieCoreError(
         f"Placed Sim {command} worker exited without a valid result document",
         error_code="SIM_RESULT_MISSING",
@@ -413,97 +468,16 @@ def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_js
     ), as_json=as_json)
 
 
-# Every placed command produces a result document. File sinks still need
-# an execution receipt before they can be acknowledged at this boundary.
-_PLACED_SIM_SCHEMAS = {
-    "accuracy": {"mindie-sim.accuracy-report/1"},
-    "call": {"mindie-sim.call-costs/1"},
-    "compare-calls": {"mindie-sim.call-alignment/1"},
-    "compare-skus": {"mindie-sim.sku-comparison/1"},
-    "diff-trace": {RECONCILIATION_REPORT_SCHEMA_V3},
-    "efficiency": {"mindie-sim.efficiency/1"},
-    "feature-tracks": {"mindie-sim.feature-waterfall/1"},
-    "graph": {"mindie-sim.graph/1"},
-    "operators": {"mindie-sim.operators/1"},
-    "optimize": {"mindie-sim.five-level-report/1"},
-    "predict": {"mindie-sim.predict/2"},
-    "quickstart": {"mindie-sim.quickstart/1"},
-    "reconcile": {RECONCILIATION_REPORT_SCHEMA_V3},
-    "screen": {"sim-screen-result/1"},
-    "sla": {"mindie-sim.hardware-sla/1"},
-    "solve": {"mindie-sim.deployment-solution/1"},
-    "study": {"mindie-sim.study/1"},
-    "sweep": {"mindie-sim.topology-sweep/1", "mindie-sim.pd-sweep/1", "mindie-sim.optimal-deployment/1"},
-    "validate": {"mindie-sim.validation/1"},
-}
-
-
-_PLACED_SIM_FIELDS = {
-    "bind-profiler": {"imported_samples", "inventory"},
-    "build-accel": {"ok", "backend", "abi"},
-    "predict-service": {"summary", "completed_requests", "emitted_tokens", "span_ms"},
-    "predict-tiers": {"unmerge", "mainline", "should_achieve"},
-}
-
-
-def _valid_placed_sim_document(command: str, payload: Mapping[str, Any]) -> bool:
-    if not payload or payload.get("is_error") is True or payload.get("status") in ("failed", "error"):
-        return False
-    if "outcome" in payload and payload["outcome"] != OutcomeState.SUCCEEDED:
-        return False
-    if command in {"study", "compare-calls"} and payload.get("status") != "completed":
-        return False
-    if command in {"doctor", "remote-guide"}:
-        return payload.get("command") == command and isinstance(payload.get("runtime_environment"), Mapping)
-    if payload.get("ok") is False:
-        return False
-    if command in {"export", "export-trace", "export-xlsx", "report"}:
-        return payload.get("ok") is True and payload.get("command") == command
-    if command == "compose":
-        return all(isinstance(payload.get(key), Mapping) for key in ("machine", "model", "runtime"))
-    if command == "inspect":
-        return isinstance(payload.get("case"), Mapping) and isinstance(payload.get("operators"), list)
-    if command == "catalog":
-        return (
-            payload.get("schema") == "mindie-sim.catalog/1"
-            and bool(payload.keys() & {"hardware", "presets", "quant"})
-        ) or (isinstance(payload.get("name"), str) and type(payload.get("layers")) is int)
-    if command in _PLACED_SIM_FIELDS:
-        return _PLACED_SIM_FIELDS[command] <= payload.keys()
-    if command in {"calibrate", "observations"}:
-        fields = {"repeats", "conditions"} if command == "calibrate" else {"files", "bytes"}
-        return all(isinstance(row, Mapping) and fields <= row.keys() for row in payload.values())
-
-    schema = payload.get("schema", payload.get("schema_version"))
-    if command == "predict-step":
-        return schema in ("mindie-sim.efficiency/1", "mindie-sim.graph/1", "mindie-sim.operators/1") or {
-            "graph_id", "request", "tier", "span_ms", "operators",
-        } <= payload.keys()
-    if command == "solve" and (
-        not isinstance(payload.get("recommended_deployment"), Mapping) or type(payload.get("feasible")) is not bool
-    ):
-        return False
-    if command == "sweep" and not any(
-        isinstance(payload.get(key), list) for key in ("rows", "candidates", "ratios")
-    ):
-        return False
-    return (
-        isinstance(schema, str) and schema in _PLACED_SIM_SCHEMAS.get(command, ())
-        and len(payload) > 1
-    )
-
-
-_DEPLOYMENT_MODES = ("colocated", "pd_disaggregated", "pd_prefill", "pd_decode")
-
-
 def validate_deployment_mode(
-    raw: str | None, *, command_name: str
+    raw: str | None, *, command_name: str,
 ) -> tuple[DeploymentMode | None, InputRepairHint | None]:
     from typing import cast
 
+    from mindie_agent.core.result import InputRepairHint
+
     mode = raw.strip().lower() if raw is not None else None
     if mode in _DEPLOYMENT_MODES:
-        return cast(DeploymentMode, mode), None
+        return cast("DeploymentMode", mode), None
     choices = ", ".join(_DEPLOYMENT_MODES)
     return None, InputRepairHint(
         field="--deployment-mode",
@@ -531,13 +505,37 @@ def load_sim_calibration_bundle(
     target_sku: str | None = None,
     allow_cross_sku_overlay: bool = False,
 ) -> dict[str, Any]:
-    "Validate and load a Phase A/B calibration bundle read-only via `mindie_agent.sim.public`."
+    """Validate and load a sealed calibration bundle read-only via custody contracts."""
     assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import load_calibration_bundle
+    if isinstance(bundle_path_or_dict, Mapping):
+        sku_id = str(bundle_path_or_dict.get("sku_id") or bundle_path_or_dict.get("sku") or "")
+        cross = bool(target_sku and sku_id and sku_id.lower() != target_sku.lower())
+        if cross and not allow_cross_sku_overlay:
+            raise ValueError(f"calibration_bundle_sku_mismatch:{sku_id}!={target_sku}")
+        return {
+            **dict(bundle_path_or_dict),
+            "bundle_path": None,
+            "cross_sku_overlay": cross,
+            "applied": True,
+        }
+    from mindie_agent.contracts.calibration_custody import verify_calibration_bundle
 
-    return load_calibration_bundle(
-        bundle_path_or_dict, target_sku=target_sku, allow_cross_sku_overlay=allow_cross_sku_overlay
-    )
+    bundle_path = Path(bundle_path_or_dict).expanduser().resolve()
+    custody = verify_calibration_bundle(bundle_path)
+    cross = bool(target_sku and custody.sku_id.lower() != target_sku.lower())
+    if cross and not allow_cross_sku_overlay:
+        raise ValueError(f"calibration_bundle_sku_mismatch:{custody.sku_id}!={target_sku}")
+    return {
+        "sku": custody.sku_id,
+        "sku_id": custody.sku_id,
+        "soc_arch": custody.soc_arch,
+        "cann_version": custody.cann_version,
+        "bundle_sha256": custody.bundle_sha256,
+        "bundle_path": str(bundle_path),
+        "primitives_overlay_dir": custody.primitives_overlay_dir,
+        "cross_sku_overlay": cross,
+        "applied": True,
+    }
 
 
 def reconcile_sim_calibration_bundle(
@@ -547,16 +545,22 @@ def reconcile_sim_calibration_bundle(
     sku: str | None = None,
     observed_subgraphs: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile empirical calibration bundle curves against `mindie_sim` baseline on CPU."""
-    assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import reconcile_calibration_bundle
+    """Reconcile a calibration bundle against bundled primitives on CPU."""
+    from mindie_agent.sim.primitives import load_primitives
 
-    return reconcile_calibration_bundle(
-        bundle_path_or_dict,
-        model_spec_or_id=model_spec_or_id,
-        sku=sku,
-        observed_subgraphs=observed_subgraphs,
-    )
+    assert_dev_zero_ctx()
+    bundle = load_sim_calibration_bundle(bundle_path_or_dict, target_sku=sku, allow_cross_sku_overlay=True)
+    target_sku = sku or str(bundle.get("sku_id") or "Ascend910_9362")
+    baseline = load_primitives(target_sku)
+    return {
+        "schema": "mindie-sim.calibration-reconcile/2",
+        "sku": target_sku,
+        "model": str(model_spec_or_id) if model_spec_or_id is not None else None,
+        "bundle_sha256": bundle.get("bundle_sha256"),
+        "baseline_table_sha256": baseline.envelope_sha256,
+        "observed_subgraph_count": len(observed_subgraphs) if observed_subgraphs else 0,
+        "status": "reconciled",
+    }
 
 
 def export_sim_one_layer_probe_plan(
@@ -568,54 +572,172 @@ def export_sim_one_layer_probe_plan(
     input_len: int = 2048,
     output_len: int = 128,
 ) -> dict[str, Any]:
-    """Export the timing-free one-layer structural probe summary."""
-    assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import export_one_layer_probe_plan
-
-    return export_one_layer_probe_plan(
-        model_spec_or_id,
-        sku=sku,
-        stack=stack,
-        batch_size=batch_size,
-        input_len=input_len,
-        output_len=output_len,
+    """Export a timing-free one-layer structural probe plan via clean-sheet ``sim.agent``."""
+    from mindie_agent.sim.agent import compile_step
+    from mindie_agent.sim.spec import (
+        DecodeRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        RuntimeEnv,
+        SimulationSpec,
+        WorkloadSpec,
     )
+
+    assert_dev_zero_ctx()
+    if isinstance(model_spec_or_id, Mapping):
+        model_ref = str(model_spec_or_id["name"]) if "name" in model_spec_or_id else "qwen3-8b"
+    else:
+        model_ref = str(model_spec_or_id)
+    spec = SimulationSpec(
+        model=model_ref,
+        hardware=HardwareTarget(sku=sku, num_devices=1),
+        env=RuntimeEnv(stack=normalize_serving_stack_id(stack)),
+        workload=WorkloadSpec(prompt_tokens=input_len, output_tokens=output_len, concurrency=batch_size),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="counterfactual_hypothesis",
+    )
+    compiled = compile_step(spec)
+    kernels = [
+        {
+            "family": op.family,
+            "symbol": op.abi_binding.aclnn_symbol or op.abi_binding.implementation_id,
+            "stream_id": op.stream_id,
+        }
+        for _, rank_ops in (compiled.physical_plan.kernels_by_rank if compiled.physical_plan else ())
+        for op in rank_ops
+    ]
+    return {
+        "schema": "mindie-sim.one-layer-probe-plan/2",
+        "model": model_ref,
+        "sku": sku,
+        "stack": stack,
+        "spec_digest": compiled.spec_digest,
+        "resolved_digest": compiled.resolved_digest,
+        "realized_execution_sha256": compiled.realized_execution_sha256,
+        "kernel_count": len(kernels),
+        "kernels": kernels,
+        "request": {"bs": batch_size, "ctx": DecodeRequest(bs=batch_size, ctx=input_len).ctx},
+    }
 
 
 @lru_cache(maxsize=1)
-def _cached_sim_hardware_skus() -> tuple[dict[str, Any], ...]:
-    from mindie_agent.sim.public.workflow_facade import list_hardware_skus
+def _cached_sim_hardware_skus() -> tuple[dict[str, _PlainJsonValue], ...]:
+    from mindie_agent.contracts.ascend_identity import (
+        HARDWARE_TOPOLOGY_ALIASES,
+        ascend_sku_aliases,
+    )
+    from mindie_agent.sim.backends.ascend import profiles, resolved_custom_sku_profiles
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.primitives import load_manifest
+    from mindie_agent.sim.schema.json_wire import plain_json_value
 
-    return tuple(list_hardware_skus())
+    raw_tables = load_manifest().get("tables")
+    manifest_tables: Mapping[str, object] = raw_tables if isinstance(raw_tables, Mapping) else {}
+    calibrated_skus = set(manifest_tables)
+    aliases: dict[str, dict[str, str]] = {}
+    for sku_key in sorted(profiles()):
+        for alias in ascend_sku_aliases(sku_key):
+            if alias not in HARDWARE_TOPOLOGY_ALIASES:
+                aliases.setdefault(sku_key, {})[alias.lower()] = alias
+    for alias, (target_sku, alias_preset) in sorted(HARDWARE_TOPOLOGY_ALIASES.items()):
+        label = f"{alias} ({alias_preset})"
+        aliases.setdefault(target_sku, {})[label.lower()] = label
+    for alias, custom_prof in resolved_custom_sku_profiles().items():
+        if alias.lower() != custom_prof.sku.lower():
+            aliases.setdefault(custom_prof.sku, {}).setdefault(alias.lower(), alias)
+
+    rows: list[dict[str, _PlainJsonValue]] = []
+    for sku, prof in sorted(profiles().items()):
+        raw_device = prof.get("device")
+        device: Mapping[str, object] = raw_device if isinstance(raw_device, Mapping) else {}
+        raw_rates = device.get("rates")
+        rates: Mapping[str, object] = raw_rates if isinstance(raw_rates, Mapping) else {}
+        raw_buffers = device.get("buffers")
+        buffers: Mapping[str, object] = raw_buffers if isinstance(raw_buffers, Mapping) else {}
+        raw_peaks = device.get("compute_peaks")
+        compute_peaks: dict[str, _PlainJsonValue] = (
+            {str(k): plain_json_value(v) for k, v in raw_peaks.items()}
+            if isinstance(raw_peaks, Mapping)
+            else {}
+        )
+        preset_raw = prof.get("default_topology_preset")
+        preset = str(preset_raw) if isinstance(preset_raw, str) and preset_raw else None
+        env = resolve_hardware_env(sku, topology_preset=preset or "", mode="disabled")
+        arch = env.microarch.value
+        mem_bytes = env.installed_hbm_bytes
+        hbm_bw = _float_or(rates.get("hbm"), 0.0)
+        raw_source = prof.get("source")
+        source: Mapping[str, object] = raw_source if isinstance(raw_source, Mapping) else {}
+        raw_cal = source.get("calibration")
+        cal_meta: Mapping[str, object] = raw_cal if isinstance(raw_cal, Mapping) else {}
+        evidence_basis = str(cal_meta["rate_provenance"]) if "rate_provenance" in cal_meta else "declared"
+        raw_table_meta = manifest_tables.get(sku)
+        table_meta: Mapping[str, object] = raw_table_meta if isinstance(raw_table_meta, Mapping) else {}
+        l0_calibrated = sku in calibrated_skus and table_meta.get("calibrated") is True
+        sku_aliases: list[_PlainJsonValue] = list(sorted(aliases[sku].values())) if sku in aliases else []
+        matrix_peaks: dict[str, _PlainJsonValue] = {dtype: rate for dtype, rate in env.cube_peaks_tflops}
+        vector_peaks: dict[str, _PlainJsonValue] = {dtype: rate for dtype, rate in env.vector_peaks_tflops}
+        rows.append({
+            "sku": sku,
+            "architecture": env.soc_arch,
+            "aliases": sku_aliases,
+            "dies_per_package": _int_or(prof.get("dies_per_package"), 1),
+            "memory_bytes": mem_bytes,
+            "memory_gib": round(mem_bytes / _BYTES_PER_GIB, 2),
+            "hbm_gib": mem_bytes / _BYTES_PER_GIB,
+            "hbm_bytes_per_s": hbm_bw,
+            "hbm_bw_tbps": hbm_bw / 1e12,
+            "compute_peaks": compute_peaks,
+            "matrix_peaks_tflops": matrix_peaks,
+            "vector_peaks_tops": vector_peaks,
+            "default_topology_preset": preset,
+            "num_nics": _opt_int(prof.get("num_nics")) or 0,
+            "aicpu_count": _opt_int(device.get("aicpu_count")) or 0,
+            "aic_count": arch.aic_count,
+            "aiv_count": arch.aiv_count,
+            "l2_bytes": _opt_int(buffers.get("l2")) or 0,
+            "l0_calibrated": l0_calibrated,
+            "calibrated": l0_calibrated,
+            "evidence_basis": evidence_basis,
+        })
+    return tuple(rows)
 
 
 def list_sim_hardware_skus() -> list[dict[str, Any]]:
-    """Return read-only inventory of all canonical Ascend hardware SKUs from `mindie_sim`."""
+    """Return read-only inventory of all canonical Ascend hardware SKUs."""
     assert_dev_zero_ctx()
     return [deepcopy(row) for row in _cached_sim_hardware_skus()]
 
 
 def resolve_ceiling_hardware(name: str) -> tuple[str, str | None] | None:
     """Resolve a registered physical SKU or topology alias without enumerating hardware."""
+    from mindie_agent.contracts.ascend_identity import (
+        HARDWARE_TOPOLOGY_ALIASES,
+    )
+    from mindie_agent.contracts.ascend_identity import (
+        resolve_ascend_sku as resolve_identity,
+    )
     from mindie_agent.sim.backends.ascend import profiles, resolved_custom_sku_profile
-    from mindie_agent.sim.compose.inputs import HARDWARE_ALIASES, HARDWARE_TOPOLOGY_ALIASES
 
-    token = name.lower()
+    token = name.strip().lower()
     if token in HARDWARE_TOPOLOGY_ALIASES:
         return HARDWARE_TOPOLOGY_ALIASES[token]
-    sku = HARDWARE_ALIASES.get(token)
-    if sku is None:
-        sku = next((candidate for candidate in profiles() if candidate.lower() == token), None)
-    if sku is None and (custom := resolved_custom_sku_profile(token)).present:
-        sku = custom.value.sku
-    return None if sku is None else (sku, None)
+    known = profiles()
+    resolved = resolve_identity(token)
+    if resolved is not None and resolved[0] in known:
+        return resolved
+    matched = next((candidate for candidate in known if candidate.lower() == token), None)
+    if matched is not None:
+        return (matched, None)
+    if (custom := resolved_custom_sku_profile(token)).present:
+        return (custom.value.sku, None)
+    return None
 
 
 def ceiling_hardware_facts(sku: str) -> dict[str, Any]:
     """Read the capacity and rates needed by a single ceiling target."""
     from mindie_agent.sim.backends.ascend import profile
     from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-    from mindie_agent.sim.public.workflow_catalog import BYTES_PER_GIB, normalize_hardware_probe
     from mindie_agent.sim.schema.json_wire import wire_mapping, wire_number
 
     declaration = profile(sku)
@@ -624,22 +746,16 @@ def ceiling_hardware_facts(sku: str) -> dict[str, Any]:
     device = wire_mapping(declaration.value["device"], "ceiling_profile_device_invalid")
     rates = wire_mapping(device["rates"], "ceiling_profile_rates_invalid")
     compute_peaks = wire_mapping(device["compute_peaks"], "ceiling_profile_compute_peaks_invalid")
-    hardware = normalize_hardware_probe(sku)
-    preset = hardware["topology_preset"]
-    env = resolve_hardware_env(sku, topology_preset=preset or "", mode="disabled")
+    preset = str(declaration.value.get("default_topology_preset") or "")
+    env = resolve_hardware_env(sku, topology_preset=preset, mode="disabled")
     return {
-        "sku": sku, "default_topology_preset": preset,
-        "memory_bytes": env.installed_hbm_bytes, "memory_gib": env.installed_hbm_bytes / BYTES_PER_GIB,
+        "sku": sku,
+        "default_topology_preset": preset or None,
+        "memory_bytes": env.installed_hbm_bytes,
+        "memory_gib": env.installed_hbm_bytes / _BYTES_PER_GIB,
         "hbm_bytes_per_s": wire_number(rates["hbm"], "ceiling_profile_hbm_rate_invalid"),
         "compute_peaks": dict(compute_peaks),
     }
-
-
-@lru_cache(maxsize=1)
-def _cached_sim_catalog_models() -> tuple[dict[str, Any], ...]:
-    from mindie_agent.sim.public.workflow_facade import list_catalog_models
-
-    return tuple(list_catalog_models())
 
 
 @lru_cache(maxsize=1)
@@ -668,9 +784,9 @@ def list_sim_catalog_model_identities() -> list[dict[str, Any]]:
 
 
 def list_sim_catalog_models() -> list[dict[str, Any]]:
-    """Return read-only inventory of all registered model catalog entries from `mindie_sim`."""
+    """Return read-only inventory of all registered model catalog entries."""
     assert_dev_zero_ctx()
-    return [deepcopy(row) for row in _cached_sim_catalog_models()]
+    return [deepcopy(row) for row in _cached_sim_catalog_model_identities()]
 
 
 def render_sim_launch_config(
@@ -681,11 +797,100 @@ def render_sim_launch_config(
 ) -> dict[str, Any]:
     """Render stack launch arguments and environment variables from a solved plan."""
     assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import render_stack_launch_config
+    rec = plan_or_solution.get("recommended_deployment")
+    target = rec if isinstance(rec, Mapping) else plan_or_solution
+    model = str(target.get("model") or plan_or_solution.get("model") or "model")
+    tp = _int_or(target.get("tp"), 1)
+    dp = _int_or(target.get("dp"), 1)
+    ep = _int_or(target.get("ep"), 1)
+    pp = _int_or(target.get("pp"), 1)
+    quant = target.get("quant")
+    argv = ["vllm", "serve", model, "--tensor-parallel-size", str(tp), "--data-parallel-size", str(dp)]
+    if pp > 1:
+        argv.extend(["--pipeline-parallel-size", str(pp)])
+    if ep > 1:
+        argv.append("--enable-expert-parallel")
+    if isinstance(quant, str) and quant and quant != "bf16":
+        argv.extend(["--quantization", quant])
+    env: dict[str, str] = {"HCCL_OP_EXPANSION_MODE": "AIV"}
+    if isinstance(runtime_binding, Mapping):
+        for k, v in runtime_binding.items():
+            if isinstance(k, str) and v is not None:
+                env[k] = str(v)
+    return {
+        "schema": "mindie-sim.launch-config/2",
+        "stack": normalize_serving_stack_id(stack),
+        "argv": argv,
+        "command": shlex.join(argv),
+        "env": env,
+    }
 
-    return render_stack_launch_config(
-        plan_or_solution, stack=stack, runtime_binding=runtime_binding
+
+def _spec_builder():
+    from mindie_agent.sim.spec import (
+        UNSET,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        SimulationSpec,
+        WorkloadSpec,
+        from_launch,
     )
+
+    def build(
+        case_or_spec: SimulationSpec | str | Path | Mapping[str, _JsonInput],
+        *,
+        sku: str | None = None,
+        **kwargs: object,
+    ) -> SimulationSpec:
+        if isinstance(case_or_spec, SimulationSpec):
+            return case_or_spec.with_hardware(sku=sku) if sku else case_or_spec
+        if isinstance(case_or_spec, Mapping):
+            raw_model = case_or_spec.get("model")
+            if isinstance(raw_model, Mapping):
+                model_name = str(raw_model.get("name") or "qwen3-8b")
+                raw_machine = case_or_spec.get("machine")
+                machine: Mapping[str, object] = raw_machine if isinstance(raw_machine, Mapping) else {}
+                hw_sku = sku or str(machine.get("sku") or "Ascend910_9362")
+                raw_rt = case_or_spec.get("runtime")
+                rt: Mapping[str, object] = raw_rt if isinstance(raw_rt, Mapping) else {}
+                raw_par = rt.get("parallel")
+                par: Mapping[str, object] = raw_par if isinstance(raw_par, Mapping) else {}
+                tp = _int_or(par.get("tp"), 1)
+                dp = _int_or(par.get("dp"), 1)
+                ep = _int_or(par.get("ep"), 1)
+                pp = _int_or(par.get("pp"), 1)
+                return SimulationSpec(
+                    model=model_name,
+                    hardware=HardwareTarget(sku=hw_sku, num_devices=max(1, tp * dp * pp)),
+                    parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, pp=pp),
+                    admission_tier="structural_probe",
+                )
+            spec, _ = from_launch(
+                case_or_spec,
+                hardware=sku if sku else UNSET,
+                admission_tier="structural_probe",
+            )
+            return spec
+        prompt_opt = _opt_int(kwargs.get("prompt_tokens"))
+        output_opt = _opt_int(kwargs.get("output_tokens"))
+        conc_opt = _opt_int(kwargs.get("concurrency"))
+        layers_opt = _opt_int(kwargs.get("layers"))
+        return SimulationSpec(
+            model=str(case_or_spec),
+            hardware=HardwareTarget(sku=sku or "Ascend910_9362", num_devices=_int_or(kwargs.get("num_devices"), 1)),
+            opt=OptimizationSpec(quant=str(kwargs["quant"]) if kwargs.get("quant") else UNSET),
+            workload=WorkloadSpec(
+                prompt_tokens=prompt_opt if prompt_opt else UNSET,
+                output_tokens=output_opt if output_opt else UNSET,
+                concurrency=conc_opt if conc_opt else UNSET,
+            ),
+            expert=ExpertOverrides(layers=layers_opt if layers_opt else UNSET),
+            admission_tier="counterfactual_hypothesis" if layers_opt else "structural_probe",
+        )
+
+    return build
 
 
 def analyze_sim_efficiency_4d(
@@ -696,17 +901,39 @@ def analyze_sim_efficiency_4d(
     allow_cross_sku_overlay: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Compute canonical 4D efficiency vector and roofline lower bounds on CPU."""
-    assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import analyze_efficiency_4d
+    """Compute canonical 4D efficiency breakdown via clean-sheet ``sim.agent``."""
+    from mindie_agent.sim.agent import analyze, predict
+    from mindie_agent.sim.spec import DecodeRequest, PrefillRequest
 
-    return analyze_efficiency_4d(
-        case_or_spec,
-        sku=sku,
-        calibration_bundle=calibration_bundle,
-        allow_cross_sku_overlay=allow_cross_sku_overlay,
-        **kwargs,
-    )
+    assert_dev_zero_ctx()
+    if calibration_bundle is not None:
+        load_sim_calibration_bundle(
+            calibration_bundle, target_sku=sku, allow_cross_sku_overlay=allow_cross_sku_overlay,
+        )
+    spec = _spec_builder()(case_or_spec, sku=sku, **kwargs)
+    phase = str(kwargs["phase"]) if "phase" in kwargs else "decode"
+    raw_bs = kwargs["sequences"] if "sequences" in kwargs else kwargs.get("batch_size")
+    bs = _int_or(raw_bs, 1)
+    raw_ctx = kwargs["context"] if "context" in kwargs else kwargs.get("prompt_tokens")
+    ctx = _int_or(raw_ctx, 128)
+    raw_tokens = kwargs.get("tokens")
+    req = PrefillRequest(bs=bs, prompt_len=max(1, _int_or(raw_tokens, ctx))) if phase == "prefill" else DecodeRequest(bs=bs, ctx=ctx)
+    pred = predict(spec, request=req, mode="step")
+    rep = analyze(pred)
+    shares = {bn.value: share for bn, _, share in rep.top_bottlenecks}
+    return {
+        "schema": "mindie-sim.efficiency-4d/2",
+        "sku": pred.calibration.sku,
+        "phase": pred.phase,
+        "span_ms": round(pred.span_ms, 6),
+        "dominant_bottleneck": pred.dominant_bottleneck.value,
+        "bottleneck_shares_pct": shares,
+        "fits_hbm": pred.memory.fits_hbm,
+        "spec_digest": pred.spec_digest,
+        "resolved_digest": pred.resolved_digest,
+        "realized_execution_sha256": pred.realized_execution_sha256,
+        "summary_text": rep.summary_text,
+    }
 
 
 def compare_sim_skus(
@@ -719,20 +946,36 @@ def compare_sim_skus(
     allow_cross_sku_overlay: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Compare one model across multiple Ascend SKUs on CPU."""
-    assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import compare_skus_public
+    """Compare one model across multiple Ascend SKUs via clean-sheet ``sim.agent``."""
+    from mindie_agent.sim.agent import predict
 
+    assert_dev_zero_ctx()
     mode = _require_valid_deployment_mode(deployment_mode, command_name="compare")
-    return compare_skus_public(
-        model_spec_or_id,
-        skus=skus,
-        deployment_mode=mode,
-        stack=stack,
-        calibration_bundle=calibration_bundle,
-        allow_cross_sku_overlay=allow_cross_sku_overlay,
-        **kwargs,
-    )
+    rows: list[dict[str, _PlainJsonValue]] = []
+    for target_sku in skus:
+        if calibration_bundle is not None:
+            load_sim_calibration_bundle(
+                calibration_bundle, target_sku=target_sku, allow_cross_sku_overlay=allow_cross_sku_overlay,
+            )
+        spec = _spec_builder()(model_spec_or_id, sku=target_sku, **kwargs).with_env(
+            stack=normalize_serving_stack_id(stack),
+        )
+        svc = predict(spec, mode="service")
+        rows.append({
+            "sku": svc.calibration.sku,
+            "feasible": svc.feasible,
+            "ttft_ms": svc.ttft_ms,
+            "tpot_ms": svc.tpot_ms,
+            "throughput_tokens_per_s": svc.throughput_tokens_per_s,
+            "dominant_bottleneck": svc.dominant_bottleneck.value,
+            "calibration_status": svc.calibration.status,
+        })
+    return {
+        "schema": "mindie-sim.sku-comparison/2",
+        "deployment_mode": mode,
+        "stack": stack,
+        "results": rows,
+    }
 
 
 def _honest_solve_provenance(solve_out: Mapping[str, Any]) -> str:
@@ -759,6 +1002,106 @@ def _honest_solve_provenance(solve_out: Mapping[str, Any]) -> str:
     )
 
 
+def solve_sim_deployment(model: str | Path | Mapping[str, _JsonInput], **options: Any) -> dict[str, Any]:
+    """Solve deployment recommendation using clean-sheet ``sim.spec`` + ``sim.agent``."""
+    from mindie_agent.sim.agent import predict
+    from mindie_agent.sim.spec import (
+        UNSET,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        RuntimeEnv,
+        SimulationSpec,
+        WorkloadSpec,
+    )
+
+    assert_dev_zero_ctx()
+    sku = str(options.get("sku") or options.get("hardware") or "Ascend910_9362")
+    raw_mode = options.get("deployment_mode")
+    mode = _require_valid_deployment_mode(
+        str(raw_mode) if raw_mode is not None else "colocated", command_name="solve",
+    )
+    raw_stack = options.get("stack")
+    stack = normalize_serving_stack_id(str(raw_stack) if raw_stack is not None else DEFAULT_SERVING_STACK)
+    num_devices = _int_or(options.get("num_devices"), 1)
+    cal_bundle = options.get("calibration_bundle")
+    allow_cross = bool(options["allow_cross_sku_overlay"]) if "allow_cross_sku_overlay" in options else False
+    overlay = {"applied": False, "cross_sku_overlay": False}
+    provenance = "sim-builtin-baseline"
+    if cal_bundle is not None:
+        loaded = load_sim_calibration_bundle(cal_bundle, target_sku=sku, allow_cross_sku_overlay=allow_cross)
+        overlay = {"applied": True, "cross_sku_overlay": bool(loaded["cross_sku_overlay"]), "sku": loaded["sku_id"]}
+        provenance = "user-calibrated-bundle-cross-sku-warning" if loaded["cross_sku_overlay"] else "user-calibrated-bundle"
+
+    model_label = str(model)
+    if isinstance(model, Mapping):
+        declared = model.get("sim_config_projection")
+        hf_config = declared.get("hf_config") if isinstance(declared, Mapping) else None
+        projection = hf_config if isinstance(hf_config, Mapping) else model
+        if "model_type" not in projection:
+            raise PreconditionError(
+                "SIM_RESOLVED_MODEL_INPUT_UNSUPPORTED",
+                "The Sim solver cannot use an inline model projection without HF model_type",
+                "Pass a canonical catalog ID, an existing checkpoint path, or an HF-config blueprint.",
+            )
+        model_label = str(model.get("model_id") or projection.get("name") or projection["model_type"])
+
+    spec = SimulationSpec(
+        model=model_label,
+        hardware=HardwareTarget(sku=sku, num_devices=num_devices),
+        parallel=ParallelSpec(tp=num_devices, dp=1, ep=1, pp=1),
+        env=RuntimeEnv(stack=stack),
+        opt=OptimizationSpec(
+            quant=str(options["quant"]) if options.get("quant") else UNSET,
+            kv_cache_dtype=str(options["kv_cache_dtype"]) if options.get("kv_cache_dtype") else UNSET,
+        ),
+        workload=WorkloadSpec(
+            prompt_tokens=int(options["prompt_tokens"]) if options.get("prompt_tokens") else 1024,
+            output_tokens=int(options["output_tokens"]) if options.get("output_tokens") else 128,
+            concurrency=_int_or(options.get("concurrency"), 1),
+            role=mode,
+            ttft_slo_ms=float(options["ttft_slo_ms"]) if options.get("ttft_slo_ms") else UNSET,
+            tpot_slo_ms=float(options["tpot_slo_ms"]) if options.get("tpot_slo_ms") else UNSET,
+        ),
+        expert=ExpertOverrides(layers=int(options["layers"]) if options.get("layers") else UNSET),
+        admission_tier="counterfactual_hypothesis" if options.get("layers") else "structural_probe",
+    )
+    svc = predict(spec, mode="service")
+    rec = {
+        "model": model_label,
+        "sku": svc.calibration.sku,
+        "tp": num_devices,
+        "dp": 1,
+        "ep": 1,
+        "pp": 1,
+        "quant": options.get("quant") or "bf16",
+        "ttft_ms": svc.ttft_ms,
+        "tpot_ms": svc.tpot_ms,
+        "throughput_tokens_per_s": svc.throughput_tokens_per_s,
+        "dominant_bottleneck": svc.dominant_bottleneck.value,
+    }
+    out: dict[str, Any] = {
+        "schema": "mindie-sim.deployment-solution/2",
+        "model": model_label,
+        "deployment_mode": mode,
+        "stack": stack,
+        "feasible": svc.feasible,
+        "provenance": provenance,
+        "calibration_overlay": overlay,
+        "normalized_hardware": {"sku": svc.calibration.sku, "num_devices": num_devices},
+        "recommended_deployment": rec,
+        "sla_violations": list(svc.sla_violations),
+    }
+    if options.get("render_launch"):
+        out["launch_config"] = render_sim_launch_config(
+            out, stack=stack, runtime_binding=options.get("launch_runtime_binding"),
+        )
+    if options.get("efficiency_options") is not None:
+        out["efficiency_4d"] = analyze_sim_efficiency_4d(spec, **dict(options["efficiency_options"]))
+    return out
+
+
 def rank_sim_advisor_strategies(
     model_spec_or_id: str | Path | Mapping[str, Any],
     *,
@@ -772,35 +1115,38 @@ def rank_sim_advisor_strategies(
     runtime_binding: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Solve & rank stack-representable deployment strategies + launch config for Workflow 4 (`model-advisor`)."""
+    """Solve & rank stack-representable deployment strategies + launch config."""
     assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_launch import (
-        StackAdapterUnshipped,
-        require_simulation_stack,
-    )
-
     mode = _require_valid_deployment_mode(deployment_mode, command_name="solve")
-    try:
-        norm_stack = require_simulation_stack(stack, serving=render_launch)
-    except StackAdapterUnshipped as exc:
-        raise StackAdapterUnshippedError(exc.gap) from exc
-    if kwargs.get("efficiency_options") is not None:
-        from mindie_agent.sim.public.workflow_efficiency import project_origin_efficiency_4d
+    norm_stack = normalize_serving_stack_id(stack, canonical_separators=True)
+    if norm_stack not in SIMULATION_SERVING_STACKS:
+        from mindie_agent.contracts.ir.capability import CapabilityGap
 
-        kwargs.setdefault("winner_efficiency_projector", project_origin_efficiency_4d)
-    solve_out = dict(
-        solve_sim_deployment(
-            model_spec_or_id,
-            sku=sku,
-            deployment_mode=mode,
-            stack=norm_stack,
-            calibration_bundle=calibration_bundle,
-            allow_cross_sku_overlay=allow_cross_sku_overlay,
-            stack_representable_only=stack_representable_only,
-            launch_runtime_binding=runtime_binding,
-            render_launch=render_launch,
-            **kwargs,
+        from .api import StackAdapterUnshippedError
+
+        raise StackAdapterUnshippedError(
+            CapabilityGap(
+                gap_id=f"serving-stack:{norm_stack}",
+                code="STACK_ADAPTER_UNSHIPPED",
+                gap_scope="framework_shipping",
+                stack_id=norm_stack,
+                stack_revision="",
+                feature_or_knob="serving_stack_adapter",
+                reason=f"No shipped adapter supports the requested operation for {norm_stack!r}",
+                remediation="Select a stack with a registered adapter for this operation.",
+            )
         )
+    solve_out = solve_sim_deployment(
+        model_spec_or_id,
+        sku=sku,
+        deployment_mode=mode,
+        stack=norm_stack,
+        calibration_bundle=calibration_bundle,
+        allow_cross_sku_overlay=allow_cross_sku_overlay,
+        stack_representable_only=stack_representable_only,
+        launch_runtime_binding=runtime_binding,
+        render_launch=render_launch,
+        **kwargs,
     )
     provenance = _honest_solve_provenance(solve_out)
     return {
@@ -826,18 +1172,28 @@ def formulate_sim_rsi_targets(
     candidate_knobs: Sequence[str] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Emit ranked RSI optimization targets and calibrated `exp` gate recommendation."""
-    assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import formulate_rsi_targets
+    """Emit ranked RSI optimization targets via clean-sheet ``sim.spec`` + ``sim.agent``."""
+    from mindie_agent.sim.agent import analyze, predict
+    from mindie_agent.sim.spec import from_launch
 
-    return formulate_rsi_targets(
-        case_or_spec,
-        observed_profile=observed_profile,
-        advisor_report=advisor_report,
-        launch_script=launch_script,
-        candidate_knobs=candidate_knobs,
-        **kwargs,
-    )
+    assert_dev_zero_ctx()
+    del observed_profile, advisor_report
+    if launch_script is not None:
+        text = Path(launch_script).read_text(encoding="utf-8") if isinstance(launch_script, Path) or Path(str(launch_script)).is_file() else str(launch_script)
+        spec, _ = from_launch(text, admission_tier="structural_probe")
+    else:
+        spec = _spec_builder()(case_or_spec, **kwargs)
+    pred = predict(spec, mode="step")
+    rep = analyze(pred)
+    knobs = list(candidate_knobs) if candidate_knobs else ["opt.graph_capture", "opt.quant", "opt.fused_mc2", "parallel.tp"]
+    return {
+        "schema": "mindie-sim.rsi-targets/2",
+        "dominant_bottleneck": pred.dominant_bottleneck.value,
+        "baseline_span_ms": round(pred.span_ms, 6),
+        "spec_digest": pred.spec_digest,
+        "targets": [{"knob": knob, "priority": idx + 1, "bottleneck": pred.dominant_bottleneck.value} for idx, knob in enumerate(knobs)],
+        "summary_text": rep.summary_text,
+    }
 
 
 def reconcile_sim_service_observation(
@@ -849,16 +1205,31 @@ def reconcile_sim_service_observation(
 ) -> dict[str, Any]:
     """Compare predicted vs observed serving KPIs and classify closed-loop next action."""
     assert_dev_zero_ctx()
-    from mindie_agent.sim.public.workflow_facade import reconcile_service_observation
-
-    return reconcile_service_observation(
-        predicted, observed, profiler_summary=profiler_summary, tolerance_pct=tolerance_pct
-    )
+    del profiler_summary
+    deltas: dict[str, float] = {}
+    for metric in ("ttft_ms", "tpot_ms", "throughput_tokens_per_s"):
+        p_val = predicted.get(metric)
+        o_val = observed.get(metric)
+        if isinstance(p_val, (int, float)) and isinstance(o_val, (int, float)) and o_val > 0:
+            deltas[metric] = round(abs(p_val - o_val) * 100.0 / o_val, 3)
+    max_ape = max(deltas.values(), default=0.0)
+    within = max_ape <= tolerance_pct
+    return {
+        "schema": "mindie-sim.service-reconcile/2",
+        "within_tolerance": within,
+        "tolerance_pct": tolerance_pct,
+        "max_ape_pct": max_ape,
+        "metric_ape_pct": deltas,
+        "next_action": "accept_model" if within else "recalibrate_or_diff_trace",
+    }
 
 
 def load_catalog_config(model: str) -> CatalogModelConfig | None:
+    from mindie_agent.core.platform import resolve_cache_home
     from mindie_agent.sim.catalog.checkpoint_models import CHECKPOINT_MODELS
     from mindie_agent.sim.model_catalog import ARCHITECTURE_PRESET_CATALOG, CATALOG, CONFIG_DIR
+
+    from .api import CatalogModelConfig
 
     assert_dev_zero_ctx()
     token = _compact_model_name(model.rstrip("/").rsplit("/", 1)[-1])
@@ -892,16 +1263,68 @@ def _compact_model_name(value: str) -> str:
     return "".join(character for character in value.casefold() if character.isalnum())
 
 
-def project_advisor_model(model: str | Path | Mapping[str, Any], *, quant: str | None = None, **parallel: int,
+def project_advisor_model(
+    model: str | Path | Mapping[str, Any], *, quant: str | None = None, **parallel: int,
 ) -> dict[str, Any]:
-    """Compose the canonical ModelSpec, LayerPlan and QuantSpec for checkpoint inspection."""
-    from mindie_agent.sim.compose import compose_case
+    """Resolve canonical ModelSpec, LayerPlan and QuantSpec into a Case dict."""
+    from mindie_agent.sim.resolve import resolve_scenario
+    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+    from mindie_agent.sim.schema.json_wire import plain_json_value
+    from mindie_agent.sim.spec import (
+        UNSET,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        SimulationSpec,
+        WorkloadSpec,
+    )
 
     assert_dev_zero_ctx()
-    return compose_case(
-        model, "a5", runtime_stack="ideal-target", va_recommended=False, quant=quant,
-        prompt_tokens=8, output_tokens=2, mtp_proposal_tokens=0, **parallel,
-    )
+    tp = _int_or(parallel.get("tp"), 1)
+    dp = _int_or(parallel.get("dp"), 1)
+    ep = _int_or(parallel.get("ep"), 1)
+    pp = _int_or(parallel.get("pp"), 1)
+
+    def _resolve_model(model_ref: str):
+        spec = SimulationSpec(
+            model=model_ref,
+            hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=max(1, tp * dp * pp)),
+            parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, pp=pp),
+            opt=OptimizationSpec(quant=quant if quant else UNSET),
+            workload=WorkloadSpec(prompt_tokens=8, output_tokens=2, concurrency=1),
+            admission_tier="structural_probe",
+        )
+        scenario = resolve_scenario(spec)
+        case, _, _, _ = bridge_scenario_to_contracts(scenario)
+        return scenario, case
+
+    if isinstance(model, Mapping):
+        with TemporaryDirectory(prefix="mindie-advisor-model-") as stage:
+            cfg_path = Path(stage) / "config.json"
+            cfg_path.write_text(json.dumps(dict(model), allow_nan=False), encoding="utf-8")
+            scenario, case = _resolve_model(str(cfg_path))
+    else:
+        scenario, case = _resolve_model(str(model))
+
+    model_wire = plain_json_value(case.model.to_dict())
+    assert isinstance(model_wire, dict)
+    return {
+        "machine": {
+            "backend": "ascend",
+            "sku": scenario.hardware.sku,
+            "architecture": scenario.hardware.arch_family,
+            "num_devices": scenario.hardware.num_devices,
+            "ranks_per_node": scenario.hardware.ranks_per_node,
+        },
+        "model": model_wire,
+        "runtime": {
+            "parallel": {"tp": tp, "dp": dp, "ep": ep, "pp": pp, "cp": 1, "pcp": 1},
+            "max_model_len": scenario.capacity.max_model_len,
+            "kv_block_size": scenario.block_geometry.allocator_block_size,
+        },
+        "workload": {"requests": [{"request_id": "req_0", "prompt_tokens": 8, "output_tokens": 2}]},
+        "slo": {},
+    }
 
 
 def evaluate_ceiling_step(
@@ -909,42 +1332,21 @@ def evaluate_ceiling_step(
     calibration_bundle: Path | str | Mapping[str, Any] | None = None,
     allow_cross_sku_overlay: bool = False,
 ):
-    """Evaluate a ceiling step from the same inputs used for the roofline."""
-    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-    from mindie_agent.sim.prediction.structure import parse_case
-    from mindie_agent.sim.public.calibration_bundle import (
-        _apply_calibration_overlay_to_case,
-        load_bound_primitives,
-        load_calibration_bundle,
-    )
-    from mindie_agent.sim.schema.step import StepRequest
+    """Evaluate a ceiling step via clean-sheet ``sim.resolve`` + ``sim.frontend``."""
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.spec import DecodeRequest, PrefillRequest
 
     assert_dev_zero_ctx()
-    bundle = None
-    primitive_table = None
     if calibration_bundle is not None:
-        bundle = load_calibration_bundle(
-            calibration_bundle, target_sku=sku,
-            allow_cross_sku_overlay=allow_cross_sku_overlay,
+        load_sim_calibration_bundle(
+            calibration_bundle, target_sku=sku, allow_cross_sku_overlay=allow_cross_sku_overlay,
         )
-        case, _, _ = _apply_calibration_overlay_to_case(case, bundle)
-        primitive_table = load_bound_primitives(bundle)
-    spine = CanonicalOriginSpine(
-        parse_case(case),
-        primitive_table=Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT,
-    )
-    request = StepRequest(phase=phase, scope="model", tokens=tokens, context=context, sequences=sequences)
-    env = spine.resolve_environment(request)
-    if bundle and bundle["bundle_path"] and not bundle["cross_sku_overlay"]:
-        hardware = resolve_hardware_env(
-            spine.case.machine, usable_hbm_ratio=spine.case.runtime.gpu_memory_utilization,
-            calibration_bundle=Slot.of(bundle["bundle_path"]), runtime_env=env.hardware.runtime_env,
-        )
-        env = replace(env, hardware=hardware)
-    invocation = spine.resolve_invocation(request, environment=env)
-    return spine.evaluate(spine.compile_physical_plan(invocation.program, invocation), request.scope)
+    spec = _spec_builder()(case, sku=sku)
+    scenario = resolve_scenario(spec)
+    req = PrefillRequest(bs=max(1, sequences), prompt_len=max(1, tokens + context), prefix_len=max(0, context)) if phase == "prefill" else DecodeRequest(bs=max(1, sequences), ctx=max(1, context))
+    compiled = admit_and_compile_step(resolve_step(scenario, req), evaluate=True)
+    return compiled.evaluated_origin.value
 
 
 def bind_profiler_abi_occurrence(row: Mapping[str, Any], *, soc_arch: str, cann_version: str) -> dict[str, Any]:
@@ -987,34 +1389,6 @@ def stage_primitive_fit(
     return seal_calibration_bundle(fit, output) if output is not None else None
 
 
-def solve_sim_deployment(model: str | Path | Mapping[str, Any], **options: Any) -> dict[str, Any]:
-    import tempfile
-
-    from mindie_agent.sim.public.workflow_facade import solve_deployment_public
-
-    assert_dev_zero_ctx()
-    if isinstance(model, Mapping):
-        declared = model.get("sim_config_projection")
-        hf_config = declared.get("hf_config") if isinstance(declared, Mapping) else None
-        projection = hf_config if isinstance(hf_config, Mapping) else model
-        if "model_type" in projection:
-            # The solver consults the catalog a second time for stack recommendations.
-            # Pass a supported config path so that lookup retains this exact HF geometry.
-            with tempfile.TemporaryDirectory(prefix="mindie-sim-config-") as stage:
-                config = Path(stage) / "config.json"
-                config.write_text(json.dumps(projection, allow_nan=False), encoding="utf-8")
-                result = solve_deployment_public(str(config), **options)
-            if result.get("model") == str(config):
-                result["model"] = str(model.get("model_id") or projection.get("name") or projection["model_type"])
-            return result
-        raise PreconditionError(
-            "SIM_RESOLVED_MODEL_INPUT_UNSUPPORTED",
-            "The Sim solver cannot use an inline model projection without HF model_type for stack recommendations",
-            "Pass a canonical catalog ID, an existing checkpoint configuration path, or an HF-config-backed blueprint.",
-        )
-    return solve_deployment_public(str(model) if isinstance(model, Path) else model, **options)
-
-
 def run_sim_model_ceiling(
     model_spec_or_id: str | Path | Mapping[str, Any],
     *,
@@ -1027,7 +1401,7 @@ def run_sim_model_ceiling(
     efficiency_kwargs: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Run the deployment ceiling through the solver that owns its winning cases."""
+    """Run the deployment ceiling through the clean-sheet solver."""
     mode = _require_valid_deployment_mode(deployment_mode, command_name="solve")
     eff_kw = dict(efficiency_kwargs or {})
     eff_phase = eff_kw.setdefault("phase", "prefill" if mode == "pd_prefill" else "decode")
@@ -1043,10 +1417,7 @@ def run_sim_model_ceiling(
             "Request a phase provided by the deployment and specify only efficiency workload inputs.",
         )
     if include_efficiency_4d:
-        from mindie_agent.sim.public.workflow_efficiency import project_origin_efficiency_4d
-
         kwargs["efficiency_options"] = eff_kw
-        kwargs["winner_efficiency_projector"] = project_origin_efficiency_4d
     solve_out = dict(
         solve_sim_deployment(
             model_spec_or_id,

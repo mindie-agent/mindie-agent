@@ -12,12 +12,22 @@
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog.draft import draft_quant
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+from mindie_agent.sim.frontend.driver import admit_and_compile_step
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.schema.step import OriginStepEvaluation
+from mindie_agent.sim.spec.requests import DecodeRequest, VerifyRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
+)
 
 pytestmark = pytest.mark.tier1
 
@@ -35,15 +45,38 @@ MTP_PROPOSALS = 3
     ],
 )
 def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
-        "admission_mode": _PROBE,
-        "layers": 16, "quant": quant, "dp": 1, "tp": 8, "ep": 8, "pp": 1,
-        "prompt_tokens": PROMPT_TOKENS, "output_tokens": 48, "concurrency": batch,
-        "spec_method": "mtp" if proposals else "none", "mtp_proposal_tokens": proposals,
-        "graph_capture_mode": "decode_only_graph_capture",
-    })
+    spec = SimulationSpec(
+        model="glm-5.3-flash",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
+        parallel=ParallelSpec(dp=1, tp=8, ep=8, pp=1),
+        opt=OptimizationSpec(quant=quant, graph_capture="full_decode_only"),
+        speculation=SpeculationSpec(
+            method="mtp" if proposals else "none",
+            proposal_tokens=proposals,
+        ),
+        workload=WorkloadSpec(prompt_tokens=PROMPT_TOKENS, output_tokens=48, concurrency=batch),
+        expert=ExpertOverrides(layers=16),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
     query_tokens = 1 + proposals
-    result = api.evaluate_step(case, StepRequest("decode", query_tokens, PROMPT_TOKENS, batch, scope="model", admission_mode=_PROBE))
+    step_req = (
+        VerifyRequest(bs=batch, ctx=PROMPT_TOKENS, proposal_tokens=proposals)
+        if proposals
+        else DecodeRequest(bs=batch, ctx=PROMPT_TOKENS)
+    )
+    compiled = admit_and_compile_step(resolve_step(scenario, step_req))
+    bridge = compiled.build_result.bridge
+    case = bridge.case
+    result = CanonicalOriginSpine.project_origin_step(
+        case,
+        bridge.request,
+        compiled.environment,
+        compiled.physical_plan,
+        compiled.evaluated_origin.value,
+        primitive_table=bridge.primitive_table,
+        logical_nodes=compiled.verified_program.graph.nodes_by_rank,
+    )
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
 
@@ -72,11 +105,15 @@ def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None
 
 
 def test_glm53_flash_mtp_draft_kv_is_bf16() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
-        "admission_mode": _PROBE,
-        "layers": 16, "quant": "w8a8", "dp": 1, "tp": 8, "ep": 8, "pp": 1,
-        "prompt_tokens": PROMPT_TOKENS, "output_tokens": 48, "concurrency": 1,
-        "spec_method": "mtp", "mtp_proposal_tokens": MTP_PROPOSALS,
-        "graph_capture_mode": "decode_only_graph_capture",
-    })
+    spec = SimulationSpec(
+        model="glm-5.3-flash",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
+        parallel=ParallelSpec(dp=1, tp=8, ep=8, pp=1),
+        opt=OptimizationSpec(quant="w8a8", graph_capture="full_decode_only"),
+        speculation=SpeculationSpec(method="mtp", proposal_tokens=MTP_PROPOSALS),
+        workload=WorkloadSpec(prompt_tokens=PROMPT_TOKENS, output_tokens=48, concurrency=1),
+        expert=ExpertOverrides(layers=16),
+        admission_tier="structural_probe",
+    )
+    case = bridge_scenario_to_contracts(resolve_scenario(spec, enforce_production_admission=False))[0]
     assert draft_quant(case.model, case.model.auxiliary.value.mtp.value).kv_dtype == "bf16"

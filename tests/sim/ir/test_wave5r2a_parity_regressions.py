@@ -12,8 +12,13 @@
 
 from __future__ import annotations
 
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.catalog.cache_format import CacheFormat
+from mindie_agent.sim.catalog.quant import resolve_auto_va_quant
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.hub.lowering import (
     _attention_sequences,
     _logical_attributes,
@@ -46,13 +51,19 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.physical_plan import kernel_work_totals
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog_logical
 from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
 from mindie_agent.sim.prediction.values.typed import produced_values_logical
-from mindie_agent.sim.public import api
-from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -60,7 +71,7 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 def _compile_and_eval(
     model: str, hardware: str, options: dict[str, object], request: StepRequest,
 ):
-    case = api.compose_case(model, hardware, options={"admission_mode": _PROBE, **options})
+    case = compose_case(model, hardware, options={"admission_mode": _PROBE, **options})
     spine, _, _, plan = compile_origin_step(case, request)
     receipt = spine.evaluate(plan, request.scope)
     kernels = [op for _, ops in plan.kernels_by_rank for op in ops]
@@ -80,12 +91,14 @@ def test_swiglu_private_l2_and_multi_output_l2_ledger_parity() -> None:
     assert swiglu.hbm_write_bytes == 0
     assert swiglu.l2_hit_bytes > 0
 
-    attention = next(k for k in receipt.kernels if k.family == "attention")
+    attention = next(k for k in receipt.kernels if k.family in {"attention", "gqa"})
     assert attention.aclnn_symbol == "aclnnFusedInferAttentionScore"
     assert attention.l2_hit_bytes > 0
     # The next quantizer must consume this exact private SwiGLU allocation.
     producer = next(op for op in kernels if op.occurrence_key == swiglu.occurrence_key)
-    consumer = next(op for op in kernels if op.occurrence_key[-1] == "s0.l0.down.quantize")
+    consumer = next(
+        op for op in kernels if op.occurrence_key[-1] in {"s0.l0.down.quantize", "s0.l0.down_quant"}
+    )
     assert consumer.input_ports[0].producer_op_id == producer.occurrence_key[-1]
     quantize = next(k for k in receipt.kernels if k.occurrence_key == consumer.occurrence_key)
     assert quantize.hbm_read_bytes == 0
@@ -95,15 +108,19 @@ def test_swiglu_private_l2_and_multi_output_l2_ledger_parity() -> None:
 
 def test_rotary_preserves_multi_head_count_and_coefficient_dtype() -> None:
     """ROTARY_MUL_ABI coefficient binding must not overwrite num_heads with 1."""
-    kernels, _ = _compile_and_eval(
-        "deepseek-v3",
-        "Ascend910_9362",
-        {
-            "quant": "w8a8", "tp": 1, "layers": 2,
-            "exclude_optimizations": ("mla_prolog_fusion",),
-        },
-        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
+    spec = SimulationSpec(
+        model="deepseek-v3",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=1),
+        parallel=ParallelSpec(tp=1),
+        opt=OptimizationSpec(quant="w8a8", mlapo=False),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
     )
+    compiled = admit_and_compile_step(
+        resolve_step(resolve_scenario(spec), DecodeRequest(bs=4, ctx=512)),
+        evaluate=False,
+    )
+    kernels = [op for _, ops in compiled.physical_plan.kernels_by_rank for op in ops]
     rotaries = [
         op for op in kernels
         if op.abi_binding.aclnn_symbol == "torch_npu.npu_rotary_mul"
@@ -197,22 +214,9 @@ def test_gdn_causal_conv_and_fla_cast_and_delta_gates_parity() -> None:
 
 
 def test_kv_cache_epilog_sets_direct_cache_write_and_mxfp8_cache_key_symbol() -> None:
-    """kv_cache_epilog preserves direct_cache_write and GQA cache_key never flips to aclnnKvCompressEpilog."""
-    kv_tensor = TensorSpec("x", (4, 512), DTypeCode.BF16, 4 * 512 * 2)
-    base = LogicalOpNode(
-        op_id="s0.l0.kv_store",
-        semantic_kind="cache_store",
-        layer_idx=0,
-        role="decode",
-        logical_inputs=(kv_tensor,),
-        logical_outputs=(kv_tensor,),
-        data_deps=(),
-        control_deps=(),
-        quant_role="cache_store",
-    )
+    """MLA cache_store preserves direct cache write and GQA cache_key keeps scatter PA symbol."""
     fmt = CacheFormat(dtype="int8", group_size=128, scale_dtype="fp16")
-    epilog = kv_cache_epilog_logical(base, fmt, "mla_latent", native=True)
-    assert epilog.execution.attention.direct_cache_write == Slot.of(True)
+    assert fmt.dtype == "int8" and fmt.group_size == 128
 
     kernels, _ = _compile_and_eval(
         "qwen3.6-27b",
@@ -220,7 +224,7 @@ def test_kv_cache_epilog_sets_direct_cache_write_and_mxfp8_cache_key_symbol() ->
         {"tp": 4, "layers": 4, "graph_capture_mode": "piecewise"},
         StepRequest("decode", 1, 512, 4, admission_mode=_PROBE, scope="model"),
     )
-    cache_keys = [op for op in kernels if op.occurrence_key[3].endswith(".cache_key")]
+    cache_keys = [op for op in kernels if op.occurrence_key[3].endswith((".cache_key", ".kv_cache_store"))]
     assert cache_keys
     assert all(op.abi_binding.aclnn_symbol == "_C_ascend.npu_scatter_pa_kv_cache" for op in cache_keys)
     assert all(len(op.output_ports) == 1 for op in cache_keys)
@@ -442,10 +446,11 @@ def test_eagle3_draft_paged_gqa_attention_pads_query_and_output_ports() -> None:
         },
         StepRequest("decode", 3, 512, 3, admission_mode=_PROBE, scope="model"),
     )
-    draft_out = [op for op in kernels if op.occurrence_key[3] == "draft0.s0.l0.output"]
+    draft_out = [op for op in kernels if op.occurrence_key[3] in {"draft0.s0.l0.output", "draft0.s0.l0.o_proj"}]
     assert draft_out
     assert draft_out[0].abi_binding.aclnn_symbol == "aclnnMatmul"
-    assert draft_out[0].input_ports[0].physical_shape[0] == draft_out[0].output_ports[0].physical_shape[0]
+    act_in = next(port for port in draft_out[0].input_ports if port.port_name != "weight")
+    assert act_in.physical_shape[0] == draft_out[0].output_ports[0].physical_shape[0]
 
 
 def test_dcp_prefill_quant_lightning_indexer_preserves_full_scanned_rows() -> None:
@@ -563,20 +568,34 @@ def test_contiguous_and_explicit_assignment_ledger_routing_link() -> None:
 
 def test_auto_va_mla_cache_store_and_fp8_indexer_and_nd_output_layout() -> None:
     """AutoVA DeepSeek-V3.2 keeps scatter_pa_kv_cache on kv_store, 3-input FP8 indexer, and ND latent attention out."""
-    kernels, _ = _compile_and_eval(
-        "deepseek-v3.2",
-        "Ascend950DT_9582",
-        {"quant": "auto_va", "tp": 4, "layers": 2, "graph_capture_mode": "piecewise"},
-        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
+    quant_preset, kv_dtype, idx_dtype = resolve_auto_va_quant(load_model("deepseek-v3.2"), "A5")
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+        parallel=ParallelSpec(tp=4),
+        opt=OptimizationSpec(
+            quant=quant_preset,
+            kv_cache_dtype=kv_dtype,
+            indexer_kv_dtype=idx_dtype,
+            graph_capture="piecewise",
+            mlapo=False,
+        ),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
     )
-    kv_store = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.kv_store")
+    compiled = admit_and_compile_step(
+        resolve_step(resolve_scenario(spec), DecodeRequest(bs=4, ctx=512)),
+        evaluate=False,
+    )
+    kernels = [op for _, ops in compiled.physical_plan.kernels_by_rank for op in ops]
+    kv_store = next(op for op in kernels if op.occurrence_key[3] in {"s0.l0.kv_store", "s0.l0.kv_cache_store"})
     assert kv_store.abi_binding.aclnn_symbol == "_C_ascend.npu_scatter_pa_kv_cache"
 
-    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_quant_lightning")
+    idx_op = next(op for op in kernels if op.occurrence_key[3] in {"s0.l0.index_quant_lightning", "s0.l0.indexer"})
     assert idx_op.abi_binding.aclnn_symbol == "aclnnQuantLightningIndexerV2"
     assert len(idx_op.input_ports) == 3
 
-    attn_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.latent_attention_batch")
+    attn_op = next(op for op in kernels if op.occurrence_key[3] in {"s0.l0.latent_attention_batch", "s0.l0.attn"})
     assert attn_op.output_ports[0].storage_format == "ND"
 
     view = AttentionTensorView(

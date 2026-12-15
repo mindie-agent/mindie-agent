@@ -11,9 +11,7 @@
 """Resource attribution across canonical die and legacy resource names."""
 
 import pytest
-from _support.collective_cases import case as declared_case
 from mindie_agent.sim.cohort_accuracy import _normalize_serviced_resources, _predict
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.observations.multilevel import (
     _demand_ranks,
@@ -22,7 +20,6 @@ from mindie_agent.sim.observations.multilevel import (
     _replica_stage_maps,
 )
 from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
-from mindie_agent.sim.prediction.structure import parse_case
 
 pytestmark = pytest.mark.tier0
 
@@ -169,15 +166,29 @@ def test_cohort_normalization_rejects_colliding_resource_keys() -> None:
 @pytest.mark.parametrize("kind", ["node", "subgraph"])
 @pytest.mark.parametrize("replica", [0, 1])
 def test_cohort_prediction_reports_normalized_resources_from_both_replay_paths(kind: str, replica: int) -> None:
-    declaration = declared_case(dp=2)
-    declaration["machine"] = {"backend": "ascend", "sku": "Ascend950DT_9581", "num_devices": 2}
-    declaration["runtime"]["submission"] = {"device_only": True}
-    case = parse_case(declaration)
-    graphs = CanonicalOriginSpine.lower_target_graphs(case, phase="prefill", tokens=4, selected_replica=replica)
-    case = CanonicalOriginSpine.consume_target_declaration(case, graphs)
+    from mindie_agent.sim.frontend.driver import build_logical_graph
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.spec import (
+        ExpertOverrides,
+        HardwareTarget,
+        ParallelSpec,
+        PrefillRequest,
+        SimulationSpec,
+    )
+
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=2),
+        parallel=ParallelSpec(dp=2, tp=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    step = resolve_step(resolve_scenario(spec), PrefillRequest(bs=2, prompt_len=4))
+    build = build_logical_graph(step)
+    case = build.bridge.case
     placement = case.machine.validate_placement(case.runtime.parallel)
-    ops = CanonicalOriginSpine.replay_recipes(Slot.of(case.runtime.kernels)).expand(graphs[replica])
-    op = next(op for op in ops if op.semantic_kind == "qkv_projection")
+    ops = dict(build.nodes_by_rank)[replica]
+    op = next(op for op in ops if op.op_id.endswith(".qkv"))
     identifier = f"rank:{replica}/{op.op_id}"
     target = {
         "node_id": identifier, "subgraph_id": f"rank:{replica}/subgraph", "node_ids": [identifier],
@@ -194,21 +205,33 @@ def test_cohort_prediction_accepts_pure_logical_op_node_and_backfills_work(kind:
     from dataclasses import replace
 
     from mindie_agent.sim.cohort_accuracy import _cohort_op_deps
+    from mindie_agent.sim.frontend.driver import build_logical_graph
     from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
     from mindie_agent.sim.ir.op_contracts import OpShardingContract
-    from mindie_agent.sim.prediction.frontend.driver import Frontend
-    from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.spec import (
+        ExpertOverrides,
+        HardwareTarget,
+        ParallelSpec,
+        PrefillRequest,
+        SimulationSpec,
+    )
 
-    declaration = declared_case(dp=2)
-    declaration["machine"] = {"backend": "ascend", "sku": "Ascend950DT_9581", "num_devices": 2}
-    declaration["runtime"]["submission"] = {"device_only": True}
-    case = parse_case(declaration)
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=2),
+        parallel=ParallelSpec(dp=2, tp=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    step = resolve_step(resolve_scenario(spec), PrefillRequest(bs=2, prompt_len=4))
+    build = build_logical_graph(step)
+    case = build.bridge.case
     placement = case.machine.validate_placement(case.runtime.parallel)
-    plan = IterationPlan((RequestView("r0", 4, 0, False, "prefill"),))
-    work = Frontend().lower_iteration_logical(plan, case.model, case.runtime, case.machine)
+    rank0_nodes = build.nodes_by_rank[0][1]
     base_node = next(
-        item for item in work.nodes
-        if item.semantic_kind == "qkv_projection"
+        item for item in rank0_nodes
+        if item.op_id.endswith(".qkv")
     )
     base_flops = (
         base_node.execution.lowering.resource_work.value.total_aic_flops

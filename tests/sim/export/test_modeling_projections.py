@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from _helpers import evaluate_clean_step
 from mindie_agent.sim.export import (
     build_modeling_agent_brief,
     encode_agent_brief,
@@ -25,19 +25,29 @@ from mindie_agent.sim.export import (
     render_modeling_workbook,
 )
 from mindie_agent.sim.modeling import ModelingReport
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.schema.step import StepRequest
 
 
 @pytest.fixture(scope="module")
-def report() -> ModelingReport:
-    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case("qwen3-32b", "A5", options={
-        "admission_mode": mode, "layers": 1, "tp": 1, "quant": "bf16",
-        "graph_capture_mode": "none", "runtime_stack": "vllm_ascend",
-    })
-    request = StepRequest("decode", admission_mode=mode, tokens=1, context=16, scope="model")
-    return sdk.evaluate_modeling(case, request, search=True, max_trials=1)
+def evaluated_probe():
+    return evaluate_clean_step(
+        "qwen3-32b",
+        "Ascend950DT_9582",
+        layers=1,
+        tp=1,
+        quant="bf16",
+        graph_capture="eager",
+        stack="vllm_ascend",
+        prompt_tokens=16,
+        output_tokens=16,
+        concurrency=1,
+        search_modeling=True,
+        max_trials=1,
+    )
+
+
+@pytest.fixture(scope="module")
+def report(evaluated_probe) -> ModelingReport:
+    return evaluated_probe.modeling_report.value
 
 
 def test_modeling_json_and_agent_budget(report: ModelingReport) -> None:
@@ -111,17 +121,11 @@ def test_modeling_workbook_and_html(report: ModelingReport, lang: str) -> None:
     assert "<script" not in html and "https://" not in html
 
 
-def test_origin_plugin_and_workbook_actions_share_one_replay() -> None:
+def test_origin_plugin_and_workbook_actions_share_one_replay(evaluated_probe) -> None:
     from mindie_agent.sim.export.action_plan import build_comparison_plan
     from mindie_agent.sim.export.agent_brief import build_agent_brief_v2
 
-    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case("qwen3-32b", "A5", options={
-        "admission_mode": mode, "layers": 1, "tp": 1, "quant": "bf16",
-        "graph_capture_mode": "none", "runtime_stack": "vllm_ascend",
-    })
-    request = StepRequest("decode", admission_mode=mode, tokens=1, context=16, scope="model")
-    bundle = sdk.evaluate_origin(case, request=request, apply_target_envelope=True, target_max_trials=1).bundle
+    bundle = evaluated_probe.bundle
     report = bundle.modeling_report.value
     assert report.optimization_opportunities
     actions = build_comparison_plan(bundle, None)

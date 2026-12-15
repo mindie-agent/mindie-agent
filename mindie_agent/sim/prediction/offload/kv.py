@@ -52,7 +52,7 @@ from .events import (
 from .policy import _OffloadExecution, _submit_tier_transfer
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
+    from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 
 _WriteGroups: TypeAlias = dict[tuple[Event, int], list[StateAccess]]
 

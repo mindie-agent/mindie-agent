@@ -25,11 +25,11 @@ from typing import Protocol, runtime_checkable
 
 from mindie_agent.sim.ir.feature_plan import SpeculativeDraftMode
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.memory import DieResidentReceipt
 from mindie_agent.sim.schema.model import RequestSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 from ..capacity import Memory

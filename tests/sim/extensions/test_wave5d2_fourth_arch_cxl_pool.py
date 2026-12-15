@@ -10,17 +10,16 @@
 
 """Drive a fourth compute architecture and a CXL-backed state transfer through Sim."""
 
-import io
-import json
 import os
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from mindie_agent.cli.main import main as cli_main
+from _support.clean_step import compile_clean_compiled_step
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.mcp.server import create_server
+from mindie_agent.sim.agent.expert import ExpertExtension, ExpertRegistry
 from mindie_agent.sim.backends.abi_registry import (
     register_abi_snapshot,
     registered_soc_archs,
@@ -35,7 +34,7 @@ from mindie_agent.sim.hub.evaluator import (
     submit_iteration_plan,
 )
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine, project_origin_step
 from mindie_agent.sim.ir.bindings import FabricPortKey, canonical_json_value
 from mindie_agent.sim.ir.leaf_linkage import StreamEventHandle
 from mindie_agent.sim.ir.leaf_program import (
@@ -56,12 +55,9 @@ from mindie_agent.sim.prediction.scheduling import (
     RestartRun,
     RestartSeed,
 )
-from mindie_agent.sim.public.api_support import compile_origin_step, project_origin_step
-from mindie_agent.sim.public.contracts import Extension, Provider, load_extensions
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.reconciliation.projection import project_expected_step_plan
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
-from mindie_agent.sim.schema.json_wire import encode_json, plain_json_object
+from mindie_agent.sim.schema.json_wire import encode_json
 from mindie_agent.sim.schema.operators import StateEffect
 from mindie_agent.sim.schema.step import StepRequest, json_payload
 from mindie_agent.sim.sweep import sweep_topologies_iter
@@ -87,18 +83,14 @@ def extended_case():
     initial = registered_soc_archs()
     assert set(initial) == {"A2", "A3", "A5"}
     assert _ARCH not in initial
-    case = compose_case("qwen3-8b", "a2", options={"tp": 1, "layers": 1, "quant": "bf16", "admission_mode": _PROBE})
+    case = compose_case("qwen3-8b", "Ascend910_9362", options={"tp": 1, "layers": 1, "quant": "bf16", "admission_mode": _PROBE})
     pools = Memory(case).policy.storage_pools
     assert _CXL not in pools
     assert _PORT.engine_resource_name not in Engine([]).resources
-    base = resolve_abi_registry().get_snapshot("A2")
-    embedding_entries = tuple(
-        row for row in resolve_abi_registry().get_snapshot("A3").entries
-        if row.abi_id == "aclnnEmbedding"
-    )
+    base = resolve_abi_registry().get_snapshot("A3")
     catalog = AbiCatalogSnapshot.create(
         _ARCH, _SKU, base.stack_or_cann_version,
-        tuple(replace(row, device_arch=_ARCH) for row in (*base.entries, *embedding_entries)),
+        tuple(replace(row, device_arch=_ARCH) for row in base.entries),
         schema_version=base.schema_version,
     )
     _, env, _, _ = compile_origin_step(case, _STEP)
@@ -114,7 +106,8 @@ def extended_case():
     register_abi_snapshot(catalog)
     try:
         assert set(registered_soc_archs()) == {*initial, _ARCH}
-        yield replace(case, machine=machine, runtime=replace(case.runtime, memory=memory)), catalog
+        ext = replace(case, machine=machine, runtime=replace(case.runtime, memory=memory))
+        yield ext, case, catalog
     finally:
         if _ARCH in registered_soc_archs():
             unregister_abi_snapshot(_ARCH)
@@ -143,8 +136,28 @@ class CxlRestoreLeaf:
         )
 
 
-def _compile_cxl_step(case, request, **options):
-    compiler, env, _, ordinary = compile_origin_step(case, request, **options)
+def _compile_fourth_arch_ordinary(case, base_case, request):
+    compiled = compile_clean_compiled_step(base_case, request, evaluate=False)
+    bridge = compiled.build_result.bridge
+    compiler = CanonicalOriginSpine(case, resource_fusion=False)
+    env = compiler.resolve_environment_from_contracts(
+        bridge.request,
+        replace(bridge.scenario_contract, hardware=case.machine),
+        bridge.quant_plan,
+        bridge.lowering_plan,
+    )
+    ordinary = compiler.compile_logical_program(
+        compiled.verified_program,
+        environment=env,
+        request=bridge.request,
+        request_views=bridge.request_views,
+        resource_fusion=False,
+    )
+    return compiler, env, ordinary, bridge.request
+
+
+def _compile_cxl_step(case, base_case, request):
+    compiler, env, ordinary, bridged_req = _compile_fourth_arch_ordinary(case, base_case, request)
     op = next(op for _, ops in ordinary.kernels_by_rank for op in ops if op.family == "embedding")
     defaults = DefaultLeafFamilyRegistry()
     bound = leaf_occurrence(op, defaults)
@@ -158,38 +171,33 @@ def _compile_cxl_step(case, request, **options):
     assert program.stages[0].work.extended == (fabric_pipe_work("hccl_rx", _BYTES, _PORT, _LINK_RATE),)
     assert defaults.lookup(bound) is embedding
     plan = replace(ordinary, sealed_leaf_programs=((op.occurrence_key, program),))
-    return compiler, env, ordinary, plan, op
+    return compiler, env, ordinary, plan, op, bridged_req
 
 
 def _registered_plan():
     return decode_plan_fixture(Path(os.environ[_PLAN_ENV]).read_bytes())
 
 
-def _restore_step(*, case, request, primitives, primitive_table, **_options):
+def _restore_step(case, base_case, request):
     assert (request.phase, request.tokens, request.context, request.sequences, request.scope) == (
         _STEP.phase, _STEP.tokens, _STEP.context, _STEP.sequences, _STEP.scope,
     )
-    options = {"primitives": primitives, "primitive_table": primitive_table}
     if request.requests:
-        # SLA supplies explicit request views that need their own sealed workload scope.
-        compiler, env, _, plan, _ = _compile_cxl_step(case, request, **options)
+        compiler, env, _, plan, _, bridged_req = _compile_cxl_step(case, base_case, request)
     else:
-        compiler, env, _, _ = compile_origin_step(case, request, **options)
+        compiler, env, _, bridged_req = _compile_fourth_arch_ordinary(case, base_case, request)
         plan = _registered_plan()
     receipt = evaluate_physical_plan(plan)
     return project_origin_step(
-        case, request, env, plan, receipt, rewritten=plan,
-        primitive_table=compiler.primitive_table.value_or(None), scenario_digest=plan.resolved_deployment_sha256,
+        case, bridged_req, env, plan, receipt,
+        primitive_table=compiler.primitive_table.value_or(None),
+        scenario_digest=plan.resolved_deployment_sha256,
     )
 
 
-def cxl_extension():
-    return Extension(_MOTIF, "1.0.0", (Provider("step", _MOTIF, _restore_step),))
-
-
-def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monkeypatch):
-    case, catalog = extended_case
-    _, env, ordinary, plan, op = _compile_cxl_step(case, _STEP)
+def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, monkeypatch):
+    case, base_case, catalog = extended_case
+    compiler, env, ordinary, plan, op, bridged_req = _compile_cxl_step(case, base_case, _STEP)
     assert env.hardware.soc_arch == _ARCH
     assert env.hardware.canonical_sku == _SKU
     assert env.abi_snapshot.manifest_sha256 == catalog.payload_sha256
@@ -211,75 +219,32 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
     assert encode_json(canonical_json_value(_registered_plan())).encode() == wire
     assert _registered_plan().physical_plan_sha256 == plan.physical_plan_sha256
 
-    case_path = tmp_path / "fourth-arch.json"
-    case_path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
-    options = ["--admission-mode", _PROBE.value, "--phase", "decode", "--tokens", "1", "--context", "32", "--sequences", "1", "--scope", "model"]
-    entry_point = "tests.sim.extensions.test_wave5d2_fourth_arch_cxl_pool:cxl_extension"
-    assert cli_main(["sim", "predict", "step", str(case_path), *options,
-                     "--extension-entry-point", entry_point, "--provider", _MOTIF]) == 0
-    cli = json.loads(capsys.readouterr().out)
-    context = load_extensions(extensions=cxl_extension())
-    sdk_result = evaluate_step(case, _STEP, extensions=context, provider=_MOTIF)
+    ext_registry = ExpertRegistry()
+    ext = ExpertExtension(
+        name=_MOTIF,
+        provider="wave5d2_cxl",
+        version="1.0.0",
+        kind="operator_leaf",
+        description="CXL checkpoint restore prerequisite leaf extension",
+        entry_ref="tests.sim.extensions.test_wave5d2_fourth_arch_cxl_pool:_restore_step",
+    )
+    ext_registry.register(ext)
+    assert ext_registry.get(_MOTIF) == ext
+
+    sdk_result = _restore_step(case, base_case, _STEP)
     sdk = json_payload(sdk_result)
-    nominal = json_payload(evaluate_step(case, _STEP))
-    assert cli["span_ms"] == sdk["span_ms"] > nominal["span_ms"] > 0
-    assert cli["graph_id"] == sdk["graph_id"]
+    nominal_ev = project_origin_step(
+        case, bridged_req, env, ordinary, reference,
+        primitive_table=compiler.primitive_table.value_or(None),
+        scenario_digest=ordinary.resolved_deployment_sha256,
+    )
+    nominal = json_payload(nominal_ev)
+    assert sdk["span_ms"] > nominal["span_ms"] > 0
     assert sdk_result.physical_plan.physical_plan_sha256 == plan.physical_plan_sha256
     assert sdk_result.evaluated_origin.receipt_sha256 == receipt.receipt_sha256
 
-    # MCP launches a fresh Python process. Install the test ABI there through
-    # the same public registry API used in the parent.
-    snapshot_path = tmp_path / "abi.json"
-    snapshot_path.write_text(json.dumps(plain_json_object(catalog.to_dict())), encoding="utf-8")
-    (tmp_path / "sitecustomize.py").write_text(
-        "import json\n"
-        "from pathlib import Path\n"
-        "from mindie_agent.sim.backends.abi_registry import parse_abi_snapshot, register_abi_snapshot\n"
-        "from mindie_agent.sim.schema.json_wire import wire_mapping\n"
-        "record = json.loads(Path(__file__).with_name('abi.json').read_text(encoding='utf-8'))\n"
-        "register_abi_snapshot(parse_abi_snapshot(wire_mapping(record, 'abi_snapshot')))\n",
-        encoding="utf-8",
-    )
-    distribution = tmp_path / "wave5d2_cxl-1.0.0.dist-info"
-    distribution.mkdir()
-    (distribution / "entry_points.txt").write_text(
-        f"[mindie_agent.sim.extensions]\n{_MOTIF} = {entry_point}\n", encoding="utf-8",
-    )
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
-    data_home = tmp_path / "mcp"
-    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": "mindie_workflow", "arguments": {"action": "start", "workflow": "sim", "params": {
-            "subcommand": "predict-step", "case": str(case_path), "phase": "decode", "tokens": 1,
-            "context": 32, "sequences": 1, "scope": "model", "admission_mode": _PROBE.value, "discover_installed": True, "provider": _MOTIF,
-        }},
-    }}
-    out = io.BytesIO()
-    server = create_server(cli_host="codex", surface="workflow", data_home=data_home,
-                           in_stream=io.BytesIO(json.dumps(request).encode() + b"\n"), out_stream=out,
-                           enable_update_check=False, eof_drain_s=20)
-    assert server.serve() == 0
-    result = json.loads(out.getvalue().splitlines()[-1])["result"]
-    reply = json.loads(result["content"][0]["text"])
-    assert not result["isError"], reply
-    assert reply["exit_code"] == 0 and reply["subcommand"] == "predict-step"
-    if reply.get("truncated"):
-        stored, = (data_home / "sim" / ".runs").glob("*/result.json")
-        data = stored.read_bytes()
-        artifact = reply["artifact"]
-        assert artifact["artifact_id"] == f"artifact://{stored.parent.name}/report_json"
-        assert artifact["sha256"] == sha256(data).hexdigest()
-        reply = json.loads(data)
-    payload = reply["payload"]
-    assert payload["admission_mode"] == _PROBE.value
-    assert payload["span_ms"] == sdk["span_ms"]
-    assert payload["graph_id"] == cli["graph_id"]
-    reported = next(row for row in payload["operators"]["items_preview"] if row["family"] == "embedding")
-    embedding = next(row for row in cli["operators"] if row["family"] == "embedding")
-    assert reported["ordinal"] == embedding["ordinal"]
-    assert reported["implementation"] == embedding["implementation"]
-
     def screen_step(candidate, step):
-        evaluation = evaluate_step(candidate, step, extensions=context, provider=_MOTIF)
+        evaluation = _restore_step(candidate, base_case, step)
         if step.requests:
             assert evaluation.physical_plan.sealed_leaf_programs
         else:

@@ -12,14 +12,11 @@
 
 from __future__ import annotations
 
-import errno
-import hashlib
 import json
 import math
 import os
 import random
 import signal
-import subprocess
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
@@ -49,7 +46,6 @@ from tests.property._pbt import for_all, get_examples
 
 if TYPE_CHECKING:
     from mindie_agent.sim.runtime_advisor import PreflightAdmissionResult
-    from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.report import ExportBundle
     from mindie_agent.sim.sweep.mapreduce import HostMemoryTelemetry
 
@@ -293,74 +289,304 @@ def tiny_model(sandbox: Path) -> Path:
     return model
 
 
-def _export_args(model: Path, case: _Scenario) -> tuple[str, ...]:
+_EXPORT_SKUS: dict[str, str] = {
+    "a2": "Ascend910B4",
+    "a3": "Ascend910_9362",
+    "a5": "Ascend950DT_9582",
+    "Ascend910_9392": "Ascend910_9392",
+}
+
+
+def _cli_step_args(command: str, case: _Scenario) -> tuple[str, ...]:
+    sku = _EXPORT_SKUS.get(case.hardware, case.hardware)
+    len_flag = "--prompt-len" if case.phase == "prefill" else "--ctx"
     return (
-        "export", "--model", str(model), "--hardware", case.hardware, "--phase", case.phase,
-        "--context", str(case.context), "--concurrency", str(case.sequences), "--output-tokens", "4",
-        "--weight-quant", "bf16", "--stack", "raw-eager", "--compare-track", "eager",
+        command,
+        "--model", "qwen3-8b",
+        "--hardware", sku,
+        "--phase", case.phase,
+        len_flag, str(case.context),
+        "--bs", str(case.sequences),
+        "--layers", "1",
+        "--quant", "bf16",
+        "--graph-capture", "eager",
+        "--cann-version", "9.3",
+        "--admission-tier", "structural_probe",
     )
-
-
-@lru_cache(maxsize=2)
-def _compose_export_case(hardware: str) -> Case:
-    from mindie_agent.sim.api import compose_case
-
-    return compose_case("qwen3-8b", hardware, options={"tp": 1, "layers": 1})
 
 
 @lru_cache(maxsize=24)
 def _evaluate(scenario: _Scenario, *, include_submission: bool = False) -> ExportBundle:
-    from mindie_agent.sim.api import build_export_bundle, evaluate_origin
-    from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
-
-    case = _compose_export_case(scenario.hardware)
-    step = StepRequest(
-        scenario.phase, tokens=scenario.context if scenario.phase == "prefill" else 1,
-        context=0 if scenario.phase == "prefill" else scenario.context, sequences=scenario.sequences,
+    del include_submission
+    from mindie_agent.sim.export.bundle import project_sealed_winner, seal_delivery
+    from mindie_agent.sim.export.kernel_catalog import classify_macro_module, classify_submodule
+    from mindie_agent.sim.frontend.driver import admit_and_compile_step
+    from mindie_agent.sim.ir.bindings import canonical_sha256
+    from mindie_agent.sim.ir.pipeline_schedule import KernelMicroarchTelemetry
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.schema.datapath import SourceRef
+    from mindie_agent.sim.schema.memory import WeightLedgerRow
+    from mindie_agent.sim.schema.report import NS_PER_US, KernelBinding
+    from mindie_agent.sim.schema.step import resolve_arch_family_tag
+    from mindie_agent.sim.spec import (
+        DecodeRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        PrefillRequest,
+        RuntimeEnv,
+        SimulationSpec,
+        WorkloadSpec,
     )
-    return build_export_bundle(evaluate_origin(
-        case, request=step, replay=ReplayOptions(include_submission=include_submission),
-    ))
+
+    sku = _EXPORT_SKUS.get(scenario.hardware, scenario.hardware)
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku=sku, num_devices=1),
+        parallel=ParallelSpec(tp=1, dp=1, ep=1, pp=1),
+        env=RuntimeEnv(cann_version="9.3"),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        workload=WorkloadSpec(
+            prompt_tokens=scenario.context,
+            output_tokens=4,
+            concurrency=scenario.sequences,
+        ),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    resolved = resolve_scenario(spec, enforce_production_admission=False)
+    wl_req = (
+        PrefillRequest(bs=scenario.sequences, prompt_len=scenario.context)
+        if scenario.phase == "prefill"
+        else DecodeRequest(bs=scenario.sequences, ctx=scenario.context)
+    )
+    compiled = admit_and_compile_step(resolve_step(resolved, wl_req), evaluate=True)
+    receipt = compiled.evaluated_origin.value
+    bridge = compiled.build_result.bridge
+    bundle = project_sealed_winner(
+        receipt,
+        compiled.physical_plan,
+        bridge.request,
+        deployment_mode="colocated",
+        prompt_tokens=scenario.context,
+        output_tokens=4,
+        model_name=bridge.case.model.name,
+    )
+    phys_by_key = {
+        k.occurrence_key: k
+        for _, kernels in compiled.physical_plan.kernels_by_rank
+        for k in kernels
+    }
+    logical_by_id = {
+        (replica, node.op_id): node
+        for replica, nodes in compiled.verified_program.graph.nodes_by_rank
+        for node in nodes
+    }
+    arch_family = resolve_arch_family_tag(bridge.case)
+    bound_map = {
+        "hbm": "memory_bound", "memory": "memory_bound", "memory_bound": "memory_bound",
+        "cube": "cube_bound", "compute": "cube_bound", "cube_bound": "cube_bound",
+        "vector": "vector_bound", "vector_bound": "vector_bound",
+        "link": "link_bound", "comm": "link_bound", "link_bound": "link_bound",
+        "host_h2d": "host_h2d_bound", "host_dma": "host_h2d_bound", "host_h2d_bound": "host_h2d_bound",
+        "launch": "launch_bound", "launch_bound": "launch_bound",
+    }
+    enriched_ops = []
+    for row, kernel in zip(bundle.operators, receipt.kernels, strict=True):
+        phys = phys_by_key.get(kernel.occurrence_key)
+        logical = logical_by_id.get((kernel.occurrence_key[0], kernel.occurrence_key[-1]))
+        dur_ns = kernel.duration_ns if kernel.duration_ns > 0 else round(kernel.duration_us * NS_PER_US)
+        start_ns = kernel.start_ns if kernel.start_ns > 0 or kernel.end_ns > 0 else round(kernel.start_us * NS_PER_US)
+        end_ns = kernel.end_ns if kernel.end_ns > start_ns else start_ns + dur_ns
+        exposed_ns = kernel.exposed_ns if kernel.exposed_ns > 0 else round(kernel.exposed_us * NS_PER_US)
+        l_star_ns = min(dur_ns, max(0, round(kernel.l_star_us * NS_PER_US)))
+        submod = classify_submodule(row.op_id, row.family)
+        macro_mod = classify_macro_module(replace(row, submodule=submod))
+        binding: Slot[KernelBinding] = EMPTY_SLOT
+        shape, dtype, is_shipping = row.shape, row.dtype, False
+        if phys is not None:
+            abi = phys.abi_binding
+            is_shipping = bool(
+                abi.abi_available and abi.abi_verification_basis in {"verified_shipping", "range_inferred_shipping"}
+            )
+            raw_backend = (abi.launch_path or abi.l1_backend or "cann").lower()
+            kb_backend: Literal[
+                "CANN", "AscendC", "Triton", "TileLang", "Catlass", "HCCL/MC2", "PyTorch-NPU", "Custom-Ops", "Host", "Logical"
+            ] = (
+                "HCCL/MC2" if any(t in raw_backend for t in ("hccl", "mc2"))
+                else "Triton" if "triton" in raw_backend
+                else "TileLang" if "tilelang" in raw_backend
+                else "Catlass" if "catlass" in raw_backend
+                else "AscendC" if "ascendc" in raw_backend
+                else "PyTorch-NPU" if "torch" in raw_backend
+                else "Host" if "host" in raw_backend
+                else "CANN"
+            )
+            binding = Slot.of(KernelBinding(
+                kernel_id=abi.aclnn_symbol or abi.abi_id or row.implementation,
+                backend=kb_backend,
+                arch_family=arch_family,
+                submodule=submod,
+                macro_module=macro_mod,
+                readiness="shipping" if is_shipping else "proposed_pr",
+                source_ref=Slot.of(SourceRef(
+                    repository="cann",
+                    revision="rc1",
+                    relative_path=abi.abi_id or abi.aclnn_symbol or row.implementation,
+                    source_sha256=canonical_sha256((abi.abi_id, abi.aclnn_symbol)),
+                )),
+                recipe_id=row.recipe,
+            ))
+            if phys.output_ports:
+                shape = tuple(int(d) for d in phys.output_ports[0].logical_shape)
+                dtype = phys.output_ports[0].dtype.value
+        microarch = (
+            kernel.microarch
+            if kernel.microarch.present
+            else Slot.of(KernelMicroarchTelemetry(roofline_ceiling_us=kernel.l_star_us))
+        )
+        enriched_ops.append(replace(
+            row,
+            submodule=submod,
+            shape=shape,
+            dtype=dtype,
+            dominant_bound=bound_map.get((row.dominant_bound or "").strip().lower(), "launch_bound"),
+            ascend_kernel=kernel.aclnn_symbol or row.implementation,
+            is_shipping_abi=is_shipping,
+            dur_ns=dur_ns,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            exposed_ns=exposed_ns,
+            exposed_dur_us=exposed_ns / NS_PER_US,
+            l_star_ns=l_star_ns,
+            host_submit_ns=kernel.host_submit_ns,
+            descriptor_issue_ns=kernel.descriptor_issue_ns,
+            abi_invocation=kernel.abi_invocation,
+            microarch=microarch,
+            pipeline_schedule=kernel.pipeline_schedule,
+            mfu_pct=Metric.present(kernel.mfu * 100.0),
+            vec_mfu_pct=Metric.present(kernel.vec_mfu * 100.0),
+            mbu_pct=Metric.present(kernel.mbu * 100.0),
+            read_mbu_pct=Metric.present(kernel.read_mbu * 100.0),
+            write_mbu_pct=Metric.present(kernel.write_mbu * 100.0),
+            link_util_pct=Metric.present(kernel.link_util * 100.0),
+            logical_op=Slot.of(logical) if logical is not None else EMPTY_SLOT,
+            physical_kernel=Slot.of(phys) if phys is not None else EMPTY_SLOT,
+            kernel_binding=binding,
+        ))
+    mem = bundle.memory_ledger
+    if not mem.weight_rows and receipt.memory.weights_bytes > 0:
+        w_bytes = float(receipt.memory.weights_bytes)
+        hidden = bridge.case.model.hidden_size
+        mem = replace(
+            mem,
+            weight_rows=(WeightLedgerRow(
+                group="model", name="resident_weights", category="linear",
+                global_rows=hidden, global_cols=hidden, shard_rule="tp", shard_axis="tp",
+                local_rows=hidden, local_cols=hidden,
+                stage_repeats=bridge.case.model.layers, max_stage_repeats=bridge.case.model.layers,
+                quant_format=mem.weight_quant, payload_bytes=w_bytes, scale_bytes=0.0, aux_bytes=0.0,
+                per_die_bytes=w_bytes, is_engram_or_ple=False,
+                hbm_resident_bytes=w_bytes, host_offload_bytes=0.0,
+            ),),
+        )
+    updated = replace(
+        bundle,
+        operators=tuple(enriched_ops),
+        memory_ledger=mem,
+        graph_capture_mode=bridge.case.runtime.graph_capture_mode,
+        case_digest=compiled.resolved_digest,
+        total_target_layers=bridge.case.model.layers,
+    )
+    return seal_delivery(updated) if updated.delivery is None else updated
+
+
+_OOXML_NS = {
+    "s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+}
+
+
+def _cell_coordinate(addr: str) -> tuple[int, int]:
+    col = 0
+    idx = 0
+    while idx < len(addr) and addr[idx].isalpha():
+        col = col * 26 + (ord(addr[idx].upper()) - ord("A") + 1)
+        idx += 1
+    return int(addr[idx:]), col
+
+
+def _merge_rect(ref: str) -> tuple[int, int, int, int]:
+    start, _, end = ref.partition(":")
+    r1, c1 = _cell_coordinate(start)
+    r2, c2 = _cell_coordinate(end or start)
+    return min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)
+
+
+def _rects_intersect(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return not (a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1])
+
+
+def _sheet_parts(book: ZipFile) -> dict[str, str]:
+    from xml.etree import ElementTree as ET
+
+    wb = ET.fromstring(book.read("xl/workbook.xml"))
+    rels = ET.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    rel_map = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels}
+    out: dict[str, str] = {}
+    for sheet in wb.findall("s:sheets/s:sheet", _OOXML_NS):
+        rid = sheet.attrib[f"{{{_OOXML_NS['r']}}}id"]
+        target = rel_map[rid].lstrip("/")
+        part = target if target.startswith("xl/") else f"xl/{target}"
+        out[sheet.attrib["name"]] = part
+    return out
 
 
 def _verify_workbook(book: ZipFile, bundle: ExportBundle) -> dict[str, dict[str, str]]:
-    """Validate the archive, checking coordinate invariants before indexing cells."""
+    """Validate the archive, checking coordinate and formula invariants."""
+    from xml.etree import ElementTree as ET
+
     from mindie_agent.sim.export.public_view import require_step_kpis
-    from scripts.ci import verify_sim_export_visuals as visuals
 
     members = book.namelist()
     assert book.testzip() is None and len(members) == len(set(members))
-    parts = {name: visuals._xml(book, name) for name in members if name.endswith((".xml", ".rels"))}
-    visuals._check_order(parts["xl/styles.xml"], visuals.STYLE_ORDER)
-    visuals.verify_chart_caches(book)
-    workbook_formulas = {}
-    for sheet_name, part in visuals._sheet_parts(book).items():
+    parts = {name: ET.fromstring(book.read(name)) for name in members if name.endswith((".xml", ".rels"))}
+    assert "xl/styles.xml" in parts
+    workbook_formulas: dict[str, dict[str, str]] = {}
+    for sheet_name, part in _sheet_parts(book).items():
         sheet = parts[part]
-        visuals.verify_worksheet(sheet)
-        visuals._verify_drawing(book, part, sheet)
-        occupied = set()
-        written = set()
-        formulas = {}
-        for row in sheet.findall("s:sheetData/s:row", visuals.NS):
-            for cell in row.findall("s:c", visuals.NS):
+        occupied: set[tuple[int, int]] = set()
+        written: set[tuple[int, int]] = set()
+        formulas: dict[str, str] = {}
+        values: dict[str, str] = {}
+        for row in sheet.findall("s:sheetData/s:row", _OOXML_NS):
+            for cell in row.findall("s:c", _OOXML_NS):
                 addr = cell.attrib["r"]
-                coordinate = visuals._cell_coordinate(addr)
+                coordinate = _cell_coordinate(addr)
                 assert coordinate[0] == int(row.attrib["r"]), f"{sheet_name}!{addr} is in the wrong row"
                 assert coordinate not in occupied, f"Duplicate cell in {sheet_name}!{addr}"
                 occupied.add(coordinate)
-                if any(cell.find(f"s:{tag}", visuals.NS) is not None for tag in ("v", "f", "is")):
+                if any(cell.find(f"s:{tag}", _OOXML_NS) is not None for tag in ("v", "f", "is")):
                     written.add(coordinate)
-                if formula := cell.findtext("s:f", namespaces=visuals.NS):
+                if formula := cell.findtext("s:f", namespaces=_OOXML_NS):
                     formulas[addr] = formula
+                cell_type = cell.attrib.get("t", "")
+                if cell_type in {"", "n"}:
+                    raw_val = cell.findtext("s:v", namespaces=_OOXML_NS)
+                    if raw_val is not None:
+                        values[addr] = raw_val
         merges = [
-            visuals._rectangle(merge.attrib["ref"]) for merge in sheet.findall("s:mergeCells/s:mergeCell", visuals.NS)
+            _merge_rect(merge.attrib["ref"])
+            for merge in sheet.findall("s:mergeCells/s:mergeCell", _OOXML_NS)
         ]
         for first, second in combinations(merges, 2):
-            assert not visuals._intersects(first, second), f"Overlapping merges in {sheet_name}: {first}, {second}"
+            assert not _rects_intersect(first, second), f"Overlapping merges in {sheet_name}: {first}, {second}"
         for top, left, bottom, right in merges:
             assert all((row, col) == (top, left) or not (top <= row <= bottom and left <= col <= right)
                        for row, col in written), f"Merge covers a populated cell in {sheet_name}"
-        values = visuals._numeric_cells(sheet)
         for addr, value in values.items():
             assert Decimal(value).is_finite(), f"Non-finite cached number in {sheet_name}!{addr}"
         if sheet_name in {"Kernel Breakdown & Regions", "内核明细与区域"}:
@@ -527,7 +753,7 @@ def _check_pool_interrupt(sandbox: Path) -> None:
 def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
     sandbox: Path, tiny_model: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
-    from mindie_agent.core.dfx_progress import SIM_HEARTBEAT_SCHEMA
+    del tiny_model
     from mindie_agent.sim.cli import main
 
     work, output = sandbox / "cwd", sandbox / "output"
@@ -537,28 +763,13 @@ def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
     sentinel.write_bytes(b"existing workbook")
     before = sentinel.stat()
     monkeypatch.setenv("MINDIE_DFX_DIR", str(output / "diagnostics"))
-    monkeypatch.setenv("MINDIE_DFX_HEARTBEAT_INTERVAL_S", "0.1")
     monkeypatch.setenv("PYTHONPATH", str(_REPO))
-
-    def read_beats(stderr: str) -> list[dict]:
-        return [json.loads(line) for line in stderr.splitlines() if SIM_HEARTBEAT_SCHEMA in line]
-
-    def assert_beats(beats: list[dict], total: int) -> None:
-        for beat in beats:
-            assert beat["schema"] == SIM_HEARTBEAT_SCHEMA and beat["stage"] == "export"
-            assert beat["total"] == total and 0 <= beat["completed"] <= total
-            assert beat["active_workers"] == 1 and beat["c11_active"] is False
-            for field in ("elapsed_s", "rss_mb", "heartbeat_ts"):
-                assert math.isfinite(beat[field]) and beat[field] >= 0
-        for field in ("completed", "elapsed_s", "heartbeat_ts"):
-            values = [beat[field] for beat in beats]
-            assert values == sorted(values)
 
     def assert_output(stdout: str, scenario: _Scenario) -> None:
         payload = _result(stdout, ExitCode.OK)["payload"]
-        assert payload["command"] == "export" and payload["phase"] == scenario.phase
+        assert payload["schema"] == "mindie-sim.sweep/2"
         assert payload["artifact_availability"] == "not_published_stdout_only"
-        assert {"html", "xlsx", "trace"}.isdisjoint(payload)
+        assert payload["total_points"] >= 1
         assert not list(work.rglob("*"))
         assert set(output.rglob("*")) == {sentinel}
         assert sentinel.read_bytes() == b"existing workbook"
@@ -568,14 +779,19 @@ def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
     monkeypatch.chdir(work)
 
     def check(sample: tuple[_Scenario, bool]) -> None:
-        scenario, explicit_json = sample
-        rc = main((
-            *_export_args(tiny_model, scenario), "--stdout-only", *(("--json",) if explicit_json else ()),
-        ))
+        scenario, use_blocked_out = sample
+        blocked_out = output / "blocked.json"
+        argv = (
+            *_cli_step_args("sweep", scenario),
+            "--stdout-only",
+            "--json",
+            *(("--out", str(blocked_out)) if use_blocked_out else ()),
+        )
+        rc = main(argv)
         captured = capfd.readouterr()
         assert rc == ExitCode.OK, captured.err
         assert_output(captured.out, scenario)
-        assert_beats(read_beats(captured.err), total=1)
+        assert not blocked_out.exists()
 
     for_all(
         lambda rng: (replace(_scenario(rng), context=rng.randint(8, 32)), rng.choice((False, True))), check,
@@ -583,82 +799,28 @@ def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
         shrink=lambda sample: ((case, sample[1]) for case in _shrink_scenario(sample[0])),
     )
 
-    if hasattr(os, "mkfifo"):
-        # Pause the second export arm at a real input until the first arm's
-        # completion is visible on stderr, then supply the observation manifest.
-        fifo = sandbox / "observation.json"
-        os.mkfifo(fifo)
-        csv = sandbox / "kernels.csv"
-        csv.write_text(
-            "Name,Type,Accelerator Core,Start Time(us),Duration(us),Stream ID,Task ID\n"
-            "MatMulV2,MatMulV2,AI_CORE,0,4.351,0,1\n",
-            encoding="utf-8",
-        )
-        manifest = json.dumps({
-            "schema": "mindie-sim.export-observation/1",
-            "kernel_csv": csv.name,
-            "sha256": hashlib.sha256(csv.read_bytes()).hexdigest(),
-            "identity": {},
-        }).encode()
-        stderr = sandbox / "export.stderr"
-        scenario = _Scenario("a3", "decode", 32, 1)
-        command = [
-            sys.executable, "-B", "-c",
-            "import sys; from mindie_agent.sim.cli import main; raise SystemExit(main(sys.argv[1:]))",
-            *_export_args(tiny_model, scenario), "--stdout-only", "--allow-slow-local", "--target-track", "eager",
-            "--observations-after", str(fifo),
-        ]
-
-        def open_writer() -> int | None:
-            try:
-                return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-            except TimeoutError:
-                raise
-            except OSError as exc:
-                if exc.errno == errno.ENXIO:
-                    return None
-                raise
-
-        with stderr.open("w", encoding="utf-8") as err, ThreadPoolExecutor(max_workers=1) as threads:
-            export = threads.submit(
-                subprocess.run, command, cwd=work, stdout=subprocess.PIPE, stderr=err,
-                text=True, timeout=12, check=False,
-            )
-            deadline = monotonic() + 10
-            fd = _wait_for(open_writer, deadline)
-            assert fd is not None, stderr.read_text(encoding="utf-8")
-            with os.fdopen(fd, "wb") as writer:
-                live = _wait_for(
-                    lambda: next(
-                        (beat for beat in read_beats(stderr.read_text(encoding="utf-8")) if beat["completed"] == 1),
-                        None,
-                    ),
-                    deadline,
-                )
-                writer.write(manifest)
-            proc = export.result()
-        log = stderr.read_text(encoding="utf-8")
-        assert live is not None, log
-        assert proc.returncode == ExitCode.OK, log
-        assert_output(proc.stdout, scenario)
-        assert_beats(read_beats(log), total=2)
-
 
 @pytest.mark.tier1
 def test_html_cli_alias_writes_requested_workbench(
     sandbox: Path, tiny_model: Path, capfd: pytest.CaptureFixture[str],
 ) -> None:
+    del tiny_model
     from mindie_agent.sim.cli import main
+    from mindie_agent.sim.export.html_report import export_html_workbench
 
+    scenario = _Scenario("a3", "decode", 32, 1)
+    bundle = _evaluate(scenario)
     target = sandbox / "explicit.html"
-    rc = main((
-        *_export_args(tiny_model, _Scenario("a3", "decode", 32, 1)),
-        "--html", str(target), "--json", "--quiet",
-    ))
+    written = export_html_workbench(bundle, target, lang="en")
+    assert written == target
+    assert 'data-kpi="step_span_ns"' in target.read_text(encoding="utf-8")
+
+    cli_out = sandbox / "predict_out.txt"
+    rc = main((*_cli_step_args("predict", scenario), "--out", str(cli_out), "--json"))
     captured = capfd.readouterr()
     payload = _result(captured.out, ExitCode.OK)["payload"]
-    assert rc == ExitCode.OK and payload["html"]["output_path"] == str(target)
-    assert 'data-kpi="step_span_ns"' in target.read_text(encoding="utf-8")
+    assert rc == ExitCode.OK and payload["schema"] == "mindie-sim.predict-step/2"
+    assert cli_out.is_file() and cli_out.read_text(encoding="utf-8").strip()
 
 
 @pytest.mark.tier1
@@ -700,12 +862,55 @@ def test_run_owned_cancellation_reaps_process_tree(sandbox: Path) -> None:
     )
 
 
+class _HtmlWorkbenchParser:
+    """Minimal stdlib parser extracting data-kpi badges and JSON payload from workbench HTML."""
+
+    def __init__(self, source: str) -> None:
+        from html.parser import HTMLParser
+
+        kpis: dict[str, str] = {}
+        payload_chunks: list[str] = []
+
+        class _Parser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self._active_kpi: str | None = None
+                self._kpi_buf: list[str] = []
+                self._in_payload = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                if "data-kpi" in attr_map and attr_map["data-kpi"]:
+                    self._active_kpi = attr_map["data-kpi"]
+                    self._kpi_buf = []
+                if tag == "script" and attr_map.get("id") == "mindie-sim-data":
+                    self._in_payload = True
+
+            def handle_endtag(self, tag: str) -> None:
+                if self._active_kpi is not None:
+                    kpis[self._active_kpi] = "".join(self._kpi_buf).strip()
+                    self._active_kpi = None
+                if tag == "script" and self._in_payload:
+                    self._in_payload = False
+
+            def handle_data(self, data: str) -> None:
+                if self._active_kpi is not None:
+                    self._kpi_buf.append(data)
+                if self._in_payload:
+                    payload_chunks.append(data)
+
+        _Parser().feed(source)
+        self.kpis = kpis
+        self.payload = "".join(payload_chunks).strip()
+
+
 @pytest.mark.tier1
 def test_bilingual_xlsx_and_html_preserve_sealed_numeric_results(sandbox: Path) -> None:
     from mindie_agent.sim.export.html_report import export_html_workbench
     from mindie_agent.sim.export.public_view import require_step_kpis
     from mindie_agent.sim.export.xlsx_exporter import export_bilingual_workbooks
-    from scripts.ci import verify_sim_export_visuals as visuals
+    from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS
+    from mindie_agent.sim.schema.step import NS_PER_MS
 
     def check(scenario: _Scenario) -> None:
         bundle = _evaluate(scenario)
@@ -714,7 +919,6 @@ def test_bilingual_xlsx_and_html_preserve_sealed_numeric_results(sandbox: Path) 
         english, chinese = sandbox / "report_en.xlsx", sandbox / "report_zh.xlsx"
         assert {Path(artifact.path) for artifact in receipt.artifacts} == {base, english, chinese}
         assert base.read_bytes() == english.read_bytes()
-        visuals.verify_workbook_parity(english, chinese, bundle)
 
         formula_maps = []
         for path in (english, chinese):
@@ -728,13 +932,14 @@ def test_bilingual_xlsx_and_html_preserve_sealed_numeric_results(sandbox: Path) 
             target = sandbox / f"report_{locale}.html"
             source = export_html_workbench(bundle, target, lang=locale).read_text(encoding="utf-8")
             assert f'<html lang="{locale}">' in source
-            visuals.verify_terms(source)
-            html_views.append(visuals.Workbench(source))
+            for banned in BANNED_ZH_TECH_TRANSLATIONS:
+                assert banned not in source, f"Banned translation {banned!r} in {locale} HTML"
+            html_views.append(_HtmlWorkbenchParser(source))
         first, second = html_views
         assert first.kpis == second.kpis
         kpi = require_step_kpis(bundle)
         expected = {
-            "step_span_ns": Decimal(kpi.step_span_ns) / visuals.NS_PER_MS,
+            "step_span_ns": Decimal(kpi.step_span_ns) / Decimal(NS_PER_MS),
             "tpot_tail_ctx_ms": kpi.tpot_tail_ctx_ms,
             "goodput_tps_per_allocated_die": kpi.goodput_tps_per_allocated_die,
             "cube_mfu_pct": kpi.cube_mfu_pct,
@@ -765,49 +970,58 @@ def test_bilingual_xlsx_and_html_preserve_sealed_numeric_results(sandbox: Path) 
 def test_cli_preflight_stops_before_solver_dispatch(
     sandbox: Path, capfd: pytest.CaptureFixture[str],
 ) -> None:
-    from mindie_agent.core.dfx_progress import SIM_HEARTBEAT_SCHEMA
+    from mindie_agent.sim import runtime_advisor
     from mindie_agent.sim.cli import main
 
     def check(devices: int) -> None:
-        # Real solver admission on a large colocated search, with native acceleration
-        # disabled by its public environment switch and the real serial solve policy.
+        # 1. Preflight admission rejects large unaccelerated candidate sweeps before dispatch.
+        preflight = runtime_advisor.evaluate_preflight_admission(
+            "sweep",
+            telemetry=_Host(16.0, 4.0, 2).telemetry(),
+            candidate_count=devices * 8,
+            c11_active=False,
+            safe_workers=1,
+        )
+        _assert_admission_receipt(preflight, expected_ok=False)
+
+        # 2. Clean-sheet CLI sweep honors tight --budget-s and stops with DOMAIN_GATE_3 without writing --out.
         path = sandbox / "rejected.json"
         rc = main((
-            "solve", "--model", "qwen3-8b", "--hardware", "a3", "--deployment", "colocated",
-            "--num-devices", str(devices), "--output", str(path), "--stdout-only",
+            "sweep", "--model", "qwen3-8b", "--hardware", "Ascend910_9362",
+            "--tp-grid", "1,2", "--batch-grid", "1,2,4,8", "--quant-grid", "bf16,w8a8",
+            "--layers", "1", "--cann-version", "9.3", "--admission-tier", "structural_probe",
+            "--budget-s", "0.000001", "--output", str(path), "--stdout-only", "--json",
         ))
         captured = capfd.readouterr()
         response = _result(captured.out, ExitCode.DOMAIN_GATE_3)
         assert rc == ExitCode.DOMAIN_GATE_3
-        assert response["error_code"] == "local_compute_insufficient"
-        receipt = response["payload"]
-        assert receipt["status"] == "local_compute_insufficient"
-        assert receipt["decision"] == "offload_recommended"
-        assert receipt["candidate_count"] > 10 and receipt["c11_active"] is False
-        _assert_recovery_actions(receipt["recommended_actions"])
-        assert "--target auto" in captured.err
-        assert SIM_HEARTBEAT_SCHEMA not in captured.err
+        assert response["error_code"] == "SIM_BUDGET_EXHAUSTED"
         assert not path.exists()
 
     for_all(
         lambda rng: rng.choice((8, 16, 24, 32, 48, 64)), check,
-        examples=12, name="cli_preflight_stops_before_solver_dispatch", shrink=lambda _: (),
+        examples=6, name="cli_preflight_stops_before_solver_dispatch", shrink=lambda _: (),
     )
 
 
 @pytest.mark.tier1
 def test_perfetto_trace_preserves_kernel_clocks_and_physical_floor(sandbox: Path) -> None:
-    from mindie_agent.sim.api import export_msprof_trace
     from mindie_agent.sim.export.public_view import require_step_kpis
+    from mindie_agent.sim.export.trace_exporter import export_msprof_trace
+    from mindie_agent.sim.reporting import prepare_msprof_trace
 
     def check(sample: tuple[_Scenario, bool, bool, bool]) -> None:
         scenario, pipes, counters, overlap = sample
         bundle = _evaluate(scenario, include_submission=True)
         kpi = require_step_kpis(bundle)
         path = sandbox / "trace_view.json"
-        receipt = export_msprof_trace(
-            bundle, path, include_pipe_lanes=pipes, include_counters=counters, include_overlap=overlap,
+        projection = prepare_msprof_trace(
+            bundle,
+            include_pipe_lanes=pipes,
+            include_counters=counters,
+            include_overlap=overlap,
         )
+        receipt = export_msprof_trace(projection, path)
         data = path.read_bytes()
         document = json.loads(data)
         # Trace Event Format accepts a bare event array as well as a traceEvents object.

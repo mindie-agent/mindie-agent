@@ -18,8 +18,7 @@ from dataclasses import replace
 from zipfile import ZipFile
 
 import pytest
-from mindie_agent.sim import runtime_advisor
-from mindie_agent.sim.cli import _main
+from _helpers import evaluate_clean_step
 from mindie_agent.sim.export.action_plan import build_comparison_plan
 from mindie_agent.sim.export.agent_brief import (
     _compact_agent_brief_to_budget,
@@ -30,16 +29,20 @@ from mindie_agent.sim.export.agent_brief import (
     format_executive_digest_markdown,
 )
 from mindie_agent.sim.export.comparison import align_before_after_operators
+from mindie_agent.sim.export.html_report import export_html_workbench
 from mindie_agent.sim.export.kernel_catalog import classify_stream_index
 from mindie_agent.sim.export.public_view import (
     BRIEF_CI_LIMIT,
     BRIEF_WIRE_LIMIT,
     diff_public_scenario_configs,
 )
+from mindie_agent.sim.export.surface_validation import (
+    TamperedSurfaceProjectionError,
+    validate_export_bundle,
+)
 from mindie_agent.sim.export.trace_exporter import export_msprof_trace
 from mindie_agent.sim.export.xlsx_exporter import export_bilingual_workbooks
 from mindie_agent.sim.ir.total_values import Metric, Slot
-from mindie_agent.sim.prediction.runtime import accel_build
 from mindie_agent.sim.reporting import prepare_msprof_trace
 from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS
 from mindie_agent.sim.schema.report import (
@@ -47,7 +50,10 @@ from mindie_agent.sim.schema.report import (
     FormulaEvaluationReceipt,
     TraceScheduleEntry,
 )
-from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
+from mindie_agent.sim.schema.scenario_contracts import (
+    DualTrackBoundSummary,
+    EngineeringAttributionRecord,
+)
 from openpyxl import load_workbook
 from test_export_visual_and_trace_truth import seal_synthetic_bundle
 from test_html_json_brief2_parity import build_export_fixture
@@ -222,20 +228,50 @@ def test_agent_brief_uses_wire_budget_without_dual_track_bounds():
     assert _compact_agent_brief_to_budget(compact) == compact
 
 
-def test_doctor_json_recognizes_verified_native_host(monkeypatch, capsys):
-    monkeypatch.setattr(runtime_advisor, "usable_cpu_count", lambda: 256)
-    monkeypatch.setattr(runtime_advisor, "probe_memory_gib", lambda: (1966.08, 1966.08))
-    monkeypatch.setattr(runtime_advisor, "_compiler_identity", lambda: (True, "gcc", None))
-    monkeypatch.setattr(accel_build, "build_accel", lambda **_: {
-        "ok": True, "library_ready": True, "cache_path": "accel.so",
-    })
-    monkeypatch.setattr(runtime_advisor, "_probe_native_step", lambda *_: True)
-    assert _main(["doctor", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)["payload"]
-    host, guidance = payload["runtime_environment"], payload["agent_offload_guidance"]
-    assert host["native_step_verified"] and host["library_ready"] and host["c11_accel_available"]
-    assert host["execution_backend"] == runtime_advisor.BACKEND_C11
-    assert (guidance["offload_recommended"], guidance["severity"], guidance["reasons"]) == (False, "ok", [])
+def test_clean_sheet_turnkey_xlsx_brief_html_trace_parity_and_tamper_rejection(tmp_path):
+    res = evaluate_clean_step(
+        "qwen3-0.6b",
+        "Ascend950DT_9582",
+        layers=1,
+        tp=1,
+        quant="bf16",
+        graph_capture="eager",
+        prompt_tokens=64,
+        output_tokens=16,
+        concurrency=1,
+        enrich=True,
+    )
+    bundle = validate_export_bundle(res.bundle)
+    xlsx_path = tmp_path / "clean_turnkey.xlsx"
+    brief_path = tmp_path / "clean_brief.json"
+    html_path = tmp_path / "clean_report.html"
+    trace_path = tmp_path / "clean_trace.json"
+
+    export_bilingual_workbooks(bundle, xlsx_path, lang="both")
+    export_agent_brief(build_agent_brief(bundle), brief_path)
+    export_html_workbench(bundle, html_path)
+    export_msprof_trace(prepare_msprof_trace(bundle), trace_path)
+
+    brief = json.loads(brief_path.read_bytes())
+    events = json.loads(trace_path.read_bytes())
+    meta = next(e["args"] for e in events if e["name"] == "mindie_sim_run_metadata")
+    html = html_path.read_text(encoding="utf-8")
+    embedded = json.loads(re.search(r'id="workbench-data">(.*?)</script>', html).group(1))
+    assert brief["kpis"]["step_span_ns"] == meta["step_span_ns"] == bundle.step_span_ns
+    assert embedded["step_conservation_err_ns"] == meta["step_conservation_err_ns"] == 0
+    assert brief["origin_receipt_sha256"] == bundle.origin_receipt_sha256
+
+    book = load_workbook(tmp_path / "clean_turnkey_en.xlsx", data_only=True)
+    try:
+        summary = book.worksheets[0]
+        assert summary["B14"].value == pytest.approx(bundle.step_span_ns / 1_000_000.0)
+        assert summary["B35"].value == 0
+    finally:
+        book.close()
+
+    tampered = replace(bundle, step_span_ns=bundle.step_span_ns + 100)
+    with pytest.raises(TamperedSurfaceProjectionError):
+        validate_export_bundle(tampered)
 
 
 def test_trace_exact_target_intervals_and_service_lanes(synthetic_bundle, tmp_path):

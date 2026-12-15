@@ -19,7 +19,7 @@ from itertools import pairwise
 from math import prod
 from pathlib import Path
 from types import ModuleType
-from typing import Generic, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, cast
 
 from mindie_agent.contracts.diagnostic import OnboardingGapLedger
 from mindie_agent.contracts.ir.types import AccuracyTier
@@ -68,9 +68,9 @@ def _physical_expected_plan(
     subgraph_ids: tuple[str, ...] = (), fit_capture_uris: tuple[str, ...] = (),
     geometry: RaggedRowGeometryWitness | None = None,
 ) -> ExpectedStepPlan:
-    from mindie_agent.sim.api import project_expected_step_plan
     from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+    from mindie_agent.sim.reconciliation.projection import project_expected_step_plan
 
     _reject_diagnostic(receipt, plan)
     if not isinstance(receipt, EvaluatedOriginReceipt) or not isinstance(plan, PhysicalKernelPlan):
@@ -157,15 +157,14 @@ def compile_expected_step_plan(
     case: object, request: object, capture: object, *,
     scope: ReconciliationScope, subgraph_ids: tuple[str, ...] = (), fit_capture_uris: tuple[str, ...] = (),
 ) -> tuple[ExpectedStepPlan, _ExpectedPlanClockReplay]:
-    from mindie_agent.sim.public.sdk import _reject_diagnostic as reject_diagnostic_case
     from mindie_agent.sim.reconciliation.contracts import ProfilerCapture
     from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
-    from mindie_agent.sim.schema.case import Case
+    from mindie_agent.sim.schema.runtime_contracts import Case, reject_diagnostic_case
     from mindie_agent.sim.schema.step import StepRequest
 
-    reject_diagnostic_case(case, request, capture)
     if not isinstance(case, Case) or not isinstance(request, StepRequest) or not isinstance(capture, ProfilerCapture):
         raise TypeError("reconciliation_case_request_or_capture_invalid")
+    reject_diagnostic_case(case)
     plan, receipt, replay = compile_reconciliation_step(case, request, capture)
     expected = _physical_expected_plan(
         receipt, plan, rank=capture.rank, scope=scope, subgraph_ids=subgraph_ids, fit_capture_uris=fit_capture_uris,
@@ -191,13 +190,13 @@ def reconcile_sim_capture(
     ),
 ) -> ReconciliationReport:
     from mindie_agent.profiler.reconcile.engine import reconcile_four_layer
-    from mindie_agent.sim.api import (
-        project_observed_capture_pair,
-        project_observed_step_bundle,
-    )
     from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
     from mindie_agent.sim.reconciliation.contracts import CapturePair, ProfilerCapture
+    from mindie_agent.sim.reconciliation.projection import (
+        project_observed_capture_pair,
+        project_observed_step_bundle,
+    )
 
     _reject_diagnostic(receipt, plan, capture, paired_captures)
     original_plan = plan
@@ -348,8 +347,8 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
         ClockReplay,
         register_reconciliation_runtime,
     )
-    from mindie_agent.sim.schema.case import Case
-    from mindie_agent.sim.schema.json_wire import JsonObject, normalize_json_object
+    from mindie_agent.sim.schema.json_wire import JsonObject, PlainJsonValue, normalize_json_object
+    from mindie_agent.sim.schema.runtime_contracts import Case
     from mindie_agent.sim.schema.step import ModelInput
 
     class _ComposeCaptureModel(Protocol):
@@ -357,7 +356,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
 
     def _load_capture(args: Namespace, metadata: Mapping[str, object]) -> ProfilerCapture:
         from mindie_agent.profiler.reconcile.ingest import read_trace_causality
-        from mindie_agent.sim.api import project_observed_step_bundle
+        from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
 
         if not isinstance(accounting := metadata.get("accounting"), dict):
             raise InputPayloadError("capture metadata requires an accounting object", error_code="INVALID_ARGUMENTS")
@@ -405,12 +404,12 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
             )
         return capture
 
-    def _load_cli_json(path: str) -> Mapping[str, object]:
-        from mindie_agent.sim.cli.commands import load_cli_json
-        from mindie_agent.sim.cli.options import CliUsageError
+    def _load_cli_json(path: str) -> Mapping[str, PlainJsonValue]:
+        from mindie_agent.sim.cli.inputs import CliUsageError, load_cli_json
+        from mindie_agent.sim.schema.json_wire import plain_json_value
 
         try:
-            value = load_cli_json(path)
+            value = plain_json_value(load_cli_json(path))
         except CliUsageError as exc:
             raise InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS") from exc
         if not isinstance(value, dict):
@@ -421,17 +420,25 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
         """Compile and reconcile the inputs shared by the profiler and sim product CLIs."""
         from mindie_agent.profiler.reconcile.engine import reconcile_four_layer
         from mindie_agent.profiler.reconcile.ingest import select_steady_decode_step
-        from mindie_agent.sim.api import project_observed_step_bundle
-        from mindie_agent.sim.prediction.structure import parse_case
+        from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
+        from mindie_agent.sim.resolve import resolve_scenario
+        from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
         from mindie_agent.sim.schema.step import StepRequest
+        from mindie_agent.sim.spec import from_launch
 
         metadata = _load_cli_json(args.capture)
         capture = _load_capture(args, metadata)
+        arg_fields = vars(args)
+        raw_context = arg_fields["context"] if "context" in arg_fields else arg_fields.get("ctx")
+        context = 0 if raw_context is None else int(raw_context)
         request = StepRequest(
-            phase=args.phase, tokens=args.tokens, context=args.context, sequences=args.sequences, scope=args.scope,
+            phase=args.phase, tokens=args.tokens, context=context, sequences=args.sequences, scope=args.scope,
             admission_mode=_PROBE,
         )
-        case = parse_case(_load_cli_json(args.case_option or args.case))
+        case_path = str(arg_fields.get("case_option") or args.case)
+        raw_case = _load_cli_json(case_path)
+        spec, _ = from_launch(raw_case, admission_tier="structural_probe")
+        case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
         observed = project_observed_step_bundle(capture)
         selection = None
         if args.scope != "subgraph" and request.phase in {"decode", "verify"}:
@@ -473,7 +480,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
         execution_slice: ReconciliationExecutionSlice | None = None, output_tokens: int | None = None,
     ) -> ObservedStepSelection:
         from mindie_agent.profiler.reconcile.ingest import select_steady_decode_step as select_step
-        from mindie_agent.sim.api import project_observed_step_bundle
+        from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
 
         return select_step(
             project_observed_step_bundle(capture), expected_layers=expected_layers, phase=phase,
@@ -608,10 +615,10 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
             runner_iteration_windows,
             structure_event_for_kernel,
         )
-        from mindie_agent.sim.api import project_observed_step_bundle
         from mindie_agent.sim.catalog.hardware_family import normalize_hw_family
         from mindie_agent.sim.ir.total_values import Slot
         from mindie_agent.sim.model_catalog import customize_model_spec, load_model
+        from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
         from mindie_agent.sim.reconciliation.ruler import observed_clock_replay
         from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
         from mindie_agent.sim.schema.step import StepRequest
@@ -801,8 +808,13 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                     if metadata.num_layers is not None:
                         model_input = {**model_input, "layers": metadata.num_layers}
             # The public composer accepts a catalog declaration with structural overrides.
-            compose = cast(_ComposeCaptureModel, prediction_api.compose_case)
-            from mindie_agent.sim.public.sdk import _reject_diagnostic as reject_diagnostic_case
+            active_api = (
+                cast(CapturePredictionApi, default_capture_prediction_api())
+                if isinstance(prediction_api, ModuleType)
+                else prediction_api
+            )
+            compose = cast(_ComposeCaptureModel, active_api.compose_case)
+            from mindie_agent.sim.schema.runtime_contracts import reject_diagnostic_case
 
             case = compose(model_input, metadata.hardware, options=options)
             reject_diagnostic_case(case)
@@ -826,8 +838,10 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                 case = replace(case, runtime=runtime)
             elif capture_mode == "aclgraph_piecewise" and (geometry is not None or padded_decode_batch is not None):
                 case = replace(case, runtime=replace(case.runtime, piecewise_capture_keys=(queries,)))
-            evaluation = prediction_api.evaluate_step(case, request)
-            reject_diagnostic_case(evaluation)
+            evaluation = active_api.evaluate_step(case, request)
+            _reject_diagnostic(evaluation, evaluation.evaluated_origin.provenance_tier)
+            if evaluation.physical_plan.execution_envelope.present:
+                _reject_diagnostic(evaluation.physical_plan.execution_envelope.value.provenance_tier)
             table = evaluation.primitive_table.value if evaluation.primitive_table.present else None
             return _reconcile_legacy_capture(
                 evaluation.evaluated_origin, evaluation.physical_plan, capture, scope="model",
@@ -935,9 +949,8 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
             key = _device_case_key(case)
             representative = distinct.setdefault(key, case)
             links.append((case.case_id, representative.case_id))
-        module_api = isinstance(prediction_api, ModuleType)
-        if workers > 1 and module_api and prediction_api is not None:
-            prediction_api = _PredictionFunctions(prediction_api.compose_case, prediction_api.evaluate_step)
+        if isinstance(prediction_api, ModuleType):
+            prediction_api = cast(CapturePredictionApi, default_capture_prediction_api())
         evaluate = partial(
             _evaluate_capture_case, prediction_api=prediction_api, fit_capture_uris=fit_capture_uris,
             dvfs_replay_mode=dvfs_replay_mode,
@@ -989,3 +1002,249 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
 
 def reconcile_case_from_cli_args(args: Namespace) -> dict[str, object]:
     return install_reconciliation_runtime()(args)
+
+
+_CAPTURE_SCENARIO_CACHE: dict[object, object] = {}
+
+
+def _opt_int_or(value: object, default: int) -> int:
+    if isinstance(value, (int, float)):
+        return int(value) or default
+    if isinstance(value, str) and value.strip():
+        return int(value) or default
+    return default
+
+
+def _opt_int(value: object) -> int | None:
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str) and value.strip():
+        return int(value)
+    return None
+
+
+def _opt_float(value: object) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        return float(value)
+    return None
+
+
+def _opt_int_tuple(value: object) -> tuple[int, ...] | None:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)) or not value:
+        return None
+    out: list[int] = []
+    for item in value:
+        parsed = _opt_int(item)
+        if parsed is None:
+            return None
+        out.append(parsed)
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class _CleanSheetStepEval:
+    primitive_table: object
+    evaluated_origin: object
+    physical_plan: object
+    runtime: object
+
+
+def _compose_clean_capture_case(
+    model: object, hardware: str, *, options: Mapping[str, object],
+) -> object:
+    from mindie_agent.sim.resolve import resolve_scenario
+    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+    from mindie_agent.sim.schema.common import ModelingError
+    from mindie_agent.sim.spec import (
+        UNSET,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        SimulationSpec,
+        SpeculationSpec,
+        WorkloadSpec,
+    )
+    from mindie_agent.sim.spec.override_codec import parse_spec_method
+
+    if TYPE_CHECKING:
+        from mindie_agent.sim.spec import GraphCaptureMode
+
+    tp = _opt_int_or(options.get("tp"), 1)
+    dp = _opt_int_or(options.get("dp"), 1)
+    ep = _opt_int_or(options.get("ep"), 1)
+    pp = _opt_int_or(options.get("pp"), 1)
+    pcp = _opt_int_or(options.get("pcp"), 1)
+    dcp = _opt_int_or(options.get("dcp"), 1)
+    sp = bool(options["sp"]) if "sp" in options else UNSET
+    force_eplb = bool(options["enable_force_eplb"]) if "enable_force_eplb" in options else UNSET
+    if force_eplb is True and ep <= 1:
+        raise ModelingError("force_eplb_requires_compatible_communicator")
+    if isinstance(model, Mapping):
+        model_key = str(model["catalog_key"])
+        layers_raw = _opt_int(model["layers"] if "layers" in model else options.get("layers"))
+    else:
+        model_key = str(model)
+        layers_raw = _opt_int(options.get("layers"))
+    gm_val = options.get("graph_capture_mode")
+    raw_gm = str(gm_val).lower() if gm_val else "none"
+    cap_mode: GraphCaptureMode = (
+        "eager" if raw_gm in {"none", "eager"}
+        else ("piecewise" if raw_gm == "piecewise" else "full")
+    )
+    world = max(1, tp * dp * pp * pcp)
+    pp_partition = _opt_int_tuple(options.get("pp_layer_partition"))
+    fused_mc2_opt = _opt_int(options.get("enable_fused_mc2"))
+    mtp_prop = _opt_int(options.get("mtp_proposal_tokens"))
+    mtp_acc = _opt_float(options.get("mtp_acceptance_length"))
+    prompt_opt = _opt_int(options.get("prompt_tokens"))
+    output_opt = _opt_int(options.get("output_tokens"))
+    conc_opt = _opt_int(options.get("concurrency"))
+    max_batched_opt = _opt_int(options.get("max_num_batched_tokens"))
+    routed_opt = _opt_int(options.get("n_routed_experts"))
+    spec = SimulationSpec(
+        model=model_key,
+        hardware=HardwareTarget(sku=hardware, num_devices=world),
+        parallel=ParallelSpec(
+            tp=tp, dp=dp, ep=ep, pp=pp, pcp=pcp, dcp=dcp, sp=sp,
+            pp_layer_partition=pp_partition if pp_partition is not None else UNSET,
+        ),
+        opt=OptimizationSpec(
+            quant=str(options["quant"]) if options.get("quant") else UNSET,
+            kv_cache_dtype=str(options["kv_cache_dtype"]) if options.get("kv_cache_dtype") else UNSET,
+            graph_capture=cap_mode,
+            fused_mc2=fused_mc2_opt if fused_mc2_opt is not None else UNSET,
+            force_eplb=force_eplb,
+        ),
+        speculation=SpeculationSpec(
+            method=(
+                parse_spec_method(str(options["spec_method"]), "speculation.method")
+                if options.get("spec_method")
+                else UNSET
+            ),
+            proposal_tokens=mtp_prop if mtp_prop else UNSET,
+            observed_acceptance_length=mtp_acc if mtp_acc is not None else UNSET,
+        ),
+        workload=WorkloadSpec(
+            prompt_tokens=prompt_opt if prompt_opt else UNSET,
+            output_tokens=output_opt if output_opt else UNSET,
+            concurrency=conc_opt if conc_opt else UNSET,
+            max_num_batched_tokens=max_batched_opt if max_batched_opt else UNSET,
+            chunked_prefill=(
+                bool(options["enable_chunked_prefill"])
+                if options.get("enable_chunked_prefill") is not None
+                else UNSET
+            ),
+        ),
+        expert=ExpertOverrides(
+            layers=layers_raw if layers_raw is not None else UNSET,
+            n_routed_experts=routed_opt if routed_opt is not None else UNSET,
+        ),
+        admission_tier="counterfactual_hypothesis" if layers_raw is not None else "structural_probe",
+    )
+    scenario = resolve_scenario(spec)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    if len(_CAPTURE_SCENARIO_CACHE) > 64:
+        _CAPTURE_SCENARIO_CACHE.clear()
+    case_key = (case.model.name, case.machine.sku, case.model.layers, case.runtime.parallel)
+    _CAPTURE_SCENARIO_CACHE[id(case)] = scenario
+    _CAPTURE_SCENARIO_CACHE[case_key] = scenario
+    return case
+
+
+def _evaluate_clean_capture_step(case: object, request: object) -> _CleanSheetStepEval:
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.resolve.scenario import ResolvedScenario
+    from mindie_agent.sim.schema.runtime_contracts import Case
+    from mindie_agent.sim.schema.step import StepRequest
+    from mindie_agent.sim.spec import (
+        UNSET,
+        DecodeRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        PrefillRequest,
+        SimulationSpec,
+    )
+
+    if TYPE_CHECKING:
+        from mindie_agent.sim.spec import StepWorkloadRequest
+
+    assert isinstance(case, Case) and isinstance(request, StepRequest)
+    case_key = (case.model.name, case.machine.sku, case.model.layers, case.runtime.parallel)
+    cached = _CAPTURE_SCENARIO_CACHE.get(id(case)) or _CAPTURE_SCENARIO_CACHE.get(case_key)
+    scenario: ResolvedScenario | None = cached if isinstance(cached, ResolvedScenario) else None
+    if scenario is None:
+        p = case.runtime.parallel
+        world = max(1, p.tp * p.dp * p.pp * p.pcp)
+        spec = SimulationSpec(
+            model=case.model.name,
+            hardware=HardwareTarget(sku=case.machine.sku, num_devices=world),
+            parallel=ParallelSpec(tp=p.tp, dp=p.dp, ep=p.ep, pp=p.pp, pcp=p.pcp, dcp=p.dcp),
+            opt=OptimizationSpec(
+                quant=case.model.quant.value.name if case.model.quant.present else UNSET,
+                graph_capture=(
+                    "eager" if case.runtime.graph_capture_mode in {"none", "eager"}
+                    else ("piecewise" if case.runtime.graph_capture_mode == "piecewise" else "full")
+                ),
+            ),
+            expert=ExpertOverrides(layers=case.model.layers),
+            admission_tier="counterfactual_hypothesis",
+        )
+        scenario = resolve_scenario(spec)
+    if case.runtime.graph_capture_keys or case.runtime.piecewise_capture_keys:
+        scenario = replace(
+            scenario,
+            capture=replace(
+                scenario.capture,
+                decode_capture_buckets=(
+                    tuple(case.runtime.graph_capture_keys)
+                    if case.runtime.graph_capture_keys
+                    else scenario.capture.decode_capture_buckets
+                ),
+                piecewise_capture_buckets=(
+                    tuple(case.runtime.piecewise_capture_keys)
+                    if case.runtime.piecewise_capture_keys
+                    else scenario.capture.piecewise_capture_buckets
+                ),
+            ),
+        )
+    views = tuple(request.requests) if request.requests else ()
+    bs = len(views) if views else (request.sequences if isinstance(request.sequences, int) else len(request.sequences))
+    step_req: StepWorkloadRequest
+    if request.phase == "prefill":
+        step_req = PrefillRequest(bs=max(1, bs), prompt_len=max(1, request.tokens + request.context), prefix_len=max(0, request.context), request_views=views)
+    else:
+        step_req = DecodeRequest(bs=max(1, bs), ctx=max(1, request.context), request_views=views)
+    resolved = resolve_step(scenario, step_req)
+    if request.padded_tokens and request.padded_tokens != resolved.padded_tokens:
+        resolved = replace(resolved, padded_tokens=request.padded_tokens)
+    compiled = admit_and_compile_step(resolved, evaluate=True)
+    return _CleanSheetStepEval(
+        primitive_table=Slot.of(scenario.hardware.primitive_table),
+        evaluated_origin=compiled.evaluated_origin.value,
+        physical_plan=compiled.physical_plan,
+        runtime=case.runtime,
+    )
+
+
+class _CleanSheetCaptureApi:
+    """Picklable clean-sheet ``CapturePredictionApi`` backed by ``sim.spec``/``resolve``/``frontend``."""
+
+    def compose_case(
+        self, model: object, hardware: str, *, options: Mapping[str, object],
+    ) -> object:
+        return _compose_clean_capture_case(model, hardware, options=options)
+
+    def evaluate_step(self, case: object, request: object, /) -> _CleanSheetStepEval:
+        return _evaluate_clean_capture_step(case, request)
+
+
+def default_capture_prediction_api() -> _CleanSheetCaptureApi:
+    """Return a clean-sheet ``CapturePredictionApi`` backed by ``sim.spec``/``resolve``/``frontend``."""
+    return _CleanSheetCaptureApi()

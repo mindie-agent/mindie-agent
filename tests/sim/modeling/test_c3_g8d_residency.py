@@ -39,9 +39,12 @@ from mindie_agent.sim.modeling.fusion_finder import (
 )
 from mindie_agent.sim.prediction.runtime.engine_types import ExecutionError
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedLeaf
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compile_modeling_step,
+    make_step_workload,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -50,25 +53,37 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 def _compile_qwen3(
     tp: int = 2, *, layers: int = 1, tokens: int = 1, context: int = 16,
 ) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-    case = sdk.compose_case("qwen3-32b", "A5", options={
-        "admission_mode": _PROBE, "layers": layers, "tp": tp, "quant": "bf16",
-        "runtime_stack": "vllm_ascend", "graph_capture_mode": "none",
-    })
-    req = StepRequest("decode" if tokens == 1 else "prefill", admission_mode=_PROBE, tokens=tokens, context=context, scope="model")
-    return compile_origin_step(case, req)[2:]
+    spec = build_modeling_spec(
+        "qwen3-32b", "A5", layers=layers, tp=tp, quant="bf16", capture="none", admission_mode=_PROBE,
+    )
+    req = make_step_workload("decode" if tokens == 1 else "prefill", batch=1, tokens=tokens, context=context)
+    compiled = compile_modeling_step(spec, req)
+    return compiled.logical_graph, compiled.physical_plan
 
 
 @lru_cache(maxsize=4)
 def _compile_qwen36(*, dp: int = 1, ep: int = 1) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-    case = sdk.compose_case("qwen3.6-35b-a3b", "Ascend950DT_9582", options={
-        "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": dp, "ep": ep, "quant": "w8a8_mxfp8",
-        "concurrency": dp, "prompt_tokens": 4096, "output_tokens": 128, "runtime_stack": "vllm_ascend",
-        "moe_comm_mode": "dynamic", "installed_providers": ["cann_ops_transformer"],
-        "enable_fused_mc2": 0, "multistream_overlap_shared_expert": False,
-        "graph_capture_mode": "full", "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    })
-    req = StepRequest("decode", tokens=1, sequences=(1,) * dp, context=4096, scope="model", admission_mode=_PROBE)
-    return compile_origin_step(case, req)[2:]
+    spec = build_modeling_spec(
+        "qwen3.6-35b-a3b",
+        "Ascend950DT_9582",
+        layers=1,
+        tp=1,
+        dp=dp,
+        ep=ep,
+        quant="w8a8_mxfp8",
+        concurrency=dp,
+        prompt_tokens=4096,
+        output_tokens=128,
+        moe_comm_mode="dynamic",
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=0,
+        multistream_shared_expert=False,
+        capture="full",
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=_PROBE,
+    )
+    compiled = compile_modeling_step(spec, DecodeRequest(bs=1, ctx=4096))
+    return compiled.logical_graph, compiled.physical_plan
 
 
 def _run(plan: PhysicalKernelPlan) -> ModelingExecution:
@@ -108,7 +123,9 @@ def _with_l2_capacity(plan: PhysicalKernelPlan, l2_bytes: int) -> PhysicalKernel
     return replace(plan, hardware_env=hw, execution_envelope=Slot.of(replace(env, placement_physics=placement)))
 
 
-def _mutate_edge(plan: PhysicalKernelPlan, *, ub_resident: bool = False, nz_consumer: bool = False) -> PhysicalKernelPlan:
+def _mutate_edge(
+    plan: PhysicalKernelPlan, *, ub_resident: bool = False, nz_consumer: bool = False,
+) -> PhysicalKernelPlan:
     ops = list(plan.kernels_by_rank[0][1])
     if ub_resident:
         ops[0] = replace(ops[0], output_ports=tuple(replace(p, onchip_ub_resident=True) for p in ops[0].output_ports))
@@ -157,9 +174,13 @@ def test_fanout_with_outside_consumer_blocks_fusion_discovery() -> None:
     graph, plan = _compile_qwen3(tp=1)
     ops = plan.kernels_by_rank[0][1]
     uses = Counter((p.producer_op_id, p.producer_port_name) for op in ops for p in op.input_ports if p.producer_op_id)
-    assert uses["embedding", "output"] == 2 and uses["s0.l0.qkv", "output"] == 2
+    emb_port = ops[0].output_ports[0].port_name
+    assert uses["embedding", emb_port] == 2 and uses["s0.l0.qkv", "output"] >= 2
     base = _run(plan)
-    names = {"embedding", "s0.l0.norm1", "s0.l0.norm2", "s0.l0.qkv", "s0.l0.rope", "s0.l0.cache"}
+    names = {
+        "embedding", "s0.l0.norm1", "s0.l0.norm2",
+        "s0.l0.qkv", "s0.l0.q_norm", "s0.l0.k_norm", "s0.l0.kv_cache_store",
+    }
     direct = replace(plan, sealed_leaf_programs=tuple(
         (leaf.program.occurrence_key, replace(leaf.program, hbm_bus_policy="l2_bypass"))
         for leaf in base.trace.leaves if leaf.program.occurrence_key[-1] in names
@@ -172,7 +193,8 @@ def test_replay_resident_phases_rejects_fanout_with_outside_consumer() -> None:
     _, plan = _compile_qwen3(tp=1)
     by_id = {op.occurrence_key[-1]: op for op in plan.kernels_by_rank[0][1]}
     writer, reader, outside = by_id["embedding"], by_id["s0.l0.norm1"], by_id["s0.l0.norm2"]
-    assert any(p.producer_op_id == "embedding" and p.producer_port_name == "output" for p in outside.input_ports)
+    emb_port = writer.output_ports[0].port_name
+    assert any(p.producer_op_id == "embedding" and p.producer_port_name == emb_port for p in outside.input_ports)
     base = _run(plan)
     direct = replace(plan, sealed_leaf_programs=tuple(
         (leaf.program.occurrence_key, replace(leaf.program, hbm_bus_policy="l2_bypass"))
@@ -187,7 +209,7 @@ def test_replay_resident_phases_rejects_fanout_with_outside_consumer() -> None:
     fused = FusedLeafProgram(
         _resident_leaf(leaves[writer.occurrence_key].program, store),
         _resident_leaf(leaves[reader.occurrence_key].program, load),
-        PortName("output"), max(store.aligned, load.aligned), store.owners,
+        PortName(emb_port), max(store.aligned, load.aligned), store.owners,
     )
     with pytest.raises(ModelingError):
         replay_resident_phases(direct, (fused,))
@@ -199,13 +221,14 @@ def test_rank_boundary_layout_mismatch_and_direct_sram_overflow_blocked() -> Non
     arch = direct.hardware_env.microarch.value
     ops = direct.kernels_by_rank[0][1]
     leaves = {leaf.program.occurrence_key: leaf for leaf in execution.trace.leaves}
-    mask_op, allreduce_op = ops[1], ops[2]
+    allreduce_idx = next(i for i, op in enumerate(ops) if op.hccl_group.present)
+    mask_op, allreduce_op = ops[allreduce_idx - 1], ops[allreduce_idx]
     assert allreduce_op.hccl_group.present
     store_m = _transfer(leaves[mask_op.occurrence_key].program, mask_op.output_ports[0], "write", arch)
     assert store_m is not None
     collective_pair = FusedLeafProgram(
         _resident_leaf(leaves[mask_op.occurrence_key].program, store_m),
-        leaves[allreduce_op.occurrence_key].program, PortName("output"), store_m.aligned, store_m.owners,
+        leaves[allreduce_op.occurrence_key].program, PortName(mask_op.output_ports[0].port_name), store_m.aligned, store_m.owners,
     )
     with pytest.raises(ModelingError, match="modeling_invalid_resident_pair"):
         replay_resident_phases(direct, (collective_pair,))
@@ -252,7 +275,8 @@ def test_legal_replay_resident_phases_hbm_saving_bounded_by_intermediate_rw(mode
         graph, plan = _compile_qwen3(tp=2, layers=2, tokens=16, context=16)
         execution = _run(plan)
     pair, = _discover(execution, ModelingReplay(plan, graph, "model"))
-    first, second = plan.kernels_by_rank[0][1][:2]
+    by_key = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
+    first, second = by_key[pair.program.producer.occurrence_key], by_key[pair.program.consumer.occurrence_key]
     span, after_leaves = replay_resident_phases(plan, (pair.program,))
     assert 0 < span < execution.trace.span_ns
     before = {leaf.program.occurrence_key: leaf for leaf in execution.trace.leaves}
@@ -270,12 +294,24 @@ def test_legal_replay_resident_phases_hbm_saving_bounded_by_intermediate_rw(mode
 def test_replay_resident_phases_rejects_excess_hbm_reduction_stripping_weight_read() -> None:
     graph, direct, execution = _direct_embedding_pair()
     pair, = _discover(execution, ModelingReplay(direct, graph, "model"))
-    stripped = tuple(
+    stripped_prod = tuple(
         replace(stage, hbm_accesses=tuple(
             a for a in stage.hbm_accesses if not (a.operand_port.present and a.operand_port.value.value == "weight")
         ))
         for stage in pair.program.producer.stages
     )
-    bad_pair = replace(pair.program, producer=replace(pair.program.producer, stages=stripped))
+    stripped_cons = tuple(
+        replace(stage, hbm_accesses=tuple(
+            a for a in stage.hbm_accesses
+            if not (a.operand_port.present and a.operand_port.value.value in {"weight", "gamma"})
+        ))
+        for stage in pair.program.consumer.stages
+    )
+    bad_pair = replace(
+        pair.program,
+        producer=replace(pair.program.producer, stages=stripped_prod),
+        consumer=replace(pair.program.consumer, stages=stripped_cons),
+    )
+    assert bad_pair != pair.program
     with pytest.raises(ModelingError):
         replay_resident_phases(direct, (bad_pair,))

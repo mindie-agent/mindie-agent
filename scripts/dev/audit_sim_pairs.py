@@ -35,6 +35,8 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mindie_agent.contracts.stage_e_admission import STAGE_E_ACTIVE_SKUS
+from mindie_agent.sim.schema.json_wire import parse_json, plain_json_value
+from mindie_agent.sim.spec import CompositionReceipt, SimulationSpec, from_launch
 from scripts.dev.audit_sim_truth_pool import Row, read_pool
 
 _TIER = "TIMING_AND_STRUCTURAL_CERTIFIED"
@@ -72,7 +74,7 @@ def _number(value: object) -> float:
 
 
 def _load(path: Path) -> Row:
-    return _object(json.loads(path.read_text(encoding="utf-8")))
+    return _object(plain_json_value(parse_json(path.read_text(encoding="utf-8"))))
 
 
 def _digest(path: Path) -> str:
@@ -128,7 +130,7 @@ def _arguments(meta: Row) -> Row:
         value: object = True
         if index < len(argv) and isinstance(item := argv[index], str) and not item.startswith("--"):
             index += 1
-            value = json.loads(item) if item.startswith("{") else item
+            value = plain_json_value(parse_json(item)) if item.startswith("{") else item
         if flag == "--profiler-config":
             value = {k: v for k, v in _object(value).items() if k != "torch_profiler_dir"}
         if flag not in {"--port", "--host", "--served-model-name", "--data-parallel-rpc-port"}:
@@ -177,6 +179,8 @@ class VerifiedForward:
 class Capture(VerifiedForward):
     identity: Row
     args: Row
+    spec: SimulationSpec
+    launch_receipt: CompositionReceipt
 
 
 def _complete_moe_steps(ops: Sequence[str], rank: Row, layers: int) -> bool:
@@ -270,7 +274,12 @@ def verify_forward(root: Path, entry: Row, row: Row) -> VerifiedForward:
         if filename not in hashes:
             raise ValueError(f"missing raw profile digest for {rank}")
         with (folder / filename).open(encoding="utf-8-sig", newline="") as stream:
-            ops = tuple(r["Type"] for r in csv.DictReader(stream))
+            reader = csv.reader(stream)
+            header = next(reader, None)
+            if header is None or "Type" not in header:
+                raise KeyError("Type")
+            type_idx = header.index("Type")
+            ops = tuple(r[type_idx] for r in reader if len(r) > type_idx)
         counts[rank] = Counter(ops)
         samples[rank], sources[rank] = _rank_windows(record, ops, layers)
         if counts[rank].total() != record["row_count"]:
@@ -303,10 +312,16 @@ def _capture(root: Path, entry: Row, row: Row) -> Capture:
         aclgraph_mode_verified=evidence.aclgraph_mode_verified,
         config_sha256=evidence.config_sha256,
     )
+    launch_spec, launch_receipt = from_launch(
+        meta,
+        hardware=str(row["hw_sku"]),
+        overrides={"model": str(row["model_key"])},
+        admission_tier="structural_probe",
+    )
     return Capture(
         meta, evidence.signature, evidence.by_rank, evidence.counts, evidence.layer_sources,
         evidence.verified_layer_count, evidence.aclgraph_mode_verified, evidence.config_sha256,
-        identity, _arguments(meta),
+        identity, _arguments(meta), launch_spec, launch_receipt,
     )
 
 
@@ -369,6 +384,7 @@ def audit_pair(
     return {
         "schema": "mindie.sim.capture_pair/1", "captures": [before, after],
         "receipt_sha256": [left.signature, right.signature], "oracle_sha256": _digest(oracle),
+        "launch_spec_digests": [left.spec.spec_digest, right.spec.spec_digest],
         "index": selected_index, "index_sha256": _digest(root / selected_index), "switch": switch,
         "match": "secondary_changes" if extra else "joint_change" if len(subfields) > 1 else "single_declared_switch",
         "changed_together": subfields,
@@ -387,6 +403,16 @@ def audit_pair(
     }
 
 
+class _CliArgs(argparse.Namespace):
+    oracle: Path
+    pool: Path
+    before: str
+    after: str
+    switch: str
+    extended_index: bool
+    require_single_switch: bool
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("oracle", type=Path)
@@ -396,7 +422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--switch", required=True)
     parser.add_argument("--extended-index", action="store_true", help="use the full index, including later waves")
     parser.add_argument("--require-single-switch", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv, namespace=_CliArgs())
     try:
         result = audit_pair(
             args.oracle, args.pool, args.before, args.after, args.switch, extended_index=args.extended_index,

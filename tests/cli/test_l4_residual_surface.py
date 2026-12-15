@@ -46,7 +46,7 @@ def cli(tmp_path, monkeypatch):
     [
         ("sim", "--help"),
         ("sim", "predict", "--help"),
-        ("sim", "solve", "--help"),
+        ("sim", "explain", "--help"),
         ("profiler", "--help"),
     ],
 )
@@ -61,7 +61,7 @@ def test_cold_help(cli, argv):
     assert median(durations) < 150, durations
 
 
-@pytest.mark.parametrize("command", ["sweep", "optimize", "report", "solve", "compare"])
+@pytest.mark.parametrize("command", ["explain", "predict", "compare", "reconcile", "sweep", "catalog", "calibrate"])
 def test_sim_rejects_flags_before_preflight(cli, command):
     result = cli("sim", command, "--nonexistent-flag-xyz", "--json")
     assert result.exit_code == 2

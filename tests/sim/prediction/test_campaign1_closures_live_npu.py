@@ -22,15 +22,23 @@ from typing import Any
 import pytest
 from mindie_agent.contracts.stage_e_admission import (
     STAGE_E_ACTIVE_SKUS,
-    SimulationAdmissionMode,
     StackReleasePin,
 )
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog.loading import load_model
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 pytestmark = [
     pytest.mark.live_npu,
@@ -38,7 +46,6 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="requires an assigned live NPU"),
 ]
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _RC1 = StackReleasePin.ASCEND_V0340RC1.value
 _Q4 = StackReleasePin.ASCEND_QWEN4_PREVIEW.value
 _MOE4 = {"tp": 4, "ep": 4}
@@ -81,19 +88,35 @@ def _live() -> tuple[Any, Any, str, Any]:
 
 
 def _structure(model: str, sku: str, opts: dict[str, Any]) -> tuple[Any, Counter[str]]:
-    case = api.compose_case(model, sku, options={
-        "layers": 4, "dp": 1, "stack_version": _RC1, "admission_mode": _PROBE,
-        "graph_capture_mode": "decode_only_graph_capture", **opts,
-    })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest("decode", 4, 2048, 4, scope="model", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    tp = int(opts.get("tp", 1))
+    ep = int(opts.get("ep", 1))
+    raw_pin = str(opts.get("stack_version", _RC1))
+    stack_pin = "rc1" if raw_pin == _RC1 else raw_pin
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=1, ep=ep),
+        env=RuntimeEnv(stack_pin=stack_pin),
+        opt=OptimizationSpec(
+            quant=str(opts["quant"]),
+            kv_cache_dtype=str(opts["kv_cache_dtype"]) if "kv_cache_dtype" in opts else UNSET,
+            fused_mc2=int(opts["enable_fused_mc2"]) if "enable_fused_mc2" in opts else UNSET,
+            graph_capture="full_decode_only",
+        ),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=4, ctx=2048)), evaluate=True)
+    plan = compiled.physical_plan
     assert plan.hardware_env.canonical_sku == sku
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
-    assert len(spine.evaluate(plan, request.scope).kernels) > 0
-    return invocation, Counter(s for k in plan.kernels_by_rank[0][1] for s in k.abi_binding.device_kernel_expansion)
+    assert compiled.evaluated_origin.present and len(compiled.evaluated_origin.value.kernels) > 0
+    return (
+        compiled.verified_program.graph,
+        Counter(s for k in plan.kernels_by_rank[0][1] for s in k.abi_binding.device_kernel_expansion),
+    )
 
 
 def _close(torch: Any, live: Any, ref: Any, tol: float) -> None:
@@ -248,10 +271,10 @@ _LIVE = {
 def test_campaign1_closure_structure_and_live_npu_kernels(family: str) -> None:
     torch, torch_npu, sku, dev = _live()
     for model, opts, required in _STRUCT[family]:
-        invocation, symbols = _structure(model, sku, opts)
+        logical_graph, symbols = _structure(model, sku, opts)
         assert required <= set(symbols), f"{model}: missing {sorted(required - set(symbols))}"
         if family == "turboquant_kv":
-            cache_abi = invocation.logical_graph.checkpoint_quant.cache_state_abi
+            cache_abi = logical_graph.checkpoint_quant.cache_state_abi
             assert (cache_abi.main_kv_dtype, cache_abi.fa_quant_mode, symbols["MlaPreprocess"]) == (DTypeCode.INT4, "turboquant_sfa", 0)
     if family == "stock_gdn":
         assert all(p.norm_unit_offset for p in load_model("qwen3.8-27b").layer_plans)

@@ -15,6 +15,9 @@ from math import prod
 from pathlib import Path
 
 import pytest
+from mindie_agent.profiler.reconcile.engine import (
+    reconcile_four_layer as engine_reconcile_four_layer,
+)
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.profiler.reconcile.op_align import align_kernels
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -38,7 +41,8 @@ from mindie_agent.sim.reconciliation import (
     ObservedKernel,
     ProfilerCapture,
     ReconciliationReport,
-    reconcile_four_layer,
+    project_expected_step_plan,
+    project_observed_step_bundle,
 )
 from mindie_agent.sim.reconciliation.contracts import classify_observed_kernel_signature
 from mindie_agent.sim.reconciliation.projection import project_expected_kernel
@@ -118,7 +122,9 @@ def _report(prediction: tuple[Prediction, ...], *observed: ObservedKernel) -> Re
     )
     capture = ProfilerCapture("capture://test/matmul", "1" * 64, "model", 0, "eager", observed,
                               CaptureAccounting(0, 0, 0, 0, 0))
-    return reconcile_four_layer(receipt, plan, capture, scope="model", fit_capture_uris=())
+    expected = project_expected_step_plan(receipt, plan, rank=capture.rank, scope="model", fit_capture_uris=())
+    observed_bundle = project_observed_step_bundle(capture)
+    return engine_reconcile_four_layer(expected, observed_bundle, scope="model")
 
 
 @pytest.mark.parametrize(("pred_symbol", "obs_symbol", "expansion"), (

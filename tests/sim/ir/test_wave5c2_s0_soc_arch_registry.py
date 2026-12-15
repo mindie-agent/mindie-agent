@@ -14,6 +14,8 @@ from dataclasses import FrozenInstanceError, replace
 from typing import get_args
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.reconciliation import RaggedRowGeometryWitness, RawSignedInterval
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import (
@@ -54,8 +56,6 @@ from mindie_agent.sim.ir.window_lag import (
     TwoHopHostStaged,
 )
 from mindie_agent.sim.prediction.capacity.contracts import HBM, HOST_DRAM, SSD_NVME, MemoryPolicy
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot, SocArch
 from mindie_agent.sim.schema.bench_matrix import BenchEnvFingerprint
 from mindie_agent.sim.schema.step import StepRequest

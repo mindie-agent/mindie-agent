@@ -31,19 +31,18 @@ from pathlib import Path, PurePosixPath
 import pytest
 import scripts.ci.sim.check_arch_governance as arch_gov
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
-from mindie_agent.sim.prediction.frontend.gdn_call_builders import make_call
-from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
-    CONV,
-    GATING,
-    GDN_RECURRENT_RECIPE,
-)
-from mindie_agent.sim.prediction.frontend.sparse_builders import BF16_V2_RECIPE
 from mindie_agent.sim.prediction.operators.linear_attention.leaf import LINEAR_ATTENTION_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.sparse_indexer import leaf as indexer_leaf
 from mindie_agent.sim.schema.common import ModelingError
 from scripts.ci.sim import _arch_governance_runtime as runtime_checks
 from scripts.ci.sim import check_operator_provenance
+
+CONV = "ascend_causal_conv1d_update"
+GATING = "ascend_gdn_decode_gating"
+GDN_RECURRENT_RECIPE = "ascend_recurrent_gdn_fp32_state"
+BF16_V2_RECIPE = "bf16_lightning_indexer_v2"
 
 pytestmark = pytest.mark.tier0
 
@@ -710,7 +709,9 @@ def test_fail_closed_physical_defaults_across_geometry_memory_binding_loader_and
         128, 4096, 128, 128, 36,
     )
 
-    (op,) = make_call("conv_prefill", {"lengths": [8], "conv_width": 128, "kernel": 4, "input_dtype": "bf16"}).ops
+    op = LogicalOpNode(
+        "conv_prefill", "causal_conv", 0, "prefill", (), (), (), (), "causal_conv",
+    )
     spine, env, kernels, _ = runtime_checks._gdn_decode_probe(DefaultLeafFamilyRegistry())
     (conv,) = (kernel for recipe, kernel in kernels if recipe == CONV)
     with pytest.raises(ValueError, match="causal_conv_requires_die_microarch"):
@@ -1043,14 +1044,13 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
         "from ..prediction.spine import default_spine\n"
         "from ..sweep import pd\n"
         "def lazy_leak(mod_name: str):\n"
-        "    from mindie_agent.sim.stacks.vllm_ascend.speculative import build_va_serving_rules\n"
         "    from mindie_agent.sim.modeling import contracts\n"
         "    from mindie_agent.sim.api import evaluate_step\n"
         "    from mindie_agent.sim.reporting import build_export_bundle\n"
         '    importlib.import_module("mindie_agent.sim.prediction." + "spine")\n'
         '    __import__("mindie_agent.sim.modeling.report_builder")\n'
         "    importlib.import_module(mod_name)\n"
-        "    return build_va_serving_rules, contracts, default_spine, pd, evaluate_step, build_export_bundle\n",
+        "    return contracts, default_spine, pd, evaluate_step, build_export_bundle\n",
         encoding="utf-8",
     )
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG018"]
@@ -1060,7 +1060,6 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
     for token in (
         'mindie_agent.sim.modeling.bounds',
         'mindie_agent.sim.prediction.spine',
-        'mindie_agent.sim.stacks.vllm_ascend.speculative',
         'mindie_agent.sim.modeling',
         'mindie_agent.sim.sweep',
         'mindie_agent.sim.api',
@@ -1161,7 +1160,7 @@ def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
         ),
         (
             "mindie_agent/sim/prediction/operators/bad_l3_up.py",
-            'from mindie_agent.sim.stacks import registry\n',
+            'from mindie_agent.sim.modeling import contracts\n',
         ),
         (
             "mindie_agent/sim/prediction/runtime/bad_l2_to_operators.py",
@@ -1227,14 +1226,41 @@ def test_frontend_requires_a_quantization_plan() -> None:
         assert "None" not in ann and "Optional" not in ann and "Any" not in ann
         assert default is None, f"{fn.name}.{param} must be strictly required (found default {ast.unparse(default)!r})"
 
-    ports_tree = _parse("mindie_agent/sim/prediction/frontend/ports.py")
-    for fn_name in ("build_semantic_regions_logical", "_attach_state_slots", "_layer_context_maps"):
-        _assert_strict_param(_find_func(ports_tree, fn_name), "quant_plan", "RuntimeQuantPlan")
-    for node in ast.walk(ports_tree):
-        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "quant_plan":
-            assert not any(isinstance(c, ast.Constant) and c.value is None for c in node.comparators), (
-                "ports.py must not contain quant_plan is None / is not None fallback branches"
-            )
+    def _find_class(tree: ast.Module, name: str) -> ast.ClassDef:
+        matches = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name]
+        assert len(matches) == 1, f"expected single top-level class {name}, found {len(matches)}"
+        return matches[0]
+
+    def _assert_strict_field(cls_node: ast.ClassDef, field: str, expected_ann: str) -> None:
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == field:
+                ann = ast.unparse(stmt.annotation)
+                assert ann == expected_ann, f"{cls_node.name}.{field} annotation={ann!r}, expected {expected_ann!r}"
+                assert "None" not in ann and "Optional" not in ann and "Any" not in ann
+                assert stmt.value is None, f"{cls_node.name}.{field} must be strictly required"
+                return
+        raise AssertionError(f"field {field!r} missing from {cls_node.name}")
+
+    bridge_tree = _parse("mindie_agent/sim/resolve/runtime_bridge.py")
+    _assert_strict_field(_find_class(bridge_tree, "RuntimeBridgeBundle"), "quant_plan", "RuntimeQuantPlan")
+
+    driver_tree = _parse("mindie_agent/sim/frontend/driver.py")
+    _assert_strict_param(_find_func(driver_tree, "_spine_compile_program"), "quant_plan", "RuntimeQuantPlan")
+    for fn_name in ("_make_replica_context", "_build_replica_graph", "_extract_static_act_quant_roles"):
+        _assert_strict_param(_find_func(driver_tree, fn_name), "bridge", "RuntimeBridgeBundle")
+    for rel, tree in (
+        ("mindie_agent/sim/resolve/runtime_bridge.py", bridge_tree),
+        ("mindie_agent/sim/frontend/driver.py", driver_tree),
+    ):
+        bad = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == "quant_plan"
+            and any(isinstance(c, ast.Constant) and c.value is None for c in node.comparators)
+        ]
+        assert not bad, f"{rel} must not contain quant_plan is None / is not None fallback branches"
 
 
 def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> None:
@@ -1356,11 +1382,11 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         ("TensorShardingSpec", "mindie_agent/sim/ir/linear_sharding.py"),
         ("ReshardAction", "mindie_agent/sim/ir/linear_sharding.py"),
         ("derive_reshard", "mindie_agent/sim/ir/linear_sharding.py"),
-        ("DualTrackBoundSummary", "mindie_agent/sim/schema/scenario.py"),
-        ("EngineeringAttributionRecord", "mindie_agent/sim/schema/scenario.py"),
-        ("PhysicalFeasibilityVerdict", "mindie_agent/sim/schema/scenario.py"),
-        ("ResolvedLayerGeometry", "mindie_agent/sim/schema/scenario.py"),
-        ("resolve_layer_geometry", "mindie_agent/sim/schema/scenario.py"),
+        ("DualTrackBoundSummary", "mindie_agent/sim/schema/scenario_geometry.py"),
+        ("EngineeringAttributionRecord", "mindie_agent/sim/schema/scenario_geometry.py"),
+        ("PhysicalFeasibilityVerdict", "mindie_agent/sim/schema/scenario_geometry.py"),
+        ("ResolvedLayerGeometry", "mindie_agent/sim/schema/scenario_geometry.py"),
+        ("resolve_layer_geometry", "mindie_agent/sim/schema/scenario_geometry.py"),
         ("OperatorAbiValidator", "mindie_agent/sim/backends/abi_registry.py"),
         ("ModelingReport", "mindie_agent/sim/ir/modeling_contracts.py"),
         ("check_farkas_dual", "mindie_agent/sim/modeling/linear_program.py"),

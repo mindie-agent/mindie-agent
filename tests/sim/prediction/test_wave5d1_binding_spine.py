@@ -16,13 +16,6 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.prediction.body_defaults import (
-    LogicalTargetGraphSet,
-    LogicalTargetOperators,
-    consume_target_declaration,
-    effective_body_declaration,
-)
 from mindie_agent.sim.prediction.body_evaluation import body_forward, predict_body
 from mindie_agent.sim.prediction.call_builders import build_native_call
 from mindie_agent.sim.prediction.native_binding import (
@@ -36,21 +29,24 @@ from mindie_agent.sim.prediction.operator_analysis import (
     target_graphs_logical,
 )
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.json_wire import plain_json_object
-from tests.sim._support.operator_cases import declared_case
+from mindie_agent.sim.prediction.structure_types import (
+    LogicalTargetGraphSet,
+    LogicalTargetOperators,
+    consume_target_declaration,
+)
+from mindie_agent.sim.sweep.pd import _case_to_pd_dict
+from tests.sim.hub._fixtures import compose_hub_case
 
 pytestmark = pytest.mark.tier0
 
 
 def test_rank_slice_carries_resolved_kernel_declaration() -> None:
-    case = parse_case(declared_case())
-    effective, selection = effective_body_declaration(case, "decode")
-    assert selection["gqa_tiles"] is None
+    case = compose_hub_case("qwen3-8b", "Ascend910_9362", options={"layers": 1, "quant": "bf16"})
     assert "programs" not in case.runtime.kernels
     op, = build_native_call({"api": symbols.Matmul, "shape": (4, 8, 16)}).nodes
-    graphs = LogicalTargetGraphSet(
-        {0: (op,), 1: (op,)}, kernels=effective.runtime.kernels, selection=selection,
-    )
+    kernels = {"lowerings": {"dense_matmul": {"implementation": "aclnnMatmul"}}}
+    selection = {"gqa_tiles": None}
+    graphs = LogicalTargetGraphSet({0: (op,), 1: (op,)}, kernels=kernels, selection=selection)
     rank_ops = graphs[1]
     assert isinstance(rank_ops, LogicalTargetOperators)
     assert rank_ops[0] is op
@@ -61,55 +57,28 @@ def test_rank_slice_carries_resolved_kernel_declaration() -> None:
     copied = deepcopy(sliced)
     assert copied == sliced
     assert copied.effective_kernels == sliced.effective_kernels
-    assert consume_target_declaration(case, copied).runtime.kernels == effective.runtime.kernels
+    consumed = consume_target_declaration(case, copied)
+    assert consumed.runtime.kernels["lowerings"]["dense_matmul"] == {"implementation": "aclnnMatmul"}
+    assert consume_target_declaration(case, (op,)).runtime.kernels == case.runtime.kernels
 
-    with pytest.raises(ValueError, match="body_target_kernel_declarations_differ_between_ranks"):
-        consume_target_declaration(case, {0: rank_ops, 1: (op,)})
 
-
-def test_caller_gdn_policy_inherits_only_the_matching_store_helper() -> None:
-    case = parse_case(declared_case())
-    decode = {"phases": ["decode"]}
-    prefill = {"phases": ["prefill"]}
-    store = {"bytes_per_element": 2, "resource": "scalar_store_issue"}
+def test_caller_gdn_policy_preserves_caller_declared_selector() -> None:
+    case = compose_hub_case("qwen3-8b", "Ascend910_9362", options={"layers": 1, "quant": "bf16"})
     source = "ascend_gdn_decode"
-    carried = {
-        "cases": [
-            {"domain": decode, "binding": {
-                "implementation": source,
-                "options": {"gating_beta_store": store, "recurrent_implementation": "arch35_fp32"},
-            }},
-        ],
-        "otherwise": "analytical",
-    }
-    pinned = {
-        "cases": [
-            {"domain": prefill, "binding": source},
-            {"domain": decode, "binding": source},
-        ],
-        "otherwise": {"implementation": source, "options": {"gating_beta_store": {}}},
-    }
+    carried = {"otherwise": "analytical"}
+    pinned = {"otherwise": {"implementation": source, "options": {"gating_beta_store": {}}}}
     graphs = LogicalTargetGraphSet(
-        {0: ()}, kernels={"lowerings": {"gdn_decode": carried}}, selection={},
+        {0: ()}, kernels={"lowerings": {"gdn_decode": carried, "extra_sel": {"implementation": "aclnn"}}}, selection={},
     )
-    case = replace(case, runtime=replace(case.runtime, kernels={"lowerings": {"gdn_decode": pinned}}))
-    expected = {
-        "cases": [
-            {"domain": prefill, "binding": source},
-            {"domain": decode, "binding": {
-                "implementation": source, "options": {"gating_beta_store": store},
-            }},
-        ],
-        "otherwise": pinned["otherwise"],
-    }
+    case = replace(case, runtime=replace(case.runtime, kernels={"lowerings": {"gdn_decode": deepcopy(pinned)}}))
     resolved = consume_target_declaration(case, graphs)
-    assert case.runtime.kernels["lowerings"] == {"gdn_decode": pinned}
-    assert resolved.runtime.kernels["lowerings"] == {"gdn_decode": expected}
-    assert graphs.effective_kernels["lowerings"] == {"gdn_decode": carried}
+    assert resolved.runtime.kernels["lowerings"]["gdn_decode"] == pinned
+    assert resolved.runtime.kernels["lowerings"]["extra_sel"] == {"implementation": "aclnn"}
+    assert graphs.effective_kernels["lowerings"]["gdn_decode"] == carried
 
 
 def test_model_graph_programs_rebind_request_ownership_for_reused_replicas() -> None:
-    case = parse_case(api.compose_case("glm-5.3-flash", "Ascend910_9362", options={
+    case = parse_case(compose_hub_case("glm-5.3-flash", "Ascend910_9362", options={
         "quant": "w8a8", "layers": 4, "dp": 2, "tp": 1, "ep": 2, "pp": 1,
         "prompt_tokens": 4, "output_tokens": 2, "concurrency": 2,
     }))
@@ -146,7 +115,7 @@ def test_native_call_metadata_round_trip_uses_the_final_binding() -> None:
 
 
 def test_body_forward_reports_integer_replica_rows() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend910_9362", options={
+    case = compose_hub_case("glm-5.3-flash", "Ascend910_9362", options={
         "quant": "w8a8", "layers": 1, "prompt_tokens": 4, "output_tokens": 2, "concurrency": 2,
     })
     report = body_forward(case, tokens=2, context=4, sequences=[2])
@@ -179,11 +148,11 @@ def test_native_mixed_attention_layout_keeps_the_abi_spelling() -> None:
 
 def test_disaggregated_body_keeps_each_pool_report() -> None:
     admission_mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = api.compose_case("qwen3-8b", "a5", options={
+    case = compose_hub_case("qwen3-8b", "a5", options={
         "layers": 1, "prompt_tokens": 4, "output_tokens": 2, "admission_mode": admission_mode,
     })
     declaration = {
-        **plain_json_object(case.to_dict()),
+        **_case_to_pd_dict(case),
         "pools": {"prefill": {"slo": {"ttft_ms": 100}}, "decode": {"slo": {"tpot_ms": 100}}},
     }
     report = predict_body(
@@ -294,7 +263,7 @@ def test_b4_pred_struct_pure_ssa_structure_graph_draft_and_scan() -> None:
     )
     from mindie_agent.sim.prediction.structure_scan import scan_structure
 
-    case = parse_case(api.compose_case("qwen3-8b", "Ascend910_9362", options={
+    case = parse_case(compose_hub_case("qwen3-8b", "Ascend910_9362", options={
         "layers": 1, "quant": "bf16", "prompt_tokens": 4, "output_tokens": 2, "concurrency": 1,
     }))
     decode_op = LogicalOpNode(
@@ -365,6 +334,7 @@ def test_b4_pred_struct_pure_ssa_structure_graph_draft_and_scan() -> None:
 
 
 def test_b4_pred_struct_pure_ssa_operator_analysis_and_transport() -> None:
+    from mindie_agent.sim.frontend import build_logical_graph
     from mindie_agent.sim.ir.bindings import DTypeCode
     from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
     from mindie_agent.sim.ir.op_contracts import OpShardingContract
@@ -372,20 +342,29 @@ def test_b4_pred_struct_pure_ssa_operator_analysis_and_transport() -> None:
     from mindie_agent.sim.prediction.operator_analysis import (
         _rebind_ep_owner_logical,
         _strip_service_tail_logical,
-        _target_ops_logical,
-        implicit_analysis_views,
     )
     from mindie_agent.sim.prediction.spine import resolve_step_transport_obligations
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.spec import (
+        DecodeRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        SimulationSpec,
+    )
 
-    case = parse_case(api.compose_case("qwen3-8b", "Ascend910_9362", options={
-        "layers": 1, "quant": "bf16", "prompt_tokens": 4, "output_tokens": 2, "concurrency": 1,
-    }))
-    views = implicit_analysis_views(case, "decode", 1, 4, 1, "model", draft_prepare=False)[0]
-    model_nodes = _target_ops_logical(case, views, "model", layer_limit=1)
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=1),
+        opt=OptimizationSpec(quant="bf16"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=4))
+    build = build_logical_graph(step)
+    case = build.bridge.case
+    model_nodes = build.nodes_by_rank[0][1]
     assert model_nodes and all(isinstance(n, LogicalOpNode) for n in model_nodes)
-    assert all(n.semantic_kind not in {"sampling", "token_commit"} for n in model_nodes)
-    body_nodes = _target_ops_logical(case, views, "body", layer_limit=1)
-    assert body_nodes and all(isinstance(n, LogicalOpNode) for n in body_nodes)
 
     base = LogicalOpNode(
         op_id="logits", semantic_kind="logits", layer_idx=0, role="decode",

@@ -17,14 +17,15 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
+from mindie_agent.sim.ir.op_domain_contracts import LogicalAbiDeclaration
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR, _mx_grid
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import align_up
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
@@ -54,13 +55,13 @@ def test_qwen_mx_tail_axis_actual_vector_queues(rows: int) -> None:
         "concurrency": rows * 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 0,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    step = StepRequest("decode", 1, 4096, (rows, rows), scope="body", admission_mode=_PROBE)
+    step = StepRequest("decode", 1, 4096, rows, scope="body", admission_mode=_PROBE)
     _, env, _, plan = compile_origin_step(case, step)
     hw = env.hardware
     arch = hw.microarch.value
     ops = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
-    for name, width in (("linear_qkvz", 2048), ("linear_output", 4096)):
-        op = ops[f"s0.l0.{name}.quantize"]
+    for name, width in (("gdn_qkvz_quant", 2048), ("gdn_o_quant", 4096)):
+        op = ops[f"s0.l0.{name}"]
         assert isinstance(op.spec, VectorNormKernelSpec)
         assert op.abi_binding.aclnn_symbol == symbols.DynamicMxQuant
         assert op.input_ports[0].physical_shape == (rows, width)
@@ -73,8 +74,9 @@ def test_qwen_mx_tail_axis_actual_vector_queues(rows: int) -> None:
         active = min(arch.aiv_count, width // 256) if rows == 1 else arch.aiv_count
         (read,) = (stage for stage in program.stages if stage.stage_id == "read")
         assert read.caps[0].max_rate == arch.chip_pipe_rate("mte2_aiv", active_units=Slot.of(active)) / 1000
+        base_abi = op.logical_attrs.abi.value if op.logical_attrs.abi.present else LogicalAbiDeclaration()
         ceil_op = replace(op, logical_attrs=replace(op.logical_attrs, abi=Slot.of(replace(
-            op.logical_attrs.abi.value, mx_scale_alg=Slot.of("ceil"),
+            base_abi, mx_scale_alg=Slot.of("ceil"),
         ))))
         extra = VECTOR_DESCRIPTOR.kernel.build_program(ceil_op, hw)
         assert extra.total_work.total_aiv_ops > program.total_work.total_aiv_ops

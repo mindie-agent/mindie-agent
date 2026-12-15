@@ -20,9 +20,10 @@ from mindie_agent.sim.ir.bindings import (
     parse_declared_launch_port,
 )
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.step import StepRequest
 from scripts.dev.audit_stage_e_launch_parity import plan_launches
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
+from tests.sim.hub._fixtures import evaluate_hub_step as evaluate_step
 
 
 def test_w4a_declarative_launch_ports_and_real_dsv32_parity() -> None:

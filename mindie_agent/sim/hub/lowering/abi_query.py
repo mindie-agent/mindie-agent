@@ -28,14 +28,16 @@ from mindie_agent.contracts.abi_registry import hccl_mc2 as _mc2
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.hub import abi_resolver as _ar
+from mindie_agent.sim.hub.lowering.ssa_ops import (
+    grouped_situ_abi_query,
+    swiglu_boundary_logical,
+)
 from mindie_agent.sim.ir import bindings as _b
 from mindie_agent.sim.ir import domain_types as _dt
 from mindie_agent.sim.ir import op_domain_contracts as _od
 from mindie_agent.sim.ir import op_extended_contracts as _oe
 from mindie_agent.sim.ir import op_semantics as _os
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.moe_fusion_declarations import grouped_situ_abi_query
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import swiglu_boundary_logical
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_SITU_IMPLEMENTATION
 from mindie_agent.sim.prediction.operators.mc2.row_layout import mega_layout
 from mindie_agent.sim.schema.abi import AbiQueryKey, resolve_l1_backend_kind
@@ -318,7 +320,7 @@ def _specialize_matrix(e: _QEnv, s: _QS) -> _QS:
                 outs = (replace(outs[0], shape=(m, outs[0].shape[1])),)
         if motif == "matmul_reducescatter" and len(ins) == RANK_2:
             m, n, k = _t.typed_matrix_mnk(node)
-            shard = tuple(node.ports.output_shape.value_or(()))
+            shard = tuple(node.ports.output_shape.value_or(_t.typed_output_port_shape(node)))
             if (
                 m and n and k and shard and e.group.present and shard == (m // len(e.group.value.ranks), n)
                 and len(ins[0].shape) == RANK_2 and ins[0].shape[-1] == k and (ins[0].shape[0] == m or (pad == "right_to_tp" and ins[0].shape[0] < m))
@@ -729,7 +731,11 @@ def _finalize_collectives_and_routing(e: _QEnv, s: _QS) -> tuple[_QS, str]:
         sp_on = node.sharding.sequence_parallel.value.enabled if node.sharding.sequence_parallel.present else node.sharding.sp.value_or(False)
         if (peer_r := kernels(node).kv_history_peer_rows).present:
             ins = (port("x", outs[0].dtype, (peer_r.value, *outs[0].shape[1:])),)
-        elif sp_on and (in_s := tuple(node.ports.input_shape.value_or(()))) and (out_s := tuple(node.ports.output_shape.value_or(()))):
+        elif (
+            sp_on
+            and (in_s := tuple(node.ports.input_shape.value_or(_t.layout_shape(node.ports.source_layout))))
+            and (out_s := tuple(node.ports.output_shape.value_or(_t.layout_shape(node.ports.output_layout))))
+        ):
             ins, outs = (replace(ins[0], shape=in_s),), (replace(outs[0], shape=out_s),)
         if kind == "alltoall" and _t.axis(node) == "local_tp" and prod(ins[0].shape) == prod(outs[0].shape):
             el = prod(ins[0].shape)

@@ -46,12 +46,17 @@ VENDOR_SYMBOL = re.compile(
 CANN_ENTRY_SYMBOL = re.compile(r"aclnn[A-Z][A-Za-z0-9_]*\Z")
 # The SDK still exposes this exact CANN call entry point for existing callers.
 CANN_COMPAT_EXPORT = "simulate_aclnn_call"
-CANN_COMPAT_EXPORT_FILES = {SIM / name for name in ("__init__.py", "public/__init__.py", "public/api.py")}
+CANN_COMPAT_EXPORT_FILES = {SIM / "__init__.py"}
 ABI_DECLARATION_FILES = {SIM / path for path in (
     "backends/abi_registry.py", "hub/abi_resolver.py", "hub/abi/descriptors.py",
-    "export/matrix_projection.py", "prediction/call_builders.py", "public/formula_sdk.py",
-    "prediction/results.py",
+    "export/matrix_projection.py", "prediction/call_builders.py",
+    "prediction/results.py", "frontend/step_boundary.py",
 )}
+STACK_ADAPTER_DIRS = (SIM / "stacks", SIM / "resolve")
+STACK_LAUNCH_INGRESS_FILES = frozenset({
+    SIM / "spec/launch.py",
+    SIM / "spec/launch_flags.py",
+})
 EVIDENCE_CATALOG = SIM / "catalog/implementation_evidence.py"
 CUTOVER_SYMBOLS = frozenset({
     "eplb_variance_damping", "pending_kind_to_implement", "pipeline_microbatches",
@@ -62,11 +67,16 @@ CUTOVER_SYMBOLS = frozenset({
 PROVIDER_TABLES = {
     SIM / "schema/abi.py": {
         "AbiBackendKind", "RegionBackendTarget", "NON_CANN_ABI_BACKENDS", "CANN_PACKAGE_ABI_BACKENDS",
+        "_ABI_WIRE_DECODE_KEYS", "_ABI_WIRE_ENCODE_KEYS",
+        "_ABI_WIRE_DECODE_BACKENDS", "_ABI_WIRE_ENCODE_BACKENDS",
     },
     CONTRACTS / "abi_invocation.py": {"AbiEcosystem", "ABI_ECOSYSTEMS"},
     SIM / "ir/bindings.py": {"installed_providers", "launch_path"},
     SIM / "ir/pipeline_schedule.py": {"target_backend"},
     SIM / "schema/report.py": {"BACKEND_CANN", "STRUCTURE_BACKEND_MAP"},
+    SIM / "spec/diagnostics.py": {"LEGACY_FIELD_REDIRECTS"},
+    SIM / "spec/validation.py": {"GraphCaptureMode", "GRAPH_CAPTURE_MODES"},
+    SIM / "spec/override_codec.py": {"GRAPH_MODE_ALIASES"},
 }
 # B0 scans the existing schemas while their owned, live ingress bindings progress
 # through B1. These entries permit only the named spellings on their current paths.
@@ -152,6 +162,9 @@ def _abi_declaration_literals(value: ast.AST) -> Iterator[ast.Constant]:
         for item in (*value.keys, *value.values):
             if item is not None:
                 yield from _abi_declaration_literals(item)
+    elif isinstance(value, ast.Call) and dotted(value.func) in {"frozenset", "set", "tuple", "list"}:
+        for arg in value.args:
+            yield from _abi_declaration_literals(arg)
     elif isinstance(value, ast.Call) and dotted(value.func) == "_Abi":
         for item in (*value.args[1:2], *(kw.value for kw in value.keywords if kw.arg == "cann_entry")):
             yield from _abi_declaration_literals(item)
@@ -214,11 +227,15 @@ def _metadata_literals(
         if isinstance(node, ast.Call):
             qualified_callees = resolve_alias(dotted(node.func), aliases)
             callees = {name.rsplit(".", 1)[-1] for name in qualified_callees}
-            if "SourceRef" in callees:
+            if callees & {"SourceRef", "DeclarationSource"}:
                 literals.update(
                     value for value in (*node.args, *(kw.value for kw in node.keywords))
                     if isinstance(value, ast.Constant)
                 )
+            if "NativeCallDeclaration" in callees:
+                for kw in node.keywords:
+                    if kw.arg == "native_kinds":
+                        literals.update(_abi_declaration_literals(kw.value))
             if registry and "AbiSignatureTemplate" in callees:
                 for kw in node.keywords:
                     if kw.arg == "notes":
@@ -293,13 +310,20 @@ def _imports(
         yield dynamic_target(node, _package(path), _module(path))
 
 
+def _is_outer_adapter(path: Path) -> bool:
+    return (
+        any(path.is_relative_to(directory) for directory in STACK_ADAPTER_DIRS)
+        or path in STACK_LAUNCH_INGRESS_FILES
+    )
+
+
 def module_findings(
     path: Path, tree: ast.Module, phase: str, ordered_cutover_files: frozenset[Path] = frozenset(),
 ) -> Iterator[Finding]:
     nodes = list(ast.walk(tree))
     aliases = import_names(nodes, _package(path))
     metadata = _metadata_literals(path, nodes, aliases) | _docstrings(nodes)
-    core = not path.is_relative_to(SIM / "stacks")
+    core = not _is_outer_adapter(path)
     legacy = (
         B0_INGRESS.get(path.relative_to(SIM).as_posix(), ())
         if phase == "b0_ir" and path.is_relative_to(SIM) else ()

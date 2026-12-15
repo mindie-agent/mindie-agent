@@ -21,13 +21,10 @@ from mindie_agent.sim.backends.abi_registry import (
     OperandPortSig,
     default_abi_registry,
 )
+from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
 from mindie_agent.sim.catalog.ops import _gemm_logical, precision_abi_for_gemm
-from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.compose.case import decode_case
-from mindie_agent.sim.compose.inputs import (
-    lookup_quant_recipe,
-    validate_plane1_executable_model,
-)
+from mindie_agent.sim.catalog.quant import lookup_quant_recipe
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import (
     DefaultAbiCapabilityResolver,
     SourceLogicalAbi,
@@ -44,8 +41,20 @@ from mindie_agent.sim.ir.logical_graph import (
     LogicalOpNode,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
-from mindie_agent.sim.stacks.vllm_ascend.quant_policy import resolve_raw_tag_to_abi
+from mindie_agent.sim.spec import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    SpeculationSpec,
+    VerifyRequest,
+    WorkloadSpec,
+)
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3_SKU = "Ascend910_9362"
@@ -106,8 +115,7 @@ def _resolve_abi(inv, op: LogicalOpNode, abi_query: Slot[AbiQueryKey] = EMPTY_SL
 def _compile_and_eval(
     model: str, hw: str, *, tokens: int, context: int, options: dict[str, object],
 ):
-    raw = compose_case(model, hw, **options)
-    case = decode_case(raw)
+    case = compose_case(model, hw, **options)
     step = StepRequest(
         phase="decode",
         tokens=tokens,
@@ -159,7 +167,7 @@ def test_w4a4_laos_end_to_end_and_int4_conservation() -> None:
 
 def test_w4a4_laos_rejects_unmaterialized_bf16_activation() -> None:
     """Fail-closed: w4a4_laos still refuses bf16 activation input without int4 materialization."""
-    case = decode_case(compose_case("qwen3-32b", _A3_9382, tp=4, quant="w4a4_dynamic", layers=2))
+    case = compose_case("qwen3-32b", _A3_9382, tp=4, quant="w4a4_dynamic", layers=2)
     spine = CanonicalOriginSpine(case)
     inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
     op = _logical_op(
@@ -185,22 +193,29 @@ def test_w4a4_laos_rejects_unmaterialized_bf16_activation() -> None:
 
 def test_dflash_draft_rope_routes_to_split_qkv_rmsnorm_mrope_kernel() -> None:
     """Fused split_qkv_rmsnorm_mrope_fused is not hijacked by stale _triton_rope native_kind."""
-    plan = _compile_and_eval(
-        "qwen3.8-27b",
-        _A3_SKU,
-        tokens=4,
-        context=528,
-        options={
-            "tp": 2, "dp": 1, "pp": 1, "ep": 1,
-            "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 4,
-            "stack_version": "nightly-main@a28bbccfd",
-            "graph_capture_mode": "decode_only_graph_capture",
-            "spec_method": "dflash", "mtp_proposal_tokens": 3,
-            "mtp_acceptance_length": 2.5, "recover_ssm": False,
-            "prompt_tokens": 512, "output_tokens": 32, "concurrency": 4,
-            "max_model_len": 4096, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
-        },
+    spec = SimulationSpec(
+        model="qwen3.8-27b",
+        hardware=HardwareTarget(sku=_A3_SKU, num_devices=2),
+        parallel=ParallelSpec(tp=2, dp=1, pp=1, ep=1),
+        env=RuntimeEnv(stack_pin="nightly-main@a28bbccfd"),
+        opt=OptimizationSpec(quant="bf16", kv_cache_dtype="bf16", graph_capture="full_decode_only"),
+        speculation=SpeculationSpec(method="dflash", proposal_tokens=3, acceptance_length=2.5, recover_ssm=False),
+        workload=WorkloadSpec(
+            prompt_tokens=512,
+            output_tokens=32,
+            concurrency=4,
+            max_model_len=4096,
+            max_num_seqs=16,
+            max_num_batched_tokens=2048,
+        ),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
     )
+    compiled = compile_logical_step(
+        resolve_step(resolve_scenario(spec, enforce_production_admission=False), VerifyRequest(bs=4, ctx=528, proposal_tokens=3)),
+    )
+    plan = compiled.physical_plan
+    evaluate_physical_plan(plan)
     _, kernels = plan.kernels_by_rank[0]
     draft_rope = next(op for op in kernels if op.occurrence_key[3] == "draft0.s0.l0.rope")
     assert draft_rope.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"
@@ -251,7 +266,7 @@ def test_pp2_cache_transfer_binds_hccl_send_and_rejects_non_pp() -> None:
         for op in transfer_ops
     )
 
-    case = decode_case(compose_case("deepseek-v4.1-flash", _A3_SKU, tp=2, pp=1, layers=4))
+    case = compose_case("deepseek-v4.1-flash", _A3_SKU, tp=2, pp=1, layers=4)
     spine = CanonicalOriginSpine(case)
     inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
     bad_op = _logical_op(
@@ -265,18 +280,13 @@ def test_pp2_cache_transfer_binds_hccl_send_and_rejects_non_pp() -> None:
 
 def test_w8a16_policy_per_channel_abi_and_w4a16_remains_rejected() -> None:
     """W8A16 resolves per-channel int8 WeightQuantBatchMatmulV2 on A3/A5; W4A16 & bad scales fail closed."""
-    for hw in ("A3", "A5"):
-        abi = resolve_raw_tag_to_abi("W8A16", hw_family=hw, native_float_dtype="bf16")
-        assert abi.linear_method == "w8a16"
-        assert abi.weight_dtype == "int8"
-        assert abi.weight_block == ()
-
     w8a16_spec = replace(
         lookup_quant_recipe("w8a16").matches[0].spec,
         source=(("quant_method", "ascend"), ("recipe_source", "explicit_preset")),
     )
     pabi = precision_abi_for_gemm(w8a16_spec, "attn.qkv")
     assert pabi.linear_method == "w8a16"
+    assert pabi.weight_dtype == "int8"
     assert pabi.weight_block == ()
 
     # W4A16 groupwise dequantization work stays intact in catalog/ops.py.
@@ -292,7 +302,7 @@ def test_w8a16_policy_per_channel_abi_and_w4a16_remains_rejected() -> None:
     )
 
     # Plane-1 still rejects w4a16.
-    base_case = decode_case(compose_case("qwen3-0.6b", _A3_SKU, tp=1, quant="bf16"))
+    base_case = compose_case("qwen3-0.6b", _A3_SKU, tp=1, quant="bf16")
     w4a16_model = replace(base_case.model, quantization="w4a16", quant=Slot.of(w4a16_spec))
     with pytest.raises(
         ModelingError,
@@ -392,7 +402,7 @@ def test_a5_mxfp8_index_scale_store_and_qli_v2_end_to_end() -> None:
             "tp": 4, "dp": 1, "pp": 1, "ep": 4,
             "quant": "w4a8_mxfp", "kv_cache_dtype": "bf16", "layers": 16,
             "n_routed_experts": 256, "num_experts_per_tok": 6,
-            "stack_version": "v0.34.0rc1@f76408ca",
+            "stack_pin": "v0.34.0rc1@f76408ca",
             "graph_capture_mode": "decode_only_graph_capture",
             "enable_flashcomm1": False, "sp": False, "enable_force_eplb": True,
             "prompt_tokens": 4096, "output_tokens": 24, "concurrency": 1,
@@ -400,7 +410,12 @@ def test_a5_mxfp8_index_scale_store_and_qli_v2_end_to_end() -> None:
         },
     )
     _, kernels = plan.kernels_by_rank[0]
-    qli_ops = [op for op in kernels if "index_quant_lightning" in op.occurrence_key[3] or "quant_lightning_indexer" in op.occurrence_key[3]]
+    qli_ops = [
+        op for op in kernels
+        if op.family == "indexer"
+        or "index_quant_lightning" in op.occurrence_key[3]
+        or "quant_lightning_indexer" in op.occurrence_key[3]
+    ]
     assert qli_ops
     assert any(
         op.abi_binding.aclnn_symbol in {
@@ -415,7 +430,7 @@ def test_a5_mxfp8_index_scale_store_and_qli_v2_end_to_end() -> None:
 
 def test_norm_and_fia_queries_reject_mismatched_shapes_and_dtypes() -> None:
     """Negative fail-closed: unaligned flat norm x1 and mixed-dtype FIA KV ports stay rejected."""
-    case = decode_case(compose_case("qwen3.8-27b", _A3_SKU, tp=2, quant="w8a8", layers=2))
+    case = compose_case("qwen3.8-27b", _A3_SKU, tp=2, quant="w8a8", layers=2)
     spine = CanonicalOriginSpine(case)
     inv = spine.resolve_invocation(StepRequest("decode", 4, 256, 4, scope="model", admission_mode=_PROBE))
 

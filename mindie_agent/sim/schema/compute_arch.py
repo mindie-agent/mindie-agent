@@ -32,12 +32,23 @@ from types import MappingProxyType
 from typing import TypedDict
 
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, LookupResult, Slot
+from mindie_agent.sim.ir.total_values import (
+    EMPTY_SLOT,
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    LookupResult,
+    Slot,
+)
 
 from .common import ModelingError
 from .compute_arch_presets import CAPABILITY_PRESETS, DataPath
 from .compute_peak_aliases import (
-    PeakAliases, PeakValues, canonical_format, native_compute_peak_items, validate_compute_peak_aliases,
+    PeakAliases,
+    PeakValues,
+    canonical_format,
+    native_compute_peak_items,
+    validate_compute_peak_aliases,
 )
 from .device_input import HBM_CACHELINE_SERVICE
 

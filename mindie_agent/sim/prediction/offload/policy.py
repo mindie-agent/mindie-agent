@@ -57,12 +57,12 @@ from mindie_agent.sim.prediction.runtime.engine_types import (
     Resource,
     TaskSubmissionFields,
 )
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import RuntimeOffloadSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Device, Hardware
 from mindie_agent.sim.schema.json_wire import JsonValue, PlainJsonValue
-from mindie_agent.sim.schema.scenario import missing_scenario_error
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import RuntimeOffloadSpec
+from mindie_agent.sim.schema.scenario_contracts import missing_scenario_error
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.runtime.engine import Engine

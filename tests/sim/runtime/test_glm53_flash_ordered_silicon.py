@@ -13,10 +13,21 @@
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_step as evaluate_step
 from mindie_agent.contracts.cann_abi import cann_version_in_window, parse_cann_version
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
+from mindie_agent.sim.agent import predict
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
 from scripts.dev.audit_stage_e_launch_parity import plan_launches
 from scripts.dev.glm53_flash_ordered_oracle import (
     _NEGATIVE_INPUTS,
@@ -71,28 +82,23 @@ def test_glm53_stack_pin_isolates_rc1_and_nightly() -> None:
 
 
 def test_glm53_native_plan_expands_ordered_launches_on_both_tracks() -> None:
-    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     for pin in (StackReleasePin.ASCEND_V0340RC1, StackReleasePin.ASCEND_NIGHTLY):
-        case = compose_case(
-            "glm-5.3-flash",
-            "Ascend950DT_9582",
-            options={
-                "layers": 4,
-                "tp": 2,
-                "ep": 2,
-                "quant": "w8a8_mxfp8",
-                "kv_cache_dtype": "bf16",
-                "admission_mode": mode,
-            },
+        spec = SimulationSpec(
+            model="glm-5.3-flash",
+            hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=2),
+            parallel=ParallelSpec(tp=2, ep=2),
+            opt=OptimizationSpec(quant="w8a8_mxfp8", kv_cache_dtype="bf16"),
+            expert=ExpertOverrides(layers=4),
+            admission_tier="structural_probe",
         )
-        case = bind_capture_runtime(case, {"serve_argv": ["vllm", "serve"]}, pin)
-        step = StepRequest(phase="decode", tokens=1, context=512, sequences=2, scope="model", admission_mode=mode)
-        result = evaluate_step(case, step)
-        assert isinstance(result, OriginStepEvaluation)
+        spec = bind_capture_runtime(spec, {"serve_argv": ["vllm", "serve"]}, pin)
+        scenario = resolve_scenario(spec)
+        result = predict(resolve_step(scenario, DecodeRequest(bs=2, ctx=512)))
+        assert result.physical_plan is not None and result.evaluated_origin is not None
         launches = plan_launches(result.physical_plan, result.evaluated_origin, 0)
         assert launches
         assert any(launch.symbol == "HcPre" for launch in launches)
-        assert case.runtime.stack_version == pin.value
+        assert spec.env.stack_pin == pin.value
 
 
 @pytest.mark.skipif(not _ORACLE.is_file(), reason="requires the sealed GLM-5.3-Flash U133 archive")
@@ -112,7 +118,7 @@ def test_sealed_glm53_oracle_preserves_tracks_and_mtp_boundaries() -> None:
         meta = entry["capture_meta"]
         assert meta is not None
         pin, _ = _stack(entry, meta)
-        options, _, _ = _positive_input(entry, meta, pin, {})
+        _, _, options, _, _ = _positive_input(entry, meta, pin, {})
         assert options["layers"] == entry["verified_layer_count"]
         assert entry["trace"]["target_row_end"] < len(entry["trace"]["occurrences"])
 

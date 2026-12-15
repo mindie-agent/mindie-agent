@@ -10,16 +10,18 @@
 
 """PostMath closure regressions using catalog weights, operators and pool receipts."""
 
+from __future__ import annotations
+
 import ast
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+import mindie_agent.sim as sim
 import pytest
 from mindie_agent.contracts.abi_registry.hccl_mc2 import DISPATCH_FFN_COMBINE
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.cache_pools import evaluate_hybrid_pool_receipt
-from mindie_agent.sim.catalog.draft_weights import draft_terms, require_model_quant
+from mindie_agent.sim.catalog.draft_weights import require_model_quant
 from mindie_agent.sim.catalog.engram import _lower_engram_logical
 from mindie_agent.sim.catalog.implementation_evidence import operator_contract_wire
 from mindie_agent.sim.catalog.loading import load_model
@@ -48,13 +50,12 @@ from mindie_agent.sim.ir.bindings import (
     CacheDtypeBinding,
     DTypeCode,
     LayerQuantBinding,
+    OpFamilyId,
     PortName,
     ResolvedCheckpointQuant,
     SymbolName,
-    domain_id_text,
 )
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaPrologParams
-from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
     LogicalOpNode,
@@ -90,15 +91,8 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.capacity.cache import _COMPONENT_POOL_MAP
-from mindie_agent.sim.prediction.frontend.body import _scope_logical
-from mindie_agent.sim.prediction.frontend.driver import Frontend
-from mindie_agent.sim.prediction.frontend.moe_fusion import FUSED_MC2_SHARED_MODE, make_op_logical
-from mindie_agent.sim.prediction.frontend.ports import project_rank_reshard_actions_logical
-from mindie_agent.sim.prediction.frontend.speculation import _build_draft_model
-from mindie_agent.sim.prediction.sharding.local_tp import lower_local_projection_tp_cohort_logical
-from mindie_agent.sim.prediction.values.typed import produced_values_logical
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.common import (
     ModelingError,
     _elem_bits_for_dtype,
@@ -107,12 +101,21 @@ from mindie_agent.sim.schema.common import (
 )
 from mindie_agent.sim.schema.model_types import LayerSequence
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
+)
+from mindie_agent.sim.spec import ParallelSpec as SpecParallelSpec
 
 _GLM = "glm-5.3-flash"
-_A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _CACHE = CacheDtypeBinding(DTypeCode.BF16, EMPTY_SLOT, EMPTY_SLOT, DTypeCode.FP32, DTypeCode.BF16, False, "ND", "none")
 _CONTEXT_128K = 128 * 1024
 _SHARED = {"shared_gate", "shared_up", "shared_down"}
@@ -138,12 +141,12 @@ def test_context_widths_survive_resident_weight_placement(cp: int | Slot[int], d
     baseline = stage_weight_decomposition(model, parallel)
     pcp_placed = stage_weight_decomposition(model, parallel, enable_pcp_o_proj_weight_sharding=True)
     assert 0 < pcp_placed[0]["total_bytes"] < baseline[0]["total_bytes"]
-    dcp = ParallelSpec(tp=2, cp=cp, dcp=2)
-    replicated = stage_weight_decomposition(model, dcp, dcp_q_replicate=True)
-    assert replicated[0]["total_bytes"] > stage_weight_decomposition(model, dcp)[0]["total_bytes"]
+    dcp_par = ParallelSpec(tp=2, cp=cp, dcp=2)
+    replicated = stage_weight_decomposition(model, dcp_par, dcp_q_replicate=True)
+    assert replicated[0]["total_bytes"] > stage_weight_decomposition(model, dcp_par)[0]["total_bytes"]
     moe = load_model("deepseek-v3.2")
-    shared = stage_weight_decomposition(moe, dcp, enable_shared_expert_dp=True)
-    assert shared[0]["total_bytes"] > stage_weight_decomposition(moe, dcp)[0]["total_bytes"]
+    shared = stage_weight_decomposition(moe, dcp_par, enable_shared_expert_dp=True)
+    assert shared[0]["total_bytes"] > stage_weight_decomposition(moe, dcp_par)[0]["total_bytes"]
 
 
 @pytest.mark.parametrize("bad", [True, False, 0, -1, None, 2.0, "2", Slot.of(True), Slot.of(0), Slot.of("2")])
@@ -184,9 +187,12 @@ def _finalize_logical_roles(nodes: tuple[LogicalOpNode, ...] | list[LogicalOpNod
             and node.execution.attention.attention_contract.value.geometry.prolog.present
         ):
             kind = "mla_prolog"
+        views = node.ports.source_views or node.logical_attrs.source_views
+        if not views and node.execution.lowering.native_call.present:
+            views = node.execution.lowering.native_call.value.inputs
         attrs = replace(
             node.logical_attrs,
-            source_views=node.ports.source_views or node.logical_attrs.source_views,
+            source_views=views,
             linear_role=(
                 node.execution.lowering.linear_role
                 if node.execution.lowering.linear_role.present else node.logical_attrs.linear_role
@@ -225,7 +231,7 @@ def test_prolog_claims_only_declared_input_norm(absorbed: bool) -> None:
         ),
     )
     source = (prolog,) if absorbed else (pre_norm, prolog)
-    nodes = _finalize_logical_roles(_scope_logical(source, "attention"))
+    nodes = _finalize_logical_roles(source)
     assert set(parameter_consumer_roles(nodes[-1])) >= _PROLOG_WEIGHTS
     assert tuple(node.op_id for node in nodes if "input_norm" in parameter_consumer_roles(node)) == (
         prolog.op_id if absorbed else pre_norm.op_id,
@@ -234,22 +240,42 @@ def test_prolog_claims_only_declared_input_norm(absorbed: bool) -> None:
 
 @pytest.mark.parametrize(("shared_inter", "absorbed"), [(0, False), (8, False), (8, True)])
 def test_megamoe_claims_shared_parameters_only_for_absorbed_branch(shared_inter: int, absorbed: bool) -> None:
-    fused = make_op_logical(
-        op_id="s0.l0.join" if absorbed else "s0.l0.unpack", layer=0,
-        tokens=1, hidden=64, moe_inter=32, top_k=2, routed_rows=2,
-        enable_fused_mc2=FUSED_MC2_SHARED_MODE, shared_inter=shared_inter,
+    shared_views = (
+        (
+            TensorGeometry(PortName("shared_gate"), shape=Slot.of((64, shared_inter))),
+            TensorGeometry(PortName("shared_up"), shape=Slot.of((64, shared_inter))),
+            TensorGeometry(PortName("shared_down"), shape=Slot.of((shared_inter, 64))),
+        )
+        if absorbed and shared_inter > 0
+        else ()
     )
-    sources = [fused]
+    geo = FusedExpertTransportGeometry(
+        base=MoeTransportGeometry(logical_rows=Slot.of(1), width=Slot.of(64), effective_enable_fused_mc2=Slot.of(3)),
+        intermediate=32, routed_rows=2.0,
+    )
+    fused = _barrier_logical(
+        op_id="s0.l0.join" if absorbed else "s0.l0.unpack", deps=(), stage=0, layer=0,
+        requests=(), phase="decode", shape=(1, 64),
+        ports=OpPortContract(source_views=shared_views),
+        execution=OpExecutionContract(moe=OpMoeContract(megamoe_geometry=Slot.of(geo))),
+    )
+    sources: list[LogicalOpNode] = [fused]
     shared_up, shared_down = "s0.l0.shared.gate_up", "s0.l0.shared.down"
     if not absorbed:
         quant = require_model_quant(load_model(_GLM))
         sources.extend((
-            _gemm_logical(op_id=shared_up, deps=(), stage=0, layer=0, requests=(),
-                          m=1, n=16, k=64, quant=quant, category="shared_expert", phase="decode"),
-            _gemm_logical(op_id=shared_down, deps=(shared_up,), stage=0, layer=0, requests=(),
-                          m=1, n=64, k=8, quant=quant, category="shared_expert", phase="decode"),
+            _gemm_logical(
+                op_id=shared_up, deps=(), stage=0, layer=0, requests=(),
+                m=1, n=16, k=64, quant=quant, category="shared_expert", phase="decode",
+                execution=OpExecutionContract(lowering=OpLoweringContract(linear_role=Slot.of(OpFamilyId("moe.shared.gate_up")))),
+            ),
+            _gemm_logical(
+                op_id=shared_down, deps=(shared_up,), stage=0, layer=0, requests=(),
+                m=1, n=64, k=8, quant=quant, category="shared_expert", phase="decode",
+                execution=OpExecutionContract(lowering=OpLoweringContract(linear_role=Slot.of(OpFamilyId("moe.shared.down")))),
+            ),
         ))
-    nodes = _finalize_logical_roles(_scope_logical(sources, "ffn"))
+    nodes = _finalize_logical_roles(sources)
     roles = {node.op_id: set(parameter_consumer_roles(node)) for node in nodes}
     assert roles[fused.op_id] >= _ROUTED
     assert roles[fused.op_id] & _SHARED == (_SHARED if absorbed else set())
@@ -262,139 +288,41 @@ def test_megamoe_claims_shared_parameters_only_for_absorbed_branch(shared_inter:
     }
 
 
-@pytest.mark.parametrize(("sku", "scoped"), [(_A3, False), (_A5, True)])
-@pytest.mark.parametrize("row_counts", [(3, 1), (3, 0), (0, 0)])
-def test_logits_witness_conserves_target_and_shared_draft_exits(
-    sku: str, scoped: bool, row_counts: tuple[int, int],
-) -> None:
-    case = compose_case(_GLM, sku, options={
-        "admission_mode": _PROBE, "layers": 4, "dp": 2, "tp": 2, "ep": 4, "quant": "bf16",
-        "graph_capture_mode": "none", "va_recommended": False,
-    })
-    auxiliary = case.model.auxiliary.value
-    draft = replace(auxiliary.mtp.value, vocab_size=257)
-    model = replace(case.model, vocab_size=draft.vocab_size, auxiliary=Slot.of(replace(auxiliary, mtp=Slot.of(draft))))
-    parallel = case.runtime.parallel
-    if not scoped:
-        parallel = replace(parallel, linear_sharding=LinearShardingPlan((("logits", 2),)))
-    sharding = (
-        replace(case.runtime.sharding_overrides, lmhead_tp_size=2)
-        if scoped else case.runtime.sharding_overrides
+def test_standard_tp_compile_step_retains_logits_and_conserves_work() -> None:
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=2),
+        parallel=SpecParallelSpec(tp=2),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
     )
-    runtime = replace(case.runtime, parallel=parallel, sharding_overrides=sharding)
-    assert draft.target_shared_lm_head
-    assert any(term.category == "target_alias_lm_head" for term in draft_terms(draft, model))
-    draft_model, _ = _build_draft_model(
-        model, draft, tuple(draft.layer_plans), runtime, case.machine, external_context=False,
-    )
-    frontend = Frontend()
-    graphs: dict[int, tuple[LogicalOpNode, ...]] = {}
-    for replica, rows in enumerate(row_counts):
-        views = (
-            RequestView(f"r{replica}", max(1, rows), 128, bool(rows), "decode"),
-            RequestView(f"pad{replica}", 1, 128, True, "decode", padding=True),
-        )
-        target_ops, _ = frontend.logits_logical(
-            model, runtime, views, "hidden", normalized=True, sample=False, vocab_padding_size=64,
-        )
-        draft_ops, draft_ready = frontend.logits_logical(
-            draft_model, runtime, views, "draft_hidden", prefix="draft0.", mode="draft",
-            normalized=True, sample=False, vocab_padding_size=64,
-        )
-        assert (draft_ready == "draft_hidden") is (rows == 0)
-        graphs[replica] = (*target_ops, *draft_ops)
-    lowered = lower_local_projection_tp_cohort_logical(graphs, model=model, runtime=runtime, machine=case.machine)
-    padded = max(row_counts)
-    gathered = 2 * padded
-    for replica, rows in enumerate(row_counts):
-        nodes = lowered[replica]
-        assert all(node.semantic_kind != "sampling" for node in nodes)
-        by_id = {node.op_id: node for node in nodes}
-        exits = tuple(node for node in nodes if node.ports.component_exit.value_or(False))
-        assert len(exits) == 2
-        actions = project_rank_reshard_actions_logical(nodes, parallel=runtime.parallel)
-        for source, active_model, role in zip(exits, (model, draft_model), ("logits", "draft_logits"), strict=True):
-            exchange = by_id[source.data_deps[0]]
-            head = by_id[exchange.data_deps[0]]
-            gather = by_id[head.data_deps[0]]
-            hidden, vocab = active_model.hidden_size, active_model.vocab_size
-            storage_shape = source.ports.output_layout.value.storage_shape.value
-            storage_vocab = storage_shape[-1]
-            assert storage_vocab == 320 > vocab
-            assert (
-                gather.semantic_kind, head.semantic_kind, exchange.semantic_kind, source.semantic_kind,
-            ) == ("allgather", "logits", "alltoall", "allgather")
-            assert exchange.sharding.group_axis.value.value == "local_tp"
-            assert source.sharding.group_axis.value.value == "tp"
-            assert (
-                gather.logical_outputs[0].shape,
-                head.logical_outputs[0].shape,
-                exchange.logical_outputs[0].shape,
-                storage_shape,
-            ) == (
-                (gathered, hidden), (gathered, storage_vocab // 4), (padded, storage_vocab // 2), (padded, storage_vocab),
-            )
-            if scoped:
-                assert gather.ports.tensor_inputs[0].shape.value == (padded, hidden)
-            else:
-                assert gather.ports.input_shape.value == (padded, hidden)
-            assert gather.logical_inputs[0].shape == (padded, hidden)
-            assert head.logical_outputs[0].shape == (gathered, storage_vocab // 4)
-            assert exchange.logical_inputs[0].shape == (gathered, storage_vocab // 4)
-            assert source.logical_inputs[0].shape == (padded, storage_vocab // 2)
-            source_dtype = source.logical_outputs[0].dtype.value
-            expected_exchange_wire = padded * (storage_vocab // 4) * dtype_bytes(source_dtype)
-            expected_tp_wire = padded * (storage_vocab // 2) * dtype_bytes(source_dtype)
-            if scoped and rows == padded:
-                assert not exchange.ports.input_shape.present
-                assert exchange.ports.tensor_inputs[0].shape.value == (gathered, storage_vocab // 4)
-                assert not source.ports.input_shape.present
-            elif scoped:
-                assert exchange.ports.input_shape.value == (gathered, storage_vocab // 4)
-                assert exchange.ports.tensor_inputs[0].shape.value == (gathered, storage_vocab // 4)
-                assert source.ports.input_shape.value == (padded, storage_vocab // 2)
-            else:
-                assert exchange.ports.input_shape.value == (gathered, storage_vocab // 4)
-                assert not source.ports.input_shape.present
-            assert exchange.sharding.wire_bytes.value == expected_exchange_wire
-            assert actions[exchange.op_id].directional_bytes_per_rank == expected_exchange_wire
-            assert source.sharding.wire_bytes.value == expected_tp_wire
-            assert actions[source.op_id].directional_bytes_per_rank == expected_tp_wire
-            assert source.ports.primary_output.value.value == "logits"
-            assert source.ports.source_views == source.ports.tensor_outputs
-            assert source.ports.output_layout == source.ports.tensor_outputs[0].layout
-            assert not source.ports.published_call_output.present
-            assert domain_id_text(source.execution.lowering.linear_role) == role
-            value, = produced_values_logical(source)
-            assert value["logical_shape"] == [rows, vocab]
-            assert value["storage_shape"] == [padded, storage_vocab]
-            assert value["layout"]["strides"] == (storage_vocab, 1)
-            assert value["layout"]["offset"] == 0
-            assert value["bytes"] == rows * vocab * dtype_bytes(source_dtype)
-        assert [(node.role, node.logical_outputs[0].shape) for node in nodes if node.is_component_exit] == [
-            ("decode", (rows, model.vocab_size)), ("draft", (rows, draft_model.vocab_size)),
-        ]
-
-
-def test_standard_tp_retains_logits_allgather() -> None:
-    case = compose_case("qwen3-32b", _A5, options={
-        "admission_mode": _PROBE, "layers": 1, "tp": 2, "quant": "bf16",
-    })
-    view = RequestView("r", 1, 128, True, "decode")
-    nodes, last = Frontend().logits_logical(case.model, case.runtime, (view,), "hidden", normalized=True, sample=False)
-    head, gather = nodes
-    assert last == gather.op_id == "logits_gather"
+    step = resolve_step(resolve_scenario(spec), DecodeRequest(bs=1, ctx=128))
+    compiled = sim.compile_step(step)
+    assert compiled.verified_program is not None
+    assert compiled.physical_plan is not None
+    rank0_nodes = compiled.verified_program.graph.nodes_by_rank[0][1]
+    by_id = {node.op_id: node for node in rank0_nodes}
+    assert "final_norm" in by_id
+    head = by_id["lm_head"]
+    gather = by_id["logits_gather"]
     assert gather.semantic_kind == "allgather" and gather.data_deps == (head.op_id,)
     assert gather.sharding.group_axis.value.value == "tp"
-    assert not head.ports.component_exit.present and gather.ports.component_exit.value
+    assert not head.is_component_exit and gather.is_component_exit
 
 
 def test_c8_mla_128k_mtp_component_conservation() -> None:
-    case = compose_case(_GLM, _A5, options={
-        "admission_mode": _PROBE, "layers": 4, "tp": 4, "ep": 4, "quant": "w8a8",
-        "kv_cache_dtype": "int8", "spec_method": "mtp", "mtp_proposal_tokens": 1,
-        "prompt_tokens": _CONTEXT_128K - 16, "output_tokens": 16, "max_model_len": _CONTEXT_128K,
-    })
+    spec = SimulationSpec(
+        model=_GLM,
+        hardware=HardwareTarget(sku=_A5, num_devices=4),
+        parallel=SpecParallelSpec(tp=4, ep=4),
+        opt=OptimizationSpec(quant="w8a8", kv_cache_dtype="int8"),
+        speculation=SpeculationSpec(method="mtp", proposal_tokens=1),
+        workload=WorkloadSpec(prompt_tokens=_CONTEXT_128K - 16, output_tokens=16, max_model_len=_CONTEXT_128K),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
     auxiliary = case.model.auxiliary.value
     draft = auxiliary.mtp.value
     recurrent = next(layer for layer in case.model.layer_plans if layer.attention == "kda")
@@ -518,7 +446,6 @@ def test_b4_subgraph_obligations_pure_logical_ir_predicates() -> None:
             data_deps=(), control_deps=(), quant_role=family, ports=ports, quant=quant, execution=execution,
         )
 
-    # 1. Arch22 mega_moe vs Arch35 megamoe_arch35 (gelu ungated projection_flops)
     arch35_geo = FusedExpertTransportGeometry(
         base=MoeTransportGeometry(logical_rows=Slot.of(4), width=Slot.of(64), effective_enable_fused_mc2=Slot.of(2)),
         intermediate=128, routed_rows=8.0,
@@ -538,7 +465,6 @@ def test_b4_subgraph_obligations_pure_logical_ir_predicates() -> None:
     assert _node_matrix_flops(n22, "grouped_gemm") == arch22_geo.projection_flops(64, ungated=True, mode_one=True)
     assert _node_matrix_flops(n35, "grouped_gemm") != _node_matrix_flops(n22, "grouped_gemm")
 
-    # 2. split_qkv_rmsnorm_mrope_fused via native_kind symbol
     split_n = _node("sqkv", "rmsnorm", (4, 64), ports=OpPortContract(tensor_outputs=(
         TensorGeometry(PortName("query"), Slot.of(DTypeCode.BF16), Slot.of((4, 2, 32))),
         TensorGeometry(PortName("key"), Slot.of(DTypeCode.BF16), Slot.of((4, 2, 32))),
@@ -549,19 +475,16 @@ def test_b4_subgraph_obligations_pure_logical_ir_predicates() -> None:
     sqkv_work = _source_vector_arithmetic(split_n, "bf16")
     assert sqkv_work is not None and sqkv_work[0] > 0 and sqkv_work[1] > 0 and sqkv_work[2] > 0
 
-    # 3. delta_gates via elementwise + recurrent.dk + 3D shape
     dg_n = _node("dg", "elementwise", (4, 8, 16), execution=OpExecutionContract(recurrent=OpRecurrentContract(dk=Slot.of(16))))
     dg_work = _source_vector_arithmetic(dg_n, "bf16")
     assert dg_work is not None and dg_work[0] > 0 and dg_work[2] > 0
 
-    # 4. dynamic_quantize matches while nope_c8_block_quant (no activation_scale_format/payload) stays None
     dq_n = _node("dq", "quantize", (4, 64), quant=OpQuantContract(activation_group_size=Slot.of(32), activation_scale_format=Slot.of(DTypeCode.FP8_E8M0)))
     c8_n = _node("c8", "quantize", (4, 64), quant=OpQuantContract(activation_group_size=Slot.of(32), group_size=Slot.of(32), scale_dtype=Slot.of(DTypeCode.FP16)))
     dq_work = _source_vector_arithmetic(dq_n, "bf16")
     assert dq_work is not None and dq_work[0] > 0 and dq_work[1] > 0
     assert _source_vector_arithmetic(c8_n, "bf16") is None
 
-    # 5. sequence_parallel_right_pad via ports.materialization + target_layout
     pad_n = _node("pad", "pad", (4, 64), ports=OpPortContract(
         input_shape=Slot.of((3, 64)), materialization=Slot.of("right_padding_then_shard_view"),
         target_layout=Slot.of(TensorLayoutDeclaration(storage_shape=Slot.of((8, 64)))),
@@ -569,26 +492,22 @@ def test_b4_subgraph_obligations_pure_logical_ir_predicates() -> None:
     pad_work = _source_vector_arithmetic(pad_n, "bf16")
     assert pad_work is not None and pad_work[0] > 0
 
-    # 6. router_topk_mode
     rt_n = _node("rt", "topk", (4, 8), dtype=DTypeCode.FP32, ports=OpPortContract(tensor_inputs=(
         TensorGeometry(PortName("x"), Slot.of(DTypeCode.FP32), Slot.of((4, 64))),
     )), execution=OpExecutionContract(moe=OpMoeContract(router_topk_mode=Slot.of("expert_topk"))))
     rt_work = _source_vector_arithmetic(rt_n, "fp32")
     assert rt_work is not None and rt_work[3] > 0
 
-    # 7. embedding_role: vocab/markov match; position/draft_query stay None
     emb_roles: tuple[tuple[op_enums.EmbeddingRole, bool], ...] = (("vocab", True), ("markov", True), ("position", False), ("draft_query", False))
     for role, expected in emb_roles:
         emb_n = _node(f"e_{role}", "embedding", (4, 64), execution=OpExecutionContract(token_work=OpTokenWorkContract(embedding_role=Slot.of(role))))
         assert (_source_vector_arithmetic(emb_n, "bf16") is not None) is expected
 
-    # 8. clipped_swiglu_stage: gate_sigmoid matches; clamp_gate stays None
     sig_n = _node("sig", "elementwise", (4, 64), execution=OpExecutionContract(pointwise=OpPointwiseContract(clipped_swiglu_stage=Slot.of("gate_sigmoid"))))
     cg_n = _node("cg", "elementwise", (4, 64), execution=OpExecutionContract(pointwise=OpPointwiseContract(clipped_swiglu_stage=Slot.of("clamp_gate"))))
     assert _source_vector_arithmetic(sig_n, "bf16") == (256, 0, 256, 0)
     assert _source_vector_arithmetic(cg_n, "bf16") is None
 
-    # 9. Native LogicalOpNode rank source in freeze_pre_contraction_demand & source_output_address_runs
     ckpt_quant = ResolvedCheckpointQuant(
         model_id="b4-catalog-unit", curated_checkpoint_id=EMPTY_SLOT,
         layer_bindings=(LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default"),),

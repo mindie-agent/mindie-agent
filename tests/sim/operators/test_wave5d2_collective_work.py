@@ -14,6 +14,8 @@ from dataclasses import replace
 from math import ceil
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import build_typed_replay, leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -23,8 +25,6 @@ from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, StreamWaitHa
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, VectorNormKernelSpec
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.collectives import CollectiveLeaf
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.sim.operators.test_collectives_mc2_and_attention_roofline import (
     _check_single_kernel_step,

@@ -53,7 +53,6 @@ from mindie_agent.sim.catalog.context_parallel import (
     validate_dcp_codomain,
 )
 from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
-from mindie_agent.sim.compose import register_auto_deployment_solver
 from mindie_agent.sim.hardware_derivation import EfficiencyCurve
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import FirstTokenCommitBoundary
@@ -68,8 +67,6 @@ from mindie_agent.sim.prediction.runtime.engine import (
     ACTIVE_DEADLINE_MONO,
     check_active_deadline,
 )
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import (
     ModelingError,
     SimulationDeadlineExceeded,
@@ -85,7 +82,6 @@ from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonTree,
     PlainJsonValue,
-    normalize_json_object,
     plain_json_object,
     plain_json_value,
     project_json,
@@ -95,7 +91,9 @@ from mindie_agent.sim.schema.memory import ResidentMemoryReceipt
 from mindie_agent.sim.schema.model import ModelSpec, RequestSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.report import SlaDimensionReceipt, SlaVerdict, TailStatus
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.schema.scenario_contracts import (
     DeploymentMode,
     DeploymentOutcome,
     PoolSpec,
@@ -103,7 +101,7 @@ from mindie_agent.sim.schema.scenario import (
     missing_scenario_error,
     validate_deployment_mode,
 )
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import Phase, Scope, StepRequest
 from mindie_agent.sim.schema.workload import (
     IterationPlan,
@@ -111,7 +109,7 @@ from mindie_agent.sim.schema.workload import (
     _prefill_step_token_budget,
     resolve_prefix_split,
 )
-from mindie_agent.sim.sweep.engine import c11_backend_active
+from mindie_agent.sim.sweep.engine import _software_json, c11_backend_active
 from mindie_agent.sim.sweep.mapreduce import (
     BoundedMapPool,
     resolve_granted_workers,
@@ -879,8 +877,111 @@ def _prepare_pd_replay(
     return replace(task, prefill=p, decode=d, bindings=tuple(resolved), placement=placement, b_vram=b_vram)
 
 
+def _evaluate_case_step_via_frontend(case: CaseSpec, step: StepRequest) -> EvaluatedOriginReceipt:
+    """Compile and evaluate a ``(CaseSpec, StepRequest)`` via clean-sheet ``sim.resolve`` + ``sim.frontend``."""
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.spec import (
+        UNSET,
+        DecodeRequest,
+        DenoiseRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        PrefillRequest,
+        RuntimeEnv,
+        SimulationSpec,
+        StepWorkloadRequest,
+        WorkloadSpec,
+    )
+    from mindie_agent.sim.spec.types import AdmissionTier, GraphCaptureMode
+
+    par = case.runtime.parallel
+    dcp = par.dcp if par.dcp > 1 else par.cp
+    sku = case.machine.sku or case.machine.name
+    num_devices = max(1, len(case.machine.dies))
+    quant_val = case.model.quant.value.name if case.model.quant.present and case.model.quant.value.name else UNSET
+    kv_dt = case.model.quant.value.kv_dtype if case.model.quant.present and case.model.quant.value.kv_dtype else UNSET
+    raw_cap = case.runtime.graph_capture_mode
+    cap_mode: GraphCaptureMode | None = (
+        "eager" if case.runtime.stack_context.raw_eager or raw_cap == "none"
+        else "piecewise" if raw_cap == "piecewise"
+        else "full_and_piecewise" if raw_cap == "full_and_piecewise"
+        else "full" if raw_cap == "full"
+        else None
+    )
+    from mindie_agent.sim.catalog.loading import load_model as _load_catalog_model
+
+    cat_model = _load_catalog_model(case.model.name)
+    layers_override = case.model.layers if case.model.layers != cat_model.layers else UNSET
+    experts_override = (
+        case.model.num_experts
+        if case.model.num_experts > 0 and case.model.num_experts != cat_model.num_experts else UNSET
+    )
+    topk_override = (
+        case.model.top_k
+        if case.model.top_k > 0 and case.model.top_k != cat_model.top_k else UNSET
+    )
+    has_expert_override = any(v is not UNSET for v in (layers_override, experts_override, topk_override))
+    is_cert = (
+        not has_expert_override
+        and step.admission_mode is SimulationAdmissionMode.CERTIFIED_SHIPPING
+        and case.runtime.admission.stage_e_admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING.value
+    )
+    tier: AdmissionTier = "certified_shipping" if is_cert else "structural_probe"
+    seqs = (
+        len(step.requests) if step.requests
+        else (step.sequences if isinstance(step.sequences, int) else sum(step.sequences))
+    )
+    bs = max(1, seqs)
+    req_tokens = max((v.q_len for v in step.requests), default=step.tokens)
+    req_ctx = max((v.context for v in step.requests), default=step.context)
+    prompt_len = max(1, req_tokens if step.phase == "prefill" else req_ctx)
+    spec = SimulationSpec(
+        model=case.model.name,
+        hardware=HardwareTarget(sku=sku, num_devices=num_devices),
+        parallel=ParallelSpec(
+            tp=par.tp, dp=par.dp, ep=par.ep, pp=par.pp, pcp=par.pcp, dcp=dcp,
+            sp=True if "sequence_parallel" in case.runtime.kernels else UNSET,
+            pp_layer_partition=case.runtime.pp_layer_partition.value if case.runtime.pp_layer_partition.present else UNSET,
+        ),
+        env=RuntimeEnv(stack=case.runtime.stack_impl if case.runtime.stack_impl else UNSET),
+        opt=OptimizationSpec(
+            quant=quant_val,
+            kv_cache_dtype=kv_dt,
+            graph_capture=cap_mode if cap_mode is not None else UNSET,
+            multistream_shared_expert=case.runtime.multistream_overlap_shared_expert,
+        ),
+        workload=WorkloadSpec(
+            prompt_tokens=prompt_len,
+            concurrency=bs,
+            max_num_seqs=max(bs, case.runtime.max_num_seqs),
+            max_num_batched_tokens=max(prompt_len * bs, case.runtime.max_num_batched_tokens),
+            max_model_len=max(prompt_len + req_tokens + 64, case.runtime.max_model_len),
+        ),
+        expert=ExpertOverrides(
+            layers=layers_override,
+            n_routed_experts=experts_override,
+            num_experts_per_tok=topk_override,
+        ),
+        admission_tier=tier,
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=is_cert)
+    workload_req: StepWorkloadRequest
+    if step.phase == "prefill":
+        workload_req = PrefillRequest(bs=bs, prompt_len=max(1, req_tokens), prefix_len=max(0, req_ctx))
+    elif step.phase == "denoise_step":
+        workload_req = DenoiseRequest(bs=bs, latent_tokens=max(1, req_tokens))
+    else:
+        workload_req = DecodeRequest(bs=bs, ctx=max(1, req_ctx))
+    resolved = resolve_step(scenario, workload_req)
+    compiled = admit_and_compile_step(resolved, evaluate=True)
+    return compiled.evaluated_origin.value
+
+
 def _evaluate_isolated_prefill(case: CaseSpec, view: RequestView) -> EvaluatedOriginReceipt:
-    return CanonicalOriginSpine._evaluate_sla_step(
+    return _evaluate_case_step_via_frontend(
         case, StepRequest(
             "prefill", view.q_len, view.context, scope="model",
             requests=(view,), draft_prepare=view.draft_prepare, admission_mode=_deployment_admission_mode(case),
@@ -1062,7 +1163,21 @@ def _isolated_decode_evaluator(
     resident state. Commit and release advance that state before the next step.
     """
     def admit(case: CaseSpec, plans: Mapping[int, IterationPlan]) -> None:
-        CanonicalOriginSpine(case).admit_serving_iteration(plans, _deployment_admission_mode(case))
+        views = tuple(view for plan in plans.values() for view in plan.requests if not view.padding)
+        if not views:
+            return
+        phase = views[0].phase
+        req_phase: Literal["prefill", "decode"] = "prefill" if phase == "prefill" else "decode"
+        step_req = StepRequest(
+            req_phase,
+            max(1, max(v.q_len for v in views)),
+            max(0, max(v.context for v in views)),
+            sequences=len(views),
+            scope="model",
+            requests=views,
+            admission_mode=_deployment_admission_mode(case),
+        )
+        _evaluate_case_step_via_frontend(case, step_req)
 
     replay = CanonicalOriginSpine.predict_pd(
         declaration, admit_iteration=admit, trace_limit=0, event_limit=0, first_token_boundary=task.first_token_boundary,
@@ -1071,6 +1186,16 @@ def _isolated_decode_evaluator(
     )
     # Project connector rank keys to the string keys used by sweep reports.
     return {key: _wire(value) for key, value in replay.items()}
+
+
+def _case_to_pd_dict(case: CaseSpec) -> dict[str, JsonTree]:
+    return {
+        "machine": plain_json_object(case.machine.to_dict()),
+        "model": plain_json_object(case.model.to_dict()),
+        "workload": case.workload.to_dict(),
+        "runtime": _software_json(case.runtime),
+        "slo": plain_json_object(case.slo.to_dict()),
+    }
 
 
 def _run_pd_replay(task: _PDReplayTask) -> dict[str, JsonTree]:
@@ -1117,7 +1242,7 @@ def _run_pd_replay(task: _PDReplayTask) -> dict[str, JsonTree]:
         if not valid:
             return {**row, "sla_verdict": "FAIL", "infeasible_reason": reason.value}
     try:
-        p_raw, d_raw = p.to_dict(), d.to_dict()
+        p_raw, d_raw = _case_to_pd_dict(p), _case_to_pd_dict(d)
         connector = {"link": _wire(link.to_dict())}
         workload = {"requests": [request.to_dict() for request in task.requests]}
         replay = _isolated_decode_evaluator({
@@ -2230,7 +2355,7 @@ def _step_probe_cache_key(
 ) -> str:
     """Lossless SHA-256 fingerprint for one canonical baseline step evaluation."""
     payload = {
-        "case": plain_json_object(parsed.to_dict()),
+        "case": canonical_sha256(_case_to_pd_dict(parsed)),
         "phase": str(phase),
         "tokens": int(tokens),
         "context": int(context),
@@ -2247,12 +2372,14 @@ def _step_span_ms(
     parsed: CaseSpec, step: StepRequest, *, apply_target_envelope: bool = False,
     allow_unbound_formula: bool = True,
 ) -> float:
-    spine = CanonicalOriginSpine(parsed)
+    del apply_target_envelope, allow_unbound_formula
     key = _step_probe_cache_key(parsed, phase=step.phase, tokens=step.tokens,
                                 context=step.context, sequences=step.sequences, scope=step.scope, admission_mode=step.admission_mode)
     if key in _STEP_PROBE_CACHE:
         return _STEP_PROBE_CACHE[key]
-    span = spine.measure_step_span_ms(step)
+    receipt = _evaluate_case_step_via_frontend(parsed, step)
+    span_ns = receipt.summary.step_span_ns
+    span = (span_ns / 1_000_000.0) if span_ns > 0 else (receipt.summary.step_span_us / 1_000.0)
     _store_step_probe_cache(key, span)
     return span
 
@@ -2312,7 +2439,7 @@ def _vram_solve_cache_key(
 ) -> str:
     """Lossless SHA-256 fingerprint over full immutable CaseSpec + capacity query inputs."""
     payload = {
-        "case": plain_json_object(parsed.to_dict()),
+        "case": canonical_sha256(_case_to_pd_dict(parsed)),
         "base_ws": int(base_ws),
         "decode_q": int(decode_q),
         "seq_len": int(seq_len),
@@ -3578,7 +3705,7 @@ def _search_pd_deployments(
                 coverage["capability_gaps"] = coverage.get("capability_gaps", 0) + 1
             if row["feasible"]:
                 task = tasks[index]
-                entries.append((row, dict(task.prefill.to_dict()), dict(task.decode.to_dict())))
+                entries.append((row, _case_to_pd_dict(task.prefill), _case_to_pd_dict(task.decode)))
 
         budget.map(pool, _pd_replay_worker, tasks, coverage, on_result=record)
 
@@ -3952,11 +4079,204 @@ def _compose_integer(value: _ComposeOption) -> int:
     raise ModelingError("pd_expected_integer_compose_option")
 
 
+_SIM_RESOLVE_TOPOLOGY_REJECTION_CODES = frozenset({
+    "SIM_RESOLVE_HEADS_INDIVISIBLE",
+    "SIM_RESOLVE_KV_HEADS_INDIVISIBLE",
+    "SIM_RESOLVE_KV_REPLICATION_INVALID",
+    "SIM_RESOLVE_EP_INVALID",
+    "SIM_RESOLVE_PP_EXCEEDS_LAYERS",
+    "SIM_RESOLVE_DCP_INVALID",
+    "SIM_RESOLVE_PP_PARTITION_MISMATCH",
+    "SIM_RESOLVE_WORLD_SIZE_MISMATCH",
+})
+
+
+def _compose_opt_str(opts: Mapping[str, _ComposeOption], key: str) -> str | None:
+    val = opts.get(key)
+    return val if isinstance(val, str) and val else None
+
+
+def _compose_opt_int(opts: Mapping[str, _ComposeOption], key: str) -> int | None:
+    val = opts.get(key)
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _compose_opt_float(opts: Mapping[str, _ComposeOption], key: str) -> float | None:
+    val = opts.get(key)
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def _compose_opt_bool(opts: Mapping[str, _ComposeOption], key: str) -> bool | None:
+    val = opts.get(key)
+    return val if isinstance(val, bool) else None
+
+
+def _topo_dim(topo: Mapping[str, int], key: str) -> int:
+    val = topo.get(key)
+    return val if val is not None else 1
+
+
+def _resolve_solve_candidate_dict(
+    call_kw: Mapping[str, _ComposeOption],
+    topo_int: Mapping[str, int],
+    *,
+    mtp_n: int,
+    accept: float | None,
+    seqs: int,
+    role: str,
+) -> dict[str, JsonTree]:
+    """Resolve one candidate topology via clean-sheet ``sim.resolve`` into a PD wire dict."""
+    from mindie_agent.sim.resolve import resolve_scenario
+    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+    from mindie_agent.sim.spec import (
+        UNSET,
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        RuntimeEnv,
+        SimulationSpec,
+        SpeculationSpec,
+        WorkloadSpec,
+    )
+    from mindie_agent.sim.spec import ParallelSpec as SpecParallelSpec
+    from mindie_agent.sim.spec.override_codec import GRAPH_MODE_ALIASES
+    from mindie_agent.sim.spec.overrides import Maybe
+    from mindie_agent.sim.spec.types import (
+        AdmissionTier,
+        FeatureTrackKind,
+        GraphCaptureMode,
+        WorkloadRole,
+    )
+
+    role_map: dict[str, WorkloadRole] = {
+        "colocated": "colocated", "unified": "unified", "prefill": "prefill", "decode": "decode",
+        "pd_prefill": "pd_prefill", "pd_decode": "pd_decode", "pd_disaggregated": "pd_disaggregated",
+        "diffusion": "diffusion",
+    }
+    track_map: dict[str, FeatureTrackKind] = {
+        "eager": "eager", "shipping": "shipping", "proposed": "proposed", "target": "target",
+    }
+    raw_model, raw_hw = call_kw.get("model"), call_kw.get("hardware")
+    model_name = (
+        raw_model if isinstance(raw_model, str)
+        else str(raw_model.get("name") or "") if isinstance(raw_model, Mapping)
+        else str(raw_model or "")
+    )
+    hw_sku = (
+        raw_hw if isinstance(raw_hw, str)
+        else str(raw_hw.get("sku") or raw_hw.get("name") or "a3") if isinstance(raw_hw, Mapping)
+        else "a3"
+    )
+    tp, dp = _topo_dim(topo_int, "tp"), _topo_dim(topo_int, "dp")
+    ep, pp, pcp = _topo_dim(topo_int, "ep"), _topo_dim(topo_int, "pp"), _topo_dim(topo_int, "pcp")
+    dcp_raw = topo_int.get("dcp")
+    dcp = dcp_raw if dcp_raw is not None else _topo_dim(topo_int, "cp")
+    world_size = max(1, tp * dp * pp * pcp)
+    cap_raw = call_kw.get("graph_capture_mode")
+    cap_mode: Maybe[GraphCaptureMode] = (
+        "eager" if call_kw.get("raw_eager") is True
+        else GRAPH_MODE_ALIASES[cap_raw] if isinstance(cap_raw, str) and cap_raw in GRAPH_MODE_ALIASES
+        else "eager" if call_kw.get("va_recommended") is False
+        else UNSET
+    )
+    track_raw = call_kw.get("feature_track")
+    track_val: Maybe[FeatureTrackKind] = (
+        track_map[track_raw] if isinstance(track_raw, str) and track_raw in track_map else UNSET
+    )
+    raw_stack = call_kw.get("runtime_stack")
+    stack_str: Maybe[str] = (
+        raw_stack if isinstance(raw_stack, str) and raw_stack
+        else str(raw_stack.get("stack_id") or raw_stack.get("id") or "")
+        if isinstance(raw_stack, Mapping) and (raw_stack.get("stack_id") or raw_stack.get("id"))
+        else UNSET
+    )
+    raw_quant = call_kw.get("quant")
+    quant_str: Maybe[str] = (
+        raw_quant if isinstance(raw_quant, str) and raw_quant
+        else str(raw_quant["name"]) if isinstance(raw_quant, Mapping) and raw_quant.get("name")
+        else UNSET
+    )
+    layers_opt = _compose_opt_int(call_kw, "layers")
+    expert_spec = ExpertOverrides(layers=layers_opt if layers_opt is not None else UNSET)
+    is_cert = (
+        call_kw.get("admission_mode") == SimulationAdmissionMode.CERTIFIED_SHIPPING.value
+        and not expert_spec.has_structural_mutation
+    )
+    tier: AdmissionTier = "certified_shipping" if is_cert else "structural_probe"
+    mapped_role = role_map.get(role)
+    wl_role: Maybe[WorkloadRole] = mapped_role if mapped_role is not None else UNSET
+    rpn_opt = _compose_opt_int(call_kw, "ranks_per_node")
+    topo_preset = _compose_opt_str(call_kw, "topology_preset")
+    sp_opt = _compose_opt_bool(call_kw, "sp")
+    sh_dp_opt = _compose_opt_bool(call_kw, "enable_shared_expert_dp")
+    kv_dt = _compose_opt_str(call_kw, "kv_cache_dtype")
+    idx_dt = _compose_opt_str(call_kw, "indexer_kv_dtype")
+    mso_opt = _compose_opt_bool(call_kw, "multistream_overlap_shared_expert")
+    engram_opt = _compose_opt_bool(call_kw, "engram_cpu_offload")
+    prompt_opt = _compose_opt_int(call_kw, "prompt_tokens")
+    output_opt = _compose_opt_int(call_kw, "output_tokens")
+    prefix_opt = _compose_opt_int(call_kw, "prefix_tokens")
+    batched_opt = _compose_opt_int(call_kw, "max_num_batched_tokens")
+    ttft_opt = _compose_opt_float(call_kw, "ttft_slo_ms")
+    tpot_opt = _compose_opt_float(call_kw, "tpot_slo_ms")
+    sim_spec = SimulationSpec(
+        model=model_name,
+        hardware=HardwareTarget(
+            sku=hw_sku, num_devices=world_size,
+            ranks_per_node=rpn_opt if rpn_opt is not None else UNSET,
+            topology_preset=topo_preset if topo_preset is not None else UNSET,
+        ),
+        parallel=SpecParallelSpec(
+            tp=tp, dp=dp, ep=ep, pp=pp, pcp=pcp, dcp=dcp,
+            sp=sp_opt if sp_opt is not None else UNSET,
+            shared_expert_dp=sh_dp_opt if sh_dp_opt is not None else UNSET,
+        ),
+        env=RuntimeEnv(stack=stack_str),
+        opt=OptimizationSpec(
+            quant=quant_str,
+            kv_cache_dtype=kv_dt if kv_dt is not None else UNSET,
+            indexer_kv_dtype=idx_dt if idx_dt is not None else UNSET,
+            graph_capture=cap_mode,
+            multistream_shared_expert=mso_opt if mso_opt is not None else UNSET,
+            engram_cpu_offload=engram_opt if engram_opt is not None else UNSET,
+            feature_track=track_val,
+        ),
+        speculation=SpeculationSpec(
+            method="mtp" if int(mtp_n) > 0 else UNSET,
+            proposal_tokens=int(mtp_n) if int(mtp_n) > 0 else UNSET,
+            acceptance_length=accept if (int(mtp_n) > 0 and accept is not None) else UNSET,
+        ),
+        workload=WorkloadSpec(
+            prompt_tokens=prompt_opt if prompt_opt is not None else UNSET,
+            output_tokens=output_opt if output_opt is not None else UNSET,
+            prefix_tokens=prefix_opt if prefix_opt is not None else UNSET,
+            max_num_seqs=seqs,
+            max_num_batched_tokens=batched_opt if batched_opt is not None else UNSET,
+            role=wl_role,
+            ttft_slo_ms=ttft_opt if ttft_opt is not None else UNSET,
+            tpot_slo_ms=tpot_opt if tpot_opt is not None else UNSET,
+        ),
+        expert=expert_spec,
+        admission_tier=tier,
+    )
+    scenario = resolve_scenario(sim_spec, enforce_production_admission=is_cert)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    composed = _case_to_pd_dict(case)
+    if ttft_opt is not None or tpot_opt is not None:
+        slo_raw = composed.get("slo")
+        slo_map: dict[str, JsonTree] = dict(slo_raw) if isinstance(slo_raw, Mapping) else {}
+        if ttft_opt is not None:
+            slo_map["ttft_ms"] = ttft_opt
+        if tpot_opt is not None:
+            slo_map["tpot_ms"] = tpot_opt
+        composed["slo"] = slo_map
+    return composed
+
+
 def _make_solve_compose_fn(spec: _ComposeSpec) -> _Composer:
-    from mindie_agent.sim.compose import compose_case
+    from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 
     base_kw = {k: v for k, v in spec.options.items() if k != "role"}
-    compose: partial[dict[str, JsonTree]] = partial(compose_case)
     composed_cases: OrderedDict[str, dict[str, JsonTree]] = OrderedDict()
 
     def compose_for(
@@ -4005,34 +4325,32 @@ def _make_solve_compose_fn(spec: _ComposeSpec) -> _Composer:
         cache_key: str | None = None
         if (isinstance(call_kw.get("model"), (str, Mapping))
                 and isinstance(call_kw.get("hardware"), (str, Mapping))):
-            try:
-                cache_key = json.dumps(
-                    (call_kw, role, topo_int, mtp_n, accept),
-                    sort_keys=True, separators=(",", ":"), default=repr,
-                )
-            except (TypeError, ValueError):
-                cache_key = None
+            cache_key = json.dumps(
+                (call_kw, role, topo_int, mtp_n, accept),
+                sort_keys=True, separators=(",", ":"), default=repr,
+            )
         if cache_key is not None and cache_key in composed_cases:
             composed_cases.move_to_end(cache_key)
             return composed_cases[cache_key].copy()
         try:
-            composed = compose(
-                **call_kw, role=role, **topo_int,
-                mtp_proposal_tokens=mtp_n, mtp_acceptance_length=accept,
+            composed = _resolve_solve_candidate_dict(
+                call_kw, topo_int, mtp_n=mtp_n, accept=accept, seqs=seqs, role=role,
             )
             if cache_key is not None:
-                # Candidates share model and checkpoint data and replace runtime fields copy-on-write.
                 composed_cases[cache_key] = composed.copy()
                 while len(composed_cases) > _SOLVE_COMPOSE_CACHE_MAX:
                     composed_cases.popitem(last=False)
             return composed
         except UnsupportedDcpError as exc:
-            # A structurally legal width may be unavailable on this serving stack.
             if role in spec.pinned_dcp_roles:
                 raise
             return _RejectedTopology(str(exc))
         except UnmodeledCapabilityError:
             raise
+        except SimDiagnosticError as exc:
+            if exc.code not in _SIM_RESOLVE_TOPOLOGY_REJECTION_CODES:
+                raise
+            return _RejectedTopology(exc.code)
         except ModelingError as exc:
             if str(exc).partition(":")[0] not in _CANDIDATE_TOPOLOGY_REJECTION_CODES:
                 raise
@@ -4153,23 +4471,34 @@ def solve_optimal_deployment(
         "pinned_decode_parallel",
     )
 
-    from mindie_agent.sim.compose.bindings import _arch_key
-    from mindie_agent.sim.compose.inputs import _resolve_hardware, _resolve_model_spec
-    from mindie_agent.sim.compose.runtime import va_recommended_config
+    from mindie_agent.sim.backends import ascend_profiles, resolve_ascend_sku
+    from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS
+    from mindie_agent.sim.catalog.loading import load_model as _load_catalog_model
 
-    sku, _, _ = _resolve_hardware(normalize_json_object(hardware) if isinstance(hardware, Mapping) else hardware)
-    hw_family = _arch_key(sku)
-    model_spec = _resolve_model_spec(normalize_json_object(model) if isinstance(model, Mapping) else model, hw_family=hw_family)
+    hw_input = (
+        str(hardware.get("sku") or hardware.get("name") or "a3")
+        if isinstance(hardware, Mapping)
+        else str(hardware)
+    )
+    sku, _ = resolve_ascend_sku(hw_input)
+    profiles = ascend_profiles()
+    profile = profiles.get(sku)
+    if profile is None and sku in DERIVED_ASCEND_SKUS:
+        profile = profiles.get(DERIVED_ASCEND_SKUS[sku]["base"])
+    arch_raw = profile.get("architecture") if profile is not None else None
+    hw_family = (arch_raw if isinstance(arch_raw, str) and arch_raw else "A3").lower()
+    model_key = (
+        str(model.get("name") or "") if isinstance(model, Mapping) else str(model)
+    )
+    model_spec = _load_catalog_model(model_key)
     model_id = str(model) if isinstance(model, str) else str(model_spec.name)
-    va_prof = va_recommended_config(model_spec, sku)
-    rec_topo = _record_or_empty(va_prof.get("recommended_topology"))
+    rec_topo: Mapping[str, JsonTree] | None = None
     is_moe = any(plan.ffn == "moe" for plan in model_spec.layer_plans)
     eff_layers = int(layers) if layers is not None else int(model_spec.layers)
-    prof_mtp = _integer(va_prof.get("mtp_proposal_tokens"))
     mtp_grid: tuple[int, ...] = (
         (0,) if (raw_eager or mtp_proposal_tokens == 0)
         else (int(mtp_proposal_tokens),) if mtp_proposal_tokens is not None
-        else ((0, prof_mtp) if prof_mtp > 0 else (0,))
+        else (0,)
     )
     common_kw: dict[str, _ComposeOption] = dict(
         model=model, hardware=hardware, prompt_tokens=prompt, output_tokens=output,
@@ -4305,7 +4634,7 @@ def _dispatch_auto_deployment_solver(**kwargs: _AutoValue) -> dict[str, JsonTree
     return dict(solve(**kwargs))
 
 
-register_auto_deployment_solver(_dispatch_auto_deployment_solver)
+# Clean-slate: auto-deployment registration is owned by sim/resolve.
 
 
 __all__ = [

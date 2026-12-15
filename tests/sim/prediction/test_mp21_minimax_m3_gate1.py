@@ -15,15 +15,14 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.sim.prediction.runtime.host_submission import is_zero_kernel_view
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.model_types import category_overrides_from_mapping
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 _A3 = "Ascend910_9382"
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -34,24 +33,21 @@ pytestmark = pytest.mark.tier0
 
 @pytest.mark.parametrize("model", ("minimax-m3", "minimax-m3.1"))
 def test_mixed_index_qk_is_packed_and_pp2_tp2_ep2_conserves_work(model: str) -> None:
-    case = compose_case(model, _A3, options={
+    case = compose_pred_case(model, _A3, options={
         "layers": 8, "pp": 2, "tp": 2, "ep": 2, "sp": False, "quant": "w8a8",
     })
     quant = replace(case.model.quant.value, category_overrides=category_overrides_from_mapping({
         "indexer": {"weight_format": "bf16", "activation_format": "bf16"},
     }))
     case = replace(case, model=replace(case.model, quant=Slot.of(quant)))
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(_DECODE)
-    compiled = spine.compile_invocation(invocation.program, invocation)
-    physical = compiled.physical_plan
+    _, _, logical_graph, physical = compile_pred_step(case, _DECODE)
     physical.validate_executable_abis()
     receipt = physical.verify_work_conservation().value
     assert receipt.checked_entries > 0
     assert receipt.enforcement_mode == "strict_fail_closed"
     assert not receipt.violations
 
-    ops = {op.op_id: op for _, rank_ops in compiled.logical_nodes for op in rank_ops}
+    ops = {op.op_id: op for _, rank_ops in logical_graph.nodes_by_rank for op in rank_ops}
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}
     for plan in case.model.layer_plans:
         prefix = f"s{plan.index // 4}.l{plan.index}"
@@ -81,12 +77,10 @@ def test_mixed_index_qk_is_packed_and_pp2_tp2_ep2_conserves_work(model: str) -> 
 
 
 def test_msa_metadata_counts_and_sequence_lengths_are_the_reads() -> None:
-    case = compose_case("minimax-m3.1", _A3, options={"layers": 1, "quant": "bf16"})
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(_DECODE)
-    compiled = spine.compile_invocation(invocation.program, invocation)
+    case = compose_pred_case("minimax-m3.1", _A3, options={"layers": 1, "quant": "bf16"})
+    _, _, logical_graph, _ = compile_pred_step(case, _DECODE)
     metadata, = (
-        op for _, rank_ops in compiled.logical_nodes for op in rank_ops
+        op for _, rank_ops in logical_graph.nodes_by_rank for op in rank_ops
         if op.semantic_kind == "attention_metadata"
     )
     counts, = (port for port in metadata.ports.tensor_inputs if port.port.value == "sparse_block_count")

@@ -41,24 +41,30 @@ from mindie_agent.sim.ir.feature_plan import MicrobatchSchedulePolicy
 from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 from ..scheduler.progress import Progress, microbatch_policy
 
 if TYPE_CHECKING:
-    from ..frontend.driver import Frontend
-    from ..frontend.iteration import LogicalIterationWork
     from ..implementation_selection import SelectionSummary
     from ..offload import StateAccess
     from ..offload.policy import OffloadPolicy
     from ..runtime.engine import Engine, Event
     from ..runtime.host_submission import ScheduledIteration
     from ..sharding.sequence_parallel import SequenceParallelPlan
+    from ..structure_types import LogicalIterationWork
     from .cohort_reuse import PreparedLogicalCohort
+
+
+@runtime_checkable
+class _IterationLowerer(Protocol):
+    def lower_iteration_logical(
+        self, plan: IterationPlan, model: ModelSpec, runtime: Software, machine: Hardware, /, **kwargs: _LoweringValue,
+    ) -> LogicalIterationWork: ...
 
 
 _StateBindingValue: TypeAlias = (
@@ -313,52 +319,9 @@ def _sequence_parallel_padding(runtime: Software) -> JsonValue | None:
 def _serving_declaration(
     case: Case, base: Software, views: Sequence[RequestView],
 ) -> tuple[Software, ModelSpec, Hardware, SelectionSummary]:
-    """Resolve this iteration's own effective implementation declaration.
-
-    Serving dispatches one scheduled iteration at a time; a decode-only default
-    must never be installed over a prefill iteration, so the selection is made
-    from this call's actual phase, views and padded bucket and handed to the
-    frontend that lowers it. The frontend then resolves every declared policy
-    against this iteration's exact geometry and reports the decisions.
-    """
-    from mindie_agent.sim.prediction.body_defaults import effective_body_declaration
-    from mindie_agent.sim.prediction.implementation_selection import (
-        combine_summaries,
-        records_summary,
-    )
-    views = tuple(views)
-    phase = next((view.phase for view in views), "decode")
-    tokens = max(1, sum(view.q_len for view in views))
-    effective, selection = effective_body_declaration(
-        case, phase, tokens=tokens, scope="body")
-    # The run-wide recipe book is a static inventory. A phase-scoped default
-    # that the inventory does not carry (a decode-only scalar caller) is not
-    # installed for this iteration; it is reported instead of silently used.
-    inventory = _kernel_fields(base.kernels, "lowerings")
-    declared = _kernel_fields(case.runtime.kernels, "lowerings")
-    allowed, dropped = {}, []
-    for selector, value in _kernel_fields(effective.runtime.kernels, "lowerings").items():
-        if selector in inventory or selector in declared:
-            allowed[selector] = value
-        else:
-            dropped.append(selector)
-    kernels = {**base.kernels, **effective.runtime.kernels, "lowerings": allowed}
-    # Per-iteration state (draft tail) lives on the scheduled runtime; the
-    # declaration only updates kernels and execution_overrides.
-    runtime = replace(
-        base,
-        kernels=kernels,
-        execution_overrides=effective.runtime.execution_overrides,
-    )
-    inventory_notes = records_summary(
-        arch_family=str(effective.machine.arch_family), phase=phase,
-        records=[
-            {"family": selector, "reason": NOT_IN_INVENTORY_REASON}
-            for selector in dropped
-        ],
-    )
-    summary = combine_summaries([selection.get("operator_selection_summary"), inventory_notes])
-    return runtime, effective.model, effective.machine, summary
+    """Return this iteration's effective runtime declaration without legacy body defaults."""
+    del views
+    return base, case.model, case.machine, {}
 
 
 def _combine_selection_records(
@@ -381,7 +344,7 @@ def _iteration_summary_logical(declaration: SelectionSummary, work: LogicalItera
 
 
 def _lower_with_binding(
-    lower: _Lower | Frontend, plan: IterationPlan, model: ModelSpec, runtime: Software, machine: Hardware,
+    lower: _Lower | _IterationLowerer, plan: IterationPlan, model: ModelSpec, runtime: Software, machine: Hardware,
     context: _LoweringContext, binding: BatchBinding, *, fast_step: bool = False,
 ) -> LogicalIterationWork:
     """Pass the microbatch binding only to a producer that declares it.
@@ -391,8 +354,7 @@ def _lower_with_binding(
     an unexpected argument.
     """
     callable_bindings = _CALLABLE_BINDING_CACHE.table()
-    from mindie_agent.sim.prediction.frontend.driver import Frontend
-    if isinstance(lower, Frontend):
+    if isinstance(lower, _IterationLowerer):
         return lower.lower_iteration_logical(
             plan, model, runtime, machine, **context,
             dispatch_binding=binding, dispatch_fast_step=fast_step)
@@ -699,11 +661,10 @@ def _complete_batch(
 @memoized_operation
 def submit_batch(
     case: Case, schedulers: Mapping[int, _Scheduler], plans: Mapping[int, _Plan],
-    execution: _Execution, lower: _Lower | Frontend, now: float, *,
+    execution: _Execution, lower: _Lower | _IterationLowerer, now: float, *,
     bindings_out: list[_BindingRecord] | None = None, selections_out: list[SelectionSummary] | None = None,
     admit_iteration: Callable[[Case, Mapping[int, IterationPlan]], None] | None = None,
 ) -> dict[int, ScheduledIteration]:
-    from mindie_agent.sim.prediction.frontend.driver import Frontend
     policy = microbatch_policy(case.runtime)
     count = min(policy.pp_microbatches,
                 max((len(plan.requests) for plan in plans.values() if plan),
@@ -717,7 +678,7 @@ def submit_batch(
             schedulers, plans, microbatch, count, bindings_out, partitions=partitions)
         if admit_iteration is not None:
             admit_iteration(case, local)
-        is_frontend = isinstance(lower, Frontend)
+        is_frontend = isinstance(lower, _IterationLowerer)
         logical_local, context = _cohort_lowering_context(case, schedulers, local, is_frontend=is_frontend)
         state_accesses: dict[int, _StateAccessRows] = {}
         fast_step = (

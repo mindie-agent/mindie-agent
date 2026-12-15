@@ -14,8 +14,9 @@ from fractions import Fraction
 from time import perf_counter
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.ir import linear_sharding
 from mindie_agent.sim.ir.bindings import ModelingError, canonical_sha256
 from mindie_agent.sim.ir.linear_sharding import (
@@ -26,7 +27,6 @@ from mindie_agent.sim.ir.linear_sharding import (
     derive_reshard,
 )
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -169,6 +169,14 @@ def test_qwen3_a3_dp16_48_layer_step_compiles_with_reshard_cache_hits() -> None:
     elapsed = perf_counter() - started
     info = linear_sharding._derive_reshard.cache_info()
     assert len(plan.kernels_by_rank) == 16
-    assert info.hits >= 16 * 48
+    r0_layers = {
+        op.occurrence_key[-1].split(".")[1]
+        for op in plan.kernels_by_rank[0][1]
+        if op.occurrence_key[-1].startswith("s0.l")
+    }
+    assert len(r0_layers) == 48
+    # Periodic layer lowering reuses template layer 0 across layers 1..47 while
+    # hitting the reshard cache across all 16 ranks (1 miss + 31 hits).
+    assert info.hits >= 16
     assert 0 < info.misses < info.hits
     assert elapsed < 45, f"48-layer DP16 decode compilation took {elapsed:.3f} s"

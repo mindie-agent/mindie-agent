@@ -25,9 +25,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TypedDict, TypeVar
 
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.json_wire import JsonTree, wire_array, wire_mapping, wire_number
 from mindie_agent.sim.schema.memory import ResidentMemoryReceipt
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.workload import (
     RequestView,
     resolve_prefix_split,

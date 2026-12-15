@@ -28,9 +28,9 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.runtime.contracts import Event
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 
 from .policy import _host_ddr_work, _OffloadExecution, _submit_offload_transfer
 

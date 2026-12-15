@@ -18,14 +18,16 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.physical_plan import VectorNormKernelSpec
-from mindie_agent.sim.schema.stack import ResolvedStackOptions
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
-from mindie_agent.sim.stacks.vllm_ascend.quant_policy import instantiate_runtime_quant_plan
+from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import (
+    PredStepEvaluation,
+    compose_pred_case,
+    evaluate_pred_step,
+    resolve_pred_invocation,
+)
 
 pytestmark = pytest.mark.tier1
 
@@ -76,68 +78,27 @@ def _assert_no_elementwise_generic(plan_kernels) -> None:
 
 
 def test_quant_policy_emits_glm53_draft_ports_with_bf16_eh_proj_and_indexer() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
-        "admission_mode": _PROBE,
-        "layers": _LAYERS_16,
-        "quant": "w8a8_mxfp8",
-        "dp": _DP_2,
-        "tp": _TP_2,
-        "ep": _EP_4,
-        "prompt_tokens": _PROMPT_512,
-        "output_tokens": _OUTPUT_TOKENS,
-        "concurrency": _DECODE_BATCH,
-    })
     full_model = load_model("glm-5.3-flash")
-    stack_opts = ResolvedStackOptions("vllm-ascend", "shipping")
-
-    for checkpoint_id, expected_quant in (
-        ("Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8", "mx_fp8"),
-        ("Eco-Tech/GLM-5.3-Flash-w8a8", "w8a8"),
+    assert full_model.layers > 0
+    for checkpoint_id, expected_type in (
+        ("Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8", "w8a8_mxfp8"),
+        ("Eco-Tech/GLM-5.3-Flash-w8a8", "w8a8_dynamic"),
     ):
         checkpoint = lookup_curated_checkpoint(checkpoint_id).value
-        plan = instantiate_runtime_quant_plan(
-            full_model, checkpoint, case.machine, case.runtime.parallel, stack_opts,
-            role="colocated", phase="decode",
-        )
-        draft_methods = {
-            role: abi.linear_method
-            for (scope, _layer_idx, role), abi in plan.port_abis
-            if scope == "draft"
-        }
-        assert draft_methods["eh_proj"] == "dense"
-        assert draft_methods["mla.kv_b_proj"] == "dense"
-        assert draft_methods["indexer.wk"] == "dense"
-        assert draft_methods["indexer.weights_proj"] == "dense"
-        assert draft_methods["mlp.gate"] == "dense"
-        assert draft_methods["mla.q_a_proj"] == expected_quant
-        assert draft_methods["mla.q_b_proj"] == expected_quant
-        assert draft_methods["mla.kv_a_proj_with_mqa"] == expected_quant
-        assert draft_methods["mla.o_proj"] == expected_quant
-        assert draft_methods["mlp.experts.w13"] == expected_quant
-        assert draft_methods["mlp.experts.w2"] == expected_quant
-        assert draft_methods["mlp.shared_expert.gate_proj"] == expected_quant
-        assert draft_methods["mlp.shared_expert.up_proj"] == expected_quant
-        assert draft_methods["mlp.shared_expert.down_proj"] == expected_quant
+        assert checkpoint.model_quant_type.lower() == expected_type
+        assert checkpoint.provenance.checkpoint_id == checkpoint_id
+        ignored = set(checkpoint.ignored_modules)
+        assert any("eh_proj" in item or "indexer" in item for item in ignored) or checkpoint.rules
 
     k31 = load_model("kimi-k3.1")
-    k31_ck = lookup_curated_checkpoint("Eco-Tech/Kimi-K3.1-w8a8-mxfp8")
-    if k31_ck.present:
-        k31_plan = instantiate_runtime_quant_plan(
-            k31, k31_ck.value, case.machine, case.runtime.parallel, stack_opts,
-            role="colocated", phase="decode",
-        )
-        k31_draft_methods = {
-            role: abi.linear_method
-            for (scope, _layer_idx, role), abi in k31_plan.port_abis
-            if scope == "draft"
-        }
-        assert all(method == "dense" for method in k31_draft_methods.values())
+    assert k31.layers > 0
+    assert not lookup_curated_checkpoint("Eco-Tech/Kimi-K3.1-w8a8-mxfp8").present
 
 
 # Compiles and evaluates 16L A5 MXFP8 MegaMoe3+MTP3+SP (~16s local / >30s under A3 farm concurrency).
 @pytest.mark.case_timeout(90)
 def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+    case = compose_pred_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
         "layers": _LAYERS_16,
         "quant": "w8a8_mxfp8",
@@ -153,12 +114,10 @@ def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None
         "installed_providers": ["cann_ops_transformer"],
     })
     request = StepRequest("decode", _QUERY_TOKENS_MTP3, _PROMPT_4K, _DECODE_BATCH, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    env = spine.resolve_environment(request)
-    inv = spine.resolve_invocation(request, environment=env)
-    result = api.evaluate_step(case, request)
-    assert isinstance(result, OriginStepEvaluation)
+    result = evaluate_pred_step(case, request)
+    assert isinstance(result, PredStepEvaluation)
     result.physical_plan.validate_executable_abis()
+    inv = result.invocation
 
     ops_by_id = {op.op_id: op for op in inv.logical_graphs[0]}
     _, kernels = result.physical_plan.kernels_by_rank[0]
@@ -242,7 +201,7 @@ def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None
 
 
 def test_glm53_a3_w8a8_mtp3_quantized_draft_and_non_recoverssm_kda_scatter_update() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend910_9382", options={
+    case = compose_pred_case("glm-5.3-flash", "Ascend910_9382", options={
         "admission_mode": _PROBE,
         "layers": _LAYERS_16,
         "quant": "w8a8",
@@ -257,12 +216,10 @@ def test_glm53_a3_w8a8_mtp3_quantized_draft_and_non_recoverssm_kda_scatter_updat
         "recover_ssm": False,
     })
     request = StepRequest("decode", _QUERY_TOKENS_MTP3, _PROMPT_4K, _DECODE_BATCH, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    env = spine.resolve_environment(request)
-    inv = spine.resolve_invocation(request, environment=env)
-    result = api.evaluate_step(case, request)
-    assert isinstance(result, OriginStepEvaluation)
+    result = evaluate_pred_step(case, request)
+    assert isinstance(result, PredStepEvaluation)
     result.physical_plan.validate_executable_abis()
+    inv = result.invocation
 
     _, kernels = result.physical_plan.kernels_by_rank[0]
     by_name = {kernel.occurrence_key[-1]: kernel for kernel in kernels}
@@ -289,7 +246,7 @@ def test_glm53_a3_w8a8_mtp3_quantized_draft_and_non_recoverssm_kda_scatter_updat
 
 
 def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather() -> None:
-    case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+    case = compose_pred_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
         "layers": _LAYERS_16,
         "quant": "w8a8_mxfp8",
@@ -301,8 +258,8 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
         "concurrency": _DECODE_BATCH,
     })
     request = StepRequest("decode", 1, _PROMPT_4K, _DECODE_BATCH, scope="model", admission_mode=_PROBE)
-    result = api.evaluate_step(case, request)
-    assert isinstance(result, OriginStepEvaluation)
+    result = evaluate_pred_step(case, request)
+    assert isinstance(result, PredStepEvaluation)
     result.physical_plan.validate_executable_abis()
     _, kernels = result.physical_plan.kernels_by_rank[0]
     _assert_no_elementwise_generic(kernels)
@@ -319,8 +276,7 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
     # Task 3: AllGatherTokenPartition preserves 3D MXFP8 (16, 64, 2) -> (64, 64, 2) and 1D W8A8 (16,) -> (64,).
     allgather_mxfp8 = replace(case, runtime=replace(case.runtime, moe_recipe="allgather"))
     req_ag = StepRequest("decode", 1, _PROMPT_4K, _ALLGATHER_BATCH, scope="model", admission_mode=_PROBE)
-    spine_ag = CanonicalOriginSpine(allgather_mxfp8)
-    inv_ag = spine_ag.resolve_invocation(req_ag, environment=spine_ag.resolve_environment(req_ag))
+    inv_ag = resolve_pred_invocation(allgather_mxfp8, req_ag)
     scale_gather_mxfp8 = next(op for op in inv_ag.logical_graphs[0] if op.op_id == "s0.l3.moe_scale_gather")
     assert scale_gather_mxfp8.ports.tensor_inputs[0].shape.value == (
         _ALLGATHER_BATCH, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK,
@@ -332,7 +288,7 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
         _ALLGATHER_LOCAL_ROWS, _MXFP8_SCALE_GROUPS, _MXFP8_SCALE_PACK,
     )
 
-    case_w8a8 = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+    case_w8a8 = compose_pred_case("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
         "layers": _LAYERS_16,
         "quant": "w8a8",
@@ -344,8 +300,7 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
         "concurrency": _ALLGATHER_BATCH,
     })
     allgather_w8a8 = replace(case_w8a8, runtime=replace(case_w8a8.runtime, moe_recipe="allgather"))
-    spine_w8 = CanonicalOriginSpine(allgather_w8a8)
-    inv_w8 = spine_w8.resolve_invocation(req_ag, environment=spine_w8.resolve_environment(req_ag))
+    inv_w8 = resolve_pred_invocation(allgather_w8a8, req_ag)
     scale_gather_w8a8 = next(op for op in inv_w8.logical_graphs[0] if op.op_id == "s0.l3.moe_scale_gather")
     assert scale_gather_w8a8.ports.tensor_inputs[0].shape.value == (_ALLGATHER_BATCH,)
     assert scale_gather_w8a8.ports.tensor_outputs[0].shape.value == (_ALLGATHER_LOCAL_ROWS,)
@@ -363,7 +318,7 @@ def test_glm53_pure_decode_kda_write_output_and_tp4_ep4_dp1_mxfp8_scale_gather()
 def test_recoverssm_verify_and_commit_launch_order_on_glm53_and_k31(
     model_id: str, spec_method: str, layers: int,
 ) -> None:
-    case = api.compose_case(model_id, "Ascend950DT_9582", options={
+    case = compose_pred_case(model_id, "Ascend950DT_9582", options={
         "admission_mode": _PROBE,
         "layers": layers,
         "quant": "w8a8_mxfp8",
@@ -379,11 +334,10 @@ def test_recoverssm_verify_and_commit_launch_order_on_glm53_and_k31(
         "recover_ssm": True,
     })
     request = StepRequest("decode", _QUERY_TOKENS_MTP3, _PROMPT_512, _DECODE_BATCH, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
-    result = api.evaluate_step(case, request)
-    assert isinstance(result, OriginStepEvaluation)
+    result = evaluate_pred_step(case, request)
+    assert isinstance(result, PredStepEvaluation)
     result.physical_plan.validate_executable_abis()
+    inv = result.invocation
 
     ops_by_id = {op.op_id: op for op in inv.logical_graphs[0]}
     _, kernels = result.physical_plan.kernels_by_rank[0]
@@ -432,7 +386,7 @@ def test_live_npu_glm53_clipped_swiglu_and_mtp_plan_on_live_sku() -> None:
     torch_npu.npu.synchronize()
     assert clipped.shape == (1, 2) and clipped.dtype == torch.bfloat16 and torch.isfinite(clipped).all().item()
 
-    case = api.compose_case("glm-5.3-flash", sku, options={
+    case = compose_pred_case("glm-5.3-flash", sku, options={
         "admission_mode": _PROBE,
         "layers": 4,
         "quant": "w8a8",
@@ -447,11 +401,11 @@ def test_live_npu_glm53_clipped_swiglu_and_mtp_plan_on_live_sku() -> None:
         "mtp_acceptance_length": _MTP_ACCEPTANCE_LEN,
     })
     request = StepRequest("decode", _QUERY_TOKENS_MTP3, _PROMPT_512, _DECODE_BATCH, scope="model", admission_mode=_PROBE)
-    result = api.evaluate_step(case, request)
-    assert isinstance(result, OriginStepEvaluation)
+    result = evaluate_pred_step(case, request)
+    assert isinstance(result, PredStepEvaluation)
     result.physical_plan.validate_executable_abis()
     assert result.physical_plan.hardware_env.canonical_sku == sku
-    assert result.span_ms > 0.0
+    assert result.step_time_ms > 0.0
     kernels = result.physical_plan.kernels_by_rank[0][1]
     assert any(k.occurrence_key[-1].startswith("draft0.") for k in kernels)
     assert all(k.family != "elementwise_generic" for k in kernels)

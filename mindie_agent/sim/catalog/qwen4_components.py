@@ -12,10 +12,9 @@
 from __future__ import annotations
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import EngramSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from .cache_sizes import exact_element_bytes
 from .speculative_state import PHASE_DECODE, resolve_speculative_query_tokens

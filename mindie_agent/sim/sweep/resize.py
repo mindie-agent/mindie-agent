@@ -40,7 +40,6 @@ from mindie_agent.sim.backends.ascend import (
 )
 from mindie_agent.sim.catalog.serialization import parse_model_spec
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.hardware_links import Link
@@ -56,6 +55,7 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 
 GENERATED_CHANNELS = frozenset({"d2d_intra_4p", "d2d_intra_8p", "d2d_inter_pod"})
 ACTIVE_GRAPH_CHANNELS = frozenset({

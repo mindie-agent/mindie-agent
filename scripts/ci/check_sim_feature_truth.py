@@ -45,7 +45,7 @@ HUB_PROBES = {"hub/spine.py", "hub/evaluator.py"}
 PROBE_PREFIXES = (
     "hub/lowering/",
     "prediction/transforms", "prediction/spine", "prediction/rewrite", "prediction/fusion",
-    "prediction/sharding", "prediction/frontend", "rewrite/", "optimization/", "sweep/",
+    "prediction/sharding", "frontend/", "rewrite/", "optimization/", "sweep/",
 )
 KERNEL_PROBES = {"lowerings", "force_eplb_source", "sequence_parallel"}
 INVALID_KEYS = {"enable_mega_moe", "force_eplb", "enable_eplb", "enable_group_send"}
@@ -53,7 +53,7 @@ LOSSY_NAMES = {"_COMPOSE_PASSTHROUGH_KEYS", "_COMPOSE_FORWARD_KEYS"}
 DEAD_SCRIPT_KEYS = {"script_additional_config", "script_compilation_config"}
 DATA_NAMESPACES = {"profiles", "primitives", "abi", "model_configs", "checkpoints", "stacks"}
 BLACKBOX_KEYS = {"speedup_factor", "fusion_discount", "op_latency_lut", "attainment_ratios_vs_ascendc_l0"}
-CONSUMERS = ("hub/graph_rewrite.py", "hub/abi_resolver.py", "hub/abi/", "prediction/frontend", "prediction/sharding")
+CONSUMERS = ("hub/graph_rewrite.py", "hub/abi_resolver.py", "hub/abi/", "frontend/", "prediction/sharding")
 TRACKS = {"eager", "shipping", "proposed", "target"}
 ROLES = {"colocated", "pd_prefill", "pd_decode"}
 MUTEX_IDS = {f"MX-{number:02d}" for number in range(1, 16)}
@@ -247,7 +247,7 @@ def source_findings(
 ) -> Iterator[Finding]:
     module = f"{dag.SIM}.{path.removesuffix('.py').replace('/', '.')}"
     reporting = any(dag.within(module, prefix) for prefix in dag.PROJECTIONS | dag.SURFACES)
-    shadow = reporting and path.startswith(("cli/", "public/", "reporting.py", "export/"))
+    shadow = reporting and path.startswith(("cli/", "agent/", "explain/", "reporting.py", "export/"))
     scan_probes = feature_probes(path, families)
     nodes = list(ast.walk(tree))
     aliases = collect_aliases(nodes)
@@ -347,7 +347,7 @@ def annotation_names(node: ast.AST) -> set[str]:
 def feature_readers(trees: Mapping[str, ast.Module]) -> set[str]:
     return {
         name for path, tree in trees.items()
-        if not path.startswith(("schema/", "ir/", "compose/"))
+        if not path.startswith(("schema/", "ir/", "spec/"))
         for node in ast.walk(tree)
         for name in (
             node.attr if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) else "",

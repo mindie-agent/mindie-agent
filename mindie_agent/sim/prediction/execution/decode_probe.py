@@ -26,7 +26,7 @@ from mindie_agent.sim.prediction.graph import GraphPolicy, _check_geometry
 from mindie_agent.sim.prediction.operator_analysis import cohort_sequence_counts
 from mindie_agent.sim.prediction.sharding.routing import cohort_padded_tokens
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import RequestView
 
 _CaseField = TypeVar("_CaseField")

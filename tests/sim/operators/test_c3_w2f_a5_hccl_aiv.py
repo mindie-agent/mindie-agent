@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from typing import Literal
 
 import pytest
@@ -47,11 +48,16 @@ from mindie_agent.sim.primitives.schema import (
     compute_envelope_sha256,
     parse_primitive_table,
 )
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
-from mindie_agent.sim.stacks.vllm_ascend.launch_codec import (
-    VllmAscendLaunchCodec,
-    parse_runtime_env_semantics,
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.spec import UNSET
+from mindie_agent.sim.spec.launch import from_launch
+from mindie_agent.sim.spec.launch_flags import (
+    LaunchBuildState,
+    apply_env_vars,
+    parse_launch_hccl_mode,
 )
 
 pytestmark = pytest.mark.tier0
@@ -188,44 +194,79 @@ def test_hardware_env_accessors_smooth_none_on_legacy_tables_and_read_sealed_a5(
 
 
 def test_launch_codec_and_runtime_env_a5_aiv_passthrough_without_blind_switch() -> None:
-    codec = VllmAscendLaunchCodec()
     # Explicit HCCL_OP_EXPANSION_MODE=AIV and hcclOpExpansionMode=4 pass through cleanly everywhere.
     assert decode_hccl_expansion_mode("AIV", "A5") == ("AIV", False)
     assert decode_hccl_expansion_mode(4, "A5") == ("AIV", True)
     assert decode_hccl_expansion_mode("4", "A5") == ("AIV", True)
     assert decode_hccl_expansion_mode(6, "A5") == ("CCU_SCHED", False)
+    assert parse_launch_hccl_mode("AIV", "env.hccl_op_expansion_mode") == "AIV"
+    assert parse_launch_hccl_mode(4, "env.hccl_op_expansion_mode") == "AIV"
+    assert parse_launch_hccl_mode(6, "env.hccl_op_expansion_mode") == "CCU_SCHED"
 
-    rt_explicit = parse_runtime_env_semantics({"HCCL_OP_EXPANSION_MODE": "AIV"}, soc_arch="A5")
-    assert (rt_explicit.hccl_op_expansion_mode, rt_explicit.hccl_op_expansion_origin) == ("AIV", "env_explicit")
-    rt_enum4 = parse_runtime_env_semantics({"hcclOpExpansionMode": "4"}, soc_arch="A5")
+    for env_map, expected_mode in (
+        ({}, UNSET),
+        ({"HCCL_OP_EXPANSION_MODE": "AIV"}, "AIV"),
+        ({"hcclOpExpansionMode": "4"}, "AIV"),
+        ({"HCCL_OP_EXPANSION_MODE": "CCU_SCHED"}, "CCU_SCHED"),
+    ):
+        state = LaunchBuildState()
+        apply_env_vars(state, env_map, "launch")
+        assert state.env.hccl_op_expansion_mode == expected_mode
+
+    spec_aiv, receipt_aiv = from_launch(
+        'export HCCL_OP_EXPANSION_MODE="AIV"\nvllm serve qwen3-32b --tensor-parallel-size 8',
+        hardware=_SKU_A5_950DT,
+        admission_tier="structural_probe",
+    )
+    assert spec_aiv.env.hccl_op_expansion_mode == "AIV"
+    assert receipt_aiv.unconsumed_flags == ()
+    scen_aiv = resolve_scenario(spec_aiv, enforce_production_admission=False)
+    case_aiv, _, _, _ = bridge_scenario_to_contracts(scen_aiv)
+    rt_aiv = resolve_runtime_env_semantics(case_aiv.runtime, "A5")
+    assert (rt_aiv.hccl_op_expansion_mode, rt_aiv.hccl_op_expansion_origin) == ("AIV", "env_explicit")
+
+    spec_enum4, receipt_enum4 = from_launch(
+        "export hcclOpExpansionMode=4\nvllm serve qwen3-32b --tensor-parallel-size 8",
+        hardware=_SKU_A5_950DT,
+        admission_tier="structural_probe",
+    )
+    assert spec_enum4.env.hccl_op_expansion_mode == "AIV"
+    assert receipt_enum4.unconsumed_flags == ()
+    scen_enum4 = resolve_scenario(spec_enum4, enforce_production_admission=False)
+    case_enum4, _, _, _ = bridge_scenario_to_contracts(scen_enum4)
+    rt_enum4 = resolve_runtime_env_semantics(case_enum4.runtime, "A5")
     assert (rt_enum4.hccl_op_expansion_mode, rt_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
-    script_explicit = codec.render_launch_config({"hw_family": "A5", "hccl_op_expansion_mode": "AIV"})
-    assert 'export HCCL_OP_EXPANSION_MODE="AIV"' in script_explicit
-    script_enum4 = codec.render_launch_config({"hw_family": "A5", "hccl_op_expansion_mode": 4})
-    assert 'export HCCL_OP_EXPANSION_MODE="AIV"' in script_enum4
 
     # Default unrecorded A5 ALWAYS retains CCU_SCHED (no blind auto-switch even with sealed P18 AIV grid).
-    rt_default = parse_runtime_env_semantics({}, soc_arch="A5")
-    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "arch_default")
-    script_default = codec.render_launch_config({"hw_family": "A5"})
-    assert 'export HCCL_OP_EXPANSION_MODE="CCU_SCHED"' in script_default
-    hw_rt_default = resolve_runtime_env_semantics(Software.from_mapping({}), "A5")
-    assert (hw_rt_default.hccl_op_expansion_mode, hw_rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "arch_default")
-    hw_rt_enum4 = resolve_runtime_env_semantics(Software.from_mapping({"environment": {"expansion_mode": "4"}}), "A5")
-    assert (hw_rt_enum4.hccl_op_expansion_mode, hw_rt_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
-    rt_ccu_override = parse_runtime_env_semantics({"HCCL_OP_EXPANSION_MODE": "CCU_SCHED"}, soc_arch="A5")
-    assert (rt_ccu_override.hccl_op_expansion_mode, rt_ccu_override.hccl_op_expansion_origin) == ("CCU_SCHED", "env_explicit")
-
-    # Audit accepts A5 AIV scripts without raising hccl_expansion_mode_suboptimal.
-    ingress = codec.parse_launch_config('export HCCL_OP_EXPANSION_MODE="AIV"\nvllm serve /weights/m --tensor-parallel-size 8')
-    audit = codec.audit_launch_config(
-        ingress,
-        {"hw_family": "A5", "kv_cache_dtype": "auto"},
-        {"hw_family": "A5", "kv_cache_dtype": "auto", "hccl_op_expansion_mode": "AIV"},
+    spec_default, receipt_default = from_launch(
+        "vllm serve qwen3-32b --tensor-parallel-size 8",
+        hardware=_SKU_A5_950DT,
+        admission_tier="structural_probe",
     )
-    issues = audit["issues_found"]
-    assert isinstance(issues, list)
-    assert not any(isinstance(issue, dict) and issue.get("issue_id") == "hccl_expansion_mode_suboptimal" for issue in issues)
+    assert spec_default.env.hccl_op_expansion_mode is UNSET
+    assert receipt_default.unconsumed_flags == ()
+    scen_default = resolve_scenario(spec_default, enforce_production_admission=False)
+    case_default, _, _, _ = bridge_scenario_to_contracts(scen_default)
+    rt_default = resolve_runtime_env_semantics(case_default.runtime, "A5")
+    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "stack_policy")
+
+    hw_rt_default = resolve_runtime_env_semantics(Software(), "A5")
+    assert (hw_rt_default.hccl_op_expansion_mode, hw_rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "arch_default")
+    hw_rt_enum4 = resolve_runtime_env_semantics(
+        Software(environment=Slot.of(replace(Software().environment_declaration, expansion_mode="4"))),
+        "A5",
+    )
+    assert (hw_rt_enum4.hccl_op_expansion_mode, hw_rt_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
+
+    spec_ccu, _ = from_launch(
+        'export HCCL_OP_EXPANSION_MODE="CCU_SCHED"\nvllm serve qwen3-32b --tensor-parallel-size 8',
+        hardware=_SKU_A5_950DT,
+        admission_tier="structural_probe",
+    )
+    scen_ccu = resolve_scenario(spec_ccu, enforce_production_admission=False)
+    case_ccu, _, _, _ = bridge_scenario_to_contracts(scen_ccu)
+    rt_ccu = resolve_runtime_env_semantics(case_ccu.runtime, "A5")
+    assert (rt_ccu.hccl_op_expansion_mode, rt_ccu.hccl_op_expansion_origin) == ("CCU_SCHED", "env_explicit")
 
 
 def test_a5_aiv_selector_engine_isolation_and_never_borrows_ccu_sched_15_92us() -> None:

@@ -15,12 +15,9 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, TypedDict
 
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.prediction.structure_graph import structure_inputs_from_graphs
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonObject, JsonValue, PlainJsonValue
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import Phase, Scope
 
 if TYPE_CHECKING:
@@ -48,28 +45,5 @@ def prepare_structure_inputs(
     """Bind the complete cohort once before choosing an export consumer."""
     if not isinstance(draft_prepare, bool):
         raise ValueError("structure_draft_prepare_must_be_bool")
-    from mindie_agent.sim.compose.runtime import resolve_step_contracts
-    from mindie_agent.sim.prediction.spine import default_spine
-    from mindie_agent.sim.schema.step import LoweringRequest, StepRequest
-
-    parsed = parse_case(case)
-    media = EMPTY_SLOT if media_tokens_per_sequence is None else Slot.of(media_tokens_per_sequence)
-    step = StepRequest(phase, tokens, context, sequences if isinstance(sequences, int) else tuple(sequences), scope,
-                       draft_prepare=draft_prepare, media_tokens_per_sequence=media)
-    scenario, quant, lowering = resolve_step_contracts(parsed, step)
-    spine = default_spine()
-    prepared = spine.lower(
-        parsed, LoweringRequest(step=Slot.of(step), apply_body_defaults=apply_body_defaults),
-        scenario_contract=scenario, runtime_quant_plan=quant, stack_lowering_plan=lowering,
-    )
-    rewritten = prepared.graph
-    tg = rewritten.target_graphs
-    if tg is None:
-        raise ModelingError("structure_target_graphs_missing")
-    return structure_inputs_from_graphs(
-        rewritten.base.case, tg,
-        physical_graphs={r: nodes for r, nodes in rewritten.executable_nodes},
-        phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope, source=source,
-        expand_calls=expand_calls, apply_body_defaults=apply_body_defaults, replicas=replicas,
-        draft_prepare=draft_prepare, media_tokens_per_sequence=media_tokens_per_sequence,
-    )
+    del case, phase, tokens, context, sequences, scope, source, expand_calls, apply_body_defaults, replicas, media_tokens_per_sequence
+    raise ModelingError("resolve_step_contracts_requires_sim_resolve")

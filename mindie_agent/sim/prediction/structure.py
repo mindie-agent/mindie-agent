@@ -20,35 +20,47 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypeGuard, TypeVar
 
 from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry, default_abi_registry
 from mindie_agent.sim.catalog.context_parallel import validate_parallel
+from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.catalog.serialization import parse_model_spec
-from mindie_agent.sim.compose.case import decode_case
-from mindie_agent.sim.ir.feature_plan import ArchFamilyCode
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.feature_plan import (
+    ArchFamilyCode,
+    CapturedExecutionMode,
+    ResolvedMoeComm,
+    RuntimeOptimizationMode,
+    StageEAdmissionModeKind,
+    StageEProvenanceTierKind,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.model_catalog import normalize_model
-from mindie_agent.sim.schema.case import (
+from mindie_agent.sim.schema.common import ModelingError, validate_expert_partition
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_wire import JsonTree, normalize_json_object
+from mindie_agent.sim.schema.model import ModelSpec, SloSpec, WorkloadSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import (
     Case,
     RequestMediaTokensEntry,
+    RuntimeAdmissionPolicy,
     RuntimeShardingOverrides,
+    RuntimeStackContext,
     Software,
 )
-from mindie_agent.sim.schema.common import ModelingError, _unknown, validate_expert_partition
-from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.schema.model import ModelSpec, SloSpec, WorkloadSpec
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.json_wire import JsonObject
 
-    from .frontend.sparse_offload_memory import _SparseOffloadSelection
-
+_ATTNRES_NATIVE_KIND = "AttnResFwd"
 _PARSE_MEMO_LIMIT = 8
+_MC2_FUSED_LEVELS: tuple[Literal[0, 1, 2, 3], ...] = (0, 1, 2, 3)
+_DEFAULT_SOFTWARE = Software()
 
 
 def normalize_case(value: Case) -> Case:
@@ -64,10 +76,291 @@ def _normalize_case_cached(value: IdentityKey[Case], registry: ProbedAbiRegistry
 
 
 _Value = TypeVar("_Value")
+_WireMapValue: TypeAlias = (
+    JsonTree
+    | Hardware
+    | ModelSpec
+    | WorkloadSpec
+    | Software
+    | SloSpec
+    | ParallelSpec
+    | RuntimeStackContext
+    | RuntimeAdmissionPolicy
+)
+
+
+def _is_wire_mapping(value: _Value) -> TypeGuard[Mapping[str, _WireMapValue]]:
+    return isinstance(value, Mapping)
+
+
+def _is_wire_seq(value: _Value) -> TypeGuard[list[_WireMapValue] | tuple[_WireMapValue, ...]]:
+    return isinstance(value, (list, tuple))
+
+
+def _is_wire_pair(value: _Value) -> TypeGuard[list[_WireMapValue] | tuple[_WireMapValue, ...]]:
+    return isinstance(value, (list, tuple)) and len(value) == 2
+
+
+_PARALLEL_RUNTIME_KEYS = frozenset({
+    "dp", "tp", "ep", "pp", "cp", "pcp", "dcp", "etp", "external_dp",
+    "rank_table", "linear_sharding", "scoped_tp", "cp_spans_dp",
+    "ep_dp_width", "dcp_dp_width", "tp_override",
+})
+
+
+def _is_present_wire(value: _Value) -> bool:
+    return value is not None and value is not JsonNull.NULL and value != EMPTY_SLOT
+
+
+def _as_int_wire(value: _Value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ModelingError(f"runtime_int_invalid:{value!r}")
+    return int(value)
+
+
+def _as_float_wire(value: _Value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ModelingError(f"runtime_float_invalid:{value!r}")
+    return float(value)
+
+
+def _as_int_tuple(value: _Value) -> tuple[int, ...]:
+    if not _is_wire_seq(value):
+        return ()
+    return tuple(_as_int_wire(item) for item in value)
+
+
+def _decode_software_mapping(raw: Mapping[str, _Value]) -> Software:
+    par_raw = raw.get("parallel")
+    parallel: ParallelSpec
+    if isinstance(par_raw, ParallelSpec):
+        parallel = par_raw
+    else:
+        par_map: dict[str, JsonValue] = (
+            normalize_json_object(par_raw) if _is_wire_mapping(par_raw) else {}
+        )
+        for key in _PARALLEL_RUNTIME_KEYS:
+            if key in raw and key not in par_map and _is_present_wire(raw[key]):
+                par_map[key] = normalize_json_object({"v": raw[key]})["v"]
+        parallel = ParallelSpec.from_mapping(par_map) if par_map else ParallelSpec()
+    max_input = (
+        Slot.of(_as_int_wire(raw["max_num_input_tokens"]))
+        if "max_num_input_tokens" in raw and _is_present_wire(raw["max_num_input_tokens"])
+        else EMPTY_SLOT
+    )
+    raw_pp = raw.get("pp_layer_partition")
+    pp_part: Slot[tuple[int, ...]] = (
+        Slot.of(_as_int_tuple(raw_pp)) if _is_wire_seq(raw_pp) else EMPTY_SLOT
+    )
+    raw_split = raw.get("splitting_ops")
+    split_ops: Slot[tuple[str, ...]] = (
+        Slot.of(tuple(str(x) for x in raw_split)) if _is_wire_seq(raw_split) else EMPTY_SLOT
+    )
+    mtp_acc: Slot[float] = (
+        Slot.of(_as_float_wire(raw["mtp_acceptance_length"]))
+        if "mtp_acceptance_length" in raw and _is_present_wire(raw["mtp_acceptance_length"])
+        else Slot.of(1.0)
+    )
+    raw_sc = raw.get("stack_context")
+    stack_context = raw_sc if isinstance(raw_sc, RuntimeStackContext) else RuntimeStackContext()
+    if _is_wire_mapping(raw_sc):
+        fields_sc = raw_sc.get("fields")
+        sc_map: Mapping[str, _WireMapValue] = (
+            {str(item[0]): item[1] for item in fields_sc if _is_wire_pair(item)}
+            if isinstance(fields_sc, list) and _is_wire_seq(fields_sc)
+            else raw_sc
+        )
+        cap_raw = str(sc_map.get("captured_execution_mode") or "")
+        cap_lit: CapturedExecutionMode = (
+            "NONE" if cap_raw == "NONE"
+            else "PIECEWISE" if cap_raw == "PIECEWISE"
+            else "FULL" if cap_raw == "FULL"
+            else "DECODE_ONLY_GRAPH_CAPTURE" if cap_raw == "DECODE_ONLY_GRAPH_CAPTURE"
+            else "FULL_AND_PIECEWISE" if cap_raw == "FULL_AND_PIECEWISE" else ""
+        )
+        opt_raw = str(sc_map.get("optimization_mode") or "")
+        opt_lit: RuntimeOptimizationMode = (
+            "simulation" if opt_raw == "simulation" else "modeling" if opt_raw == "modeling" else ""
+        )
+        mr2 = sc_map.get("model_runner_v2")
+        stack_context = RuntimeStackContext(
+            stack_id=str(sc_map.get("stack_id") or ""),
+            feature_track=str(sc_map.get("feature_track") or ""),
+            stack_track=str(sc_map.get("stack_track") or ""),
+            deployment_role=str(sc_map.get("deployment_role") or ""),
+            target_arch=str(sc_map.get("target_arch") or ""),
+            hardware_sku=str(sc_map.get("hardware_sku") or ""),
+            raw_eager=bool(sc_map["raw_eager"]) if "raw_eager" in sc_map else False,
+            captured_execution_mode=cap_lit,
+            model_runner_v2=Slot.of(mr2) if isinstance(mr2, bool) else EMPTY_SLOT,
+            optimization_mode=opt_lit,
+        )
+    raw_adm = raw.get("admission")
+    admission = raw_adm if isinstance(raw_adm, RuntimeAdmissionPolicy) else RuntimeAdmissionPolicy()
+    if _is_wire_mapping(raw_adm):
+        fields_adm = raw_adm.get("fields")
+        adm_map: Mapping[str, _WireMapValue] = (
+            {str(item[0]): item[1] for item in fields_adm if _is_wire_pair(item)}
+            if isinstance(fields_adm, list) and _is_wire_seq(fields_adm)
+            else raw_adm
+        )
+        mode_raw = str(adm_map.get("stage_e_admission_mode") or "")
+        mode_lit: StageEAdmissionModeKind = (
+            "certified_shipping" if mode_raw == "certified_shipping"
+            else "uncertified_structural_probe" if mode_raw == "uncertified_structural_probe"
+            else "DIAGNOSTIC_UNSEALED" if mode_raw.upper() == "DIAGNOSTIC_UNSEALED" else ""
+        )
+        tier_raw = str(adm_map.get("provenance_tier") or "")
+        tier_lit: StageEProvenanceTierKind = (
+            "SEALED_SIMULATION" if tier_raw == "SEALED_SIMULATION"
+            else "UNCERTIFIED_STRUCTURAL_PROBE" if tier_raw == "UNCERTIFIED_STRUCTURAL_PROBE"
+            else "LEGACY_A2_ARCHIVED" if tier_raw == "LEGACY_A2_ARCHIVED"
+            else "THEORETICAL_UPPER_BOUND" if tier_raw == "THEORETICAL_UPPER_BOUND"
+            else "DIAGNOSTIC_UNSEALED" if tier_raw == "DIAGNOSTIC_UNSEALED" else ""
+        )
+        admission = RuntimeAdmissionPolicy(
+            stage_e_admission_mode=mode_lit,
+            provenance_tier=tier_lit,
+            production_prediction=bool(adm_map["production_prediction"]) if "production_prediction" in adm_map else True,
+            diagnostic_mode=bool(adm_map["diagnostic_mode"]) if "diagnostic_mode" in adm_map else False,
+            model_checkpoint_fingerprint=str(adm_map.get("model_checkpoint_fingerprint") or ""),
+            effective_quant_class=str(adm_map.get("effective_quant_class") or ""),
+        )
+    raw_mc2 = raw.get("resolved_moe_comm")
+    resolved_mc2: Slot[ResolvedMoeComm] = EMPTY_SLOT
+    if _is_wire_mapping(raw_mc2) and "enable_fused_mc2" in raw_mc2:
+        lvl_int = _as_int_wire(raw_mc2["enable_fused_mc2"])
+        lvl: Literal[0, 1, 2, 3] = _MC2_FUSED_LEVELS[lvl_int] if 0 <= lvl_int < len(_MC2_FUSED_LEVELS) else 0
+        resolved_mc2 = Slot.of(
+            ResolvedMoeComm(lvl, bool(raw_mc2["mega_moe_supported"]) if "mega_moe_supported" in raw_mc2 else False),
+        )
+    raw_lp = raw.get("lowering_passes")
+    lowering_passes = tuple(str(x) for x in raw_lp) if _is_wire_seq(raw_lp) else ("activation_quantization",)
+    def _int_opt(k: str, default: int) -> int:
+        return _as_int_wire(raw[k]) if k in raw and _is_present_wire(raw[k]) else default
+    def _bool_opt(k: str, default: bool) -> bool:
+        return bool(raw[k]) if k in raw and _is_present_wire(raw[k]) else default
+    def _str_opt(k: str, default: str) -> str:
+        return str(raw[k]) if k in raw and _is_present_wire(raw[k]) else default
+    def _map_opt(k: str) -> JsonObject:
+        v = raw.get(k)
+        return normalize_json_object(v) if _is_wire_mapping(v) else {}
+    return Software(
+        max_num_batched_tokens=_int_opt("max_num_batched_tokens", _DEFAULT_SOFTWARE.max_num_batched_tokens),
+        max_num_seqs=_int_opt("max_num_seqs", _DEFAULT_SOFTWARE.max_num_seqs),
+        max_model_len=_int_opt("max_model_len", _DEFAULT_SOFTWARE.max_model_len),
+        max_num_input_tokens=max_input,
+        enable_chunked_prefill=_bool_opt("enable_chunked_prefill", True),
+        kv_block_size=_int_opt("kv_block_size", _DEFAULT_SOFTWARE.kv_block_size),
+        gpu_memory_utilization=_as_float_wire(raw["gpu_memory_utilization"]) if "gpu_memory_utilization" in raw and _is_present_wire(raw["gpu_memory_utilization"]) else _DEFAULT_SOFTWARE.gpu_memory_utilization,
+        parallel=parallel,
+        pp_layer_partition=pp_part,
+        pp_microbatches=_int_opt("pp_microbatches", 1),
+        async_scheduling=_bool_opt("async_scheduling", False),
+        graph_mode=_str_opt("graph_mode", "auto"),
+        graph_capture_mode=_str_opt("graph_capture_mode", "full"),
+        enable_torch_compile=_bool_opt("enable_torch_compile", True),
+        enable_npugraph_ex=_bool_opt("enable_npugraph_ex", True),
+        graph_buckets=_as_int_tuple(raw.get("graph_buckets")),
+        graph_capture_keys=_as_int_tuple(raw.get("graph_capture_keys")),
+        piecewise_capture_keys=_as_int_tuple(raw.get("piecewise_capture_keys")),
+        decode_cudagraph_capture_request_sizes=_as_int_tuple(raw.get("decode_cudagraph_capture_request_sizes")),
+        mixed_mode=_str_opt("mixed_mode", "none"),
+        splitting_ops=split_ops,
+        invalid_full_modes=_bool_opt("invalid_full_modes", False),
+        ep_alltoall_high_throughput=_bool_opt("ep_alltoall_high_throughput", False),
+        multistream_overlap_shared_expert=_bool_opt("multistream_overlap_shared_expert", False),
+        moe_recipe=_str_opt("moe_recipe", "alltoall"),
+        mc2_chunks=_int_opt("mc2_chunks", _DEFAULT_SOFTWARE.mc2_chunks),
+        mtp_acceptance_length=mtp_acc,
+        recover_ssm=_bool_opt("recover_ssm", False),
+        engram_cpu_offload=_bool_opt("engram_cpu_offload", False),
+        stack_impl=_str_opt("stack_impl", ""),
+        stack_version=_str_opt("stack_version", ""),
+        kernel_format=_str_opt("kernel_format", ""),
+        kernels=_map_opt("kernels"),
+        submission=_map_opt("submission"),
+        serving_io=_map_opt("serving_io"),
+        attention_policy=_map_opt("attention_policy"),
+        routing=_map_opt("routing"),
+        tensor_layouts=_map_opt("tensor_layouts"),
+        final_norm_scope=_str_opt("final_norm_scope", "all"),
+        lowering_passes=lowering_passes,
+        memory=_map_opt("memory"),
+        collective_startup_mode=_str_opt("collective_startup_mode", "legacy"),
+        matrix_compute_policy=_str_opt("matrix_compute_policy", "auto"),
+        prefix_cache_mode=_str_opt("prefix_cache_mode", "private"),
+        prefix_read_mode=_str_opt("prefix_read_mode", "auto"),
+        homogeneous_graph_reuse=_str_opt("homogeneous_graph_reuse", "off"),
+        kv_block_size_defaulted=not ("kv_block_size" in raw and _is_present_wire(raw["kv_block_size"])),
+        resolved_moe_comm=resolved_mc2,
+        stack_context=stack_context,
+        admission=admission,
+    )
+
+
+def _decode_case_mapping(raw: Mapping[str, _Value], *, pure_model: bool = False) -> Case:
+    if "machine" not in raw or "model" not in raw:
+        raise ModelingError("case_decoding_requires_typed_case")
+    raw_machine = raw["machine"]
+    machine = raw_machine if isinstance(raw_machine, Hardware) else (
+        parse_hardware(normalize_json_object(raw_machine))
+        if _is_wire_mapping(raw_machine) else None
+    )
+    if machine is None:
+        raise ModelingError("case_decoding_requires_typed_case")
+    raw_model = raw["model"]
+    model: ModelSpec
+    if isinstance(raw_model, ModelSpec):
+        model = raw_model
+    elif isinstance(raw_model, str):
+        model = load_model(raw_model)
+    elif _is_wire_mapping(raw_model):
+        model = parse_model_spec(normalize_json_object(raw_model))
+    else:
+        raise ModelingError("case_decoding_requires_typed_case")
+    workload: WorkloadSpec
+    if pure_model:
+        workload = WorkloadSpec._pure_model_sentinel()
+    else:
+        raw_wl = raw.get("workload")
+        if isinstance(raw_wl, WorkloadSpec):
+            workload = raw_wl
+        elif _is_wire_mapping(raw_wl):
+            workload = WorkloadSpec.from_mapping(normalize_json_object(raw_wl))
+        elif not _is_present_wire(raw_wl):
+            workload = WorkloadSpec(())
+        else:
+            raise ModelingError("case_decoding_requires_typed_case")
+    raw_rt = raw.get("runtime")
+    runtime: Software
+    if isinstance(raw_rt, Software):
+        runtime = raw_rt
+    elif _is_wire_mapping(raw_rt):
+        runtime = _decode_software_mapping(raw_rt)
+    elif not _is_present_wire(raw_rt):
+        runtime = Software()
+    else:
+        raise ModelingError("case_decoding_requires_typed_case")
+    raw_slo = raw.get("slo")
+    slo: SloSpec
+    if isinstance(raw_slo, SloSpec):
+        slo = raw_slo
+    elif _is_wire_mapping(raw_slo):
+        slo = SloSpec.from_mapping(normalize_json_object(raw_slo))
+    elif not _is_present_wire(raw_slo):
+        slo = SloSpec()
+    else:
+        raise ModelingError("case_decoding_requires_typed_case")
+    return Case(machine=machine, model=model, workload=workload, runtime=runtime, slo=slo)
 
 
 def _parse_case_uncached(value: Case | Mapping[str, _Value], registry: ProbedAbiRegistry) -> Case:
-    return _normalize_parsed_case(decode_case(value), registry)
+    if isinstance(value, Mapping):
+        return _normalize_parsed_case(_decode_case_mapping(value), registry)
+    if not isinstance(value, Case):
+        raise ModelingError("case_decoding_requires_typed_case")
+    return _normalize_parsed_case(value, registry)
 
 
 def _bind_node_relay_geometry(
@@ -127,102 +420,33 @@ def _json_record(value: JsonValue | None) -> Mapping[str, JsonValue]:
 
 
 def parse_model(value: Case | Mapping[str, JsonValue]) -> Case:
-    """Parse a pure-model declaration without fabricating a workload.
-
-    ``model`` + ``runtime`` + ``machine``/``hardware`` are sufficient.  The
-    returned Case carries an empty WorkloadSpec; callers pass explicit
-    RequestView geometry to the forward/assembly entry.  A complete Case still
-    parses through :func:`parse_case`.
-    """
-    if isinstance(value, Case):
-        case = value
-        if not _is_hardware(case.machine):
-            case = Case(parse_hardware(case.machine.to_dict()), case.model,
-                        case.workload, Software.from_mapping(case.runtime.to_dict()),
-                        case.slo)
-    else:
-        _unknown(value, {"machine", "hardware", "model", "runtime", "slo",
-                         "schema", "structure_variant"}, "pure_model")
-        missing = {"model"} | ({"machine"} if "hardware" not in value else set())
-        missing = {key for key in missing if key not in value}
-        if missing:
-            raise ModelingError("pure_model_missing_fields:" + ",".join(sorted(missing)))
-        if value.get("structure_variant"):
-            raise ModelingError("structure_variant_retired:use_model_layer_plans_or_layer_overrides")
-        machine = value.get("machine", value.get("hardware"))
-        case = Case(
-            machine=parse_hardware(_json_record(machine)),
-            model=parse_model_spec(value["model"]),
-            workload=WorkloadSpec._pure_model_sentinel(),
-            runtime=Software.from_mapping(_json_record(value.get("runtime", {}))),
-            slo=SloSpec.from_mapping(value.get("slo", JsonNull.NULL)),
-        )
-    return _normalize_parsed_case(replace(case, workload=WorkloadSpec._pure_model_sentinel()), default_abi_registry())
-
-
-class _PrepareSparseOffload(Protocol):
-    def __call__(
-        self, model: ModelSpec, runtime: Software, machine: Hardware, workload: WorkloadSpec,
-        binding: _SparseOffloadSelection, /, *, shipping_available: Callable[[str, str], bool],
-    ) -> tuple[ModelSpec, Software]: ...
+    """Normalize a typed pure-model Case without fabricating a workload."""
+    if isinstance(value, Mapping):
+        return _normalize_parsed_case(_decode_case_mapping(value, pure_model=True), default_abi_registry())
+    if not isinstance(value, Case):
+        raise ModelingError("parse_model_requires_typed_case")
+    return _normalize_parsed_case(replace(value, workload=WorkloadSpec._pure_model_sentinel()), default_abi_registry())
 
 
 def _prepare_lowered_case(
     model: ModelSpec, runtime: Software, case: Case, registry: ProbedAbiRegistry,
     lowerings: Mapping[str, JsonValue],
 ) -> tuple[ModelSpec, Software]:
-    from .frontend.software_bindings import select
+    from .binding_provenance import select
     from .implementation_selection import prepared_selection
 
-    pool = prepared_selection(lowerings, "pool_key_indexer")
-    if pool and pool.name == "ascend_cann_keypool_caller":
-        model = pool.module.prepare_model(model, runtime, pool)
-    elif model.cache_policy.native_keypool_caller.present:
+    del case, registry
+    if not prepared_selection(lowerings, "pool_key_indexer") and model.cache_policy.native_keypool_caller.present:
         model = replace(model, cache_policy=replace(model.cache_policy, native_keypool_caller=EMPTY_SLOT))
-    prolog = prepared_selection(lowerings, "mla_prolog")
-    if prolog:
-        model = prolog.module.prepare_model(model, runtime, prolog)
-    head_padding = prepared_selection(lowerings, "mla_head_padding")
-    if head_padding:
-        model = head_padding.module.prepare_model(model, runtime)
-    elif model.cache_policy.mla_head_padding.present:
-        # Parsed cases can be reused with another explicit implementation.
-        # Derived prepared-weight/head state must not survive its selection.
+    if not prepared_selection(lowerings, "mla_head_padding") and model.cache_policy.mla_head_padding.present:
         model = replace(model, cache_policy=replace(model.cache_policy, mla_head_padding=EMPTY_SLOT))
-    conv = prepared_selection(lowerings, "causal_conv_update")
-    if conv:
-        from .frontend.causal_conv_builders import prepare_model as prepare_convolution_model
-
-        model = prepare_convolution_model(model, runtime)
-    elif model.lowering_hints.causal_conv_update.present:
+    if not prepared_selection(lowerings, "causal_conv_update") and model.lowering_hints.causal_conv_update.present:
         model = replace(model, lowering_hints=replace(model.lowering_hints, causal_conv_update=EMPTY_SLOT))
-    kda_projection = select(lowerings, "kda_input_projection")
-    if kda_projection:
-        model = kda_projection.module.prepare_model(model, runtime)
-    elif model.lowering_hints.kda_input_projection.present:
+    if not select(lowerings, "kda_input_projection") and model.lowering_hints.kda_input_projection.present:
         model = replace(model, lowering_hints=replace(model.lowering_hints, kda_input_projection=EMPTY_SLOT))
-    mx_matrix = prepared_selection(lowerings, "mx_matrix")
-    if mx_matrix:
-        model = mx_matrix.module.prepare_model(model, runtime, mx_matrix)
-    elif model.lowering_hints.prepared_mx32_matrix.present:
+    if not prepared_selection(lowerings, "mx_matrix") and model.lowering_hints.prepared_mx32_matrix.present:
         model = replace(model, lowering_hints=replace(model.lowering_hints, prepared_mx32_matrix=EMPTY_SLOT))
-    sparse_offload = select(lowerings, "sparse_kv_offload")
-    if sparse_offload:
-        from .frontend.sparse_offload_memory import prepare_case
-
-        prepare_sparse_offload: _PrepareSparseOffload = prepare_case
-        return prepare_sparse_offload(
-            model, runtime, case.machine, case.workload, sparse_offload,
-            shipping_available=registry.is_shipping_available)
-    if (
-        model.cache_policy.sparse_kv_offload
-        or runtime.execution_overrides.sparse_kv_offload
-        or runtime.execution_overrides.sparse_kv_offload_budget.present
-    ):
-        from mindie_agent.sim.prediction.frontend.sparse_offload_memory import (
-            strip_case,
-        )
-        model, runtime = strip_case(model, runtime)
+    if not select(lowerings, "sparse_kv_offload"):
         if model.cache_policy.sparse_kv_offload:
             model = replace(model, cache_policy=replace(model.cache_policy, sparse_kv_offload=False))
         if (
@@ -305,8 +529,6 @@ def _finalize_parsed_runtime(
 
 
 def _normalize_parsed_case(case: Case, registry: ProbedAbiRegistry) -> Case:
-    from .frontend.attnres_builders import NATIVE_KIND
-
     model = normalize_model(case.model)
     # Every declared model acquires its explicit native auxiliary plans here,
     # once, before geometry, residency or execution can consume them.  Adapters
@@ -376,7 +598,7 @@ def _normalize_parsed_case(case: Case, registry: ProbedAbiRegistry) -> Case:
             arch_code
             and arch_text in registry.archs
             and any(layer.residual_block_size for layer in model.layer_plans)
-            and registry.is_shipping_available(NATIVE_KIND, arch_text)
+            and registry.is_shipping_available(_ATTNRES_NATIVE_KIND, arch_text)
         )
         else ""
     )

@@ -42,22 +42,24 @@ from time import monotonic
 from typing import Literal, Protocol, TypeAlias, TypedDict
 
 from mindie_agent.contracts.ir.capability import (
-    CapabilityGap,
-    QualificationContext,
     ResolvedDeploymentBinding,
 )
-from mindie_agent.contracts.ir.types import DeploymentRole, KvTransferProtocol, MeshAxisName
+from mindie_agent.contracts.ir.types import DeploymentRole, MeshAxisName
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import _current_rss_mb
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.sim.backends.abi_registry import registered_soc_archs
-from mindie_agent.sim.compose import FeatureTrackComposeOptions
-from mindie_agent.sim.feature_mechanisms import normalize_feature_track
+from mindie_agent.sim.feature_mechanisms import (
+    MONOTONIC_TOLERANCE_MS,
+    MS_PRECISION_DIGITS,
+    WATERFALL_SCHEMA,
+    _build_waterfall_payload,
+    normalize_feature_track,
+)
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import FirstTokenCommitBoundary, canonical_sha256
-from mindie_agent.sim.ir.feature_plan import CaptureBucketSet, EngineFeatureEssenceIR
 from mindie_agent.sim.ir.modeling_contracts import ModelingReport
 from mindie_agent.sim.ir.origin_receipt import (
     EvaluatedKernelReceipt,
@@ -70,7 +72,6 @@ from mindie_agent.sim.ir.sla_ramp import (
     SolveCandidateReceipt,
     SolveCoverageReceipt,
 )
-from mindie_agent.sim.ir.stack_protocol import SealedDeploymentDecoder, ServingStackAdapter
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
 from mindie_agent.sim.prediction.runtime.accel_build import build_accel
@@ -78,7 +79,6 @@ from mindie_agent.sim.prediction.runtime.accel_loader import _check_library
 from mindie_agent.sim.prediction.runtime.accel_tables import Arena
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
@@ -96,12 +96,13 @@ from mindie_agent.sim.schema.report import (
     SlaDimensionReceipt,
     StepKpiReceipt,
 )
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.schema.scenario_contracts import (
     DeploymentMode,
     missing_scenario_error,
     validate_deployment_mode,
 )
-from mindie_agent.sim.schema.stack import STACK_HOOKS, LaunchConfigIngress
+from mindie_agent.sim.schema.stack_contracts import STACK_HOOKS
 from mindie_agent.sim.schema.step import (
     CaseInput,
     Phase,
@@ -406,64 +407,6 @@ def _metric_int(value: JsonTree) -> Metric[int]:
     return Metric.unobserved() if value is None else Metric.present(_integer(value))
 
 
-class StackPolicyUnshippable(ModelingError):
-    def __init__(self, gaps: tuple[CapabilityGap, ...]) -> None:
-        self.gaps = gaps
-        super().__init__("stack_policy_shipping_ineligible:" + ",".join(gap.gap_id for gap in gaps))
-
-
-def qualify_launch_binding(
-    adapter: ServingStackAdapter[LaunchConfigIngress], role_facts: Mapping[str, _LaunchValue], role: DeploymentRole, *,
-    arch: str, first_rank: int, runtime: Mapping[str, JsonTree], policy: EngineFeatureEssenceIR | None,
-    available_abi_symbols: frozenset[str], intent: str,
-) -> ResolvedDeploymentBinding:
-    """Qualify the effective capture and routing policy before sealing the deployment binding."""
-    phase: Phase = "prefill" if role == "pd_prefill" else "decode"
-    effective = policy or EngineFeatureEssenceIR()
-    if policy is None and (kv_format := role_facts.get("kv_cache_dtype")):
-        effective = replace(effective, kv_cache=replace(effective.kv_cache, kv_quant_format_id=str(kv_format)))
-    if role_facts.get("deployment_mode") == "pd_disaggregated" and effective.kv_cache.kv_transfer.protocol == KvTransferProtocol.NONE:
-        transport = replace(effective.kv_cache.kv_transfer, protocol=KvTransferProtocol.HCCS_DIRECT)
-        effective = replace(effective, kv_cache=replace(effective.kv_cache, kv_transfer=transport))
-    if effective.capture.mode_by_phase:
-        modes = dict(effective.capture.mode_by_phase)
-        phases: tuple[Phase, ...] = ("prefill", "decode")
-        for capture_phase in phases:
-            modes.setdefault(capture_phase, effective.capture.mode)
-        effective = replace(effective, capture=replace(effective.capture, mode_by_phase=tuple(modes.items())))
-    model_facts: dict[str, int | float | bool | str] = {
-        "is_moe": bool(role_facts.get("is_moe", _integer(role_facts.get("ep") or 1) > 1)),
-        "has_mla": bool(role_facts.get("has_mla")),
-        "is_sparse": bool(role_facts.get("is_sparse")),
-        "first_rank": first_rank,
-        "operating_batch_size": _integer(role_facts.get("b_goodput_opt") or role_facts.get("b_feasible") or role_facts.get("max_num_seqs") or 1),
-        "checkpoint_ref": str(runtime.get("model_path") or role_facts.get("model_path")
-                              or role_facts.get("model_ref") or "/weights/<CHECKPOINT>"),
-        "host": str(runtime.get("host") or ""),
-        "port": _integer(runtime.get("port") or 0),
-        "kv_connector": str(runtime.get("kv_connector") or role_facts.get("kv_connector") or ""),
-    }
-    if max_model_len := runtime.get("max_model_len") or role_facts.get("max_model_len") or role_facts.get("seq_len"):
-        model_facts["max_model_len"] = _integer(max_model_len)
-    if weight_format := role_facts.get("weight_format"):
-        model_facts["weight_format"] = str(weight_format)
-    match intent:
-        case "evaluate" | "solve_shipping" | "solve_target" | "emit_launch" as launch_intent:
-            pass
-        case _:
-            raise ModelingError(f"invalid_launch_intent:{intent}")
-    catalog = adapter.capability_catalog(adapter.default_stack_revision)
-    context = QualificationContext(
-        stack_id=catalog.stack_id, stack_revision=catalog.stack_revision, track="shipping", phase=phase,
-        role=role, hw_arch=arch, mesh_axis_sizes=tuple((axis, _integer(role_facts.get(axis) or 1)) for axis in _LAUNCH_AXES),
-        model_facts=tuple(model_facts.items()), available_abi_symbols=available_abi_symbols, launch_intent=launch_intent,
-    )
-    qualified = adapter.qualify_policy(effective, context)
-    if not qualified.eligible_for_shipping:
-        raise StackPolicyUnshippable(qualified.gaps)
-    return adapter.resolve_deployment_binding(qualified, context)
-
-
 @dataclass(frozen=True, slots=True)
 class _EvaluatedRole:
     role: DeploymentRole
@@ -490,66 +433,10 @@ def _winner_role_cases(solved: _Record) -> tuple[tuple[DeploymentRole, _Record],
             raise ModelingError(f"invalid_winner_mode:{mode}")
 
 
-def _qualify_role(
-    adapter: ServingStackAdapter[LaunchConfigIngress], case: Case, *,
-    arch: str, policy: EngineFeatureEssenceIR, abi_symbols: Iterable[str],
-    role: DeploymentRole, mode: str, sequences: int, first_rank: int,
-    max_model_len: int, runtime_binding: _Record | None,
-) -> ResolvedDeploymentBinding:
-    parallel = case.runtime.parallel
-    capture = policy.capture
-    prefill_mode = next((mode for phase, mode in capture.mode_by_phase if phase == "prefill"), capture.mode)
-    if prefill_mode == "full" and case.runtime.supports_full_prefill_capture and not case.runtime.engine_feature_essence.present:
-        sizes = case.runtime.graph_capture_keys or case.runtime.graph_buckets
-        if sizes and not any(bucket.domain == "prefill_tokens" for bucket in capture.bucket_sets):
-            buckets = (*capture.bucket_sets, CaptureBucketSet("prefill_tokens", "tokens", sizes))
-            policy = replace(policy, capture=replace(capture, bucket_sets=buckets))
-    facts: dict[str, JsonTree] = {
-        "tp": parallel.tp, "dp": parallel.dp, "ep": parallel.ep, "pp": parallel.pp,
-        "dcp": parallel.dcp, "pcp": parallel.pcp, "deployment_mode": mode,
-        "is_moe": any(layer.ffn == "moe" for layer in case.model.layer_plans),
-        "max_model_len": max_model_len, "b_goodput_opt": sequences,
-    }
-    if case.model.quant.present:
-        facts["weight_format"] = case.model.quant.value.weight_format
-    launch_runtime = runtime_binding or {}
-    role_labels = {"pd_prefill": "prefill", "pd_decode": "decode"}
-    role_keys = {*role_labels, *role_labels.values(), "colocated"}
-    runtime = {key: value for key, value in launch_runtime.items() if key not in role_keys}
-    runtime.update(_record(launch_runtime.get(role_labels.get(role, role)) or launch_runtime.get(role)))
-    return qualify_launch_binding(
-        adapter, facts, role, arch=arch, first_rank=first_rank, runtime=runtime, policy=policy,
-        available_abi_symbols=frozenset(abi_symbols), intent="solve_shipping",
-    )
-
-
-def _qualify_pd_roles(
-    prefill: Case, decode: Case, _prefill_instances: int, _decode_instances: int, _mode: str, *,
-    runtime_binding: _Record | None, admission_mode: SimulationAdmissionMode,
-) -> tuple[ResolvedDeploymentBinding, ...]:
-    bindings: list[ResolvedDeploymentBinding] = []
-    roles: tuple[tuple[Case, DeploymentRole, Phase], ...] = (
-        (prefill, "pd_prefill", "prefill"), (decode, "pd_decode", "decode"),
-    )
-    for case, role, phase in roles:
-        spine = CanonicalOriginSpine(case)
-        env = spine.resolve_environment(StepRequest(phase, scope="model", admission_mode=admission_mode))
-        adapter = STACK_HOOKS.get().get_adapter(env.stack_policy.stack_id)
-        if not isinstance(adapter, ServingStackAdapter):
-            return ()
-        bindings.append(_qualify_role(
-            adapter, case, arch=env.hardware.soc_arch, policy=env.feature_plan.essence,
-            abi_symbols=env.abi_snapshot.available_symbols, role=role, mode="pd_disaggregated",
-            sequences=case.runtime.max_num_seqs, first_rank=0,
-            max_model_len=case.runtime.max_model_len, runtime_binding=runtime_binding,
-        ))
-    return tuple(bindings)
-
-
 def _evaluated_role(
-    raw_case: _Record, solved: _Record, *, role: DeploymentRole, first_rank: int, prompt: int, output: int,
-    primitive_table: PrimitiveTable | None, runtime_binding: _Record | None,
-    track: str, admission_mode: SimulationAdmissionMode, retain_plan: bool = False, apply_target_envelope: bool = False,
+    raw_case: _Record, solved: _Record, *, role: DeploymentRole, prompt: int, output: int,
+    primitive_table: PrimitiveTable | None,
+    admission_mode: SimulationAdmissionMode, retain_plan: bool = False, apply_target_envelope: bool = False,
 ) -> _EvaluatedRole:
     spine = CanonicalOriginSpine(parse_case(raw_case), primitive_table=Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT)
     best = _record(solved["best_configuration"])
@@ -572,20 +459,8 @@ def _evaluated_role(
     request = StepRequest(phase=phase, scope="model", tokens=tokens, context=context, sequences=sequences,
                           admission_mode=admission_mode)
     env = spine.resolve_environment(request)
-    adapter = STACK_HOOKS.get().get_adapter(env.stack_policy.stack_id)
     sealed = next((item for item in _records(best.get("resolved_deployment_bindings")) if item["role"] == role), None)
-    binding = None
-    if sealed is not None:
-        binding = (adapter.decode_deployment_binding(normalize_json_object(sealed))
-                   if isinstance(adapter, SealedDeploymentDecoder)
-                   else ResolvedDeploymentBinding.from_replay_row(sealed))
-    elif track == "shipping" and not apply_target_envelope and isinstance(adapter, ServingStackAdapter):
-        binding = _qualify_role(
-            adapter, spine.case, arch=env.hardware.soc_arch, policy=env.feature_plan.essence,
-            abi_symbols=env.abi_snapshot.available_symbols, role=role, mode=_text(solved["winner_mode"]),
-            sequences=sequences, first_rank=first_rank,
-            max_model_len=prompt + output, runtime_binding=runtime_binding,
-        )
+    binding = ResolvedDeploymentBinding.from_replay_row(sealed) if sealed is not None else None
     if binding is not None and env.hardware.runtime_env.present:
         runtime = env.hardware.runtime_env.value
         expansion_by_comm = dict(binding.hccl_expansion_by_comm)
@@ -759,6 +634,89 @@ class SolveArtifactWriter(Protocol):
     ) -> dict[str, JsonTree]: ...
 
 
+_DEFAULT_ARTIFACT_WRITER: SolveArtifactWriter | None = None
+
+
+def _register_artifact_writer(writer: SolveArtifactWriter) -> None:
+    """Register the default upper-layer artifact exporter for ``solve_deployment``."""
+    global _DEFAULT_ARTIFACT_WRITER
+    _DEFAULT_ARTIFACT_WRITER = writer
+
+
+def _compare_feature_tracks_clean(
+    *,
+    winner_case: Case,
+    request: StepRequest,
+    runtime_stack: _Spec | None,
+    phase: Phase,
+    tokens: int,
+    context: int,
+    sequences: int,
+    scope: Scope,
+    admission_mode: SimulationAdmissionMode,
+) -> dict[str, JsonTree]:
+    """Compare the four feature tracks via clean-sheet ``sim.resolve`` + ``sim.frontend``."""
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.frontend.common import case_request_to_resolved_step
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.spec.types import DecodeRequest, FeatureTrackKind, PrefillRequest
+
+    base_step = case_request_to_resolved_step(winner_case, request)
+    base_spec = base_step.scenario.spec
+    is_cert = admission_mode is SimulationAdmissionMode.CERTIFIED_SHIPPING
+    wreq = PrefillRequest(bs=max(1, sequences), prompt_len=max(1, tokens), prefix_len=min(max(0, context), max(0, tokens - 1))) if phase == "prefill" else DecodeRequest(bs=max(1, sequences), ctx=max(1, context))
+    reports: dict[str, Mapping[str, JsonTree]] = {}
+    analyses: dict[str, dict[str, float]] = {}
+    step_ns: dict[str, int] = {}
+    roof_ms = 0.0
+    tracks: tuple[FeatureTrackKind, ...] = ("eager", "shipping", "proposed", "target")
+    for track in tracks:
+        t_opt = replace(
+            base_spec.opt,
+            feature_track=track,
+            graph_capture="eager" if track == "eager" else base_spec.opt.graph_capture,
+            torch_compile=(track != "eager"),
+        )
+        t_spec = replace(base_spec, opt=t_opt)
+        scen = resolve_scenario(t_spec, enforce_production_admission=is_cert)
+        comp = admit_and_compile_step(resolve_step(scen, wreq), evaluate=True)
+        receipt = comp.evaluated_origin.value
+        s = receipt.summary
+        step_ns[track] = s.step_span_ns
+        reports[track] = {
+            "stack": scen.stack_profile.stack_id,
+            "active_mechanisms": [{"id": fid} for fid in sorted(comp.environment.feature_plan.enabled_feature_ids)],
+        }
+        analyses[track] = {
+            "operator_sum_ms": sum(k.duration_us / US_PER_MS for k in receipt.kernels),
+            "total_hbm_bytes": float(sum(k.hbm_total_bytes for k in receipt.kernels)),
+            "network_mbu": s.mbu, "network_cube_mfu": s.mfu, "network_vec_mfu": s.vec_mfu,
+            "network_link_util": s.link_util, "network_roofline_efficiency": s.overlap_efficiency,
+        }
+        if track == "target":
+            roof_ms = (max(s.l_star_critical_path_us, s.l_star_resource_cut_us) or s.l_star_step_us) / US_PER_MS
+    ship_ns, prop_ns, target_ns = step_ns["shipping"], step_ns["proposed"], step_ns["target"]
+    roof_ns, tol = round(roof_ms * NS_PER_MS), round(MONOTONIC_TOLERANCE_MS * NS_PER_MS)
+    eager_monotonic = step_ns["eager"] + tol >= ship_ns
+    wf = _build_waterfall_payload(
+        analyses=analyses, reports=reports, step_ns=step_ns,
+        roof_ns=roof_ns, roof_1p0_ms=roof_ms, pr_ablations=[], loo_ablations=[],
+    )
+    stack_label = runtime_stack if isinstance(runtime_stack, str) else STACK_HOOKS.get().default_stack_id
+    return {
+        "schema": WATERFALL_SCHEMA,
+        "model": winner_case.model.name,
+        "hardware_sku": winner_case.machine.sku or winner_case.machine.name,
+        "runtime_stack": stack_label,
+        "repository": "",
+        "geometry": {"phase": phase, "tokens": tokens, "context": context, "sequences": sequences, "scope": scope},
+        "monotonic_verified": eager_monotonic and ship_ns + tol >= prop_ns and prop_ns + tol >= target_ns and target_ns + tol >= roof_ns,
+        "eager_vs_shipping_monotonic": eager_monotonic,
+        "waterfall": plain_json_object(normalize_json_object(wf)),
+        "efficiency_reference": {"physical_ideal_ms": round(roof_ms, MS_PRECISION_DIGITS), "basis": "physical_1p0x_critical_path_roofline"},
+    }
+
+
 def _evaluate_winner_analysis(
     *,
     solved: Mapping[str, JsonTree],
@@ -803,9 +761,8 @@ def _evaluate_winner_analysis(
     max_batched = parsed_rec.runtime.max_num_batched_tokens
     acceptance = parsed_rec.runtime.mtp_acceptance_length
     rec_accept = acceptance.value if acceptance.present else None
-    del parsed_rec
     _reclaim_sweep_memory()
-    wf_kw = FeatureTrackComposeOptions(
+    wf_kw: dict[str, JsonTree] = dict(
         tp=par.tp, dp=par.dp, ep=par.ep, pp=par.pp, pcp=par.pcp, dcp=par.cp,
         parallel="fixed", layers=layers, quant=quant,
         kv_cache_dtype=kv_cache_dtype, indexer_kv_dtype=indexer_kv_dtype,
@@ -826,14 +783,14 @@ def _evaluate_winner_analysis(
     if ablate_prs:
         if not isinstance(win_seq, int):
             raise ModelingError("solve_feature_ablation_requires_uniform_sequences")
-        waterfall = compare_feature_tracks(
-            model, hardware=hardware, runtime_stack=runtime_stack,
+        waterfall = _compare_feature_tracks_clean(
+            winner_case=parsed_rec, request=request, runtime_stack=runtime_stack,
             phase=win_phase, tokens=win_tokens, context=win_context,
-            sequences=win_seq, scope=win_scope, ablate_prs=True, admission_mode=request.admission_mode,
-            **wf_kw,
+            sequences=win_seq, scope=win_scope, admission_mode=request.admission_mode,
         )
         waterfall["structural_cohorts"] = len(cohort_plan.cohorts)
         waterfall["full_model_layers"] = full_model_layers
+    del parsed_rec
     export_kw = plain_json_object(normalize_json_object(wf_kw))
     exports = (
         artifact_writer(
@@ -1030,7 +987,8 @@ def solve_deployment(
     admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> dict[str, JsonTree]:
     """One-shot deployment solver requiring explicit ``deployment_mode``."""
-    if artifact_writer is None and (xlsx_path is not None or trace_path is not None):
+    effective_writer = artifact_writer if artifact_writer is not None else _DEFAULT_ARTIFACT_WRITER
+    if effective_writer is None and (xlsx_path is not None or trace_path is not None):
         raise ModelingError("solve_artifacts_require_public_solve")
     eff_workers = _resolve_solve_workers(jobs, granted_workers)
     solve_mode, dep_norm, eff_ttft, eff_tpot = _validate_solve_deployment_inputs(
@@ -1107,7 +1065,7 @@ def solve_deployment(
             allow_unbound_formula=allow_unbound_formula,
             efficiency_options=efficiency_options, launch_runtime_binding=launch_runtime_binding,
             efficiency_analyzer=efficiency_analyzer, winner_efficiency_projector=winner_efficiency_projector,
-            artifact_writer=artifact_writer, xlsx_path=xlsx_path,
+            artifact_writer=effective_writer, xlsx_path=xlsx_path,
             trace_path=trace_path, ablate_prs=ablate_prs,
         )
         return {**plain_json_object(wire_mapping(project_json(solution), "deployment_solution"))}
@@ -1119,17 +1077,11 @@ def _search_deployment(
     model: _Spec, hardware: _Spec, *, shared_kw: _SweepOptions, budget: SolveBudgetController,
     deadline: Deadline | None, track: str, apply_target_envelope: bool = False,
     allow_unbound_formula: bool = False,
-    runtime_binding: _Record | None,
 ) -> _Record | None:
     if not budget.can_spend_eval():
         return None
     sweep_kw = shared_kw.copy()
     sweep_kw["raw_eager"] = track == "eager"
-    binding_resolver = None
-    if sweep_kw["deployment_mode"] == "pd_disaggregated" and track == "shipping" and not apply_target_envelope:
-        binding_resolver = functools.partial(
-            _qualify_pd_roles, runtime_binding=runtime_binding, admission_mode=sweep_kw["admission_mode"],
-        )
     if sweep_kw["deployment_mode"] in {"pd_prefill", "pd_disaggregated"} and sweep_kw["ttft_sla_ms"] is None:
         # A standalone prefill case requires a finite TTFT value even for unrestricted sizing.
         sweep_kw["ttft_sla_ms"] = float_info.max
@@ -1137,7 +1089,7 @@ def _search_deployment(
         solved: dict[str, JsonTree] = solve_optimal_deployment(
             model, hardware, feature_track=track, apply_target_envelope=apply_target_envelope,
             allow_unbound_formula=allow_unbound_formula,
-            deadline_monotonic=deadline, binding_resolver=binding_resolver, **sweep_kw,
+            deadline_monotonic=deadline, **sweep_kw,
         )
         return solved
     except TimeoutError as exc:
@@ -1163,7 +1115,7 @@ def _solve_with_comparison(
     dep_norm = shared_kw["deployment_mode"]
     search_deployment = functools.partial(
         _search_deployment, model, hardware, shared_kw=shared_kw, budget=budget,
-        deadline=deadline, runtime_binding=launch_runtime_binding,
+        deadline=deadline,
     )
     solved = search_deployment(
         track=track, apply_target_envelope=target_envelope,
@@ -1176,12 +1128,10 @@ def _solve_with_comparison(
     configuration = solved.get("best_configuration") if solved is not None else None
     best = _record(configuration) if configuration is not None else None
     evaluated: list[_EvaluatedRole] = []
-    gaps: tuple[CapabilityGap, ...] = ()
     unresolved = _integer(search.get("unresolved_candidates", int(solved is None)))
     pending_materialization = 0
     role_cases = _winner_role_cases(solved) if solved is not None and best is not None else ()
     export_requested = xlsx_path is not None or trace_path is not None
-    first_rank = 0
     for role, raw_case in role_cases:
         assert solved is not None and best is not None
         if not budget.can_spend_eval():
@@ -1190,15 +1140,11 @@ def _solve_with_comparison(
         replay_start = monotonic()
         try:
             item = _evaluated_role(
-                raw_case, solved, role=role, first_rank=first_rank, prompt=prompt, output=output,
-                primitive_table=primitive_table, runtime_binding=launch_runtime_binding, track=track,
-                apply_target_envelope=target_envelope,
+                raw_case, solved, role=role, prompt=prompt, output=output,
+                primitive_table=primitive_table, apply_target_envelope=target_envelope,
                 admission_mode=shared_kw["admission_mode"],
                 retain_plan=export_requested and role == role_cases[-1][0],
             )
-        except StackPolicyUnshippable as exc:
-            gaps = exc.gaps
-            break
         except TimeoutError as exc:
             if budget.can_spend_eval():
                 raise
@@ -1208,8 +1154,6 @@ def _solve_with_comparison(
         budget.record_eval(elapsed_ms=(monotonic() - replay_start) * MS_PER_SECOND,
                            aggregate_rss_bytes=int(_current_rss_mb() * _BYTES_PER_MIB))
         evaluated.append(item)
-        if item.binding is not None:
-            first_rank += _integer(best.get("prefill_used_dies") or len(item.binding.ordered_ranks))
     origin_fits = bool(evaluated) and all(item.origin.memory.fits_hbm for item in evaluated)
     efficiency = None
     coverage = budget.finalize(
@@ -1266,11 +1210,11 @@ def _solve_with_comparison(
     failed_memory = next((item.origin.memory for item in evaluated if not item.origin.memory.fits_hbm), None)
     outcome = _record(solved["deployment_outcome"]) if solved is not None else None
     reason = (
-        "stack_policy_shipping_ineligible" if gaps else "hbm_oom" if failed_memory is not None
+        "hbm_oom" if failed_memory is not None
         else f"target_replay_{replay_sla['metric'].removesuffix('_ms')}_sla" if replay_sla is not None and replay_sla_failed
         else _text((outcome or {}).get("limiting_constraint") or "infeasible")
     )
-    feasible = not gaps and not replay_sla_failed and best is not None and (origin_fits or bool(pending_materialization))
+    feasible = not replay_sla_failed and best is not None and (origin_fits or bool(pending_materialization))
     challengers = _shipping_challengers(solved, best) if feasible and solved is not None else []
     rec_dep: dict[str, JsonTree] = {
         "deployment_mode": dep_norm, "winner_mode": solved.get("winner_mode") if feasible and solved is not None else None,
@@ -1350,7 +1294,7 @@ def _solve_with_comparison(
         oom = "hbm" in reason or "oom" in reason
         solution["sla_dimensions"] = (outcome or {}).get("sla_dimensions", [])
         solution["error_code"] = (
-            "SIM_CAPABILITY_GAP_V021" if gaps else "SIM_INFEASIBLE_HBM_OOM" if oom
+            "SIM_INFEASIBLE_HBM_OOM" if oom
             else "SIM_INFEASIBLE_SLA" if "sla" in reason else "SIM_NO_ADMISSIBLE_PLACEMENT"
         )
         tried = tuple(sorted({_integer(row["used_dies"]) for row in candidates if row.get("used_dies")}))
@@ -1376,12 +1320,6 @@ def _solve_with_comparison(
             EMPTY_SLOT, shlex.join(argv), EMPTY_SLOT if min_required is None else Slot.of(min_required),
             Slot.of(_text(basis)) if floor is not None and (basis := floor["lower_bound_basis"]) is not None else EMPTY_SLOT,
         )))
-        if gaps:
-            gap_fields: list[dict[str, JsonTree]] = []
-            for gap in gaps:
-                gap_record: dict[str, JsonTree] = asdict(gap)
-                gap_fields.append(gap_record)
-            solution["capability_gaps"] = gap_fields
         return solution
     assert solved is not None and best is not None
     receipt, bindings = _serving_plan(evaluated, best, challengers, coverage, repro_cmd, num_devices)
@@ -1452,22 +1390,16 @@ def _solve_with_comparison(
             if (xlsx_path is not None and before_solved is not None
                     and before_solved["feasible"] and budget.can_spend_eval()):
                 role, raw_case = _winner_role_cases(before_solved)[-1]
-                first_rank = _integer(_record(before_solved["best_configuration"]).get("prefill_used_dies") or 0) if role == "pd_decode" else 0
-                try:
-                    baseline = _evaluated_role(
-                        raw_case, before_solved, role=role, first_rank=first_rank, prompt=prompt, output=output,
-                        primitive_table=primitive_table, runtime_binding=launch_runtime_binding,
-                        track=compare_track, retain_plan=True, admission_mode=shared_kw["admission_mode"],
-                    )
-                except StackPolicyUnshippable as exc:
-                    record_degraded("SIM_BASELINE_EXPORT_UNSHIPPABLE", str(exc), component="sim.solve")
-                else:
-                    assert baseline.plan is not None
-                    before_export = {
-                        **before_solved, "export_bundle": (baseline.origin, baseline.plan), "step_request": baseline.request,
-                        "export_case": baseline.case,
-                    }
-                    after_export = export_solved
+                baseline = _evaluated_role(
+                    raw_case, before_solved, role=role, prompt=prompt, output=output,
+                    primitive_table=primitive_table, retain_plan=True, admission_mode=shared_kw["admission_mode"],
+                )
+                assert baseline.plan is not None
+                before_export = {
+                    **before_solved, "export_bundle": (baseline.origin, baseline.plan), "step_request": baseline.request,
+                    "export_case": baseline.case,
+                }
+                after_export = export_solved
             waterfall, exports = _evaluate_winner_analysis(
                 solved=solved, before_solved=before_export, after_solved=after_export, model=model, hardware=hardware,
                 runtime_stack=shared_kw["runtime_stack"], prompt=prompt, output=output,

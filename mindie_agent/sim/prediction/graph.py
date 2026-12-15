@@ -46,9 +46,9 @@ from mindie_agent.sim.prediction.fusion_regions import (
     node_matrix_shape,
     node_primary_shape,
 )
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import project_json
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.feature_plan import CaptureBoundaryPolicy, CoreCaptureMode

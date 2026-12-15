@@ -18,6 +18,11 @@ from math import isfinite
 from re import IGNORECASE, compile
 from typing import Literal
 
+from mindie_agent.contracts.abi_registry.hccl_mc2 import (
+    DISPATCH_FFN_COMBINE,
+    DISPATCH_FFN_COMBINE_BF16,
+    DISPATCH_FFN_COMBINE_W4A8,
+)
 from mindie_agent.contracts.communication import CollectiveKind
 from mindie_agent.contracts.reconciliation import (
     ObservedKernelRecord,
@@ -44,6 +49,10 @@ _PP_DIRECTION = compile(
 )
 _NUMBERED_HCCL_AICPU_KERNEL = compile(r"hcom_[a-z0-9_]+_aicpukernel_[a-z0-9_-]+", IGNORECASE)
 _COMM_TRANSPORTS = frozenset({"communication", "hccl", "hccs", "rdma", "roce", "pcie", "sio", "ub"})
+_FUSED_FFN = frozenset(
+    abi.casefold().removeprefix("aclnn")
+    for abi in (DISPATCH_FFN_COMBINE, DISPATCH_FFN_COMBINE_BF16, DISPATCH_FFN_COMBINE_W4A8)
+)
 
 
 def pp_direction(*labels: str) -> Literal["send", "receive"] | None:
@@ -67,6 +76,18 @@ def classify_comm_event_role(
         return "physical_comm"
     if family == "hccl_aicpu_schedule":
         return "hccl_aicpu_schedule_shadow"
+    # The transport family also includes whole FFNs. Only an independent
+    # communication record can expose their communication time.
+    if (
+        family == "moe_transport"
+        and collective is None
+        and table.strip().casefold() != "communication_op"
+        and any(
+            label.strip().rsplit(".", 1)[-1].casefold().removeprefix("aclnn").replace("_", "") in _FUSED_FFN
+            for label in (name, op_type)
+        )
+    ):
+        return "non_comm"
     if (
         family in {"collective", "moe_transport"}
         or collective is not None

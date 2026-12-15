@@ -41,7 +41,7 @@ from mindie_agent.sim.ir import subgraph_conservation as _sc
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.collectives import ports as _cports
-from mindie_agent.sim.prediction.feedforward import bind_moe_transport_logical
+from mindie_agent.sim.prediction.collectives.moe_transport import bind_moe_transport_logical
 from mindie_agent.sim.prediction.operators.collectives import fabric_physics as _fp_phys
 from mindie_agent.sim.prediction.operators.triton import ALL_TRITON_IMPLEMENTATION_IDS
 from mindie_agent.sim.prediction.rewrite import RewrittenStep
@@ -51,13 +51,13 @@ from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.abi import AbiQueryKey, resolve_l1_backend_kind
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import datapath_for_devices
 from mindie_agent.sim.schema.device_input import MemoryAccessSpec, StarsSpec
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.json_wire import encode_json
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import RecoverSsmBoundary, RequestView
 
 from . import contractions as _ct

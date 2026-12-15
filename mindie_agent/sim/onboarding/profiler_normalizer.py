@@ -44,9 +44,9 @@ from .scoped_profiles import temporary_scaffold_profile
 if TYPE_CHECKING:
     from mindie_agent.contracts.ir.types import Phase
     from mindie_agent.sim.schema.bench_matrix import BenchJson
-    from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
+    from mindie_agent.sim.schema.runtime_contracts import Case
 
 # Onboarding uses Python wire documents, including tuple-backed sequences and
 # explicit None values that must survive capture sealing unchanged.
@@ -184,22 +184,8 @@ def _structural_mla_probe_config(*, indexed: bool = False, topk: int | None = No
         return {**base, "name": "structural-indexed-mla-probe", "hidden_size": int(hidden_size or _DEFAULT_HIDDEN_WIDTH), "num_hidden_layers": 1, "num_attention_heads": _INDEXER_ATTENTION_HEADS, "num_key_value_heads": _INDEXER_ATTENTION_HEADS, "q_lora_rank": _MLA_INDEX_Q_LORA_RANK, "_probe_index_topk": int(topk or _MLA_INDEX_DEFAULT_TOPK)}
     return {**base, "name": "structural-mla-probe", "hidden_size": int(hidden_size or _MLA_HIDDEN_WIDTH), "num_hidden_layers": _MLA_PROBE_LAYERS, "num_attention_heads": _DEFAULT_ATTENTION_HEADS, "num_key_value_heads": 1, "n_routed_experts": _MOE_EXPERT_BANK, "n_shared_experts": _MLA_SHARED_EXPERTS, "num_experts_per_tok": _MOE_TOPK_EXPERTS, "moe_intermediate_size": _MLA_MOE_INTERMEDIATE, "first_k_dense_replace": _MLA_FIRST_K_DENSE_REPLACE}
 def _refresh_probe_single_spine(case_dict: _DocumentDict, *, indexed: bool, index_dtype: str) -> _DocumentDict:
-    from mindie_agent.sim.compose import resolve_case_contracts
-    rt = _copy_document(case_dict.get("runtime") or {})
-    runtime_fields = _copy_document(rt.get("metadata") or {})
-    ss = _copy_document(runtime_fields.get("single_spine") or {})
-    ci = ss.get("contract_inputs")
-    if not isinstance(ci, Mapping):
-        return case_dict
-    ci_copy = dict(ci)
-    if indexed:
-        ci_copy["requested_options"] = {**_copy_document(ci_copy.get("requested_options") or {}), "indexer_kv_dtype": index_dtype}
-    ss["contract_inputs"] = ci_copy
-    updated = {**case_dict, "runtime": {**rt, "metadata": {**runtime_fields, "single_spine": ss}}}
-    sc, qp, lp = resolve_case_contracts(updated)
-    if qp is not None and lp is not None:
-        ss.update({"quant_plan_digest": qp.plan_digest, "quant_provenance": qp.provenance, "kv_cache_abi_count": len(qp.kv_cache_abi), "index_cache_abi_count": len(qp.index_cache_abi), "recurrent_state_abi_count": len(qp.recurrent_state_abi), "prepared_weights": [i.allocation_id for i in qp.prepared_weights], "packed_groups_count": len(qp.packed_groups), "lowering_plan_digest": lp.plan_digest, "allowed_rewrite_tracks": list(lp.allowed_rewrite_tracks), "recipe_bindings_count": len(lp.recipe_bindings), "scenario_contract_digest": sc.digest() if sc is not None else ""})
-    return updated
+    del case_dict, indexed, index_dtype
+    raise ModelingError("resolve_case_contracts_requires_sim_resolve")
 def _compose_structural_probe_case(sku: str, topo_opts: _Document, *, indexed: bool = False,
     topk: int | None = None, hidden_size: int | None = None, single_layer: bool = False, index_dtype: str = "bf16",
     index_head_dim: int | None = None, profile_override: ResolvedSkuProfile | None = None,) -> _DocumentDict:

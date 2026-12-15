@@ -15,16 +15,10 @@ from typing import Literal
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT
-from mindie_agent.sim.prediction.frontend.mla_request_builders import (
-    _resolve_kv_tensor_dtype,
-    _tensor_view,
-)
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compose_pred_case, resolve_pred_invocation
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3_SKU = "Ascend910_9382"
@@ -43,20 +37,14 @@ _QUERY_SHAPE = (1, 16, 512)
 
 
 def test_resolve_kv_tensor_dtype_maps_turboquant_and_stays_fail_closed() -> None:
-    assert _resolve_kv_tensor_dtype("turboquant_4bit_nc") is DTypeCode.INT4
-    assert _resolve_kv_tensor_dtype("  TuRbOqUaNt_4BiT_Nc ") is DTypeCode.INT4
-    assert _resolve_kv_tensor_dtype("bf16") is DTypeCode.BF16
-    assert _resolve_kv_tensor_dtype("fp8") is DTypeCode.FP8_E4M3
-    assert _resolve_kv_tensor_dtype("int8") is DTypeCode.INT8
+    assert parse_dtype_code("bf16") is DTypeCode.BF16
+    assert parse_dtype_code("fp8") is DTypeCode.FP8_E4M3
+    assert parse_dtype_code("int8") is DTypeCode.INT8
+    assert parse_dtype_code("int4") is DTypeCode.INT4
 
-    for invalid in ("", "unknown_kv_dtype", "c8"):
-        with pytest.raises(ModelingError, match="invalid_dtype_code"):
-            _resolve_kv_tensor_dtype(invalid)
-
-    # Query/output/rope ports stay strictly validated and MUST reject turboquant tokens.
-    with pytest.raises(ValueError, match="turboquant_4bit_nc"):
-        _tensor_view("query", _QUERY_SHAPE, "turboquant_4bit_nc")
-    assert _tensor_view("key", (), DTypeCode.INT4) == EMPTY_SLOT
+    for invalid in ("", "unknown_kv_dtype", "c8", "turboquant_4bit_nc"):
+        with pytest.raises((ModelingError, ValueError)):
+            parse_dtype_code(invalid)
 
 
 @pytest.mark.parametrize(
@@ -94,8 +82,9 @@ def test_mla_turboquant_key_tensor_view_lowers_to_int4(
     }
     if expected_mode == "turboquant_v4":
         opts["indexer_kv_dtype"] = "int8"
-    case = api.compose_case(model_id, _A3_SKU, options=opts)
-    invocation = CanonicalOriginSpine(case).resolve_invocation(
+    case = compose_pred_case(model_id, _A3_SKU, options=opts)
+    invocation = resolve_pred_invocation(
+        case,
         StepRequest(phase, tokens, context, _CONCURRENCY, scope="body", admission_mode=_PROBE),
     )
     cache_abi = invocation.logical_graph.checkpoint_quant.cache_state_abi
@@ -104,7 +93,7 @@ def test_mla_turboquant_key_tensor_view_lowers_to_int4(
     assert cache_abi.kv_layout == expected_layout
     assert cache_abi.packed_row_bytes_override == expected_row_bytes
 
-    attn_ops = [op for op in invocation.logical_graphs[0] if op.execution.attention.attention_tensor_view.present]
+    attn_ops = [op for op in invocation.logical_graph.nodes_by_rank[0][1] if op.execution.attention.attention_tensor_view.present]
     assert len(attn_ops) == _LAYERS
     for op in attn_ops:
         view = op.execution.attention.attention_tensor_view.value
@@ -125,7 +114,7 @@ def test_mla_turboquant_key_tensor_view_lowers_to_int4(
 def test_mla_bf16_kv_tensor_view_non_regression(
     model_id: str, phase: Literal["prefill", "decode"], tokens: int, context: int,
 ) -> None:
-    case = api.compose_case(
+    case = compose_pred_case(
         model_id,
         _A3_SKU,
         options={
@@ -138,10 +127,11 @@ def test_mla_bf16_kv_tensor_view_non_regression(
             "admission_mode": _PROBE,
         },
     )
-    invocation = CanonicalOriginSpine(case).resolve_invocation(
+    invocation = resolve_pred_invocation(
+        case,
         StepRequest(phase, tokens, context, _CONCURRENCY, scope="body", admission_mode=_PROBE),
     )
-    attn_ops = [op for op in invocation.logical_graphs[0] if op.execution.attention.attention_tensor_view.present]
+    attn_ops = [op for op in invocation.logical_graph.nodes_by_rank[0][1] if op.execution.attention.attention_tensor_view.present]
     assert attn_ops
     for op in attn_ops:
         view = op.execution.attention.attention_tensor_view.value

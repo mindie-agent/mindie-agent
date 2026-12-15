@@ -13,7 +13,7 @@
 from dataclasses import replace
 
 import pytest
-from mindie_agent.sim import compose_case, parse_case
+from mindie_agent.sim import parse_case
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.engine import Allocation, Engine, Resource
@@ -34,6 +34,7 @@ from mindie_agent.sim.prediction.scheduling import (
 )
 from mindie_agent.sim.schema.operators import AllocationEffect, StateEffect, WorkItem, WorkSet
 from mindie_agent.sim.schema.subgraphs import EventPortSpec, PortSet
+from tests.sim.hub._fixtures import compose_hub_case
 
 pytestmark = pytest.mark.tier0
 
@@ -46,7 +47,7 @@ def _seed(finish, *, requests=False):
         )
         memory = scheduler = None
         if requests:
-            case = parse_case(compose_case(
+            case = parse_case(compose_hub_case(
                 "qwen3-32b", "Ascend950DT_9582", tp=1, layers=1,
                 prompt_tokens=3, output_tokens=3, concurrency=2,
             ))

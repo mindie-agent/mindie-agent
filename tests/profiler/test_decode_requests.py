@@ -25,7 +25,7 @@ from threading import Barrier, Event
 import pytest
 from mindie_agent.cli.main import main
 from mindie_agent.core.sqlite import open_database
-from mindie_agent.profiler import ProfilerUsageError, record_decode_requests
+from mindie_agent.profiler import ProfilerUsageError, inventory_phases, record_decode_requests
 from mindie_agent.profiler.cli.workflow_analysis import bounded_analysis_json
 from mindie_agent.profiler.compare.compare import compare_profiles
 from mindie_agent.profiler.sources.request_timings import read_request_overlap
@@ -67,10 +67,7 @@ def _run(path: Path, *options: str) -> int:
     return main(["profiler", "analyze", "--root", str(path), "--decode-requests", str(path), *options])
 
 
-def test_phase_preview_returns_whole_device_variants_for_dispatch(
-    capture: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db, report = capture / "msprof_rank0.db", capture / "phases.json"
+def _phase_db(capture: Path, db: Path) -> list[tuple[int, int, tuple[str, ...]]]:
     events = []
     with (capture / "kernel_details.csv").open() as source, closing(open_database(db)) as con, con:
         con.executescript("""
@@ -91,10 +88,39 @@ def test_phase_preview_returns_whole_device_variants_for_dispatch(
             # One string ID per event, including repeated names. Descriptors remain inline.
             con.execute("INSERT INTO STRING_IDS VALUES (?,?)", (key, values[0]))
             con.execute("INSERT INTO COMPUTE_TASK_INFO VALUES (?,?,?,?,?,?,?,?,?)", (key, key, *values[1:]))
+    return events
+
+
+def test_same_logit_count_does_not_merge_different_embedding_shapes(capture: Path) -> None:
+    db = capture / "msprof_rank0.db"
+    _phase_db(capture, db)
+    # Last prompt projects the same number of logits as the following generation.
+    # Keep the real draft embeddings intact.
+    with closing(open_database(db)) as con, con:
+        con.execute("UPDATE COMPUTE_TASK_INFO SET inputShapes='32320,7168;13000;1', "
+                    "outputShapes='13000,7168' WHERE globalTaskId=1")
+    report = inventory_phases(db)
+    first, rest = report["ranks"][0]["intervals"]
+    assert first["lm_head_rows"] == rest["lm_head_rows"]
+    assert (first["embedding_rows"], first["load"]) == (13000, "transition")
+    assert (rest["embedding_rows"], rest["count"], rest["load"]) == (10, 6, "stable")
+    window = report["variant_window"]
+    assert window["start_ns"] == rest["start_ns"] == _ORIGIN + _PERIOD
+    assert window["workload"] == "unknown" and not window["steady_decode_candidate"]
+    assert report["top_variants"] and "decode_hint" not in report
+    assert not any("13000" in item["input_shapes"] for item in report["top_variants"])
+
+
+def test_phase_preview_returns_whole_device_variants_for_dispatch(
+    capture: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, report = capture / "msprof_rank0.db", capture / "phases.json"
+    events = _phase_db(capture, db)
     cmd = ["profiler", "inventory", "--root", str(db), "--phases", "--decode-requests", str(capture)]
     assert main([*cmd, "--output", str(report), "--json"]) == 0
     summary = json.loads(capsys.readouterr().out)["payload"]
     window = summary["variant_window"]
+    assert window["workload"] == "decode" and window["steady_decode_candidate"]
     steady, = (row for row in summary["phase_preview"] if row["start_ns"] == window["start_ns"])
     assert window["rank_id"] == steady["rank_id"] and window["end_ns"] == steady["end_ns"]
     assert steady["inside_request_overlap"] and steady["steady_decode_candidate"]
@@ -679,6 +705,15 @@ def test_conflicting_selectors_never_analyze_full_range(
     assert _run(capture, *flags) == 2
     result = capsys.readouterr()
     assert "--decode-requests" in result.out + result.err
+
+
+def test_request_lifetime_does_not_replace_token_arrivals(capture: Path) -> None:
+    path = capture / "profile-requests.json"
+    requests = json.loads(path.read_bytes())
+    requests[0]["first_ns"] -= 1
+    path.write_text(json.dumps(requests))
+    with pytest.raises(ProfilerUsageError, match="record_decode_requests.*without --decode-requests"):
+        read_request_overlap(capture)
 
 
 def test_missing_clock_or_wrong_epoch_is_actionable(capture: Path, capsys: pytest.CaptureFixture[str]) -> None:

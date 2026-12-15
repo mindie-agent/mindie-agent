@@ -18,25 +18,28 @@ import math
 import os
 import sys
 import weakref
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
+from typing import Any
 
 import pytest
 from _support.accel import sku_resources
+from _support.clean_step import compose_clean_case, evaluate_clean_step
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import compose_case, parse_case, predict
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime import accel_build, accel_loader, accel_terms, accel_waves
+from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier1
 
 A2 = "Ascend910B2"
-A3 = "Ascend910_9392"
+A3 = "Ascend910_9362"
 A5 = "Ascend950DT_9582"
 SKUS = (A2, A3, A5)
 THREADS = 16
@@ -75,13 +78,13 @@ class Shape:
         return (self.batch,) + (0,) * (self.dp - 1) if self.sparse else self.batch
 
     def case(self):
-        return parse_case(compose_case(
+        return compose_clean_case(
             self.model, self.sku, admission_mode=_PROBE, tp=self.tp, dp=self.dp, ep=self.ep, pp=1,
             layers=self.layers, max_model_len=self.kv_length,
             max_num_seqs=self.batch, max_num_batched_tokens=self.batch,
             graph_capture_mode="none", mtp_proposal_tokens=0,
             moe_comm_mode="alltoall" if self.sparse else None,
-        ))
+        )
 
 
 EXTREME_SHAPES = (
@@ -131,10 +134,13 @@ class Observation:
             assert self.numbers == pytest.approx(other.numbers, rel=TOLERANCE, abs=TOLERANCE)
 
 
-def _assert_backend(status: dict, backend: str) -> None:
+def _assert_backend(status: Mapping[str, object], backend: str) -> None:
     if backend == "c":
         assert status["accel_backend"] == "c_native", status
-        assert status["native_steps"] > 0, status
+        native_steps = status["native_steps"]
+        assert isinstance(native_steps, int) and native_steps > 0, status
+        expected_path = os.environ.get("MINDIE_C11_SANITIZER_LIBRARY")
+        assert (status["cache_path"] == expected_path) if expected_path else bool(status["cache_path"]), status
     else:
         assert status["accel_backend"] == "python", status
         assert status["native_steps"] == 0, status
@@ -142,24 +148,30 @@ def _assert_backend(status: dict, backend: str) -> None:
 
 def _prediction(case, shape: Shape, backend: str) -> Observation:
     # kv_length includes this decode query, including at the 1M catalog limit.
-    result = predict(
-        case, admission_mode=_PROBE, phase="decode", scope="body", tokens=1, context=shape.kv_length - 1,
-        sequences=shape.sequences, event_limit=0,
+    request = StepRequest(
+        "decode", tokens=1, context=shape.kv_length - 1,
+        sequences=shape.sequences, scope="body", admission_mode=_PROBE,
     )
-    _assert_backend(result["accel_status"], backend)
-    assert result["capacity"]["status"] == "within_declared_capacity", result["capacity"]
-    geometry = result["geometry"]
-    rows = tuple(geometry["valid_query_tokens_by_replica"].values())
-    assert rows == (shape.sequences if shape.sparse else (shape.batch,) * shape.dp)
-    assert geometry["context_tokens"] + geometry["tokens_per_sequence"] == shape.kv_length
-    resources = sorted(result["resources"], key=lambda row: row["resource"])
-    assert result["duration_ms"] > 0 and resources
+    accel_status: dict[str, object] = {}
+    step = evaluate_clean_step(case, request, accel_status_out=accel_status)
+    _assert_backend(accel_status, backend)
+    receipt = step.evaluated_origin
+    assert receipt.summary.step_span_ns > 0 and receipt.kernels
+    assert receipt.memory.fits_hbm, receipt.memory
+    rows = tuple(
+        sum(view.q_len for view in views if not view.padding)
+        for _, views in sorted(step.physical_plan.requests_by_replica)
+    )
+    expected_rows = shape.sequences if isinstance(shape.sequences, tuple) else (shape.batch,) * shape.dp
+    assert rows == expected_rows, (rows, expected_rows)
+    kernel_ids = tuple(f"{k.occurrence_key[0]}:{k.occurrence_key[-1]}" for k in receipt.kernels)
     return Observation(
-        (result["operator_occurrences"], *rows),
-        tuple(row["resource"] for row in resources),
-        (float(result["duration_ms"]), *(
-            float(row[key]) for row in resources for key in ("work", "busy_ms")
-        )),
+        (len(receipt.kernels), *rows),
+        kernel_ids,
+        (
+            float(receipt.summary.step_span_ns),
+            *(float(k.duration_ns) for k in receipt.kernels),
+        ),
     )
 
 
@@ -198,9 +210,13 @@ def _schedule(sku: str, width: int, backend: str, *, explicit_close: bool = True
             assert status["cache_path"] == path
         assert all(event.done for event in events)
         names = tuple(sorted(engine.resources))
+        event_times: list[float] = []
+        for event in events:
+            assert event.started is not None and event.time is not None
+            event_times.extend((float(event.started), float(event.time)))
         numbers = (
             float(engine.now),
-            *(float(value) for event in events for value in (event.started, event.time)),
+            *event_times,
             *(float(value) for name in names for value in (
                 engine.serviced[name], engine.busy_ms[name],
             )),
@@ -234,7 +250,7 @@ def test_sixteen_threads_predict_and_advance(monkeypatch):
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "c")
     shapes = tuple(
         Shape("qwen3-30b-a3b", sku, tp=2, ep=2, batch=batch)
-        for sku, batch in zip(SKUS, (1, 2, 4), strict=True)
+        for sku, batch in zip((A3, A5, A5), (1, 2, 4), strict=True)
     )
     cases = tuple(shape.case() for shape in shapes)
     widths = (64, 72, 80)
@@ -276,8 +292,8 @@ def test_engine_arena_growth_reuse_close_and_gc():
     # Warm the allocator, including ASan quarantine, before sampling current RSS.
     # A lost arena grows by multiple MiB per cycle, so a 64 MiB budget across
     # both measured windows allows allocator slack and still detects gross leaks.
-    rss = []
-    observations = {}
+    rss: list[int] = []
+    observations: dict[tuple[str, int], Observation] = {}
     for first, last in ((0, 64), (64, 160), (160, 256)):
         references = []
         for index in range(first, last):
@@ -297,7 +313,7 @@ def test_engine_arena_growth_reuse_close_and_gc():
 
 def _minimal_wave_plan(work: float) -> accel_terms.PackedWavePlan:
     i32, u8, dbl = ctypes.c_int32, ctypes.c_uint8, ctypes.c_double
-    arrays = {
+    arrays: dict[str, ctypes.Array[Any]] = {
         "wave_wsig": (i32 * 1)(0),
         "core_res_off": (i32 * 2)(0, 1),
         "core_res_units": (i32 * 1)(0),
@@ -352,6 +368,7 @@ def test_engine_close_releases_periodic_wave_arena_immediately():
     assert result.present
     assert math.isclose(result.value[0], 2.5, rel_tol=0.0, abs_tol=TOLERANCE)
     backend = engine._accel.value if engine._accel.present else None
+    assert backend is not None
     arena = backend.wave_arena.value
     assert not arena.closed
     engine.close()

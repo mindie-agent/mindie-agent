@@ -18,7 +18,6 @@ from functools import lru_cache
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import compare_modeling
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.comparison import ResidentEdge, ResidentReplay
@@ -33,10 +32,12 @@ from mindie_agent.sim.modeling.decision import assess_candidate, rank_candidates
 from mindie_agent.sim.modeling.fusion_finder import _discover
 from mindie_agent.sim.modeling.opportunity_engine import ModelingReplay, local_optimization_trials
 from mindie_agent.sim.modeling.report_builder import record_plan_execution
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    compile_modeling_step,
+)
 
 pytestmark = pytest.mark.tier0
 _MODE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -44,25 +45,36 @@ _A5 = "Ascend950DT_9582"
 
 
 @lru_cache(maxsize=6)
-def _case_a3b(*, mode: int = 0, capture: str = "full") -> Case:
-    return compose_case("qwen3.6-35b-a3b", _A5, options={
-        "admission_mode": _MODE, "layers": 1, "tp": 1, "dp": 2, "ep": 2, "quant": "w8a8_mxfp8",
-        "concurrency": 2, "prompt_tokens": 4096, "output_tokens": 128,
-        "runtime_stack": "vllm_ascend", "moe_comm_mode": "dynamic",
-        "installed_providers": ["cann_ops_transformer"], "enable_fused_mc2": mode,
-        "multistream_overlap_shared_expert": False, "graph_capture_mode": capture,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    })
+def _case_a3b(*, mode: int = 0, capture: str = "full") -> SimulationSpec:
+    return build_modeling_spec(
+        "qwen3.6-35b-a3b",
+        _A5,
+        layers=1,
+        tp=1,
+        dp=2,
+        ep=2,
+        quant="w8a8_mxfp8",
+        concurrency=2,
+        prompt_tokens=4096,
+        output_tokens=128,
+        moe_comm_mode="dynamic",
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=mode,
+        multistream_shared_expert=False,
+        capture=capture,
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=_MODE,
+    )
 
 
-def _req_a3b() -> StepRequest:
-    return StepRequest("decode", tokens=1, sequences=(1, 1), context=4096, scope="model", admission_mode=_MODE)
+def _req_a3b() -> DecodeRequest:
+    return DecodeRequest(bs=1, ctx=4096)
 
 
 @lru_cache(maxsize=4)
 def _compiled_a3b(*, mode: int = 0) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-    _, _, graph, plan = compile_origin_step(_case_a3b(mode=mode), _req_a3b())
-    return graph, plan
+    compiled = compile_modeling_step(_case_a3b(mode=mode), _req_a3b())
+    return compiled.logical_graph, compiled.physical_plan
 
 
 @lru_cache(maxsize=4)
@@ -142,12 +154,11 @@ def test_residency_edge_change_blocks_subtraction_while_zero_control_stays_zero(
 
 
 def test_collective_local_substitution_must_not_match_across_different_hccl_rank_sets() -> None:
-    case = compose_case("qwen3-32b", _A5, options={
-        "admission_mode": _MODE, "layers": 1, "tp": 2, "quant": "bf16",
-        "runtime_stack": "vllm_ascend", "graph_capture_mode": "none",
-    })
-    request = StepRequest("decode", admission_mode=_MODE, tokens=1, context=16, scope="model")
-    _, _, graph, plan = compile_origin_step(case, request)
+    spec = build_modeling_spec(
+        "qwen3-32b", _A5, layers=1, tp=2, quant="bf16", capture="none", admission_mode=_MODE,
+    )
+    compiled = compile_modeling_step(spec, DecodeRequest(bs=1, ctx=16))
+    graph, plan = compiled.logical_graph, compiled.physical_plan
 
     def with_aicpu(src: PhysicalKernelPlan, ranks: tuple[int, ...]) -> PhysicalKernelPlan:
         return _map_kernels(
@@ -209,7 +220,7 @@ def test_resident_increment_must_not_match_when_resident_ub_unit_set_changes() -
 
 def test_combined_local_fusion_and_switch_marginals_preserve_zero_and_negative_signs() -> None:
     base, eager = _case_a3b(mode=0, capture="full"), _case_a3b(mode=0, capture="none")
-    comp = compare_modeling(
+    comp = compare_modeling_specs(
         base, _req_a3b(), alternatives=(("eager", eager),),
         target_reduction_pct=10, local_fusion=True, local_trials=True,
     )

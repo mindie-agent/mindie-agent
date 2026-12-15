@@ -13,9 +13,19 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim import api
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.disaggregated.handoff import compute_pd_handoff_plan
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.spec import (
+    UNSET,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from mindie_agent.sim.sweep.pd import (
     _prefill_prefix_split,
     _prefill_workspace_tokens,
@@ -23,12 +33,45 @@ from mindie_agent.sim.sweep.pd import (
 )
 
 
+def _compose_pd_case(
+    model: str,
+    sku: str,
+    *,
+    layers: int = 1,
+    tp: int = 2,
+    prompt_tokens: int = 32,
+    output_tokens: int = 2,
+    quant: str = "bf16",
+    kv_cache_dtype: str = "bf16",
+    role: str = "colocated",
+    ttft_slo_ms: float | None = None,
+    tpot_slo_ms: float | None = None,
+):
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=tp),
+        parallel=ParallelSpec(tp=tp, dp=1, ep=1, pp=1),
+        opt=OptimizationSpec(quant=quant, kv_cache_dtype=kv_cache_dtype),
+        workload=WorkloadSpec(
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            concurrency=1,
+            role=role,
+            ttft_slo_ms=ttft_slo_ms if ttft_slo_ms is not None else UNSET,
+            tpot_slo_ms=tpot_slo_ms if tpot_slo_ms is not None else UNSET,
+        ),
+        expert=ExpertOverrides(layers=layers),
+        admission_tier="structural_probe",
+    )
+    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
+    return case
+
+
 @pytest.fixture(scope="module")
 def pd_cases():
-    options = dict(layers=1, tp=2, prompt_tokens=32, output_tokens=2, quant="bf16", kv_cache_dtype="bf16")
     return (
-        api.compose_case("qwen3-32b", "a3", options={**options, "role": "pd_prefill", "ttft_slo_ms": 100}),
-        api.compose_case("qwen3-32b", "a3", options={**options, "role": "pd_decode", "tpot_slo_ms": 100}),
+        _compose_pd_case("qwen3-32b", "Ascend910_9362", role="pd_prefill", ttft_slo_ms=100.0),
+        _compose_pd_case("qwen3-32b", "Ascend910_9362", role="pd_decode", tpot_slo_ms=100.0),
     )
 
 
@@ -59,9 +102,7 @@ def test_pd_sweep_finite_arrivals_raise_latency_and_fail_tpot_sla(pd_cases):
 
 
 def test_kv_handoff_transfers_valid_rows_and_reserves_physical_tail_pages():
-    case = api.compose_case("deepseek-v3.2", "a5", options={
-        "layers": 1, "tp": 1, "kv_cache_dtype": "bf16",
-    })
+    case = _compose_pd_case("deepseek-v3.2", "Ascend950DT_9582", layers=1, tp=1, kv_cache_dtype="bf16")
     page_tokens = case.runtime.kv_block_size
     tokens = 6 * page_tokens + 1
     memory = Memory(case)

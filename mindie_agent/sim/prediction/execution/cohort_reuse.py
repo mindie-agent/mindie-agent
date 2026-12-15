@@ -66,8 +66,8 @@ from mindie_agent.sim.schema.parallel import ParallelSpec, local_tp_groups
 
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.topology import Topology
-    from mindie_agent.sim.schema.case import Case, Software
     from mindie_agent.sim.schema.hardware import Hardware, PhysicalRankMap
+    from mindie_agent.sim.schema.runtime_contracts import Case, Software
 
 RANK_GROUP = 1
 REUSE_OFF = "off"

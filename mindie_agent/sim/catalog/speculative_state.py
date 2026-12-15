@@ -44,7 +44,6 @@ from mindie_agent.sim.catalog.cache_sizes import _ceil_div, exact_element_bytes
 from mindie_agent.sim.catalog.config import _float, _int, config_mapping
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
@@ -55,6 +54,7 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
 
 ZERO = 0

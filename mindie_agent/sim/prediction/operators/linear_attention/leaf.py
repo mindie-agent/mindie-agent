@@ -90,7 +90,7 @@ from mindie_agent.sim.schema.common import (
 )
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, SourceRef
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.scenario import PhysicalFeasibilityVerdict
+from mindie_agent.sim.schema.scenario_contracts import PhysicalFeasibilityVerdict
 
 # Arch35 VectorCompute (chunk_gated_delta_rule_vector_compute.h & stage{1,2}_vf.h)
 # Exact 64-FP32-lane SIMD issue counts per AIV per full 64-token chunk (2 AIVs/head):

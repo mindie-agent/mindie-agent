@@ -23,11 +23,11 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.primitives.loader import resolve_sim_rate_overlay
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, datapath_for_die
 from mindie_agent.sim.schema.hardware import Device, Hardware
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 _US_PER_S = 1_000_000
 _MX_GROUP = 32

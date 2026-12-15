@@ -140,24 +140,38 @@ def _qbmm_abi_from_op(op: LogicalOpNode):
 
 @lru_cache(maxsize=8)
 def _parsed_sim_case(model: str, hardware: str, quant: str):
-    from mindie_agent.sim.compose import compose_case
-    from mindie_agent.sim.prediction.structure import parse_case
-
-    composed = compose_case(
-        model, hardware,
-        tp=1, dp=1, ep=1, quant=quant, prompt_tokens=1024,
-        output_tokens=1, concurrency=1, layers=1,
-        num_devices=1, ranks_per_node=1,
+    from mindie_agent.sim.resolve import resolve_scenario
+    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+    from mindie_agent.sim.spec import (
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        SimulationSpec,
+        WorkloadSpec,
     )
-    return parse_case(composed)
+
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=hardware, num_devices=1, ranks_per_node=1),
+        parallel=ParallelSpec(tp=1, dp=1, ep=1),
+        opt=OptimizationSpec(quant=quant),
+        workload=WorkloadSpec(prompt_tokens=1024, output_tokens=1, concurrency=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="counterfactual_hypothesis",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    case, *_ = bridge_scenario_to_contracts(scenario)
+    return scenario, case
 
 
 @lru_cache(maxsize=16)
 def _sim_predictions_cached(canonical_json: str):
     request_rows = json.loads(canonical_json)
-    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.frontend import build_logical_graph
     from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
-    from mindie_agent.sim.schema.step import StepRequest
+    from mindie_agent.sim.resolve import resolve_step
+    from mindie_agent.sim.spec import PrefillRequest
 
     predictions = []
     for request in request_rows:
@@ -176,12 +190,10 @@ def _sim_predictions_cached(canonical_json: str):
             continue
         hardware = conditions["hardware"]
         tokens = int(request_abi["inputs"][0]["shape"][0])
-        case = _parsed_sim_case(conditions["model"], hardware, conditions["quant"])
-        spine = CanonicalOriginSpine(case)
-        step = StepRequest(phase="prefill", tokens=tokens, context=0, scope="body")
-        logical_graph = spine.build_logical_graph(step, spine.resolve_environment(step))
+        scenario, case = _parsed_sim_case(conditions["model"], hardware, conditions["quant"])
+        built = build_logical_graph(resolve_step(scenario, PrefillRequest(bs=1, prompt_len=tokens)))
         op = next(
-            item for item in logical_graph.nodes_by_rank[0][1]
+            item for item in built.nodes_by_rank[0][1]
             if item.semantic_kind == "gemm" and item.op_id.rsplit(".", 1)[-1] == "output")
         abi, abi_gap = _qbmm_abi_from_op(op)
         if abi is None:

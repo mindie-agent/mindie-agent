@@ -71,11 +71,11 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, align_up
 from mindie_agent.sim.schema.model import ModelSpec, WorkloadSpec
 from mindie_agent.sim.schema.model_types import QuantSpec, VisionSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
 
 VISION_QKV_PROJECTIONS = 3

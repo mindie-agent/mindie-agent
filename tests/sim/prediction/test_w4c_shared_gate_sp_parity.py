@@ -15,27 +15,56 @@ vllm-ascend ``Qwen3NextSparseMoeBlock`` / ``AscendSharedFusedMoE`` evaluate
 hidden states and only then reduce-scatter the gated shared output, so the
 gate ``MatMulV2 -> Sigmoid -> Mul`` chain runs on the gathered rows.
 """
+from __future__ import annotations
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
 
-def _ops(options: dict[str, object], sequences: int):
-    case = compose_case("qwen3.6-35b-a3b", "Ascend910_9362", options={"admission_mode": _PROBE, "layers": 4, **options})
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", 1, 4096, sequences, scope="model", admission_mode=_PROBE))
-    compiled = spine.compile_invocation(invocation.program, invocation)
+def _compile_step(model: str, sku: str, options: dict[str, object], sequences: int):
+    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
+    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
+    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    sp = options.get("sp")
+    flashcomm1 = options.get("enable_flashcomm1")
+    layers = options.get("layers")
+    quant = options.get("quant")
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, sp=sp if isinstance(sp, bool) else UNSET),
+        opt=OptimizationSpec(
+            quant=quant if isinstance(quant, str) else UNSET,
+            flashcomm1=flashcomm1 if isinstance(flashcomm1, bool) else UNSET,
+        ),
+        expert=ExpertOverrides(layers=layers if isinstance(layers, int) else UNSET),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=sequences, ctx=4096))
+    compiled = compile_logical_step(step)
     compiled.physical_plan.validate_executable_abis()
     receipt = compiled.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    return {op.op_id: op for _, nodes in compiled.logical_nodes for op in nodes}
+    return compiled
+
+
+def _ops(options: dict[str, object], sequences: int) -> dict[str, LogicalOpNode]:
+    compiled = _compile_step("qwen3.6-35b-a3b", "Ascend910_9362", {"layers": 4, **options}, sequences)
+    return {op.op_id: op for _, nodes in compiled.verified_program.graph.nodes_by_rank for op in nodes}
 
 
 def test_shared_gate_runs_on_gathered_rows_before_sp_reduce_scatter() -> None:
@@ -59,13 +88,7 @@ def test_shared_gate_without_sequence_parallel_keeps_local_rows() -> None:
 
 
 def _kernel_counts(model: str, sku: str, options: dict[str, object]) -> dict[str, int]:
-    case = compose_case(model, sku, options={"admission_mode": _PROBE, **options})
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", 1, 4096, 4, scope="model", admission_mode=_PROBE))
-    compiled = spine.compile_invocation(invocation.program, invocation)
-    compiled.physical_plan.validate_executable_abis()
-    receipt = compiled.physical_plan.verify_work_conservation().value
-    assert receipt.is_clean, receipt.violations
+    compiled = _compile_step(model, sku, options, sequences=4)
     counts: dict[str, int] = {}
     for kernel in compiled.physical_plan.kernels_by_rank[0][1]:
         for sym in kernel.abi_binding.device_kernel_expansion:
@@ -88,4 +111,3 @@ def test_standard_add_rmsnorm_bias_does_not_fuse_dynamic_mx_quant() -> None:
     assert counts.get("RmsNormDynamicMxQuant", 0) == 1
     assert counts.get("AddRmsNormBias", 0) == 8
     assert counts.get("DynamicMxQuant", 0) == 7
-

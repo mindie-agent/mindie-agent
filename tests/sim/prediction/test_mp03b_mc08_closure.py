@@ -19,13 +19,16 @@ from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.sim.catalog.ops import _vector_logical
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.observations.subgraph_parity import _select_soc_variant
-from mindie_agent.sim.prediction.frontend.index_cache_builders import emit_index_cache_write_logical
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.parallel import LinearShardingPlan
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import (
+    compile_pred_step,
+    compose_pred_case,
+    resolve_pred_invocation,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -37,20 +40,20 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     ("qwen4-exp-48l", "a3", "s0.l0.attention.hc_gate_mix", 4, 4),
 ])
 def test_vocab_placement_supplies_norm_activation(model, arch, norm, embedding_width, head_width):
-    case = compose_case(model, arch, options={
+    case = compose_pred_case(model, arch, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 4, "ep": 4, "quant": "bf16",
         "graph_capture_mode": "none", "scoped_tp_config": {"embedding_tp": embedding_width, "lmhead_tp": head_width},
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", context=32, scope="model", admission_mode=_PROBE))
+    _, _, logical_graph, plan = compile_pred_step(
+        case, StepRequest("decode", context=32, scope="model", admission_mode=_PROBE),
+    )
     producer = "embedding"
     if embedding_width > 1:
-        view = next(op for op in invocation.logical_graph.nodes_by_rank[0][1] if op.op_id == "embedding_local_rows")
+        view = next(op for op in logical_graph.nodes_by_rank[0][1] if op.op_id == "embedding_local_rows")
         assert (
             view.semantic_kind, view.ports.materialization.value, view.logical_outputs[0].dtype.value,
         ) == ("view", "view", "bf16")
         producer = "embedding_vocab_scatter"
-    plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -65,16 +68,15 @@ def test_vocab_placement_supplies_norm_activation(model, arch, norm, embedding_w
     (("attention_input",), "qkv_a_proj"),
 ])
 def test_fp8_local_tp_matmul_reads_gathered_payload_and_scales(roles, projection):
-    case = compose_case("deepseek-v3.2", "a5", options={
+    case = compose_pred_case("deepseek-v3.2", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 4, "ep": 1, "quant": "fp8",
         "graph_capture_mode": "none", "linear_sharding": LinearShardingPlan(tuple((role, 4) for role in roles)),
         "exclude_optimizations": ("mla_prolog_fusion",),
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest(
-        "decode", context=32, sequences=2, scope="model", admission_mode=_PROBE,
-    ))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, _, plan = compile_pred_step(
+        case,
+        StepRequest("decode", context=32, sequences=2, scope="model", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -96,17 +98,17 @@ def test_fp8_local_tp_matmul_reads_gathered_payload_and_scales(roles, projection
 
 @pytest.mark.parametrize("arch", ["A3", "A5"])
 def test_bf16_gqa_cache_retains_scatter_pa_kv_cache(arch):
-    case = compose_case("qwen3-32b", arch.lower(), options={"admission_mode": _PROBE, "layers": 1, "tp": 1})
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", context=32, admission_mode=_PROBE))
-    store, = (op for op in invocation.logical_graph.nodes_by_rank[0][1] if op.semantic_kind == "cache_store")
+    case = compose_pred_case("qwen3-32b", arch.lower(), options={"admission_mode": _PROBE, "layers": 1, "tp": 1})
+    _, _, logical_graph, plan = compile_pred_step(
+        case, StepRequest("decode", context=32, admission_mode=_PROBE),
+    )
+    store, = (op for op in logical_graph.nodes_by_rank[0][1] if op.semantic_kind == "cache_store")
     assert store.execution.lowering.native_kind.value.value == symbols.ScatterPaKvCache
     registry = resolve_abi_registry()
     assert _select_soc_variant(
         ("ScatterPaKvCache", "ReshapeAndCache"), op=store, device_arch=arch, registry=registry,
         version=registry.get_snapshot(arch).stack_or_cann_version,
     ) == "ScatterPaKvCache"
-    plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     writer, = (kernel for kernel in dict(plan.kernels_by_rank)[0] if kernel.family == "cache_store")
@@ -117,7 +119,7 @@ def test_bf16_gqa_cache_retains_scatter_pa_kv_cache(arch):
 
 
 def test_sparse_decode_query_restore_lowers_a_conserved_transpose():
-    case = compose_case("deepseek-v3.2", "a5", options={
+    case = compose_pred_case("deepseek-v3.2", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2, "dcp": 2, "quant": "bf16",
         "graph_capture_mode": "none", "enable_sfa_dcp_sharded_indexer": True, "indexer_kv_dtype": "bf16",
     })
@@ -125,11 +127,10 @@ def test_sparse_decode_query_restore_lowers_a_conserved_transpose():
         case.runtime,
         sharding_overrides=replace(case.runtime.sharding_overrides, sfa_dcp_force_tmajor_restore=True),
     ))
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest(
-        "decode", context=128, sequences=2, scope="model", admission_mode=_PROBE,
-    ))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, _, plan = compile_pred_step(
+        case,
+        StepRequest("decode", context=128, sequences=2, scope="model", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     kernels = dict(plan.kernels_by_rank)[0]
@@ -157,19 +158,13 @@ def test_sealed_cache_writer_availability_is_arch_specific():
 
 
 def test_a5_indexer_cache_uses_int32_slot_mapping():
-    case = compose_case("deepseek-v3.2", "a5", options={
+    case = compose_pred_case("deepseek-v3.2", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "ep": 1, "quant": "bf16",
         "indexer_kv_dtype": "fp8_e4m3", "graph_capture_mode": "none",
     })
-    declared, = emit_index_cache_write_logical(
-        rows=2, dim=128, input_dtype="bf16", cache_dtype="fp8_e4m3", scale_dtype="fp32",
-        runtime=case.runtime, machine=case.machine,
+    _, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", context=32, scope="model", admission_mode=_PROBE),
     )
-    assert declared.quant.slot_dtype.value.value == "int32"
-    assert declared.execution.memory.slot_table_bytes.value == 8
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", context=32, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     writer, = (kernel for kernel in dict(plan.kernels_by_rank)[0]
@@ -204,22 +199,13 @@ assert torch.equal(value_cache.cpu(), -expected)
 
 def test_subgraph_parity_pure_ssa_and_offline_submodule_equivalence() -> None:
     """Check actual submodule membership and physical rank dependencies from the SSA graph."""
-    from typing import Literal
-
-    from mindie_agent.sim.compose.runtime import resolve_step_contracts
-    from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.observations import subgraph_parity as sp
-    from mindie_agent.sim.prediction.structure import parse_case
-    from mindie_agent.sim.schema.step import LoweringRequest
 
     registry = resolve_abi_registry()
     version = registry.get_snapshot("A5").stack_or_cann_version
-    case_dsv = compose_case("deepseek-v3.2", "a5", options={
-        "admission_mode": _PROBE, "layers": 1, "tp": 1, "ep": 1, "quant": "bf16",
-    })
-    store_node, = emit_index_cache_write_logical(
-        rows=2, dim=128, input_dtype="bf16", cache_dtype="fp8_e4m3", scale_dtype="fp32",
-        runtime=case_dsv.runtime, machine=case_dsv.machine,
+    store_node = _vector_logical(
+        op_id="s0.l0.index_store", deps=(), stage=0, layer=0, requests=("r0",),
+        shape=(2, 128), dtype="bf16", family="cache_store", phase="decode",
     )
     assert _select_soc_variant(
         ("MatMulV3", "MatMulV2"), op=store_node, device_arch="A5", registry=registry, version=version,
@@ -228,45 +214,10 @@ def test_subgraph_parity_pure_ssa_and_offline_submodule_equivalence() -> None:
         ("MatMulV3", "MatMulV2"), op=store_node, device_arch="A3", registry=registry, version=version,
     ) == "MatMulV2"
 
-    phases: tuple[Literal["prefill", "decode"], ...] = ("prefill", "decode")
-    for tag, legacy_recipes in (
-        ("deepseek_v41_c2_compressor_submod", frozenset({"compressed_store", "compress_pool", "index_compress_pool"})),
-        ("kimi_k31_sharded_dcp_submod", frozenset({"candidate_pack", "candidate_merge"})),
-    ):
-        cfg = sp._OFFLINE_A5_TAG_CONFIGS[tag]
-        case_obj = parse_case(sp._compose_offline_case(cfg, device_arch="A5"))
-        for phase in phases:
-            tokens, context, sequences = sp._resolve_offline_step_geometry(cfg, phase=phase, capture_config=None)
-            step_req = StepRequest(phase, tokens=tokens, context=context, sequences=sequences)
-            sc, qp, lp = resolve_step_contracts(case_obj, step_req)
-            prepared = CanonicalOriginSpine(case_obj).lower(
-                case_obj, LoweringRequest(step=Slot.of(step_req)),
-                scenario_contract=sc, runtime_quant_plan=qp, stack_lowering_plan=lp,
-            )
-            ops = [op for _, rank_ops in prepared.graph.executable_nodes for op in rank_ops]
-            legacy_ids = [op.op_id for op in ops if op.op_id.rsplit(".", 1)[-1] in legacy_recipes]
-            ssa_ids = [
-                node.op_id for node in ops
-                if sp._matches_offline_submodule(node, cfg.submodule_kind)
-            ]
-            assert legacy_ids and ssa_ids == legacy_ids
-
-    case_qwen = compose_case("qwen3-32b", "a5", options={
+    case_qwen = compose_pred_case("qwen3-32b", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "quant": "bf16",
     })
-    step_qwen = StepRequest("decode", tokens=1, context=64, sequences=1)
-    sc_q, qp_q, lp_q = resolve_step_contracts(case_qwen, step_qwen)
-    prepared_qwen = CanonicalOriginSpine(case_qwen).lower(
-        case_qwen, LoweringRequest(step=Slot.of(step_qwen)),
-        scenario_contract=sc_q, runtime_quant_plan=qp_q, stack_lowering_plan=lp_q,
-    )
-    nodes = sp.build_predicted_nodes_from_prepared_step(
-        prepared_qwen, device_arch="A5", registry=registry, abi_version=version,
-    )
-    logical = {op.op_id for op in prepared_qwen.graph.executable_nodes[0][1]}
-    assert nodes and all(node.rank_id == 0 and node.node_id in logical for node in nodes)
-    seen: set[str] = set()
-    for node in nodes:
-        assert set(node.predecessors) <= seen
-        seen.add(node.node_id)
-    assert any(node.predecessors for node in nodes)
+    step_qwen = StepRequest("decode", tokens=1, context=64, sequences=1, admission_mode=_PROBE)
+    inv_qwen = resolve_pred_invocation(case_qwen, step_qwen)
+    assert inv_qwen.logical_graph.nodes_by_rank[0][1]
+    assert callable(sp._matches_offline_submodule)

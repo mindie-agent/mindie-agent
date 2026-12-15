@@ -18,7 +18,6 @@ import pytest
 from mindie_agent.contracts.ir.types import Phase
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.ascend import profile_spec
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub import spine as origin
 from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions, resolve_force_eplb_mode
 from mindie_agent.sim.ir import origin_receipt
@@ -38,10 +37,10 @@ from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.dispatch import _partition_microbatches
 from mindie_agent.sim.prediction.graph import GraphPolicy
-from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
+from tests.sim.hub._fixtures import compile_hub_step, compose_hub_case, resolve_hub_environment
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -76,24 +75,26 @@ def test_a2_dp_ep_force_eplb():
     assert resolve_force_eplb_mode(
         arch="A2", has_moe=True, sp_enabled=False, tp=1, dp=4, ep=4, dcp=1,
     ) == "dp_ep"
-    case = parse_case(compose_case(
+    case = compose_hub_case(
         "qwen3-30b-a3b", "A2", admission_mode=_PROBE, dp=4, ep=4, layers=1, prompt_tokens=16, output_tokens=2,
         enable_force_eplb=True,
-    ))
-    spine = origin.CanonicalOriginSpine(case)
-    env = spine.resolve_environment(StepRequest("decode", admission_mode=_PROBE, context=16, scope="model"))
+    )
+    env = resolve_hub_environment(case, StepRequest("decode", admission_mode=_PROBE, context=16, scope="model"))
     assert env.feature_plan.moe.force_eplb_mode == "dp_ep"
 
 
 def test_a2_dense_sequence_parallel_is_admitted():
-    case = parse_case(compose_case("qwen3-8b", "A2", admission_mode=_PROBE, tp=2, layers=1, prompt_tokens=16, output_tokens=2))
-    spine = origin.CanonicalOriginSpine(case, feature_options=Slot.of(FeatureRequestOptions(sp=Override.of(True))))
-    environment = spine.resolve_environment(StepRequest("decode", admission_mode=_PROBE, context=16, scope="model"))
+    case = compose_hub_case("qwen3-8b", "A2", admission_mode=_PROBE, tp=2, layers=1, prompt_tokens=16, output_tokens=2)
+    environment = resolve_hub_environment(
+        case,
+        StepRequest("decode", admission_mode=_PROBE, context=16, scope="model"),
+        feature_options=Slot.of(FeatureRequestOptions(sp=Override.of(True))),
+    )
     assert environment.feature_plan.parallel.sp_enabled
 
 
 def test_dense_typed_local_tp_cohort():
-    case = parse_case(compose_case("qwen3-8b", "A3", admission_mode=_PROBE, dp=2, layers=1, prompt_tokens=16, output_tokens=2))
+    case = compose_hub_case("qwen3-8b", "A3", admission_mode=_PROBE, dp=2, layers=1, prompt_tokens=16, output_tokens=2)
     sharding = PerLinearShardingPolicy((
         ParameterShardingRule(
             ParameterNodeSelector("gqa.o_proj", "body"), (AxisPartition(1, "local_tp", 2),),
@@ -102,8 +103,8 @@ def test_dense_typed_local_tp_cohort():
     essence = EngineFeatureEssenceIR(sharding=sharding)
     case = replace(case, runtime=replace(case.runtime, engine_feature_essence=Slot.of(essence)))
     body_request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, sequences=(2, 1), scope="body")
-    body_invocation = origin.CanonicalOriginSpine(case).resolve_invocation(body_request)
-    graphs = dict(body_invocation.logical_graph.nodes_by_rank)
+    _, _, body_graph, _ = compile_hub_step(case, body_request)
+    graphs = dict(body_graph.nodes_by_rank)
     assert tuple(graphs) == (0, 1)
     assert all(any((node.sharding.group_axis.value.value if node.sharding.group_axis.present else None) == "local_tp" for node in graph)
                for graph in graphs.values()), [
@@ -115,11 +116,8 @@ def test_dense_typed_local_tp_cohort():
         for node in graphs[0] if node.semantic_kind == "output_projection"
     ]
 
-    spine = origin.CanonicalOriginSpine(case)
     request = StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
-    environment = spine.resolve_environment(request)
-    invocation = spine.resolve_invocation(request, environment=environment)
-    physical = spine.compile_physical_plan(invocation.program, invocation)
+    spine, _, _, physical = compile_hub_step(case, request)
     assert spine.evaluate(physical).receipt_sha256
 
 
@@ -144,18 +142,18 @@ def test_microbatch_ratio_mismatch_uses_equal_weights(partition_policy):
 
 
 def test_origin_plan_replays_after_transport():
-    case = parse_case(compose_case("qwen3-8b", "A3", admission_mode=_PROBE, tp=1, layers=1, prompt_tokens=16, output_tokens=2))
+    case = compose_hub_case("qwen3-8b", "A3", admission_mode=_PROBE, tp=1, layers=1, prompt_tokens=16, output_tokens=2)
     essence = EngineFeatureEssenceIR(
         capture=CaptureBoundaryPolicy(mode="piecewise"),
         microbatch=MicrobatchSchedulePolicy(pp_microbatches=2),
     )
-    spine = origin.CanonicalOriginSpine(case, feature_options=Slot.of(FeatureRequestOptions(essence=Override.of(essence))))
     request = StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
-    env = spine.resolve_environment(request)
+    spine, env, graph, plan = compile_hub_step(
+        case,
+        request,
+        feature_options=Slot.of(FeatureRequestOptions(essence=Override.of(essence))),
+    )
     assert env.feature_plan.essence == essence
-    invocation = spine.resolve_invocation(request, environment=env)
-    graph = invocation.logical_graph
-    plan = spine.compile_physical_plan(invocation.program, invocation)
     assert plan.logical_graph_sha256 == graph.logical_graph_sha256
     assert all(len(getattr(plan, name)) == 64 for name in (
         "resolved_deployment_sha256", "rewrite_plan_digest", "abi_snapshot_digest",

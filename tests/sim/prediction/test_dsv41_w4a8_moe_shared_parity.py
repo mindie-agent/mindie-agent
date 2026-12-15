@@ -17,7 +17,6 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import api, compose_case, parse_case, predict
 from mindie_agent.sim.backends.abi_registry import default_sku_for_arch
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, StepRequest
@@ -34,8 +33,13 @@ from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
+from mindie_agent.sim.schema.runtime_contracts import Case
+from tests.sim.prediction._helpers import (
+    compile_pred_step,
+    compose_pred_case,
+    evaluate_pred_step,
+)
 
 _A3 = "Ascend910_9392"
 _A5 = "Ascend950DT_9582"
@@ -68,15 +72,16 @@ _INT4_SHARED_OVERRIDE = (
 )
 
 
-def _compose(model: str, sku: str, *, quant: str, layers: int = _LAYERS, **extra: object) -> Case:
+def _compose(model: str, sku: str, *, quant: str | None = None, layers: int = _LAYERS, **extra: object) -> Case:
     opts: dict[str, object] = {
         "layers": layers,
-        "quant": quant,
         "concurrency": _SINGLE,
         "admission_mode": _PROBE,
     }
+    if quant is not None:
+        opts["quant"] = quant
     opts.update(extra)
-    return api.compose_case(model, sku, options=opts)
+    return compose_pred_case(model, sku, options=opts)
 
 
 def _with_int4_shared_expert(case: Case) -> Case:
@@ -95,10 +100,8 @@ def _compile_plan(
     concurrency: int = _SINGLE,
     allow_ideal: bool = False,
 ) -> tuple[CanonicalOriginSpine, PhysicalKernelPlan, dict[str, PhysicalKernelOp]]:
-    spine = CanonicalOriginSpine(case)
     step = StepRequest(phase, tokens, context, concurrency, scope="model", admission_mode=_PROBE)
-    inv = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_pred_step(case, step)
     if not allow_ideal:
         plan.validate_executable_abis()
     plan.verify_work_conservation()
@@ -153,8 +156,12 @@ def test_a5_mxfp_swiglu_group_quant_routed_and_shared_with_hbm_conservation() ->
         swg = [k for k in kernels.values() if "SwiGlu" in k.abi_binding.device_kernel_expansion]
         assert len(sgq) == expected_sgq
         assert not swg
-        routed_sgq = [k for k in sgq if k.occurrence_key[-1].endswith(".expert_down.quantize")]
-        shared_sgq = [k for k in sgq if k.occurrence_key[-1].endswith(".shared.down.quantize")]
+        routed_sgq = [
+            k for k in sgq if k.occurrence_key[-1].endswith((".expert_down_quant", ".expert_down.quantize"))
+        ]
+        shared_sgq = [
+            k for k in sgq if k.occurrence_key[-1].endswith((".shared.down_quant", ".shared.down.quantize"))
+        ]
         assert len(routed_sgq) == _LAYERS
         assert len(shared_sgq) == _LAYERS
         evaluated_by_key = {row.occurrence_key: row for row in receipt.kernels}
@@ -220,29 +227,31 @@ def test_a5_opaque_dsa_v41_attention_skips_rmsnorm_mx_quant_preserving_glm53() -
 
 def test_dense_mla_scatter_pa_kv_cache_vs_window_compressed_epilog_v2_and_leaf_replay() -> None:
     dense_case = _compose(
-        "deepseek-v3.2", _A5, quant="auto_va", tp=_TP_FOUR, layers=_LAYERS_TWO,
+        "deepseek-v3.2", _A5, tp=_TP_FOUR, layers=_LAYERS_TWO,
         graph_capture_mode="piecewise",
     )
     _, _, dense_kernels = _compile_plan(dense_case)
-    assert dense_kernels["s0.l0.kv_store"].abi_binding.aclnn_symbol == "_C_ascend.npu_scatter_pa_kv_cache"
+    dense_store = dense_kernels.get("s0.l0.kv_cache_store") or dense_kernels["s0.l0.kv_store"]
+    assert dense_store.abi_binding.aclnn_symbol == "_C_ascend.npu_scatter_pa_kv_cache"
 
     v41_case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4", tp=_SINGLE, dp=_SINGLE, ep=_SINGLE)
     _, _, v41_kernels = _compile_plan(v41_case)
-    assert v41_kernels["s0.l0.kv_store"].abi_binding.aclnn_symbol == "_C_ascend.kv_compress_epilog_v2"
-    assert v41_kernels["s0.l0.kv_store"].abi_binding.device_kernel_expansion == ("KvCompressEpilogV2",)
+    v41_store = v41_kernels.get("s0.l0.kv_cache_store") or v41_kernels["s0.l0.kv_store"]
+    assert v41_store.abi_binding.aclnn_symbol == "_C_ascend.kv_compress_epilog_v2"
+    assert v41_store.abi_binding.device_kernel_expansion == ("KvCompressEpilogV2",)
 
     # Replay path on deepseek-v4-flash-0731 exercises isolated kv_store and auto_default MoeGatingTopKHash.
-    replay_case = parse_case(compose_case(
+    replay_case = compose_pred_case(
         "deepseek-v4-flash-0731", _A5, admission_mode=_PROBE, tp=_TP_FOUR, dp=_SINGLE, ep=_TP_FOUR,
         pp=_SINGLE, layers=_LAYERS_THREE, max_model_len=_EXTREME_KV_LEN,
         max_num_seqs=_SINGLE, max_num_batched_tokens=_SINGLE,
         graph_capture_mode="none", mtp_proposal_tokens=0,
-    ))
-    result = predict(
-        replay_case, admission_mode=_PROBE, phase="decode", scope="body",
-        tokens=_SINGLE, context=_EXTREME_KV_LEN - _SINGLE, sequences=_SINGLE, event_limit=0,
     )
-    assert result["duration_ms"] > 0
+    replay_eval = evaluate_pred_step(
+        replay_case,
+        StepRequest("decode", _SINGLE, _EXTREME_KV_LEN - _SINGLE, _SINGLE, scope="body", admission_mode=_PROBE),
+    )
+    assert replay_eval.step_time_ms > 0
 
     # Explicit caller pin for MoeGatingTopKHash without abi_query must still require abi_query.
     resolver = DefaultAbiCapabilityResolver()
@@ -297,9 +306,14 @@ def test_a5_mxfp8_routed_keeps_grouped_swiglu_v2_and_passes_conservation() -> No
     ]
     assert len(dsv41_gmm) == _LAYERS
     assert len(dsv41_sgq) == _LAYERS
-    assert all(k.occurrence_key[-1].endswith(".shared.down.quantize") for k in dsv41_sgq)
+    assert all(
+        k.occurrence_key[-1].endswith((".shared.down_quant", ".shared.down.quantize"))
+        for k in dsv41_sgq
+    )
 
     v32_mxfp8 = _compose("deepseek-v3.2", _A5, quant="mxfp8", tp=_SINGLE, dp=_SINGLE, ep=_SINGLE)
     _, _, v32_kernels = _compile_plan(v32_mxfp8)
-    assert "GroupedMatmulSwigluQuantV2" in v32_kernels["s0.l3.expert_down.quantize"].abi_binding.device_kernel_expansion
-    assert "SwigluGroupQuant" in v32_kernels["s0.l3.shared.down.quantize"].abi_binding.device_kernel_expansion
+    v32_expert_q = v32_kernels.get("s0.l3.expert_down_quant") or v32_kernels["s0.l3.expert_down.quantize"]
+    v32_shared_q = v32_kernels.get("s0.l3.shared.down_quant") or v32_kernels["s0.l3.shared.down.quantize"]
+    assert "GroupedMatmulSwigluQuantV2" in v32_expert_q.abi_binding.device_kernel_expansion
+    assert "SwigluGroupQuant" in v32_shared_q.abi_binding.device_kernel_expansion

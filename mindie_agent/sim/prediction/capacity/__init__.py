@@ -55,8 +55,6 @@ from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier
 from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import SparseKvOffloadBudgetSpec
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.hardware import PhysicalRankMap
 from mindie_agent.sim.schema.json_wire import (
@@ -77,6 +75,8 @@ from mindie_agent.sim.schema.model_types import (
     QuantSpec,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import SparseKvOffloadBudgetSpec
 
 from ..runtime.contracts import (
     AllocationBinding,

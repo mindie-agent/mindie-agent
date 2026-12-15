@@ -9,6 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -16,17 +17,27 @@ from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-from mindie_agent.sim.ir.op_contracts import OpPortContract
+from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.moe_native_calls import _LogicalDispatchPortView
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import project_native_dispatch_ports
 from mindie_agent.sim.prediction.runtime import accel_cache
 from mindie_agent.sim.schema.abi import validate_soc_arch
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.scenario import resolve_layer_geometry
+from mindie_agent.sim.schema.scenario_contracts import resolve_layer_geometry
 from scripts.ci.check_sim_total_typing import scan_tree
+
+
+@dataclass(frozen=True, slots=True)
+class _LogicalDispatchPortView:
+    op_id: str
+    dtype: str
+    ports: OpPortContract
+    precision_abi: Slot[object]
+    quant: OpQuantContract
+    execution: OpExecutionContract
 
 ROOT = Path(__file__).resolve().parents[3]
 DENSE_LEAF = "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py"
@@ -86,8 +97,8 @@ def test_core_consumers_import_in_a_fresh_interpreter() -> None:
         "mindie_agent.core.cli_kit",
         "mindie_agent.core.platform",
         "mindie_agent.core.process",
-        "mindie_agent.sim.cli.delegated_schema",
-        "mindie_agent.sim.cli.matrix",
+        "mindie_agent.sim.cli",
+        "mindie_agent.sim.spec",
         "mindie_agent.sim.prediction.network.unmodeled_gate",
         "mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch",
         "mindie_agent.sim.sweep.mapreduce",
@@ -149,7 +160,7 @@ def _make_b4_logical_matmul(op_id: str = "s0.l0.mm", *, draft: bool = False) -> 
 @pytest.mark.tier0
 def test_b4_pred_bind_physical_recipe_and_evaluation_logical() -> None:
     from mindie_agent.sim.ir.total_values import EMPTY_SLOT
-    from mindie_agent.sim.prediction import body_defaults, evaluation, physical_recipe_base
+    from mindie_agent.sim.prediction import evaluation, physical_recipe_base, structure_types
     from mindie_agent.sim.prediction.program.binding import RecipeContext
 
     node = _make_b4_logical_matmul()
@@ -164,14 +175,14 @@ def test_b4_pred_bind_physical_recipe_and_evaluation_logical() -> None:
     assert physical_recipe_base.io_weight(rctx, "hbm_write") == pytest.approx(256.0 / 768.0)
     assert physical_recipe_base.io_weight(rctx, "hbm_read") == pytest.approx(512.0 / 768.0)
 
-    from mindie_agent.sim.public.sdk import compose_case
+    from tests.sim.hub._fixtures import compose_hub_case
 
-    case = compose_case("deepseek-v3.2", "Ascend910_9362", options={"layers": 2, "tp": 1, "dp": 1, "ep": 1})
-    ops_seq = body_defaults._LogicalOperators((node,), kernels={}, selection={})
+    case = compose_hub_case("deepseek-v3.2", "Ascend910_9362", options={"layers": 2, "tp": 1, "dp": 1, "ep": 1})
+    ops_seq = structure_types._LogicalOperators((node,), kernels={}, selection={})
     assert len(ops_seq) == 1 and ops_seq[0] is node and ops_seq[:1] == (node,)
-    graph_set = body_defaults._LogicalGraphSet({0: (node,)}, kernels={}, selection={})
-    assert body_defaults.consume_target_declaration(case, graph_set).runtime.kernels == case.runtime.kernels
-    assert body_defaults.consume_target_declaration(case, (node,)).runtime.kernels == case.runtime.kernels
+    graph_set = structure_types._LogicalGraphSet({0: (node,)}, kernels={}, selection={})
+    assert structure_types.consume_target_declaration(case, graph_set).runtime.kernels == case.runtime.kernels
+    assert structure_types.consume_target_declaration(case, (node,)).runtime.kernels == case.runtime.kernels
 
     ctx = evaluation.EvaluationContext.create(case)
     ctx.prepared_nodes = {(0, node.op_id): node}
@@ -183,7 +194,7 @@ def test_b4_pred_bind_physical_recipe_and_evaluation_logical() -> None:
 def test_b4_pred_bind_native_binding_and_implementation_selection_logical() -> None:
     from mindie_agent.sim.prediction import implementation_selection as impl_sel
     from mindie_agent.sim.prediction import native_binding
-    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.runtime_contracts import Software
 
     # Verify @rev-b4e Checkpoint 2 cross-slice private symbols stay intact.
     assert native_binding._POSITIVE_EVIDENCE
@@ -280,7 +291,7 @@ def test_b4_pred_bind_ast_purity_and_loc_ratchet() -> None:
     import ast
 
     files = (
-        "mindie_agent/sim/prediction/body_defaults.py",
+        "mindie_agent/sim/prediction/structure_types.py",
         "mindie_agent/sim/prediction/cache_representation.py",
         "mindie_agent/sim/prediction/call_builders.py",
         "mindie_agent/sim/prediction/evaluation.py",

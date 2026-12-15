@@ -23,7 +23,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
 from mindie_agent.profiler.bench import abi
 from mindie_agent.profiler.bench.campaign_runner import (
     _build_skipped_non_participant_entry,

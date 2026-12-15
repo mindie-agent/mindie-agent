@@ -16,13 +16,19 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from mindie_agent.sim import FormulaKernelSpec, FormulaTensorSpec, evaluate_formula_kernel
 from mindie_agent.sim.hub.hardware_env import _ascend_hardware
 from mindie_agent.sim.ir.bindings import ModelingError
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.modeling.formula import (
+    FormulaKernelSpec,
+    FormulaTensorSpec,
+    evaluate_formula_kernel,
+)
 from mindie_agent.sim.primitives.loader import load_primitives
 
 pytestmark = pytest.mark.tier0
 _A5 = "Ascend950DT_9582"
+_A5_HW = _ascend_hardware(_A5, "")
 
 
 @pytest.mark.parametrize("dtype,width,row_bytes", [
@@ -32,7 +38,7 @@ _A5 = "Ascend950DT_9582"
 def test_each_row_has_its_own_subbyte_and_mx_tail(dtype: str, width: int, row_bytes: int) -> None:
     tensor = FormulaTensorSpec("x", (3, 5, width), dtype)
     assert tensor.byte_size == 15 * row_bytes
-    projection = evaluate_formula_kernel(FormulaKernelSpec("store", ("dst = x",), outputs=(tensor,)), _A5)
+    projection = evaluate_formula_kernel(FormulaKernelSpec("store", ("dst = x",), outputs=(tensor,)), _A5_HW)
     assert projection.write_bytes == 15 * row_bytes and not projection.read_bytes
     assert projection.hbm_us > 0 and projection.hbm_us == projection.resource_limit_us
 
@@ -60,14 +66,14 @@ def test_per_die_formula_serializes_shared_cube_and_overlaps_independent_resourc
     assert result.resource_limit_us == pytest.approx(max(cube, vector, hbm))
     assert result.has_unbound_formula_ops and result.binding_state == "unbound_formula_projection"
     table = load_primitives(_A5)
-    calibrated = evaluate_formula_kernel(spec, die, primitive_table=table)
+    calibrated = evaluate_formula_kernel(spec, die, primitive_table=Slot.of(table))
     # The spreadsheet-style projection hashes resolved bands after parsing.
     # The signed source envelope is independently preserved by the Engine.
     assert calibrated.calibration_sha256 == table.canonical_envelope_sha256()
     assert not result.calibration_sha256
     assert replace(spec, inputs=(spec.inputs[0], replace(spec.inputs[1], hbm_resident=True))).resolved_abi_signature() != result.abi_signature_id
     with pytest.raises(ModelingError):
-        evaluate_formula_kernel(spec, die, primitive_table=load_primitives("Ascend910_9362"))
+        evaluate_formula_kernel(spec, die, primitive_table=Slot.of(load_primitives("Ascend910_9362")))
 
 
 def test_unbound_formula_rejects_invalid_inputs_and_empty_work() -> None:
@@ -76,7 +82,7 @@ def test_unbound_formula_rejects_invalid_inputs_and_empty_work() -> None:
     with pytest.raises(ModelingError, match="invalid_work"):
         FormulaKernelSpec("x", ("y = x",), vector_ops_fp32=float("nan"))
     with pytest.raises(ModelingError, match="work_required"):
-        evaluate_formula_kernel(FormulaKernelSpec("x", ("y = x",)), _A5)
+        evaluate_formula_kernel(FormulaKernelSpec("x", ("y = x",)), _A5_HW)
     for active in (0, 33, True):
         with pytest.raises(ModelingError, match="invalid_core_count"):
-            evaluate_formula_kernel(FormulaKernelSpec("x", ("y = x",), vector_ops_fp32=1), _A5, active_aic=active)
+            evaluate_formula_kernel(FormulaKernelSpec("x", ("y = x",), vector_ops_fp32=1), _A5_HW, active_aic=active)

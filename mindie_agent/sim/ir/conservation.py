@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import heapq
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -66,11 +67,16 @@ from .domain_types import SymbolName
 from .leaf_linkage import StorageFormat
 from .leaf_specs import TRITON_QK_NORM_ROPE_CACHE_ABI
 from .logical_graph import (
+    CrossStreamEventSpec,
+    EventId,
     LogicalModelGraph,
     LogicalNodeKey,
     LogicalOpNode,
+    StateHandleId,
+    TransactionId,
     call_exit_id,
 )
+from .logical_graph import StateEventVerificationReceipt as StateEventVerificationReceipt
 from .logical_graph import StateObligationPlane as StateObligationPlane
 from .op_enums import (
     CacheStoreKind,
@@ -360,8 +366,10 @@ __all__ = (
     "ObligationKind",
     "SourceObligationEntry",
     "SourceObligationLedger",
+    "StateEventVerificationReceipt",
     "StepBoundary",
     "derive_source_obligation_ledger",
+    "verify_state_and_event_invariants",
 )
 
 
@@ -465,6 +473,8 @@ def logical_state_planes(node: LogicalOpNode) -> tuple[StateObligationPlane, ...
     attrs = node.logical_attrs
     if attrs.state_obligation_planes:
         return tuple(parse_state_obligation_plane(plane) for plane in attrs.state_obligation_planes)
+    if node.state_aliases:
+        return tuple(dict.fromkeys((alias.output_state.plane for alias in node.state_aliases), True))
     if (node.semantic_kind == "rotary"
             and attrs.native_kind == Slot.of(SymbolName(TRITON_QK_NORM_ROPE_CACHE_ABI))):
         return ("kv_k", "kv_v", "dsa_index")
@@ -549,6 +559,151 @@ def _kv_port_plane(port: str) -> str:
     return ""
 
 
+def _verify_rank_events(
+    rank: int, rank_nodes: tuple[LogicalOpNode, ...],
+) -> tuple[tuple[LogicalOpNode, ...], list[tuple[LogicalNodeKey, LogicalNodeKey]], int]:
+    """Verify cross-stream event pairing, stream disjointness, and deadlock-freedom."""
+    recorded: dict[EventId, tuple[str, CrossStreamEventSpec]] = {}
+    waits: list[tuple[str, CrossStreamEventSpec]] = []
+    event_streams: set[str] = set()
+    for node in rank_nodes:
+        if node.semantic_kind == "event" and (node.logical_inputs or node.logical_outputs):
+            raise ModelingError(f"cross_stream_event_disguised_as_tensor:{rank}:{node.op_id}")
+        for ev in node.cross_stream_events:
+            if ev.replica != rank:
+                raise ModelingError(f"cross_stream_event_replica_mismatch:{rank}:{ev.replica}:{ev.event_id.value}")
+            if node.stream and node.stream != ev.stream_id.value:
+                raise ModelingError(f"cross_stream_event_stream_mismatch:{node.op_id}:{node.stream}!={ev.stream_id.value}")
+            event_streams.add(ev.stream_id.value)
+            if ev.op_kind == "record_event":
+                if ev.event_id in recorded:
+                    raise ModelingError(f"duplicate_record_event:{rank}:{ev.event_id.value}")
+                recorded[ev.event_id] = (node.op_id, ev)
+            else:
+                waits.append((node.op_id, ev))
+    if not recorded and not waits:
+        return rank_nodes, [], 0
+    event_edges: list[tuple[LogicalNodeKey, LogicalNodeKey]] = []
+    for wait_op_id, wait_ev in waits:
+        if (pair := recorded.get(wait_ev.event_id)) is None:
+            raise ModelingError(f"orphan_wait_event:{rank}:{wait_ev.event_id.value}")
+        rec_op_id, rec_ev = pair
+        if rec_ev.stream_id == wait_ev.stream_id:
+            raise ModelingError(f"same_stream_event_not_cross_stream:{rank}:{wait_ev.event_id.value}:{rec_ev.stream_id.value}")
+        if (rec_ev.peer_stream_id.present and rec_ev.peer_stream_id.value != wait_ev.stream_id) or (
+            wait_ev.peer_stream_id.present and wait_ev.peer_stream_id.value != rec_ev.stream_id
+        ):
+            raise ModelingError(f"cross_stream_event_peer_mismatch:{rank}:{wait_ev.event_id.value}")
+        event_edges.append(((rank, rec_op_id), (rank, wait_op_id)))
+    idx_by_id = {node.op_id: i for i, node in enumerate(rank_nodes)}
+    adj: list[set[int]] = [set() for _ in rank_nodes]
+    indeg, last_on_stream = [0] * len(rank_nodes), dict[str, int]()
+    for i, node in enumerate(rank_nodes):
+        preds = [idx_by_id[dep] for dep in (*node.data_deps, *node.control_deps) if dep in idx_by_id]
+        if node.stream in event_streams:
+            if node.stream in last_on_stream:
+                preds.append(last_on_stream[node.stream])
+            last_on_stream[node.stream] = i
+        for src in preds:
+            if src != i and i not in adj[src]:
+                adj[src].add(i)
+                indeg[i] += 1
+    for (_, rec_op), (_, wait_op) in event_edges:
+        src, dst = idx_by_id[rec_op], idx_by_id[wait_op]
+        if src != dst and dst not in adj[src]:
+            adj[src].add(dst)
+            indeg[dst] += 1
+    heap = [i for i, deg in enumerate(indeg) if deg == 0]
+    heapq.heapify(heap)
+    order: list[LogicalOpNode] = []
+    while heap:
+        cur = heapq.heappop(heap)
+        order.append(rank_nodes[cur])
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                heapq.heappush(heap, nxt)
+    if len(order) != len(rank_nodes):
+        raise ModelingError(f"cross_stream_event_deadlock:{rank}")
+    return tuple(order), event_edges, len(event_edges)
+
+
+def _verify_rank_state(rank: int, ordered_nodes: tuple[LogicalOpNode, ...]) -> tuple[int, int, int, int]:
+    """Verify state version continuity, in-place aliasing, and transaction rollback balance."""
+    live_ver: dict[StateHandleId, int] = {}
+    planes: dict[StateHandleId, StateObligationPlane] = {}
+    open_tx: dict[StateHandleId, tuple[TransactionId, int, StateObligationPlane]] = {}
+    closed_tx: set[tuple[TransactionId, StateHandleId]] = set()
+    aliases = committed = rolled_back = 0
+    for node in ordered_nodes:
+        for tx in node.state_transactions:
+            if tx.replica != rank:
+                raise ModelingError(f"state_transaction_replica_mismatch:{rank}:{tx.replica}:{tx.transaction_id.value}")
+            if planes.setdefault(tx.state_id, tx.plane) != tx.plane:
+                raise ModelingError(f"state_plane_mismatch:{rank}:{tx.state_id.value}")
+            if tx.action == "begin":
+                if (tx.transaction_id, tx.state_id) in closed_tx or tx.state_id in open_tx:
+                    raise ModelingError(f"duplicate_or_nested_state_transaction:{rank}:{tx.transaction_id.value}:{tx.state_id.value}")
+                if tx.state_id in live_ver and live_ver[tx.state_id] != tx.checkpoint_version:
+                    raise ModelingError(f"state_transaction_checkpoint_mismatch:{rank}:{tx.transaction_id.value}")
+                live_ver[tx.state_id] = tx.checkpoint_version
+                open_tx[tx.state_id] = (tx.transaction_id, tx.checkpoint_version, tx.plane)
+                continue
+            if (tx.transaction_id, tx.state_id) in closed_tx:
+                raise ModelingError(f"duplicate_state_transaction_close:{rank}:{tx.transaction_id.value}:{tx.state_id.value}")
+            active = open_tx.get(tx.state_id)
+            if active is None or active[0] != tx.transaction_id:
+                raise ModelingError(f"unpaired_state_transaction_{tx.action}:{rank}:{tx.transaction_id.value}:{tx.state_id.value}")
+            if active[1] != tx.checkpoint_version or active[2] != tx.plane:
+                raise ModelingError(f"state_transaction_checkpoint_mismatch:{rank}:{tx.transaction_id.value}")
+            if live_ver[tx.state_id] != tx.active_version:
+                raise ModelingError(f"state_transaction_version_mismatch:{rank}:{tx.transaction_id.value}:{live_ver[tx.state_id]}!={tx.active_version}")
+            del open_tx[tx.state_id]
+            closed_tx.add((tx.transaction_id, tx.state_id))
+            if tx.action == "rollback":
+                live_ver[tx.state_id] = tx.checkpoint_version
+                rolled_back += 1
+            else:
+                committed += 1
+        for alias in node.state_aliases:
+            sid = alias.input_state.state_id
+            if alias.input_state.replica != rank:
+                raise ModelingError(f"state_alias_replica_mismatch:{rank}:{alias.input_state.replica}:{sid.value}")
+            if planes.setdefault(sid, alias.input_state.plane) != alias.input_state.plane:
+                raise ModelingError(f"state_plane_mismatch:{rank}:{sid.value}")
+            active = open_tx.get(sid)
+            if alias.transaction_id.present and (active is None or active[0] != alias.transaction_id.value):
+                raise ModelingError(f"state_alias_unopened_transaction:{rank}:{alias.transaction_id.value}:{sid.value}")
+            if not alias.transaction_id.present and active is not None:
+                raise ModelingError(f"state_alias_missing_active_transaction:{rank}:{active[0].value}:{sid.value}")
+            if sid in live_ver and live_ver[sid] != alias.input_state.version:
+                raise ModelingError(f"state_version_discontinuity:{rank}:{sid.value}:{live_ver[sid]}!={alias.input_state.version}")
+            live_ver[sid] = alias.output_state.version
+            aliases += 1
+    if open_tx:
+        sid, (tx_id, _, _) = next(iter(open_tx.items()))
+        raise ModelingError(f"unclosed_state_transaction:{rank}:{tx_id.value}:{sid.value}")
+    return len(live_ver), aliases, committed, rolled_back
+
+
+def _verify_state_and_event_graph(
+    graph: LogicalModelGraph,
+) -> tuple[StateEventVerificationReceipt, list[tuple[LogicalNodeKey, LogicalNodeKey]]]:
+    handles = aliases = committed = rolled_back = pairs = 0
+    all_event_edges: list[tuple[LogicalNodeKey, LogicalNodeKey]] = []
+    for rank, rank_nodes in graph.nodes_by_rank:
+        ordered, event_edges, rank_pairs = _verify_rank_events(rank, rank_nodes)
+        all_event_edges.extend(event_edges)
+        h, a, c, r = _verify_rank_state(rank, ordered)
+        handles, aliases, committed, rolled_back, pairs = handles + h, aliases + a, committed + c, rolled_back + r, pairs + rank_pairs
+    return StateEventVerificationReceipt(handles, aliases, committed, rolled_back, pairs), all_event_edges
+
+
+def verify_state_and_event_invariants(graph: LogicalModelGraph) -> StateEventVerificationReceipt:
+    """Independently verify state version continuity, transaction rollback balance, and cross-stream events."""
+    return _verify_state_and_event_graph(graph)[0]
+
+
 def admit_logical_graph(
     graph: LogicalModelGraph, ledger: SourceObligationLedger, *,
     port_edges: tuple[LogicalPortEdge, ...] = (),
@@ -613,6 +768,10 @@ def admit_logical_graph(
             if outputs[0].dtype != operand.dtype:
                 raise ModelingError(f"logical_port_dtype_mismatch:{key}:{index}:{outputs[0].dtype}!={operand.dtype}")
             parents[key].add(producer)
+
+    _, cross_stream_edges = _verify_state_and_event_graph(graph)
+    for rec_key, wait_key in cross_stream_edges:
+        parents[wait_key].add(rec_key)
 
     source_bindings: dict[tuple[int, PortName], list[DirectedInputBinding]] = defaultdict(list)
     if port_edges:

@@ -35,11 +35,11 @@ from mindie_agent.sim.ir.conservation import (
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import MX_SCALE_GROUP_SIZE, QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from .checkpoint_reader import (
     SAFETENSORS_BITS_PER_BYTE,

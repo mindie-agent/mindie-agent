@@ -15,7 +15,7 @@ from functools import partial
 from math import isclose
 
 import pytest
-from mindie_agent.sim.api import compose_case
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.evaluator import evaluate_plan
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
@@ -23,25 +23,51 @@ from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import ScalePlane, TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, MatrixKernelSpec
-from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.logical_graph import logical_boundary_sha256
+from mindie_agent.sim.ir.physical_plan import (
+    HcclCommGroup,
+    PhysicalKernelOp,
+    executable_port_bindings,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives.leaf import COLLECTIVES_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.matrix import MATRIX_DESCRIPTOR
 from mindie_agent.sim.reconciliation.campaign_integrity import require_disjoint
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.property_guards.conftest import property_examples
 from tests.property_guards.test_pg_calibration_firewall_and_custody import _write_bundle
 
 
-def _plan(sku, *, batch=1, capture="none", tp=1):
-    case = compose_case("qwen3-32b", sku, options={
-        "layers": 1, "prompt_tokens": 128, "output_tokens": 2, "concurrency": batch,
-        "graph_capture_mode": capture, "tp": tp, "num_devices": tp,
-    })
-    request = StepRequest("decode", context=128, sequences=(batch,), scope="model")
-    spine = CanonicalOriginSpine(case)
-    env = spine.resolve_environment(request)
-    return spine, spine.compile_physical_plan(spine.build_logical_graph(request, env), env.hardware)
+def _plan(sku, *, batch=1, capture="eager", tp=1):
+    graph_capture = "eager" if capture in {"none", "eager"} else capture
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku=sku, num_devices=tp),
+        parallel=ParallelSpec(tp=tp, dp=1, ep=1, pp=1),
+        opt=OptimizationSpec(graph_capture=graph_capture),
+        workload=WorkloadSpec(prompt_tokens=128, output_tokens=2, concurrency=batch),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    resolved_step = resolve_step(scenario, DecodeRequest(bs=batch, ctx=128))
+    compiled = compile_logical_step(resolved_step)
+    bridge = compiled.build_result.bridge
+    spine = CanonicalOriginSpine(
+        bridge.case,
+        primitive_table=Slot.of(bridge.primitive_table),
+        resource_fusion=False,
+    )
+    return spine, compiled.physical_plan
 
 
 def test_pg07_cold_matrix_physics():
@@ -99,11 +125,37 @@ def test_pg08_collective_alpha_beta():
         previous = 0.0
         for exponent in range(16, 27):
             spec = CollectiveKernelSpec(collective="allreduce", payload_bytes=2**exponent, algorithm="ring")
+            detached_inputs = tuple(
+                replace(port, producer_op_id="", producer_port_name="")
+                for port in original.input_ports
+            )
             op = replace(original, family="collectives", spec=spec, abi_binding=abi, hccl_group=Slot.of(group),
-                         data_deps=(), control_deps=(), stream_overlap=Slot.empty())
-            single = replace(plan, kernels_by_rank=((op.occurrence_key[2], (op,)),), executable=())
-            result = evaluate_plan(single, plan.logical, plan.case, single,
-                                   "model", primitive_table=spine.primitive_table,
+                         input_ports=detached_inputs, data_deps=(), control_deps=(), stream_overlap=Slot.empty())
+            replica, _, rank, op_id = op.occurrence_key
+            roots = ((replica, op_id),)
+            kernels = ((rank, (op,)),)
+            envelope = plan.execution_envelope.value
+            graph_sha = logical_boundary_sha256(envelope.logical_graph_payload_sha256, roots)
+            envelope = replace(
+                envelope, logical_roots=roots, subgraph_demand_sha256="", pre_contraction_demand_sha256="",
+                runner_schedule=replace(envelope.runner_schedule, runner_io=False, transfers_by_replica=()),
+            ).with_port_bindings(graph_sha, executable_port_bindings(kernels))
+            context = replace(plan.replay_context.value, logical_op_ids=roots, runner_io=False)
+            single = replace(
+                plan,
+                logical_graph_sha256=graph_sha,
+                kernels_by_rank=kernels,
+                subgraph_demand=EMPTY_SLOT,
+                pre_contraction_demand=EMPTY_SLOT,
+                semantic_regions=(),
+                persistent_buffers=(),
+                capture_segments=(),
+                capture_declarations=(),
+                directed_wire_cuts_us=(),
+                replay_context=Slot.of(context),
+                execution_envelope=Slot.of(envelope),
+            )
+            result = evaluate_plan(single, "model", primitive_table=spine.primitive_table,
                                    registry=registry, lower=partial(spine.lower_kernel, registry=Slot.of(registry)))
             receipt, = result.kernels
             duration = receipt.duration_us

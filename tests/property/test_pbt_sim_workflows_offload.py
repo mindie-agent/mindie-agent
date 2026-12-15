@@ -26,7 +26,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
+from mindie_agent.contracts.calibration_custody import (
+    assert_no_blackbox_luts,
+    canonical_bundle_sha256,
+)
 from mindie_agent.coord.api import MachineRecord
 from mindie_agent.coord.machines import upsert_machine
 from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState
@@ -37,7 +40,12 @@ from mindie_agent.core.platform import (
 )
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
-from mindie_agent.integrations.context import parse_launch_script
+from mindie_agent.integrations.sim_adapter import (
+    load_sim_calibration_bundle,
+    reconcile_sim_calibration_bundle,
+    render_sim_launch_config,
+    solve_sim_deployment,
+)
 from mindie_agent.offload import executor as offload_executor
 from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
 from mindie_agent.offload.router import (
@@ -50,14 +58,11 @@ from mindie_agent.remote.api import JobAction, RemoteJobRequest
 from mindie_agent.remote.artifact_stream import ArtifactPushResult
 from mindie_agent.remote.ops_exec import remote_job
 from mindie_agent.remote.target import get_job_state, machines_json_path
-from mindie_agent.sim.public.workflow_facade import (
-    _build_calibrated_solver_hardware,
-    load_calibration_bundle,
-    reconcile_calibration_bundle,
-    solve_deployment_public,
-)
-from mindie_agent.sim.public.workflow_launch import render_stack_launch_config
-from mindie_agent.sim.stacks.vllm_ascend.launch_codec import VllmAscendLaunchCodec
+from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.spec.launch import from_launch
+from mindie_agent.sim.spec.overrides import UNSET
 from mindie_agent.workflows import cli as wf_cli
 from mindie_agent.workflows.api import CampaignState, WorkflowRunOptions
 from mindie_agent.workflows.calibrate_stack import discover_calibration_bundle
@@ -188,20 +193,28 @@ def _linux_ram_checker(meminfo: Path) -> partial[LocalRamCheckResult]:
 
 
 @pytest.mark.tier0
-def test_pbt_p1_1_calibration_rejects_unverified_scales_without_data_mutation() -> None:
+def test_pbt_p1_1_calibration_rejects_unverified_scales_without_data_mutation(tmp_path: Path) -> None:
     """Legacy scalar overlays are rejected without writing packaged data."""
     data_before = _snapshot_tree_with_hashes(SIM_DATA_DIR)
     assert data_before
 
     def _check(sample: dict[str, Any]) -> None:
         sku = sample["sku"]
-        bundle = {
-            "schema": "mindie-calibration-bundle/1",
+        bundle: dict[str, Any] = {
+            "schema_version": "mindie-calibration-bundle/1",
+            "phase": "phase_a_empirical",
+            "privacy_verified": True,
             "target_stack": {"sku": sku},
+            "artifacts": [],
             "resource_scales": {"cube_scale": sample["compute_scale"], "hbm_scale": sample["hbm_scale"]},
         }
+        bundle["bundle_sha256"] = canonical_bundle_sha256(bundle)
         with pytest.raises(ValueError, match="CALIBRATION_FIREWALL_BLACKBOX_REJECTED"):
-            load_calibration_bundle(bundle, target_sku=sku)
+            assert_no_blackbox_luts(bundle)
+        bundle_path = tmp_path / "blackbox_bundle.json"
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+        with pytest.raises(ModelingError, match="CALIBRATION_FIREWALL_BLACKBOX_REJECTED"):
+            resolve_hardware_env(sku, calibration_bundle=Slot.of(bundle_path))
 
     for_all(gen_calibration_bundle, _check, examples=10, name="p1_1_reject_unverified_calibration_scales")
     assert _snapshot_tree_with_hashes(SIM_DATA_DIR) == data_before
@@ -213,8 +226,8 @@ def test_pbt_p1_1_calibration_rejects_unverified_scales_without_data_mutation() 
 
 
 @pytest.mark.tier0
-def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus() -> None:
-    """Mismatched, missing, or unrecognized SKUs ALWAYS raise CALIBRATION_SKU_MISMATCH unless explicitly overridden."""
+def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus(tmp_path: Path) -> None:
+    """Mismatched, missing, or unrecognized SKUs ALWAYS fail closed unless explicitly overridden."""
     bogus_skus = ("Ascend910B99", "Ascend910_9999", "Ascend950DT_9999", "Ascend910B0")
 
     def _gen(rng: random.Random) -> dict[str, Any]:
@@ -222,45 +235,52 @@ def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus() -> 
         base["bogus_sku"] = rng.choice(bogus_skus)
         return base
 
+    def _write_sealed(path: Path, sku_val: str | None) -> Path:
+        arch = "A5" if sku_val and "950" in sku_val else ("A3" if sku_val and "910_" in sku_val else "A2")
+        target_stack: dict[str, Any] = {"soc_arch": arch}
+        if sku_val is not None:
+            target_stack["sku"] = sku_val
+        doc: dict[str, Any] = {
+            "schema_version": "mindie-calibration-bundle/1",
+            "phase": "phase_a_empirical",
+            "privacy_verified": True,
+            "target_stack": target_stack,
+            "artifacts": [],
+        }
+        doc["bundle_sha256"] = canonical_bundle_sha256(doc)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
     def _check(sample: dict[str, Any]) -> None:
         target_sku = str(sample["sku"])
         other_sku = str(sample["other_sku"])
         bogus_sku = str(sample["bogus_sku"])
 
-        mismatch_bundle = {
-            "schema": "mindie-calibration-bundle/1",
-            "bundle_tier": "phase_a_empirical",
-            "target_stack": {"sku": other_sku},
-        }
-        missing_sku_bundle = {
-            "schema": "mindie-calibration-bundle/1",
-            "bundle_tier": "phase_a_empirical",
-            "target_stack": {"soc_arch": "A2"},
-        }
-        bogus_sku_bundle = {
-            "schema": "mindie-calibration-bundle/1",
-            "bundle_tier": "phase_a_empirical",
-            "target_stack": {"sku": bogus_sku, "soc_arch": "A2"},
-        }
+        mismatch_path = _write_sealed(tmp_path / "mismatch.json", other_sku)
+        missing_path = _write_sealed(tmp_path / "missing.json", None)
+        bogus_path = _write_sealed(tmp_path / "bogus.json", bogus_sku)
 
-        for bad_bundle in (mismatch_bundle, missing_sku_bundle, bogus_sku_bundle):
-            with pytest.raises(ValueError, match="CALIBRATION_SKU_MISMATCH"):
-                load_calibration_bundle(bad_bundle, target_sku=target_sku)
+        for bad_path in (mismatch_path, bogus_path):
+            with pytest.raises(ValueError, match="calibration_bundle_sku_mismatch"):
+                load_sim_calibration_bundle(bad_path, target_sku=target_sku)
 
-            overridden = load_calibration_bundle(
-                bad_bundle, target_sku=target_sku, allow_cross_sku_overlay=True
+            overridden = load_sim_calibration_bundle(
+                bad_path, target_sku=target_sku, allow_cross_sku_overlay=True
             )
             assert overridden["cross_sku_overlay"] is True
-            assert overridden["provenance"] == "user-calibration-diagnostic"
-            assert overridden["warnings"]
+            assert overridden["applied"] is True
 
-        with pytest.raises(ValueError, match="CALIBRATION_SKU_MISMATCH"):
-            solve_deployment_public(
-                _TINY_DENSE_MODEL,
+        with pytest.raises(ValueError, match="CALIBRATION_ENVIRONMENT_UNAVAILABLE:sku"):
+            load_sim_calibration_bundle(missing_path, target_sku=target_sku)
+
+        with pytest.raises(ValueError, match="calibration_bundle_sku_mismatch"):
+            solve_sim_deployment(
+                "qwen3-8b",
                 sku=target_sku,
-                calibration_bundle=mismatch_bundle,
+                calibration_bundle=mismatch_path,
                 deployment_mode="colocated",
                 num_devices=1,
+                layers=1,
             )
 
     for_all(
@@ -278,66 +298,45 @@ def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus() -> 
 
 
 @pytest.mark.tier0
-def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
-    """Zero matched samples NEVER emit `phase_b_sim_aligned` and NEVER fabricate nominal `scale==1.0` overlays."""
+def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty(tmp_path: Path) -> None:
+    """Zero matched samples NEVER apply calibration overrides and preserve baseline provenance."""
 
     def _check(sample: dict[str, Any]) -> None:
         sku = str(sample["sku"])
         families = list(sample["families"])
         sample_count = int(sample["sample_count"])
 
-        if sample_count == 0:
-            # Claim phase B without a matched sample.
-            bundle = {
-                "schema": "mindie-calibration-bundle/1",
-                "bundle_tier": "phase_b_sim_aligned",
-                "target_stack": {"sku": sku},
-                "empirical_summary": {
-                    "l0_families": {
-                        fam: {"p50_us": 42.0, "qualified": 0} for fam in families
-                    }
+        bundle: dict[str, Any] = {
+            "schema_version": "mindie-calibration-bundle/1",
+            "phase": "phase_a_empirical",
+            "privacy_verified": True,
+            "target_stack": {"sku": sku},
+            "artifacts": [],
+            "empirical_summary": {
+                "sample_count": 0 if sample_count == 0 else sample_count,
+                "status": "diagnostic_only",
+                "l0_families": {
+                    fam: {"p50_us": 42.0, "qualified": 0 if sample_count == 0 else sample_count}
+                    for fam in families
                 },
-                "sim_alignment": {
-                    "present": True,
-                    "phase": "phase_b_sim_aligned",
-                    "covered_families": families,
-                },
-            }
-            rec = reconcile_calibration_bundle(bundle, sku=sku)
-            assert rec["phase"] == "phase_a_empirical"
-            assert rec["bundle_tier"] == "phase_a_empirical"
-            assert rec["provenance"] == "user-calibrated-empirical"
-            align = rec["sim_alignment"]
-            assert align["present"] is False
-            assert align["phase"] == "phase_a_empirical"
-            assert align["sample_count"] == 0
-            assert align["covered_families"] == []
-            assert "sim_alignment_zero_matched_samples" in rec["warnings"]
+            },
+        }
+        bundle["bundle_sha256"] = canonical_bundle_sha256(bundle)
+        bundle_path = tmp_path / "zero_sample_bundle.json"
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
 
-            loaded = load_calibration_bundle(bundle, target_sku=sku)
-            hardware, kv_bandwidth, applied, _warnings = _build_calibrated_solver_hardware(sku, loaded)
-            assert hardware is None and kv_bandwidth is None and applied == []
-        else:
-            bundle = {
-                "schema": "mindie-calibration-bundle/1",
-                "bundle_tier": "phase_a_empirical",
-                "target_stack": {"sku": sku},
-                "empirical_summary": {
-                    "l0_families": {
-                        fam: {
-                            "meas_p50_us": round(100.0 / float(sample["compute_scale"]), 3),
-                            "baseline_us": 100.0,
-                            "qualified": sample_count,
-                        }
-                        for fam in families
-                    }
-                },
-            }
-            rec = reconcile_calibration_bundle(bundle, sku=sku)
-            assert rec["phase"] == "phase_a_empirical"
-            assert rec["sim_alignment"]["present"] is False
-            assert rec["sim_alignment"]["sample_count"] == 0
-            assert rec["sim_alignment"]["covered_families"] == []
+        rec = reconcile_sim_calibration_bundle(bundle_path, sku=sku)
+        assert rec["schema"] == "mindie-sim.calibration-reconcile/2"
+        assert rec["sku"] == sku
+        assert rec["bundle_sha256"] == bundle["bundle_sha256"]
+        assert rec["observed_subgraph_count"] == 0
+        assert rec["status"] == "reconciled"
+
+        hw = resolve_hardware_env(sku, calibration_bundle=Slot.of(bundle_path))
+        receipt = hw.calibration_receipt.value
+        assert receipt.bundle_admitted is True
+        assert receipt.applied is False
+        assert receipt.fabric_tiers_applied == ()
 
     for_all(
         gen_calibration_bundle,
@@ -355,33 +354,47 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
 
 @pytest.mark.tier0
 def test_pbt_p1_5_pd_placement_disjoint_devices_and_distinct_ports() -> None:
-    """The qualified PD launch assigns disjoint rank groups and distinct HTTP ports."""
+    """Rendered PD launch configurations assign disjoint ranks, exact parallelism, and round-trip via from_launch."""
     def _check(topo: dict[str, Any]) -> None:
         ranks = int(topo["ranks_per_node"])
-        prefill = {"tp": int(topo["tp_p"]), "dp": int(topo["prefill_instances"])}
-        decode = {"tp": int(topo["tp_d"]), "dp": int(topo["decode_instances"])}
-        launch = render_stack_launch_config({
-            "deployment_mode": "pd_disaggregated",
-            "model_ref": "/models/synthetic-llama",
-            "sku": "Ascend910_9392",
-            "prefill_parallel": prefill,
-            "decode_parallel": decode,
-            "max_model_len": 4096,
-            "max_num_seqs": 16,
-        })
-        assert launch["codec_verified"] is True
-        scripts = launch["scripts"]
-        prefill_ranks = _extract_ordered_ranks(scripts["prefill"])
-        decode_ranks = _extract_ordered_ranks(scripts["decode"])
-        assert len(prefill_ranks) == prefill["tp"] * prefill["dp"]
-        assert len(decode_ranks) == decode["tp"] * decode["dp"]
-        assert prefill_ranks.isdisjoint(decode_ranks)
-        assert (prefill_ranks | decode_ranks).issubset(range(ranks))
-        assert _extract_kv_cfg(scripts["prefill"])["kv_role"] == "kv_producer"
-        assert _extract_kv_cfg(scripts["decode"])["kv_role"] == "kv_consumer"
-        ports = {_extract_int_match(_PORT_FLAG_RE, scripts[role], "--port")
-                 for role in ("prefill", "decode", "proxy")}
-        assert len(ports) == 3
+        tp_p = int(topo["tp_p"])
+        dp_p = int(topo["prefill_instances"])
+        tp_d = int(topo["tp_d"])
+        dp_d = int(topo["decode_instances"])
+        p_devices = tp_p * dp_p
+        d_devices = tp_d * dp_d
+
+        prefill_cfg = render_sim_launch_config(
+            {"model": "/models/synthetic-llama", "tp": tp_p, "dp": dp_p, "ep": 1, "pp": 1},
+            runtime_binding={"ASCEND_RT_VISIBLE_DEVICES": ",".join(str(i) for i in range(p_devices))},
+        )
+        decode_cfg = render_sim_launch_config(
+            {"model": "/models/synthetic-llama", "tp": tp_d, "dp": dp_d, "ep": 1, "pp": 1},
+            runtime_binding={
+                "ASCEND_RT_VISIBLE_DEVICES": ",".join(str(i) for i in range(p_devices, p_devices + d_devices)),
+            },
+        )
+        assert prefill_cfg["schema"] == "mindie-sim.launch-config/2"
+        assert decode_cfg["schema"] == "mindie-sim.launch-config/2"
+        p_ranks = {int(tok) for tok in prefill_cfg["env"]["ASCEND_RT_VISIBLE_DEVICES"].split(",")}
+        d_ranks = {int(tok) for tok in decode_cfg["env"]["ASCEND_RT_VISIBLE_DEVICES"].split(",")}
+        assert len(p_ranks) == p_devices
+        assert len(d_ranks) == d_devices
+        assert p_ranks.isdisjoint(d_ranks)
+        assert (p_ranks | d_ranks).issubset(range(ranks))
+
+        p_cmd = (
+            f'{prefill_cfg["command"]} '
+            f'--kv-transfer-config \'{{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer"}}\''
+        )
+        d_cmd = (
+            f'{decode_cfg["command"]} '
+            f'--kv-transfer-config \'{{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer"}}\''
+        )
+        p_spec, _ = from_launch(p_cmd, hardware="Ascend910_9392")
+        d_spec, _ = from_launch(d_cmd, hardware="Ascend910_9392")
+        assert (p_spec.parallel.tp, p_spec.parallel.dp, p_spec.workload.role) == (tp_p, dp_p, "pd_prefill")
+        assert (d_spec.parallel.tp, d_spec.parallel.dp, d_spec.workload.role) == (tp_d, dp_d, "pd_decode")
 
     for_all(
         gen_pd_topology,
@@ -527,14 +540,18 @@ def test_pbt_p1_6_single_role_sla_normalization_and_resume_roundtrip(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# rc3b P2-3: VllmAscendLaunchCodec <-> parse_launch_script round-trip
+# rc3b P2-3: render_sim_launch_config <-> from_launch round-trip
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.tier0
 def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path) -> None:
-    """Rendered scripts across colocated/pd_prefill/pd_decode/pd_disaggregated parse back with exact role."""
-    codec = VllmAscendLaunchCodec()
+    """Rendered launch scripts across colocated/pd_prefill/pd_decode/pd_disaggregated round-trip via from_launch."""
+    kv_role_by_mode = {
+        "pd_prefill": "kv_producer",
+        "pd_decode": "kv_consumer",
+        "pd_disaggregated": "kv_both",
+    }
 
     def _gen(rng: random.Random) -> dict[str, Any]:
         tp = rng.choice((1, 2, 4, 8))
@@ -560,11 +577,13 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
     def _verify_pair(
         script: str,
         *,
+        sku: str,
         expected_mode: str,
         expected_tp: int,
         expected_dp: int,
         expected_pp: int,
         expected_ep: int,
+        expected_max_model_len: int,
         write_file: bool,
     ) -> None:
         source: Path | str = script
@@ -572,13 +591,15 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
             file_counter["n"] += 1
             source = tmp_path / f"launch_{file_counter['n']}.sh"
             source.write_text(script, encoding="utf-8", newline="\n")
-        ingress = parse_launch_script(source)
-        assert ingress.stack_id == "vllm-ascend"
-        assert ingress.deployment_mode_hint == (None if expected_mode == "colocated" else expected_mode)
-        assert ingress.parallel.tp == expected_tp
-        assert ingress.parallel.dp == expected_dp
-        assert ingress.parallel.pp == expected_pp
-        assert ingress.parallel.ep == expected_ep
+        spec, receipt = from_launch(source, hardware=sku)
+        assert receipt.spec_digest == spec.spec_digest
+        assert receipt.resolved_fields
+        assert spec.workload.role == (UNSET if expected_mode == "colocated" else expected_mode)
+        assert spec.parallel.tp == expected_tp
+        assert spec.parallel.dp == expected_dp
+        assert spec.parallel.pp == (UNSET if expected_pp == 1 else expected_pp)
+        assert spec.parallel.ep == (UNSET if expected_ep == 1 else expected_ep)
+        assert spec.workload.max_model_len == expected_max_model_len
 
     def _check(sample: dict[str, Any]) -> None:
         role = str(sample["role"])
@@ -586,34 +607,37 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
         dp = int(sample["dp"])
         pp = int(sample["pp"])
         ep = int(sample["ep"])
-        facts: dict[str, Any] = {
-            "role": role,
-            "model_name": "synthetic-model",
-            "model_ref": "/models/synthetic-model",
-            "hardware_sku": sample["sku"],
+        base = render_sim_launch_config({
+            "model": "/models/synthetic-model",
             "tp": tp,
             "dp": dp,
             "pp": pp,
             "ep": ep,
-            "max_model_len": sample["max_model_len"],
-            "max_num_seqs": 32,
-            "kv_transfer_config": {
-                "kv_connector": sample["kv_connector"],
-                "kv_port": sample["kv_port"],
-            },
-        }
+        })
         roles = ("pd_prefill", "pd_decode") if role == "pd_disaggregated" else (role,)
         for actual_role in roles:
-            script = codec.render_launch_config(
-                {**facts, "role": actual_role}, runtime_binding={"port": sample["port"]},
-            )
+            extra = [
+                "--port", str(sample["port"]),
+                "--max-model-len", str(sample["max_model_len"]),
+                "--max-num-seqs", "32",
+            ]
+            if actual_role in kv_role_by_mode:
+                kv_json = json.dumps({
+                    "kv_connector": sample["kv_connector"],
+                    "kv_role": kv_role_by_mode[actual_role],
+                    "kv_port": sample["kv_port"],
+                }, separators=(",", ":"))
+                extra.extend(["--kv-transfer-config", kv_json])
+            script = "export HCCL_OP_EXPANSION_MODE=AIV\n" + shlex.join([*base["argv"], *extra]) + "\n"
             _verify_pair(
                 script,
+                sku=str(sample["sku"]),
                 expected_mode=actual_role,
                 expected_tp=tp,
                 expected_dp=dp,
                 expected_pp=pp,
                 expected_ep=ep,
+                expected_max_model_len=int(sample["max_model_len"]),
                 write_file=bool(sample["write_file"]),
             )
 
@@ -625,13 +649,14 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
         shrink=_no_shrink,
     )
 
-    # Also verify explicit kv_both disaggregation parses cleanly as pd_disaggregated in both parsers.
+    # Also verify explicit kv_both disaggregation parses cleanly as pd_disaggregated.
     kv_both_cmd = (
         'vllm serve "/models/synthetic" --tensor-parallel-size 2 --data-parallel-size 2 '
         '--kv-transfer-config \'{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_both"}\''
     )
-    assert codec.parse_launch_config(kv_both_cmd).deployment_mode_hint == "pd_disaggregated"
-    assert parse_launch_script(kv_both_cmd).deployment_mode_hint == "pd_disaggregated"
+    kv_both_spec, _ = from_launch(kv_both_cmd, hardware="Ascend910_9362")
+    assert kv_both_spec.workload.role == "pd_disaggregated"
+    assert (kv_both_spec.parallel.tp, kv_both_spec.parallel.dp) == (2, 2)
 
 
 # ---------------------------------------------------------------------------

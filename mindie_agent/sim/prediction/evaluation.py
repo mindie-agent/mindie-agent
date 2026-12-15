@@ -63,7 +63,6 @@ from typing import (
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
 from mindie_agent.sim.schema.datapath import (
@@ -72,6 +71,7 @@ from mindie_agent.sim.schema.datapath import (
     ub_peer_edges_for_rank,
 )
 from mindie_agent.sim.schema.hardware import FrozenHardwareView
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.step import _SequenceContext
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -249,8 +249,8 @@ def select_execution_programs(
 ) -> ProgramSelection:
     """Bind explicit callback and scheduler programs for shared-engine replay."""
     from .collectives.peer_program import direct_peer_collective
+    from .execution.matrix_replay import MatrixReplayRecipe
     from .execution.streams import COLLECTIVE
-    from .frontend.matrix_replay import MatrixReplayRecipe
     from .program.binding import TransferRecipe
     from .program.recipes import (
         COLLECTIVE_FAMILIES,

@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, get_args
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.hub.lowering.ssa_ops import swiglu_boundary_logical
 from mindie_agent.sim.ir import bindings as _b
 from mindie_agent.sim.ir import leaf_linkage as _ll
 from mindie_agent.sim.ir import leaf_specs as _ls
@@ -34,7 +35,6 @@ from mindie_agent.sim.ir import op_extended_contracts as _oe
 from mindie_agent.sim.ir import op_semantics as _os
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import swiglu_boundary_logical
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.prediction.values.typed import batched_matrix_weight_shape
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
@@ -114,6 +114,14 @@ def make_routing_contract(
     )
 
 
+def _encode_group_list(encoding: str, group_rows: tuple[int, ...]) -> tuple[int, ...]:
+    if encoding == "count":
+        return group_rows
+    if encoding == "key_value":
+        return tuple(v for exp, cnt in enumerate(group_rows) if cnt for v in (exp, cnt))
+    return tuple(accumulate(group_rows)) if encoding == "cumsum" else ()
+
+
 def _decode_group_list(encoding: str, group_list: tuple[int, ...], default_banks: Slot[int]) -> tuple[int, ...]:
     if encoding == "count":
         return group_list
@@ -165,28 +173,26 @@ def matrix_spec(node: Node, dtype: str, routing: _t.RouteSlot, family: str) -> _
     padded_m = cap_m if cap_m is not None and cap_m > m else stor_m
     rt_val = unslot(routing)
     rt_rows = rt_val.per_expert_token_counts if rt_val is not None else ()
+    ledger_rows = rt_rows if (ex.moe.assignment_ledger.present and rt_rows) else ()
     grp_rows = (
-        ex.lowering.matrix_group_rows or node.sharding.group_rows
+        ledger_rows or ex.lowering.matrix_group_rows or node.sharding.group_rows
         or mat.expert_rows.value_or(()) or mat.rows_by_expert.value_or(()) or rt_rows
     )
     grp = unslot(mat.grouped)
     if grp is not None:
-        grp_rows = grp.group_rows or grp_rows
+        grp_rows = ledger_rows or grp.group_rows or grp_rows
     if rt_val is not None and grp_rows != rt_rows:
         routing, rt_val = EMPTY_SLOT, None
     if grp is not None:
-        grp = replace(grp, routing=routing, group_rows=grp_rows)
+        g_list = _encode_group_list(grp.group_list_type, grp_rows) if ledger_rows and grp.group_list else grp.group_list
+        valid_toks = grp.routing_valid_tokens or ex.moe.routing_valid_tokens.value_or(rt_val.valid_tokens if rt_val else 0)
+        grp = replace(grp, routing=routing, group_rows=grp_rows, group_list=g_list, routing_valid_tokens=valid_toks)
     elif grp_rows or family in {"grouped_gemm", "grouped_moe", "dequant_swiglu_quant"} or mat.group_list_values.present:
         sem = unslot(node.semantics)
         enc: Literal["none", "cumsum", "count", "key_value"] = (
             sem.group_list_encoding if isinstance(sem, _os.LinearSemantics) else "cumsum"
         )
-        dflt_list = (
-            grp_rows if enc == "count"
-            else tuple(v for exp, cnt in enumerate(grp_rows) if cnt for v in (exp, cnt)) if enc == "key_value"
-            else tuple(accumulate(grp_rows)) if enc == "cumsum" else ()
-        )
-        g_list = mat.group_list_values.value_or(dflt_list)
+        g_list = mat.group_list_values.value_or(_encode_group_list(enc, grp_rows))
         if not grp_rows and g_list:
             grp_rows = _decode_group_list(enc, g_list, ex.lowering.matrix_weight_bank_groups)
         grp = _ls.GroupedMatrixParams(
@@ -398,18 +404,18 @@ def routing_link(
     node: Node, parallel: _lg.ParallelTopology, speculative: SpecSlot, *, grouped_matrix: bool = False
 ) -> _t.RouteSlot:
     moe = node.execution.moe
-    if moe.routing_realization.present:
+    ledger = unslot(moe.assignment_ledger) if grouped_matrix else None
+    ep = parallel.ep
+    if ledger is not None and ledger.global_expert_rows and len(ledger.global_expert_rows) % ep == 0:
+        g_rows = ledger.global_expert_rows
+    elif moe.routing_realization.present:
         if speculative.present:
             return Slot.of(replace(
                 moe.routing_realization.value, speculative=speculative,
                 verify_width=speculative.value.verify_width,
             ))
         return moe.routing_realization
-    ledger = unslot(moe.assignment_ledger)
-    if not grouped_matrix or ledger is None:
-        return EMPTY_SLOT
-    ep, g_rows = parallel.ep, ledger.global_expert_rows
-    if not g_rows or len(g_rows) % ep:
+    else:
         return EMPTY_SLOT
     per_r = len(g_rows) // ep
     banks = ledger.rank_expert_rows or (

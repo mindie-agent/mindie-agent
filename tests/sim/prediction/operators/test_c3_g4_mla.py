@@ -17,33 +17,46 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.sim.catalog.hardware_family import normalize_hw_family
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.hub.evaluator import evaluate_physical_plan
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.sharedkv import SHAREDKV_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.stacks.vllm_ascend.profiles import normalize_hw_family
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.profiler.live_npu_bench_support import require_live_npu
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def _ds4_plan(sku: str, *, context: int = 529, batch: int = 2) -> PhysicalKernelPlan:
-    case = compose_case("deepseek-v4-flash", sku, options={
-        "admission_mode": _PROBE, "quant": "bf16", "tp": 1, "dp": 1, "ep": 1, "layers": 5,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "graph_capture_mode": "decode_only_graph_capture",
-        "concurrency": batch, "prompt_tokens": context - 1, "output_tokens": 16,
-    })
-    req = StepRequest("decode", 1, context - 1, batch, scope="model", admission_mode=_PROBE)
-    _, _, _, plan = compile_origin_step(case, req)
+    spec = SimulationSpec(
+        model="deepseek-v4-flash",
+        hardware=HardwareTarget(sku=sku, num_devices=1),
+        parallel=ParallelSpec(tp=1, dp=1, ep=1),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin="nightly"),
+        opt=OptimizationSpec(quant="bf16", graph_capture="full"),
+        workload=WorkloadSpec(concurrency=batch, prompt_tokens=context - 1, output_tokens=16),
+        expert=ExpertOverrides(layers=5),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=batch, ctx=context - 1))
+    plan = admit_and_compile_step(step, evaluate=False).physical_plan
     assert plan.verify_work_conservation().value.is_clean
     receipt = evaluate_physical_plan(plan, scope="model")
     assert receipt.subgraph_conservation.value.is_clean

@@ -20,6 +20,7 @@ from mindie_agent.sim.backends.abi_registry import (
     replace_abi_snapshot,
     unregister_abi_snapshot,
 )
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import (
     DCCI_AFTER_KERNEL_END,
     SUPERKERNEL_FAMILY,
@@ -40,6 +41,7 @@ from mindie_agent.sim.hub.lowering import (
     _declared_abi_port,
     seal_superkernel_region,
 )
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import InvocationFloorEntry, ValidatedDomainId
 from mindie_agent.sim.ir.domain_types import ResourceKey
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
@@ -48,12 +50,20 @@ from mindie_agent.sim.ir.logical_graph import ElimWitness, SuperKernelRegionSpec
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.rotary.common import ROTARY_MUL_ABI, RotaryPhysics
 from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.reconciliation.projection import project_expected_kernel
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot, AbiQueryKey, AbiShapeConstraints
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    SimulationSpec,
+)
+from tests.sim.hub._fixtures import compile_hub_step as compile_origin_step
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -90,7 +100,7 @@ def _query(op, hw, symbol):
 
 
 @pytest.fixture(params=(
-    ("attention", "MIX_AIC", "superkernel_mix_aic", "sk_262_TestMixedBody"),
+    ("gqa", "MIX_AIC", "superkernel_mix_aic", "sk_262_TestMixedBody"),
     ("swiglu", "AI_VECTOR_CORE", "superkernel_aiv", "sk_263_TestVectorBody"),
 ))
 def region_inputs(a5_step, request):
@@ -289,8 +299,40 @@ def test_superkernel_elimination_checks_transaction_lifetime_and_actual_l2_servi
 
 
 def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
-    case = compose_case("qwen3-32b", "a2", options={"admission_mode": _PROBE, **_RECIPE})
-    _, a2, _, _ = compile_origin_step(case, _STEP)
+    def _compile_base_a2(model_name: str):
+        spec = SimulationSpec(
+            model=model_name,
+            hardware=HardwareTarget(sku="Ascend910B4", num_devices=1),
+            opt=OptimizationSpec(quant="bf16"),
+            expert=ExpertOverrides(layers=1),
+            admission_tier="structural_probe",
+        )
+        return compile_logical_step(resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=128)))
+
+    def _compile_on_machine(compiled_base, target_machine):
+        bridge = compiled_base.build_result.bridge
+        case_4th = replace(bridge.case, machine=target_machine)
+        spine_4th = CanonicalOriginSpine(
+            case_4th, leaf_registry=Slot.of(DefaultLeafFamilyRegistry()), resource_fusion=False,
+        )
+        env_4th = spine_4th.resolve_environment_from_contracts(
+            _STEP,
+            replace(bridge.scenario_contract, hardware=target_machine),
+            bridge.quant_plan,
+            bridge.lowering_plan,
+        )
+        plan_4th = spine_4th.compile_logical_program(
+            compiled_base.verified_program,
+            environment=env_4th,
+            request=_STEP,
+            request_views=bridge.request_views,
+            resource_fusion=False,
+        )
+        return spine_4th, env_4th, compiled_base.verified_program.graph, plan_4th
+
+    compiled_a2 = _compile_base_a2("qwen3-32b")
+    case = compiled_a2.build_result.bridge.case
+    a2 = compiled_a2.environment
     base = resolve_abi_registry().get_snapshot("A2")
     a3_embedding = next(row for row in resolve_abi_registry().get_snapshot("A3").entries if row.abi_id == "aclnnEmbedding")
     entries = tuple(replace(row, device_arch=_FOURTH_ARCH) for row in (*base.entries, a3_embedding))
@@ -303,9 +345,10 @@ def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
                          rates=tuple(sorted((dict(die.rates) | vector_rates).items())))
                  for die in case.machine.dies)
     machine = replace(case.machine, arch_family=_FOURTH_ARCH, sku=_FOURTH_SKU, dies=dies)
+    compiled_routed = _compile_base_a2("qwen3-30b-a3b")
     register_abi_snapshot(catalog)
     try:
-        _, env, _, plan = compile_origin_step(replace(case, machine=machine), _STEP)
+        _, env, _, plan = _compile_on_machine(compiled_a2, machine)
         assert env.hardware.soc_arch == _FOURTH_ARCH
         assert env.hardware.canonical_sku == _FOURTH_SKU
         assert env.abi_snapshot.manifest_sha256 == catalog.payload_sha256
@@ -319,9 +362,9 @@ def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
         assert embedding.abi_binding.upstream_source_ref
         receipt = evaluate_physical_plan(plan)
         assert receipt.summary.step_span_ns > 0
-        assert any(row.family == "gate_up_projection" and row.aclnn_symbol for row in receipt.kernels)
-        routed = compose_case("qwen3-30b-a3b", "a2", options={"admission_mode": _PROBE, **_RECIPE})
-        _, _, _, routed_plan = compile_origin_step(replace(routed, machine=machine), _STEP)
+        assert any(row.occurrence_key[-1].endswith(".gate_up") and row.family == "gemm" and row.aclnn_symbol
+                   for row in receipt.kernels)
+        _, _, _, routed_plan = _compile_on_machine(compiled_routed, machine)
         routed_receipt = evaluate_physical_plan(routed_plan)
         assert any(row.family == "grouped_gemm" and row.aclnn_symbol == "aclnnGroupedMatmulV4"
                    for row in routed_receipt.kernels)

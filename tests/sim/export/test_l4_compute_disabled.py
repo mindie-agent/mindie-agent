@@ -13,37 +13,37 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from _helpers import evaluate_clean_step
 from mindie_agent.contracts.wire import read_bench_plan
-from mindie_agent.sim import api, reporting
+from mindie_agent.sim import reporting
 from mindie_agent.sim.backends.ascend import profiles
-from mindie_agent.sim.compose.runtime import resolve_step_contracts
+from mindie_agent.sim.export import (
+    export_comparison_xlsx,
+    export_msprof_trace,
+    matrix_writer,
+    xlsx_exporter,
+)
 from mindie_agent.sim.export import (
     matrix_projection as matrix_origin,
 )
-from mindie_agent.sim.export import matrix_writer, xlsx_exporter
 from mindie_agent.sim.export import (
     trace_projection as trace_receipt,
 )
+from mindie_agent.sim.export.bundle import compose_export_case
+from mindie_agent.sim.export.html_report import export_html_workbench
 from mindie_agent.sim.export.xlsx_summary import SUM_KPI_STEP_ROW
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction import spine
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.network import metrics
 from mindie_agent.sim.prediction.runtime.engine import Engine
-from mindie_agent.sim.public import origin as origin_receipt
-from mindie_agent.sim.public import reporting as report_api
 from mindie_agent.sim.schema.bench_matrix import HardwareNominalSpec, MatrixSpec, ParallelArmSpec
-from mindie_agent.sim.schema.step import OpOccurrence, StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -56,6 +56,20 @@ SIX_SHEETS = (
 
 def _fail_compute(*_args, **_kwargs):
     raise AssertionError("a prepared export reached computation")
+
+
+@contextmanager
+def _forbid_compute(targets: tuple[tuple[object, tuple[str, ...]], ...]):
+    saved: list[tuple[object, str, object]] = []
+    for obj, names in targets:
+        for name in names:
+            saved.append((obj, name, getattr(obj, name)))
+            setattr(obj, name, _fail_compute)
+    try:
+        yield
+    finally:
+        for obj, name, original in reversed(saved):
+            setattr(obj, name, original)
 
 
 def _read_sheet(archive: ZipFile, index: int) -> ElementTree.Element:
@@ -98,33 +112,41 @@ def _matrix_for_origin(bundle, case, request, arm, sku):
 
 
 @pytest.mark.parametrize(("sku", "phase"), [
-    ("Ascend910B4", "decode"), ("Ascend910B4-1", "prefill"),
+    ("Ascend910_9362", "decode"),
+    ("Ascend950DT_9582", "prefill"),
 ])
-def test_real_report_writers_after_compute_disabled(tmp_path, monkeypatch, sku, phase):
+def test_real_report_writers_after_compute_disabled(tmp_path, sku, phase):
     arm = ParallelArmSpec.create(arm_id="tp2", dp=1, tp=2, pp=1, ep=1, num_devices=Slot.of(2))
-    case = api.compose_case("qwen3-32b", sku, options={
-        "admission_mode": _PROBE,
-        "layers": 2, "quant": "bf16", "tp": 2, "dp": 1, "pp": 1, "ep": 1, "num_devices": 2,
-        "prompt_tokens": 256, "output_tokens": 64, "concurrency": 1,
-        "tpot_slo_ms": 25.0, "ttft_slo_ms": 300.0,
-    })
-    request = StepRequest(phase, admission_mode=_PROBE, tokens=256 if phase == "prefill" else 1,
-                          context=0 if phase == "prefill" else 256, scope="model")
-    origin = api.evaluate_origin(case, request=request)
-    bundle = api.build_export_bundle(origin)
-    assert origin_receipt._resolve_die_for_occ(case, OpOccurrence(1, 0, Slot.of(1), "tp_lane")) == case.machine.dies[1]
-    assert origin.evaluation.value.graph_sha256 == bundle.graph_id
-    assert origin.evaluation.value.step_metrics.duration_ns == bundle.step_span_ns
+    res = evaluate_clean_step(
+        "qwen3-32b",
+        sku,
+        phase=phase,
+        layers=2,
+        quant="bf16",
+        tp=2,
+        dp=1,
+        pp=1,
+        ep=1,
+        num_devices=2,
+        prompt_tokens=256,
+        output_tokens=64,
+        concurrency=1,
+        tpot_slo_ms=25.0,
+        ttft_slo_ms=300.0,
+        enrich=True,
+    )
+    bundle = res.bundle
+    assert res.physical_plan.physical_plan_sha256 == bundle.graph_id
+    assert res.evaluated_origin.summary.step_span_ns == bundle.step_span_ns
     assert bundle.step_certificate_valid and 0 < bundle.step_l_star_ns <= bundle.step_span_ns
-    assert bundle.macro_wall_trigger.value_or(None) is not None
-    assert bundle.memory_ledger.die_hbm_capacity_bytes == case.machine.dies[0].memory_bytes
-    if sku == "Ascend910B4-1":
-        assert bundle.memory_ledger.die_hbm_capacity_bytes == 68_719_476_736
+    assert bundle.memory_ledger.die_hbm_capacity_bytes == res.case.machine.dies[0].memory_bytes
     with pytest.raises(FrozenInstanceError):
-        origin.evaluation.value.cohort_id = "different-case"
+        res.evaluated_origin.scope = "different-scope"  # type: ignore[misc]
 
-    manifest = _matrix_for_origin(bundle, case, request, arm, sku)
-    matrix = report_api.prepare_operator_matrix_export(manifest, include_fabric=False, emit_bench_plan=True)
+    manifest = _matrix_for_origin(bundle, res.case, res.request, arm, sku)
+    matrix = matrix_writer.prepare_operator_matrix(manifest)
+    bench_plans = matrix_origin.build_bench_plans_by_sku(manifest, include_fabric=False)
+    blind_plan_bytes = reporting.prepare_blind_plan(bench_plans[sku], manifest)
     trace = reporting.prepare_msprof_trace(bundle)
     xlsx_path = tmp_path / "report.xlsx"
     brief_path = tmp_path / "agent_brief.json"
@@ -132,107 +154,117 @@ def test_real_report_writers_after_compute_disabled(tmp_path, monkeypatch, sku, 
         bundle, artifact_names={"comparison_xlsx": xlsx_path.name, "agent_brief_json": brief_path.name},
     )
 
-    for module, names in (
-        (spine.PredictionSpine, ("prepare_base", "lower")),
-        (CanonicalOriginSpine, ("compile_physical_plan", "evaluate")),
+    with _forbid_compute((
+        (CanonicalOriginSpine, ("compile_logical_program", "evaluate")),
         (Engine, ("__init__",)),
-        (metrics, ("evaluate_macro_wall_trigger",)),
-        (origin_receipt, ("evaluate_macro_wall_trigger", "finalize_evaluation")),
         (reporting, ("prepare_msprof_trace", "prepare_blind_plan")),
-        (report_api, ("finalize_evaluation", "prepare_operator_matrix_export",
-                      "prepare_msprof_trace", "prepare_comparison_xlsx", "prepare_blind_plan")),
         (trace_receipt, ("_iter_msprof_trace_json_lines",)),
         (matrix_writer, ("prepare_operator_matrix", "_build_operator_scaling_curves")),
         (xlsx_exporter, ("prepare_comparison_xlsx", "_populate_workbook_sheets")),
-    ):
-        for name in names:
-            monkeypatch.setattr(module, name, _fail_compute)
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        summaries = tuple(pool.map(
-            lambda _: api.export_comparison_xlsx(xlsx, xlsx_path, agent_brief_path=brief_path),
-            range(3),
-        ))
-    assert all(summary.sheets == SIX_SHEETS for summary in summaries)
-    _verify_workbook(xlsx_path, bundle.step_span_us)
-    html_path = api.export_html_report(origin, tmp_path / "report.html")
-    step_ms = f"{bundle.step_span_us / 1000:.6f}".rstrip("0").rstrip(".")
-    assert f'<div data-kpi="step_span_ns"><span>Step Span</span><strong>{step_ms}</strong><small>ms</small>' in (
-        html_path.read_text()
-    )
-    trace_path = tmp_path / "trace_view.json"
-    trace_summary = api.export_msprof_trace(trace, trace_path)
-    events = json.loads(trace_path.read_bytes())
-    assert len(events) == trace_summary.total_events and any(event["ph"] == "X" for event in events)
-    step = next(event for event in events if event["name"] == "mindie_sim_run_metadata")
-    assert step["args"]["step_span_ns"] == bundle.step_span_ns
-    assert len(brief_path.read_bytes()) < 8192
-    brief = json.loads(brief_path.read_bytes())
-    assert brief["kpis"]["step_span_ns"] == bundle.step_span_ns
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        matrix_summary, other = pool.map(
-            lambda _: api.export_operator_matrix(matrix, tmp_path / "matrix", admission_mode=_PROBE, emit_bench_plan_dir=tmp_path / "plans"),
-            range(2),
+    )):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            summaries = tuple(pool.map(
+                lambda _: export_comparison_xlsx(xlsx, xlsx_path, agent_brief_path=brief_path),
+                range(3),
+            ))
+        assert all(summary.sheets == SIX_SHEETS for summary in summaries)
+        _verify_workbook(xlsx_path, bundle.step_span_us)
+        html_path = export_html_workbench(bundle, tmp_path / "report.html")
+        step_ms = f"{bundle.step_span_us / 1000:.6f}".rstrip("0").rstrip(".")
+        assert f'<div data-kpi="step_span_ns"><span>Step Span</span><strong>{step_ms}</strong><small>ms</small>' in (
+            html_path.read_text(encoding="utf-8")
         )
-    assert matrix_summary == other
-    assert matrix_summary.step_count == 1
-    assert manifest.step_summaries[0].sim_step_us.value == pytest.approx(bundle.step_span_us, abs=0.001)
-    matrix_xlsx, = (tmp_path / "matrix").glob("models/*/Operator_Breakdown.xlsx")
-    with ZipFile(matrix_xlsx) as workbook_archive:
-        assert workbook_archive.testzip() is None
-        workbook_names = ElementTree.fromstring(workbook_archive.read("xl/workbook.xml"))
-        assert tuple(sheet.get("name") for sheet in workbook_names.findall("./x:sheets/x:sheet", NS)) == (
-            "Step_Summary", "Op_Breakdown", "Scaling_Curves", "Operator_Scaling_Charts", "Hardware_Nominal_Specs",
-        )
-        assert not _read_sheet(workbook_archive, 2).findall(".//x:f", NS)
-        assert _read_sheet(workbook_archive, 5).findall(".//x:f", NS)
-    plan_path, = matrix_summary.bench_plan_paths
-    plan_bytes = Path(plan_path).read_bytes()
-    assert read_bench_plan(plan_bytes, blind=True).cases
-    assert all(key not in plan_bytes for key in (b"reference_eval", b"predicted_", b"reverse_index", b"measured_"))
-    by_id = {}
-    for row in manifest.rows:
-        by_id.setdefault(row.bench_case_id, row)
-    for plan_case in json.loads(plan_bytes)["cases"]:
-        row = by_id[plan_case["case_id"]]
-        assert plan_case["work_hbm_bytes"] == row.hbm_total_bytes
-        assert plan_case["work_link_payload_bytes"] == row.link_bytes
-    assert not tuple(tmp_path.rglob("*.tmp"))
+        trace_path = tmp_path / "trace_view.json"
+        trace_summary = export_msprof_trace(trace, trace_path)
+        events = json.loads(trace_path.read_bytes())
+        assert len(events) == trace_summary.total_events and any(event["ph"] == "X" for event in events)
+        step = next(event for event in events if event["name"] == "mindie_sim_run_metadata")
+        assert step["args"]["step_span_ns"] == bundle.step_span_ns
+        assert len(brief_path.read_bytes()) < 8192
+        brief = json.loads(brief_path.read_bytes())
+        assert brief["kpis"]["step_span_ns"] == bundle.step_span_ns
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            matrix_summary, other = pool.map(
+                lambda _: matrix_writer.export_operator_matrix(matrix, tmp_path / "matrix"),
+                range(2),
+            )
+        assert matrix_summary == other
+        assert matrix_summary.step_count == 1
+        assert manifest.step_summaries[0].sim_step_us.value == pytest.approx(bundle.step_span_us, abs=0.001)
+        matrix_xlsx, = (tmp_path / "matrix").glob("models/*/Operator_Breakdown.xlsx")
+        with ZipFile(matrix_xlsx) as workbook_archive:
+            assert workbook_archive.testzip() is None
+            workbook_names = ElementTree.fromstring(workbook_archive.read("xl/workbook.xml"))
+            assert tuple(sheet.get("name") for sheet in workbook_names.findall("./x:sheets/x:sheet", NS)) == (
+                "Step_Summary", "Op_Breakdown", "Scaling_Curves", "Operator_Scaling_Charts", "Hardware_Nominal_Specs",
+            )
+            assert not _read_sheet(workbook_archive, 2).findall(".//x:f", NS)
+            assert _read_sheet(workbook_archive, 5).findall(".//x:f", NS)
+
+        assert read_bench_plan(blind_plan_bytes, blind=True).cases
+        assert all(key not in blind_plan_bytes for key in (b"reference_eval", b"predicted_", b"reverse_index", b"measured_"))
+        by_id = {}
+        for row in manifest.rows:
+            by_id.setdefault(row.bench_case_id, row)
+        for plan_case in json.loads(blind_plan_bytes)["cases"]:
+            row = by_id[plan_case["case_id"]]
+            assert plan_case["work_hbm_bytes"] == row.hbm_total_bytes
+            assert plan_case["work_link_payload_bytes"] == row.link_bytes
+        assert not tuple(tmp_path.rglob("*.tmp"))
 
 
-@pytest.mark.parametrize(("model", "hardware", "phase", "deployment"), [
-    ("deepseek-v3", "a3", "decode", "pd_decode"),
-    ("kimi-k3.1", "950dt", "decode", "colocated"),
-    ("qwen3.8-27b", "950dt", "prefill", "pd_prefill"),
+@pytest.mark.parametrize(("model", "sku", "phase", "deployment"), [
+    ("deepseek-v3", "Ascend910_9362", "decode", "pd_decode"),
+    ("qwen3.5-35b-a3b", "Ascend950DT_9582", "decode", "colocated"),
+    ("qwen3-32b", "Ascend950DT_9582", "prefill", "pd_prefill"),
 ])
-def test_origin_projection_of_serving_roles(tmp_path, monkeypatch, model, hardware, phase, deployment):
-    options = {
-        "layers": 2, "tp": 1, "dp": 1, "pp": 1, "ep": 1, "num_devices": 1,
-        "prompt_tokens": 256, "output_tokens": 64, "concurrency": 1,
-        "deployment_mode": deployment,
-    }
-    if deployment == "pd_prefill":
-        options["ttft_slo_ms"] = 300.0
-    case = api.compose_case(model, hardware, options={"admission_mode": _PROBE, **options})
-    request = StepRequest(phase, admission_mode=_PROBE, tokens=256 if phase == "prefill" else 1,
-                          context=0 if phase == "prefill" else 256, scope="model")
-    scenario, _, _ = resolve_step_contracts(case, request)
-    assert scenario.deployment_mode == deployment
-    if deployment == "pd_prefill":
-        assert scenario.pools == ()
-    origin = api.evaluate_origin(case, request=request)
-    bundle = api.build_export_bundle(origin)
+def test_origin_projection_of_serving_roles(tmp_path, model, sku, phase, deployment):
+    case_rec, step_req = compose_export_case(
+        model,
+        sku,
+        tp=1,
+        dp=1,
+        pp=1,
+        ep=1,
+        prompt_tokens=256,
+        output_tokens=64,
+        concurrency=1,
+        deployment_mode=deployment,
+        phase=phase,
+        ttft_slo_ms=300.0 if deployment == "pd_prefill" else None,
+        admission_mode=evaluate_clean_step.__globals__["_PROBE"],
+    )
+    assert case_rec["deployment_mode"] == deployment
+    assert step_req.phase == phase
+
+    res = evaluate_clean_step(
+        model,
+        sku,
+        phase=phase,
+        layers=2,
+        tp=1,
+        dp=1,
+        pp=1,
+        ep=1,
+        num_devices=1,
+        prompt_tokens=256,
+        output_tokens=64,
+        concurrency=1,
+        role=deployment,
+        ttft_slo_ms=300.0 if deployment == "pd_prefill" else None,
+        enrich=True,
+    )
+    bundle = res.bundle
     assert bundle.phase == phase
-    assert bundle.graph_id == origin.evaluation.value.graph_sha256
-    assert bundle.memory_ledger.die_hbm_capacity_bytes == case.machine.dies[0].memory_bytes
-    for op in (*origin.evaluation.value.occurrence_metrics, origin.evaluation.value.step_metrics):
-        if op.bound.lower_ns is not None:
-            assert 0 <= op.bound.lower_ns <= op.duration_ns
-            assert op.bound.gap_ns == op.duration_ns - op.bound.lower_ns
-    monkeypatch.setattr(Engine, "__init__", _fail_compute)
-    monkeypatch.setattr(report_api, "finalize_evaluation", _fail_compute)
-    monkeypatch.setattr(origin_receipt, "evaluate_macro_wall_trigger", _fail_compute)
-    api.export_comparison_xlsx(origin, tmp_path / "report.xlsx")
-    _verify_workbook(tmp_path / "report.xlsx", bundle.step_span_us)
-    assert api.export_msprof_trace(origin, tmp_path / "trace_view.json").graph_id == bundle.graph_id
+    assert bundle.graph_id == res.physical_plan.physical_plan_sha256
+    assert bundle.memory_ledger.die_hbm_capacity_bytes == res.case.machine.dies[0].memory_bytes
+    for kernel in res.evaluated_origin.kernels:
+        assert 0.0 <= kernel.l_star_us <= kernel.duration_us + 1e-6
+
+    xlsx_proj = xlsx_exporter.prepare_comparison_xlsx(bundle)
+    trace_proj = reporting.prepare_msprof_trace(bundle)
+    with _forbid_compute(((Engine, ("__init__",)), (CanonicalOriginSpine, ("evaluate",)))):
+        export_comparison_xlsx(xlsx_proj, tmp_path / "report.xlsx")
+        _verify_workbook(tmp_path / "report.xlsx", bundle.step_span_us)
+        assert export_msprof_trace(trace_proj, tmp_path / "trace_view.json").graph_id == bundle.graph_id

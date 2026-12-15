@@ -19,8 +19,20 @@ from mindie_agent.sim.backends.abi_registry import (
     registered_soc_archs,
     unregister_abi_snapshot,
 )
-from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot, resolve_abi_registry
+from mindie_agent.sim.frontend.common import (
+    ExplainAccumulator,
+    LayerBuildContext,
+    build_step_capture_intent,
+)
+from mindie_agent.sim.frontend.driver import _make_replica_context
+from mindie_agent.sim.frontend.ffn_moe import build_ffn_layer
+from mindie_agent.sim.hub.abi_resolver import (
+    load_cann_abi_snapshot,
+    mqsmla_heads_supported,
+    resolve_abi_registry,
+)
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.hub.lowering.ssa_ops import _LogicalDispatchPortView
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     DTypePeakEntry,
@@ -29,7 +41,6 @@ from mindie_agent.sim.ir.bindings import (
     ResolvedHardwareEnv,
     ResourceKey,
 )
-from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     CausalConvParams,
@@ -43,21 +54,12 @@ from mindie_agent.sim.ir.leaf_specs import (
     RecurrentKernelSpec,
 )
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.op_contracts import OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_enums import KernelFamily
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import load_model
-from mindie_agent.sim.prediction import feedforward
-from mindie_agent.sim.prediction.frontend.moe_fusion_declarations import (
-    _probe_grouped_moe_fusion_status_logical,
-)
-from mindie_agent.sim.prediction.frontend.moe_native_calls import _LogicalDispatchPortView
-from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
-    build_mqsmla_abi_query,
-    verify_mqsmla_abi,
-)
 from mindie_agent.sim.prediction.operators.causal_conv.leaf import CAUSAL_CONV_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.diffusion.leaf import DIFFUSION_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.mla.leaf import MLA_DESCRIPTOR
@@ -68,12 +70,23 @@ from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import P
 from mindie_agent.sim.prediction.operators.rotary import ROTARY_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.triton import TritonKernel
 from mindie_agent.sim.prediction.operators.triton.profiles import triton_program_for_op
-from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
-from mindie_agent.sim.schema.case import RuntimeStackContext, Software
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.schema.abi import AbiCatalogSnapshot, AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.physical_mechanisms import DAV_2201_PRESET
-from mindie_agent.sim.schema.scenario import resolve_layer_geometry
+from mindie_agent.sim.schema.scenario_geometry import resolve_layer_geometry
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    SimulationSpec,
+)
+from mindie_agent.sim.spec import (
+    ParallelSpec as SpecParallelSpec,
+)
 from scripts.ci.check_sim_abi_leaf_closure import triton_witness
 
 pytestmark = pytest.mark.tier0
@@ -112,38 +125,43 @@ def hardware(extension_catalog: AbiCatalogSnapshot) -> tuple[ResolvedHardwareEnv
 @pytest.mark.parametrize(("model_key", "ffn"), (("qwen3-32b", "dense"), ("kimi-k3.1", "moe")))
 def test_ordinary_ffn_routes_and_grounds_activation(extension_catalog, model_key, ffn):
     assert _ARCH in registered_soc_archs()
-    runtime = Software(stack_context=RuntimeStackContext(target_arch=f" {_ARCH.lower()} "))
-    model = load_model(model_key)
-    plan = next(layer for layer in model.layer_plans if layer.ffn == ffn)
-    lower = feedforward.dense_logical if ffn == "dense" else feedforward.alltoall_logical
-    kwargs = dict(prefix="ffn", deps="input", stage=0, requests=("r0",), tokens=2, model=model,
-                  parallel=ParallelSpec(), mode="decode")
-    swiglu = replace(plan, ffn_activation="silu", swiglu_limit=0.0)
-    expected, tail = lower(
-        plan=swiglu, runtime=replace(runtime, stack_context=RuntimeStackContext(target_arch="A5")), **kwargs,
+    spec = SimulationSpec(
+        model=model_key,
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+        parallel=SpecParallelSpec(tp=1),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
     )
-    actual, actual_tail = lower(plan=swiglu, runtime=runtime, **kwargs)
-    assert actual_tail == tail
-    assert [(node.op_id, node.execution.lowering.resource_work) for node in actual] == [
-        (node.op_id, node.execution.lowering.resource_work) for node in expected
-    ]
-    assert tail == expected[-1].op_id
-    with pytest.raises(ModelingError, match="unsupported_activation_abi_arch"):
-        lower(
-            plan=swiglu,
-            runtime=replace(runtime, stack_context=RuntimeStackContext(target_arch="unregistered-arch")),
-            **kwargs,
-        )
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=2, ctx=64))
+    bridge = bridge_step_to_runtime(step)
+    rctx = _make_replica_context(
+        step, bridge, 0, bridge.request_views[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
+    )
+    plan = next(layer for layer in rctx.model.layer_plans if layer.ffn == ffn)
+    hidden_in = TensorValue("input", rctx.act_dtype, TensorLayout.contiguous((2, rctx.model.hidden_size)), output="out")
+    swiglu_plan = replace(plan, ffn_activation="silu", swiglu_limit=0.0)
+    clipped_plan = replace(plan, ffn_activation="silu", swiglu_limit=7.0)
 
-    ops, _ = lower(plan=replace(swiglu, swiglu_limit=7.0), runtime=runtime, **kwargs)
-    clipped = [op for op in ops if op.execution.lowering.aclnn_symbol == Slot.of(SymbolName(symbols.ClippedSwiglu))]
-    assert clipped and all(tuple(kind.value for kind in op.execution.lowering.native_kinds) == ("ClippedSwiglu",)
-                           for op in clipped)
+    swiglu_ops, _ = build_ffn_layer(
+        LayerBuildContext(rctx, plan.index, swiglu_plan, 0, "ffn"), hidden_in, hidden_in, ExplainAccumulator(),
+    )
+    assert any(tuple(k.value for k in op.execution.lowering.native_kinds) == (symbols.SwiGlu,) for op in swiglu_ops)
+
+    clipped_ops, _ = build_ffn_layer(
+        LayerBuildContext(rctx, plan.index, clipped_plan, 0, "ffn"), hidden_in, hidden_in, ExplainAccumulator(),
+    )
+    clipped = [
+        op for op in clipped_ops
+        if tuple(k.value for k in op.execution.lowering.native_kinds) == (symbols.ClippedSwiglu,)
+    ]
+    assert clipped
     if ffn == "moe":
-        assert any(op.op_id.startswith("ffn.expert_act") for op in clipped)
+        assert any(op.op_id.startswith("ffn.expert_swiglu") for op in clipped)
     snapshot = load_cann_abi_snapshot(_ARCH)
     assert snapshot.manifest_sha256 == extension_catalog.payload_sha256
     assert symbols.ClippedSwiglu in snapshot.available_symbols
+    with pytest.raises(ModelingError, match="abi_registry_arch_not_loaded:UNREGISTERED-ARCH"):
+        load_cann_abi_snapshot("unregistered-arch")
 
 
 def _logical(op_id: str, family: KernelFamily, shape: tuple[int, ...]) -> LogicalOpNode:
@@ -180,30 +198,106 @@ def test_native_dispatch_ports_use_extension_architecture(extension_catalog):
         project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="invalid arch")
 
 
+def _abi_query(
+    *,
+    soc_arch: str,
+    sku_id: str,
+    abi_id: str,
+    graph_motif: str,
+    operands: tuple[OperandPortSig, ...],
+    outputs: tuple[OperandPortSig, ...],
+    activation_kind: str,
+    stack_or_cann_version: str,
+    qk_rope_head_dim: int = 0,
+) -> AbiQueryKey:
+    return AbiQueryKey.create(
+        soc_arch=soc_arch,
+        sku_id=sku_id,
+        abi_id=abi_id,
+        graph_motif=graph_motif,
+        model_scope="target",
+        draft_quant_mode="none",
+        pr_track="shipping",
+        operands=operands,
+        outputs=outputs,
+        rank_placement="local",
+        world_size=1,
+        comm_group_id="none",
+        comm_domain_width=1,
+        comm_dtype="none",
+        reduction_kind="none",
+        activation_kind=activation_kind,
+        activation_params=(),
+        has_bias=False,
+        has_active_mask=False,
+        dispatch_quant_mode=0,
+        shared_experts_per_rank=0,
+        top_k=0,
+        moe_expert_num=0,
+        qk_rope_head_dim=qk_rope_head_dim,
+        mla_variant="none",
+        sfa_dcp_active=False,
+        pcp_size=1,
+        kv_cache_dtype="none",
+        has_kpool_indexer=False,
+        dcp_size=1,
+        is_act_and_mul=False,
+        enabled_stack_passes=frozenset(),
+        stack_or_cann_version=stack_or_cann_version,
+    )
+
+
 def test_grouped_moe_probe_reaches_extension_catalog(extension_catalog):
-    runtime = Software(stack_context=RuntimeStackContext(target_arch=_ARCH.lower()))
-    gate = _logical("expert_gate", "grouped_gemm", (16, 512))
-    activation = replace(gate, op_id="expert_act", semantic_kind="swiglu", quant_role="swiglu")
-    quant = OpQuantContract(
-        activation_format=Slot.of(DTypeCode.FP8_E4M3), weight_format=Slot.of(DTypeCode.FP8_E4M3),
-        activation_scale_format=Slot.of(DTypeCode.FP8_E8M0), activation_group_size=Slot.of(32),
-    )
-    status, evidence = _probe_grouped_moe_fusion_status_logical(
-        runtime=runtime, activation=activation, gate=gate, gate_quant=quant, down_quant=quant, latent=512,
-        expert_width=256, local_experts=1, situ_mx_domain=False, abi_registry=resolve_abi_registry(),
-    )
     assert extension_catalog.device_arch in registered_soc_archs()
-    assert status == "fused_new_kernel_required"
-    assert evidence == "probed_abi_rejected:probed_abi_rejected"
+    registry = resolve_abi_registry()
+    entries = registry.lookup(symbols.GroupedMatmulSwigluQuantV2, _ARCH)
+    assert len(entries) == 1
+    assert entries[0].device_arch == _ARCH
+    bad_query = _abi_query(
+        soc_arch=_ARCH,
+        sku_id=_SKU,
+        abi_id=symbols.GroupedMatmulSwigluQuantV2,
+        graph_motif="gmm_swiglu_quant",
+        operands=(
+            OperandPortSig.create("x", "bf16", "ND", False, (16, 512), "dense", (), "none", ()),
+            OperandPortSig.create("w", "bf16", "ND", False, (1, 512, 256), "dense", (), "none", ()),
+        ),
+        outputs=(OperandPortSig.create("y", "bf16", "ND", False, (16, 256), "dense", (), "none", ()),),
+        activation_kind="swiglu",
+        stack_or_cann_version=extension_catalog.stack_or_cann_version,
+    )
+    verdict = registry.verify(bad_query)
+    assert verdict.status == "rejected_abi"
+    assert verdict.probe_manifest_sha256 == extension_catalog.payload_sha256
 
 
 def test_mqsmla_uses_extension_snapshot_for_query_and_verdict(extension_catalog):
-    geometry = dict(quant_mode=1, active_q=1, heads=16, batch=1, compressed_cache=False, topk_present=False)
-    query = build_mqsmla_abi_query(soc_arch=f" {_ARCH.lower()} ", **geometry)
-    assert (query.soc_arch, query.sku_id, query.stack_or_cann_version) == (
-        _ARCH, _SKU, extension_catalog.stack_or_cann_version,
+    registry = resolve_abi_registry()
+    assert mqsmla_heads_supported(64) is True
+    assert mqsmla_heads_supported(32) is False
+    query = _abi_query(
+        soc_arch=_ARCH,
+        sku_id=_SKU,
+        abi_id=symbols.MixedQuantSparseFlashMla,
+        graph_motif="mixed_quant_sparse_flash_mla",
+        operands=(
+            OperandPortSig.create("q", "bf16", "ND", False, (1, 64, 512), "dense", (), "none", ()),
+            OperandPortSig.create("ori_kv", "fp8_e4m3fn", "PA_BBND", False, (1, 128, 1, 608), "packed_kv_608", (64,), "bf16", (1, 128, 1, 9)),
+            OperandPortSig.create("cmp_kv", "fp8_e4m3fn", "PA_BBND", False, (1, 128, 1, 608), "packed_kv_608", (64,), "bf16", (1, 128, 1, 9)),
+            OperandPortSig.create("cmp_sparse_indices", "int32", "ND", False, (1, 1, 64), "none", (), "none", ()),
+            OperandPortSig.create("ori_block_table", "int32", "ND", False, (1, 1), "none", (), "none", ()),
+            OperandPortSig.create("cmp_block_table", "int32", "ND", False, (1, 1), "none", (), "none", ()),
+            OperandPortSig.create("seqused_ori_kv", "int32", "ND", False, (1,), "none", (), "none", ()),
+            OperandPortSig.create("seqused_cmp_kv", "int32", "ND", False, (1,), "none", (), "none", ()),
+            OperandPortSig.create("sinks", "fp32", "ND", False, (64,), "dense", (), "none", ()),
+            OperandPortSig.create("metadata", "int32", "ND", False, (16,), "none", (), "none", ()),
+        ),
+        outputs=(OperandPortSig.create("attn_out", "bf16", "ND", False, (1, 64, 512), "dense", (), "none", ()),),
+        activation_kind="none",
+        stack_or_cann_version=extension_catalog.stack_or_cann_version,
+        qk_rope_head_dim=64,
     )
-    verdict = verify_mqsmla_abi(soc_arch=_ARCH, **geometry)
+    verdict = registry.verify(query)
     assert verdict.status == "admitted_shipping"
     assert verdict.probe_manifest_sha256 == extension_catalog.payload_sha256
 

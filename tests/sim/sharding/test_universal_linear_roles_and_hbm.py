@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from mindie_agent import sim
 from mindie_agent.sim.catalog.cache_components import layer_cache_components
 from mindie_agent.sim.catalog.cache_ownership import derive_cache_ownership_spec
 from mindie_agent.sim.catalog.cache_pages import KVPageAllocation
@@ -25,6 +26,8 @@ from mindie_agent.sim.catalog.projection_placement import build_parameter_placem
 from mindie_agent.sim.catalog.projection_roles import LinearRole, projection_role
 from mindie_agent.sim.catalog.weight_terms import WeightTerm, placed_weight_shape
 from mindie_agent.sim.catalog.weights import stage_parameter_placement_table, stage_weight_terms
+from mindie_agent.sim.frontend import ffn_moe
+from mindie_agent.sim.frontend.driver import build_logical_graph
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.linear_sharding import (
     AxisPartition,
@@ -38,9 +41,9 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec
 from mindie_agent.sim.model_catalog import customize_model_spec, load_model
 from mindie_agent.sim.prediction import feedforward
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.model_types import EngramSpec, EngramTableSpec, QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 pytestmark = pytest.mark.tier0
 
@@ -54,7 +57,7 @@ pytestmark = pytest.mark.tier0
     ("qwen3.8-flash-next", {"gdn.qkvz", "gdn.beta_alpha", "gdn.o", "gqa.o_proj", "indexer.projection", "embedding"}),
     ("hunyuan-video-dit", {"dit.modulation", "dit.self_attention", "dit.mlp", "dit.final"}),
 ])
-def test_catalog_roles_survive_placement(model_name, include):
+def test_catalog_roles_survive_placement(model_name: str, include: set[str]) -> None:
     model = load_model(model_name)
     parallel = ParallelSpec()
     terms, = stage_weight_terms(model, parallel, include_vision=Slot.of(True), include_draft=True)
@@ -73,38 +76,51 @@ def test_catalog_roles_survive_placement(model_name, include):
         assert {"gdn", "gqa"} == {plan.attention for plan in model.layer_plans}
 
 
-def test_dit_roles_include_patch_embedding_and_cross_attention():
+def test_dit_roles_include_patch_embedding_and_cross_attention() -> None:
     assert projection_role(EMPTY_SLOT, "dit.patch_embed", scope="diffusion") == LinearRole.DIT_PATCH
     assert projection_role(EMPTY_SLOT, "dit.cross_attn.q_proj", scope="diffusion") == LinearRole.DIT_CROSS_ATTENTION
 
 
-def test_dense_and_routed_ops_have_ids_before_fusion():
-    dense = load_model("qwen3-32b")
-    ops, _ = feedforward.dense_logical(
-        prefix="l0.ffn", plan=dense.layer_plans[0], deps="input", stage=0,
-        requests=("request",), tokens=2, model=dense, parallel=ParallelSpec(), mode="prefill",
+def test_dense_and_routed_ops_have_ids_before_fusion() -> None:
+    dense_spec = sim.SimulationSpec(
+        model="qwen3-32b",
+        hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=1),
+        parallel=sim.ParallelSpec(tp=1),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="bf16", graph_capture="eager"),
+        expert=sim.ExpertOverrides(layers=1),
+        admission_tier="counterfactual_hypothesis",
     )
+    dense_step = sim.resolve_step(sim.resolve_scenario(dense_spec), sim.PrefillRequest(bs=1, prompt_len=2))
+    dense_ops = build_logical_graph(dense_step).nodes_by_rank[0][1]
     dense_roles = {
-        op.execution.lowering.linear_role.value.value for op in ops
-        if op.execution.matrix.value_or(MatrixExecutionDeclaration()).quant_category.present
+        op.execution.lowering.linear_role.value.value
+        for op in dense_ops
+        if op.execution.lowering.linear_role.present
     }
     assert {"dense_mlp.gate_up", "dense_mlp.down"} <= dense_roles
-    model = load_model("kimi-k3.1")
-    plan = next(plan for plan in model.layer_plans if plan.ffn == "moe")
-    ops, _ = feedforward.alltoall_logical(
-        prefix=f"l{plan.index}.ffn", plan=plan, deps="input", stage=0,
-        requests=("request",), tokens=2, model=model, parallel=ParallelSpec(), mode="prefill",
-        runtime=None, routing=None,
+
+    moe_spec = sim.SimulationSpec(
+        model="qwen3-30b-a3b",
+        hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=1),
+        parallel=sim.ParallelSpec(tp=1, ep=1),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="bf16", graph_capture="eager"),
+        expert=sim.ExpertOverrides(layers=1),
+        admission_tier="counterfactual_hypothesis",
     )
-    tags = {
-        op.execution.lowering.linear_role.value.value: op.execution.token_work.parameter_id.value.value
-        for op in ops if op.semantic_kind in {"grouped_gemm", "router"}
+    moe_step = sim.resolve_step(sim.resolve_scenario(moe_spec), sim.PrefillRequest(bs=1, prompt_len=2))
+    moe_ops = build_logical_graph(moe_step).nodes_by_rank[0][1]
+    grouped_roles = {
+        op.execution.lowering.linear_role.value.value
+        for op in moe_ops
+        if op.semantic_kind == "grouped_gemm" and op.execution.lowering.linear_role.present
     }
-    assert {"moe.router", "moe.expert.up", "moe.expert.down"} <= tags.keys()
-    assert all(tags.values())
+    assert {"moe.expert.up", "moe.expert.down"} <= grouped_roles
+    assert any(op.op_id.endswith(".router") and op.semantic_kind == "router" for op in moe_ops)
 
 
-def test_mxfp4_shards_pack_after_k_placement():
+def test_mxfp4_shards_pack_after_k_placement() -> None:
     parallel = ParallelSpec(tp=4)
     quant = QuantSpec("bf16")
     term = WeightTerm("dense_down", 16, 128, "dense_mlp.down")
@@ -129,7 +145,7 @@ def test_mxfp4_shards_pack_after_k_placement():
 
 
 @pytest.mark.parametrize(("dtype", "bits", "c0"), [("BF16", 16, 16), ("INT8", 8, 32), ("INT4", 4, 64)])
-def test_fractal_nz_rounds_local_rows_and_k(dtype, bits, c0):
+def test_fractal_nz_rounds_local_rows_and_k(dtype: str, bits: int, c0: int) -> None:
     term = WeightTerm("dense_up", 36, 19, "dense_mlp.up", "out_tp",
                       quant_format=Slot.of(QuantFormatSpec(dtype, bits, bits, storage_layout="FRACTAL_NZ")))
     table = build_parameter_placement_table((term,), QuantSpec("bf16"), ParallelSpec(tp=4))
@@ -139,7 +155,7 @@ def test_fractal_nz_rounds_local_rows_and_k(dtype, bits, c0):
         assert entry.alignment_padding_bytes == 16 * max(32, c0) * bits // 8 - entry.storage_bytes
 
 
-def test_flatquant_and_backing_alias_charge_once():
+def test_flatquant_and_backing_alias_charge_once() -> None:
     fmt = QuantFormatSpec("BF16", 16, 16, transform=TransformSpec(
         op="flatquant_kronecker", kronecker_factor_shapes=((64, 64), (80, 80)), transform_dtype=DTypeCode.BF16,
     ))
@@ -151,7 +167,7 @@ def test_flatquant_and_backing_alias_charge_once():
     assert table.hbm_bytes_on_rank(0) == 64 * 80 * 2 + 20_992
 
 
-def test_hybrid_cache_ownership_and_rank_page_lease():
+def test_hybrid_cache_ownership_and_rank_page_lease() -> None:
     model = customize_model_spec(load_model("qwen3.8-flash-next"), layers=4)
     parallel = ParallelSpec(tp=2, dp=2, pcp=2, cp=Slot.of(2))
     spec = derive_cache_ownership_spec(
@@ -173,13 +189,18 @@ def test_hybrid_cache_ownership_and_rank_page_lease():
 
 
 @pytest.mark.parametrize(("model_name", "patch_kind"), [("kimi-k3.1", "conv2d"), ("qwen3.8-flash-next", "conv3d")])
-def test_dynamic_vision_grids_keep_per_image_attention(model_name, patch_kind):
+def test_dynamic_vision_grids_keep_per_image_attention(model_name: str, patch_kind: str) -> None:
     model = load_model(model_name)
     model = replace(model, vision=Slot.of(replace(model.vision.value, layers=1, patch_size=16,
                                           deepstack_visual_indexes=(), deepstack=False)))
-    kwargs = dict(model=model, runtime=Software(), parallel=ParallelSpec(), quant=model.quant.value, mode="prefill", views=())
-    large_pos, large_patch, _, large_ops, _, _ = _lower_media_logical(**kwargs, image_grid_thw=Slot.of(((1, 32, 32),) * 2))
-    small_pos, small_patch, _, small_ops, _, _ = _lower_media_logical(**kwargs, image_grid_thw=Slot.of(((1, 16, 16),) * 8))
+    large_pos, large_patch, _, large_ops, _, _ = _lower_media_logical(
+        model=model, runtime=Software(), parallel=ParallelSpec(), quant=model.quant.value,
+        mode="prefill", views=(), image_grid_thw=Slot.of(((1, 32, 32),) * 2),
+    )
+    small_pos, small_patch, _, small_ops, _, _ = _lower_media_logical(
+        model=model, runtime=Software(), parallel=ParallelSpec(), quant=model.quant.value,
+        mode="prefill", views=(), image_grid_thw=Slot.of(((1, 16, 16),) * 8),
+    )
     assert large_patch == small_patch == 2_048
     assert large_pos == small_pos
     large_qk, = [op for op in large_ops if op.semantic_kind == "attention_qk"]
@@ -199,7 +220,7 @@ def test_dynamic_vision_grids_keep_per_image_attention(model_name, patch_kind):
     )
 
 
-def test_engram_duplicates_and_host_numa_ownership():
+def test_engram_duplicates_and_host_numa_ownership() -> None:
     model = customize_model_spec(load_model("qwen3-32b"), layers=1)
     engram = EngramSpec((EngramTableSpec(0, 0, 64, 32),), 4, 1, 32)
     model = replace(model, engram=Slot.of(engram))
@@ -221,13 +242,16 @@ def test_engram_duplicates_and_host_numa_ownership():
     assert table.host_ddr_bytes_total() == host_entries[0].backing_extent_bytes == 64 * 32 * 2
 
 
-def test_feedforward_has_no_vendor_route_config_reads():
-    source = Path(feedforward.__file__).read_text(encoding="utf-8")
-    assert "additional_config" not in source
-    assert "vllm_ascend" not in source
+def test_feedforward_has_no_vendor_route_config_reads() -> None:
+    for module in (feedforward, ffn_moe):
+        module_path = module.__file__
+        assert module_path is not None
+        source = Path(module_path).read_text(encoding="utf-8")
+        assert "additional_config" not in source
+        assert "vllm_ascend" not in source
 
 
-def test_policy_expert_sharding_does_not_double_shard_by_ep():
+def test_policy_expert_sharding_does_not_double_shard_by_ep() -> None:
     from mindie_agent.sim.catalog.weight_terms import WeightTerm, placed_weight_shape
     from mindie_agent.sim.ir.linear_sharding import (
         AxisPartition,

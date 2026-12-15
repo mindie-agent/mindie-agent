@@ -83,7 +83,7 @@ from mindie_agent.sim.schema.report import (
     SlaDimensionReceipt,
     StepKpiReceipt,
 )
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.scenario_contracts import (
     BOUND_SCOPES,
     ENGINEERING_ATTRIBUTION_CATEGORIES,
     DualTrackBoundSummary,

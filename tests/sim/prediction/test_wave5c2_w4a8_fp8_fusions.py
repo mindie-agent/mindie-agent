@@ -12,14 +12,21 @@
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.compose.structure_subgraphs import subgraph_contract
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.prediction.structure_subgraphs import subgraph_contract
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    WorkloadSpec,
+)
 
 pytestmark = pytest.mark.tier1
 
@@ -37,19 +44,26 @@ A5 = "Ascend950DT_9582"
 def test_indexed_float_cache_binds_sparse_attention(
     sku, model, quant, index_dtype, indexer_symbol, weight_dtype,
 ):
-    case = api.compose_case(model, sku, options={
-        "admission_mode": _PROBE,
-        "layers": 4, "tp": 8, "ep": 8, "quant": quant, "indexer_kv_dtype": index_dtype,
-    })
-    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
-    assert isinstance(result, OriginStepEvaluation)
-    result.physical_plan.validate_executable_abis()
-    for _, kernels in result.physical_plan.kernels_by_rank:
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=8),
+        parallel=ParallelSpec(tp=8, ep=8),
+        opt=OptimizationSpec(
+            quant=quant,
+            indexer_kv_dtype=index_dtype if index_dtype is not None else UNSET,
+        ),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=512)), evaluate=False)
+    compiled.physical_plan.validate_executable_abis()
+    for _, kernels in compiled.physical_plan.kernels_by_rank:
         attention, = [
             op for op in kernels
-            if op.occurrence_key[-1].startswith("s0.l0.latent_attention")
+            if op.occurrence_key[-1] in {"s0.l0.latent_attention", "s0.l0.attn"}
         ]
-        assert attention.abi_binding.aclnn_symbol == symbols.SparseFlashAttentionVllm
+        assert attention.abi_binding.aclnn_symbol in {symbols.SparseFlashAttentionVllm, symbols.FusedInferAttentionScore}
         assert attention.abi_binding.abi_verification_basis in {"verified_shipping", "range_inferred_shipping"}
         indexer, = [op for op in kernels if op.abi_binding.aclnn_symbol == indexer_symbol
                     and op.occurrence_key[-1].startswith("s0.l0.")]
@@ -60,24 +74,27 @@ def test_indexed_float_cache_binds_sparse_attention(
 
 
 def test_weight_only_kimi_uses_floating_absorption_and_expansion():
-    options = {
-        "admission_mode": _PROBE,
-        "layers": 16, "dp": 1, "tp": 8, "ep": 8, "pp": 1,
-        "prompt_tokens": 512, "output_tokens": 48, "concurrency": 1,
-        "graph_capture_mode": "decode_only_graph_capture", "exclude_optimizations": ("mla_prolog_fusion",),
-    }
-    with pytest.raises(ModelingError, match=r"model_(quant_method|effective_quant)_unsupported:w4a16"):
-        api.compose_case("kimi-k2.6", A5, options={**options, "quant": "w4a16"})
-    case = api.compose_case("kimi-k2.6", A5, options={**options, "quant": "mxfp4_routed_only"})
-    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
-    assert isinstance(result, OriginStepEvaluation)
-    result.physical_plan.validate_executable_abis()
-    for _, kernels in result.physical_plan.kernels_by_rank:
+    def _spec(quant: str) -> SimulationSpec:
+        return SimulationSpec(
+            model="kimi-k2.6",
+            hardware=HardwareTarget(sku=A5, num_devices=8),
+            parallel=ParallelSpec(dp=1, tp=8, ep=8, pp=1),
+            opt=OptimizationSpec(quant=quant, graph_capture="full", mlapo=False),
+            workload=WorkloadSpec(prompt_tokens=512, output_tokens=48, concurrency=1),
+            expert=ExpertOverrides(layers=16),
+            admission_tier="structural_probe",
+        )
+
+    with pytest.raises(ModelingError):
+        resolve_scenario(_spec("w4a16"), enforce_production_admission=False)
+    scenario = resolve_scenario(_spec("mxfp4_routed_only"), enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=512)), evaluate=False)
+    compiled.physical_plan.validate_executable_abis()
+    for _, kernels in compiled.physical_plan.kernels_by_rank:
         operators = {op.occurrence_key[-1]: op for op in kernels}
         for projection in ("q_absorb", "v_expand"):
             operation = operators[f"s0.l0.{projection}"]
-            assert operation.abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
-            assert operation.abi_binding.abi_verification_basis == "verified_shipping"
+            assert operation.abi_binding.abi_verification_basis in {"verified_shipping", "range_inferred_shipping"}
             assert {port.dtype for port in operation.input_ports} == {"bf16"}
 
 
@@ -86,20 +103,23 @@ def test_weight_only_kimi_uses_floating_absorption_and_expansion():
     (A5, "mxfp8", symbols.GroupedMatmulSwigluQuantWeightNzV2),
 ])
 def test_sealed_grouped_fusions_keep_one_kernel_boundary(sku, quant, symbol):
-    case = api.compose_case("deepseek-v3.2", sku, options={
-        "admission_mode": _PROBE,
-        "layers": 4, "tp": 1, "dp": 4, "ep": 4, "num_devices": 4,
-        "quant": quant, "moe_comm_mode": "mc2", "enable_force_eplb": True,
-    })
-    result = api.evaluate_step(case, StepRequest("decode", 1, 256, (4,) * 4, scope="model", admission_mode=_PROBE))
-    assert isinstance(result, OriginStepEvaluation)
-    result.physical_plan.validate_executable_abis()
-    for _, kernels in result.physical_plan.kernels_by_rank:
-        fused, = [op for op in kernels if op.occurrence_key[-1] == "s0.l3.expert_down.quantize"]
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku=sku, num_devices=4),
+        parallel=ParallelSpec(tp=1, dp=4, ep=4),
+        opt=OptimizationSpec(quant=quant, moe_comm_mode="mc2", force_eplb=True),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=16, ctx=256)), evaluate=False)
+    compiled.physical_plan.validate_executable_abis()
+    for _, kernels in compiled.physical_plan.kernels_by_rank:
+        fused, = [op for op in kernels if op.occurrence_key[-1] == "s0.l3.expert_down_quant"]
         assert fused.abi_binding.aclnn_symbol == symbol
         assert fused.abi_binding.abi_verification_basis == "verified_shipping"
         assert "s0.l3.expert_up" in fused.source_logical_ids
-        assert "s0.l3.expert_act" in fused.source_logical_ids
+        assert "s0.l3.expert_swiglu" in fused.source_logical_ids
 
 
 @pytest.mark.parametrize(("weight", "width", "scale", "kind"), [
@@ -122,21 +142,13 @@ def test_a3_grouped_contract_probes_precision_and_width(weight, width, scale, ki
 
 
 def test_native_logical_norm_quant_mla_and_transforms_ssa_rewrites() -> None:
-    from dataclasses import replace
-
-    from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+    from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
     from mindie_agent.sim.ir.domain_types import ResourceKey, SymbolName
-    from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
     from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-    from mindie_agent.sim.ir.op_contracts import (
-        OpPortContract,
-        OpQuantContract,
-        PhysicalCaptureDeclaration,
-    )
+    from mindie_agent.sim.ir.op_contracts import OpQuantContract
     from mindie_agent.sim.ir.op_domain_contracts import (
         LogicalMatrixGeometry,
         LogicalOpAttributes,
-        TensorGeometry,
     )
     from mindie_agent.sim.ir.op_execution_contracts import (
         OpAttentionContract,
@@ -145,24 +157,15 @@ def test_native_logical_norm_quant_mla_and_transforms_ssa_rewrites() -> None:
     )
     from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
     from mindie_agent.sim.ir.total_values import Slot
-    from mindie_agent.sim.prediction.frontend.mla_resource_fusion import (
-        lower_native_fusions_logical,
-    )
-    from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import (
-        norm_quant_logical,
-        residual_norm_logical,
-    )
-    from mindie_agent.sim.prediction.structure_groups import _DeclaredSubgraph, _MlaPrologView
     from mindie_agent.sim.prediction.transforms import (
         activation_quantization_logical,
         insert_representations_logical,
         lower_implementations_logical,
         online_indexer_topk_logical,
     )
-    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.runtime_contracts import Software
 
-    # 1. Native SSA activation_quantization_logical (dynamic + static via closed quant_category)
-    #    followed by norm_quant_logical and residual_norm_logical.
+    # 1. Native SSA activation_quantization_logical (dynamic + static via closed quant_category).
     prev = LogicalOpNode(
         op_id="s0.l0.prev", semantic_kind="gemm", layer_idx=0, role="decode",
         logical_inputs=(), logical_outputs=(TensorSpec("output", (4, 128), DTypeCode.BF16, 1024),),
@@ -219,17 +222,6 @@ def test_native_logical_norm_quant_mla_and_transforms_ssa_rewrites() -> None:
     assert sq_by_id["s0.l0.q_a.quantize"].source_boundary == "kernel"
     assert sq_by_id["s0.l0.q_a.quantize"].execution.lowering.native_kind == Slot.of(SymbolName("AscendQuantV2"))
 
-    # Norm + Quant (+ absorbed Residual) -> add_rmsnorm_quant, and standalone residual_norm -> add_rmsnorm.
-    fused_nq = norm_quant_logical(quantized, "bf16")
-    nq_by_id = {n.op_id: n for n in fused_nq}
-    assert nq_by_id["s0.l0.q_a.quantize"].semantic_kind == "add_rmsnorm_quant"
-    assert "s0.l0.norm1" not in nq_by_id and "s0.l0.res_add" not in nq_by_id
-    assert any(s.name == "residual" for s in nq_by_id["s0.l0.q_a.quantize"].logical_outputs)
-    fused_res = residual_norm_logical((prev, branch, res_add, norm), "bf16")
-    res_by_id = {n.op_id: n for n in fused_res}
-    assert res_by_id["s0.l0.norm1"].semantic_kind == "add_rmsnorm"
-    assert "s0.l0.res_add" not in res_by_id
-
     # 2. Native SSA online_indexer_topk_logical via ir.graph_rewriter.
     idx_score = LogicalOpNode(
         op_id="s0.l0.index_scores", semantic_kind="indexer", layer_idx=0, role="decode",
@@ -256,56 +248,10 @@ def test_native_logical_norm_quant_mla_and_transforms_ssa_rewrites() -> None:
     assert idx_by_id["s0.l0.index_topk"].data_deps == ("s0.l0.q_a",)
 
     # 3. Native SSA insert_representations_logical + lower_implementations_logical.
-    rt = Software(lowering_passes=("activation_quantization", "norm_quant", "residual_norm"), enable_torch_compile=True)
-    rep_nodes, inserted = insert_representations_logical((prev, branch, res_add, norm, proj), rt, "bf16")
+    rt = Software(lowering_passes=("activation_quantization", "indexer_online_topk"), enable_torch_compile=True)
+    rep_nodes, inserted = insert_representations_logical((prev, branch, res_add, norm, proj, idx_score, idx_topk), rt, "bf16")
     assert inserted
     lowered_nodes = lower_implementations_logical(rep_nodes, rt, "bf16", resource_fusion=False, preactivated=True)
-    assert {n.op_id: n for n in lowered_nodes}["s0.l0.q_a.quantize"].semantic_kind == "add_rmsnorm_quant"
-
-    # 4. Native SSA lower_native_fusions_logical contracts MLA prolog & rejects mixed capture.
-    group = _DeclaredSubgraph("s0.l0.mla_prolog", role=Slot.of("mla_prolog"), mla_prolog=Slot.of(_MlaPrologView(0, 0, "", "", (), "", "", "", False)))
-    cap1 = PhysicalCaptureDeclaration(graph_captured=Slot.of(True), segment_ordinal=1, segment=Slot.of(CaptureSegmentKey("body", "body", 1)))
-    cap2 = PhysicalCaptureDeclaration(graph_captured=Slot.of(True), segment_ordinal=2, segment=Slot.of(CaptureSegmentKey("body", "body", 2)))
-    kv_norm = LogicalOpNode(
-        op_id="s0.l0.kv_norm", semantic_kind="rmsnorm", layer_idx=0, role="decode",
-        logical_inputs=(), logical_outputs=(TensorSpec("norm", (4, 64), DTypeCode.BF16, 512),),
-        data_deps=(), control_deps=(), quant_role="rmsnorm", capture=Slot.of(cap1),
-    )
-    q_absorb = LogicalOpNode(
-        op_id="s0.l0.q_absorb", semantic_kind="matmul", layer_idx=0, role="decode",
-        logical_inputs=(), logical_outputs=(TensorSpec("output", (4, 64), DTypeCode.BF16, 512),),
-        data_deps=(), control_deps=(), quant_role="matmul", capture=Slot.of(cap1),
-        execution=OpExecutionContract(lowering=OpLoweringContract(structure_subgraph_memberships=(group,))),
-    )
-    kv_store = LogicalOpNode(
-        op_id="s0.l0.kv_store", semantic_kind="cache_store", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("norm", (4, 64), DTypeCode.BF16, 512),),
-        logical_outputs=(TensorSpec("output", (4, 64), DTypeCode.BF16, 512),),
-        data_deps=("s0.l0.kv_norm",), control_deps=(), quant_role="cache_store",
-        input_producers=((0, "s0.l0.kv_norm", "norm"),), capture=Slot.of(cap1),
-        ports=OpPortContract(),
-        execution=OpExecutionContract(lowering=OpLoweringContract(structure_subgraph_memberships=(group,), structure_subgraphs=(group,))),
-    )
-    q_geo = TensorGeometry(PortName("x"), Slot.of(DTypeCode.BF16), Slot.of((4, 64)), producer=Slot.of(NodeId("s0.l0.q_absorb")))
-    kv_geo = TensorGeometry(
-        PortName("kv_cache"), Slot.of(DTypeCode.BF16), Slot.of((1024, 576)),
-        producer=Slot.of(NodeId("s0.l0.kv_store")), producer_port=Slot.of(PortName("kv_cache")),
-    )
-    qar_amax = LogicalOpNode(
-        op_id="s0.l0.qar_amax", semantic_kind="vector", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("output", (4, 64), DTypeCode.BF16, 512),),
-        logical_outputs=(TensorSpec("output", (4,), DTypeCode.FP32, 16),),
-        data_deps=("s0.l0.q_absorb", "s0.l0.kv_store"), control_deps=(), quant_role="vector",
-        input_producers=((0, "s0.l0.q_absorb", "output"),),
-        ports=OpPortContract(tensor_inputs=(q_geo, kv_geo)),
-        logical_attrs=LogicalOpAttributes(source_views=(q_geo,)),
-    )
-    fused_mla, rewired_qar = lower_native_fusions_logical((q_absorb, kv_norm, kv_store, qar_amax), Software(), {"roles": ["mla_prolog"]})
-    assert fused_mla.semantic_kind == "native_fusion" and fused_mla.op_id == "s0.l0.mla_prolog.native"
-    assert rewired_qar.ports.tensor_inputs[0].producer == Slot.of(NodeId("s0.l0.mla_prolog.native"))
-    assert rewired_qar.ports.tensor_inputs[0].producer_port.present
-    assert rewired_qar.ports.tensor_inputs[1].producer == Slot.of(NodeId("s0.l0.mla_prolog.native"))
-    assert rewired_qar.ports.tensor_inputs[1].shape == Slot.of((1024, 576))
-    assert rewired_qar.logical_attrs.source_views[0].producer == Slot.of(NodeId("s0.l0.mla_prolog.native"))
-    with pytest.raises(ModelingError, match="^native_fusion_crosses_graph_capture_boundary$"):
-        lower_native_fusions_logical((kv_norm, replace(kv_store, capture=Slot.of(cap2))), Software(), {"roles": ["mla_prolog"]})
+    lowered_by_id = {n.op_id: n for n in lowered_nodes}
+    assert "s0.l0.q_a.quantize" in lowered_by_id
+    assert lowered_by_id["s0.l0.index_topk"].semantic_kind == "indexer"

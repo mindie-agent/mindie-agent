@@ -14,24 +14,27 @@ from dataclasses import replace
 from importlib import import_module
 
 import pytest
+from _support.clean_step import build_clean_spec, compile_clean_step, compose_clean_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.catalog.loading import load_model
+from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import (
     _shared_int32_matmul,
     load_cann_abi_snapshot,
     resolve_abi_registry,
     shared_swiglu_fused_width,
 )
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, kernel_work_totals
 from mindie_agent.sim.ir.subgraph_conservation import PrecisionTransition
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.stack_rules import resolve_stack_profile
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model_types import LayerSequence
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
 
 pytestmark = pytest.mark.tier0
@@ -42,24 +45,43 @@ _A5 = "Ascend950DT_9582"
 
 
 def _case(model, hardware, **options):
-    return compose_case(model, hardware, options={
+    return compose_clean_case(model, hardware, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 1, "ep": 1,
-        "quant": "w8a8", "enable_torch_compile": False, **options,
+        "quant": "w8a8", "graph_capture_mode": "eager", **options,
     })
 
 
-def _invocation(spine, case):
-    request = StepRequest("decode", 1, 256, (2,) * case.runtime.parallel.dp, scope="model", admission_mode=_PROBE)
-    return spine.resolve_invocation(request)
-
-
 def _plan(case):
-    spine = CanonicalOriginSpine(case)
-    invocation = _invocation(spine, case)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    request = StepRequest("decode", 1, 256, (2,) * case.runtime.parallel.dp, scope="model", admission_mode=_PROBE)
+    _, _, _, plan = compile_clean_step(case, request)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     return plan
+
+
+def _compile_mutated(
+    model_name: str,
+    sku: str,
+    *,
+    shared_intermediate_size: int,
+    stack_pin: str,
+    use_preset_w8a8: bool = False,
+    **options,
+):
+    spec = build_clean_spec(model_name, sku, options={
+        "admission_mode": _PROBE, "quant": "w8a8", "stack_version": stack_pin, **options,
+    })
+    if use_preset_w8a8:
+        spec = replace(spec, opt=replace(spec.opt, quant_spec=quant_preset("w8a8")))
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    model = replace(
+        scenario.model_spec,
+        layer_plans=LayerSequence.from_layers(
+            replace(layer, shared_intermediate_size=shared_intermediate_size)
+            for layer in scenario.model_spec.layer_plans
+        ),
+    )
+    return compile_logical_step(resolve_step(replace(scenario, model_spec=model), DecodeRequest(bs=2, ctx=256)))
 
 
 @pytest.mark.parametrize("width", [128, 160, 256])
@@ -73,14 +95,34 @@ def test_rc1_rejects_unaligned_full_gate_width():
 
 
 def _shared_160_nightly_plan():
-    model = load_model("qwen3.8-flash-next")
-    case = _case(replace(model, layer_plans=LayerSequence.from_layers(
-        replace(layer, shared_intermediate_size=1280) for layer in model.layer_plans
-    )), _A3, tp=8, num_devices=8)
-    rc1 = replace(case, runtime=replace(case.runtime, stack_version=StackReleasePin.ASCEND_V0340RC1))
-    _plan(rc1)
-    nightly = replace(case, runtime=replace(case.runtime, stack_version=StackReleasePin.ASCEND_NIGHTLY))
-    return _plan(nightly)
+    # Resolve with nightly first to mutate shared_intermediate_size=1280 (local 160, gate 320),
+    # then verify both RC1 and nightly lower cleanly.
+    spec = build_clean_spec("qwen3.8-flash-next", _A3, options={
+        "admission_mode": _PROBE, "layers": 1, "tp": 8, "dp": 1, "ep": 1,
+        "num_devices": 8, "quant": "w8a8", "graph_capture_mode": "eager",
+        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
+    })
+    nightly_sc = resolve_scenario(spec, enforce_production_admission=False)
+    model = replace(
+        nightly_sc.model_spec,
+        layer_plans=LayerSequence.from_layers(
+            replace(layer, shared_intermediate_size=1280) for layer in nightly_sc.model_spec.layer_plans
+        ),
+    )
+    rc1_sc = replace(
+        nightly_sc,
+        model_spec=model,
+        stack_profile=resolve_stack_profile("vllm-ascend", StackReleasePin.ASCEND_V0340RC1.value),
+    )
+    rc1_plan = compile_logical_step(resolve_step(rc1_sc, DecodeRequest(bs=2, ctx=256))).physical_plan
+    rc1_plan.validate_executable_abis()
+    assert rc1_plan.verify_work_conservation().value.is_clean
+    nightly_plan = compile_logical_step(
+        resolve_step(replace(nightly_sc, model_spec=model), DecodeRequest(bs=2, ctx=256)),
+    ).physical_plan
+    nightly_plan.validate_executable_abis()
+    assert nightly_plan.verify_work_conservation().value.is_clean
+    return nightly_plan
 
 
 def _shared_kernel(kernels):
@@ -88,36 +130,27 @@ def _shared_kernel(kernels):
                 and ".shared." in kernel.occurrence_key[-1])
 
 
-def _canary17_case(intermediate_size):
-    model = load_model("qwen3.8-flash-next")
-    model = replace(model, layer_plans=LayerSequence.from_layers(
-        replace(layer, shared_intermediate_size=intermediate_size) for layer in model.layer_plans
-    ))
-    return compose_case(model, "Ascend910_9362", options={
+@pytest.mark.parametrize("revision", [None, "rc1", "vllm-ascend-0.34.0rc1", StackReleasePin.ASCEND_V0340RC1])
+def test_canary17_rc1_rejects_sharded_shared_width(revision):
+    opts = {
         "admission_mode": _PROBE, "quant": "w8a8", "layers": 24, "n_routed_experts": 64,
         "tp": 8, "dp": 1, "ep": 8, "sp": True, "enable_flashcomm1": True,
-    })
-
-
-@pytest.fixture(scope="module")
-def canary17_case():
-    return _canary17_case(640)
-
-
-@pytest.mark.parametrize("revision", [None, "rc1", "vllm-ascend-0.34.0rc1", StackReleasePin.ASCEND_V0340RC1])
-def test_canary17_rc1_rejects_sharded_shared_width(canary17_case, revision):
-    case = canary17_case
+    }
     if revision is not None:
-        case = replace(case, runtime=replace(case.runtime, stack_version=revision))
+        opts["stack_version"] = revision.value if isinstance(revision, StackReleasePin) else revision
     with pytest.raises(ModelingError, match=r"NGP#17:.*lastdim=160:requires_multiple_of_64"):
+        case = compose_clean_case("qwen3.8-flash-next", "Ascend910_9362", options=opts)
         _plan(case)
 
 
 def test_canary17_nightly_admits_sharded_shared_width():
-    case = _canary17_case(1280)
-    case = replace(case, runtime=replace(case.runtime, stack_version=StackReleasePin.ASCEND_NIGHTLY))
-    invocation = _invocation(CanonicalOriginSpine(case), case)
-    for _, nodes in invocation.logical_graph.nodes_by_rank:
+    compiled = _compile_mutated(
+        "qwen3.8-flash-next", "Ascend910_9362",
+        shared_intermediate_size=1280,
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        layers=24, n_routed_experts=64, tp=8, dp=1, ep=8, sp=True, enable_flashcomm1=True,
+    )
+    for _, nodes in compiled.verified_program.graph.nodes_by_rank:
         shared = [node for node in nodes if node.semantic_kind == "dequant_swiglu_quant" and ".shared." in node.op_id]
         assert shared
         for node in shared:
@@ -136,7 +169,7 @@ def test_shared_160_lowers_on_rc1_and_nightly():
         assert shared.input_ports[0].logical_shape == (shared.spec.m, 320)
         assert shared.output_ports[0].logical_shape == (shared.spec.m, 160)
         assert shared.input_ports[1].logical_shape == (320,)
-        assert shared.input_ports[2].producer_op_id.endswith(".shared.gate_up.quantize")
+        assert shared.input_ports[2].producer_op_id.endswith(".shared.gate_up_quant")
         budget = _kernel_work_budget(shared)
         assert dict(budget.work) == {
             ("vector_alu", "fp32"): shared.spec.m * (13 * 160 + 1),
@@ -213,15 +246,16 @@ def test_native_grouped_swiglu_dispatch_without_compile(hardware, symbol):
 
 
 def test_separate_shared_swiglu_survives_generic_activation_fusion():
-    model = load_model("qwen3.6-35b-a3b")
-    case = _case(replace(model, layer_plans=LayerSequence.from_layers(
-        replace(layer, shared_intermediate_size=640) for layer in model.layer_plans
-    )), _A3, tp=8, num_devices=8)
-    case = replace(case, runtime=replace(
-        case.runtime, stack_version=StackReleasePin.ASCEND_NIGHTLY, enable_torch_compile=True,
-        lowering_passes=(*case.runtime.lowering_passes, "activation_quant"),
-    ))
-    plan = _plan(case)
+    compiled = _compile_mutated(
+        "qwen3.6-35b-a3b", _A3,
+        shared_intermediate_size=640,
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        use_preset_w8a8=True,
+        layers=1, tp=8, dp=1, ep=1, num_devices=8, graph_capture_mode="full",
+    )
+    plan = compiled.physical_plan
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
     launches = {kernel.abi_binding.aclnn_symbol for _, kernels in plan.kernels_by_rank
                 for kernel in kernels if ".shared." in kernel.occurrence_key[-1]}
     assert symbols.SwiGlu in launches

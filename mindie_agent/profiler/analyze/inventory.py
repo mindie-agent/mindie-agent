@@ -73,6 +73,7 @@ from .segment import (
 )
 
 INVENTORY_SCHEMA = "mindie-profiler-inventory/1"
+DEFAULT_INVENTORY_TIMEOUT_S = 5.0
 _CORE_TABLES = (
     "STRING_IDS",
     "TASK",
@@ -602,7 +603,7 @@ def inventory_profile(
     root: str | Path,
     *,
     max_dirs: int = 4096,
-    timeout_s: float = 5.0,
+    timeout_s: float = DEFAULT_INVENTORY_TIMEOUT_S,
     jobs: int | None = None,
 ) -> dict[str, Any]:
     """Return a bounded inventory object for a directory or a single source file."""

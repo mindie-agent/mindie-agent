@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cache
 from itertools import product
@@ -28,24 +28,51 @@ from mindie_agent.sim.ir.comm_group_algebra import (
 )
 from mindie_agent.sim.ir.leaf_specs import AicpuCommKernelSpec, CollectiveKernelSpec
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
-from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.sparse_offload_builders import (
-    OFFLOAD_COLD_FIRST_DECODE,
-    OFFLOAD_INACTIVE_REQUEST,
-    OFFLOAD_STEADY_LONG_DECODE,
-    _classify_decode_requests,
-)
 from mindie_agent.sim.prediction.pd_connector import PDConnector, PDHandoff, PDTransfer
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.runtime.host_submission import ScheduledIteration
 from mindie_agent.sim.prediction.runtime.ledger import Ledger
-from mindie_agent.sim.public.sdk import evaluate_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.speculative import SpeculativeSpec
-from mindie_agent.sim.schema.stack import PdKvTransferSpec
+from mindie_agent.sim.schema.stack_contracts import PdKvTransferSpec
 from mindie_agent.sim.schema.step import OriginStepEvaluation
 from mindie_agent.sim.schema.workload import RequestView
+
+OFFLOAD_INACTIVE_REQUEST = "inactive"
+OFFLOAD_COLD_FIRST_DECODE = "cold_first_decode"
+OFFLOAD_STEADY_LONG_DECODE = "steady_long_decode"
+
+
+def _classify_decode_requests(
+    views: tuple[RequestView, ...],
+    *,
+    topk_buffer_size: int,
+    topk_width: int,
+    block_size: int,
+    kv_row_bytes: int,
+    miss_rate: Fraction,
+    slot_ready_by_request: dict[str, bool],
+    slot_residency_by_request: dict[str, float] | None,
+) -> dict[str, dict[str, dict[str, object]]]:
+    """Classify sparse KV offload decode requests into inactive/cold/steady H2D byte laws."""
+    del block_size, slot_residency_by_request
+    per_request: dict[str, dict[str, object]] = {}
+    for view in views:
+        if view.context < topk_buffer_size:
+            state = OFFLOAD_INACTIVE_REQUEST
+            miss_bytes = 0
+        elif not slot_ready_by_request.get(view.request_id, False):
+            state = OFFLOAD_COLD_FIRST_DECODE
+            miss_bytes = topk_width * kv_row_bytes
+        else:
+            state = OFFLOAD_STEADY_LONG_DECODE
+            miss_bytes = min(topk_width, view.q_len * ceil(topk_width * miss_rate)) * kv_row_bytes
+        per_request[view.request_id] = {
+            "request_state": state,
+            "miss_h2d_bytes": miss_bytes,
+        }
+    return {"per_request_offload": per_request}
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.origin_receipt import (
@@ -417,25 +444,7 @@ def compare_pair_metrics(left: PairMetrics, right: PairMetrics) -> PairResult:
 
 
 def evaluate_pair_arm(config: Config, *, poisoned: bool) -> OriginStepEvaluation:
-    case, request = config.compose(shared_expert_overlap=False)
-    if poisoned and case.runtime.spine_contract.present:
-        receipt = case.runtime.spine_contract.value
-        poisoned_notes = OpaqueProvenance.from_pairs((
-            ("overlap_shared_expert", "True"),
-            ("enable_shared_expert_overlap", "True"),
-        ))
-        requested = replace(
-            receipt.requested_options,
-            unmapped_legacy_notes=receipt.requested_options.unmapped_legacy_notes.merged(poisoned_notes),
-        )
-        case = replace(
-            case,
-            runtime=replace(
-                case.runtime,
-                spine_contract=Slot.of(replace(receipt, requested_options=requested)),
-            ),
-        )
-    step = evaluate_step(case, request)
+    _, _, step = config.evaluate_step(shared_expert_overlap=False, poisoned_legacy_overlap=poisoned)
     if not isinstance(step, OriginStepEvaluation):
         raise ModelingError("pair_requires_origin_step")
     return step

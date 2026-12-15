@@ -37,18 +37,14 @@ from typing import NotRequired, Protocol, TypeAlias, TypedDict, TypeVar
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.context_parallel import validate_parallel
 from mindie_agent.sim.catalog.weights import stage_weight_bytes
-from mindie_agent.sim.compose.runtime import rebind_sequence_parallel
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import canonical_json_value
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.accel_bridge import EPOCH_ENABLED
 from mindie_agent.sim.prediction.runtime.accel_loader import load_prebuilt_accel
 from mindie_agent.sim.prediction.runtime.accel_sync import resolve_mode
-from mindie_agent.sim.prediction.runtime.engine import (
-    ACTIVE_DEADLINE_MONO,
-    check_active_deadline,
-)
-from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO, check_active_deadline
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import (
@@ -57,6 +53,7 @@ from mindie_agent.sim.schema.json_wire import (
     PlainJsonValue,
     normalize_json_object,
     plain_json_object,
+    plain_json_value,
     wire_integer,
 )
 from mindie_agent.sim.schema.model import ModelSpec
@@ -65,8 +62,11 @@ from mindie_agent.sim.schema.parallel import (
     ParallelSpec,
     local_kv_heads,
     local_query_heads,
+    right_padded_sequence_parallel,
 )
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.sweep.resize import (
     enumerate_parallel_candidates,
@@ -131,6 +131,42 @@ class LockedPlanIdentity(TypedDict):
     plan_identity: str
 
 
+def _software_json(rt: Software) -> dict[str, PlainJsonValue]:
+    return {
+        "max_num_batched_tokens": rt.max_num_batched_tokens, "max_num_seqs": rt.max_num_seqs, "max_model_len": rt.max_model_len,
+        "max_num_input_tokens": rt.max_num_input_tokens.value if rt.max_num_input_tokens.present else None,
+        "enable_chunked_prefill": rt.enable_chunked_prefill, "kv_block_size": rt.kv_block_size,
+        "gpu_memory_utilization": rt.gpu_memory_utilization, "parallel": plain_json_object(rt.parallel.to_dict()),
+        "pp_layer_partition": list(rt.pp_layer_partition.value) if rt.pp_layer_partition.present else None,
+        "pp_microbatches": rt.pp_microbatches, "async_scheduling": rt.async_scheduling, "graph_mode": rt.graph_mode,
+        "graph_capture_mode": rt.graph_capture_mode, "enable_torch_compile": rt.enable_torch_compile,
+        "enable_npugraph_ex": rt.enable_npugraph_ex, "graph_buckets": list(rt.graph_buckets),
+        "graph_capture_keys": list(rt.graph_capture_keys), "piecewise_capture_keys": list(rt.piecewise_capture_keys),
+        "decode_cudagraph_capture_request_sizes": list(rt.decode_cudagraph_capture_request_sizes), "mixed_mode": rt.mixed_mode,
+        "splitting_ops": list(rt.splitting_ops.value) if rt.splitting_ops.present else None,
+        "invalid_full_modes": rt.invalid_full_modes, "ep_alltoall_high_throughput": rt.ep_alltoall_high_throughput,
+        "multistream_overlap_shared_expert": rt.multistream_overlap_shared_expert, "moe_recipe": rt.moe_recipe,
+        "mc2_chunks": rt.mc2_chunks, "mtp_acceptance_length": rt.mtp_acceptance_length.value if rt.mtp_acceptance_length.present else None,
+        "recover_ssm": rt.recover_ssm, "engram_cpu_offload": rt.engram_cpu_offload, "stack_impl": rt.stack_impl,
+        "stack_version": rt.stack_version, "kernel_format": rt.kernel_format, "kernels": plain_json_object(rt.kernels),
+        "submission": plain_json_object(normalize_json_object(rt.submission)),
+        "serving_io": plain_json_object(rt.serving_io), "attention_policy": plain_json_object(rt.attention_policy),
+        "routing": plain_json_object(rt.routing), "tensor_layouts": plain_json_object(rt.tensor_layouts),
+        "final_norm_scope": rt.final_norm_scope, "lowering_passes": list(rt.lowering_passes),
+        "memory": plain_json_object(rt.memory), "collective_startup_mode": rt.collective_startup_mode,
+        "matrix_compute_policy": rt.matrix_compute_policy, "prefix_cache_mode": rt.prefix_cache_mode,
+        "prefix_read_mode": rt.prefix_read_mode, "homogeneous_graph_reuse": rt.homogeneous_graph_reuse,
+        "stack_context": plain_json_value(canonical_json_value(rt.stack_context)),
+        "admission": plain_json_value(canonical_json_value(rt.admission)),
+        "sharding_overrides": plain_json_value(canonical_json_value(rt.sharding_overrides)),
+        "speculative_input": plain_json_value(canonical_json_value(rt.speculative_input)),
+        "resolved_moe_comm": (
+            {"enable_fused_mc2": rt.resolved_moe_comm.value.enable_fused_mc2, "mega_moe_supported": rt.resolved_moe_comm.value.mega_moe_supported}
+            if rt.resolved_moe_comm.present else None
+        ),
+    }
+
+
 def compute_sweep_candidate_id(
     parsed: CaseSpec, cand_p: ParallelSpec, *, cand_devices: int,
     ranks_per_node: int, phase: str, scope: str, context: int,
@@ -142,11 +178,10 @@ def compute_sweep_candidate_id(
     ledger_sha256: str | None = None,
 ) -> str:
     """Deterministic 32-hex identity before any static or graph evaluation."""
-    model = parsed.model
-    runtime = parsed.runtime
+    model, runtime = parsed.model, parsed.runtime
     model_runtime: SweepRow = {
         "model": plain_json_object(model.to_dict()),
-        "runtime": plain_json_object(runtime.to_dict()),
+        "runtime": _software_json(runtime),
         "workload": parsed.workload.to_dict(),
         "slo": plain_json_object(parsed.slo.to_dict()),
     }
@@ -323,16 +358,11 @@ class SweepEvaluationCache:
 
     def stats(self) -> dict[str, int]:
         return {
-            "model_spec_reuses": int(self.model_spec_reuses),
-            "machine_materialization_hits": int(self.machine_materialization_hits),
-            "machine_materialization_misses": int(self.machine_materialization_misses),
-            "static_topology_rejections": int(self.static_topology_rejections),
-            "static_capacity_rejections": int(self.static_capacity_rejections),
-            "evaluation_context_hits": int(self.evaluation_context_hits),
-            "evaluation_context_misses": int(self.evaluation_context_misses),
-            "replica_equivalence_hits": int(self.replica_equivalence_hits),
-            "replica_equivalence_misses": int(self.replica_equivalence_misses),
-            "prepared_program_hits": int(self.prepared_program_hits),
+            "model_spec_reuses": int(self.model_spec_reuses), "machine_materialization_hits": int(self.machine_materialization_hits),
+            "machine_materialization_misses": int(self.machine_materialization_misses), "static_topology_rejections": int(self.static_topology_rejections),
+            "static_capacity_rejections": int(self.static_capacity_rejections), "evaluation_context_hits": int(self.evaluation_context_hits),
+            "evaluation_context_misses": int(self.evaluation_context_misses), "replica_equivalence_hits": int(self.replica_equivalence_hits),
+            "replica_equivalence_misses": int(self.replica_equivalence_misses), "prepared_program_hits": int(self.prepared_program_hits),
             "prepared_program_misses": int(self.prepared_program_misses),
         }
 
@@ -506,24 +536,15 @@ def static_row(common: Mapping[str, JsonTree], *, reason: str, kind: str,
                elapsed_ms: float) -> SweepRow:
     capacity = kind == "capacity"
     return {
-        **dict(common), "status": "infeasible", "feasible": False,
-        "reason": reason, "rejection_reason": reason,
-        "evaluation_stage": STATIC_STAGE, "is_screening_estimate": False,
-        "plan_mode": "reselected_parallel",
+        **dict(common), "status": "infeasible", "feasible": False, "reason": reason, "rejection_reason": reason,
+        "evaluation_stage": STATIC_STAGE, "is_screening_estimate": False, "plan_mode": "reselected_parallel",
         "evaluation_boundary": "candidate_rejected_before_graph_evaluation",
-        "feasibility_status": ("capacity_infeasible" if capacity
-                               else "infeasible_before_evaluation"),
-        "weight_bytes_per_die": None, "kv_bytes_per_token_per_die": None,
-        "b_sla": 0, "b_vram_max": 0, "b_feasible": 0,
-        "b_sla_is_proven_max": False, "total_feasible_concurrency": 0,
-        "latency_candidate": None, "feasible_candidate": None,
-        "step_ms_at_b1": None, "step_ms_feasible": None,
-        "tps_at_b1": 0.0, "tps_feasible": 0.0, "tps_per_die": 0.0,
-        "network_mbu": None, "network_cube_mfu": None,
-        "network_vec_mfu": None, "network_link_util": None,
-        "search": {"method": ("static_capacity_precheck" if capacity
-                              else "static_topology_precheck"),
-                   "evaluated_candidates": [], "b_sla_is_proven_max": False},
+        "feasibility_status": ("capacity_infeasible" if capacity else "infeasible_before_evaluation"),
+        "weight_bytes_per_die": None, "kv_bytes_per_token_per_die": None, "b_sla": 0, "b_vram_max": 0, "b_feasible": 0,
+        "b_sla_is_proven_max": False, "total_feasible_concurrency": 0, "latency_candidate": None, "feasible_candidate": None,
+        "step_ms_at_b1": None, "step_ms_feasible": None, "tps_at_b1": 0.0, "tps_feasible": 0.0, "tps_per_die": 0.0,
+        "network_mbu": None, "network_cube_mfu": None, "network_vec_mfu": None, "network_link_util": None,
+        "search": {"method": ("static_capacity_precheck" if capacity else "static_topology_precheck"), "evaluated_candidates": [], "b_sla_is_proven_max": False},
         "elapsed_ms": float(elapsed_ms),
     }
 
@@ -554,37 +575,22 @@ def b1_screen(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
     passes_b1 = step <= sla_ms
     eligible = screen_lb_ms <= sla_ms
     return {
-        **dict(common), "status": "screened", "feasible": False,
-        "reason": None, "rejection_reason": None,
-        "evaluation_stage": B1_STAGE, "is_screening_estimate": True,
-        "evaluation_boundary": "b1_canonical_step",
-        "b1_feasible": True, "b1_sla_pass": passes_b1,
-        "b1_screen_eligible": eligible,
-        "b1_pareto_optimal": False,
+        **dict(common), "status": "screened", "feasible": False, "reason": None, "rejection_reason": None,
+        "evaluation_stage": B1_STAGE, "is_screening_estimate": True, "evaluation_boundary": "b1_canonical_step",
+        "b1_feasible": True, "b1_sla_pass": passes_b1, "b1_screen_eligible": eligible, "b1_pareto_optimal": False,
         "feasibility_status": ("b1_screen_pass_pending_full_sla" if passes_b1 else "b1_screen_sla_exceeded"),
         "plan_mode": "reselected_parallel",
         "weight_bytes_per_die": static.get("weight_bytes") if static is not None else None,
         "kv_bytes_per_token_per_die": static.get("kv_bytes_per_token") if static is not None else None,
-        "b_sla": 0, "b_vram_max": int(b_vram_max), "b_feasible": 0,
-        "b_sla_is_proven_max": False, "total_feasible_concurrency": 0,
-        "latency_candidate": None, "feasible_candidate": None,
-        "step_ms_at_b1": step, "step_ms_feasible": None,
-        "tps_at_b1": tps, "tps_screen_b1": tps,
-        "tps_feasible": 0.0, "tps_per_die": 0.0,
-        "max_concurrency_bound": eff_max * fleet_dp,
-        "upper_tps_per_die": (eff_max * tps / _sweep_number(common["num_devices"])
-                              if common["num_devices"] else 0.0),
-        "screen_sla_ms": float(sla_ms),
-        "screen_lower_bound_ms": screen_lb_ms,
-        "operator_sum_screen_ms": None,
-        "graph_step_ms": step,
-        "graph_ttft_ms": (step if (phase, scope) == ("prefill", "model")
-                          else None),
-        "network_mbu": None, "network_cube_mfu": None,
-        "network_vec_mfu": None, "network_link_util": None,
-        "search": {"method": "b1_canonical_step",
-                   "evaluated_candidates": [SCREEN_BATCH],
-                   "b_sla_is_proven_max": False},
+        "b_sla": 0, "b_vram_max": int(b_vram_max), "b_feasible": 0, "b_sla_is_proven_max": False,
+        "total_feasible_concurrency": 0, "latency_candidate": None, "feasible_candidate": None,
+        "step_ms_at_b1": step, "step_ms_feasible": None, "tps_at_b1": tps, "tps_screen_b1": tps,
+        "tps_feasible": 0.0, "tps_per_die": 0.0, "max_concurrency_bound": eff_max * fleet_dp,
+        "upper_tps_per_die": (eff_max * tps / _sweep_number(common["num_devices"]) if common["num_devices"] else 0.0),
+        "screen_sla_ms": float(sla_ms), "screen_lower_bound_ms": screen_lb_ms, "operator_sum_screen_ms": None,
+        "graph_step_ms": step, "graph_ttft_ms": (step if (phase, scope) == ("prefill", "model") else None),
+        "network_mbu": None, "network_cube_mfu": None, "network_vec_mfu": None, "network_link_util": None,
+        "search": {"method": "b1_canonical_step", "evaluated_candidates": [SCREEN_BATCH], "b_sla_is_proven_max": False},
         "elapsed_ms": (time.monotonic() - start) * MS_PER_S,
     }
 
@@ -760,9 +766,24 @@ def timeout_row(common: Mapping[str, JsonTree], *, elapsed_s: float,
     }
 
 
+def _rebind_sequence_parallel(case: CaseSpec, parallel: ParallelSpec) -> CaseSpec:
+    """Bind sequence parallelism to a candidate topology while keeping caller intent."""
+    runtime = case.runtime
+    kernels = dict(runtime.kernels)
+    was_enabled = bool(kernels.get("sequence_parallel"))
+    enabled = was_enabled and parallel.tp > 1
+    if enabled == was_enabled:
+        return case
+    if enabled:
+        kernels["sequence_parallel"] = dict(right_padded_sequence_parallel())
+    else:
+        kernels.pop("sequence_parallel", None)
+    return replace(case, runtime=replace(runtime, kernels=kernels))
+
+
 def build_candidate_case(parsed: CaseSpec, machine: Hardware,
                          cand_p: ParallelSpec, part: Sequence[int]) -> CaseSpec:
-    rebound = rebind_sequence_parallel(parsed, cand_p)
+    rebound = _rebind_sequence_parallel(parsed, cand_p)
     return replace(
         rebound, machine=machine,
         runtime=replace(rebound.runtime, parallel=cand_p,

@@ -19,15 +19,17 @@
   * ``AG022``: Ban bare ``str`` precision / closed-enum fields on ``@dataclass``
     types in ``sim/ir/`` and ``sim/schema/tensors.py``.
   * ``AG023``: Cap hand-emitted ``Slice`` / ``ViewCopy`` / ``InplaceCopy`` /
-    ``TensorMove`` ops under ``sim/prediction/frontend/``.
+    ``TensorMove`` ops across ``sim/{spec,resolve,frontend,explain,agent}/``
+    (and pre-removal ``sim/prediction/frontend/``).
   * ``AG024``: Ban ``OpSpec`` / ``declared_work`` cost-scalar reads across all
     of ``sim/hub/`` and ``sim/prediction/operators/`` (excluding legitimate
     ``ResourceWorkTerms`` accesses), and ban legacy ``OpSpec`` parallel/flat
     shape reads across ``sim/prediction/operators/`` and non-lowering
     ``sim/hub/``.
   * ``AG025``: Permanently lock legacy hand-filled parallel shape fields and
-    direct ``OpSpec(...)`` construction under ``sim/prediction/frontend/`` to
-    ``(0, 0)``.
+    direct ``OpSpec(...)`` construction across
+    ``sim/{spec,resolve,frontend,explain,agent}/`` (and pre-removal
+    ``sim/prediction/frontend/``) to ``(0, 0)``.
   * ``AG026``: Permanently ban retired config-domain metadata bags/bridges
     (``declared_field``, ``entry_value``, ``replace_declarations``,
     ``sorted_declarations``, ``mirror_model_metadata_bridge``,
@@ -97,7 +99,18 @@ _SIM_HUB_DIR: Final[str] = "mindie_agent/sim/hub"
 _SIM_HUB_ABI_DIR: Final[str] = "mindie_agent/sim/hub/abi"
 _SIM_HUB_LOWERING_DIR: Final[str] = "mindie_agent/sim/hub/lowering"
 _SIM_OPERATORS_DIR: Final[str] = "mindie_agent/sim/prediction/operators"
-_SIM_FRONTEND_DIR: Final[str] = "mindie_agent/sim/prediction/frontend"
+_SIM_LEGACY_FRONTEND_DIR: Final[str] = "mindie_agent/sim/prediction/frontend"
+_SIM_CLEAN_SHEET_FRONTEND_DIRS: Final[tuple[str, ...]] = (
+    "mindie_agent/sim/spec",
+    "mindie_agent/sim/resolve",
+    "mindie_agent/sim/frontend",
+    "mindie_agent/sim/explain",
+    "mindie_agent/sim/agent",
+)
+_SIM_FRONTEND_SCAN_DIRS: Final[tuple[str, ...]] = (
+    _SIM_LEGACY_FRONTEND_DIR,
+    *_SIM_CLEAN_SHEET_FRONTEND_DIRS,
+)
 _SCHEMA_TENSORS_REL: Final[str] = "mindie_agent/sim/schema/tensors.py"
 _IR_OP_ENUMS_REL: Final[str] = "mindie_agent/sim/ir/op_enums.py"
 _ABI_MANIFEST_REL: Final[str] = "mindie_agent/sim/_data/abi/abi_schema_manifest.json"
@@ -286,33 +299,22 @@ AG026_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
 
 AG027_MAX_TOTAL: Final[int] = 0
 AG027_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
-AG027_MAX_OP_ID_STRING_MATCH: Final[int] = 61
+AG027_MAX_OP_ID_STRING_MATCH: Final[int] = 31
 AG027_MAX_OP_ID_STRING_MATCH_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({
     "mindie_agent/sim/catalog/projection_roles.py": 3,
-    "mindie_agent/sim/compose/structure_subgraphs.py": 1,
-    "mindie_agent/sim/export/action_plan.py": 1,
-    "mindie_agent/sim/export/trace_projection.py": 1,
+    "mindie_agent/sim/frontend/ffn_moe.py": 2,
     "mindie_agent/sim/hub/abi/port_projection.py": 1,
     "mindie_agent/sim/hub/lowering/semantics.py": 1,
     "mindie_agent/sim/hub/lowering/values.py": 1,
     "mindie_agent/sim/hub/spine.py": 6,
     "mindie_agent/sim/prediction/execution/layer_runs.py": 1,
-    "mindie_agent/sim/prediction/feedforward.py": 3,
-    "mindie_agent/sim/prediction/frontend/body.py": 2,
-    "mindie_agent/sim/prediction/frontend/driver.py": 1,
-    "mindie_agent/sim/prediction/frontend/iteration.py": 2,
-    "mindie_agent/sim/prediction/frontend/mla_builders.py": 1,
-    "mindie_agent/sim/prediction/frontend/mla_candidate_merge.py": 1,
-    "mindie_agent/sim/prediction/frontend/mla_epilog_builders.py": 1,
-    "mindie_agent/sim/prediction/frontend/mla_window_dispatch.py": 4,
-    "mindie_agent/sim/prediction/frontend/moe_fusion.py": 2,
-    "mindie_agent/sim/prediction/frontend/ports.py": 6,
-    "mindie_agent/sim/prediction/frontend/speculation.py": 2,
     "mindie_agent/sim/prediction/graph_analysis.py": 1,
-    "mindie_agent/sim/prediction/sharding/local_tp.py": 5,
+    "mindie_agent/sim/prediction/semantic_regions.py": 4,
+    "mindie_agent/sim/prediction/sharding/local_tp.py": 4,
+    "mindie_agent/sim/prediction/sharding/ports_helpers.py": 2,
     "mindie_agent/sim/prediction/structure_graph.py": 2,
+    "mindie_agent/sim/prediction/structure_subgraph_abi.py": 1,
     "mindie_agent/sim/prediction/transforms.py": 2,
-    "mindie_agent/sim/public/origin.py": 3,
 })
 
 _EMPTY_COUNTS: Final[Mapping[str, int]] = MappingProxyType({})
@@ -858,7 +860,7 @@ def _is_symbols_module(module: str | None) -> bool:
 def _scan_ag023(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_Finding]:
     findings: list[_Finding] = []
     for rel, tree in _parse_files_cached(
-        src_root, _rglob_py(src_root, (_SIM_FRONTEND_DIR,)), cache=cache, text_tokens=_AG023_TEXT_TOKENS,
+        src_root, _rglob_py(src_root, _SIM_FRONTEND_SCAN_DIRS), cache=cache, text_tokens=_AG023_TEXT_TOKENS,
     ):
         doc_ids: set[int] = set()
         symbol_aliases: set[str] = set(_AG023_SYMBOL_MODULES)
@@ -1190,7 +1192,7 @@ def _scan_ag025(src_root: Path, *, cache: _ParsedCache | None = None) -> tuple[l
     shape_findings: list[_Finding] = []
     opspec_findings: list[_Finding] = []
     for rel, tree in _parse_files_cached(
-        src_root, _rglob_py(src_root, (_SIM_FRONTEND_DIR,)), cache=cache, text_tokens=_AG025_TEXT_TOKENS,
+        src_root, _rglob_py(src_root, _SIM_FRONTEND_SCAN_DIRS), cache=cache, text_tokens=_AG025_TEXT_TOKENS,
     ):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):

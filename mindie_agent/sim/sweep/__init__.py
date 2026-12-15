@@ -43,7 +43,6 @@ from mindie_agent.sim.prediction.runtime.engine import (
     ACTIVE_DEADLINE_MONO,
     check_active_deadline,
 )
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import (
     ModelingError,
     SimulationDeadlineExceeded,
@@ -58,7 +57,8 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_value,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.scenario import missing_scenario_error
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.scenario_contracts import missing_scenario_error
 from mindie_agent.sim.sweep.engine import (
     B1_STAGE,
     CANDIDATE_ID_KEY,
@@ -604,7 +604,10 @@ def _parallel_batch_eval(
     workers: int, deadline: Deadline | None, raw_case: _SweepCase | None = None,
 ) -> Iterator[SweepRow]:
     """Evaluate independent candidates in parallel using pickle-safe plain dicts."""
-    case_dict = parsed.to_dict()
+    from mindie_agent.sim.ir.bindings import canonical_json_value
+
+    raw_val = canonical_json_value(parsed)
+    case_dict = raw_val if isinstance(raw_val, dict) else {}
     raw_case_payload = (
         dict(raw_case) if isinstance(raw_case, Mapping) else None
     )

@@ -45,12 +45,11 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
-from mindie_agent.sim.prediction.frontend.sparse_mla_builders import (
-    IMPLEMENTATION as SPARSE_META_IMPL,
-)
 from mindie_agent.sim.prediction.mechanism import Geometry
 from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.structure import parse_case
+
+SPARSE_META_IMPL = "ascend_sparse_mla_metadata"
 
 RECIPE_ID = "staged_gqa_decode"
 MQSMLA_RECIPE = "aclnn_mixed_quant_sparse_flash_mla"

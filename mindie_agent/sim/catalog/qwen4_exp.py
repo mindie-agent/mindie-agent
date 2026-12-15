@@ -110,9 +110,9 @@ from .qwen4_components import (
 )
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import LayerPlan
     from mindie_agent.sim.schema.model_types import QuantSpec
+    from mindie_agent.sim.schema.runtime_contracts import Software
     from mindie_agent.sim.schema.workload import RequestView
 
 MX_GROUP = 32

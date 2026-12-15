@@ -16,12 +16,12 @@ from dataclasses import replace
 from typing import Literal
 
 import pytest
+from _support.clean_step import compile_clean_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability, ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, LeafStageSpec
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec, MxQuantEpilogueParams
@@ -30,7 +30,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.matrix import MATRIX_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRIX_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 
 pytestmark = pytest.mark.tier0
@@ -78,11 +78,9 @@ def _stage_map(leaf: LeafExecutionProgram) -> dict[str, LeafStageSpec]:
     return {stage.stage_id: stage for stage, _ in leaf.stage_runs()}
 
 
-def _eval_rank0(raw: dict[str, object]) -> dict[str, tuple[str, str]]:
-    spine = CanonicalOriginSpine(parse_case(raw))
+def _eval_rank0(case: Case) -> dict[str, tuple[str, str]]:
     req = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE)
-    inv = spine.resolve_invocation(req, environment=spine.resolve_environment(req))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_clean_step(case, req)
     kmap = {k.occurrence_key: k for k in plan.kernels_by_rank[0][1]}
     return {
         k.occurrence_key[-1]: (
@@ -346,8 +344,8 @@ def test_model_level_w3d_core_type_and_capture_parity() -> None:
     )
     assert (
         w8["s0.l0.q_a"][0], w8["s0.l1.shared.gate_up"][0], w8["s0.l1.expert_down"][0],
-        w8["s0.l0.router"][0], w8["logits"][0],
-        w8["embedding"][1], w8["logits"][1], w8["final_norm"][1], w8["s0.l1.engram_host_t0"][1],
+        w8["s0.l0.router"][0], w8["lm_head"][0],
+        w8["embedding"][1], w8["lm_head"][1], w8["final_norm"][1], w8["s0.l1.engram_host_t0"][1],
     ) == ("MIX", "AIC", "MIX", "MIX", "AIC", "eager", "eager", "aclgraph_full", "aclgraph_full")
 
     k31 = _eval_rank0(
@@ -371,7 +369,7 @@ def test_deepseek_v32_split_k_core_type_parity() -> None:
     )
     assert (
         d32_a3["s0.l0.k_weights_proj"][0], d32_a3["s0.l3.expert_down"][0], d32_a3["s0.l3.router"][0],
-        d32_a3["embedding"][1], d32_a3["logits"][1], d32_a3["accept"][1],
+        d32_a3["embedding"][1], d32_a3["lm_head"][1], d32_a3["accept"][1],
     ) == ("AIC", "MIX", "AIC", "aclgraph_full", "eager", "eager")
 
     # DeepSeek-V3.2 A5 bf16: BF16 Split-K projections (MatMulV3) are pure AIC while bf16->fp32 router remains MIX.
@@ -381,6 +379,6 @@ def test_deepseek_v32_split_k_core_type_parity() -> None:
             quant="bf16", graph_capture_mode="full", admission_mode=_PROBE,
         ),
     )
-    assert (d32_a5["s0.l1.qkv_a_proj"][0], d32_a5["s0.l1.k_weights_proj"][0], d32_a5["s0.l3.router"][0]) == (
+    assert (d32_a5["s0.l1.o_proj"][0], d32_a5["s0.l1.k_weights_proj"][0], d32_a5["s0.l3.router"][0]) == (
         "AIC", "AIC", "MIX",
     )

@@ -208,22 +208,49 @@ def string_reference(
     return ""
 
 
-def call_reference(node: ast.Call, name: str, package: str, loaders: set[str]) -> tuple[str, bool]:
+def call_reference(
+    node: ast.Call, name: str, package: str, loaders: set[str], str_consts: dict[str, str],
+) -> tuple[str, bool]:
     function = dotted(node.func)
-    value = literal_string(node.args[0])
+    arg0 = node.args[0]
+    value = literal_string(arg0)
+    is_driver_capsule = (
+        name == "mindie_agent.sim.frontend.driver" and function == "_load_optional_capsule"
+    )
+    if not value and is_driver_capsule and isinstance(arg0, ast.Name):
+        value = str_consts.get(arg0.id, "")
     if not value:
         return "", False
-    if function in loaders:
+    if function in loaders or is_driver_capsule:
         return (resolve_name(value, package), True) if value.startswith(".") else (value, False)
     if name == "mindie_agent.mcp.server" and function == "_load_wf_mod":
         return f"mindie_agent.workflows.{value}", False
     return "", False
 
 
+def _module_str_constants(tree: ast.Module) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            val = literal_string(stmt.value)
+            if val:
+                constants[stmt.targets[0].id] = val
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            val = literal_string(stmt.value)
+            if val:
+                constants[stmt.target.id] = val
+    return constants
+
+
 def references(tree: ast.Module, name: str, path: Path, modules: set[str]):
     package = name if path.name == "__init__.py" else name.rpartition(".")[0]
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     loaders = loader_names(tree)
+    str_consts = _module_str_constants(tree)
     for node in ast.walk(tree):
         targets = ()
         relative = False
@@ -231,7 +258,7 @@ def references(tree: ast.Module, name: str, path: Path, modules: set[str]):
             targets = import_targets(node, package, modules)
             relative = isinstance(node, ast.ImportFrom) and node.level > 0
         elif isinstance(node, ast.Call) and node.args:
-            target, relative = call_reference(node, name, package, loaders)
+            target, relative = call_reference(node, name, package, loaders, str_consts)
             targets = (target,) if target else ()
         elif isinstance(node, ast.Constant):
             target = string_reference(node, parents[node], package, path, modules)

@@ -20,7 +20,6 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, St
 from mindie_agent.sim.catalog.ops import _gemm_logical, _vector_logical
 from mindie_agent.sim.catalog.quant import quant_preset
 from mindie_agent.sim.hub.evaluator import evaluate_physical_plan
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
 from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
@@ -30,8 +29,8 @@ from mindie_agent.sim.ir.leaf_specs import (
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.transforms import activation_quantization_logical
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A2, _A5 = "Ascend910B4-1", "Ascend950DT_9582"
@@ -42,19 +41,19 @@ pytestmark = pytest.mark.tier0
 def test_allgather_routing_preserves_local_bank_and_quantized_scale(sku: str, quant: str) -> None:
     model = "qwen3-30b-a3b" if sku == _A2 else "qwen3.6-35b-a3b"
     ep = 4 if sku == _A2 else 2
-    case = compose_case(model, sku, options={
-        "admission_mode": _PROBE, "layers": 1, "quant": quant, "ep": ep, "tp": 2,
+    case = compose_pred_case(model, sku, options={
+        "admission_mode": _PROBE, "layers": 1, "quant": quant, "ep": ep, "tp": 2, "moe_comm_mode": "allgather",
         **({"dp": 2, "sp": True, "graph_capture_mode": "none", "va_recommended": False} if sku == _A2 else {}),
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", tokens=16, sequences=16, context=4096, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", tokens=16, sequences=16, context=4096, scope="model", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     assert len(plan.kernels_by_rank) == (2 if sku == _A2 else 1)
     for die, kernels in plan.kernels_by_rank:
         by_name = {k.occurrence_key[-1]: k for k in kernels}
-        pack = by_name["s0.l0.pack"]
+        pack = by_name["s0.l0.pack"] if sku == _A2 else by_name["s0.l0.dispatch"]
         assert pack.abi_binding.aclnn_symbol == symbols.MoeInitRoutingV3
         spec = pack.spec
         assert isinstance(spec, MoeRoutingKernelSpec)
@@ -63,7 +62,7 @@ def test_allgather_routing_preserves_local_bank_and_quantized_scale(sku: str, qu
         assert (spec.expert_range_start, spec.expert_range_end) == (die * local, (die + 1) * local)
         hidden, ids, *scales = pack.input_ports
         assert hidden.producer_op_id == "s0.l0.moe_hidden_gather"
-        assert ids.producer_port_name == "ids" and ids.dtype == DTypeCode.INT32
+        assert ids.producer_port_name == "expert_idx" and ids.dtype == DTypeCode.INT32
         assert hidden.logical_shape == (spec.tokens, spec.hidden_size)
         assert ids.logical_shape == (spec.tokens, spec.top_k)
         capacity = spec.tokens * spec.top_k
@@ -143,19 +142,19 @@ def test_quantizer_shares_only_matching_control_dependencies() -> None:
 
 @pytest.mark.parametrize(("quant", "mode"), [("w8a8_mxfp8", "dynamic_mxfp8"), ("w8a8", "dynamic_int8"), ("fp8", "none")])
 def test_non_sp_dispatch_quantizes_only_selected_rows(quant: str, mode: str) -> None:
-    case = compose_case("qwen3.6-35b-a3b", _A5, options={
+    case = compose_pred_case("qwen3.6-35b-a3b", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "quant": quant, "tp": 1, "dp": 2, "ep": 2,
-        "sp": False, "enable_flashcomm1": False, "moe_comm_mode": "dynamic", "concurrency": 32,
+        "sp": False, "enable_flashcomm1": False, "moe_comm_mode": "allgather", "concurrency": 32,
         "enable_fused_mc2": 0, "installed_providers": ["cann_ops_transformer"],
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", tokens=16, sequences=(16, 16), context=4096, scope="body", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", tokens=16, sequences=16, context=4096, scope="body", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     kernels = plan.kernels_by_rank[0][1]
     by_id = {k.occurrence_key[-1]: k for k in kernels}
-    pack = by_id["s0.l0.pack"]
+    pack = by_id["s0.l0.dispatch"]
     assert pack.abi_binding.aclnn_symbol == symbols.MoeInitRoutingV3
     spec = pack.spec
     assert isinstance(spec, MoeRoutingKernelSpec)
@@ -195,15 +194,15 @@ def test_non_sp_dispatch_quantizes_only_selected_rows(quant: str, mode: str) -> 
 
 @pytest.mark.parametrize(("rows", "quant", "combine_mode"), [(1, "w8a8_mxfp8", 4), (16, "w8a8_mxfp8", 4), (1, "mxfp8_mxfp4", 0)])
 def test_mc2_v3_explicit_routes_and_local_expert_prefixes(rows: int, quant: str, combine_mode: int) -> None:
-    case = compose_case("qwen3.6-35b-a3b", _A5, options={
+    case = compose_pred_case("qwen3.6-35b-a3b", _A5, options={
         "admission_mode": _PROBE, "quant": quant, "layers": 1, "tp": 1, "dp": 2, "ep": 2,
         "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "graph_capture_mode": "full",
         "concurrency": rows * 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 0,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 4096, (rows, rows), scope="body", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", 1, 4096, rows, scope="body", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     kernels = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
@@ -212,7 +211,7 @@ def test_mc2_v3_explicit_routes_and_local_expert_prefixes(rows: int, quant: str,
     assert dispatch.spec.comm_quant_mode == 4 and combine.spec.comm_quant_mode == combine_mode
     assert combine.spec.combine_dtype == DTypeCode.BF16
     ids = dispatch.input_ports[1]
-    assert ids.producer_port_name == "ids" and ids.dtype == DTypeCode.INT32
+    assert ids.producer_port_name == "expert_idx" and ids.dtype == DTypeCode.INT32
     payload, scales, assist, groups, recv, expand = dispatch.output_ports
     assert payload.dtype == DTypeCode.FP8_E4M3 and scales.dtype == DTypeCode.FP8_E8M0
     capacity = payload.physical_shape[0]
@@ -220,7 +219,7 @@ def test_mc2_v3_explicit_routes_and_local_expert_prefixes(rows: int, quant: str,
     assert expand.logical_shape == (capacity,) and recv.logical_shape == (case.model.num_experts,)
     assert groups.logical_shape == (case.model.num_experts // 2,) and groups.dtype == DTypeCode.INT64
     assert [p.producer_port_name for p in combine.input_ports] == [
-        "output", "assist_info_for_combine", "ep_recv_counts", "expand_scales", "ids", "weights",
+        "output", "assist_info_for_combine", "ep_recv_counts", "expand_scales", "expert_idx", "weights",
     ]
     assert combine.input_ports[0].producer_op_id == "s0.l0.expert_down" and combine.input_ports[0].dtype == DTypeCode.BF16
     assert all(p.producer_op_id == ids.producer_op_id for p in combine.input_ports[-2:])
@@ -240,15 +239,15 @@ def test_mc2_v3_explicit_routes_and_local_expert_prefixes(rows: int, quant: str,
 
 @pytest.mark.parametrize(("live", "bucket"), [(3, 4), (12, 16), (15, 16)])
 def test_megamoe_uses_router_storage_but_retains_live_assignments(live: int, bucket: int) -> None:
-    case = compose_case("qwen3.6-35b-a3b", _A5, options={
+    case = compose_pred_case("qwen3.6-35b-a3b", _A5, options={
         "admission_mode": _PROBE, "quant": "w8a8_mxfp8", "layers": 1, "tp": 1, "dp": 2, "ep": 2,
         "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "graph_capture_mode": "full",
         "concurrency": live * 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 2,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 4096, (live, live), scope="body", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", 1, 4096, live, scope="body", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     assert not evaluate_physical_plan(plan, scope="body").subgraph_conservation.value.violations

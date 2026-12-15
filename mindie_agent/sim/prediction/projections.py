@@ -55,11 +55,11 @@ from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 if TYPE_CHECKING:
     from mindie_agent.sim.prediction.lowering import Builder, BuilderCoordinates
     from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
-    from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import LayerPlan
-    from mindie_agent.sim.schema.stack import RuntimeQuantPlan
+    from mindie_agent.sim.schema.runtime_contracts import Software
+    from mindie_agent.sim.schema.stack_contracts import RuntimeQuantPlan
 
 _ProjectionRole = tuple[str, str, int, str]
 _TaggedProjectionRole = tuple[str, str, int, str, bool]

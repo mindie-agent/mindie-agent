@@ -80,7 +80,6 @@ from mindie_agent.sim.ir.pipeline_schedule import (
     PipeName,
 )
 from mindie_agent.sim.ir.total_values import Metric, Slot
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.reconciliation import (
     CaptureAccounting,
     CapturePair,
@@ -96,8 +95,18 @@ from mindie_agent.sim.reconciliation import (
 from mindie_agent.sim.reconciliation.campaign_integrity import nominal_spec_for_sku
 from mindie_agent.sim.reconciliation.contracts import CampaignIntegrityError, TraceStep
 from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
@@ -479,12 +488,22 @@ def capture() -> ProfilerCapture:
 
 
 def test_inv_obs_invariance_for_nominal_indexer(capture: ProfilerCapture) -> None:
-    case = compose_case("deepseek-v3.2", "Ascend910B4", options={
-        "tp": 2, "dcp": 2, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
-        "enable_sfa_dcp_sharded_indexer": True,
-    })
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku="Ascend910B4", num_devices=2),
+        parallel=ParallelSpec(tp=2, dcp=2),
+        opt=OptimizationSpec(quant="bf16", sfa_dcp_sharded_indexer=True),
+        env=RuntimeEnv(stack="vllm_ascend"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
     request = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
-    compiler_code = CanonicalOriginSpine.compile_physical_plan.__code__
+    compiler_codes = {
+        CanonicalOriginSpine.compile_physical_plan.__code__,
+        CanonicalOriginSpine.compile_logical_program.__code__,
+    }
 
     def nominal_outcome(
         kernels: tuple[ObservedKernel, ...],
@@ -496,7 +515,7 @@ def test_inv_obs_invariance_for_nominal_indexer(capture: ProfilerCapture) -> Non
             assert exc.code in {"caller_abi_unavailable", "executable_abi_unavailable"}
             # A2 can reject ABI admission after the nominal logical graph is built.
             compiler_frame, = (
-                frame for frame, _ in walk_tb(exc.__traceback__) if frame.f_code is compiler_code
+                frame for frame, _ in walk_tb(exc.__traceback__) if frame.f_code in compiler_codes
             )
             graph: object = compiler_frame.f_locals["program"].graph
             assert isinstance(graph, LogicalModelGraph)

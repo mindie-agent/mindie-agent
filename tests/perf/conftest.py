@@ -47,15 +47,99 @@ class Workload:
     seq_len: int = 256
     layers: int = 2
 
-    def compose(self, **overrides):
-        from mindie_agent.sim import api
+    def to_spec(self, **overrides):
+        from mindie_agent.sim.spec import (
+            UNSET,
+            ExpertOverrides,
+            HardwareTarget,
+            OptimizationSpec,
+            ParallelSpec,
+            SimulationSpec,
+            WorkloadSpec,
+        )
 
-        return api.compose_case(self.model, self.chip, options={
-            "tp": self.tp, "ep": self.ep, "dp": self.dp, "pp": 1,
-            "num_devices": self.tp * self.dp, "layers": self.layers,
-            "quant": "bf16", "prompt_tokens": self.seq_len, "output_tokens": 4, "concurrency": self.batch,
-            **overrides,
-        })
+        tp = int(overrides.pop("tp", self.tp))
+        ep = int(overrides.pop("ep", self.ep))
+        dp = int(overrides.pop("dp", self.dp))
+        pp = int(overrides.pop("pp", 1))
+        num_devices = int(overrides.pop("num_devices", tp * dp * pp))
+        layers = int(overrides.pop("layers", self.layers))
+        quant = overrides.pop("quant", "bf16")
+        kv_cache_dtype = overrides.pop("kv_cache_dtype", UNSET)
+        prompt_tokens = int(overrides.pop("prompt_tokens", self.seq_len))
+        output_tokens = int(overrides.pop("output_tokens", 4))
+        concurrency = int(overrides.pop("concurrency", self.batch))
+        role = overrides.pop("role", "colocated")
+        ttft_slo_ms = overrides.pop("ttft_slo_ms", UNSET)
+        tpot_slo_ms = overrides.pop("tpot_slo_ms", UNSET)
+        exclude_opts = tuple(overrides.pop("exclude_optimizations", ()))
+        mlapo = False if "mla_prolog_fusion" in exclude_opts else UNSET
+        return SimulationSpec(
+            model=self.model,
+            hardware=HardwareTarget(sku=self.chip, num_devices=num_devices),
+            parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, pp=pp),
+            opt=OptimizationSpec(
+                quant=quant,
+                kv_cache_dtype=kv_cache_dtype,
+                mlapo=mlapo,
+            ),
+            workload=WorkloadSpec(
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                concurrency=concurrency,
+                role=role,
+                ttft_slo_ms=ttft_slo_ms,
+                tpot_slo_ms=tpot_slo_ms,
+            ),
+            expert=ExpertOverrides(layers=layers),
+            admission_tier="structural_probe",
+        )
+
+    def compose(self, **overrides):
+        from mindie_agent.sim.resolve import resolve_scenario
+        from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+
+        scenario = resolve_scenario(self.to_spec(**overrides))
+        case, _, _, _ = bridge_scenario_to_contracts(scenario)
+        return case
+
+    def evaluate_step(
+        self,
+        *,
+        phase: str = "decode",
+        tokens: int = 1,
+        context: int | None = None,
+        sequences: int | None = None,
+        **overrides,
+    ):
+        from mindie_agent.sim.export.bundle import project_sealed_winner
+        from mindie_agent.sim.frontend import admit_and_compile_step
+        from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+        from mindie_agent.sim.schema.step import StepRequest
+        from mindie_agent.sim.spec import DecodeRequest, PrefillRequest
+
+        ctx = self.seq_len if context is None else context
+        bs = self.batch if sequences is None else sequences
+        scenario = resolve_scenario(self.to_spec(**overrides))
+        req_spec = (
+            PrefillRequest(bs=bs, prompt_len=tokens + ctx, prefix_len=ctx)
+            if phase == "prefill"
+            else DecodeRequest(bs=bs, ctx=ctx)
+        )
+        step = resolve_step(scenario, req_spec)
+        compiled = admit_and_compile_step(step, evaluate=True)
+        case = compiled.build_result.bridge.case
+        receipt = compiled.evaluated_origin.value
+        step_req = StepRequest(phase, tokens=tokens, context=ctx, sequences=bs, scope="model")
+        bundle = project_sealed_winner(
+            receipt,
+            compiled.physical_plan,
+            step_req,
+            prompt_tokens=self.seq_len,
+            output_tokens=4,
+            model_name=self.model,
+        )
+        return case, step_req, compiled, receipt, bundle
 
 
 QWEN_DENSE = Workload("qwen3-32b", "Ascend910B4-1")

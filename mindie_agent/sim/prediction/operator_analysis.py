@@ -29,51 +29,51 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.total_values import JsonObject, JsonValue, Slot
-from mindie_agent.sim.schema.case import Case, RequestMediaTokensEntry, Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import normalize_json_object, wire_mapping
 from mindie_agent.sim.schema.model_types import LayerSequence
-from mindie_agent.sim.schema.stack import RuntimeQuantPlan
-from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.schema.runtime_contracts import Case, RequestMediaTokensEntry, Software
+from mindie_agent.sim.schema.stack_contracts import RuntimeQuantPlan
+from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 from . import graph as _gr
 from . import graph_analysis as _ga
-from . import implementation_selection as _impl
-from .body_defaults import (
-    BodySelection,
-    LogicalTargetGraphSet,
-    LogicalTargetOperators,
-    consume_target_declaration,
-    effective_body_declaration,
-)
 from .execution import cohort_reuse as _cr
 from .execution import cohort_traffic as _ct
 from .execution.operator_replay import _replay_scope as _replay_scope
 from .execution.operator_replay import cohort_operator_costs as cohort_operator_costs
 from .execution.operator_replay import operator_costs_logical as _operator_costs_logical
 from .execution.operator_replay import requires_collective_cohort as requires_collective_cohort
-from .execution.rank_ledger import selected_lane
-from .frontend.features import FeatureConfig, mark_analytical_runtime
 from .fusion_regions import lookup_or, node_capture
 from .program.physical_key import physical_id as physical_id
 from .program.physical_key import physical_signature as physical_signature
 from .sharding import local_tp as _ltp
 from .structure import parse_case, parse_model
+from .structure_types import (
+    BodySelection,
+    LogicalModelProgram,
+    LogicalTargetGraphSet,
+    LogicalTargetOperators,
+    _resolve_semantic_context,
+    consume_target_declaration,
+)
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.compose.runtime import _CaseRecord
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
-    from mindie_agent.sim.schema.subgraphs import PortSet
+    from mindie_agent.sim.schema.subgraphs import PortSet, SemanticRegion
 
     from .collectives.topology import Topology
     from .evaluation import EvaluationContext, ExecutionProgramSelection
+    from .execution.dispatch import _IterationLowerer
     from .execution.operator_replay import _OperatorCostReport
-    from .frontend.diffusion_builders import DenoiserPlan, _DenoisingCost, _DenoisingStageSummary
-    from .frontend.iteration import LogicalModelProgram, _ProgramOptions
     from .program.binding import Recipe
     from .program.primitives import PrimitiveStore
+    from .structure_types import (
+        DenoiserPlan,
+        _DenoisingCost,
+        _DenoisingStageSummary,
+    )
 
 MODEL_SCOPE = "model"
 _SOURCE_FORCE_EPLB = "source_force_eplb_masked_integer_counts"
@@ -213,13 +213,17 @@ class LogicalModelGraphSet(LogicalTargetGraphSet):
     def program(self, replica: int = 0) -> LogicalModelProgram:
         key = int(replica)
         if key not in self._attached:
-            from .frontend import ports as _ports
+            from .semantic_regions import (
+                ports_for_nodes_logical,
+                program_triggers_logical,
+                reattach_semantic_regions_logical,
+            )
 
             prog, nodes = self.programs[key], tuple(self[key])
             self._attached[key] = replace(
-                prog, work=replace(prog.work, nodes=nodes), ports=_ports.ports_for_nodes_logical(nodes),
-                triggers=_ports._program_triggers_logical(nodes),
-                semantic_regions=_ports.reattach_semantic_regions_logical(prog.semantic_regions, nodes),
+                prog, work=replace(prog.work, nodes=nodes), ports=ports_for_nodes_logical(nodes),
+                triggers=program_triggers_logical(nodes),
+                semantic_regions=reattach_semantic_regions_logical(prog.semantic_regions, nodes),
             )
         return self._attached[key]
 
@@ -298,36 +302,8 @@ def _dit_graphs(
     replica: int | None, cohort: Sequence[int] | None, rank: int | None, layer_limit: int | None,
     requests: Sequence[RequestView] = (),
 ) -> LogicalTargetGraphSet:
-    from .frontend.diffusion_builders import DenoiserPlan, lower_denoiser_logical
-
-    if phase != "denoise_step" or context:
-        raise ModelingError(f"diffusion_requires_denoise_step_without_context:{phase}:{context}")
-    _gr._check_positive_geometry(tokens, 1, context, scope)
-    par = case.runtime.parallel
-    replicas = (replica,) if replica is not None else (tuple(cohort) if cohort is not None else tuple(range(par.dp)))
-    if not replicas or any(r not in range(par.dp) for r in replicas):
-        raise ModelingError("dit_replica_outside_declared_placement")
-    owner = _rank_owner(case, rank, replicas) if rank is not None else None
-    counts = cohort_sequence_counts(_group_sequences(sequences, replicas, par), replicas)
-    if any(v.phase != phase or v.q_len != tokens or v.context or v.draft_proposal_tokens or v.padding for v in requests):
-        raise ModelingError("dit_requests_require_equal_latent_geometry_without_history")
-    views = {
-        r: tuple(requests) if requests else tuple(
-            RequestView.create(f"video{r}:{i}", tokens, 0, False, phase, draft_verify=False, draft_prepare=False)
-            for i in range(count)
-        ) for r, count in counts.items() if count
-    }
-    plan = DenoiserPlan.from_case(case, tokens)
-    cap = _gr.GraphPolicy()
-    has_cap = cap.boundary(case.runtime) is not None
-    lowered: dict[int, tuple[LogicalOpNode, ...]] = {}
-    for r, reqs in views.items():
-        nodes = lower_denoiser_logical(case, plan, reqs, r, rank if r == owner else None, layer_limit, scope)
-        if has_cap:
-            bucket, mode = cap.select(reqs, case.runtime)
-            nodes = cap.apply(nodes, mode, case.runtime, pool_key=f"{phase}:{bucket}", invocation_id=f"replica{r}:{reqs[0].request_id}", phase=phase)
-        lowered[r] = nodes
-    return LogicalDenoiserGraphs(case, plan, lowered, views, scope)
+    del case, phase, tokens, sequences, context, scope, replica, cohort, rank, layer_limit, requests
+    raise ModelingError("clean_slate_frontend_denoiser_lowering_required")
 
 
 def cohort_sequence_counts(sequences: int | Sequence[int], participants: Sequence[int]) -> dict[int, int]:
@@ -397,6 +373,39 @@ def _strip_service_tail_logical(nodes: tuple[LogicalOpNode, ...], replay_scope: 
     return tuple(result)
 
 
+_REGISTERED_REPLICA_LOWERER: _IterationLowerer | None = None
+
+
+def register_replica_lowerer(lowerer: _IterationLowerer) -> None:
+    """Register the clean-sheet replica lowerer pushed down from ``CanonicalOriginSpine``."""
+    global _REGISTERED_REPLICA_LOWERER
+    _REGISTERED_REPLICA_LOWERER = lowerer
+
+
+def _body_nodes_from_iteration_logical(
+    nodes: tuple[LogicalOpNode, ...], replay_scope: str,
+) -> tuple[LogicalOpNode, ...]:
+    """Extract target transformer body ops and bind pruned inputs to ``analysis_input``."""
+    from .execution.layer_runs import is_target_body_node_logical
+
+    kept = tuple(n for n in nodes if is_target_body_node_logical(n))
+    kept_ids = frozenset(n.op_id for n in kept)
+    scope_slot = Slot.of(op_enums.parse_graph_replay_scope(replay_scope))
+    result: list[LogicalOpNode] = []
+    for node in kept:
+        d_deps = tuple(dict.fromkeys((d if d in kept_ids else "analysis_input" for d in node.data_deps), False))
+        c_deps = tuple(d for d in node.control_deps if d in kept_ids)
+        in_prods = tuple((i, p, pn) for i, p, pn in node.input_producers if p in kept_ids)
+        result.append(replace(
+            node,
+            data_deps=d_deps,
+            control_deps=c_deps,
+            input_producers=in_prods,
+            capture=Slot.of(replace(node_capture(node), graph_replay_scope=scope_slot)),
+        ))
+    return tuple(result)
+
+
 def _target_ops_logical(
     case: Case, views: tuple[RequestView, ...], scope: str, *,
     global_views: tuple[RequestView, ...] | None = None, resource_fusion: bool = True,
@@ -409,66 +418,57 @@ def _target_ops_logical(
     quant_plan: RuntimeQuantPlan | None = None, stack_id: str = "",
 ) -> tuple[LogicalOpNode, ...]:
     """Lower one replica into lossless pure SSA ``LogicalOpNode``s."""
-    from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
-    from mindie_agent.sim.schema.workload import IterationPlan
-
-    features = FeatureConfig.from_runtime(case.runtime, case.model, machine=case.machine)
-    frontend = Frontend(attention_policy=attention_policy_from_fields(case.runtime.attention_policy), features=features)
-    global_tokens = (
-        (sum(v.q_len + v.draft_proposal_tokens for v in global_views) if global_views is not None else None)
-        if cohort_tokens is _UNSET else cohort_tokens
+    del (
+        phase, global_views, cohort_tokens, active_rows, source_rows_by_replica,
+        routing_global_tokens, routing_views, physical_rank, explicit_physical_rank, query_position,
     )
-    rt_views = tuple(routing_views) if routing_views is not None else None
-    if scope == "model":
-        model, runtime = _slice_model_for_layer_limit(case.model, case.runtime, layer_limit)
-        prog_opts: _ProgramOptions = {
-            "global_tokens": global_tokens, "global_views": global_views, "resource_fusion": resource_fusion,
-            "replica": replica, "source_rows_by_replica": source_rows_by_replica,
-            "routing_global_tokens": routing_global_tokens, "routing_views": rt_views,
-            "cohort_views_by_replica": cohort_views_by_replica, "physical_rank": physical_rank,
-            "explicit_physical_rank": explicit_physical_rank, "query_position": query_position,
-            "quant_plan": quant_plan, "stack_id": stack_id,
-        }
-        mprog = frontend.program_logical(IterationPlan(views), model, runtime, case.machine, assembly="model", **prog_opts)
+    lowerer = _REGISTERED_REPLICA_LOWERER
+    if lowerer is None:
+        raise ModelingError("clean_slate_frontend_replica_lowering_required")
+    model, runtime = _slice_model_for_layer_limit(case.model, case.runtime, layer_limit)
+    if not resource_fusion and runtime.execution_overrides.resource_fusion != Slot.of(False):
+        runtime = replace(
+            runtime,
+            execution_overrides=replace(runtime.execution_overrides, resource_fusion=Slot.of(False)),
+        )
+    work = (
+        lowerer.lower_iteration_logical(
+            IterationPlan(views), model, runtime, case.machine,
+            replica=replica, cohort_views_by_replica=dict(cohort_views_by_replica),
+        )
+        if cohort_views_by_replica is not None
+        else lowerer.lower_iteration_logical(
+            IterationPlan(views), model, runtime, case.machine, replica=replica,
+        )
+    )
+    if scope == MODEL_SCOPE:
+        from .semantic_regions import (
+            build_semantic_regions_logical,
+            ports_for_nodes_logical,
+            program_triggers_logical,
+        )
+
+        semantic_regions: tuple[SemanticRegion, ...] = ()
+        if quant_plan is not None:
+            eff_stack, eff_scope = _resolve_semantic_context(
+                model, runtime, quant_plan=quant_plan, stack_id=stack_id,
+            )
+            semantic_regions = build_semantic_regions_logical(
+                work.nodes, parallel=runtime.parallel, quant_plan=quant_plan,
+                stack_id=eff_stack, scope=eff_scope,
+            )
+        mprog = LogicalModelProgram(
+            work=work,
+            ports=ports_for_nodes_logical(work.nodes),
+            triggers=program_triggers_logical(work.nodes),
+            assembly=MODEL_SCOPE,
+            layer_scope="per_model_layer" if any(n.layer_idx >= 0 for n in work.nodes) else "none",
+            semantic_regions=semantic_regions,
+        )
         if model_programs is not None:
             model_programs[replica] = mprog
-        return _strip_service_tail_logical(mprog.work.nodes, mprog.work.replay_scope)
-    expanded = tuple(replace(v, q_len=v.q_len + v.draft_proposal_tokens) for v in views)
-    bucket, replay_scope = frontend.graph.select(expanded, case.runtime) if expanded else (None, "none")
-    padded = max(sum(v.q_len for v in expanded), bucket if bucket is not None else 0)
-    runtime, raw_sel = _impl.resolve(case.runtime, expanded, padded_tokens=padded, replay_scope=replay_scope, global_views=global_views)
-    runtime = mark_analytical_runtime(runtime, (
-        {"selector": str(r.get("selector")), "coverage": "analytical_semantic_work"}
-        for r in raw_sel if r.get("coverage") == "analytical_semantic_work"
-    ))
-    case = replace(case, runtime=runtime)
-    lane = selected_lane(case.runtime.parallel, case.machine, replica, physical_rank)
-    local, local_tokens, _ = frontend.partition_views(expanded, case.runtime, padded, model=case.model, lane=lane)
-    pcp_views = global_views if global_views is not None else expanded
-    body_global = (
-        frontend.pcp_cohort_tokens(expanded, local, local_tokens, case.runtime, global_tokens=global_tokens, global_views=global_views)
-        if case.runtime.parallel.pcp > 1 and any(v.phase == "prefill" for v in pcp_views) else global_tokens
-    )
-    logical_rows = sum(v.logical_q_len for v in expanded) if active_rows is None else int(active_rows)
-    mode, selections = expanded[0].phase if expanded else phase, tuple(raw_sel)
-    body_nodes, _ = frontend.body_logical(
-        case.model, case.runtime, local, ready="analysis_input", tokens=local_tokens, mode=mode,
-        global_tokens=body_global, replica=replica, source_rows_by_replica=source_rows_by_replica,
-        routing_global_tokens=routing_global_tokens, routing_views=rt_views,
-        cohort_views_by_replica=cohort_views_by_replica, physical_rank=physical_rank,
-        explicit_physical_rank=explicit_physical_rank, query_position=query_position,
-        machine=case.machine, layer_limit=layer_limit,
-    )
-    lreg = _impl._LogicalLoweringRegion.create(
-        tuple(_gr.annotate_geometry(body_nodes, active_rows=logical_rows, physical_rows=padded)),
-        case.runtime, case.model.activation_dtype, local_tokens, selections=selections,
-    )
-    lowered_l, _ = _impl._lower_regions_logical(
-        [lreg], replay_scope=replay_scope, runtime=case.runtime, resource_fusion=resource_fusion,
-    )
-    annotated_l = _gr.annotate_geometry(lowered_l, active_rows=logical_rows, physical_rows=padded)
-    scope_slot = Slot.of(op_enums.parse_graph_replay_scope(replay_scope))
-    return tuple(replace(n, capture=Slot.of(replace(node_capture(n), graph_replay_scope=scope_slot))) for n in annotated_l)
+        return _strip_service_tail_logical(work.nodes, work.replay_scope)
+    return _body_nodes_from_iteration_logical(work.nodes, work.replay_scope)
 
 
 def _media_case(case: Case, views: Sequence[RequestView], scope: str, media_tokens: int | None) -> Case:
@@ -706,11 +706,6 @@ def _ep_routing_geometry_by_replica(
 
 
 def _resolve_target_phase(case: Case, phase: str, stack_id: str) -> tuple[Case, RuntimeQuantPlan | None, str]:
-    from mindie_agent.sim.compose.runtime import (
-        resolve_case_contracts,
-        sync_case_lowerings_from_plan,
-    )
-
     if not case.runtime.spine_contract.present:
         raise ModelingError("single_spine_invalid")
     receipt = case.runtime.spine_contract.value
@@ -721,15 +716,7 @@ def _resolve_target_phase(case: Case, phase: str, stack_id: str) -> tuple[Case, 
         if not receipt.stack_id:
             raise ModelingError("single_spine_stack_id_invalid")
         return case, None, receipt.stack_id
-    _, quant, lowering = resolve_case_contracts(case, phase=phase, stack_id=stack_id, publish_scenario=False)
-    declaration: _CaseRecord = {"runtime": case.runtime.to_dict()}
-    sync_case_lowerings_from_plan(declaration, lowering)
-    scoped = {"mla_prolog", "native_fusion"}
-    orig = wire_mapping(lookup_or(case.runtime.kernels, "lowerings", {}), "runtime_lowerings_invalid")
-    res_kernels = wire_mapping(lookup_or(normalize_json_object(declaration["runtime"]), "kernels", {}), "runtime_kernels_invalid")
-    res = wire_mapping(lookup_or(res_kernels, "lowerings", {}), "runtime_lowerings_invalid")
-    merged = {**{k: v for k, v in orig.items() if k not in scoped}, **{k: v for k, v in res.items() if k in scoped}}
-    return replace(case, runtime=replace(case.runtime, kernels={**case.runtime.kernels, "lowerings": merged})), quant, lowering.stack_id
+    raise ModelingError("resolve_case_contracts_requires_sim_resolve")
 
 
 def _lower_cohort_loop(
@@ -805,7 +792,7 @@ def target_graphs_logical(
             physical_rank, layer_limit, requests,
         )
     _gr._check_geometry(phase, tokens, 1, context, scope)
-    parsed, selection = effective_body_declaration(parsed, phase, tokens=tokens, scope=scope, enabled=apply_body_defaults)
+    selection: BodySelection = {"profile": "explicit_case", "scope": scope}
     _check_draft_preparation(parsed, phase, scope, draft_prepare)
     if physical_rank is not None and selected_replica is None and cohort is None:
         selected_replica = _rank_owner(parsed, physical_rank, range(parsed.runtime.parallel.dp))

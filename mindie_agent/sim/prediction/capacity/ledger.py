@@ -76,7 +76,6 @@ from mindie_agent.sim.ir.leaf_linkage import StatePlaneKind
 from mindie_agent.sim.ir.memory_ledger import BufferProvenance, LeafCapacityError
 from mindie_agent.sim.ir.physical_plan import ReplayRequestView
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.memory import (
@@ -85,13 +84,14 @@ from mindie_agent.sim.schema.memory import (
     ResidentGrantEntry,
     ResidentMemoryReceipt,
 )
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
+from mindie_agent.sim.schema.scenario_contracts import (
     VISION_ACCOUNTING_SCOPES,
     SpaceTimeDirection,
     SpaceTimeMechanism,
     SpaceTimeTradeoffSpec,
 )
-from mindie_agent.sim.schema.stack import PreparedWeightSpec
+from mindie_agent.sim.schema.stack_contracts import PreparedWeightSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 from ..runtime.contracts import (

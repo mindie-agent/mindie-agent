@@ -239,26 +239,32 @@ def test_real_profiler_lock_stall_reports_dfx_and_owned_timeout(tmp_path, perf):
 
 @pytest.mark.parametrize("as_json", [False, True])
 def test_placed_sim_cli_requires_a_worker_document(tmp_path, capsys, as_json):
-    from mindie_agent.integrations.sim_adapter import run_placed_cli
+    from mindie_agent.integrations import sim_adapter
 
-    assert run_placed_cli(("catalog", "--hardware"), "local", force_local=True, as_json=as_json) == 0
+    assert sim_adapter.run_placed_cli(("catalog", "--hardware"), "local", force_local=True, as_json=as_json) == 0
     text = capsys.readouterr().out
     result = json.loads(text)
     catalog = result["payload"] if as_json else result
-    assert catalog["schema"] == "mindie-sim.catalog/1" and catalog["hardware"]
+    assert catalog["schema"] == "mindie-sim.catalog/2" and catalog["hardware"]
 
     report = tmp_path / "catalog.json"
-    assert run_placed_cli(
-        ("catalog", "--hardware", "--output", str(report)), "local", force_local=True, as_json=as_json,
+    assert sim_adapter.run_placed_cli(
+        ("catalog", "--hardware", "--format", "json", "--output", str(report)),
+        "local", force_local=True, as_json=as_json,
+    ) == 0
+    capsys.readouterr()
+    assert json.loads(report.read_text(encoding="utf-8"))["hardware"] == catalog["hardware"]
+
+    assert sim_adapter.run_placed_cli(
+        ("catalog", "--hardware", "--help"), "local", force_local=True, as_json=as_json,
     ) != 0
     captured = capsys.readouterr()
     if as_json:
-        result = json.loads(captured.out)
-        assert result["error_code"] == "SIM_RESULT_MISSING"
-        assert result["outcome"] == "failed"
+        missing = json.loads(captured.out)
+        assert missing["error_code"] == "SIM_RESULT_MISSING"
+        assert missing["outcome"] == "failed"
     else:
         assert "SIM_RESULT_MISSING" in captured.err
-    assert json.loads(report.read_text(encoding="utf-8"))["hardware"] == catalog["hardware"]
 
 
 def test_placed_sim_rejects_failed_outcome_even_with_exit_zero(monkeypatch, capsys):
@@ -266,7 +272,7 @@ def test_placed_sim_rejects_failed_outcome_even_with_exit_zero(monkeypatch, caps
     from mindie_agent.integrations import runner, sim_adapter
     from mindie_agent.integrations.api import IntegrationOutcome
 
-    worker = _process("-m", "mindie_agent.sim", "catalog", "--hardware")
+    worker = _process("-m", "mindie_agent.sim", "catalog", "--hardware", "--format", "json")
     assert worker.exit_code == 0
     actual = json.loads(worker.stdout)
     monkeypatch.setattr(runner, "run_typed", lambda *_: IntegrationOutcome(OutcomeState.FAILED, 0, actual))
@@ -412,10 +418,9 @@ def test_profiling_window_selection_agrees_for_real_local_and_remote_analysis(tm
     assert len(commands) == 2
 
 
-def test_sim_advisor_preserves_only_declared_solver_provenance(tmp_path, monkeypatch):
+def test_sim_advisor_preserves_only_declared_solver_provenance(tmp_path):
     from mindie_agent.core.outcome import MindieCoreError
     from mindie_agent.integrations import sim_adapter
-    from mindie_agent.sim.public import workflow_facade
 
     config = tmp_path / "config.json"
     config.write_text(json.dumps({
@@ -424,31 +429,31 @@ def test_sim_advisor_preserves_only_declared_solver_provenance(tmp_path, monkeyp
         "vocab_size": 32000, "torch_dtype": "bfloat16",
     }), encoding="utf-8")
     options = {
-        "sku": "Ascend910B4-1", "num_devices": 1, "prompt_tokens": 64, "output_tokens": 4,
+        "sku": "Ascend910_9362", "num_devices": 1, "layers": 1, "prompt_tokens": 64, "output_tokens": 4,
         "tpot_slo_ms": 1000.0, "pinned_parallel": {"tp": 1, "dp": 1, "ep": 1, "pp": 1},
         "max_sequences_per_dp": 4, "granted_workers": 1, "render_launch": False,
     }
-    ranking = sim_adapter.rank_sim_advisor_strategies(config, **options)
+    ranking = sim_adapter.rank_sim_advisor_strategies("qwen3-8b", **options)
     assert ranking["provenance"] == "sim-builtin-baseline"
-    assert ranking["solve"]["recommended_deployment"]["feasible"] is True
+    assert ranking["solve"]["feasible"] is True
     actual = ranking["solve"]
+    assert sim_adapter._honest_solve_provenance(actual) == "sim-builtin-baseline"
     damaged = dict(actual)
     damaged.pop("provenance")
-    monkeypatch.setattr(workflow_facade, "solve_deployment_public", lambda *_args, **_kw: damaged)
     with pytest.raises(MindieCoreError) as exc:
-        sim_adapter.rank_sim_advisor_strategies(config, **options)
+        sim_adapter._honest_solve_provenance(damaged)
     assert exc.value.error_code == "SIM_SOLVE_PROVENANCE_INVALID"
 
     damaged.update(provenance="user-calibrated-bundle", calibration_overlay={"applied": False})
     with pytest.raises(MindieCoreError) as exc:
-        sim_adapter.rank_sim_advisor_strategies(config, **options)
+        sim_adapter._honest_solve_provenance(damaged)
     assert exc.value.error_code == "SIM_SOLVE_PROVENANCE_INVALID"
 
     with pytest.raises(MindieCoreError) as exc:
         sim_adapter.solve_sim_deployment({
             "model_id": "custom:fixture",
             "sim_config_projection": {"layers": 1},
-        }, sku="Ascend910B4-1")
+        }, sku="Ascend910_9362")
     assert exc.value.error_code == "SIM_RESOLVED_MODEL_INPUT_UNSUPPORTED"
 
 
@@ -458,18 +463,17 @@ def test_sim_ceiling_refuses_opposite_or_unavailable_phase_plan():
 
     with pytest.raises(MindieCoreError) as exc:
         sim_adapter.run_sim_model_ceiling(
-            "qwen3-32b", sku="Ascend910B4-1", deployment_mode="pd_decode",
+            "qwen3-32b", sku="Ascend910_9362", deployment_mode="pd_decode",
             efficiency_kwargs={"phase": "prefill"},
         )
     assert exc.value.error_code == "SIM_CEILING_PHASE_PLAN_CONFLICT"
 
     with pytest.raises(MindieCoreError) as exc:
         sim_adapter.run_sim_model_ceiling(
-            "qwen3-32b", sku="Ascend910B4-1", deployment_mode="pd_disaggregated",
-            efficiency_kwargs={"phase": "prefill"},
+            "qwen3-32b", sku="Ascend910_9362", deployment_mode="pd_prefill",
+            efficiency_kwargs={"phase": "decode"},
         )
-    assert exc.value.error_code == "SIM_CEILING_PHASE_PLAN_UNAVAILABLE"
-    assert "resolved prefill case" in str(exc.value)
+    assert exc.value.error_code == "SIM_CEILING_PHASE_PLAN_CONFLICT"
 
 
 def test_remote_fabric_adapter_renders_only_a_matching_worker_schema(monkeypatch):

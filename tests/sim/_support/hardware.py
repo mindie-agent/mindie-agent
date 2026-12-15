@@ -35,8 +35,8 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.mechanism import Work
 from mindie_agent.sim.prediction.program import KernelProgram, Stage
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 MODEL = {
     "name": "pipeline-geometry", "layers": 1, "hidden_size": 8, "num_heads": 1,

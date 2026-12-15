@@ -13,31 +13,68 @@
 from __future__ import annotations
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan, _kernel_work_budget
 from mindie_agent.sim.ir.subgraph_conservation import PrecisionTransition
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
+
+def _compile_plan(spec: SimulationSpec, *, bs: int, ctx: int) -> PhysicalKernelPlan:
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=bs, ctx=ctx)))
+    compiled.physical_plan.validate_executable_abis()
+    return compiled.physical_plan
 
 
 def test_a3_kimi_ssa_mul_preserves_2d_while_a5_glm_flattens() -> None:
-    a3_case = compose_case("kimi-k3.1", "Ascend910_9382", options={"admission_mode": _PROBE, "quant": "bf16", "layers": 4, "tp": 4, "ep": 4})
-    _, _, _, a3_plan = compile_origin_step(a3_case, StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=64, scope="model"))
-    a3_muls = [op for _, ops in a3_plan.kernels_by_rank for op in ops if op.abi_binding.implementation_id == "ssa_vector" and op.abi_binding.aclnn_symbol in {"aclnnMul", "aclnnMuls"}]
+    a3_plan = _compile_plan(
+        SimulationSpec(
+            model="kimi-k3.1",
+            hardware=HardwareTarget(sku="Ascend910_9382", num_devices=4),
+            parallel=ParallelSpec(tp=4, ep=4),
+            opt=OptimizationSpec(quant="bf16"),
+            expert=ExpertOverrides(layers=4),
+            admission_tier="structural_probe",
+        ),
+        bs=4,
+        ctx=64,
+    )
+    a3_muls = [
+        op for _, ops in a3_plan.kernels_by_rank for op in ops
+        if op.abi_binding.implementation_id == "ssa_vector" and op.abi_binding.aclnn_symbol in {"aclnnMul", "aclnnMuls"}
+    ]
     assert a3_muls
     for op in a3_muls:
         lp_in, lp_out = op.abi_binding.project_launch_ports(op.input_ports, op.output_ports)
         assert lp_in[0].physical_shape == op.input_ports[0].physical_shape and len(lp_in[0].physical_shape) == 2
         assert lp_out[0].physical_shape == op.output_ports[0].physical_shape
 
-    a5_case = compose_case("glm-5.3-flash", "Ascend950DT_9582", options={"admission_mode": _PROBE, "quant": "w8a8", "layers": 1})
-    _, _, _, a5_plan = compile_origin_step(a5_case, StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=64, scope="body"))
-    a5_ops = [op for _, ops in a5_plan.kernels_by_rank for op in ops if op.abi_binding.implementation_id == "ssa_vector" and op.abi_binding.aclnn_symbol in {"aclnnMul", "aclnnAdds"}]
+    a5_plan = _compile_plan(
+        SimulationSpec(
+            model="glm-5.3-flash",
+            hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+            opt=OptimizationSpec(quant="w8a8"),
+            expert=ExpertOverrides(layers=1),
+            admission_tier="structural_probe",
+        ),
+        bs=4,
+        ctx=64,
+    )
+    a5_ops = [
+        op for _, ops in a5_plan.kernels_by_rank for op in ops
+        if op.abi_binding.implementation_id == "ssa_vector" and op.abi_binding.aclnn_symbol in {"aclnnMul", "aclnnAdds"}
+    ]
     assert a5_ops
     for op in a5_ops:
         lp_in, _ = op.abi_binding.project_launch_ports(op.input_ports, op.output_ports)
@@ -45,10 +82,20 @@ def test_a3_kimi_ssa_mul_preserves_2d_while_a5_glm_flattens() -> None:
 
 
 def test_grouped_dequant_swiglu_quant_uses_group_rows_and_int32_transition() -> None:
-    case = compose_case("minimax-m3.1", "Ascend910_9382", options={"admission_mode": _PROBE, "quant": "w8a8", "layers": 4, "tp": 4, "dp": 1, "ep": 4})
-    _, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=4, sequences=1, context=512, scope="model"))
+    plan = _compile_plan(
+        SimulationSpec(
+            model="minimax-m3.1",
+            hardware=HardwareTarget(sku="Ascend910_9382", num_devices=4),
+            parallel=ParallelSpec(tp=4, dp=1, ep=4),
+            opt=OptimizationSpec(quant="w8a8"),
+            expert=ExpertOverrides(layers=4),
+            admission_tier="structural_probe",
+        ),
+        bs=4,
+        ctx=512,
+    )
     assert plan.verify_work_conservation().value.is_clean
-    act = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == "s0.l3.expert_act")
+    act = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == "s0.l3.expert_swiglu")
     assert act.spec.grouped.present and act.spec.grouped.value.group_rows
     budget = _kernel_work_budget(act)
     assert budget.work[("vector_sfu", "fp32")] == act.spec.m * act.spec.n

@@ -13,20 +13,33 @@ from __future__ import annotations
 
 import pytest
 from mindie_agent.contracts.reconciliation import execution_slice_for_capture_mode
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim.frontend.driver import (
+    admit_and_compile_step,
+    build_logical_graph,
+    compile_logical_step,
+)
 from mindie_agent.sim.hub.evaluator import lower_physical_kernel
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.reconciliation.projection import project_expected_step_plan
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest, VerifyRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    GraphCaptureMode,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
+)
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 _DEEPSEEK = "deepseek-v4.1-flash"
-_CAPTURE_MODE = "decode_only_graph_capture"
+_CAPTURE_MODE: GraphCaptureMode = "full_decode_only"
 
 # Full 40L 8/16-rank DeepSeek-V4.1-Flash decode runs exact per-port live L2 residency
 # (70-146s local / >150s under A3 farm concurrency).
@@ -34,16 +47,18 @@ pytestmark = pytest.mark.case_timeout(300)
 
 
 def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
-    case = api.compose_case(_DEEPSEEK, _A5, options={
-        "admission_mode": _PROBE,
-        "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1, "prompt_tokens": 4096,
-        "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
-    })
-    request = StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
+    spec = SimulationSpec(
+        model=_DEEPSEEK,
+        hardware=HardwareTarget(sku=_A5, num_devices=8),
+        parallel=ParallelSpec(dp=8, tp=1, ep=8, pp=1),
+        opt=OptimizationSpec(quant="fp8", graph_capture=_CAPTURE_MODE),
+        workload=WorkloadSpec(prompt_tokens=4096, output_tokens=32, concurrency=8),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    built = build_logical_graph(resolve_step(scenario, DecodeRequest(bs=8, ctx=4096)))
     quantizers = [
-        op for ops in invocation.logical_graphs.values() for op in ops
+        op for _, ops in built.nodes_by_rank for op in ops
         if (representation := op.execution.attention.cache_representation).present
         and representation.value.region == "index_k"
         and representation.value.scale_dtype.text_or("") == "uint8"
@@ -59,13 +74,18 @@ def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
 # prefix so A5 FP8 128x128 K-group pipelines stay well inside A3 -n 64 timeout budgets.
 @pytest.mark.case_timeout(450)
 def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
-    request = StepRequest("decode", 1, 4096, 8, scope="model", admission_mode=_PROBE)
-    case = api.compose_case(_DEEPSEEK, _A5, options={
-        "admission_mode": _PROBE,
-        "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1,
-        "prompt_tokens": 4096, "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
-    })
-    spine, _, _, physical_plan = compile_origin_step(case, request)
+    spec = SimulationSpec(
+        model=_DEEPSEEK,
+        hardware=HardwareTarget(sku=_A5, num_devices=8),
+        parallel=ParallelSpec(dp=8, tp=1, ep=8, pp=1),
+        opt=OptimizationSpec(quant="fp8", graph_capture=_CAPTURE_MODE),
+        workload=WorkloadSpec(prompt_tokens=4096, output_tokens=32, concurrency=8),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=8, ctx=4096)))
+    spine = CanonicalOriginSpine(compiled.build_result.bridge.case)
+    physical_plan = compiled.physical_plan
     physical_plan.validate_executable_abis()
     assert physical_plan.verify_work_conservation().value.is_clean
     for _, ops in physical_plan.kernels_by_rank:
@@ -88,13 +108,18 @@ def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
     )
     assert lower_physical_kernel(l24_folded, physical_plan.hardware_env, spine.leaf_registry).source.total_work.hbm_read_bytes > 0
 
-    replay_case = api.compose_case(_DEEPSEEK, _A5, options={
-        "admission_mode": _PROBE, "layers": 4,
-        "quant": "fp8", "dp": 8, "tp": 1, "ep": 8, "pp": 1,
-        "prompt_tokens": 4096, "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
-    })
-    evaluation = api.evaluate_step(replay_case, request)
-    assert isinstance(evaluation, OriginStepEvaluation)
+    replay_spec = SimulationSpec(
+        model=_DEEPSEEK,
+        hardware=HardwareTarget(sku=_A5, num_devices=8),
+        parallel=ParallelSpec(dp=8, tp=1, ep=8, pp=1),
+        opt=OptimizationSpec(quant="fp8", graph_capture=_CAPTURE_MODE),
+        workload=WorkloadSpec(prompt_tokens=4096, output_tokens=32, concurrency=8),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    replay_scenario = resolve_scenario(replay_spec, enforce_production_admission=False)
+    evaluation = admit_and_compile_step(resolve_step(replay_scenario, DecodeRequest(bs=8, ctx=4096)))
+    assert evaluation.evaluated_origin.present
     for _, ops in evaluation.physical_plan.kernels_by_rank:
         by_id = {op.occurrence_key[-1]: op for op in ops}
         assert by_id["s0.l0.grouped_output_a"].abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
@@ -103,40 +128,53 @@ def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
 
 @pytest.mark.parametrize(("model", "quant"), [("glm-5.3-flash", "w8a8"), ("deepseek-v3.2", "w4a8")])
 def test_tp2_mtp_feature_projection_is_replicated(model: str, quant: str) -> None:
-    case = api.compose_case(model, _A3, options={
-        "admission_mode": _PROBE,
-        "layers": 16, "quant": quant, "dp": 1, "tp": 2, "ep": 2, "pp": 1,
-        "prompt_tokens": 512, "output_tokens": 32, "concurrency": 2,
-        "spec_method": "mtp", "mtp_proposal_tokens": 3, "graph_capture_mode": _CAPTURE_MODE,
-    })
-    request = StepRequest("decode", 4, 512, 2, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=_A3, num_devices=2),
+        parallel=ParallelSpec(dp=1, tp=2, ep=2, pp=1),
+        opt=OptimizationSpec(quant=quant, graph_capture=_CAPTURE_MODE),
+        speculation=SpeculationSpec(method="mtp", proposal_tokens=3),
+        workload=WorkloadSpec(prompt_tokens=512, output_tokens=32, concurrency=2),
+        expert=ExpertOverrides(layers=16),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    built = build_logical_graph(resolve_step(scenario, VerifyRequest(bs=2, ctx=512, proposal_tokens=3)))
+    case = built.bridge.case
     hidden = case.model.auxiliary.value.mtp.value.hidden_size
-    for ops in invocation.logical_graphs.values():
-        features = [op for op in ops if op.op_id.endswith(".features")]
-        assert {op.op_id for op in features} == {f"draft{step}.features" for step in range(3)}
+    for _, ops in built.nodes_by_rank:
+        features = [op for op in ops if op.op_id.endswith(".eh_proj")]
+        assert {op.op_id for op in features} == {f"draft{step}.eh_proj" for step in range(3)}
         assert all(
             op.logical_attrs.matrix_geometry.present
             and (op.logical_attrs.matrix_geometry.value.n, op.logical_attrs.matrix_geometry.value.k) == (hidden, 2 * hidden)
             for op in features
         )
-        assert not any(op.op_id.endswith(".features_gather") for op in ops)
+        assert not any(op.op_id.endswith((".features_gather", ".eh_proj_gather")) for op in ops)
 
 
 def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
-    options = {
-        "quant": "w8a8", "dp": 4, "tp": 4, "ep": 16, "pp": 1, "prompt_tokens": 256,
-        "output_tokens": 32, "concurrency": 8, "graph_capture_mode": _CAPTURE_MODE,
-        "mtp_proposal_tokens": 7, "mtp_acceptance_length": 4.0, "enable_force_eplb": True,
-    }
-    with pytest.raises(ModelingError, match=r"speculative_tokens_exceed_companion_limit:mtp:k=7>max=3"):
-        api.compose_case(_DEEPSEEK, _A3, options={"admission_mode": _PROBE, **options, "spec_method": "mtp"})
+    def _make_spec(method: str) -> SimulationSpec:
+        return SimulationSpec(
+            model=_DEEPSEEK,
+            hardware=HardwareTarget(sku=_A3, num_devices=16),
+            parallel=ParallelSpec(dp=4, tp=4, ep=16, pp=1),
+            opt=OptimizationSpec(quant="w8a8", graph_capture=_CAPTURE_MODE, force_eplb=True),
+            speculation=SpeculationSpec(method=method, proposal_tokens=7, acceptance_length=4.0),  # type: ignore[arg-type]
+            workload=WorkloadSpec(prompt_tokens=256, output_tokens=32, concurrency=8),
+            admission_tier="structural_probe",
+        )
 
-    case = api.compose_case(_DEEPSEEK, _A3, options={"admission_mode": _PROBE, **options, "spec_method": "dspark"})
-    request = StepRequest("decode", 8, 256, 8, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    graph = spine.resolve_invocation(request, environment=spine.resolve_environment(request)).logical_graph
+    with pytest.raises(ModelingError, match=r"speculative_tokens_exceed_companion_limit:mtp:k=7>max=3"):
+        mtp_scenario = resolve_scenario(_make_spec("mtp"), enforce_production_admission=False)
+        compile_logical_step(resolve_step(mtp_scenario, VerifyRequest(bs=8, ctx=256, proposal_tokens=7)))
+
+    scenario = resolve_scenario(_make_spec("dspark"), enforce_production_admission=False)
+    compiled = compile_logical_step(
+        resolve_step(scenario, VerifyRequest(bs=8 // scenario.parallel.dp, ctx=256, proposal_tokens=7))
+    )
+    case = compiled.build_result.bridge.case
+    graph = compiled.verified_program.graph
     proposals = [entry for entry in graph.published_outputs if entry[3] == "proposals"]
     assert len(proposals) == case.runtime.parallel.dp
     for (replica, owner), port, _, _, shape in proposals:
@@ -144,18 +182,22 @@ def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
         node = next(node for node in nodes if node.op_id == owner)
         output = next(output for output in node.logical_outputs if output.name == port)
         assert output.dtype == "bf16"
-        assert shape == output.shape == (request.sequences, case.model.vocab_size)
+        assert shape == output.shape == (8 // case.runtime.parallel.dp, case.model.vocab_size)
 
 
 def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
-    case = api.compose_case(_DEEPSEEK, _A3, options={
-        "admission_mode": _PROBE,
-        "quant": "w8a8", "dp": 4, "tp": 4, "ep": 16, "pp": 1, "prompt_tokens": 512,
-        "output_tokens": 32, "concurrency": 16, "graph_capture_mode": _CAPTURE_MODE,
-        "enable_force_eplb": True,
-    })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 16, scope="model", admission_mode=_PROBE))
-    assert isinstance(evaluation, OriginStepEvaluation)
+    spec = SimulationSpec(
+        model=_DEEPSEEK,
+        hardware=HardwareTarget(sku=_A3, num_devices=16),
+        parallel=ParallelSpec(dp=4, tp=4, ep=16, pp=1),
+        opt=OptimizationSpec(quant="w8a8", graph_capture=_CAPTURE_MODE, force_eplb=True),
+        workload=WorkloadSpec(prompt_tokens=512, output_tokens=32, concurrency=16),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    evaluation = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=16, ctx=512)))
+    case = evaluation.build_result.bridge.case
+    assert evaluation.evaluated_origin.present
     gathers = [
         op for _, ops in evaluation.physical_plan.kernels_by_rank for op in ops
         if op.family == "allgather" and ".engram_broadcast_t" in op.occurrence_key[-1]
@@ -169,14 +211,18 @@ def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
 
 
 def test_msa_topk_binds_fp32_values_and_int64_indices() -> None:
-    case = api.compose_case("minimax-m3", _A3, options={
-        "admission_mode": _PROBE,
-        "language_model_only": True,
-        "layers": 16, "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "pp": 1,
-        "prompt_tokens": 512, "output_tokens": 32, "concurrency": 4, "graph_capture_mode": "piecewise",
-    })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 4, scope="model", admission_mode=_PROBE))
-    assert isinstance(evaluation, OriginStepEvaluation)
+    spec = SimulationSpec(
+        model="minimax-m3",
+        hardware=HardwareTarget(sku=_A3, num_devices=4),
+        parallel=ParallelSpec(dp=2, tp=2, ep=4, pp=1),
+        opt=OptimizationSpec(quant="w8a8", graph_capture="piecewise"),
+        workload=WorkloadSpec(prompt_tokens=512, output_tokens=32, concurrency=4),
+        expert=ExpertOverrides(layers=16, language_model_only=True),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    evaluation = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=4, ctx=512)))
+    assert evaluation.evaluated_origin.present
     ops = tuple(op for _, rank_ops in evaluation.physical_plan.kernels_by_rank for op in rank_ops)
     scores = [op for op in ops if op.occurrence_key[-1].endswith(".index_scores")]
     assert scores
@@ -187,27 +233,34 @@ def test_msa_topk_binds_fp32_values_and_int64_indices() -> None:
 
 @pytest.mark.parametrize(("graph_mode", "max_num_seqs", "expected"), [
     (_CAPTURE_MODE, None, "aclgraph_full_decode"),
-    ("none", None, "eager"),
+    ("eager", None, "eager"),
     (_CAPTURE_MODE, 4, "eager"),
 ])
 def test_kda_decode_capture_replays_only_admitted_batches(
-    graph_mode: str, max_num_seqs: int | None, expected: str,
+    graph_mode: GraphCaptureMode, max_num_seqs: int | None, expected: str,
 ) -> None:
-    case = api.compose_case("glm-5.3-flash", _A5, options={
-        "admission_mode": _PROBE,
-        "layers": 16, "quant": "w8a8", "dp": 1, "tp": 8, "ep": 8, "pp": 1,
-        "prompt_tokens": 512, "output_tokens": 48, "concurrency": 8, "graph_capture_mode": graph_mode,
-        "max_num_seqs": max_num_seqs,
-    })
-    evaluation = api.evaluate_step(case, StepRequest("decode", 1, 512, 8, scope="model", admission_mode=_PROBE))
-    assert isinstance(evaluation, OriginStepEvaluation)
-    receipt = evaluation.evaluated_origin
-    plan = api.project_expected_step_plan(receipt, evaluation.physical_plan, rank=0, scope="model")
+    spec = SimulationSpec(
+        model="glm-5.3-flash",
+        hardware=HardwareTarget(sku=_A5, num_devices=8),
+        parallel=ParallelSpec(dp=1, tp=8, ep=8, pp=1),
+        opt=OptimizationSpec(quant="w8a8", graph_capture=graph_mode),
+        workload=WorkloadSpec(
+            prompt_tokens=512, output_tokens=48, concurrency=8,
+            max_num_seqs=max_num_seqs if max_num_seqs is not None else UNSET,
+        ),
+        expert=ExpertOverrides(layers=16),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    evaluation = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=8, ctx=512)))
+    assert evaluation.evaluated_origin.present
+    receipt = evaluation.evaluated_origin.value
+    plan = project_expected_step_plan(receipt, evaluation.physical_plan, rank=0, scope="model")
     assert execution_slice_for_capture_mode(plan.capture_mode) == expected
     feature = next(entry for entry in receipt.feature_receipt.value.entries
                    if entry.feature_id == "aclgraph_decode_capture")
     assert feature.executed == (expected == "aclgraph_full_decode")
-    scans = [kernel for kernel in receipt.kernels if kernel.family == "recurrent_scan"]
+    scans = [kernel for kernel in receipt.kernels if kernel.family in {"recurrent_scan", "kda"}]
     assert scans
     assert all(execution_slice_for_capture_mode(kernel.capture_lineage.value.capture.effective_capture_mode)
                == expected for kernel in scans)

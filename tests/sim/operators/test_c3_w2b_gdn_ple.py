@@ -16,6 +16,8 @@ from math import ceil
 from typing import Literal
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.catalog.qwen4_exp import lower_ple_logical
@@ -29,8 +31,6 @@ from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.linear_attention.leaf import LINEAR_ATTENTION_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
@@ -318,7 +318,7 @@ def test_gemma4_v_norm_present_ordered_and_zero_dangling_dependencies(model: str
         v_id = f"s0.l{layer}.v_norm"
         assert v_id in by_id
         assert by_id[v_id].abi_binding.device_kernel_expansion == ("RmsNorm",)
-        assert order[f"s0.l{layer}.rope"] < order[v_id] < order[f"s0.l{layer}.cache"]
+        assert order[f"s0.l{layer}.rope"] < order[v_id] < order[f"s0.l{layer}.kv_cache_store"]
     dangling = [
         (oid, dep)
         for oid, k in by_id.items()

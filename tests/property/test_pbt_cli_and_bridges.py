@@ -86,15 +86,13 @@ _ACTIVE_SCHEMA_LEAVES: tuple[tuple[str, str], ...] = (
     ("lease", "gang"),
     ("lease", "reclaim"),
     ("lease", "list"),
-    ("sim", "quickstart"),
-    ("sim", "sweep"),
-    ("sim", "report"),
-    ("sim", "solve"),
-    ("sim", "structure"),
-    ("sim", "doctor"),
-    ("sim", "export"),
+    ("sim", "explain"),
+    ("sim", "predict"),
     ("sim", "compare"),
-    ("sim", "onboard-sku"),
+    ("sim", "reconcile"),
+    ("sim", "sweep"),
+    ("sim", "catalog"),
+    ("sim", "calibrate"),
     ("profiler", "capture"),
     ("profiler", "analyze"),
     ("profiler", "correlate"),
@@ -114,10 +112,13 @@ _P1B_LEAF_HELP_TARGETS: tuple[tuple[str, str], ...] = (
     ("profiler", "compare"),
     ("profiler", "sql"),
     ("profiler", "bench"),
-    ("sim", "quickstart"),
-    ("sim", "report"),
-    ("sim", "solve"),
+    ("sim", "explain"),
+    ("sim", "predict"),
+    ("sim", "compare"),
+    ("sim", "reconcile"),
     ("sim", "sweep"),
+    ("sim", "catalog"),
+    ("sim", "calibrate"),
 )
 
 _P1B_REMOTE_SCHEMA_LEAVES: tuple[tuple[str, ...], ...] = (
@@ -582,9 +583,7 @@ def test_pbt_g1_g2_zero_write_leaf_schema_coord_sim_profiler(
             f"Schema for {domain} {verb} fell back to parent group listing {verb!r}: {subs}"
         )
         if pair not in {
-            ("sim", "doctor"),
             ("sim", "compare"),
-            ("sim", "onboard-sku"),
             ("profiler", "capture"),
             ("profiler", "aclgraph"),
             ("profiler", "memory"),

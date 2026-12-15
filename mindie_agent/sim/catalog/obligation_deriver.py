@@ -56,12 +56,12 @@ from mindie_agent.sim.ir.logical_graph import (
     call_exit_id,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, LayerSequence, QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.scenario import ScenarioContract
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
+from mindie_agent.sim.schema.scenario_contracts import ScenarioContract
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan
 
@@ -114,6 +114,10 @@ from .weight_terms import WeightTerm
 from .weights import engram_table_terms, stage_weight_terms, vision_weight_terms
 
 _DEFAULT_GDN_PREFILL_CHUNK_SIZE = 64
+_FUSED_PROJ_ROLES: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "qkv_a_proj": ("q_a", "kv_a"), "k_weights_proj": ("indexer_wk", "indexer_weights"),
+    "cann_key_pool": ("indexer_k_norm", "indexer_k_norm_bias"),
+})
 
 
 class CheckpointManifestInput(Protocol):
@@ -293,6 +297,7 @@ def _layer_groups(
         if model.engram.present else {}
     )
     stage_by_layer = layer_stage_map(model, ctx.parallel, partition)
+    active_layers = len(stage_by_layer)
     for stage, terms in enumerate(stage_weight_terms(
         model, ctx.parallel, include_vision=Slot.of(False), runtime=ctx.runtime, layer_partition=Slot.of(partition),
     )):
@@ -300,11 +305,15 @@ def _layer_groups(
         for term in terms:
             engram_layer = engram_layers.get(term.name)
             if engram_layer is not None:
-                if stage_by_layer[engram_layer] == stage:
+                if 0 <= engram_layer < active_layers and stage_by_layer[engram_layer] == stage:
                     grouped.setdefault(Slot.of(engram_layer), []).append(term)
                 continue
             layer = term.parameter_instance.partition(".")[0].removeprefix("l")
-            grouped.setdefault(Slot.of(int(layer)) if layer.isdecimal() else EMPTY_SLOT, []).append(term)
+            if layer.isdecimal():
+                if 0 <= (layer_id := int(layer)) < active_layers:
+                    grouped.setdefault(Slot.of(layer_id), []).append(term)
+                continue
+            grouped.setdefault(EMPTY_SLOT, []).append(term)
         for exec_idx, group in grouped.items():
             if exec_idx.present:
                 native = native_layer_id(model.layer_plans[exec_idx.value])
@@ -703,7 +712,8 @@ def bind_logical_boundary(
             if draft == component.draft.present:
                 layer = parameter_consumer_layer(node)
                 ports = packed_projection_ports.get((replica, node.op_id))
-                for role in parameter_consumer_roles(node, ports if ports is not None else ()):
+                leaf = node.op_id.rsplit(".", 1)[-1]
+                for role in (*parameter_consumer_roles(node, ports if ports is not None else ()), *(fused if (fused := _FUSED_PROJ_ROLES.get(leaf)) is not None else ())):
                     consumers.setdefault((layer, role), i)
                 if entry is None and (
                     "analysis_input" in (*node.data_deps, *node.control_deps)
@@ -821,8 +831,6 @@ def verify_catalog_reduction(
         retained_indices, full, retained, tuple(sorted(Counter(full).items())),
         canonical_sha256((model, full, retained, retained_indices, inventory, full_routing, retained_routing)),
     )
-
-
 
 def derive_source_ledger(
     model_spec: ModelSpec, quant_header: QuantHeader, env: Environment, request: StepRequest, boundary: Boundary,

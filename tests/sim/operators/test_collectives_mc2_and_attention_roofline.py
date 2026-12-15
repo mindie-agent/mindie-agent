@@ -14,6 +14,9 @@ from dataclasses import replace
 from math import prod
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_origin_step as evaluate_origin_step
 from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
@@ -57,8 +60,6 @@ from mindie_agent.sim.prediction.operators.collectives.leaf import CollectiveLea
 from mindie_agent.sim.prediction.operators.mc2.leaf import Mc2PhysicsKernel
 from mindie_agent.sim.prediction.runtime.host_submission import STARS_CREDITS_PER_DIE
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -475,7 +476,7 @@ def _check_full_graph_link(row: EvaluatedKernelReceipt, low: float, high: float)
 def test_a3_attention_prefill_compulsory_floor_excludes_kv_reloads() -> None:
     receipt = _evaluate("qwen3-32b", _A3_9382, StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     kernels = tuple(row for row in receipt.kernels if row.occurrence_key[2] == 0)
-    (attention,) = (row for row in kernels if row.family == "attention")
+    (attention,) = (row for row in kernels if row.family == "gqa")
     assert attention.l2_hit_bytes > 3_000_000_000
     assert 180.0 <= attention.l_star_us <= 220.0
     assert attention.l_star_us <= attention.duration_us
@@ -518,7 +519,10 @@ def test_allreduce_prefill_keeps_wire_work_and_bounds_compulsory_traffic() -> No
 @pytest.mark.parametrize("sku", (_A5, _A3_9382))
 def test_allgather_full_graph_decode_is_link_bound(sku: str) -> None:
     receipt = _evaluate("qwen3.5-27b", sku, _DECODE4, tp=4, sp=True)
-    rows = [row for row in receipt.kernels if row.family == "allgather" and ".sp_gather" in row.occurrence_key[-1]]
+    rows = [
+        row for row in receipt.kernels
+        if row.family == "allgather" and ".sp_" in row.occurrence_key[-1] and row.occurrence_key[-1].endswith("_allgather")
+    ]
     assert rows
     for row in rows:
         _check_full_graph_link(row, 9.0, 20.0)

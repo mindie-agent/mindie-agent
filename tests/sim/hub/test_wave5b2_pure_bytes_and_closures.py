@@ -28,6 +28,7 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.evaluator import (
     _replica_replay_sources,
     event_start,
@@ -68,10 +69,19 @@ from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.mc2.leaf import _routing_traffic
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import _routed_traffic
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.json_wire import encode_json
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
+from tests.sim.hub._fixtures import compile_hub_step as compile_origin_step
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -168,7 +178,7 @@ from hashlib import sha256
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import canonical_json_value
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
-from mindie_agent.sim.public.sdk import compose_case
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
 from mindie_agent.sim.schema.json_wire import encode_json
 
 options, values = pickle.loads(sys.stdin.buffer.read())
@@ -326,15 +336,32 @@ def test_matrix_transposes_use_explicit_semantics(a_key: str, b_key: str) -> Non
 
 
 def test_replica_replay_accepts_rank_local_buffers_only() -> None:
-    options = {"dp": 4, "tp": 1, "ep": 4, "layers": 1}
-    case = compose_case("qwen3-30b-a3b", "a2", options={"admission_mode": _PROBE, **options, "moe_comm_mode": "alltoall"})
-    step = StepRequest("decode", admission_mode=_PROBE, tokens=8192, context=244, sequences=1, scope="model")
-    spine, _, _, plan = compile_origin_step(case, step)
+    def _compile_a2(moe_comm_mode: str | None = None):
+        opt = (
+            OptimizationSpec(moe_comm_mode=moe_comm_mode, graph_capture="eager")
+            if moe_comm_mode is not None
+            else OptimizationSpec(graph_capture="eager")
+        )
+        spec = SimulationSpec(
+            model="qwen3-30b-a3b",
+            hardware=HardwareTarget(sku="Ascend910B4", num_devices=4),
+            parallel=ParallelSpec(dp=4, tp=1, ep=4),
+            opt=opt,
+            expert=ExpertOverrides(layers=1),
+            admission_tier="structural_probe",
+        )
+        compiled = compile_logical_step(
+            resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=244)),
+        )
+        case_out = compiled.build_result.bridge.case
+        return case_out, CanonicalOriginSpine(case_out), compiled.physical_plan
+
+    case, spine, plan = _compile_a2("alltoall")
     kernels = tuple(op for _, ops in plan.kernels_by_rank for op in ops)
     submitted = spine._submit_independent(plan, kernels, primitive_table=spine.primitive_table)
     replay_dies = dict.fromkeys(range(4), 0)
     assert submitted.replay_dies == replay_dies
-    default_spine, _, _, default_plan = compile_origin_step(compose_case("qwen3-30b-a3b", "a2", options={"admission_mode": _PROBE, **options}), step)
+    _, default_spine, default_plan = _compile_a2()
     assert default_spine._submit_independent(
         default_plan, tuple(op for _, ops in default_plan.kernels_by_rank for op in ops),
         primitive_table=default_spine.primitive_table,

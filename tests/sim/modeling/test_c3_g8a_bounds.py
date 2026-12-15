@@ -18,7 +18,7 @@ from functools import lru_cache
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import compare_modeling, modeling
+from mindie_agent.sim import modeling
 from mindie_agent.sim.hub.evaluator import replay_resident_phases
 from mindie_agent.sim.hub.hardware_env import sku_capacity_contracts
 from mindie_agent.sim.ir import ceiling_ir as cir
@@ -37,39 +37,44 @@ from mindie_agent.sim.primitives.schema import (
     compute_envelope_sha256,
     parse_primitive_table,
 )
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    compile_modeling_step,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
-def _decode_req(dp: int = 1) -> StepRequest:
-    return StepRequest(
-        "decode", tokens=1, sequences=(1,) * dp if dp > 1 else 1, context=16, scope="model", admission_mode=_PROBE,
-    )
+def _decode_req(dp: int = 1) -> DecodeRequest:
+    return DecodeRequest(bs=dp, ctx=16)
 
 
 @lru_cache(maxsize=6)
 def _dense_case(
     quant: str, *, layers: int = 2, tp: int = 1, dp: int = 1, capture: str = "full", hardware: str = "A5",
-) -> Case:
-    opts: dict[str, object] = {
-        "admission_mode": _PROBE, "layers": layers, "tp": tp, "dp": dp, "quant": quant,
-        "runtime_stack": "vllm_ascend", "graph_capture_mode": capture,
-    }
-    if dp > 1:
-        opts["concurrency"] = dp
-    return sdk.compose_case("qwen3-32b", hardware, options=opts)
+) -> SimulationSpec:
+    return build_modeling_spec(
+        "qwen3-32b",
+        hardware,
+        layers=layers,
+        tp=tp,
+        dp=dp,
+        quant=quant,
+        capture=capture,
+        concurrency=dp if dp > 1 else None,
+        admission_mode=_PROBE,
+    )
 
 
 @lru_cache(maxsize=6)
 def _compiled(
     quant: str, *, layers: int = 2, tp: int = 1, dp: int = 1, capture: str = "full", hardware: str = "A5",
 ) -> tuple[LogicalModelGraph, PhysicalKernelPlan, modeling.ModelingExecution]:
-    case = _dense_case(quant, layers=layers, tp=tp, dp=dp, capture=capture, hardware=hardware)
-    _, _, graph, plan = compile_origin_step(case, _decode_req(dp))
+    spec = _dense_case(quant, layers=layers, tp=tp, dp=dp, capture=capture, hardware=hardware)
+    compiled = compile_modeling_step(spec, _decode_req(dp))
+    graph, plan = compiled.logical_graph, compiled.physical_plan
     _, execution = record_plan_execution(plan, "model")
     return graph, plan, execution
 
@@ -145,7 +150,7 @@ def test_fusion_and_topology_workload_changes_cannot_inherit_old_fixed_bound() -
     assert fused_scr.hard_lower_ns.value <= fused_span and fused_scr.fixed_environment_lower_ns.value <= fused_span
     assert not fused_scr.prunable and not fused_scr.conditionally_prunable
 
-    cmp = compare_modeling(
+    cmp = compare_modeling_specs(
         _dense_case("bf16", layers=1, tp=2, capture="none"), _decode_req(),
         alternatives=(("full_graph", _dense_case("bf16", layers=1, tp=2, capture="full")),),
         target_reduction_pct=1, local_fusion=True,
@@ -200,7 +205,7 @@ def test_empirical_rates_and_uncertified_ceilings_never_hard_prune() -> None:
     _, nom_plan, nom_ex = _compiled("bf16", layers=1, tp=1, capture="full")
     cand = DecisionCandidate("ffn", _ffn_keys(nom_ex))
 
-    _, _, _, slow_plan = compile_origin_step(case, _decode_req(), primitive_table=_degraded_table())
+    slow_plan = compile_modeling_step(case, _decode_req(), primitive_table=_degraded_table()).physical_plan
     _, slow_ex = record_plan_execution(slow_plan, "model")
     assert slow_ex.trace.span_ns > 5 * nom_ex.trace.span_ns
     slow_scr, = screen_regions(slow_ex, (cand,), target_ns=nom_ex.trace.span_ns, baseline_plan=slow_plan)

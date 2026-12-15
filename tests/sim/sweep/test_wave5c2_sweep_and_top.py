@@ -12,8 +12,9 @@ import sys
 from dataclasses import replace
 from types import FrameType
 
+from _support.clean_step import compose_clean_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api, runtime_advisor, solve
+from mindie_agent.sim import runtime_advisor, solve
 from mindie_agent.sim.backends.abi_registry import (
     ProbedAbiRegistry,
     default_abi_registry,
@@ -67,7 +68,7 @@ def test_native_readiness_looks_up_live_fourth_arch() -> None:
 
 
 def test_sweep_screen_projects_one_canonical_receipt() -> None:
-    case = api.compose_case("qwen3-8b", "a3", options={"tp": 1, "layers": 1, "admission_mode": _PROBE})
+    case = compose_clean_case("qwen3-8b", "a3", options={"tp": 1, "layers": 1, "admission_mode": _PROBE})
     evaluate_code = CanonicalOriginSpine.evaluate.__code__
     receipts: list[EvaluatedOriginReceipt] = []
 

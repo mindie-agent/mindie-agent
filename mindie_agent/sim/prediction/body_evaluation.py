@@ -26,21 +26,20 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.memo_scope import ScopedMemo, memoized_operation
 from mindie_agent.sim.coverage import _ModelCoverage
 from mindie_agent.sim.ir.total_values import JsonObject, Slot
-from mindie_agent.sim.prediction.body_defaults import BodySelection, LogicalTargetGraphSet
 from mindie_agent.sim.prediction.fusion_regions import node_capture
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case, Software, reject_diagnostic_case
+from mindie_agent.sim.prediction.structure_types import BodySelection, LogicalTargetGraphSet
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import normalize_json_object, project_json
 from mindie_agent.sim.schema.operators import operator_choice
+from mindie_agent.sim.schema.runtime_contracts import Case, reject_diagnostic_case
 from mindie_agent.sim.schema.step import Phase, StepRequest
 
 from .execution import admit_prediction, require_admission_mode
-from .frontend.body_spec import (
+from .graph_analysis import _GraphResult
+from .structure_types import (
     describe_included_components,
     physical_global_ranks,
 )
-from .graph_analysis import _GraphResult
 
 _RMSNORM_OPS_PER_ELEMENT = 5
 _HC_AFFINE_OPS_PER_ELEMENT = 5
@@ -57,12 +56,13 @@ _GRAPH_CACHE_LIMIT = 2
 _BODY_PHASES: tuple[Phase, ...] = ("prefill", "decode", "denoise_step")
 
 if TYPE_CHECKING:
+    if TYPE_CHECKING:
+        from mindie_agent.sim.ir.logical_graph import LogicalOpNode
     from mindie_agent.sim.primitives.schema import PrimitiveTable
 
     from .evaluation import ExecutionProgramSelection, ReportValue
     from .execution.decode_probe import _ProbeValue
-    from .execution.dispatch import _Lower
-    from .frontend.driver import Frontend
+    from .execution.dispatch import _IterationLowerer, _Lower
     from .operator_analysis import LogicalModelGraphSet
     from .program.binding import Recipe
     from .program.primitives import PrimitiveStore
@@ -225,9 +225,13 @@ def body_forward(
     from mindie_agent.sim.prediction.operator_analysis import cohort_sequence_counts
     evaluation = context_for(parsed, None, recipes, primitives, primitive_table=primitive_table)
     if recipes is None:
-        from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+        from mindie_agent.sim.prediction.execution.leaf_replay import LeafReplayPrograms
 
-        recipes = LeafReplayPrograms(evaluation.programs_for(parsed), parsed)
+        class _BodyLeafReplayPrograms(LeafReplayPrograms):
+            def _owns_logical(self, node: LogicalOpNode) -> bool:
+                return super()._owns_logical(node) or node.semantic_kind in {"gated_rmsnorm", "norm_gate"}
+
+        recipes = _BodyLeafReplayPrograms(evaluation.programs_for(parsed), parsed)
     result = graph_costs(parsed, graphs, recipes=recipes, primitives=primitives,
                          external_inputs=ext_in,
                          include_submission=False, isolated=False,
@@ -324,18 +328,13 @@ def _input_record(value: ReportValue, key: str) -> Mapping[str, ReportValue]:
     return value
 
 
-def pd_body_forward(raw: Mapping[str, ReportValue], **options: Unpack[_BodyOptions]) -> _PdBodyReport:
-    common = {k: v for k, v in raw.items() if k not in {"pools", "connector"}}
-    resolved_scope = str(options.get("scope", "body"))
-    declarations = _input_record(raw["pools"], "pools")
-    cases = {
-        name: {**common, **_input_record(declarations[name], name),
-               "model": raw["model"], "workload": raw["workload"]}
-        for name in ("prefill", "decode")
-    }
+def _pd_body_forward_cases(
+    cases: Mapping[str, Case], **options: Unpack[_BodyOptions],
+) -> _PdBodyReport:
+    resolved_scope = str(options["scope"]) if "scope" in options else "body"
     pools = {name: body_forward(declaration, **options) for name, declaration in cases.items()}
     from mindie_agent.sim.coverage import combine_coverage
-    models = [parse_case(declaration).model for declaration in cases.values()]
+    models = [declaration.model for declaration in cases.values()]
     head: _PdBodyHead = {
         "schema": "mindie-sim.body-forward/1", "status": "modeled", "scope": resolved_scope,
         "deployment": "disaggregated",
@@ -352,21 +351,35 @@ def pd_body_forward(raw: Mapping[str, ReportValue], **options: Unpack[_BodyOptio
     }
 
 
+def pd_body_forward(raw: Mapping[str, ReportValue], **options: Unpack[_BodyOptions]) -> _PdBodyReport:
+    resource_fusion = bool(options["resource_fusion"]) if "resource_fusion" in options else True
+    cases = _pd_body_prediction_case(raw, resource_fusion=resource_fusion)
+    return _pd_body_forward_cases(cases, **options)
+
+
 def _pd_body_prediction_case(
     case: Mapping[str, ReportValue], *, resource_fusion: bool,
-) -> Mapping[str, ReportValue]:
-    pools: dict[str, ReportValue] = {}
-    for name, value in _input_record(case["pools"], "pools").items():
-        pool = _input_record(value, name)
-        runtime = _input_record(pool.get("runtime", case.get("runtime", {})), f"{name}.runtime")
-        software = Software.from_mapping(normalize_json_object(project_json(runtime)))
-        updated_sw = replace(
-            software,
-            stack_context=replace(software.stack_context, deployment_role=f"pd_{name}"),
-            execution_overrides=replace(software.execution_overrides, resource_fusion=Slot.of(resource_fusion)),
-        )
-        pools[name] = {**pool, "runtime": updated_sw.to_dict()}
-    return {**case, "pools": pools}
+) -> dict[str, Case]:
+    common = {k: v for k, v in case.items() if k not in {"pools", "connector"}}
+    declarations = _input_record(case["pools"], "pools")
+    cases: dict[str, Case] = {}
+    for name in ("prefill", "decode"):
+        merged = {
+            **common, **_input_record(declarations[name], name),
+            "model": case["model"], "workload": case["workload"],
+        }
+        parsed = parse_case(merged)
+        if not resource_fusion:
+            runtime = parsed.runtime
+            parsed = replace(
+                parsed,
+                runtime=replace(
+                    runtime,
+                    execution_overrides=replace(runtime.execution_overrides, resource_fusion=Slot.of(False)),
+                ),
+            )
+        cases[name] = parsed
+    return cases
 
 
 def _body_prediction_case(case: _CaseInput, *, resource_fusion: bool) -> _CaseInput:
@@ -387,7 +400,7 @@ def _body_prediction_case(case: _CaseInput, *, resource_fusion: bool) -> _CaseIn
 def predict_body(
     case: _CaseInput, *, scope: str, phase: str | None, tokens: int | None,
     context: int | None, sequences: int | None, primitives: PrimitiveStore | None,
-    recipes: _Recipes | None, lower: _Lower | Frontend | None, event_limit: int,
+    recipes: _Recipes | None, lower: _Lower | _IterationLowerer | None, event_limit: int,
     primitive_table: PrimitiveTable | Literal[False] | None, resource_fusion: bool,
     admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _BodyReport | _PdBodyReport:
@@ -402,5 +415,5 @@ def predict_body(
         "admission_mode": admission_mode, "resource_fusion": resource_fusion,
     }
     if isinstance(case, Mapping) and "pools" in case:
-        return pd_body_forward(_pd_body_prediction_case(case, resource_fusion=resource_fusion), **options)
+        return _pd_body_forward_cases(_pd_body_prediction_case(case, resource_fusion=resource_fusion), **options)
     return body_forward(_body_prediction_case(case, resource_fusion=resource_fusion), **options)

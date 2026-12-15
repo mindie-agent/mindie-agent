@@ -1756,7 +1756,14 @@ def test_cli_host_probe_container_lease_and_all_exit_codes(tmp_path: Path, loopb
 
     # Exit code 10 (precondition denied)
     class _StickyClient(HostQueueClient):
-        def status(self, host: Any, *, lease_id: str | None = None, timeout_s: float = 15.0) -> dict[str, Any]:
+        def status(
+            self,
+            host: Any,
+            *,
+            lease_id: str | None = None,
+            active_only: bool = False,
+            timeout_s: float = 15.0,
+        ) -> dict[str, Any]:
             raise PreconditionError("host_state_dir_sticky_protected_regular", "sticky bit detected", "chmod 02770")
 
     rc, out, _ = _run_cli(

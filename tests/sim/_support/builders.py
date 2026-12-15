@@ -21,13 +21,13 @@
 from __future__ import annotations
 
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
 from mindie_agent.sim.schema.hardware import Device, Hardware, Link
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec, RequestSpec, WorkloadSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.physical_mechanisms import default_physical_mechanisms
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 DEFAULT_PEAKS = (("bf16", 1.0e12), ("fp32", 5.0e11), ("fp8_e4m3", 2.0e12))

@@ -35,7 +35,6 @@ from mindie_agent.sim.ir.conservation import (
 )
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalStateEffect, call_exit_id
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import (
@@ -44,6 +43,7 @@ from mindie_agent.sim.schema.model_types import (
     DraftSpec,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec, local_kv_heads
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.structure_native import (
     MQSMLA_COMPRESSED_ROW_BYTES,

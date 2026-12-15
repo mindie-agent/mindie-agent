@@ -32,7 +32,6 @@ from mindie_agent.sim.catalog.cache_sizes import (
 )
 from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code, parse_optional_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.checkpoint import (
     CacheQuantRule,
     CheckpointProvenance,
@@ -47,7 +46,8 @@ from mindie_agent.sim.schema.model_types import (
     cache_region_spec_to_legacy_dict,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.schema.stack_contracts import (
     CacheComponentRole,
     CachePlaneABI,
     CacheStateABI,

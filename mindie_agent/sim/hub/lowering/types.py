@@ -52,8 +52,6 @@ from mindie_agent.sim.ir import op_extended_contracts as _oe
 from mindie_agent.sim.ir import op_semantics as _os
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend import gqa_sparse_attention as _qsa
-from mindie_agent.sim.prediction.frontend import native_index_pool_semantics as _ip
 from mindie_agent.sim.prediction.operators.mla_prolog.leaf import ABI_V3_NZ, ABI_V4_NZ
 from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import SCATTER_CACHE_ABI
 from mindie_agent.sim.prediction.operators.triton import VECTOR_TRITON_KERNELS
@@ -69,8 +67,10 @@ from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.json_wire import literal_names
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.operators import operator_choice
-from mindie_agent.sim.schema.stack import ManifestBinding
+from mindie_agent.sim.schema.stack_contracts import ManifestBinding
 from mindie_agent.sim.schema.workload import RequestView
+
+from . import ssa_ops as _sh
 
 Node: TypeAlias = _lg.LogicalOpNode
 Graph: TypeAlias = _lg.LogicalModelGraph
@@ -229,12 +229,12 @@ TRITON_ROTARY_ABIS: Final[frozenset[str]] = frozenset({
 })
 SITU_MX: Final[str] = "_C_ascend.situ_mx_quant"
 GROUPED_SITU_MX: Final[str] = "_C_ascend.grouped_matmul_situ_quant_weight_nz"
-KEY_POOL_SYMBOL: Final[str] = _ip.KEY_POOL_SYMBOL
-POOL_KEY_INDEXER_SYMBOL: Final[str] = _ip.POOL_KEY_INDEXER_SYMBOL
-PREPARE_NONEMPTY_SYMBOL: Final[str] = _ip.PREPARE_NONEMPTY_SYMBOL
-QSA_MASK_PREP_NATIVE_KIND: Final[str] = _qsa.QSA_FIA_MASK_PREP_NATIVE_KIND
-QSA_MASK_SCATTER_NATIVE_KIND: Final[str] = _qsa.QSA_FIA_MASK_SCATTER_NATIVE_KIND
-QSA_MASK_COPY_NATIVE_KIND: Final[str] = _qsa.QSA_FIA_MASK_COPY_NATIVE_KIND
+KEY_POOL_SYMBOL: Final[str] = _sh.KEY_POOL_SYMBOL
+POOL_KEY_INDEXER_SYMBOL: Final[str] = _sh.POOL_KEY_INDEXER_SYMBOL
+PREPARE_NONEMPTY_SYMBOL: Final[str] = _sh.PREPARE_NONEMPTY_SYMBOL
+QSA_MASK_PREP_NATIVE_KIND: Final[str] = _sh.QSA_FIA_MASK_PREP_NATIVE_KIND
+QSA_MASK_SCATTER_NATIVE_KIND: Final[str] = _sh.QSA_FIA_MASK_SCATTER_NATIVE_KIND
+QSA_MASK_COPY_NATIVE_KIND: Final[str] = _sh.QSA_FIA_MASK_COPY_NATIVE_KIND
 FOLD_INDEXER_CACHE_SYMBOL: Final[str] = "fold_indexer_cache_rows"
 SCATTER_CACHE_NATIVE_KIND: Final[str] = SCATTER_CACHE_ABI
 MLA_PROLOG_NATIVE_KINDS: Final[frozenset[str]] = frozenset({

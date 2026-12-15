@@ -177,13 +177,13 @@ def test_structure_callback_errors(route, site, error_type, tmp_path, monkeypatc
 def test_structure_regeneration_never_implicitly_downgrades_shipping():
     services = _sim_export_services()
     case = services.compose_case(
-        "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
+        "qwen3-32b", hardware="a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
     )
     with pytest.raises(ValueError, match="five_tuple_not_certified:.*exact_cann_patch_required"):
         services.export_structure(case, phase="decode", tokens=1, context=16)
 
     probe_case = services.compose_case(
-        "qwen3-32b", "a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
+        "qwen3-32b", hardware="a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
         admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
     )
     with pytest.raises(ValueError, match="stage_e_certified_request_conflicts_with_probe_case"):
@@ -198,15 +198,14 @@ def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs
         _export_structure,
         apply_structure_ingress,
     )
-    from mindie_agent.sim.public.structure import export_structure
 
     services = _sim_export_services()
     probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = services.compose_case(
-        "deepseek-v3.2", "a3", tp=8, ep=8, prompt_tokens=64, output_tokens=4,
-        layers=4, mtp_proposal_tokens=1, admission_mode=probe,
+        "deepseek-v3.2", hardware="a3", tp=8, ep=8, prompt_tokens=64, output_tokens=4,
+        layers=4, spec_method="mtp", mtp_proposal_tokens=1, admission_mode=probe,
     )
-    exported = export_structure(
+    exported = services.export_structure(
         case, phase="prefill", tokens=4, context=0, sequences=1,
         scope="model", draft_prepare=True, admission_mode=probe,
     )

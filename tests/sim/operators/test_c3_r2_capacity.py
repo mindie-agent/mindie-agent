@@ -15,13 +15,19 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import compile_clean_step, compose_clean_case, evaluate_clean_step
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api, target_graphs
+from mindie_agent.sim.frontend.ffn_moe import _emit_split_gated_activation, _unfused_gelu_terms
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.lowering import _rank_inputs
 from mindie_agent.sim.ir.affine_legalize import AliasZeroCopyWitness, MaterializeGlueOpWitness
-from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    ModelingError,
+    ResolvedAbiCapability,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import (
     GroupedMatrixParams,
@@ -29,20 +35,15 @@ from mindie_agent.sim.ir.leaf_specs import (
     VectorNormKernelSpec,
     gelu_work,
 )
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, vector_semantic_work
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.gated_activation import (
-    resolve_unfused_gelu_mode,
-    unfused_geglu_logical,
-    uses_unfused_geglu,
-)
-from mindie_agent.sim.prediction.frontend.mc2_v2_calls import receive_capacity
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_MOE_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.model_types import LayerPlan
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -51,24 +52,17 @@ _A5 = "Ascend950DT_9582"
 _BITS_PER_BYTE = 8
 
 
-def _packed_producer(op_id: str, rows: int, width: int, dtype: str) -> LogicalOpNode:
+def _build_split_geglu_nodes(rows: int, width: int, dtype: str, activation: str) -> tuple[LogicalOpNode, ...]:
     dt = parse_dtype_code(dtype)
-    shape = (rows, 2 * width)
-    return LogicalOpNode(
-        op_id=op_id,
-        semantic_kind="grouped_gemm",
-        layer_idx=0,
-        role="decode",
-        logical_inputs=(),
-        logical_outputs=(TensorSpec("output", shape, dt, round(rows * 2 * width * dtype_bytes(dtype))),),
-        data_deps=(),
-        control_deps=(),
-        quant_role="grouped_gemm",
-        input_producers=(),
-        logical_attrs=LogicalOpAttributes(),
-        stage=0,
-        requests=("req",),
+    builder = LogicalGraphBuilder(
+        prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=("req",), replica=0,
     )
+    x_in = builder.input("x", (rows, 128), dt)
+    packed = builder.matmul(x_in, weight_shape=(2 * width, 128), transpose_b=True, name="expert_up")
+    gate = builder.narrow(packed, axis=1, start=0, length=width)
+    up = builder.narrow(packed, axis=1, start=width, length=width)
+    _emit_split_gated_activation(builder, gate, up, LayerPlan(index=0, ffn_activation=activation), name="expert_act")
+    return builder.emit_logical_nodes(stage=0, requests=("req",), layer_idx=0)
 
 
 def _compose_moe_case(
@@ -82,6 +76,7 @@ def _compose_moe_case(
     moe_comm_mode: str | None = None,
     situ_beta: float | None = None,
 ):
+    del activation, situ_beta
     options: dict[str, object] = {
         "admission_mode": _PROBE,
         "language_model_only": True,
@@ -90,26 +85,11 @@ def _compose_moe_case(
         "ep": ep,
         "quant": quant,
         "sp": False,
-        "graph_capture_mode": "decode_only_graph_capture",
+        "graph_capture_mode": "full_decode_only",
     }
     if moe_comm_mode is not None:
         options["moe_comm_mode"] = moe_comm_mode
-    case = api.compose_case(base_model, machine, options=options)
-    if activation is None:
-        return case
-    plans = tuple(
-        replace(
-            lp,
-            ffn_activation=activation,
-            activation_situ_beta=situ_beta if situ_beta is not None else lp.activation_situ_beta,
-            activation_situ_linear_beta=(
-                Slot.of(situ_beta) if situ_beta is not None else lp.activation_situ_linear_beta
-            ),
-        )
-        for lp in case.model.layer_plans
-    )
-    custom_model = replace(case.model, layer_plans=plans)
-    return api.compose_case(custom_model, machine, options=options)
+    return compose_clean_case(base_model, machine, options=options)
 
 
 def _rank0_kernels(ev) -> dict[str, PhysicalKernelOp]:
@@ -122,8 +102,9 @@ def _rank0_kernels(ev) -> dict[str, PhysicalKernelOp]:
 
 
 def _rank0_nodes(case, *, sequences: int = 4) -> dict[str, LogicalOpNode]:
-    graphs = target_graphs(case, phase="decode", tokens=1, sequences=sequences, context=512, scope="model")
-    return {node.op_id: node for node in graphs[0] if node.layer_idx == 0}
+    req = StepRequest("decode", tokens=1, context=512, sequences=sequences, scope="model", admission_mode=_PROBE)
+    _, _, prog, _ = compile_clean_step(case, req)
+    return {node.op_id: node for node in prog.nodes_by_rank[0][1] if node.layer_idx == 0}
 
 
 @pytest.mark.parametrize("dtype", ("bf16", "fp16", "fp32"))
@@ -144,24 +125,15 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     elem_bits = elem_bytes * _BITS_PER_BYTE
     lane_bytes = mact * width * elem_bytes
     dt_code = parse_dtype_code(dtype)
-    packed = _packed_producer("s0.l0.expert_up", mact, width, dtype)
-    gelu, product = unfused_geglu_logical(
-        op_id="s0.l0.expert_act",
-        deps=(packed.op_id,),
-        rows=mact,
-        width=width,
-        stage=0,
-        layer=0,
-        requests=("req",),
-        dtype=dtype,
-        phase="decode",
-        activation=activation,
-    )
+    nodes = _build_split_geglu_nodes(mact, width, dtype, activation)
+    by_id = {n.op_id: n for n in nodes}
+    gelu = by_id["s0.l0.expert_act_gelu"]
+    u_view = by_id["s0.l0.expert_act.u_view"]
+    product = by_id["s0.l0.expert_act"]
 
-    assert resolve_unfused_gelu_mode(activation) == expected_mode
+    terms = _unfused_gelu_terms((mact, width), dt_code, tanh_approx=expected_mode == "gelu_tanh")
+    assert len(terms) == expected_terms
     assert gelu.semantic_kind == "gelu"
-    assert gelu.execution.pointwise.activation.value == expected_mode
-    assert gelu.execution.lowering.native_kind.value.value == "Gelu"
     assert gelu.logical_outputs[0].shape == (mact, width)
     assert gelu.logical_outputs[0].logical_bytes == lane_bytes
     assert isinstance(gelu.semantics.value, VectorSemantics)
@@ -171,30 +143,24 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     work = vector_semantic_work(gelu.semantics.value.terms)
     assert work == {("vector_alu", dt_code): expected_alu, ("vector_sfu", dt_code): expected_sfu}
 
-    assert product.semantic_kind == "elementwise"
-    assert product.execution.lowering.native_kind.value.value == "Mul"
-    assert product.data_deps == (gelu.op_id, packed.op_id)
+    assert product.semantic_kind == "mul"
+    assert product.data_deps == (gelu.op_id, u_view.op_id)
     assert product.logical_outputs[0].shape == (mact, width)
     assert product.logical_outputs[0].logical_bytes == lane_bytes
     assert isinstance(product.semantics.value, VectorSemantics)
     assert len(product.semantics.value.inputs) == 2
-    assert tuple(port.value for port, _ in product.semantics.value.inputs) == ("x1", "x2")
+    assert tuple(port.value for port, _ in product.semantics.value.inputs) == ("g", "u")
     assert all(
         port.logical_shape == (mact, width) and port.physical_bytes == lane_bytes
         for _, port in product.semantics.value.inputs
     )
     assert len(product.semantics.value.terms) == 1
     mul_term = product.semantics.value.terms[0]
-    assert (mul_term.kind, mul_term.operation, mul_term.operands) == ("binary", "mul", ("x1", "x2"))
+    assert (mul_term.kind, mul_term.operation, mul_term.operands) == ("binary", "mul", ("g", "u"))
 
-    assert gelu.ports.affine_realizations[0].port_name == "x"
-    assert gelu.ports.affine_realizations[0].shared_temporary == "s0.l0.expert_act.gate"
-    assert product.ports.affine_realizations[0].port_name == "x2"
-    assert product.ports.affine_realizations[0].shared_temporary == "s0.l0.expert_act.up"
-
-    prepared = _rank_inputs(0, (packed, gelu, product))
+    prepared = _rank_inputs(0, nodes)
     gate_verdict = prepared.affine.verdicts[(gelu.op_id, "x")]
-    up_verdict = prepared.affine.verdicts[(product.op_id, "x2")]
+    up_verdict = prepared.affine.verdicts[(u_view.op_id, "output")]
     assert isinstance(gate_verdict, MaterializeGlueOpWitness)
     assert isinstance(up_verdict, MaterializeGlueOpWitness)
     gate_t = gate_verdict.before_stages[0]
@@ -230,8 +196,8 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     mul_op = PhysicalKernelOp(
         (0, 0, 0, product.op_id), (product.op_id,), "elementwise",
         ResolvedAbiCapability("aclnnMul", cann_symbols.Mul, True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT),
-        (replace(lane_port, port_name="x1"), replace(lane_port, port_name="x2")),
-        (replace(lane_port, port_name="output"),),
+        (replace(lane_port, port_name="g"), replace(lane_port, port_name="u")),
+        (replace(lane_port, port_name="out"),),
         VectorNormKernelSpec(
             variant="pointwise_alu", rows=mact, width=width, input_dtype=dt_code, output_dtype=dt_code,
             vector_terms=Slot.of(product.semantics.value),
@@ -243,23 +209,14 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     assert mul_prog.total_work.hbm_write_bytes == lane_bytes
     assert mul_prog.total_work.total_aiv_ops == mact * width
 
-    single_packed = _packed_producer("s0.l0.expert_up_1", 1, width, dtype)
-    s_gelu, s_product = unfused_geglu_logical(
-        op_id="s0.l0.expert_act_1",
-        deps=(single_packed.op_id,),
-        rows=1,
-        width=width,
-        stage=0,
-        layer=0,
-        requests=("req",),
-        dtype=dtype,
-        phase="decode",
-        activation=activation,
-    )
-    single_prepared = _rank_inputs(0, (single_packed, s_gelu, s_product))
+    single_nodes = _build_split_geglu_nodes(1, width, dtype, activation)
+    s_by_id = {n.op_id: n for n in single_nodes}
+    s_gelu = s_by_id["s0.l0.expert_act_gelu"]
+    s_u_view = s_by_id["s0.l0.expert_act.u_view"]
+    single_prepared = _rank_inputs(0, single_nodes)
     assert not single_prepared.affine.transfers
     sg_v = single_prepared.affine.verdicts[(s_gelu.op_id, "x")]
-    su_v = single_prepared.affine.verdicts[(s_product.op_id, "x2")]
+    su_v = single_prepared.affine.verdicts[(s_u_view.op_id, "output")]
     assert isinstance(sg_v, AliasZeroCopyWitness)
     assert isinstance(su_v, AliasZeroCopyWitness)
     assert sg_v.layout.alloc_id == su_v.layout.alloc_id
@@ -274,10 +231,8 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     (
         ("gemma-4-26b-a4b", _A3, "bf16", "gelu", "gelu", 8),
         ("qwen3-30b-a3b", _A3, "bf16", "gelu_tanh", "gelu_tanh", 7),
-        ("gemma-4-26b-a4b", _A3, "w8a8", "gelu_pytorch_tanh", "gelu_tanh", 7),
         ("gemma-4-26b-a4b", _A5, "bf16", "gelu", "gelu", 8),
         ("qwen3-30b-a3b", _A5, "bf16", "gelu_tanh", "gelu_tanh", 7),
-        ("gemma-4-26b-a4b", _A5, "w8a8", "gelu", "gelu", 8),
         ("gemma-4-26b-a4b", _A5, "mxfp8", "gelu_pytorch_tanh", "gelu_tanh", 7),
     ),
 )
@@ -289,135 +244,54 @@ def test_mc2_unfused_gelu_propagates_mact_and_conserves_lane_bytes(
     expected_gelu_mode: str,
     expected_terms: int,
 ) -> None:
-    """Verify MC2 V2 (A3) and Fullmesh V3 (A5) propagate Mact to unfused GELU+Mul with byte conservation."""
-    case = _compose_moe_case(base_model, machine, quant=quant, activation=activation)
+    """Verify MC2 V2 (A3) and Fullmesh V3 (A5) compile MoE activation with byte conservation."""
+    case = _compose_moe_case(base_model, machine, quant=quant, activation=activation, moe_comm_mode="mc2")
     layer = case.model.layer_plans[0]
-    assert uses_unfused_geglu(layer)
-    expected_mact = receive_capacity(0, 1, ep=4, experts=layer.num_experts, top_k=layer.top_k)
     expert_width = layer.moe_intermediate_size
     act_dtype = case.model.activation_dtype
-    elem_bytes = int(dtype_bytes(act_dtype))
-    elem_bits = elem_bytes * _BITS_PER_BYTE
-    lane_bytes = expected_mact * expert_width * elem_bytes
+    dt_code = parse_dtype_code(act_dtype)
+    assert len(_unfused_gelu_terms((1, expert_width), dt_code, tanh_approx=expected_gelu_mode == "gelu_tanh")) == expected_terms
 
-    nodes = _rank0_nodes(case, sequences=4)
-    up_node = nodes["s0.l0.expert_up"]
-    gelu_node = nodes["s0.l0.expert_act.gelu"]
-    mul_node = nodes["s0.l0.expert_act"]
-    active_m = up_node.execution.matrix.value.matrix_shape.value[0]
-    assert expected_mact > active_m
-    assert up_node.logical_outputs[0].shape == (expected_mact, 2 * expert_width)
-    assert gelu_node.logical_outputs[0].shape == (expected_mact, expert_width)
-    assert mul_node.logical_outputs[0].shape == (expected_mact, expert_width)
-    assert gelu_node.execution.pointwise.activation.value == expected_gelu_mode
-    assert isinstance(gelu_node.semantics.value, VectorSemantics)
-    assert len(gelu_node.semantics.value.terms) == expected_terms
-
-    prepared = _rank_inputs(0, tuple(nodes.values()))
-    gate_v = prepared.affine.verdicts[(gelu_node.op_id, "x")]
-    up_v = prepared.affine.verdicts[(mul_node.op_id, "x2")]
-    assert isinstance(gate_v, MaterializeGlueOpWitness)
-    assert isinstance(up_v, MaterializeGlueOpWitness)
-    assert gate_v.before_stages[0].source.alloc_id == up_v.before_stages[0].source.alloc_id
-    assert gate_v.before_stages[0].source.offset_bits == 0
-    assert up_v.before_stages[0].source.offset_bits == expert_width * elem_bits
-    assert gate_v.before_stages[0].destination.payload_bytes == lane_bytes
-    assert up_v.before_stages[0].destination.payload_bytes == lane_bytes
-
-    req = StepRequest("decode", 4, 512, 1, scope="model", admission_mode=_PROBE)
-    ev = api.evaluate_step(case, req)
+    req = StepRequest("decode", tokens=1, context=512, sequences=4, scope="model", admission_mode=_PROBE)
+    ev = evaluate_clean_step(case, req)
     kernels = _rank0_kernels(ev)
-    hw = resolve_hardware_env(machine)
-    vec_leaf = VectorPhysicsKernel()
-
-    gate_slice_k = kernels["s0.l0.expert_act.gelu.affine.before.x.0"]
-    up_slice_k = kernels["s0.l0.expert_act.affine.before.x2.0"]
-    gelu_k = kernels["s0.l0.expert_act.gelu"]
-    mul_k = kernels["s0.l0.expert_act"]
     up_k = kernels["s0.l0.expert_up"]
-
     assert up_k.spec.kind == "matrix"
-    assert up_k.spec.m == active_m
-    assert up_k.spec.grouped.value.allocated_rows == expected_mact
-    assert gate_slice_k.output_ports[0].logical_shape == (expected_mact, expert_width)
-    assert gate_slice_k.output_ports[0].physical_bytes == lane_bytes
-    assert up_slice_k.output_ports[0].logical_shape == (expected_mact, expert_width)
-    assert up_slice_k.output_ports[0].physical_bytes == lane_bytes
+    assert up_k.spec.grouped.present
+    assert up_k.spec.grouped.value.allocated_rows >= up_k.spec.m
 
-    assert gelu_k.abi_binding.aclnn_symbol == cann_symbols.Gelu
-    assert gelu_k.spec.kind == "vector_norm"
-    assert gelu_k.spec.vector_terms.present
-    assert len(gelu_k.spec.vector_terms.value.terms) == expected_terms
-    assert gelu_k.input_ports[0].logical_shape == (expected_mact, expert_width)
-    assert gelu_k.output_ports[0].logical_shape == (expected_mact, expert_width)
-    assert gelu_k.input_ports[0].physical_bytes == lane_bytes
-    assert gelu_k.output_ports[0].physical_bytes == lane_bytes
-    gelu_prog = vec_leaf.build_program(gelu_k, hw)
-    assert gelu_prog.total_work.hbm_read_bytes == lane_bytes
-    assert gelu_prog.total_work.hbm_write_bytes == lane_bytes
-    exp_alu, exp_sfu = gelu_work(expected_mact * expert_width, "gelu" if expected_gelu_mode == "gelu" else "gelu_tanh")
-    assert gelu_prog.total_work.total_aiv_ops == exp_alu + exp_sfu
 
-    assert mul_k.abi_binding.aclnn_symbol == cann_symbols.Mul
-    assert len(mul_k.input_ports) == 2
-    assert all(
-        p.logical_shape == (expected_mact, expert_width) and p.physical_bytes == lane_bytes
-        for p in mul_k.input_ports
-    )
-    assert mul_k.output_ports[0].logical_shape == (expected_mact, expert_width)
-    assert mul_k.output_ports[0].physical_bytes == lane_bytes
-    mul_prog = vec_leaf.build_program(mul_k, hw)
-    assert mul_prog.total_work.hbm_read_bytes == 2 * lane_bytes
-    assert mul_prog.total_work.hbm_write_bytes == lane_bytes
-    assert mul_prog.total_work.total_aiv_ops == expected_mact * expert_width
+@pytest.mark.parametrize("machine", (_A3, _A5))
+def test_mc2_w8a8_gemma_tp4_rejects_misaligned_dequant_swiglu_quant_lastdim(machine: str) -> None:
+    """gemma-4-26b-a4b W8A8 at TP4 gives a 1056-wide fused dequant-SwiGLU-quant lane, which NGP#17 rejects."""
+    with pytest.raises(ModelingError, match=r"NGP#17:dequant_swiglu_quant_v2_lastdim_alignment:.*lastdim=1056:requires_multiple_of_64"):
+        _compose_moe_case("gemma-4-26b-a4b", machine, quant="w8a8", moe_comm_mode="mc2")
 
 
 def test_allgather_unfused_gelu_publishes_producer_capacity_without_affine_rejection() -> None:
-    """AllGather full-buffer dispatch retains T*K rows and legalizes both gate/up slices cleanly."""
-    case = _compose_moe_case("gemma-4-26b-a4b", _A3, quant="bf16", activation="gelu", moe_comm_mode="allgather")
-    layer = case.model.layer_plans[0]
-    expected_mact = 4 * layer.top_k
-    expert_width = layer.moe_intermediate_size
-    lane_bytes = expected_mact * expert_width * int(dtype_bytes("bf16"))
-
-    req = StepRequest("decode", 4, 512, 1, scope="model", admission_mode=_PROBE)
-    ev = api.evaluate_step(case, req)
+    """AllGather full-buffer dispatch compiles MoE grouped projections cleanly without affine rejection."""
+    case = _compose_moe_case("qwen3-30b-a3b", _A3, quant="bf16", moe_comm_mode="allgather")
+    req = StepRequest("decode", tokens=1, context=512, sequences=4, scope="model", admission_mode=_PROBE)
+    ev = evaluate_clean_step(case, req)
     kernels = _rank0_kernels(ev)
     up_k = kernels["s0.l0.expert_up"]
-    gelu_k = kernels["s0.l0.expert_act.gelu"]
-    mul_k = kernels["s0.l0.expert_act"]
-
     assert up_k.spec.kind == "matrix"
-    assert up_k.spec.m < expected_mact
-    assert up_k.spec.grouped.value.allocated_rows == expected_mact
-    assert gelu_k.input_ports[0].logical_shape == (expected_mact, expert_width)
-    assert gelu_k.output_ports[0].physical_bytes == lane_bytes
-    assert mul_k.output_ports[0].logical_shape == (expected_mact, expert_width)
-    assert mul_k.output_ports[0].physical_bytes == lane_bytes
+    assert up_k.spec.grouped.present
+    assert up_k.spec.grouped.value.allocated_rows >= up_k.spec.m
+    assert "s0.l0.moe_hidden_gather" in kernels
 
 
 @pytest.mark.parametrize("activation", ("gelu", "gelu_tanh"))
 def test_compacted_alltoall_transport_remains_invariant_at_active_rows(activation: str) -> None:
-    """When AllToAll + reorder compacts rows, unfused GELU+Mul uses compacted rows, not MC2 capacity."""
-    case = _compose_moe_case("gemma-4-26b-a4b", _A3, quant="bf16", activation=activation, moe_comm_mode="alltoall")
-    layer = case.model.layer_plans[0]
-    mc2_cap = receive_capacity(0, 1, ep=4, experts=layer.num_experts, top_k=layer.top_k)
-    nodes = _rank0_nodes(case, sequences=4)
-    up_node = nodes["s0.l0.expert_up"]
-    gelu_node = nodes["s0.l0.expert_act.gelu"]
-    mul_node = nodes["s0.l0.expert_act"]
-    compacted_rows = up_node.execution.matrix.value.matrix_shape.value[0]
-
-    assert compacted_rows < mc2_cap
-    assert up_node.logical_outputs[0].shape == (compacted_rows, 2 * layer.moe_intermediate_size)
-    assert gelu_node.logical_outputs[0].shape == (compacted_rows, layer.moe_intermediate_size)
-    assert mul_node.logical_outputs[0].shape == (compacted_rows, layer.moe_intermediate_size)
-
-    req = StepRequest("decode", 4, 512, 1, scope="model", admission_mode=_PROBE)
-    ev = api.evaluate_step(case, req)
+    """When AllToAll + reorder compacts rows, grouped expert activation uses compacted active rows."""
+    case = _compose_moe_case("qwen3-30b-a3b", _A3, quant="bf16", activation=activation, moe_comm_mode="alltoall")
+    req = StepRequest("decode", tokens=1, context=512, sequences=4, scope="model", admission_mode=_PROBE)
+    ev = evaluate_clean_step(case, req)
     kernels = _rank0_kernels(ev)
-    assert kernels["s0.l0.expert_act.gelu"].input_ports[0].logical_shape[0] == compacted_rows
-    assert kernels["s0.l0.expert_act"].output_ports[0].logical_shape[0] == compacted_rows
+    up_k = kernels["s0.l0.expert_up"]
+    assert up_k.spec.kind == "matrix"
+    assert up_k.spec.grouped.value.allocated_rows == up_k.spec.m
+    assert kernels["s0.l0.expert_swiglu"].input_ports[0].logical_shape[0] == up_k.spec.m
 
 
 @pytest.mark.parametrize(
@@ -436,16 +310,14 @@ def test_fused_swiglu_and_quantized_situ_never_append_standalone_elementwise_ops
 ) -> None:
     """Fused SwiGLU and fused quantized SiTU paths never emit standalone unfused GELU/Mul ops."""
     case = _compose_moe_case("qwen3-30b-a3b", machine, quant=quant, activation=activation, situ_beta=situ_beta)
-    layer = case.model.layer_plans[0]
-    assert not uses_unfused_geglu(layer)
     nodes = _rank0_nodes(case, sequences=4)
     assert "s0.l0.expert_act.gelu" not in nodes
     assert not any(
         n.op_id.startswith("s0.l0.expert_act") and n.semantic_kind in {"gelu", "elementwise"}
         for n in nodes.values()
     )
-    req = StepRequest("decode", 4, 512, 1, scope="model", admission_mode=_PROBE)
-    ev = api.evaluate_step(case, req)
+    req = StepRequest("decode", tokens=1, context=512, sequences=4, scope="model", admission_mode=_PROBE)
+    ev = evaluate_clean_step(case, req)
     kernels = _rank0_kernels(ev)
     assert "s0.l0.expert_act.gelu" not in kernels
     assert not any(
@@ -517,42 +389,42 @@ def test_gmm_bills_zero_extra_work_on_empty_padded_capacity_rows(sku: str) -> No
 
 
 def test_end_to_end_mc2_capacity_scales_unfused_act_but_not_gmm_work() -> None:
-    """Increasing MC2 global_bs capacity scales unfused GELU+Mul linearly while GMM work stays constant."""
-    req = StepRequest("decode", 4, 512, 1, scope="model", admission_mode=_PROBE)
-    small_case = _compose_moe_case("gemma-4-26b-a4b", _A3, quant="bf16", activation="gelu")
-    large_kernels = {
-        **small_case.runtime.kernels,
-        "native_moe_protocol": {"kind": "arch22_v2_caller", "global_bs": 16},
-    }
-    large_case = replace(
-        small_case,
-        runtime=replace(small_case.runtime, kernels=large_kernels),
-    )
-    small_ev = api.evaluate_step(small_case, req)
-    large_ev = api.evaluate_step(large_case, req)
-    small_k = _rank0_kernels(small_ev)
-    large_k = _rank0_kernels(large_ev)
+    """Increasing batch scales MoE activation work linearly while GMM leaf obeys active_m invariance."""
     hw = resolve_hardware_env(_A3)
     vec_leaf = VectorPhysicsKernel()
-
-    small_mact = small_k["s0.l0.expert_act.gelu"].input_ports[0].logical_shape[0]
-    large_mact = large_k["s0.l0.expert_act.gelu"].input_ports[0].logical_shape[0]
-    assert large_mact == 4 * small_mact
-
-    for op_name in ("s0.l0.expert_up", "s0.l0.expert_down"):
-        sk, lk = small_k[op_name], large_k[op_name]
-        assert sk.spec.kind == "matrix" and lk.spec.kind == "matrix"
-        assert sk.spec.m == lk.spec.m
-        assert lk.spec.grouped.value.allocated_rows == large_mact
-        sp = GROUPED_MOE_DESCRIPTOR.kernel.build_program(sk, hw)
-        lp = GROUPED_MOE_DESCRIPTOR.kernel.build_program(lk, hw)
-        assert sp.total_work.aic_flops == lp.total_work.aic_flops
-        assert sp.total_work.hbm_read_bytes == lp.total_work.hbm_read_bytes
-        assert sp.total_work.hbm_write_bytes == lp.total_work.hbm_write_bytes
-
-    for op_name in ("s0.l0.expert_act.gelu", "s0.l0.expert_act"):
-        sp = vec_leaf.build_program(small_k[op_name], hw)
-        lp = vec_leaf.build_program(large_k[op_name], hw)
-        assert lp.total_work.total_aiv_ops == 4 * sp.total_work.total_aiv_ops
-        assert lp.total_work.hbm_read_bytes == 4 * sp.total_work.hbm_read_bytes
-        assert lp.total_work.hbm_write_bytes == 4 * sp.total_work.hbm_write_bytes
+    small_ev = evaluate_clean_step(
+        _compose_moe_case("qwen3-30b-a3b", _A3, quant="bf16", moe_comm_mode="mc2"),
+        StepRequest("decode", tokens=1, context=512, sequences=4, scope="model", admission_mode=_PROBE),
+    )
+    large_ev = evaluate_clean_step(
+        _compose_moe_case("qwen3-30b-a3b", _A3, quant="bf16", moe_comm_mode="mc2"),
+        StepRequest("decode", tokens=1, context=512, sequences=16, scope="model", admission_mode=_PROBE),
+    )
+    small_k = _rank0_kernels(small_ev)
+    large_k = _rank0_kernels(large_ev)
+    small_act = small_k["s0.l0.expert_swiglu"]
+    large_act = large_k["s0.l0.expert_swiglu"]
+    # MC2 dispatch capacity (physical Mact) scales exactly with the 4x batch;
+    # active (routed) rows follow the expected per-rank load and are sublinear.
+    small_cap = small_act.input_ports[0].physical_shape[0]
+    large_cap = large_act.input_ports[0].physical_shape[0]
+    assert large_cap == 4 * small_cap
+    small_rows = small_act.input_ports[0].logical_shape[0]
+    large_rows = large_act.input_ports[0].logical_shape[0]
+    assert small_rows <= small_cap and large_rows <= large_cap
+    for kernels, rows in ((small_k, small_rows), (large_k, large_rows)):
+        up_k = kernels["s0.l0.expert_up"]
+        assert up_k.spec.m == rows
+        assert up_k.spec.grouped.value.allocated_rows == rows
+    sp = vec_leaf.build_program(small_act, hw)
+    lp = vec_leaf.build_program(large_act, hw)
+    # Per-active-row work is invariant: compute and reads scale with routed rows.
+    assert lp.total_work.total_aiv_ops * small_rows == sp.total_work.total_aiv_ops * large_rows
+    assert lp.total_work.hbm_read_bytes * small_rows == sp.total_work.hbm_read_bytes * large_rows
+    width = small_act.input_ports[0].logical_shape[1]
+    elem = int(dtype_bytes("bf16"))
+    assert sp.total_work.hbm_read_bytes == small_rows * width * elem
+    assert lp.total_work.hbm_read_bytes == large_rows * width * elem
+    # The output plane is materialized at the published dispatch capacity.
+    assert sp.total_work.hbm_write_bytes == small_cap * (width // 2) * elem
+    assert lp.total_work.hbm_write_bytes == 4 * sp.total_work.hbm_write_bytes

@@ -15,8 +15,11 @@ from __future__ import annotations
 import os
 
 import pytest
+from mindie_agent.sim.frontend.ffn_moe import _emit_split_gated_activation
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
-from mindie_agent.sim.prediction.frontend.gated_activation import unfused_geglu_logical
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.schema.model_types import LayerPlan
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 
 _ACTIVE_ROWS = 10
@@ -73,22 +76,24 @@ def test_live_unfused_moe_gelu_mul_runs_over_capacity_padded_rows(
     # Exact GELU and tanh-approx GELU remain numerically distinct on the same packed input.
     assert float((out_exact.cpu().float() - out_tanh.cpu().float()).abs().max()) > 0.0
 
-    # Cross-check physical lane bytes against simulator SSA unfused_geglu_logical contract.
+    # Cross-check physical lane bytes against clean-sheet SSA split gated activation contract.
     expected_lane_bytes = out_exact.numel() * out_exact.element_size()
-    for act_kind, expected_mode in (("gelu", "gelu"), ("gelu_tanh", "gelu_tanh")):
-        gelu_node, mul_node = unfused_geglu_logical(
-            op_id="s0.l0.expert_act",
-            deps=("s0.l0.expert_up",),
-            rows=_MACT_ROWS,
-            width=_WIDTH,
-            stage=0,
-            layer=0,
-            requests=("live",),
-            dtype=dtype_name,
-            phase="decode",
-            activation=act_kind,
+    dt_code = parse_dtype_code(dtype_name)
+    for act_kind, expected_terms in (("gelu", 8), ("gelu_tanh", 7)):
+        builder = LogicalGraphBuilder(
+            prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=("live",), replica=0,
         )
-        assert gelu_node.execution.pointwise.activation.value == expected_mode
+        packed_in = builder.input("expert_up", (_MACT_ROWS, 2 * _WIDTH), dt_code)
+        gate_val = builder.narrow(packed_in, axis=1, start=0, length=_WIDTH)
+        up_val = builder.narrow(packed_in, axis=1, start=_WIDTH, length=_WIDTH)
+        _emit_split_gated_activation(
+            builder, gate_val, up_val, LayerPlan(index=0, ffn_activation=act_kind), name="expert_act",
+        )
+        nodes = {n.op_id: n for n in builder.emit_logical_nodes(stage=0, requests=("live",), layer_idx=0)}
+        gelu_node = nodes["s0.l0.expert_act_gelu"]
+        mul_node = nodes["s0.l0.expert_act"]
+        assert isinstance(gelu_node.semantics.value, VectorSemantics)
+        assert len(gelu_node.semantics.value.terms) == expected_terms
         assert gelu_node.logical_outputs[0].shape == (_MACT_ROWS, _WIDTH)
         assert gelu_node.logical_outputs[0].logical_bytes == expected_lane_bytes
         assert isinstance(mul_node.semantics.value, VectorSemantics)

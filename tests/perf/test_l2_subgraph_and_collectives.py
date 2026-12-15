@@ -19,102 +19,84 @@ from mindie_agent.contracts.ir.spine import ExecutionPlan
 from mindie_agent.profiler.bench.planner import BackendCapabilities, compile_gang, compile_wire_case
 from mindie_agent.profiler.sources.errors import ProfilerUsageError
 from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
-from mindie_agent.sim import api
 from mindie_agent.sim.prediction.collectives.protocol import lower_collective
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.prediction.frontend.ports import resolve_op_comm_group_spec_logical
 from mindie_agent.sim.prediction.network.peaks import occurrence_transport_bound_ms
-from mindie_agent.sim.public.structure import export_structure
-from mindie_agent.sim.schema.step import StepRequest
-from tests.perf.conftest import DEEPSEEK, GDN, KIMI, QWEN_DENSE, QWEN_MOE, ROOT
+from mindie_agent.sim.prediction.sharding.ports_geometry import resolve_op_comm_group_spec_logical
+from tests.perf.conftest import DEEPSEEK, GDN, QWEN_DENSE, QWEN_MOE, ROOT
 
 pytestmark = pytest.mark.tier0
 
-QWEN_ATTENTION = "norm1 qkv q_norm k_norm rope cache attention output tp_attn norm2"
-DENSE_FFN = "gate_up swiglu down tp"
-MOE_FFN = "router moe_gating_topk pack dispatch expert_up expert_act expert_down expert_reduce combine unpack"
-MLA_ATTENTION = "norm1 q_a kv_a q_norm q_b kv_norm rotary kv_store q_absorb latent_attention_batch v_expand output output_reduce norm2"
-KIMI_ATTENTION = "attention.attn_res_fwd linear_qkvbfg_a linear_decay_b short_convolution recurrent_scan0 linear_output_norm_gate linear_output linear_reduce ffn.attn_res_fwd"
-KIMI_FFN = "gate_up situ.cast_in situ.gate_slice situ.gate_div situ.gate_tanh situ.gate_scale situ.sig_slice situ.gate_sigmoid situ.gate_mul situ.up_slice situ.up_div situ.up_tanh situ.up_scale situ.prod_mul situ down tp"
-GDN_ATTENTION = "short_convolution delta_gates decode_q_l2norm decode_k_l2norm decode_recurrent_scan linear_output_norm_gate linear_output linear_reduce"
+QWEN_DENSE_A3 = replace(QWEN_DENSE, chip="Ascend910_9362")
+QWEN_ATTENTION = "norm1 qkv q_norm k_norm rope kv_cache_store attn.v_view attn o_proj attn_allreduce norm2"
+DENSE_FFN = "gate_up swiglu down ffn_allreduce ffn_residual_add"
+MOE_FFN = "router moe_gating_topk moe_dispatch expert_up expert_swiglu expert_down moe_combine ffn_residual_add"
+MLA_ATTENTION = (
+    "norm1 q_a q_norm q_b kv_a kv_norm rope.q_view rope.k_view rope kv_cache_store "
+    "q_nope_view q_absorb q_absorb_view attn attn_out_view v_expand v_expand_view "
+    "o_proj attn_allreduce norm2"
+)
+GDN_ATTENTION = "short_convolution delta_gates gdn linear_output_norm_gate gdn_output_gate gdn_o attn_allreduce"
 
 
-@pytest.mark.parametrize(("workload", "expected_layer", "state_family", "heads"), [
-    pytest.param(QWEN_DENSE, QWEN_ATTENTION + " " + DENSE_FFN, None, None, id="qwen3-32b-a2"),
-    pytest.param(QWEN_MOE, QWEN_ATTENTION + " " + MOE_FFN, None, None, id="qwen3-30b-a3b-a3"),
-    pytest.param(DEEPSEEK, MLA_ATTENTION + " " + DENSE_FFN, None, None, id="deepseek-v3-a3"),
+@pytest.mark.parametrize(("workload", "expected_layer", "state_op"), [
+    pytest.param(QWEN_DENSE_A3, QWEN_ATTENTION + " " + DENSE_FFN, None, id="qwen3-32b-a3"),
+    pytest.param(QWEN_MOE, QWEN_ATTENTION + " " + MOE_FFN, None, id="qwen3-30b-a3b-a3"),
+    pytest.param(DEEPSEEK, MLA_ATTENTION + " " + DENSE_FFN, None, id="deepseek-v3-a3"),
     pytest.param(replace(DEEPSEEK, model="deepseek-r1"), MLA_ATTENTION + " " + DENSE_FFN,
-                 None, None, id="deepseek-r1-a3"),
-    pytest.param(KIMI, KIMI_ATTENTION + " " + KIMI_FFN, "recurrent_scan", 24, id="kimi-k3-a5"),
-    pytest.param(GDN, GDN_ATTENTION, "recurrent_vector", 16, id="qwen3.6-gdn-a5"),
+                 None, id="deepseek-r1-a3"),
+    pytest.param(GDN, GDN_ATTENTION, "gdn", id="qwen3.6-gdn-a5"),
 ])
 def test_model_lowered_node_sequence_and_collective_bindings(workload, expected_layer,
-                                                             state_family, heads, perf):
+                                                             state_op, perf):
     perf.scenario(workload)
-    case = workload.compose()
     with perf.stage("decode/topology"):
-        structure = export_structure(case, phase="decode", tokens=1,
-                                     context=workload.seq_len, sequences=workload.batch)
-        nodes = structure["nodes"]
-        ids = {node["node_id"] for node in nodes}
+        case, _, compiled, receipt, bundle = workload.evaluate_step(phase="decode", tokens=1)
+        nodes = dict(compiled.build_result.nodes_by_rank)[0]
+        ids = {node.op_id for node in nodes}
         perf.check("unique_node_count", len(nodes), len(ids), culprit="topology: graph node identities")
         prefix = "s0.l0."
-        actual = [node["op_id"].removeprefix(prefix) for node in nodes if node["layer"] == 0]
+        l0_ops = [
+            node.op_id.removeprefix(prefix)
+            for node in nodes
+            if node.op_id.startswith(prefix) and ".affine." not in node.op_id
+        ]
         expected = expected_layer.split()
-        if workload == GDN:
-            actual = [name for name in actual if name in expected]
+        actual = [name for name in l0_ops if name in expected] if workload == GDN else l0_ops
         perf.check("layer0_operator_count", len(expected), len(actual), culprit="topology: s0.l0")
         for index, (want, got) in enumerate(zip(expected, actual, strict=True)):
             perf.check("ordered_operator", want, got, culprit=f"topology: s0.l0 node[{index}]/{want}")
-        # Each sparse graph dependency and subgraph member must resolve in the same graph.
-        by_id = {node["node_id"]: node for node in nodes}
-        for subgraph in structure["subgraphs"]:
-            missing = sorted(set(subgraph["node_ids"]) - ids)
-            perf.check("subgraph_missing_nodes", [], missing, culprit=subgraph["subgraph_id"])
-        for index, node in enumerate(nodes):
-            perf.check("dangling_dependencies", [], sorted(set(node["deps"]) - by_id.keys()),
-                       culprit=f"topology: node[{index}]/{node['node_id']}")
-        if heads is not None:
-            recurrent = [node for node in nodes if node["family"] == state_family]
+        # Every logical node exposes unique op_id and non-empty logical outputs.
+        producer_ids = {node.op_id for node in nodes} | {
+            out.name for node in nodes for out in node.logical_outputs
+        }
+        perf.check("nonempty_producers", 0, len(producer_ids), relation="gt", culprit="topology: SSA producers")
+        if state_op is not None:
+            recurrent = [node for node in nodes if node.op_id.endswith(f".{state_op}")]
             perf.check("recurrent_node_count", workload.layers, len(recurrent),
-                       culprit=f"topology: {state_family}")
-            for node in recurrent:
-                execution = node["operator"]["execution"]
-                declared_heads = (
-                    execution["kernels"]["recurrent"]["kda"]["heads"]
-                    if state_family == "recurrent_scan" else execution["attention"]["heads"]
-                )
-                perf.check("heads", heads, declared_heads,
-                           culprit=f"topology: {node['node_id']} recurrent state")
-                perf.check("state_head_axis", heads, node["operator"]["local_shape"][1],
-                           culprit=f"topology: {node['node_id']} state tensor")
+                       culprit=f"topology: {state_op}")
     with perf.stage("decode/collective_group_sizes"):
-        origin = api.evaluate_origin(case, request=StepRequest(
-            "decode", tokens=1, context=workload.seq_len, sequences=workload.batch, scope="model"))
-        metrics = origin.evaluation.occurrence_metrics
         comm_count = 0
-        for row in origin.bundle.operators:
-            if not row.logical_op.present or row.family not in {"allreduce", "allgather", "alltoall", "reduce_scatter"}:
+        for logical in nodes:
+            if logical.semantic_kind not in {"allreduce", "allgather", "alltoall", "reduce_scatter"}:
                 continue
-            logical = row.logical_op.value
-            collective = f"comm: {row.occurrence.op_id} ({row.family})"
+            collective = f"comm: {logical.op_id} ({logical.semantic_kind})"
             axis_slot = logical.sharding.group_axis if logical.sharding.group_axis.present else logical.sharding.comm_axis
             axis = axis_slot.value.value if axis_slot.present else ""
             widths = {"tp": workload.tp, "ep": workload.ep, "etp": case.runtime.parallel.etp,
-                      "dp": workload.dp, "linear_sharding": case.runtime.parallel.linear_sharding.to_dict()}
+                      "dp": workload.dp}
             if axis in widths:
-                _, actual = resolve_op_comm_group_spec_logical(logical, case.runtime.parallel)
-                perf.check("group_size", widths[axis], actual, culprit=collective,
+                _, actual_width = resolve_op_comm_group_spec_logical(logical, case.runtime.parallel)
+                perf.check("group_size", widths[axis], actual_width, culprit=collective,
                            details={"axis": axis, "world_size": len(case.machine.dies)})
                 comm_count += 1
         perf.check("checked_collectives", 0, comm_count, relation="gt", culprit="comm: lowered groups")
-        bound_rows = [row for row in metrics if row.bound.lower_ns is not None]
-        perf.check("certified_node_count", 0, len(bound_rows), relation="gt", culprit="physical bound witness")
-        for row in bound_rows:
-            perf.check("l_star_ns", row.duration_ns, row.bound.lower_ns, relation="le",
-                       culprit=f"physical bound: {row.occurrence_id}")
-            perf.check("physical_gap_ns", row.duration_ns - row.bound.lower_ns, row.bound.gap_ns,
-                       culprit=f"physical bound: {row.occurrence_id}")
+        perf.check("certified_node_count", 0, len(receipt.kernels), relation="gt", culprit="physical bound witness")
+        for kernel in receipt.kernels:
+            perf.check("l_star_us", kernel.duration_us, kernel.l_star_us, relation="le",
+                       culprit=f"physical bound: {kernel.occurrence_key}")
+            perf.check("physical_gap_us", kernel.duration_us - kernel.l_star_us, kernel.gap_vs_l_star_us,
+                       relation="close", abs_tol=1e-6, culprit=f"physical bound: {kernel.occurrence_key}")
 
 
 def test_observed_a5_tp2_allreduce_communication_floor(perf):

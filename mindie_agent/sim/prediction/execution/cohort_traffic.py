@@ -30,13 +30,10 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTraffic, PeerTrafficRow
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.plans import bind_peer_traffic, collective_group_axis
-from mindie_agent.sim.prediction.frontend.features import FeatureConfig
-from mindie_agent.sim.prediction.runtime.contracts import JsonField
 from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.prediction.topology import Topology
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import project_json
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import RequestView
 
 _CROSS_REPLICA_AXES = frozenset({"ep", "dp", "cp", "dcp", "dcp_dp", "dcp_a2a", "local_tp"})
@@ -69,7 +66,7 @@ def collective_participant_replicas_logical(
     cache: dict[tuple[int, int, OpShardingContract], tuple[int, ...]] | None = None,
 ) -> tuple[int, ...]:
     """Resolve DP owners of an actual SSA communication occurrence's ordered ranks."""
-    from ..frontend.ports import resolve_transport_rank_groups_logical
+    from ..sharding.ports_projection import resolve_transport_rank_groups_logical
 
     sharding, transport = node.sharding, node.execution.transport
     axis = collective_group_axis(sharding, "")
@@ -243,21 +240,12 @@ def synchronize_moe_allgather_cohort(
                 cohort_bucket = max(cohort_bucket, int(b_sel or active_rows[r]))
     non_sp_allgather = requires_nonzero_local = False
     if len(participants) > 1 and case.model.num_experts > 0 and case.runtime.parallel.ep > 1 and any(active_rows.values()):
-        from mindie_agent.sim.prediction.feedforward import select_moe_comm
-        from mindie_agent.sim.prediction.frontend.moe_communication import MoeSelectionFeatures
-        mf = FeatureConfig.from_runtime(case.runtime, case.model, machine=case.machine)
-        sel_feat = MoeSelectionFeatures(
-            tuple(JsonField.snapshot(n, project_json(v)) for n, v in mf.declarations),
-            mf.graph_buckets, mf.tp, case.runtime.resolved_moe_comm)
-        sel = select_moe_comm(
-            case.runtime, sel_feat, tokens=max(active_rows.values(), default=0),
-            top_k=case.model.top_k, experts=case.model.num_experts, ep=case.runtime.parallel.ep)
-        sel_kind = sel["kind"] if sel is not None else ""
+        mode = case.runtime.sharding_overrides.moe_comm_mode.strip().lower()
         if "sequence_parallel" not in case.runtime.kernels:
-            non_sp_allgather = case.runtime.sharding_overrides.moe_comm_mode.strip().lower() == "allgather"
-        requires_nonzero_local = bool(
-            (sel is not None and sel_kind == "arch22_v2_caller" and not sel.get("global_bs"))
-            or (isinstance(sel, Mapping) and sel.get("requires_nonzero_local_tokens")))
+            non_sp_allgather = mode == "allgather"
+        resolved_comm = case.runtime.resolved_moe_comm
+        mc2_active = resolved_comm.present and resolved_comm.value.enable_fused_mc2 > 0
+        requires_nonzero_local = bool(mc2_active or mode in {"mc2", "dispatch_combine", "alltoall", "alltoallv"})
     max_dp_rows = max(cohort_bucket, max(active_rows.values(), default=0)) if pad_idle else max(active_rows.values(), default=0)
     eager_dp_dummy = (not pad_idle and not non_sp_allgather and phase == "decode"
                       and any(active_rows.values()) and bool(case.runtime.parallel.ep_spans_dp) and requires_nonzero_local)

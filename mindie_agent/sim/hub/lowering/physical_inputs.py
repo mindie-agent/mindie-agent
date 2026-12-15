@@ -47,18 +47,17 @@ from mindie_agent.sim.ir import op_domain_contracts as _od
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT as _ES
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend import quant_indexer_builders as _qib
-from mindie_agent.sim.prediction.frontend import shared_expert_builders as _seb
 from mindie_agent.sim.prediction.operators.mc2.row_layout import mega_layout as _ml
 from mindie_agent.sim.prediction.values.typed import LoweringValue
 from mindie_agent.sim.schema.abi import AbiQueryKey
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError as _ME
 from mindie_agent.sim.schema.common import dtype_bytes as _db
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format as _cf
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import DraftSpec
+from mindie_agent.sim.schema.runtime_contracts import Case
 
+from . import ssa_ops as _sh
 from . import types as _t
 from .semantics import semantic_kind as _sk
 from .types import RANK_2 as _R2
@@ -92,8 +91,8 @@ def _ge_in(_n: Node, ins: Values) -> Values:
 
 
 _BIN: Final[Mapping[str, Callable[[Node, Values], Values]]] = MappingProxyType({
-    "shared_dequant": _seb.shared_swiglu_inputs_logical,
-    "shared_accumulator": _seb.shared_gate_inputs_logical,
+    "shared_dequant": _sh.shared_swiglu_inputs_logical,
+    "shared_accumulator": _sh.shared_gate_inputs_logical,
     "grouped_epilogue": _ge_in,
 })
 
@@ -254,13 +253,13 @@ def physical_inputs(
     if _t.native_kind(node) == _cs.KvRmsNormRopeCacheV2:
         return _kvr(node, inputs, by_id, rank)
     # The INT8 QLI operand tuple is identical across Cube and vector reductions.
-    if (ix := _t.kernels(node).sparse_indexer).present and tuple(vw.port.value for vw in node.ports.source_views) == _qib.INT8_QLI_OPERANDS:
-        return _qib.bind_indexer_v2_operands_logical(node, inputs, prepared.values, rank)
+    if (ix := _t.kernels(node).sparse_indexer).present and frozenset(vw.port.value for vw in node.ports.source_views) == _sh.INT8_QLI_OPERANDS:
+        return _sh.bind_indexer_v2_operands_logical(node, inputs, prepared.values, rank)
     if (_t.is_hc_native_op(node) or (node.semantic_kind in {"silu", "activation"} and len(inputs) == 1)) and (
         (rb := _hc_in(node, inputs, by_id, rank=rank)) is not inputs or _t.is_hc_native_op(node)
     ):
         return rb
-    if (bfn := _BIN.get(_seb.swiglu_boundary_logical(node).text_or(""))) is not None:
+    if (bfn := _BIN.get(_sh.swiglu_boundary_logical(node).text_or(""))) is not None:
         return bfn(node, inputs)
     if node.role == "decode" and _sk(node) in {"attention", "gqa"}:
         inputs = tuple(
@@ -270,7 +269,7 @@ def physical_inputs(
         )
     elif node.semantic_kind in _t.INDEXER_FAMILIES:
         inputs = tuple(
-            _qib.bind_indexer_cache_logical(v, s, ix, rank=rank, draft=node.role == "draft")
+            _sh.bind_indexer_cache_logical(v, s, ix, rank=rank, draft=node.role == "draft")
             if (s := by_id.get(v["producer"])) is not None else v for v in inputs
         )
     sh, dt = _t.node_shape(node), _ndt(node)
@@ -303,9 +302,12 @@ def local_producer(port: _ll.TensorPortContract, node: Node, rank: int, by_id: N
     pa = next((d for d in ps if d != "analysis_input" and any(v["output"] == port.producer_port_name for v in prepared.values[d])), ps[0])
     if pa == "analysis_input":
         return replace(port, producer_op_id="")
+    # An elided view of a multi-output producer reads its declared source port, not the primary output.
+    outs = {str(v["output"]) for v in prepared.values[pa]}
+    declared = next((str(o) for _, p, o in by_id[pid].input_producers if p == pa and str(o) in outs), "")
     rs = next(
         (str(v["output"]) for v in prepared.values[pa] if v["output"] == port.producer_port_name),
-        str(prepared.values[pa][0]["output"]) if prepared.values[pa] else port.producer_port_name,
+        declared or (str(prepared.values[pa][0]["output"]) if prepared.values[pa] else port.producer_port_name),
     )
     return local_producer(replace(port, producer_op_id=pa, producer_port_name=rs), node, rank, by_id, prepared)
 
@@ -371,7 +373,10 @@ def bind_matrix_scale_ports(node: Node, spec: _ls.LeafKernelSpec, ports: _t.Port
         )
     if dt not in _FDT:
         return ports
-    grp = blk[-1] if spec.dtype_b == "int4" and ubk else (spec.mx_quant.value.weight_scale_group_size if spec.mx_quant.present else 0)
+    grp = (
+        blk[-1] if spec.dtype_b in {"int4", "fp8_e4m3", "fp8_e5m2"} and ubk
+        else (spec.mx_quant.value.weight_scale_group_size if spec.mx_quant.present else 0)
+    )
     bc, sl = node.execution.lowering.matrix_groups.value_or(1), _I8S if node.quant.int8_weight_metadata.text_or("") == "scale_offset" else 1
     pk, cd = ("scale_offset" if sl > 1 and not grp else ""), (ceil(spec.k / grp) if grp else sl)
     return tuple(

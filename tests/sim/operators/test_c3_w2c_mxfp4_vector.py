@@ -16,6 +16,8 @@ from math import ceil
 from typing import Literal
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub.evaluator import _typed_engine
@@ -31,8 +33,6 @@ from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR, _mx_grid
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import align_up
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -271,13 +271,13 @@ def test_compiled_qwen_w4a4_mxfp4_uses_arch35_tail_axis_physics() -> None:
         "concurrency": 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 0,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    step = StepRequest("decode", 1, 4096, (1, 1), scope="body", admission_mode=_PROBE)
+    step = StepRequest("decode", 1, 4096, 1, scope="body", admission_mode=_PROBE)
     _, env, _, plan = compile_origin_step(case, step)
     hw = env.hardware
     arch = hw.microarch.value
     ops = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
-    for name, width, expected_active in (("linear_qkvz", 2048, 8), ("linear_output", 4096, 16)):
-        op = ops[f"s0.l0.{name}.quantize"]
+    for name, width, expected_active in (("gdn_qkvz_quant", 2048, 8), ("gdn_o_quant", 4096, 16)):
+        op = ops[f"s0.l0.{name}"]
         assert isinstance(op.spec, VectorNormKernelSpec)
         assert op.abi_binding.aclnn_symbol == symbols.DynamicMxQuant
         assert op.spec.output_dtype == DTypeCode.FP4_E2M1

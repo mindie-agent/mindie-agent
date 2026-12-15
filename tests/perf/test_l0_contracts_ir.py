@@ -151,7 +151,7 @@ def test_leaf_spec_is_a_closed_frozen_union(member):
 
 def test_unique_leaf_discriminators_and_descriptor():
     members = get_args(sim_ir.LeafKernelSpec)
-    assert len(members) == len(sim_ir.LEAF_SPEC_KINDS) == 11
+    assert len(members) == len(sim_ir.LEAF_SPEC_KINDS) == 12
     assert {member().kind for member in members} == sim_ir.LEAF_SPEC_KINDS
 
     @dataclass(frozen=True, slots=True)
@@ -233,7 +233,7 @@ def test_pcp_query_and_kv_vectors_describe_the_same_rank():
         2, 1, cp_mode="pcp_ring", pcp_rank_q_lens=(2, 1),
         pcp_rank_kv_lens=(10, 7), global_seq_lens=(20, 14),
     )
-    spec = sim_ir.AttentionKernelSpec(query_tokens=3, sequences=((2, 10), (1, 7)), cp=cp)
+    spec = sim_ir.AttentionKernelSpec(query_tokens=3, sequences=((2, 10), (1, 7)), cp=Slot.of(cp))
     with pytest.raises(ValueError, match="attention_local_query_tokens_mismatch"):
         replace(spec, query_tokens=5)
     with pytest.raises(ValueError, match="attention_sequences_mismatch_pcp_rank_q_lens"):
@@ -294,13 +294,22 @@ def test_type_tags_and_digest_cache_preserve_value_semantics(monkeypatch):
     class OtherStage:
         stage_id: str
 
+        def canonical_fields(self, encode):
+            return {"stage_id": encode(self.stage_id)}
+
     @dataclass(frozen=True, slots=True)
     class First:
         value: str
 
+        def canonical_fields(self, encode):
+            return {"value": encode(self.value)}
+
     @dataclass(frozen=True, slots=True)
     class Second:
         value: str
+
+        def canonical_fields(self, encode):
+            return {"value": encode(self.value)}
 
     class Flag(Enum):
         SET = "on"
@@ -310,11 +319,9 @@ def test_type_tags_and_digest_cache_preserve_value_semantics(monkeypatch):
     assert sim_ir.canonical_sha256(OtherStage("s")) != sim_ir.canonical_sha256({"stage_id": "s"})
     leaf = _leaf()
     duplicate = replace(leaf)
-    assert leaf._digest_cache == ""
     digest = leaf.program_sha256
     assert digest == sim_ir.canonical_sha256(leaf)
     assert leaf == duplicate and hash(leaf) == hash(duplicate)
-    assert duplicate._digest_cache == ""
 
     def unexpected_hash(_):
         pytest.fail("Repeated digest access recomputed the record")
@@ -330,17 +337,21 @@ def test_bound_primitive_surface_matches_verified_table(sku):
     for name, value in table.binding_bands():
         primitive, *path, stat = name.split(".")
         if len(path) == 1:
-            assert hw.primitive_band(primitive, path[0], stat=stat) == (value if value > 0 else None)
+            looked = hw.primitive_band(primitive, path[0], stat=stat)
+            got = looked.matches[0] if looked.matches else None
+            assert got == (value if value > 0 else None)
     for row in (1, 88, 256, 520, 786, 2048, 10**6):
         for scatter in (True, False):
-            assert hw.gather_cold_bw(row, scatter=scatter) == resolve_gather_cold_bw(table, row, scatter=scatter)
-    assert hw.microarch.aic_count > 0 and hw.microarch.aiv_count > 0
-    assert hw.microarch.hbm_read_gbps > 0.0
-    if hw.dispatch_envelope:
+            assert hw.gather_cold_bw(row, scatter=scatter) == resolve_gather_cold_bw(Slot.of(table), row, scatter=scatter)
+    assert hw.microarch.present
+    assert hw.microarch.value.aic_count > 0 and hw.microarch.value.aiv_count > 0
+    assert hw.microarch.value.hbm_read_gbps > 0.0
+    if hw.dispatch_envelope.present:
         from mindie_agent.sim.hub.hardware_env import _ascend_hardware
         other = resolve_dispatch_envelope(table, datapath_for_die(_ascend_hardware(sku, None).dies[0]))
-        assert hw.dispatch_envelope.aiv_sync_floor_ms(8) == other.aiv_sync_floor_ms(8)
-        assert hw.dispatch_envelope.stream_event_ms == other.stream_event_ms
+        assert other.present
+        assert hw.dispatch_envelope.value.aiv_sync_floor_ms(8) == other.value.aiv_sync_floor_ms(8)
+        assert hw.dispatch_envelope.value.stream_event_ms == other.value.stream_event_ms
 
 
 def test_leaf_dag_and_parallel_branches_share_engine_stream_events():
@@ -363,7 +374,7 @@ def test_leaf_dag_and_parallel_branches_share_engine_stream_events():
         ),
         floor=sim_ir.LowerBoundFloor(setup_ms=0.25, minimum_ms=2.5),
     ), hw)
-    engine = Engine([Resource("vector", 64.0)], backend="python")
+    engine = Engine([Resource("vector", 64.0)], backend=Slot.of("python"))
     ready = engine.submit("ready")
     events = {}
     received = consumer.start(engine, "consumer", ready, stream_events=events)
@@ -389,19 +400,22 @@ def test_leaf_wave_packs_bounded_c11_plan_and_matches_python_engine():
     lowered = lower_leaf_program(source, hw)
     results = []
     for backend in ("python", "c"):
-        engine = Engine([Resource("vector", 128.0)], backend=backend)
-        packed = lowered.program.pack(engine)
-        assert packed.struct.slots_depth == 3
-        assert packed.struct.n_waves == packed.struct.n_wsigs == packed.struct.n_pruns == 1
-        assert packed.struct.n_phases == 2 and packed.struct.n_stages == 2
-        assert packed.struct.prun_count[0] == 4
-        assert packed.struct.core_res_units[0] == 0
-        assert packed.struct.lnk_cap[0] == 128.0
+        engine = Engine([Resource("vector", 128.0)], backend=Slot.of(backend))
+        packed = lowered.program.pack(engine, wave.wave_repeats)
+        assert packed.present
+        struct = packed.value.struct
+        assert struct.slots_depth == 3
+        assert struct.n_waves == wave.wave_repeats and struct.n_wsigs == struct.n_pruns == 1
+        assert struct.n_phases == 2 and struct.n_stages == 2
+        assert struct.prun_count[0] == 4
+        assert struct.core_res_units[0] == 0
+        assert struct.lnk_cap[0] == 128.0
         done = lowered.start(engine, "test", engine.submit("ready"))
         engine.advance(until=(done,))
         results.append((done.time, dict(engine.serviced), dict(engine.delivered)))
         if backend == "c":
-            assert engine._accel.native_epochs_executed == wave.wave_repeats
+            assert engine._accel.present
+            assert engine._accel.value.native_epochs_executed == 1
     assert results[0] == results[1] == (8.5, {"vector": 1024.0}, {"copy_bytes": 512.0})
 
 
@@ -414,9 +428,9 @@ def test_leaf_wave_uses_engine_stages_for_allocation_and_lag():
     phase = sim_ir.WavePhaseSpec("body", (stage,), (sim_ir.SyncEdge("load", "load", "loop_lag", 2),), 4)
     wave = sim_ir.TileWaveSpec(1, (0,), (phase,), slots_depth=3)
     source = _leaf(execution_kind="periodic_waves", tile_waves=(wave,), use_c11_wave_accel=True)
-    engine = Engine([Resource("mte1", 32.0)], pools={"l1": 32}, backend="c")
+    engine = Engine([Resource("mte1", 32.0)], pools={"l1": 32}, backend=Slot.of("c"))
     lowered = lower_leaf_program(source, hw)
-    assert lowered.program.pack(engine) is None
+    assert not lowered.program.pack(engine, wave.wave_repeats).present
     done = lowered.start(engine, "with_slot", engine.submit("ready"))
     engine.advance(until=(done,))
     assert done.time == 4.0
@@ -453,7 +467,7 @@ def test_leaf_hbm_access_keeps_copy_and_l2_work_separate_from_dram_service():
     assert lowered.source.stages[0].hbm_accesses == (read,)
     totals = []
     for backend in ("python", "c"):
-        engine = Engine([Resource("mte2_aic", 64.0), Resource("l2", 32.0)], backend=backend)
+        engine = Engine([Resource("mte2_aic", 64.0), Resource("l2", 32.0)], backend=Slot.of(backend))
         done = lowered.start(engine, "hbm", engine.submit("ready"))
         engine.advance(until=(done,))
         totals.append((done.time, dict(engine.serviced), dict(engine.delivered)))

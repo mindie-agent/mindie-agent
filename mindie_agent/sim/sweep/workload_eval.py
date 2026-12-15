@@ -23,7 +23,7 @@ from mindie_agent.sim.ir.origin_receipt import CohortIterationPlan, IterationEve
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.workload_distribution import PrefixLineage, WorkloadDistributionSpec
 from mindie_agent.sim.prediction.engine import Engine, Event
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 from mindie_agent.sim.workload.prefix_cache import PrefixCacheModel
 from mindie_agent.sim.workload.sampler import (

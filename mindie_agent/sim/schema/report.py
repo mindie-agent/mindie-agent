@@ -82,7 +82,7 @@ from mindie_agent.sim.schema.operators import (
     KernelBinding,
     TensorPrecisionABI,
 )
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.scenario_contracts import (
     CoDesignOpportunity,
     DualTrackBoundSummary,
     MacroWallTrigger,

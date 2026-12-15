@@ -68,6 +68,7 @@ from mindie_agent.sim.schema.abi import (
     ProbedAbiEntry,
     SocArch,
     TupleCoreType,
+    decode_abi_wire,
     validate_soc_arch,
 )
 from mindie_agent.sim.schema.common import ModelingError
@@ -79,7 +80,11 @@ from mindie_agent.sim.schema.json_wire import (
     wire_integer,
     wire_mapping,
 )
-from mindie_agent.sim.schema.stack import STACK_HOOKS, ManifestBinding, StackTrack, StackTrackSpec
+from mindie_agent.sim.schema.stack_contracts import (
+    ManifestBinding,
+    StackTrack,
+    StackTrackSpec,
+)
 
 _MAX_ABI_DOC_BYTES = 8 * 1024 * 1024
 _DEFAULT_MANIFEST_FILENAME = "abi_schema_manifest.json"
@@ -421,7 +426,7 @@ def _parse_launch_ports(raw: JsonValue, code: str) -> Slot[DeclaredLaunchPortCon
 
 
 def _parse_entry(raw: Mapping[str, JsonValue], *, versioned: bool) -> ProbedAbiEntry:
-    raw = STACK_HOOKS.get().normalize_abi_wire(raw)
+    raw = decode_abi_wire(raw)
     minimum, maximum, stamps, provider = _parse_version_window(raw) if versioned else (EMPTY_SLOT, EMPTY_SLOT, (), EMPTY_SLOT)
     return ProbedAbiEntry.create(
         entry_id=str(raw["entry_id"]),

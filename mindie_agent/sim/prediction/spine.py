@@ -38,14 +38,6 @@ from mindie_agent.sim.prediction.fusion_regions import (
     node_primary_dtype,
     node_primary_shape,
 )
-from mindie_agent.sim.schema.case import (
-    Case,
-    RecipeBindingOriginEntry,
-    RuntimeExecutionOverrides,
-    ShippingCollectivePolicy,
-    Software,
-    StackExtraOptions,
-)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 from mindie_agent.sim.schema.json_wire import JsonObject as WireJsonObject
@@ -58,11 +50,20 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.parallel import ReshardAction
-from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, ScenarioContract
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.runtime_contracts import (
+    Case,
+    RecipeBindingOriginEntry,
+    RuntimeExecutionOverrides,
+    ShippingCollectivePolicy,
+    Software,
+    StackExtraOptions,
+)
+from mindie_agent.sim.schema.scenario_contracts import DualTrackBoundSummary, ScenarioContract
+from mindie_agent.sim.schema.stack_contracts import (
     RecipeLoweringBinding,
     RuntimeQuantPlan,
     StackLoweringPlan,
+    StackPairs,
     compile_selector_lowering_policy,
 )
 from mindie_agent.sim.schema.step import (
@@ -84,18 +85,18 @@ from mindie_agent.sim.schema.step import (
 )
 from mindie_agent.sim.schema.subgraphs import SemanticRegion
 
-from .body_defaults import LogicalTargetGraphSet, consume_target_declaration
 from .evaluation import Report, ReportValue
 from .ownership import _bounded_lru_cache
 from .rewrite import RewritePipeline, RewrittenStep
 from .streams import StreamPlan
 from .structure_physical import _node_program_label
+from .structure_types import LogicalTargetGraphSet, consume_target_declaration
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.step import StepRequest
 
-    from .frontend.ports import _TransportRecord, _TransportValue
     from .operator_analysis import LogicalModelGraphSet
+    from .results import _TransportRecord, _TransportValue
 
 _ORIGIN_KINDS: tuple[OriginKind, ...] = ("caller", "stack_profile", "body_default")
 _CAPTURE_MODES: tuple[CapturedExecutionMode, ...] = (
@@ -191,11 +192,11 @@ def _extract_prepared_semantic_regions(
     rewritten: RewrittenStep, *, effective_case: Case, runtime_quant_plan: RuntimeQuantPlan | None, stack_id: str,
 ) -> tuple[SemanticRegion, ...]:
     """Attach each prepared semantic boundary to its executable owner."""
-    from .frontend.iteration import _resolve_semantic_context
-    from .frontend.ports import (
+    from .semantic_regions import (
         build_semantic_regions_logical,
         reattach_semantic_regions_logical,
     )
+    from .structure_types import _resolve_semantic_context
     from .topology import Topology
 
     parallel = effective_case.runtime.parallel
@@ -354,12 +355,26 @@ class _RuntimeUpdate(Protocol):
     ) -> Software: ...
 
 
+def _shipping_collective_policy(
+    entries: StackPairs,
+) -> ShippingCollectivePolicy:
+    fields_map = {k: str(v) for k, v in entries if isinstance(v, str)}
+    return ShippingCollectivePolicy(
+        allreduce_algo=fields_map.get("allreduce_algo") or "",
+        allgather_algo=fields_map.get("allgather_algo") or "",
+        reduce_scatter_algo=fields_map.get("reduce_scatter_algo") or "",
+        alltoall_algo=fields_map.get("alltoall_algo") or "",
+        alltoallv_algo=fields_map.get("alltoallv_algo") or "",
+        transport=fields_map.get("transport") or "",
+    )
+
+
 def _build_injected_base(
     case: Case, request: LoweringRequest, *, scenario_contract: ScenarioContract,
     runtime_quant_plan: RuntimeQuantPlan, stack_lowering_plan: StackLoweringPlan,
 ) -> ResolvedBase:
     """[Cohesive-Pipeline] Assemble the injected baseline spine workload and operator binding map."""
-    from mindie_agent.sim.prediction.frontend.software_bindings import (
+    from mindie_agent.sim.prediction.binding_provenance import (
         binding_option_keys,
         declared_selectors,
     )
@@ -398,7 +413,7 @@ def _build_injected_base(
         for binding in stack_lowering_plan.recipe_bindings:
             opts_dict = dict(binding.options) if binding.options else {}
             if binding.collective_policy and not ship_coll.present:
-                ship_coll = Slot.of(ShippingCollectivePolicy.from_mapping({k: project_json(v) for k, v in binding.collective_policy}))
+                ship_coll = Slot.of(_shipping_collective_policy(binding.collective_policy))
             selectors = declared_selectors(binding.recipe_id)
             if not selectors:
                 if binding.recipe_id == "ascend_mlapo_decode":
@@ -418,7 +433,7 @@ def _build_injected_base(
             lowerings.setdefault(canon_selector, compile_policy(entries))
 
     if stack_lowering_plan.collective_policy and not ship_coll.present:
-        ship_coll = Slot.of(ShippingCollectivePolicy.from_mapping({k: project_json(v) for k, v in stack_lowering_plan.collective_policy}))
+        ship_coll = Slot.of(_shipping_collective_policy(stack_lowering_plan.collective_policy))
 
     analytical_impls = list(exec_ov.analytical_implementations)
     if ("kda" not in set(selector_remap.values()) and _lowering_origin(exec_ov, "kda") != "caller"
@@ -692,12 +707,14 @@ def _resolve_step_transport_obligations_logical(
         EVALUATED_TRANSPORT_RECEIPT_SCHEMA,
         publish_evaluated_transport_receipt,
     )
-    from .collectives.topology import Topology
-    from .frontend.ports import (
-        _transport_record,
+    from .collectives.directed_obligations import (
         project_directed_transport_obligations_logical,
-        project_rank_reshard_actions_logical,
     )
+    from .collectives.directed_obligations import (
+        transport_record as _transport_record,
+    )
+    from .collectives.topology import Topology
+    from .sharding.ports_projection import project_rank_reshard_actions_logical
 
     par, dies = case.runtime.parallel, case.machine.dies
     p_width = par.tp * par.pcp

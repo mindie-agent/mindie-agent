@@ -59,7 +59,6 @@ from mindie_agent.sim.ir.total_values import (
 from mindie_agent.sim.ir.total_values import (
     JsonValue as WireJsonValue,
 )
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef, datapath_for_die
 from mindie_agent.sim.schema.json_codec import (
@@ -84,14 +83,15 @@ from mindie_agent.sim.schema.operators import (
     TensorPrecisionABI,
 )
 from mindie_agent.sim.schema.parallel import ReshardAction
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
+from mindie_agent.sim.schema.scenario_contracts import (
     BOUND_SCOPES,
     BoundScope,
     DualTrackBoundSummary,
     ExecutionStage,
     ScenarioContract,
 )
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_contracts import (
     STACK_TRACKS,
     RuntimeQuantPlan,
     StackLoweringPlan,

@@ -17,7 +17,7 @@
 """
 from __future__ import annotations
 
-from mindie_agent.sim.schema.scenario import missing_scenario_error
+from mindie_agent.sim.schema.scenario_contracts import missing_scenario_error
 
 from .accesses import (
     StateAccess,

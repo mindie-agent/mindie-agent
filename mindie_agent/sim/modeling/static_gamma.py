@@ -143,21 +143,17 @@ def _edges(nodes: tuple[LogicalOpNode, ...]) -> dict[str, str]:
 
 
 def _static_weights(invocation: CanonicalOriginSpine.Invocation) -> dict[_NodeKey, SafetensorsTensorName]:
-    """Require the same single-use edge in the SSA producer and admitted program."""
+    """Require a single-use gamma-shift edge in the admitted logical program."""
     graph = invocation.logical_graph
     outputs = frozenset(graph.boundary_roots)
     result = {}
     for replica, nodes in graph.nodes_by_rank:
-        raw = invocation.logical_graphs[replica]
-        raw_edges = _edges(raw)
-        if not raw_edges:
-            continue
         edges = _edges(nodes)
         for norm in nodes:
             if norm.op_id not in edges:
                 continue
             producer = edges[norm.op_id]
-            if raw_edges.get(norm.op_id) != producer or (replica, producer) in outputs:
+            if (replica, producer) in outputs:
                 continue
             if len(norm.source_bindings) != 1:
                 continue

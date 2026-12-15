@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Check documented Sim command names and the public CLI ABI."""
+"""Check documented Sim command names and the public clean-sheet CLI ABI."""
 
 from __future__ import annotations
 
@@ -17,40 +17,90 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HOST_SAFETY_COMMANDS = {"solve", "sweep", "sla", "matrix", "export"}
-PUBLIC_EXPORT_COMMANDS = {"report", "export", "export-xlsx"}
-STDOUT_ONLY_COMMANDS = HOST_SAFETY_COMMANDS | {"compose", "report"}
+CANONICAL_COMMANDS = {
+    "explain",
+    "predict",
+    "compare",
+    "reconcile",
+    "sweep",
+    "catalog",
+    "calibrate",
+}
+SCENARIO_INPUT_COMMANDS = {"explain", "predict", "compare", "reconcile", "sweep"}
+HOST_SAFETY_COMMANDS = {"sweep"}
+STDOUT_ONLY_COMMANDS = CANONICAL_COMMANDS
+UNIFIED_OUTPUT_FLAGS = {"--format", "--out", "--json", "--stdout-only", "--schema"}
+SCENARIO_INPUT_FLAGS = {"--from-script", "--model", "--hardware"}
+EXPLAIN_REQUIRED_FLAGS = {"--against-trace", "--spec-field", "--kernel-id", "--bottleneck"}
+PREDICT_REQUIRED_FLAGS = {"--step", "--service"}
+CLI_DOC_PATHS = (
+    ROOT / "docs" / "cli-and-mcp.md",
+    ROOT / "docs" / "cli-and-mcp.en.md",
+)
 UNIFIED_CODES = {0, 1, 2, 3, 4, 10, 11, 130}
+
+
+def _extract_documented_commands(doc_path: Path) -> set[str]:
+    content = doc_path.read_text(encoding="utf-8")
+    row = next((line for line in content.splitlines() if line.startswith("| **Simulator**")), "")
+    if not row:
+        return set()
+    parts = row.split("`", 4)
+    if len(parts) < 4:
+        return set()
+    return set(re.findall(r"[a-z]+(?:-[a-z]+)*", parts[3]))
 
 
 def main() -> int:
     sys.path.insert(0, str(ROOT))
-    from mindie_agent.core.cli_kit import UNIFIED_EXIT_CODES, build_parser_schema, resolve_subparser
+    from mindie_agent.core.cli_kit import (
+        UNIFIED_EXIT_CODES,
+        build_parser_schema,
+        resolve_subparser,
+    )
     from mindie_agent.sim.cli import parser
 
-    content = (ROOT / "docs" / "cli-and-mcp.md").read_text(encoding="utf-8")
-    row = next((line for line in content.splitlines() if line.startswith("| **Simulator**")), "")
-    documented = set(re.findall(r"[a-z]+(?:-[a-z]+)*", row.split("`", 4)[3])) if row else set()
     root = parser()
     commands = set(build_parser_schema(root)["subcommands"])
-    errors = []
-    for command in sorted(HOST_SAFETY_COMMANDS | {"report", "compose", "predict"}):
-        if command not in documented or command not in commands:
-            errors.append(f"{command} must appear in the CLI and Simulator reference")
-    for command in sorted(STDOUT_ONLY_COMMANDS | PUBLIC_EXPORT_COMMANDS):
-        if command not in commands:
-            errors.append(f"{command} is missing from the CLI")
-            continue
+    errors: list[str] = []
+
+    missing_cli = sorted(CANONICAL_COMMANDS - commands)
+    extra_cli = sorted(commands - CANONICAL_COMMANDS)
+    for command in missing_cli:
+        errors.append(f"{command} is missing from the CLI")
+    for command in extra_cli:
+        errors.append(f"{command} is an undeclared subcommand in the CLI")
+
+    for doc_path in CLI_DOC_PATHS:
+        rel_doc = doc_path.relative_to(ROOT).as_posix()
+        documented = _extract_documented_commands(doc_path)
+        for command in sorted(CANONICAL_COMMANDS - documented):
+            errors.append(f"{command} must appear in {rel_doc} Simulator reference")
+        for command in sorted(documented - CANONICAL_COMMANDS):
+            errors.append(f"stale command {command} must be removed from {rel_doc} Simulator reference")
+
+    for command in sorted(CANONICAL_COMMANDS & commands):
         leaf = build_parser_schema(resolve_subparser(root, (command,)))
         options = {flag: option for option in leaf["options"] for flag in option["flags"]}
-        if command in HOST_SAFETY_COMMANDS and not {"--budget-s", "--allow-slow-local"} <= options.keys():
+        if not options.keys() >= UNIFIED_OUTPUT_FLAGS:
+            missing = sorted(UNIFIED_OUTPUT_FLAGS - options.keys())
+            errors.append(f"{command} is missing unified output flags: {', '.join(missing)}")
+        if options.get("--format", {}).get("default") != "text":
+            errors.append(f"{command} must default --format to 'text'")
+        if command in SCENARIO_INPUT_COMMANDS and not options.keys() >= SCENARIO_INPUT_FLAGS:
+            missing = sorted(SCENARIO_INPUT_FLAGS - options.keys())
+            errors.append(f"{command} is missing unified scenario input flags: {', '.join(missing)}")
+        if command in HOST_SAFETY_COMMANDS and not options.keys() >= {"--budget-s", "--allow-slow-local"}:
             errors.append(f"{command} must expose the host safety flags")
-        if command in STDOUT_ONLY_COMMANDS and "--stdout-only" not in options:
-            errors.append(f"{command} must expose --stdout-only")
-        if command in PUBLIC_EXPORT_COMMANDS and options.get("--lang", {}).get("default") != "both":
-            errors.append(f"{command} must default to bilingual export")
+        if command == "explain" and not options.keys() >= EXPLAIN_REQUIRED_FLAGS:
+            missing = sorted(EXPLAIN_REQUIRED_FLAGS - options.keys())
+            errors.append(f"explain is missing causal attribution flags: {', '.join(missing)}")
+        if command == "predict" and not options.keys() >= PREDICT_REQUIRED_FLAGS:
+            missing = sorted(PREDICT_REQUIRED_FLAGS - options.keys())
+            errors.append(f"predict is missing step/service mode flags: {', '.join(missing)}")
         if "--prefix-hit-rate" in options:
             errors.append(f"{command} still exposes the retired scalar prefix flag")
+
     if UNIFIED_EXIT_CODES != UNIFIED_CODES:
         errors.append("The CLI exit-code ABI changed")
     for error in errors:

@@ -789,7 +789,7 @@ _EXACT_FORMATS = MappingProxyType({
 _FORMAT_ALIASES = MappingProxyType({
     "w4a4": "w4a4_flatquant_dynamic", "flatquant": "w4a4_flatquant_dynamic",
     "mx_fp4": "mxfp4", "mx_fp8": "mxfp8",
-    "mxfp8_dynamic": "mxfp8", "w8a8_mxfp8": "mxfp8", "w4a8_mxfp": "mxfp4",
+    "mxfp8_dynamic": "mxfp8", "w8a8_mxfp8": "mxfp8",
     "w4a8_mxfp4": "mxfp4",
 })
 

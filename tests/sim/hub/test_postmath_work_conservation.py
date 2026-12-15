@@ -13,11 +13,12 @@
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import build_clean_spec, compile_clean_step, compose_clean_case
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import (
     DefaultAbiCapabilityResolver,
     SourceLogicalAbi,
@@ -43,37 +44,69 @@ from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.physical_plan import _kernel_work_budget, abi_cube_work, kernel_work_totals
 from mindie_agent.sim.ir.subgraph_conservation import SubgraphDemandLedger
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+from mindie_agent.sim.prediction.execution.leaf_replay import LeafReplayPrograms
 from mindie_agent.sim.prediction.mechanism import Geometry
 from mindie_agent.sim.prediction.operators.mc2.leaf import MC2_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.mx_quant_matrix import _matrix_operand
 from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
-from mindie_agent.sim.public.environment import _StandaloneCase
-from mindie_agent.sim.public.sdk import evaluate_step
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest, VerifyRequest
+from tests.sim.hub._fixtures import (
+    StandaloneCase as _StandaloneCase,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 
 
-def _invocation(model, hardware, **options):
-    scope = options.pop("scope", "body")
+def _compile_step(model, hardware, **options):
+    options.pop("scope", "body")
     tokens = options.pop("step_tokens", 1)
-    case = api.compose_case(model, hardware, options={
+    enable_torch_compile = options.pop("enable_torch_compile", None)
+    exclude_opts = tuple(options.pop("exclude_optimizations", ()))
+    pkg_ev = options.pop("config_package_evidence", None)
+    if isinstance(pkg_ev, dict) and pkg_ev.get("cann_ops_transformer") is False and "installed_providers" not in options:
+        options["installed_providers"] = []
+    raw_quant = options.get("quant")
+    explicit_qspec = None
+    if isinstance(raw_quant, QuantSpec):
+        explicit_qspec = raw_quant
+        options = {**options, "quant": explicit_qspec.name}
+    elif isinstance(raw_quant, dict):
+        explicit_qspec = QuantSpec.from_mapping(raw_quant)
+        options = {**options, "quant": explicit_qspec.name}
+    spec = build_clean_spec(model, hardware, options={
         "admission_mode": _PROBE, "layers": 4, "dp": 2, "tp": 1, "ep": 2,
         "prompt_tokens": 512, "output_tokens": 8, "concurrency": 2, **options,
     })
-    spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", tokens, 512, (1,) * case.runtime.parallel.dp, scope=scope, admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(step)
-    return case, spine, invocation
+    opt_updates: dict[str, object] = {}
+    if enable_torch_compile is not None:
+        opt_updates["torch_compile"] = bool(enable_torch_compile)
+    if "mla_prolog_fusion" in exclude_opts:
+        opt_updates["mlapo"] = False
+    if explicit_qspec is not None:
+        opt_updates["quant_spec"] = explicit_qspec
+    if opt_updates:
+        spec = replace(spec, opt=replace(spec.opt, **opt_updates))  # type: ignore[arg-type]
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    proposals = scenario.speculation.proposal_tokens
+    if proposals > 0:
+        req = VerifyRequest(bs=1, ctx=512, proposal_tokens=proposals)
+    else:
+        req = DecodeRequest(bs=max(1, int(tokens)), ctx=512)
+    compiled = compile_logical_step(resolve_step(scenario, req))
+    case = compiled.build_result.bridge.case
+    spine = CanonicalOriginSpine(case, resource_fusion=False)
+    return case, spine, compiled
 
 
 def _compile(model, hardware, **options):
-    _, spine, invocation = _invocation(model, hardware, **options)
-    return spine.compile_physical_plan(invocation.program, invocation)
+    _, _, compiled = _compile_step(model, hardware, **options)
+    return compiled.physical_plan
 
 
 @pytest.mark.parametrize(("model", "quant"), [
@@ -98,10 +131,10 @@ def test_a5_rejected_megamoe_overrides_stale_runtime_metadata():
     assert all(kernel.abi_binding.aclnn_symbol != symbols.MegaMoe
                for _, kernels in downgraded.kernels_by_rank for kernel in kernels)
     with pytest.raises(ModelingError, match="cann_megamoe_fusion:MX-05"):
-        _invocation("qwen3.6-35b-a3b", "Ascend910B4", quant="w8a8", moe_comm_mode="dynamic", enable_fused_mc2=2,
-                    installed_providers=["cann_ops_transformer"])
-    case, _, _ = _invocation("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic",
-                             installed_providers=["cann_ops_transformer"])
+        _compile_step("qwen3.6-35b-a3b", "Ascend910B4", quant="w8a8", moe_comm_mode="dynamic", enable_fused_mc2=2,
+                      installed_providers=["cann_ops_transformer"])
+    case, _, _ = _compile_step("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic",
+                               installed_providers=["cann_ops_transformer"])
     effective_case = replace(
         case,
         runtime=replace(case.runtime, resolved_moe_comm=Slot.of(ResolvedMoeComm(3, True))),
@@ -140,12 +173,10 @@ def test_glm_lmhead_tp_binds_hc_pre_residual():
 
 
 def test_a3_sparse_mla_accounts_for_q_absorb_scales():
-    quant = replace(quant_preset("w8a8"), index_dtype="bf16", index_scale_dtype="none").to_dict()
-    case, _, _ = _invocation("deepseek-v3.2", _A3, layers=1, quant=quant, indexer_kv_dtype="auto",
-                             tp=2, dp=1, ep=1, exclude_optimizations=("mla_prolog_fusion",))
-    step = StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE)
-    result = evaluate_step(case, step)
-    plan = result.physical_plan
+    quant = replace(quant_preset("w8a8"), index_dtype="bf16", index_scale_dtype="none")
+    _, _, compiled = _compile_step("deepseek-v3.2", _A3, layers=1, quant=quant, indexer_kv_dtype="auto",
+                                   tp=2, dp=1, ep=1, exclude_optimizations=("mla_prolog_fusion",))
+    plan = compiled.physical_plan
     absorb = next(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
                   if kernel.occurrence_key[-1].endswith(".q_absorb"))
     weight = next(port for port in absorb.input_ports if port.port_name == "weight")
@@ -165,7 +196,7 @@ def test_a3_sparse_mla_accounts_for_q_absorb_scales():
 def test_aligned_sequence_parallel_shard_owns_an_alias():
     plan = _compile("qwen3-30b-a3b", _A5, quant="bf16", scope="model",
                     tp=2, ep=2, dp=1, sp=True, step_tokens=2,
-                    graph_capture_mode="decode_only_graph_capture")
+                    graph_capture_mode="full_decode_only")
     assert any(witness.occurrence[-1].endswith("sp_shard") for witness in plan.structural_aliases)
     assert plan.verify_work_conservation().value.is_clean
 
@@ -179,21 +210,22 @@ def test_aligned_sequence_parallel_shard_owns_an_alias():
     (_A5, "w4a8_mxfp", 2, symbols.MegaMoe),
 ])
 def test_fused_mc2_launches(hardware, quant, mode, symbol):
-    _, spine, invocation = _invocation(
+    _, _, compiled = _compile_step(
         "deepseek-v3.2", hardware, quant=quant, moe_comm_mode="dynamic",
         enable_torch_compile=hardware == _A3,
         enable_fused_mc2=mode,
         config_package_evidence={"cann_ops_transformer": mode != 1},
         installed_providers=["cann_ops_transformer"] if mode != 1 else [],
     )
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    plan = compiled.physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
         layer = 3
         expert_ops = tuple(kernel.abi_binding.aclnn_symbol for kernel in kernels
                            if kernel.occurrence_key[-1].removeprefix(f"s0.l{layer}.") in {
-                               "dispatch", "expert_up", "expert_act", "expert_down.quantize", "expert_down",
+                               "dispatch", "expert_up", "expert_act", "expert_swiglu",
+                               "expert_down.quantize", "expert_down_quant", "expert_down",
                                "combine", "unpack", "pack.quantize",
                            } or (isinstance(kernel.spec, MoeDispatchKernelSpec)
                                  and kernel.occurrence_key[-1] == f"s0.l{layer}.join"))
@@ -264,9 +296,9 @@ def test_grouped_output_and_absorption_bind_floating_transpose_matmul(
 
 
 def test_unfused_moe_preserves_expert_and_shared_compute():
-    _, spine, invocation = _invocation("deepseek-v3.2", _A3, quant="w8a8", enable_fused_mc2=2,
-                                      enable_torch_compile=False, config_package_evidence={"cann_ops_transformer": False})
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, compiled = _compile_step("deepseek-v3.2", _A3, quant="w8a8", enable_fused_mc2=2,
+                                   enable_torch_compile=False, config_package_evidence={"cann_ops_transformer": False})
+    plan = compiled.physical_plan
     plan.validate_executable_abis()
     for _, kernels in plan.kernels_by_rank:
         scope = "s0.l3."
@@ -274,7 +306,7 @@ def test_unfused_moe_preserves_expert_and_shared_compute():
                if kernel.occurrence_key[-1].startswith(scope)}
         assert {"dispatch", "expert_up", "expert_down", "shared.gate_up", "shared.down"} <= ops.keys()
         assert any("Combine" in kernel.abi_binding.aclnn_symbol for kernel in ops.values())
-        assert {"expert_act", "expert_down.quantize"} & ops.keys()
+        assert {"expert_swiglu", "expert_down_quant"} & ops.keys()
         assert all(kernel.abi_binding.abi_id != symbols.MegaMoe for kernel in ops.values())
         replica = kernels[0].occurrence_key[0]
         for name in ("expert_up", "expert_down", "shared.gate_up", "shared.down"):
@@ -285,8 +317,9 @@ def test_unfused_moe_preserves_expert_and_shared_compute():
 
 @pytest.fixture(scope="module")
 def a5_environment():
-    case = api.compose_case("deepseek-v4.1-flash", _A5, options={"layers": 1, "admission_mode": _PROBE})
-    return CanonicalOriginSpine(case).resolve_environment(StepRequest("decode", 1, 512, 1, admission_mode=_PROBE))
+    case = compose_clean_case("deepseek-v4.1-flash", _A5, options={"layers": 1, "admission_mode": _PROBE})
+    _, env, _, _ = compile_clean_step(case, StepRequest("decode", 1, 512, 1, admission_mode=_PROBE))
+    return env
 
 
 @pytest.mark.parametrize(("mode", "eligible", "providers", "reason"), [
@@ -330,15 +363,15 @@ def test_contracted_grouped_swiglu_cannot_bind_bare_gemm(a5_environment, quant, 
 
 
 def test_unknown_family_rejected_by_compiler_and_leaf_replay():
-    case, spine, invocation = _invocation("deepseek-v3.2", _A3, layers=1, ep=1, quant="bf16")
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    case, _, compiled = _compile_step("deepseek-v3.2", _A3, layers=1, ep=1, quant="bf16")
+    plan = compiled.physical_plan
     kernel = next(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
                   if isinstance(kernel.spec, VectorNormKernelSpec))
     shape = (1, 32)
     tensor = TensorSpec("x", shape, DTypeCode.BF16, 64)
     node = LogicalOpNode("unknown", "unknown_family", 0, "decode", (tensor,), (tensor,), (), (), "custom")
     with pytest.raises(ModelingError, match="unmatched_lowering_op_family:unknown:unknown_family"):
-        _kernel_spec(node, invocation.program.graph, kernel.abi_binding, ())
+        _kernel_spec(node, compiled.verified_program.graph, kernel.abi_binding, ())
     with pytest.raises(ModelingError, match="unmatched_lowering_op_family:unknown:unknown_family"):
         LeafReplayPrograms(ExecutionPrograms(), _StandaloneCase(case.machine, runtime=case.runtime)).physical_logical(
             node, Geometry(compute_units=1),
@@ -347,9 +380,24 @@ def test_unknown_family_rejected_by_compiler_and_leaf_replay():
 
 @pytest.fixture(scope="module")
 def owner_plans():
-    _, spine, invocation = _invocation("deepseek-v4.1-flash", _A5, layers=1, quant="w8a8")
-    shared = spine.compile_physical_plan(invocation.program, invocation)
-    independent = spine.compile_physical_plan(invocation.program, invocation, reuse_ranks=False)
+    _, spine, compiled = _compile_step("deepseek-v4.1-flash", _A5, layers=1, quant="w8a8")
+    bridge = compiled.build_result.bridge
+    shared = spine.compile_logical_program(
+        compiled.verified_program,
+        environment=compiled.environment,
+        request=bridge.request,
+        request_views=bridge.request_views,
+        reuse_ranks=True,
+        resource_fusion=False,
+    )
+    independent = spine.compile_logical_program(
+        compiled.verified_program,
+        environment=compiled.environment,
+        request=bridge.request,
+        request_views=bridge.request_views,
+        reuse_ranks=False,
+        resource_fusion=False,
+    )
     assert shared.kernels_by_rank == independent.kernels_by_rank
     assert shared.subgraph_demand == independent.subgraph_demand
     assert shared.pre_contraction_demand == independent.pre_contraction_demand
@@ -436,12 +484,13 @@ def test_local_tp_restores_target_and_draft_logits(hardware):
         mtp_acceptance_length=1.5,
     )
     for _, kernels in plan.kernels_by_rank:
-        heads = [kernel for kernel in kernels if kernel.family == "logits"]
-        assert {kernel.occurrence_key[-1] for kernel in heads} == {"logits", "draft0.logits"}
+        heads = [kernel for kernel in kernels if kernel.occurrence_key[-1] in {"lm_head", "draft0.proposals"}]
+        assert {kernel.occurrence_key[-1] for kernel in heads} == {"lm_head", "draft0.proposals"}
         for head in heads:
-            prefix = head.occurrence_key[-1].removesuffix("logits")
+            op_id = head.occurrence_key[-1]
+            prefix = "" if op_id == "lm_head" else "draft0."
             tail = tuple(kernel for kernel in kernels if kernel.occurrence_key[-1] in {
-                prefix + "logits_hidden_gather", prefix + "logits", prefix + "logits_vocab_gather",
+                prefix + "logits_hidden_gather", op_id, prefix + "logits_vocab_gather",
             })
             assert tuple(kernel.abi_binding.aclnn_symbol for kernel in tail) == ("HcclAllGather", symbols.Matmul, "HcclAlltoAll")
             gather, matmul, restore = tail

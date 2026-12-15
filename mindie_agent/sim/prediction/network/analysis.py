@@ -36,7 +36,6 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import JsonValue, Slot
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.json_wire import (
@@ -48,15 +47,16 @@ from mindie_agent.sim.schema.json_wire import (
     wire_mapping,
 )
 from mindie_agent.sim.schema.report import US_PER_MS
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.step import Phase, Scope, StepRequest
 
-from ..body_defaults import LogicalTargetGraphSet, consume_target_declaration
 from ..execution.operator_replay import operator_costs_logical
 from ..fusion_regions import node_primary_dtype
 from ..graph_analysis import graph_costs
 from ..operator_analysis import target_graphs_logical
 from ..program.physical_key import normalize_reference
 from ..structure import parse_case
+from ..structure_types import LogicalTargetGraphSet, consume_target_declaration
 from .cost import _node_primary_shape, physical_pipe_capacities
 from .peaks import (
     _BOUNDS,
@@ -1287,7 +1287,7 @@ def analyze_network_efficiency(
         graph_accel = {"backend": engine_backend, "native_steps": summary.native_op_count,
                        "python_steps": summary.python_continuation_count, "reasons": summary.native_disabled_reasons}
     utilization = attribution.get("service_utilization_by_role")
-    from ..frontend.body_spec import describe_included_components
+    from ..structure_types import describe_included_components
     report: dict[str, JsonTree | PhysicalWorkGraph] = {
         "schema": "mindie-sim.efficiency/1",
         "engine_backend": engine_backend,

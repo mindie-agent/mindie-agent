@@ -16,6 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_step as evaluate_step
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -42,7 +44,6 @@ from mindie_agent.sim.prediction.operators.grouped_moe.leaf import (
     zipf_active_experts,
 )
 from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRIX_DESCRIPTOR
-from mindie_agent.sim.public import sdk
 from mindie_agent.sim.reconciliation.ruler import evaluate_capture_case
 from mindie_agent.sim.schema.step import StepRequest
 
@@ -85,13 +86,13 @@ def test_pruned_glm_capture_drives_composition(tmp_path, observed, expected):
     assert read_capture_profile(metadata, path).observed_local_experts == observed
 
     class Prediction:
-        compose_case = staticmethod(sdk.compose_case)
+        compose_case = staticmethod(compose_case)
         evaluation = None
 
         def evaluate_step(self, case, request):
             assert case.model.num_experts == expected
             assert request.phase == "prefill"
-            self.evaluation = sdk.evaluate_step(case, request)
+            self.evaluation = evaluate_step(case, request)
             return self.evaluation
 
     prediction = Prediction()
@@ -221,12 +222,12 @@ def test_a3_grouped_floor_can_fit_one_bank_for_one_assignment_per_token():
     ("Ascend910_9362", 2, 4, 2, 4, "decode_only_graph_capture"),
 ))
 def test_qwen_decode_bound_preserves_compulsory_expert_banks(hardware, tp, ep, dp, seq, graph):
-    case = sdk.compose_case("qwen3-30b-a3b", hardware, options={
+    case = compose_case("qwen3-30b-a3b", hardware, options={
         "admission_mode": _PROBE,
         "tp": tp, "ep": ep, "dp": dp, "layers": 1, "graph_capture_mode": graph,
         "prompt_tokens": 244, "output_tokens": 20, "concurrency": seq,
     })
-    result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
+    result = evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
     plan = result.physical_plan
     up, down = (
         next(k for k in result.evaluated_origin.kernels
@@ -332,13 +333,13 @@ def test_no_group_list_occupancy_is_monotone_and_respects_top_k(experts):
 
 
 def test_a3_ep4_expert_up_preserves_declared_occupancy_at_saturation():
-    case = sdk.compose_case("qwen3-30b-a3b", "Ascend910_9362", options={
+    case = compose_case("qwen3-30b-a3b", "Ascend910_9362", options={
         "admission_mode": _PROBE,
         "tp": 2, "ep": 4, "dp": 2, "layers": 1, "graph_capture_mode": "decode_only_graph_capture",
     })
     banks = []
     for seq in (20, 22):
-        result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
+        result = evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
         up = next(k for k in result.evaluated_origin.kernels if k.occurrence_key[2:] == (0, "s0.l0.expert_up"))
         op = next(k for _, kernels in result.physical_plan.kernels_by_rank for k in kernels
                   if k.occurrence_key == up.occurrence_key)
@@ -360,8 +361,8 @@ def test_forced_eplb_uses_balanced_runtime_rows_on_supported_topology():
     }
     first_grouped = []
     for forced in (False, True):
-        case = sdk.compose_case("qwen3-30b-a3b", "Ascend910B4", options={"admission_mode": _PROBE, **options, "enable_force_eplb": forced})
-        result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, 4, scope="model", admission_mode=_PROBE))
+        case = compose_case("qwen3-30b-a3b", "Ascend910B4", options={"admission_mode": _PROBE, **options, "enable_force_eplb": forced})
+        result = evaluate_step(case, StepRequest("decode", 1, 244, 4, scope="model", admission_mode=_PROBE))
         row = next(k for k in result.evaluated_origin.kernels if k.family == "grouped_gemm")
         assert 0 <= row.l_star_us <= row.duration_us
         first_grouped.append(row)

@@ -98,7 +98,7 @@ from .cache_sizes import (
 )
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.runtime_contracts import Software
 
 #: Declared packed C8 implementation row: one FP32 scale per 128 payload bytes
 #: (512 INT8 latent bytes + four FP32 scales + zero/64 BF16 rotary lanes).

@@ -38,7 +38,7 @@ _IGNORED_DOCUMENT_FIELDS = {
 
 _DTYPE_BYTES = {
     "fp32": 4.0, "float32": 4.0, "bf16": 2.0, "bfloat16": 2.0, "fp16": 2.0,
-    "float16": 2.0, "fp8": 1.0, "fp8_e4m3": 1.0, "fp8_e5m2": 1.0,
+    "float16": 2.0, "fp8": 1.0, "fp8_e4m3": 1.0, "fp8_e4m3fn": 1.0, "fp8_e5m2": 1.0,
     "int8": 1.0, "uint8": 1.0, "w8a8": 1.0, "int4": 0.5, "w4a8": 0.5, "fp4": 0.5,
     "fp4_e2m1": 0.5, "turboquant_4bit_nc": 0.5, "int32": 4.0, "int64": 8.0,
     "hifloat8": 1.0, "hif8": 1.0, "bool": 1.0, "fp8_e8m0": 1.0, "e8m0": 1.0,
@@ -51,14 +51,14 @@ _DTYPE_BYTES = {
 
 _DTYPE_PEAK = {
     "bf16": 1.0, "bfloat16": 1.0, "fp16": 1.0, "float16": 1.0,
-    "fp32": 0.5, "float32": 0.5, "fp8": 2.0, "fp8_e4m3": 2.0,
+    "fp32": 0.5, "float32": 0.5, "fp8": 2.0, "fp8_e4m3": 2.0, "fp8_e4m3fn": 2.0,
     "fp8_e5m2": 2.0, "int8": 2.0, "w8a8": 2.0, "int4": 4.0, "w4a8": 2.0,
     "fp4": 4.0, "fp4_e2m1": 4.0, "mxfp4": 4.0, "mx_fp4": 4.0,
     "mxfp4_e2m1": 4.0, "mxfp8": 2.0, "mx_fp8": 2.0, "mxfp8_e4m3": 2.0,
 }
 
 FP8_PEAK_DTYPES = frozenset({
-    "fp8", "fp8_e4m3", "fp8_e5m2", "mxfp8", "mx_fp8", "mxfp8_e4m3",
+    "fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2", "mxfp8", "mx_fp8", "mxfp8_e4m3",
 })
 
 _PEAK_DTYPE_ALIASES = {

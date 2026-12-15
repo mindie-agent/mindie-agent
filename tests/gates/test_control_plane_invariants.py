@@ -245,6 +245,8 @@ raise SystemExit(rc)
 
 @pytest.mark.tier0
 def test_mindie_optimize_on_demand_skill_contract() -> None:
+    from mindie_agent.cli.guide import GUIDE_TOPICS, load_guide
+
     skill_path = REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md"
     assert skill_path.is_file(), "skills/mindie-optimize/SKILL.md must exist"
     text = skill_path.read_text(encoding="utf-8")
@@ -255,12 +257,24 @@ def test_mindie_optimize_on_demand_skill_contract() -> None:
     meta = yaml.safe_load(frontmatter_raw)
     assert meta["name"] == "mindie-optimize"
     assert isinstance(meta["description"], str) and len(meta["description"]) > 20
+    assert "HCCL" not in meta["description"] and "CANN" not in meta["description"]
     for anchor in (
-        "kb_query",
-        "DFlash2",
-        "exp screen-import",
-        "exp gate",
-        "exp record",
-        "Infra vs Algorithmic Fault Separation",
+        "Coordinator",
+        "mindie-agent guide show",
+        "work/BOARD.md",
+        "asynchronous wait",
+        "mindie-agent lease",
+        "M_fit",
     ):
         assert anchor in body, f"SKILL.md missing required anchor {anchor!r}"
+    assert "wait_agent" not in body and "spawn_teammate" not in body
+    # Detailed tool commands stay progressively loaded via `mindie-agent guide`.
+    for topic, _ in GUIDE_TOPICS:
+        content = load_guide(topic)
+        assert len(content.splitlines()) >= 10, f"Guide {topic!r} unexpectedly empty"
+    assert "kb_query" in load_guide("model")
+    assert "mindie-agent profiler inventory" in load_guide("profile")
+    assert "work/BOTTLENECKS.md" in load_guide("bootstrap")
+    assert "https://gitcode.com/cann/ops-transformer.git" in load_guide("stack")
+    assert "https://gitcode.com/cann/hccl.git" in load_guide("stack")
+    assert "https://gitcode.com/Ascend/AscendNPU-IR.git" in load_guide("stack")

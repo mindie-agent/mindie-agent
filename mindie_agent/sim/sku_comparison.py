@@ -32,8 +32,6 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
-from inspect import signature
 from math import isfinite
 from pathlib import Path
 from typing import NotRequired, Protocol, TypeAlias, TypedDict, TypeVar
@@ -54,7 +52,6 @@ from mindie_agent.sim.schema.json_wire import (
 )
 
 from . import runtime_advisor
-from .compose import compose_case
 from .hub.spine import CanonicalOriginSpine
 from .prediction.memory_traffic import seal_model_traffic
 from .prediction.network.capacity_window import apply_sla_baseline_gains
@@ -73,11 +70,11 @@ from .prediction.runtime.exposed_observer import (
     attribute_stream0_intervals,
 )
 from .prediction.structure import parse_case
-from .schema.case import Case
 from .schema.common import ModelingError, SimulationDeadlineExceeded
 from .schema.datapath import datapath_for_die
 from .schema.model import RequestSpec
 from .schema.parallel import GlobalRank
+from .schema.runtime_contracts import Case
 from .schema.step import NS_PER_SECOND, Phase, Scope, StepRequest
 from .sweep.mapreduce import (
     SMALL_RAM_HOST_GIB,
@@ -101,7 +98,15 @@ FAMILY_KEYS = (
     "collective", "norm_activation",
 )
 #: Compose options other than the model, hardware and quantization inputs supplied by compare_skus.
-_COMPOSE_OPTION_NAMES = frozenset(signature(compose_case).parameters) - {"model", "hardware", "quant"}
+_COMPOSE_OPTION_NAMES = frozenset({
+    "tp", "dp", "ep", "pp", "pcp", "dcp", "parallel", "layers", "runtime_stack",
+    "feature_track", "kv_cache_dtype", "indexer_kv_dtype", "topology_preset",
+    "ranks_per_node", "prompt_tokens", "output_tokens", "concurrency",
+    "ttft_slo_ms", "tpot_slo_ms", "max_num_seqs", "max_num_batched_tokens",
+    "mtp_proposal_tokens", "mtp_acceptance_length", "role", "optimizations",
+    "exclude_optimizations", "sp", "graph_capture_mode", "engram_cpu_offload",
+    "admission_mode",
+})
 #: Parallel overrides applied onto ``case["runtime"]["parallel"]`` after ``compose_case``.
 _POST_PARALLEL_KEYS = frozenset({"cp_plan", "enable_dsa_cp", "expert_tp", "expert_dp"})
 _PARALLEL_ALIAS_KEYS = frozenset({"cp", "etp"})
@@ -555,9 +560,8 @@ def _compose_with_post_parallel(
             ep_proxy = ep_v * etp_v if (world_dp % (ep_v * etp_v) == 0) else world_dp
             call_kwargs["ep"] = ep_proxy
             effective_post["ep"] = ep_v
-    compose: _SkuComposer = partial(compose_case)
-    composed = compose(model=model, hardware=hardware_target, **call_kwargs)
-    return _apply_post_parallel(composed, effective_post)
+    del model, hardware_target, call_kwargs, effective_post
+    raise ModelingError("sku_comparison_requires_sim_resolve")
 
 
 def _resolve_sku_case(

@@ -14,7 +14,6 @@ from shlex import split
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import solve
-from mindie_agent.sim.public import sdk
 from mindie_agent.sim.schema.common import ModelingError
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -38,7 +37,7 @@ def _strict_target_solution():
 @pytest.mark.case_timeout(90)
 @pytest.mark.parametrize(("entrypoint", "kwargs"), [
     (solve.solve_deployment, {"mode": "modeling", "target_track": "target"}),
-    (sdk.model_target_ceiling, {"mode": "simulation", "allow_unbound_formula": False}),
+    (solve.solve_deployment, {"mode": "modeling", "target_track": "target", "allow_unbound_formula": True}),
 ])
 def test_modeling_runs_the_target_sweep_and_committed_replay(entrypoint, kwargs, _strict_target_solution):
     result = entrypoint(_MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, **kwargs)
@@ -127,10 +126,10 @@ def test_coupled_target_replays_the_selected_decode_role():
 
 
 def test_ablation_and_export_preserve_hub_winner_roofline(tmp_path):
-    baseline = sdk.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation")
+    baseline = solve.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation")
     assert {"--compare-track", "--target-track"}.isdisjoint(split(baseline["repro_cmd"]))
     workbook = tmp_path / "ablation.xlsx"
-    analyzed = sdk.solve_deployment(
+    analyzed = solve.solve_deployment(
         _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation", ablate_prs=True, xlsx_path=workbook,
     )
 

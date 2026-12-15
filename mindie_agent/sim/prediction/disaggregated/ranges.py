@@ -29,11 +29,11 @@ from mindie_agent.sim.catalog.context_parallel import (
     layer_dcp_factors,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 _Input = TypeVar("_Input")
 RowRange = tuple[int, int]

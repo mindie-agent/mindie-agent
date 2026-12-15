@@ -18,6 +18,7 @@ from math import ceil
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.sim.catalog.hardware_family import normalize_hw_family
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
@@ -38,7 +39,6 @@ from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import (
 )
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.schema.common import align_up, dtype_bytes
-from mindie_agent.sim.stacks.vllm_ascend.profiles import normalize_hw_family
 from tests.profiler.live_npu_bench_support import require_live_npu
 
 _A3 = "Ascend910_9382"

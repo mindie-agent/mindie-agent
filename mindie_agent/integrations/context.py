@@ -21,7 +21,7 @@ from .api import IntegrationTarget
 def parse_launch_script(source: str | Path) -> Any:
     """Decode launch flags and environment assignments for product callers."""
     from mindie_agent.sim.schema.common import ModelingError
-    from mindie_agent.sim.schema.stack import STACK_HOOKS, RuntimeStackAdapter
+    from mindie_agent.sim.schema.stack_contracts import STACK_HOOKS, RuntimeStackAdapter
 
     hooks = STACK_HOOKS.get()
     adapter = hooks.get_adapter(hooks.default_stack_id)
@@ -33,7 +33,7 @@ def parse_launch_script(source: str | Path) -> Any:
 def default_hccl_expansion_mode(soc_arch: str) -> str:
     """Read the architecture default from the serving stack's collective policy."""
     from mindie_agent.sim.schema.common import ModelingError
-    from mindie_agent.sim.schema.stack import STACK_HOOKS
+    from mindie_agent.sim.schema.stack_contracts import STACK_HOOKS
 
     hooks = STACK_HOOKS.get()
     policy = hooks.runtime_policy(hooks.default_stack_id)

@@ -20,10 +20,9 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub.evaluator import evaluate_physical_plan
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 pytestmark = pytest.mark.tier0
 
@@ -39,7 +38,7 @@ def _compile_and_verify(
     check_subgraph: bool = True,
 ) -> PhysicalKernelPlan:
     req = StepRequest(role, q_len, kv_len, batch, scope="model", admission_mode=_PROBE)
-    _, _, _, plan = compile_origin_step(case, req)
+    _, _, _, plan = compile_pred_step(case, req)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     if check_subgraph:
@@ -86,7 +85,7 @@ def _a5_case(
         options["kv_cache_dtype"] = kv_cache_dtype
     if feature_track is not None:
         options["feature_track"] = feature_track
-    return compose_case(model, _A5, options=options)
+    return compose_pred_case(model, _A5, options=options)
 
 
 @pytest.mark.parametrize(

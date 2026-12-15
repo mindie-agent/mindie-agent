@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from . import abi_query as _aq
 from . import compile as _cp
+from . import contraction_operands as contraction_operands
 from . import contractions as _ct
 from . import kernel_spec as _ks
 from . import seal as _sl
@@ -87,7 +88,7 @@ __all__ = (
     "_sparse_indexer_spec", "_superkernel_dcci_phase", "_symmetric_receive_buffers",
     "_typed_attention_geometry_tuple", "_typed_rows_width", "_uniform_moe_routing", "_uses_1d_text_rope",
     "build_kernel_spec", "communication_group", "companion_parent_id", "compile_logical_program", "compile_rank",
-    "logical_program_nodes", "prepare_rank_inputs", "project_logical_nodes", "project_logical_ranks",
-    "seal_die_physics", "seal_execution", "seal_request_view",
+    "contraction_operands", "logical_program_nodes", "prepare_rank_inputs", "project_logical_nodes",
+    "project_logical_ranks", "seal_die_physics", "seal_execution", "seal_request_view",
     "seal_superkernel_region", "validate_standalone_leaf_family",
 )

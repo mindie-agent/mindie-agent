@@ -14,6 +14,9 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_origin_step as evaluate_origin_step
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _admit_output_ports, _bind_l2_reads, _residency_access
 from mindie_agent.sim.hub.roofline import dram_service
@@ -24,8 +27,6 @@ from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPl
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
-from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -56,7 +57,7 @@ def qwen_prefill() -> tuple[PhysicalKernelPlan, tuple[EvaluatedKernelReceipt, ..
 
 
 @pytest.mark.parametrize(("name", "width"), (
-    ("swiglu", 12800), ("down.quantize", 12800), ("gate_up.quantize", 5120),
+    ("swiglu", 12800), ("down_quant", 12800), ("qkv_quant", 5120),
 ))
 def test_vector_prefill_ping_pong(qwen_prefill, name, width) -> None:
     plan, receipts = qwen_prefill
@@ -81,7 +82,9 @@ def test_vector_prefill_ping_pong(qwen_prefill, name, width) -> None:
     assert service.l2_hit_bytes == leaf.memory_delta.l2_hit_bytes == 0
     if name == "swiglu":
         assert row.l2_hit_bytes == 2048 * width * 4
-    elif name == "down.quantize":
+    elif name in {"down_quant", "qkv_quant"}:
+        # Standalone dynamic quant reads a bf16 producer plane; only the
+        # still-resident tail of the producer's private L2 allocation hits.
         assert 0 < row.l2_hit_bytes < 2048 * width * 2
     else:
         assert row.l2_hit_bytes == 0
@@ -160,7 +163,13 @@ def test_vector_decode_executes_aiv_with_compulsory_floor(sku) -> None:
         row = next(row for row in receipts if row.family == family and row.occurrence_key[2] == 0)
         op = _kernel(plan, row)
         leaf = VECTOR_DESCRIPTOR.kernel.build_program(op, plan.hardware_env)
-        assert isinstance(op.spec, VectorNormKernelSpec) and op.spec.rows == 4
+        assert isinstance(op.spec, VectorNormKernelSpec)
+        if family == "rotary":
+            # Fused split_qkv_rmsnorm_rope tiles one row per (token, local query head).
+            assert op.spec.variant == "split_qkv_rmsnorm_rope"
+            assert op.spec.num_heads == 64 // 2 and op.spec.rows == 4 * op.spec.num_heads
+        else:
+            assert op.spec.rows == 4
         assert row.core_type == "AIV" and row.bound_type in {"aiv", "launch"}
         assert leaf.floor.setup_ms == 0
         prologues = [stage for stage in leaf.stages if stage.stage_id == "aiv_prologue"]
@@ -198,7 +207,7 @@ def test_gdn_gating_executes_a_full_masked_tile(sku) -> None:
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=1024, sequences=4, scope="model")
     plan, receipts = _step("qwen3.5-35b-a3b", sku, request, tp=1, layers=1)
     assert all(row.family != "gdn_gating" for row in receipts)
-    row, = (row for row in receipts if row.family == "recurrent_vector")
+    row, = (row for row in receipts if row.family == "gdn")
     op = _kernel(plan, row)
     assert op.abi_binding.implementation_id == "ascend_gdn_decode"
     assert isinstance(op.spec, RecurrentKernelSpec)

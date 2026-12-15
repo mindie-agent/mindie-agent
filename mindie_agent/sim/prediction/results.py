@@ -49,7 +49,7 @@ from mindie_agent.sim.schema.operators import (
     KernelBinding,
     KernelReadiness,
 )
-from mindie_agent.sim.schema.stack import StackValue
+from mindie_agent.sim.schema.stack_contracts import StackValue
 from mindie_agent.sim.schema.step import (
     ARCH20_TOKENS,
     ARCH22_TOKENS,

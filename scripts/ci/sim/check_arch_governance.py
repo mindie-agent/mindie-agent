@@ -189,7 +189,10 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "PrimitiveTable": ("mindie_agent/sim/primitives/schema.py",),
     "CalibratedRateOverlay": ("mindie_agent/sim/primitives/loader.py",),
     "Engine": ("mindie_agent/sim/prediction/runtime/engine.py",),
-    "ParallelSpec": ("mindie_agent/sim/schema/parallel.py",),
+    "ParallelSpec": (
+        "mindie_agent/sim/schema/parallel.py",
+        "mindie_agent/sim/spec/types.py",
+    ),
     "MemoryHierarchySpec": ("mindie_agent/sim/schema/physical_mechanisms.py",),
     "PhysicalMechanismSpec": ("mindie_agent/sim/schema/physical_mechanisms.py",),
     "DatapathCapabilitySpec": ("mindie_agent/sim/schema/datapath.py",),
@@ -204,20 +207,20 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "OwnerScheduleSpec": ("mindie_agent/sim/schema/operators.py",),
     "CachePlaneABI": ("mindie_agent/sim/ir/cache_abi.py",),
     "CacheStateABI": ("mindie_agent/sim/ir/cache_abi.py",),
-    "RuntimeQuantPlan": ("mindie_agent/sim/schema/stack.py",),
-    "RecipeLoweringBinding": ("mindie_agent/sim/schema/stack.py",),
-    "StackLoweringPlan": ("mindie_agent/sim/schema/stack.py",),
-    "ManifestBinding": ("mindie_agent/sim/schema/stack.py",),
-    "RuntimeStackAdapter": ("mindie_agent/sim/schema/stack.py",),
-    "ScenarioContract": ("mindie_agent/sim/schema/scenario.py",),
-    "SLAContract": ("mindie_agent/sim/schema/scenario.py",),
-    "DeploymentOutcome": ("mindie_agent/sim/schema/scenario.py",),
-    "CoDesignOpportunity": ("mindie_agent/sim/schema/scenario.py",),
+    "RuntimeQuantPlan": ("mindie_agent/sim/schema/stack_quant.py",),
+    "RecipeLoweringBinding": ("mindie_agent/sim/schema/stack_capabilities.py",),
+    "StackLoweringPlan": ("mindie_agent/sim/schema/stack_capabilities.py",),
+    "ManifestBinding": ("mindie_agent/sim/schema/stack_capabilities.py",),
+    "RuntimeStackAdapter": ("mindie_agent/sim/schema/stack_contracts.py",),
+    "ScenarioContract": ("mindie_agent/sim/schema/scenario_contracts.py",),
+    "SLAContract": ("mindie_agent/sim/schema/scenario_contracts.py",),
+    "DeploymentOutcome": ("mindie_agent/sim/schema/scenario_contracts.py",),
+    "CoDesignOpportunity": ("mindie_agent/sim/schema/scenario_tradeoffs.py",),
     "AbiQueryKey": ("mindie_agent/sim/schema/abi.py",),
     "ProbedAbiEntry": ("mindie_agent/sim/schema/abi.py",),
     "AbiSupportVerdict": ("mindie_agent/sim/schema/abi.py",),
     "AbiCatalogSnapshot": ("mindie_agent/sim/schema/abi.py",),
-    "StackTrackSpec": ("mindie_agent/sim/schema/stack.py",),
+    "StackTrackSpec": ("mindie_agent/sim/schema/stack_capabilities.py",),
     "SpeculativeWorkloadPolicy": ("mindie_agent/sim/schema/workload.py",),
     "DSparkPreparePlan": ("mindie_agent/sim/catalog/draft_spec.py",),
     "DraftStepSchedule": ("mindie_agent/sim/catalog/draft_spec.py",),
@@ -245,11 +248,11 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "check_bound_certificate": ("mindie_agent/sim/modeling/linear_program.py",),
     "check_farkas_dual": ("mindie_agent/sim/modeling/linear_program.py",),
     "build_modeling_report": ("mindie_agent/sim/modeling/report_builder.py",),
-    "DualTrackBoundSummary": ("mindie_agent/sim/schema/scenario.py",),
-    "EngineeringAttributionRecord": ("mindie_agent/sim/schema/scenario.py",),
-    "PhysicalFeasibilityVerdict": ("mindie_agent/sim/schema/scenario.py",),
-    "ResolvedLayerGeometry": ("mindie_agent/sim/schema/scenario.py",),
-    "resolve_layer_geometry": ("mindie_agent/sim/schema/scenario.py",),
+    "DualTrackBoundSummary": ("mindie_agent/sim/schema/scenario_geometry.py",),
+    "EngineeringAttributionRecord": ("mindie_agent/sim/schema/scenario_geometry.py",),
+    "PhysicalFeasibilityVerdict": ("mindie_agent/sim/schema/scenario_geometry.py",),
+    "ResolvedLayerGeometry": ("mindie_agent/sim/schema/scenario_geometry.py",),
+    "resolve_layer_geometry": ("mindie_agent/sim/schema/scenario_geometry.py",),
     "OperatorAbiValidator": ("mindie_agent/sim/backends/abi_registry.py",),
 })
 
@@ -1510,14 +1513,34 @@ def scan_ag016(
     return tuple(violations)
 
 
-_AG017_ALLOWED_PREFIXES = ("mindie_agent/sim/stacks/",)
-_AG017_ALLOWED_FILES = frozenset({"mindie_agent/sim/compose/runtime.py"})
+_AG017_PERMANENT_FRONTEND_PREFIXES: tuple[str, ...] = (
+    "mindie_agent/sim/spec/",
+    "mindie_agent/sim/resolve/",
+    "mindie_agent/sim/frontend/",
+    "mindie_agent/sim/explain/",
+    "mindie_agent/sim/agent/",
+)
+_AG017_CONSTRAINED_FRONTEND_PREFIXES: tuple[str, ...] = (
+    "mindie_agent/sim/spec/",
+    "mindie_agent/sim/frontend/",
+    "mindie_agent/sim/explain/",
+    "mindie_agent/sim/agent/",
+)
+_AG017_ALLOWED_PREFIXES: tuple[str, ...] = (
+    "mindie_agent/sim/resolve/",
+)
+_AG017_ALLOWED_FILES: frozenset[str] = frozenset()
 
 
 def _check_ag017_single_lowering_plan_owner(
     rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
 ) -> list[Violation]:
-    """Enforce Pass 1 AST firewall: only stacks/ and compose/runtime.py may build/select StackLoweringPlan."""
+    """Enforce Pass 1 AST firewall: only resolve/ (and pre-removal stacks/) may build/select StackLoweringPlan.
+
+    Constrained clean-sheet paths ``mindie_agent/sim/{spec,frontend,explain,agent}/``
+    must route stack lowering resolution through ``mindie_agent.sim.resolve``;
+    no non-existent temporary prefixes are allowlisted.
+    """
     pos = rel.as_posix()
     if pos.startswith(_AG017_ALLOWED_PREFIXES) or pos in _AG017_ALLOWED_FILES:
         return []
@@ -1548,10 +1571,16 @@ def _check_ag017_single_lowering_plan_owner(
                 hit = ".select_lowering_plan(...) call"
         if hit is not None:
             fp = _fingerprint("AG017", rel, _enclosing_symbol(node, get_parents()), node)
-            msg = (
-                f"forbidden {hit} outside mindie_agent/sim/stacks/ and "
-                "mindie_agent/sim/compose/runtime.py; route via compose.runtime.resolve_case_contracts"
-            )
+            if pos.startswith(_AG017_CONSTRAINED_FRONTEND_PREFIXES):
+                msg = (
+                    f"forbidden {hit} in clean-sheet layer {pos!r}; only mindie_agent/sim/resolve/ "
+                    "may build/select StackLoweringPlan"
+                )
+            else:
+                msg = (
+                    f"forbidden {hit} outside mindie_agent/sim/resolve/; "
+                    "route stack lowering resolution via mindie_agent.sim.resolve"
+                )
             violations.append(Violation("AG017", rel, int(getattr(node, "lineno", 1)), fp, msg))
     return violations
 

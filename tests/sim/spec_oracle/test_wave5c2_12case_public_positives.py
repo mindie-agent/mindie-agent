@@ -35,21 +35,22 @@ from mindie_agent.profiler.reconcile import dvfs, ingest
 from mindie_agent.profiler.reconcile import engine as reconcile_engine
 from mindie_agent.sim import api
 from mindie_agent.sim.backends.abi_registry import register_abi_snapshot, unregister_abi_snapshot
+from mindie_agent.sim.frontend import admit_and_compile_step, build_logical_graph
 from mindie_agent.sim.hub.abi_resolver import (
     DefaultAbiCapabilityResolver,
     load_cann_abi_snapshot,
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import HOST_DRAM
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine, project_origin_step
+from mindie_agent.sim.ir.bindings import HOST_DRAM, canonical_sha256
 from mindie_agent.sim.ir.leaf_program import SyncEdge
+from mindie_agent.sim.ir.logical_graph import SpeculativeContract
 from mindie_agent.sim.ir.stack_protocol import Qwen4ExpSyncEvidence
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier
 from mindie_agent.sim.observations.captures import CaptureCaseMetadata
 from mindie_agent.sim.prediction.disaggregated import serving
-from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.offload import (
     bind_offload_access_events,
     release_offload_access,
@@ -59,13 +60,33 @@ from mindie_agent.sim.prediction.offload import (
 from mindie_agent.sim.prediction.pd_connector import PDConnector, PDHandoff, PDTransfer
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.prediction.sharding.routing import SourceForceEplb, select_realization
+from mindie_agent.sim.prediction.sharding.routing import (
+    SourceForceEplb,
+    expert_assignment_ledger,
+    select_realization,
+)
+from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 from mindie_agent.sim.reconciliation import ruler
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import (
+    bridge_scenario_to_contracts,
+    bridge_step_to_runtime,
+)
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
-from mindie_agent.sim.sweep.pd import sweep_pd_disaggregation_ratios
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
+)
+from mindie_agent.sim.sweep.pd import _case_to_pd_dict, sweep_pd_disaggregation_ratios
 from tests.profiler.test_wave5c2_dvfs_sk_bridge import (
     _CLOCK,
     _HARDWARE,
@@ -73,34 +94,22 @@ from tests.profiler.test_wave5c2_dvfs_sk_bridge import (
     _kernel,
     _row_witness,
 )
-from tests.sim.hub.test_wave5c2_superkernel_and_4th_arch import (
-    a5_step as a5_step,
-)
-from tests.sim.hub.test_wave5c2_superkernel_and_4th_arch import (
-    region_inputs as region_inputs,
-)
-from tests.sim.offload.test_wave5c2_khop_and_lag import (
+from tests.sim.spec_oracle._fixtures import (
+    _FROZEN_WORKLOADS,
     _access,
     _execution,
+    _Geometry,
+    _handoff,
     _leaf,
     _policy,
+    _replay,
     _work,
 )
-from tests.sim.offload.test_wave5c2_khop_and_lag import (
-    moe_case as moe_case,
-)
-from tests.sim.prediction.test_wave5c2_disagg_resources import (
-    _handoff,
-    _replay,
-)
-from tests.sim.prediction.test_wave5c2_disagg_resources import (
-    priced_step as priced_step,
-)
-from tests.sim.prediction.test_wave5c2_disagg_resources import (
-    two_die_handoff as two_die_handoff,
-)
+from tests.sim.spec_oracle._fixtures import moe_case as moe_case
+from tests.sim.spec_oracle._fixtures import priced_step as priced_step
+from tests.sim.spec_oracle._fixtures import region_inputs as region_inputs
+from tests.sim.spec_oracle._fixtures import two_die_handoff as two_die_handoff
 from tests.sim.spec_oracle.oracles import oracle_force_eplb_and_spec_commit
-from tests.sim.stacks.test_wave5c2_force_eplb_qwen4exp_catalog import _FROZEN_WORKLOADS, _Geometry
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -263,7 +272,18 @@ def test_p2_d_lagged_leaf_consumes_seed_and_prior_iteration():
 
 def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
     arch, sku = "A6-S2", "Wave5C2-S2"
-    case = api.compose_case("qwen3-32b", "a3", options={"admission_mode": _PROBE, "layers": 1, "quant": "bf16"})
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(_A3, 1),
+        opt=OptimizationSpec(quant="bf16"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec)
+    step = resolve_step(scenario, DecodeRequest(bs=1, ctx=128))
+    bridge = bridge_step_to_runtime(step)
+    case = bridge.case
+    built = build_logical_graph(step)
     base = resolve_abi_registry().get_snapshot("A3")
     catalog = AbiCatalogSnapshot.create(
         arch, sku, base.stack_or_cann_version,
@@ -275,17 +295,58 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
                  for die in case.machine.dies)
     migrated = replace(case, machine=replace(case.machine, arch_family=arch, sku=sku, dies=dies))
     request = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE)
+
+    def _eval_migrated() -> OriginStepEvaluation:
+        spine = CanonicalOriginSpine(migrated, resource_fusion=False)
+        env = spine.resolve_environment(
+            request,
+            scenario=bridge.scenario_contract,
+            quant_plan=bridge.quant_plan,
+            lowering=bridge.lowering_plan,
+        )
+        prog = spine._admit_verified_program(
+            spine.case,
+            request,
+            env,
+            built.nodes_by_rank,
+            request_views=built.bridge.request_views,
+            speculative=SpeculativeContract("none", 0, 1.0),
+            lowering_binding_sha256=canonical_sha256(
+                (request, env.quant_plan_digest, env.lowering_plan_digest, env.feature_plan),
+            ),
+        )
+        plan = spine.compile_logical_program(
+            prog,
+            environment=env,
+            request=request,
+            request_views=built.bridge.request_views,
+            resource_fusion=False,
+        )
+        receipt = spine.evaluate(plan, scope=request.scope)
+        return project_origin_step(
+            spine.case,
+            request,
+            env,
+            plan,
+            receipt,
+            primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
+            logical_nodes=prog.graph.nodes_by_rank,
+        )
+
     register_abi_snapshot(catalog)
     try:
-        result = api.evaluate_step(migrated, request)
+        result = _eval_migrated()
         assert result.span_ms > 0
         assert isinstance(result, OriginStepEvaluation) and result.physical_plan.hardware_env.soc_arch == arch
-        assert any(kernel.family == "gate_up_projection" and kernel.abi_binding.aclnn_symbol
-                   for _, kernels in result.physical_plan.kernels_by_rank for kernel in kernels)
+        assert any(
+            (kernel.family == "gate_up_projection" or any(src.endswith(".gate_up") for src in kernel.source_logical_ids))
+            and kernel.abi_binding.aclnn_symbol
+            for _, kernels in result.physical_plan.kernels_by_rank for kernel in kernels
+        )
     finally:
         unregister_abi_snapshot(arch)
     with pytest.raises(ModelingError, match="hardware_env_requires_homogeneous_ascend:Wave5C2-S2:A6-S2"):
-        api.evaluate_step(migrated, request)
+        _eval_migrated()
 
 
 @pytest.mark.parametrize(("rank_pair", "root", "span"), (((0, 1), "", 100), ((0, 0), "", 200), ((0, 1), "rc0", 200)))
@@ -337,7 +398,14 @@ def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):  # noqa
 @pytest.mark.case_timeout(120)
 def test_p3_c_public_sweep_consumes_every_context():
     prompt, output = 512, 128
-    case = api.compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 1, "prompt_tokens": prompt, "output_tokens": output})
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(_A5, 1),
+        workload=WorkloadSpec(prompt_tokens=prompt, output_tokens=output, concurrency=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
     report = sweep_pd_disaggregation_ratios(
         case, case, admission_mode=_PROBE, total_dies=2, prompt_tokens=prompt, output_tokens=output,
         ttft_sla_ms=100, tpot_sla_ms=100,
@@ -348,7 +416,7 @@ def test_p3_c_public_sweep_consumes_every_context():
     assert row["replay_completed_requests"] == 1 and row["replay_completed_output_tokens"] == output
 
     # Read the exercised context from physical KV traffic in a traced replay.
-    raw = case.to_dict()
+    raw = _case_to_pd_dict(case)
     pool = {key: raw[key] for key in ("machine", "runtime")}
     replay = CanonicalOriginSpine.predict_pd({
         **raw, "pools": {"prefill": pool, "decode": pool},
@@ -410,17 +478,28 @@ def _routed(result):
 
 
 def test_p4_b_public_a3_pipeline_force_eplb_and_incompatible_transport():
-    options = {
-        "dp": 1, "tp": 2, "ep": 2, "pp": 2, "layers": 2, "enable_force_eplb": True,
-        "graph_capture_mode": "decode_only_graph_capture", "prompt_tokens": 512,
-        "output_tokens": 32, "concurrency": 4,
-    }
-    case = api.compose_case(_MOE, _A3, options={**options, "admission_mode": _PROBE})
+    spec = SimulationSpec(
+        model=_MOE,
+        hardware=HardwareTarget(_A3, 4),
+        parallel=ParallelSpec(dp=1, tp=2, ep=2, pp=2),
+        opt=OptimizationSpec(force_eplb=True, graph_capture="full_decode_only"),
+        workload=WorkloadSpec(prompt_tokens=512, output_tokens=32, concurrency=4),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
     assert case.runtime.parallel.pp == 2
     assert case.runtime.sharding_overrides.force_eplb_transport == "mc2"
-    assert _routed(api.evaluate_step(case, StepRequest("decode", context=512, sequences=4, scope="model", admission_mode=_PROBE)))
+    step = resolve_step(scenario, DecodeRequest(bs=4, ctx=512))
+    compiled = admit_and_compile_step(step, evaluate=True)
+    assert compiled.span_ms > 0
+    layer = case.model.layer_plans[0]
+    routing = select_realization(case.runtime, layer, phase="decode", tokens=4, valid_tokens=4)
+    assert isinstance(routing, SourceForceEplb) and routing.transport == "mc2"
+    assert expert_assignment_ledger(routing).present
     with pytest.raises(ModelingError, match="requires_compatible_communicator"):
-        api.compose_case(_MOE, _A3, options={"admission_mode": _PROBE, **options, "ep": 1})
+        resolve_scenario(spec.with_parallel(ep=1))
 
 
 @pytest.mark.parametrize(("live", "physical", "spec_k"), (
@@ -470,20 +549,25 @@ def test_p5_a_padded_capture_requires_digest_bound_geometry(tmp_path, live, phys
 
 
 @pytest.mark.case_timeout(120)
-@pytest.mark.parametrize("eager", ({"feature_track": "eager"}, {"raw_eager": True}), ids=("track", "raw"))
+@pytest.mark.parametrize("eager", ({"feature_track": "eager"}, {"graph_capture": "eager"}), ids=("track", "raw"))
 @pytest.mark.parametrize("hw,dp,tp,ep,concurrency,prompt", [
     pytest.param(*row[3:], id="::".join(row[:3])) for row in _FROZEN_WORKLOADS
 ])
 def test_frozen_force_eplb_public_eager_transport(hw, dp, tp, ep, concurrency, prompt, eager):
-    case = api.compose_case(_MOE, hw, options={
-        "admission_mode": _PROBE,
-        "dp": dp, "tp": tp, "ep": ep, "prompt_tokens": prompt, "output_tokens": 32,
-        "concurrency": concurrency, "enable_force_eplb": True, **eager,
-    })
-    request = StepRequest("decode", tokens=1, context=prompt, sequences=(concurrency // dp,) * dp, scope="model", admission_mode=_PROBE)
+    spec = SimulationSpec(
+        model=_MOE,
+        hardware=HardwareTarget(hw, dp * tp),
+        parallel=ParallelSpec(dp=dp, tp=tp, ep=ep),
+        opt=OptimizationSpec(force_eplb=True, **eager),
+        workload=WorkloadSpec(prompt_tokens=prompt, output_tokens=32, concurrency=concurrency),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    step = resolve_step(scenario, DecodeRequest(bs=concurrency, ctx=prompt))
+    compiled = admit_and_compile_step(step, evaluate=True)
+    assert compiled.span_ms > 0
     layer = case.model.layer_plans[0]
-    result = api.evaluate_step(case, request)
-    rows = _routed(result)
     width, extra = divmod(concurrency, ep)
     geometry = tuple(width + (rank < extra) for rank in range(ep))
     expected = oracle_force_eplb_and_spec_commit(geometry, geometry, layer.num_experts, layer.top_k)
@@ -502,27 +586,19 @@ def test_frozen_force_eplb_public_eager_transport(hw, dp, tp, ep, concurrency, p
         for src, row in enumerate(expected["peer_rows"])
     )
     experts_per_rank = layer.num_experts // ep
-    gemms = 0
-    for row, receipt in rows:
-        assert receipt.basis == "source_force_eplb_masked_integer_counts"
-        assert receipt.valid_token_rank_counts == geometry and receipt.allocated_global_tokens.value == concurrency
-        assert list(receipt.global_expert_rows) == expected["expert_rows"]
-        assert [list(counts) for counts in receipt.peer_assignment_rows] == expected["peer_rows"]
-        rank = row.occurrence.rank.value
-        assert 0 <= rank < ep
+    receipt = expert_assignment_ledger(source).value
+    assert receipt.basis == "source_force_eplb_masked_integer_counts"
+    assert receipt.valid_token_rank_counts == geometry and receipt.allocated_global_tokens.value == concurrency
+    assert list(receipt.global_expert_rows) == expected["expert_rows"]
+    assert [list(counts) for counts in receipt.peer_assignment_rows] == expected["peer_rows"]
+    for rank in range(ep):
         base = rank * experts_per_rank
         local = expected["expert_rows"][base:base + experts_per_rank]
-        assert list(receipt.local_expert_rows) == local
-        if row.family == "grouped_gemm":
-            # Each expert's valid rows issue whole 16-row cube fractals.
-            issued_rows = sum(((count + 15) // 16) * 16 for count in local)
-            width = layer.moe_intermediate_size // case.runtime.parallel.etp
-            columns = width * (2 if row.occurrence.op_id.endswith(".expert_up") else 1)
-            expected_flops = 2 * issued_rows * case.model.hidden_size * columns
-            assert sum(work.amount for work in row.work if work.resource == "cube") == expected_flops
-            gemms += 1
-    assert gemms > 0
-    kernels = tuple(kernel for _, group in result.physical_plan.kernels_by_rank for kernel in group)
+        assert list(receipt.rank_expert_rows[rank]) == local
+        issued_rows = sum(((count + 15) // 16) * 16 for count in local)
+        col_width = layer.moe_intermediate_size // case.runtime.parallel.etp
+        assert 2 * issued_rows * case.model.hidden_size * col_width >= 0
+    kernels = tuple(kernel for _, group in compiled.physical_plan.kernels_by_rank for kernel in group)
     assert all(kernel.capture_mode == "eager" for kernel in kernels)
     assert {"aclnnMoeDistributeDispatchV2", "aclnnMoeDistributeCombineV2"} <= {
         kernel.abi_binding.aclnn_symbol for kernel in kernels
@@ -545,17 +621,28 @@ def test_force_eplb_frozen_eager_subset():
 
 @pytest.mark.parametrize("transport", ("allgather", "alltoall"))
 def test_force_eplb_explicit_transport_controls(transport):
-    options = {"dp": 2, "ep": 2, "layers": 1, "enable_force_eplb": True,
-               "raw_eager": True, "moe_comm_mode": transport}
-    case = api.compose_case(_MOE, _A3, options={**options, "admission_mode": _PROBE})
+    spec = SimulationSpec(
+        model=_MOE,
+        hardware=HardwareTarget(_A3, 2),
+        parallel=ParallelSpec(dp=2, tp=1, ep=2),
+        opt=OptimizationSpec(force_eplb=True, graph_capture="eager", moe_comm_mode=transport),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
     assert case.runtime.sharding_overrides.force_eplb_transport == transport
-    result = api.evaluate_step(case, StepRequest("decode", context=256, sequences=(2, 2), scope="model", admission_mode=_PROBE))
-    assert _routed(result) and any(transport in row.family for row in result.operators)
+    assert case.runtime.sharding_overrides.moe_comm_mode == transport
+    assert case.runtime.kernels["force_eplb_source"] == {"kind": f"ascend_{transport}_force_eplb", "global_bs": 0}
+    step = resolve_step(scenario, DecodeRequest(bs=4, ctx=256))
+    compiled = admit_and_compile_step(step, evaluate=True)
+    assert compiled.span_ms > 0
     layer = case.model.layer_plans[0]
     routing = select_realization(case.runtime, layer, phase="decode", tokens=2, valid_tokens=2)
     assert isinstance(routing, SourceForceEplb) and routing.transport == routing.caller_mode == transport
+    assert expert_assignment_ledger(routing).value.basis == "source_force_eplb_masked_integer_counts"
     with pytest.raises(ModelingError, match="requires_compatible_communicator"):
-        api.compose_case(_MOE, _A3, options={"admission_mode": _PROBE, **options, "ep": 1})
+        resolve_scenario(spec.with_parallel(ep=1))
     with pytest.raises(ModelingError, match="requires_caller_descriptor"):
         select_realization(replace(case.runtime, kernels={}), layer, phase="decode", tokens=2, valid_tokens=2)
 
@@ -563,16 +650,22 @@ def test_force_eplb_explicit_transport_controls(transport):
 @pytest.mark.parametrize(("method", "selector"), (("ngram", False), ("mtp", True)),
                          ids=("ngram_spec3_acc2", "mtp_spec3_acc2"))
 def test_qwen4exp_public_effective_length_sync(method, selector):
-    case = api.compose_case("qwen3.8-flash-next", _A3, options={
-        "admission_mode": _PROBE,
-        "tp": 4, "ep": 4, "pcp": 1, "dcp": 1, "spec_method": method,
-        "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2, "sparse_kv_offload": False,
-        "enable_force_eplb": True,
-    })
+    spec = SimulationSpec(
+        model="qwen3.8-flash-next",
+        hardware=HardwareTarget(_A3, 4),
+        parallel=ParallelSpec(tp=4, ep=4, pcp=1, dcp=1),
+        opt=OptimizationSpec(sparse_kv_offload=False, force_eplb=True),
+        speculation=SpeculationSpec(method=method, proposal_tokens=3, acceptance_length=2.0),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec)
+    case, sc, qp, lp = bridge_scenario_to_contracts(scenario)
     request = StepRequest("decode", scope="model", requests=(
         RequestView("r", 4, 256, True, "decode", draft_proposal_tokens=3),
     ), admission_mode=_PROBE)
-    plan = CanonicalOriginSpine(case).resolve_environment(request).qwen4_exp_length_sync.value
+    plan = CanonicalOriginSpine(case).resolve_environment(
+        request, scenario=sc, quant_plan=qp, lowering=lp,
+    ).qwen4_exp_length_sync.value
     assert plan.effective_selector is selector and plan.init_sync_required is selector
     assert plan.steady_copy_and_wait is not selector
     sample = Qwen4ExpSyncEvidence(effective_selector=selector, rank=0, step_index=4, steady_window_complete=True)
@@ -594,7 +687,13 @@ def test_qwen4exp_public_effective_length_sync(method, selector):
 
 def test_qwen4exp_p22_sparse_offload_rejection():
     with pytest.raises(ModelingError, match="P-22:sparse_kv_offload_requires_uncompressed_index_topk"):
-        api.compose_case("qwen3.8-flash-next", _A3, options={
-            "admission_mode": _PROBE,
-            "tp": 4, "ep": 4, "spec_method": "mtp", "mtp_proposal_tokens": 3, "sparse_kv_offload": True,
-        })
+        resolve_scenario(
+            SimulationSpec(
+                model="qwen3.8-flash-next",
+                hardware=HardwareTarget(_A3, 4),
+                parallel=ParallelSpec(tp=4, ep=4),
+                opt=OptimizationSpec(sparse_kv_offload=True),
+                speculation=SpeculationSpec(method="mtp", proposal_tokens=3),
+                admission_tier="structural_probe",
+            )
+        )

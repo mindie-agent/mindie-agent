@@ -66,13 +66,13 @@ from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.program.physical_key import normalize_graph_value
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, datapath_for_devices
 from mindie_agent.sim.schema.hardware import NATIVE_WORK_UNITS, Device
 from mindie_agent.sim.schema.invocation import InvocationTiming, invocation_wire_json
 from mindie_agent.sim.schema.operators import Work
 from mindie_agent.sim.schema.physical_mechanisms import PhysicalMechanismSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 
 from ..collectives.ports import root_complex_resources_for_dies
 from ..collectives.transport import TransportOptions

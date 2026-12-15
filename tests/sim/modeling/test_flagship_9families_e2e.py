@@ -15,8 +15,12 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import evaluate_recorded_plan
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    evaluate_modeling_spec,
+    evaluate_step_spec,
+    make_step_workload,
+)
 
 
 @pytest.mark.parametrize(("model", "hardware", "quant", "tp", "ep", "layers", "phase"), [
@@ -34,20 +38,24 @@ def test_modeling_preserves_ordinary_step(
     model: str, hardware: str, quant: str, tp: int, ep: int, layers: int, phase: str,
 ) -> None:
     mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case(model, hardware, options={
-        "admission_mode": mode, "layers": layers, "tp": tp, "ep": ep, "quant": quant,
-        "runtime_stack": "vllm_ascend",
-    })
-    request = StepRequest(phase, admission_mode=mode, tokens=16 if phase == "prefill" else 1, context=16, scope="model")
-    report = sdk.evaluate_modeling(case, request)
-    step = sdk.evaluate_step(case, request)
-    assert isinstance(step, OriginStepEvaluation)
-    reference = step.evaluated_origin
+    spec = build_modeling_spec(
+        model, hardware, layers=layers, tp=tp, ep=ep, quant=quant, admission_mode=mode,
+    )
+    request = make_step_workload(
+        "prefill" if phase == "prefill" else "decode",
+        batch=1,
+        tokens=16 if phase == "prefill" else 1,
+        context=16,
+    )
+    report = evaluate_modeling_spec(spec, request)
+    step = evaluate_step_spec(spec, request)
+    assert step.evaluated_origin.present
+    reference = step.evaluated_origin.value
     assert report.physical_plan_sha256 == reference.physical_plan_sha256
     if report.origin_receipt_sha256 != reference.receipt_sha256:
         # Grant observation can disable the optional native acceleration path.
         # Preserve both real identities, and compare everything except its diagnostics.
-        recorded, engine, _ = evaluate_recorded_plan(step.physical_plan, scope=request.scope)
+        recorded, engine, _ = evaluate_recorded_plan(step.physical_plan, scope=step.bridge.request.scope)
         engine.close()
         assert report.origin_receipt_sha256 == recorded.receipt_sha256
         assert replace(

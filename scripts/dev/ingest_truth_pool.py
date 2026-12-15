@@ -41,7 +41,7 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_object,
     wire_array,
 )
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_admission import (
     FiveTupleLedgerEntry,
     SealedFiveTupleLedger,
     _decode_five_tuple_entry,

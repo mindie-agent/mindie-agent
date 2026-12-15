@@ -50,11 +50,11 @@ from mindie_agent.sim.observations.multilevel import (
     FrozenFitManifest,
     FrozenFitParameter,
 )
+from mindie_agent.sim.resolve.stack_rules import DEFAULT_STACK_ID
 from mindie_agent.sim.schema import defaults
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.json_wire import PlainJsonValue
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import STACK_HOOKS
 
 from .scoped_profiles import resolve_sku_profile
 
@@ -81,7 +81,7 @@ CLIFF_PLAN_SCHEMA = "mindie-sim.cliff-bench-plan/2"
 SOC_PROBE_SCHEMA = "mindie-sim.soc-probe/1"
 ONBOARDING_CAPTURE_SCHEMA = "mindie-sim.onboarding-capture/1"
 TRAIN_OBSERVATION_MANIFEST_SCHEMA = "mindie-sim.train-observation-manifest/1"
-OBSERVATION_STACK_PACKAGE = STACK_HOOKS.get().default_stack_id.replace("-", "_")
+OBSERVATION_STACK_PACKAGE = DEFAULT_STACK_ID.replace("-", "_")
 OBSERVATION_REVISION_FIELD = f"{OBSERVATION_STACK_PACKAGE}_revision"
 VALID_CLOCK_OPERATORS: tuple[str, ...] = ("busy_union", "elapsed_span")
 DEFAULT_CLOCK_OPERATOR = "elapsed_span"

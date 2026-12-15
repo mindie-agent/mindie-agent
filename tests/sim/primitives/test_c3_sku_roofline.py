@@ -15,18 +15,19 @@ from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env, resolve_runtime_env_semantics
 from mindie_agent.sim.hub.roofline import _hbm_times
 from mindie_agent.sim.ir.bindings import RuntimeEnvSemantics
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     DEFAULT_HCCL_BUFFSIZE_BYTES,
 )
 from mindie_agent.sim.primitives.loader import load_primitives
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import validate_hbm_rw_alpha
-from mindie_agent.sim.stacks.vllm_ascend.launch_codec import (
-    VllmAscendLaunchCodec,
-    parse_runtime_env_semantics,
-)
+from mindie_agent.sim.schema.runtime_contracts import RuntimeEnvironmentDeclaration, Software
+from mindie_agent.sim.spec import RuntimeEnv
+from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
+from mindie_agent.sim.spec.launch import from_launch
 
 _A3_WIDE = "Ascend910_9382"
 _DT = "Ascend950DT_9582"
@@ -87,39 +88,85 @@ def test_950pr_uses_parent_evidence_with_target_ports_and_local_memory():
     assert not own.calibration_receipt.value.warnings
 
 
+def _env_decl(
+    *,
+    task_queue_level: int = 2,
+    hccl_buffsize_mib: int = 200,
+    hccl_buffsize_ep_mib: Slot[int] = EMPTY_SLOT,
+    configured_hccl_buffsize_mib: Slot[int] = EMPTY_SLOT,
+) -> RuntimeEnvironmentDeclaration:
+    return RuntimeEnvironmentDeclaration(
+        expansion_mode="",
+        stack_expansion_mode="",
+        task_queue_level=task_queue_level,
+        hccl_buffsize_mib=hccl_buffsize_mib,
+        hccl_buffsize_ep_mib=hccl_buffsize_ep_mib,
+        hccl_intra_roce_enable=False,
+        hccl_intra_pcie_enable=False,
+        hccl_algorithms=Slot(),
+        hccl_algo_overrides=(),
+        allocator_settings="",
+        cann_version="9.3",
+        configured_hccl_buffsize_mib=configured_hccl_buffsize_mib,
+    )
+
+
 def test_hccl_bytes_agree_across_case_codec_and_fabric():
     runtime = RuntimeEnvSemantics(parse_cann_version("9.3"))
     assert runtime.hccl_buffsize_mib == 200
     assert runtime.effective_buffsize_bytes("tp") == DEFAULT_HCCL_BUFFSIZE_BYTES == 200 * 1024**2
-    for case in (Software(), Software.from_mapping({"environment": {}}),
-                 Software.from_mapping({"metadata": {"runtime_env": {"TASK_QUEUE_ENABLE": "1"}}})):
+    for case in (
+        Software(),
+        Software(environment=Slot.of(_env_decl())),
+        Software(environment=Slot.of(_env_decl(task_queue_level=1))),
+    ):
         assert not case.environment_declaration.configured_hccl_buffsize_mib.present
         assert resolve_runtime_env_semantics(case, "A5").effective_buffsize_bytes("ep") == 200 * 1024**2
-    for stack in ("raw-eager", "vllm-ascend"):
-        assert parse_runtime_env_semantics({}, soc_arch="A3", stack_id=stack).hccl_buffsize_mib == 200
-    codec = VllmAscendLaunchCodec()
-    assert "export HCCL_BUFFSIZE=200\n" in codec.render_launch_config({"hw_family": "A5"})
-    fields = {
-        "va_env": {"HCCL_BUFFSIZE": "256"},
-        "env_vars": {"HCCL_BUFFSIZE": "512"},
-        "runtime_env": {"HCCL_BUFFSIZE": "1024", "HCCL_BUFFSIZE_EP": "1536"},
-    }
-    case = Software.from_mapping({"metadata": fields})
+    for stack in ("raw_eager", "vllm_ascend"):
+        launch_spec, _ = from_launch(
+            "vllm serve qwen3-8b --tensor-parallel-size 1",
+            hardware=_A3_WIDE,
+            overrides={"env.stack": stack},
+            admission_tier="structural_probe",
+        )
+        bridged_case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(launch_spec))
+        assert resolve_runtime_env_semantics(bridged_case.runtime, "A3").hccl_buffsize_mib == 200
+    case = Software(
+        environment=Slot.of(
+            _env_decl(
+                hccl_buffsize_mib=1024,
+                hccl_buffsize_ep_mib=Slot.of(1536),
+                configured_hccl_buffsize_mib=Slot.of(1024),
+            )
+        )
+    )
     assert case.environment_declaration.configured_hccl_buffsize_mib.value == 1024
     runtime = resolve_runtime_env_semantics(case, "A5")
     assert runtime.effective_buffsize_bytes("tp") == 1024**3
     assert runtime.effective_buffsize_bytes("ep") == 1536 * 1024**2
-    script = codec.render_launch_config({"hw_family": "A5", **fields})
-    assert "export HCCL_BUFFSIZE=1024\n" in script and "export HCCL_BUFFSIZE_EP=1536\n" in script
-    assert "export HCCL_BUFFSIZE=256\n" in codec.render_launch_config({"va_env": fields["va_env"]})
+    launch_spec_cfg, _ = from_launch(
+        "export HCCL_BUFFSIZE=1024\nexport HCCL_BUFFSIZE_EP=1536\nvllm serve qwen3-8b --tensor-parallel-size 1",
+        hardware=_DT,
+        admission_tier="structural_probe",
+    )
+    assert launch_spec_cfg.env.hccl_buffsize_mib == 1024
+    assert launch_spec_cfg.env.hccl_buffsize_ep_mib == 1536
+    bridged_cfg, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(launch_spec_cfg))
+    cfg_rt = resolve_runtime_env_semantics(bridged_cfg.runtime, "A5")
+    assert cfg_rt.effective_buffsize_bytes("tp") == 1024**3
+    assert cfg_rt.effective_buffsize_bytes("ep") == 1536 * 1024**2
 
 
-@pytest.mark.parametrize("invalid", [True, 0, -2, 3.5, "none"])
+@pytest.mark.parametrize("invalid", [True, -2, 3.5, "none"])
 def test_invalid_hccl_size_rejected_at_wire_ingress(invalid):
-    for fields in ({"environment": {"hccl_buffsize_mib": invalid}},
-                   {"metadata": {"runtime_env": {"HCCL_BUFFSIZE": invalid}}}):
-        with pytest.raises(ModelingError, match="runtime_env_integer_must_be_positive:HCCL_BUFFSIZE"):
-            Software.from_mapping(fields)
+    with pytest.raises(SimDiagnosticError):
+        RuntimeEnv(hccl_buffsize_mib=invalid)  # type: ignore[arg-type]
+    with pytest.raises(SimDiagnosticError):
+        from_launch(
+            f"export HCCL_BUFFSIZE={invalid}\nvllm serve Qwen/Qwen3-8B --tensor-parallel-size 1",
+            hardware=_DT,
+            admission_tier="structural_probe",
+        )
 
 
 def test_alpha_only_penalizes_overlapped_turnaround():

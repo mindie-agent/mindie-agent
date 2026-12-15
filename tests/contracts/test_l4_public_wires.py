@@ -19,7 +19,6 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts import wire
 from mindie_agent.contracts.codec import CodecError
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.contracts.vocabulary import AGENT_DIRECTIVE, ONBOARDING_TARGETS, SSOT_OWNER_REPO
 from mindie_agent.core.json_stream import iter_records
 from mindie_agent.core.outcome import Deadline
@@ -32,10 +31,19 @@ from mindie_agent.profiler.bench.fabric_probe_fit import fit_calibrated_fabric_p
 from mindie_agent.profiler.bench.operators import export_builder_catalog
 from mindie_agent.profiler.sim_export import use_sim_export_services
 from mindie_agent.profiler.sim_export.sim_bridge import export_sim_case
-from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.structure import export_structure
-from mindie_agent.sim.schema.json_wire import plain_json_object
+from mindie_agent.sim.frontend import build_logical_graph
+from mindie_agent.sim.prediction.structure_graph import build_structure_graph
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    PrefillRequest,
+    SimulationSpec,
+    WorkloadSpec,
+)
+from mindie_agent.sim.structure.export import project_structure
 
 TESTS = Path(__file__).resolve().parents[1]
 CAPTURES = TESTS / "profiler/fixtures"
@@ -52,12 +60,43 @@ def roundtrip(read, write, producer):
     return body
 
 
-def test_model_structure_from_real_sim_export():
-    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = compose_case(
-        "deepseek-v3.2", "a3", tp=4, ep=1, prompt_tokens=64, output_tokens=4, layers=2, admission_mode=mode,
+def _export_clean_model_structure() -> dict[str, object]:
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=4),
+        parallel=ParallelSpec(tp=4, dp=1, ep=1),
+        opt=OptimizationSpec(quant="bf16"),
+        workload=WorkloadSpec(prompt_tokens=64, output_tokens=4, concurrency=1),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
     )
-    producer = export_structure(case, phase="prefill", tokens=4, admission_mode=mode)
+    scenario = resolve_scenario(spec)
+    step = resolve_step(scenario, PrefillRequest(bs=1, prompt_len=4, prefix_len=0))
+    built = build_logical_graph(step)
+    case = built.bridge.case
+    graphs = {0: dict(built.nodes_by_rank)[0]}
+    raw = build_structure_graph(
+        graphs,
+        model=case.model.to_dict(),
+        execution={
+            "phase": "prefill",
+            "tokens": 4,
+            "context": 0,
+            "sequences": 1,
+            "scope": "model",
+            "software": {
+                "parallel": case.runtime.parallel.to_dict(),
+                "kv_block_size": case.runtime.kv_block_size,
+            },
+        },
+        kernels=case.runtime.kernels,
+        resource_graphs=graphs,
+    )
+    return project_structure(raw)
+
+
+def test_model_structure_from_real_sim_export():
+    producer = _export_clean_model_structure()
     structure = roundtrip(wire.read_model_structure, wire.write_model_structure, producer)
     assert len(structure.nodes) == len(producer["nodes"])
     assert structure.nodes[0].project()["op_id"] == producer["nodes"][0]["op_id"]
@@ -183,8 +222,7 @@ def test_five_key_sim_case_a3_placement():
             },
         }
     )
-    parsed = parse_case(exported)
-    runtime = plain_json_object(parsed.runtime.to_dict())
+    runtime = exported["runtime"]
     producer = {
         "hardware": {
             key: exported["machine"][key] for key in ("architecture", "sku", "num_devices")
@@ -205,7 +243,7 @@ def test_five_key_sim_case_a3_placement():
         },
     }
     case = roundtrip(wire.read_sim_case, wire.write_sim_case, producer)
-    assert case.parallelism.project()["tp"] == parsed.runtime.parallel.tp == 4
+    assert case.parallelism.project()["tp"] == runtime["parallel"]["tp"] == 4
     assert case.runtime.project()["profiler_provenance"]["no_forward_latency_leakage"]
 
 
@@ -318,11 +356,7 @@ assert not {'mindie_sim', 'mindie_profiler', 'torch', 'torch_npu'} & sys.modules
 
 
 def test_model_structure_legacy_carriers_require_explicit_migration():
-    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = compose_case(
-        "deepseek-v3.2", "a3", tp=4, ep=1, prompt_tokens=64, output_tokens=4, layers=2, admission_mode=mode,
-    )
-    current = export_structure(case, phase="prefill", tokens=4, admission_mode=mode)
+    current = _export_clean_model_structure()
     archived = dict(current)
     archived["layers"] = archived.pop("nodes")
     archived["cohorts"] = archived.pop("subgraphs")

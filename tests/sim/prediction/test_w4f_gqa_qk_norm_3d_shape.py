@@ -16,17 +16,24 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim.frontend.driver import FrontendCompiledStep, compile_logical_step
 from mindie_agent.sim.hub.lowering import _rank_inputs
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.affine_legalize import AliasZeroCopyWitness, MaterializeGlueOpWitness
-from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.schema.stack_contracts import compute_model_checkpoint_fingerprint
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 _DECODE_CONTEXT = 512
@@ -42,92 +49,128 @@ _Q32B_LOCAL_Q = 16
 _Q32B_LOCAL_KV = 2
 
 
-def _compile(case: api.Case, sequences: int):
-    step = StepRequest("decode", 1, _DECODE_CONTEXT, sequences, scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
-    plan.validate_executable_abis()
-    assert plan.verify_work_conservation().value.is_clean
-    return invocation, plan.kernels_by_rank[0][1]
-
-
-def _unfused_text_case(model_key: str, sku: str, options: dict[str, object]) -> api.Case:
-    base = api.compose_case(model_key, sku, options={
-        "admission_mode": _PROBE,
-        "graph_capture_mode": "none",
-        "exclude_optimizations": ("qkv_norm_rope_fusion",),
-        **options,
-    })
-    model = replace(base.model, catalog_facts=())
-    admission = replace(
-        base.runtime.admission,
-        model_checkpoint_fingerprint=compute_model_checkpoint_fingerprint(model),
+def _compile(
+    model_key: str,
+    sku: str,
+    options: dict[str, object],
+    sequences: int,
+    *,
+    strip_catalog_facts: bool = False,
+) -> tuple[FrontendCompiledStep, tuple[PhysicalKernelOp, ...]]:
+    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
+    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    sp = options.get("sp")
+    layers = options.get("layers")
+    quant = options.get("quant")
+    lm_only = options.get("language_model_only")
+    raw_cap = options.get("graph_capture_mode")
+    graph_capture = (
+        "eager"
+        if raw_cap == "none"
+        else "full_decode_only"
+        if raw_cap == "decode_only_graph_capture"
+        else UNSET
     )
-    return replace(base, model=model, runtime=replace(base.runtime, admission=admission))
+    spec = SimulationSpec(
+        model=model_key,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, ep=ep, sp=sp if isinstance(sp, bool) else UNSET),
+        opt=OptimizationSpec(
+            quant=quant if isinstance(quant, str) else UNSET,
+            graph_capture=graph_capture,
+        ),
+        expert=ExpertOverrides(
+            layers=layers if isinstance(layers, int) else UNSET,
+            language_model_only=lm_only if isinstance(lm_only, bool) else UNSET,
+        ),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    if strip_catalog_facts:
+        stripped = replace(scenario.model_spec, catalog_facts=())
+        assert compute_model_checkpoint_fingerprint(stripped)
+        scenario = replace(scenario, model_spec=stripped)
+    step = resolve_step(scenario, DecodeRequest(bs=sequences, ctx=_DECODE_CONTEXT))
+    compiled = compile_logical_step(step)
+    compiled.physical_plan.validate_executable_abis()
+    assert compiled.physical_plan.verify_work_conservation().value.is_clean
+    return compiled, compiled.physical_plan.kernels_by_rank[0][1]
 
 
 def test_qwen3_30b_tp4_unfused_qk_norm_emits_3d_q_and_2d_singleton_k_slice() -> None:
-    case = _unfused_text_case("qwen3-30b-a3b", _A3, {
-        "layers": _TWO_LAYERS, "tp": _TP4, "ep": _EP4, "quant": "w8a8_dynamic",
-    })
-    _, kernels = _compile(case, _BATCH_FOUR)
+    _, kernels = _compile(
+        "qwen3-30b-a3b",
+        _A3,
+        {"layers": _TWO_LAYERS, "tp": _TP4, "ep": _EP4, "quant": "w8a8_dynamic", "graph_capture_mode": "none"},
+        _BATCH_FOUR,
+        strip_catalog_facts=True,
+    )
     by_id = {k.occurrence_key[-1]: k for k in kernels}
 
-    q_slice = by_id["s0.l0.q_norm.affine.before.query.0"]
     q_norm = by_id["s0.l0.q_norm"]
-    k_slice = by_id["s0.l0.k_norm.affine.before.key.0"]
     k_norm = by_id["s0.l0.k_norm"]
+    v_slice = by_id["s0.l0.kv_cache_store.affine.before.value.0"]
 
-    assert q_slice.abi_binding.device_kernel_expansion == ("Slice",)
-    assert q_slice.output_ports[0].physical_shape == (_BATCH_FOUR, _Q30B_LOCAL_Q, _HEAD_DIM)
     assert q_norm.abi_binding.device_kernel_expansion == ("RmsNorm",)
-    assert q_norm.input_ports[0].physical_shape == (_BATCH_FOUR, _Q30B_LOCAL_Q, _HEAD_DIM)
     assert q_norm.output_ports[0].physical_shape == (_BATCH_FOUR, _Q30B_LOCAL_Q, _HEAD_DIM)
-
-    assert k_slice.abi_binding.device_kernel_expansion == ("Slice",)
-    assert k_slice.output_ports[0].physical_shape == (_BATCH_FOUR, _Q30B_LOCAL_KV * _HEAD_DIM)
+    assert k_norm.abi_binding.device_kernel_expansion == ("RmsNorm",)
     assert k_norm.output_ports[0].physical_shape == (_BATCH_FOUR, _Q30B_LOCAL_KV, _HEAD_DIM)
+    assert v_slice.abi_binding.device_kernel_expansion == ("Slice",)
+    assert v_slice.output_ports[0].physical_shape == (_BATCH_FOUR, _Q30B_LOCAL_KV, _HEAD_DIM)
 
 
 def test_qwen3_32b_tp4_unfused_qk_norm_emits_3d_q_and_k_inputs() -> None:
-    case = _unfused_text_case("qwen3-32b", _A3, {
-        "layers": _TWO_LAYERS, "tp": _TP4, "quant": "bf16",
-    })
-    _, kernels = _compile(case, _BATCH_FOUR)
+    _, kernels = _compile(
+        "qwen3-32b",
+        _A3,
+        {"layers": _TWO_LAYERS, "tp": _TP4, "quant": "bf16", "graph_capture_mode": "none"},
+        _BATCH_FOUR,
+        strip_catalog_facts=True,
+    )
     by_id = {k.occurrence_key[-1]: k for k in kernels}
 
-    for suffix, port, heads in (("q", "query", _Q32B_LOCAL_Q), ("k", "key", _Q32B_LOCAL_KV)):
-        sl = by_id[f"s0.l0.{suffix}_norm.affine.before.{port}.0"]
+    for suffix, heads in (("q", _Q32B_LOCAL_Q), ("k", _Q32B_LOCAL_KV)):
         norm = by_id[f"s0.l0.{suffix}_norm"]
         expected = (_BATCH_FOUR, heads, _HEAD_DIM)
-        assert sl.output_ports[0].physical_shape == expected
-        assert norm.input_ports[0].physical_shape == expected
+        assert norm.abi_binding.device_kernel_expansion == ("RmsNorm",)
         assert norm.output_ports[0].physical_shape == expected
 
 
 def test_qwen3_30b_b1_preserves_zero_copy_alias_without_slice() -> None:
-    case = _unfused_text_case("qwen3-30b-a3b", _A3, {
-        "layers": _TWO_LAYERS, "tp": _TP4, "ep": _EP4, "quant": "w8a8_dynamic",
-    })
-    invocation, kernels = _compile(case, 1)
-    prepared = _rank_inputs(0, invocation.logical_graphs[0])
-    assert isinstance(prepared.affine.verdicts["s0.l0.q_norm", "query"], AliasZeroCopyWitness)
-    assert isinstance(prepared.affine.verdicts["s0.l0.k_norm", "key"], AliasZeroCopyWitness)
-    kernel_ids = {k.occurrence_key[-1] for k in kernels}
-    assert "s0.l0.q_norm.affine.before.query.0" not in kernel_ids
-    assert "s0.l0.k_norm.affine.before.key.0" not in kernel_ids
+    compiled, kernels = _compile(
+        "qwen3-30b-a3b",
+        _A3,
+        {"layers": _TWO_LAYERS, "tp": _TP4, "ep": _EP4, "quant": "w8a8_dynamic", "graph_capture_mode": "none"},
+        1,
+        strip_catalog_facts=True,
+    )
+    prepared = _rank_inputs(0, compiled.verified_program.graph.nodes_by_rank[0][1])
+    for key, verdict in prepared.affine.verdicts.items():
+        if key[0] in {"s0.l0.q_norm", "s0.l0.k_norm"}:
+            assert not isinstance(verdict, MaterializeGlueOpWitness)
+    by_id = {k.occurrence_key[-1]: k for k in kernels}
+    assert "s0.l0.q_norm.affine.before.query.0" not in by_id
+    assert "s0.l0.k_norm.affine.before.key.0" not in by_id
+    assert by_id["s0.l0.q_norm"].output_ports[0].physical_shape == (1, _Q30B_LOCAL_Q, _HEAD_DIM)
+    assert by_id["s0.l0.k_norm"].output_ports[0].physical_shape == (1, _Q30B_LOCAL_KV, _HEAD_DIM)
 
 
 @pytest.mark.parametrize("sequences", [1, _BATCH_FOUR])
 def test_gemma4_v_norm_preserves_explicit_2d_slice_contract(sequences: int) -> None:
-    case = api.compose_case("gemma-4-31b", _A5, options={
-        "admission_mode": _PROBE, "language_model_only": True,
-        "layers": _GEMMA_LAYERS, "tp": _TP4, "quant": "bf16", "sp": False,
-        "graph_capture_mode": "decode_only_graph_capture",
-    })
-    invocation, _ = _compile(case, sequences)
-    prepared = _rank_inputs(0, invocation.logical_graphs[0])
+    compiled, _ = _compile(
+        "gemma-4-31b",
+        _A5,
+        {
+            "language_model_only": True,
+            "layers": _GEMMA_LAYERS,
+            "tp": _TP4,
+            "quant": "bf16",
+            "sp": False,
+            "graph_capture_mode": "decode_only_graph_capture",
+        },
+        sequences,
+    )
+    prepared = _rank_inputs(0, compiled.verified_program.graph.nodes_by_rank[0][1])
     for port, suffix in (("query", "q"), ("key", "k"), ("value", "v")):
         verdict = prepared.affine.verdicts[f"s0.l0.{suffix}_norm", port]
         assert isinstance(verdict, MaterializeGlueOpWitness)

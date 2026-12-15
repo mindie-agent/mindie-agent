@@ -17,7 +17,6 @@ from typing import cast
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,
@@ -28,6 +27,8 @@ from scripts.dev.audit_stage_e_launch_parity import (
     plan_launches,
     read_device_types,
 )
+from tests.sim.hub._fixtures import compose_hub_case as compose_case
+from tests.sim.hub._fixtures import evaluate_hub_step as evaluate_step
 
 pytestmark = pytest.mark.tier0
 

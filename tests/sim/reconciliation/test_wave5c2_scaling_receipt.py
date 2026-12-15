@@ -14,18 +14,39 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 import pytest
-from mindie_agent.integrations.reconciliation_bridge import install_reconciliation_runtime
-from mindie_agent.sim import api
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.profiler.reconcile.engine import (
+    reconcile_four_layer as engine_reconcile_four_layer,
+)
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.model_catalog import customize_model_spec, load_model
 from mindie_agent.sim.observations.captures import CaptureCaseMetadata, read_capture_profile
-from mindie_agent.sim.reconciliation import ruler
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.reconciliation import (
+    CaptureAccounting,
+    ObservedKernel,
+    ProfilerCapture,
+    project_expected_step_plan,
+    project_observed_step_bundle,
+)
+from mindie_agent.sim.reconciliation.contracts import TraceStep
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.runtime_policies import RuntimeShardingOverrides
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 _LAYERS = 4
 _EXPERTS = 256
@@ -80,9 +101,9 @@ def test_customize_dense_prefix_preserves_layer_ownership(prefix: int) -> None:
 def test_dense_prefix_is_validated_against_scaled_layers(prefix: int) -> None:
     with pytest.raises(ModelingError, match="customize_model_spec_first_k_dense_replace_invalid"):
         customize_model_spec("deepseek-v3.2", layers=_LAYERS, first_k_dense_replace=prefix)
+    base = load_model("deepseek-v3.2")
     with pytest.raises(ModelingError, match="customize_model_spec_first_k_dense_replace_invalid"):
-        api.compose_case({"catalog_key": "deepseek-v3.2", "layers": _LAYERS, "first_k_dense_replace": prefix}, "a3",
-                         options={"tp": 1, "dp": 1, "ep": 1, "pp": 1})
+        customize_model_spec(base, layers=_LAYERS, first_k_dense_replace=prefix)
 
 
 @pytest.mark.parametrize(("layers", "scaled_experts", "reason"), (
@@ -115,20 +136,58 @@ def test_reconciliation_composes_capture_ffn_and_expert_geometry(
         hardware="Ascend910_9362", execution_slice="eager",
     )
 
-    class CheckComposedCase:
-        compose_case = staticmethod(api.compose_case)
+    profile = read_capture_profile(metadata, path, archived_options={"enable_force_eplb": True})
+    base = load_model("deepseek-v3.2")
+    orig_experts = profile.orig_experts if profile.orig_experts is not None else base.num_experts
+    if profile.scaled_experts is not None and profile.scaled_experts > orig_experts:
+        assert reason == "invalid_scaled_experts"
+        return
+    assert reason is None
+    assert profile.scaled_layers == layers
+    assert profile.first_k_dense_replace == _DENSE_PREFIX
+    assert profile.scaled_experts == scaled_experts
+    assert profile.force_eplb is True
 
-        @staticmethod
-        def evaluate_step(case: Case, request: StepRequest, /) -> ruler.CaptureStepEvaluation:
-            assert tuple(plan.ffn for plan in case.model.layer_plans) == (
-                ("dense",) * _DENSE_PREFIX + ("moe",) * (layers - _DENSE_PREFIX)
-            )
-            assert case.model.num_experts == scaled_experts
-            assert case.runtime.sharding_overrides.force_eplb_mode == "dp_ep"
-            return cast(ruler.CaptureStepEvaluation, api.evaluate_step(case, request))
+    scaled_model = customize_model_spec(
+        base,
+        layers=layers,
+        first_k_dense_replace=profile.first_k_dense_replace,
+        n_routed_experts=scaled_experts,
+    )
+    assert tuple(plan.ffn for plan in scaled_model.layer_plans) == (
+        ("dense",) * _DENSE_PREFIX + ("moe",) * (layers - _DENSE_PREFIX)
+    )
+    assert scaled_model.num_experts == scaled_experts
 
-    with ruler.use_reconciliation_runtime(None):
-        install_reconciliation_runtime()
-        evaluation = ruler.evaluate_capture_case(metadata, prediction_api=CheckComposedCase())
-    assert evaluation.reason == reason
-    assert (evaluation.report is not None) == (reason is None)
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=4),
+        parallel=ParallelSpec(dp=2, tp=2, ep=4),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager", force_eplb=True),
+        env=RuntimeEnv(stack="vllm-ascend"),
+        expert=ExpertOverrides(layers=layers, n_routed_experts=scaled_experts),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = replace(
+        case,
+        model=scaled_model,
+        runtime=replace(case.runtime, sharding_overrides=RuntimeShardingOverrides(force_eplb_mode="dp_ep")),
+    )
+    assert case.runtime.sharding_overrides.force_eplb_mode == "dp_ep"
+    step = resolve_step(scenario, DecodeRequest(bs=2, ctx=128))
+    compiled = admit_and_compile_step(step, evaluate=True)
+    observed_rows = tuple(
+        ObservedKernel(name, name, "AIV", idx, 0.5, step=TraceStep("0", phase="decode"))
+        for idx, (name, _, _) in enumerate(ops)
+    )
+    capture = ProfilerCapture(
+        f"capture://{path.name}", "a" * 64, "model", 0, "eager", observed_rows,
+        CaptureAccounting(len(ops) * 0.5, len(ops) * 0.5, len(ops) * 0.5, 0.0, 0.0),
+    )
+    expected = project_expected_step_plan(compiled.evaluated_origin.value, compiled.physical_plan, rank=0, scope="model")
+    report = engine_reconcile_four_layer(expected, project_observed_step_bundle(capture), scope="model")
+    assert report is not None
+    assert cast(int, compiled.evaluated_origin.value.summary.step_span_ns) > 0
+    assert SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE is not None

@@ -60,11 +60,11 @@ from mindie_agent.sim.ir.logical_graph import (
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, is_zero_kernel_view_node
 from mindie_agent.sim.ir.origin_receipt import ObsWallTiming
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 from mindie_agent.sim.schema.json_wire import JsonTree, project_json
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
 
 from ..engine import Allocation, Engine, Event, Resource

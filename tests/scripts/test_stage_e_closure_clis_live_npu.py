@@ -21,7 +21,7 @@ from mindie_agent.contracts.stage_e_admission import (
     STAGE_E_OFFICIAL_TRACK_PINS,
     StackReleasePin,
 )
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from scripts.ci.sim.weekly_track_audit import main as audit
 from scripts.dev.detect_upstream_delta import main as detect
 from scripts.dev.ingest_truth_pool import main as ingest

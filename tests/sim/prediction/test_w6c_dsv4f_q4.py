@@ -16,15 +16,23 @@ import os
 from collections import Counter
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.overrides import UNSET
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 _RC1 = StackReleasePin.ASCEND_V0340RC1.value
@@ -34,13 +42,27 @@ _BATCH = 4
 
 
 def _compile(model: str, sku: str, options: dict[str, object]) -> tuple[tuple[PhysicalKernelOp, ...], dict[str, object]]:
-    case = compose_case(model, sku, options={"admission_mode": _PROBE, "layers": _LAYERS, "stack_version": _RC1, **options})
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, _CTX, _BATCH, scope="model", admission_mode=_PROBE))
-    comp = spine.compile_invocation(inv.program, inv)
+    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
+    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    quant = options.get("quant")
+    kv_dtype = options.get("kv_cache_dtype")
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, ep=ep),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin=_RC1),
+        opt=OptimizationSpec(
+            quant=quant if isinstance(quant, str) else UNSET,
+            kv_cache_dtype=kv_dtype if isinstance(kv_dtype, str) else UNSET,
+        ),
+        expert=ExpertOverrides(layers=_LAYERS),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    comp = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=_BATCH, ctx=_CTX)))
     comp.physical_plan.validate_executable_abis()
     assert comp.physical_plan.verify_work_conservation().value.is_clean
-    lowerings = case.runtime.kernels.get("lowerings", {})
+    lowerings = comp.build_result.bridge.case.runtime.kernels.get("lowerings", {})
     return dict(comp.physical_plan.kernels_by_rank)[0], dict(lowerings) if isinstance(lowerings, dict) else {}
 
 
@@ -75,7 +97,7 @@ def test_live_npu_weighted_pool_norm_epilogue_matches_reference() -> None:
     import torch_npu
 
     assert torch_npu.npu.is_available()
-    dev = torch.device("npu", torch_npu.npu.current_device())
+    dev = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(0)
     ratio, width = 4, 512
     kv, score = torch.randn(ratio, width), torch.randn(ratio, width)

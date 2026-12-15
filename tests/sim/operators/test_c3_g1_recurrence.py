@@ -19,14 +19,14 @@ from math import ceil
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.ir.leaf_specs import RecurrentKernelSpec
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 
@@ -43,10 +43,10 @@ def test_decode_assigns_each_head_once_and_keeps_the_whole_state_in_ub(rows: int
         "concurrency": rows * 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 0,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    step = StepRequest("decode", 1, 4096, (rows, rows), scope="body", admission_mode=_PROBE)
+    step = StepRequest("decode", 1, 4096, rows, scope="body", admission_mode=_PROBE)
     _, env, _, plan = compile_origin_step(case, step)
     hw = env.hardware
-    (op,) = (k for k in plan.kernels_by_rank[0][1] if k.occurrence_key[-1] == "s0.l0.decode_recurrent_scan")
+    (op,) = (k for k in plan.kernels_by_rank[0][1] if k.occurrence_key[-1] == "s0.l0.gdn")
     assert isinstance(op.spec, RecurrentKernelSpec)
     spec = op.spec
     gdn = spec.gdn.value
@@ -81,7 +81,7 @@ def test_fla_decode_uses_grouped_heads_and_request_slots(rows: int, blocks: int)
     })
     _, env, _, plan = compile_origin_step(case, StepRequest("decode", 1, 4096, rows, scope="body", admission_mode=_PROBE))
     plan.validate_executable_abis()
-    (op,) = (k for k in plan.kernels_by_rank[0][1] if k.occurrence_key[-1] == "s0.l0.decode_recurrent_scan")
+    (op,) = (k for k in plan.kernels_by_rank[0][1] if k.occurrence_key[-1] == "s0.l0.gdn")
     assert isinstance(op.spec, RecurrentKernelSpec)
     assert op.abi_binding.aclnn_symbol == "aclnnRecurrentGatedDeltaRuleV2"
     assert op.abi_binding.launch_path == "fla_npu"
@@ -98,7 +98,7 @@ def test_fla_decode_uses_grouped_heads_and_request_slots(rows: int, blocks: int)
     assert ports["ssm_state_indices"].logical_shape == (rows,)
     assert ports["g"].logical_shape == ports["beta"].logical_shape == (rows, 8)
     if rows > 1:
-        assert (ports["g"].producer_port_name, ports["beta"].producer_port_name) == ("alpha", "beta")
+        assert (ports["g"].producer_port_name, ports["beta"].producer_port_name) == ("g", "beta")
     registry = DefaultLeafFamilyRegistry()
     target = leaf_occurrence(op, registry)
     program = registry.lookup(target).kernel.build_program(target, env.hardware)

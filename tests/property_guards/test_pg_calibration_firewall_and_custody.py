@@ -15,6 +15,9 @@ from hashlib import sha256
 
 import pytest
 from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
+from mindie_agent.integrations.sim_adapter import (
+    load_sim_calibration_bundle as load_sim_bundle,
+)
 from mindie_agent.sim.calibration import fit_primitives, seal_calibration_bundle
 from mindie_agent.sim.calibration.primitive_fitter import (
     FabricSample,
@@ -26,12 +29,6 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.primitives.sealer import load_sku_hardware_spec
-from mindie_agent.sim.public.calibration_bundle import (
-    _build_calibrated_solver_hardware,
-)
-from mindie_agent.sim.public.calibration_bundle import (
-    load_calibration_bundle as load_sim_bundle,
-)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.workflows.calibrate_stack import (
     CalibrationBundleIntegrityError,
@@ -199,24 +196,12 @@ def test_pg05_fabric_override_admission():
     measured = resolve_hardware_env(SKU, fabric_profile=Slot.of(profile))
     assert measured.calibration_receipt.value.fabric_tiers_applied == ("d2d_intra_node",)
     assert measured.fabric.value.tier("d2d_intra_node").value.service_bw_gbps == 40
-    bundle = {"fabric_profile": profile}
-    _, kv_bw, _, _ = _build_calibrated_solver_hardware(
-        SKU, {**bundle, "bundle_sha256": canonical_bundle_sha256(bundle)},
-        deployment_mode="pd_disaggregated",
-    )
-    assert kv_bw == 40
     for invalid in ({**profile, "usable_for_link_override": False}, {**profile, "status": "unmeasured"},
                     {**profile, "tiers": {"d2d_intra_node": {
                         "operations": {"allgather": {**row, "timing_mode": "host_fallback"}},
                     }}}):
         with pytest.raises(ModelingError, match="fabric_fit_unqualified"):
             resolve_hardware_env(SKU, fabric_profile=Slot.of(invalid))
-        invalid_bundle = {"fabric_profile": invalid}
-        with pytest.raises(ModelingError, match="fabric_fit_unqualified"):
-            _build_calibrated_solver_hardware(
-                SKU, {**invalid_bundle, "bundle_sha256": canonical_bundle_sha256(invalid_bundle)},
-                deployment_mode="pd_disaggregated",
-            )
     assert resolve_hardware_env(SKU).links == baseline.links
 
 

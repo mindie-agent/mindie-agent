@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan
 from mindie_agent.sim.catalog.weights import mandatory_checkpoint_hbm_bytes
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import PhysicalRankMap
 from mindie_agent.sim.schema.json_wire import (
     PlainJsonValue,
@@ -37,6 +36,7 @@ from mindie_agent.sim.schema.json_wire import (
 )
 from mindie_agent.sim.schema.memory import DieResidentReceipt, ResidentMemoryReceipt
 from mindie_agent.sim.schema.parallel import RankCoord
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 from .cache import _MemoryCacheMixin
 from .residency import _wire_int

@@ -51,11 +51,11 @@ from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.prediction.runtime.contracts import JsonField
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
 from mindie_agent.sim.schema.model_types import LayerPlan, ModelLoweringHints, QuantSpec
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import LayerCohortPlan, LayerCohortSpec
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -63,7 +63,6 @@ from ..fusion_regions import lookup_or
 from .streams import _node_physical_key_logical, _node_primary_dtype, _node_wire_bytes
 
 if TYPE_CHECKING:
-    from ..body_defaults import LogicalTargetGraphSet
     from ..evaluation import EvaluationContext, ExecutionProgramSelection
     from ..graph_analysis import (
         _ExecutionSummary,
@@ -79,6 +78,7 @@ if TYPE_CHECKING:
     from ..runtime.engine import Engine
     from ..runtime.host_submission import StarsDescriptorQueue
     from ..runtime.stage import Program, ProgramRuntime
+    from ..structure_types import LogicalTargetGraphSet
 
     _ProgramSelection = ExecutionProgramSelection | Mapping[str, Recipe]
     _LogicalCohortReplay = tuple[_GraphResult, dict[int, tuple[LogicalOpNode, ...]], dict[str, str]]
@@ -2731,7 +2731,7 @@ def _wrap_logical_graph_arg(
     graphs: Mapping[int, tuple[LogicalOpNode, ...]],
     target_graph_set: LogicalTargetGraphSet | None,
 ) -> Mapping[int, tuple[LogicalOpNode, ...]]:
-    from mindie_agent.sim.prediction.body_defaults import LogicalTargetGraphSet
+    from mindie_agent.sim.prediction.structure_types import LogicalTargetGraphSet
 
     return (
         LogicalTargetGraphSet(
@@ -2857,8 +2857,8 @@ def execute_native_cohort_graph_logical(
     _options: _CohortExecOptions | None = None,
 ) -> _LogicalCohortReplay | tuple[_GraphResult, None, dict[str, str]]:
     """Execute native SSA ``0..L-1 + final`` graphs via certified cohort reduction on ONE Engine."""
-    from mindie_agent.sim.prediction.body_defaults import LogicalTargetGraphSet
     from mindie_agent.sim.prediction.graph_analysis import graph_costs
+    from mindie_agent.sim.prediction.structure_types import LogicalTargetGraphSet
 
     target_gs = graphs if isinstance(graphs, LogicalTargetGraphSet) else None
     opts = _options if _options is not None else _CohortExecOptions(

@@ -16,6 +16,9 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.profiler.reconcile.classify import classify_observed_pmu_bottleneck
+from mindie_agent.profiler.reconcile.engine import (
+    reconcile_four_layer as engine_reconcile_four_layer,
+)
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.profiler.reconcile.layers import reconcile_layers
 from mindie_agent.profiler.reconcile.op_align import (
@@ -36,7 +39,8 @@ from mindie_agent.sim.reconciliation import (
     CaptureAccounting,
     ObservedKernel,
     ProfilerCapture,
-    reconcile_four_layer,
+    project_expected_step_plan,
+    project_observed_step_bundle,
 )
 from mindie_agent.sim.reconciliation.contracts import KernelPMU
 from mindie_agent.sim.reconciliation.projection import _project_hardware, project_expected_kernel
@@ -233,7 +237,9 @@ def test_four_layer_report_uses_observed_intervals_and_serializes_busy_times(pre
     digest = "1" * 64
     capture = ProfilerCapture(f"capture://test/model/{digest}", digest, "model", 0, "eager",
                               overlapping_kernels, CaptureAccounting(23, 18, 26, 3, 5))
-    report = reconcile_four_layer(receipt, plan, capture, scope="model", fit_capture_uris=())
+    expected = project_expected_step_plan(receipt, plan, rank=capture.rank, scope="model", fit_capture_uris=())
+    observed = project_observed_step_bundle(capture)
+    report = engine_reconcile_four_layer(expected, observed, scope="model")
     diff, = report.layer2_regions
     _assert_clean_busy_times(diff, subtotal_us=26.0)
     row, = json.loads(json.dumps(json_payload(report)))["layer2_regions"]

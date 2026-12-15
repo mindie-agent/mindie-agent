@@ -20,10 +20,13 @@ from mindie_agent.sim.ir.total_values import JsonObject
 
 from .affine_legalize import BITS_PER_BYTE, is_dense_bits
 from .bindings import (
+    BufferName,
     DTypeCode,
     LayerQuantBinding,
     LogicalSourceBinding,
     ModelingError,
+    PortName,
+    RegionId,
     ResolvedCheckpointQuant,
     ValidatedDomainId,
     _cache_canonical_defaults,
@@ -42,17 +45,39 @@ from .op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
     EMPTY_OP_SHARDING_CONTRACT,
+    CaptureMode,
     OpPortContract,
     OpQuantContract,
     OpShardingContract,
     PhysicalCaptureDeclaration,
 )
 from .op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttributes
-from .op_enums import KernelFamily, PcpLanePolicy, QuantRole
+from .op_enums import KernelFamily, PcpLanePolicy, QuantRole, parse_state_obligation_plane
 from .op_enums import StateObligationPlane as StateObligationPlane
 from .op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT, OpExecutionContract
 from .op_semantics import CollectiveSemantics, OpAlgebraicSemantics
 from .provenance import EMPTY_PROVENANCE, OpaqueProvenance
+from .tensor_geometry import (
+    AbiPhysicalViewGeom as AbiPhysicalViewGeom,
+)
+from .tensor_geometry import (
+    AllocatedStorageGeom as AllocatedStorageGeom,
+)
+from .tensor_geometry import (
+    ExplicitPaddingPlan as ExplicitPaddingPlan,
+)
+from .tensor_geometry import (
+    FourLayerTensorGeometry as FourLayerTensorGeometry,
+)
+from .tensor_geometry import (
+    LogicalTensorGeom as LogicalTensorGeom,
+)
+from .tensor_geometry import (
+    PortFourLayerGeometry as PortFourLayerGeometry,
+)
+from .tensor_geometry import (
+    StepAccessFootprint as StepAccessFootprint,
+)
 from .total_values import EMPTY_SLOT, Slot
 
 _SHA256_HEX_LENGTH = 64
@@ -332,6 +357,234 @@ class SuperKernelRegionSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class StateHandleId(ValidatedDomainId):
+    """Validated logical mutable state handle identity."""
+
+
+@dataclass(frozen=True, slots=True)
+class TransactionId(ValidatedDomainId):
+    """Validated state transaction scope identity."""
+
+
+@dataclass(frozen=True, slots=True)
+class StreamId(ValidatedDomainId):
+    """Validated execution stream identity."""
+
+
+@dataclass(frozen=True, slots=True)
+class EventId(ValidatedDomainId):
+    """Validated cross-stream synchronization event identity."""
+
+
+StateAliasKind: TypeAlias = Literal[
+    "inplace_scatter", "inplace_update", "inplace_slice_write", "paged_slot_scatter", "recurrent_slot_update",
+]
+StateTransactionAction: TypeAlias = Literal["begin", "commit", "rollback"]
+CrossStreamEventKind: TypeAlias = Literal["record_event", "wait_event"]
+CaptureIntentMode: TypeAlias = CaptureMode | Literal["decode_only_graph_capture", "full_and_piecewise"]
+CaptureVerificationState: TypeAlias = Literal["unverified_frontend_intent"]
+
+_STATE_ALIAS_KINDS: frozenset[str] = frozenset({
+    "inplace_scatter", "inplace_update", "inplace_slice_write", "paged_slot_scatter", "recurrent_slot_update",
+})
+_STATE_TX_ACTIONS: frozenset[str] = frozenset({"begin", "commit", "rollback"})
+_EVENT_KINDS: frozenset[str] = frozenset({"record_event", "wait_event"})
+_CAPTURE_INTENT_MODES: frozenset[str] = frozenset({
+    "eager", "aclgraph_full", "aclgraph_piecewise", "decode_only_graph_capture", "full_and_piecewise",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class StateVersionRef:
+    """Declarative versioned reference to one mutable logical state plane."""
+
+    state_id: StateHandleId
+    plane: StateObligationPlane
+    version: int
+    native_layer_id: Slot[int] = EMPTY_SLOT
+    replica: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.state_id) is not StateHandleId:
+            raise ModelingError(f"state_version_ref_invalid_state_id:{self.state_id!r}")
+        parse_state_obligation_plane(self.plane)
+        if type(self.version) is not int or self.version < 0:
+            raise ModelingError(f"state_version_ref_invalid_version:{self.version!r}")
+        if self.native_layer_id.present and (type(self.native_layer_id.value) is not int or self.native_layer_id.value < 0):
+            raise ModelingError(f"state_version_ref_invalid_layer:{self.native_layer_id.value!r}")
+        if type(self.replica) is not int or self.replica < 0:
+            raise ModelingError(f"state_version_ref_invalid_replica:{self.replica!r}")
+
+    def next_version(self) -> StateVersionRef:
+        return StateVersionRef(
+            self.state_id, self.plane, self.version + 1,
+            native_layer_id=self.native_layer_id, replica=self.replica,
+        )
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "state_id": encode(self.state_id), "plane": encode(self.plane), "version": encode(self.version),
+            "native_layer_id": encode(self.native_layer_id), "replica": encode(self.replica),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StateAliasSpec:
+    """Declarative in-place state aliasing from consumed version ``v`` to produced ``v + 1``."""
+
+    input_state: StateVersionRef
+    output_state: StateVersionRef
+    alias_kind: StateAliasKind
+    backing_pool_id: Slot[BufferName] = EMPTY_SLOT
+    indexed_by_port: Slot[PortName] = EMPTY_SLOT
+    transaction_id: Slot[TransactionId] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        if self.alias_kind not in _STATE_ALIAS_KINDS:
+            raise ModelingError(f"state_alias_invalid_kind:{self.alias_kind!r}")
+        if (
+            self.input_state.state_id != self.output_state.state_id
+            or self.input_state.plane != self.output_state.plane
+            or self.input_state.replica != self.output_state.replica
+        ):
+            raise ModelingError("state_alias_identity_mismatch")
+        if self.output_state.version != self.input_state.version + 1:
+            raise ModelingError(
+                f"state_alias_non_monotonic_version:{self.input_state.version}->{self.output_state.version}"
+            )
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "input_state": encode(self.input_state), "output_state": encode(self.output_state),
+            "alias_kind": encode(self.alias_kind), "backing_pool_id": encode(self.backing_pool_id),
+            "indexed_by_port": encode(self.indexed_by_port), "transaction_id": encode(self.transaction_id),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StateTransactionOp:
+    """Declarative state transaction lifecycle op (``begin`` / ``commit`` / ``rollback``)."""
+
+    transaction_id: TransactionId
+    action: StateTransactionAction
+    state_id: StateHandleId
+    plane: StateObligationPlane
+    checkpoint_version: int
+    active_version: int
+    replica: int = 0
+    accepted_tokens: Slot[int] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        if type(self.transaction_id) is not TransactionId:
+            raise ModelingError(f"state_transaction_invalid_tx_id:{self.transaction_id!r}")
+        if self.action not in _STATE_TX_ACTIONS:
+            raise ModelingError(f"state_transaction_invalid_action:{self.action!r}")
+        if type(self.state_id) is not StateHandleId:
+            raise ModelingError(f"state_transaction_invalid_state_id:{self.state_id!r}")
+        parse_state_obligation_plane(self.plane)
+        if type(self.checkpoint_version) is not int or self.checkpoint_version < 0:
+            raise ModelingError(f"state_transaction_invalid_checkpoint:{self.checkpoint_version!r}")
+        if type(self.active_version) is not int or self.active_version < self.checkpoint_version:
+            raise ModelingError(
+                f"state_transaction_active_below_checkpoint:{self.active_version}<{self.checkpoint_version}"
+            )
+        if self.action == "begin" and self.active_version != self.checkpoint_version:
+            raise ModelingError(
+                f"state_transaction_begin_version_mismatch:{self.active_version}!={self.checkpoint_version}"
+            )
+        if type(self.replica) is not int or self.replica < 0:
+            raise ModelingError(f"state_transaction_invalid_replica:{self.replica!r}")
+        if self.accepted_tokens.present and (type(self.accepted_tokens.value) is not int or self.accepted_tokens.value < 0):
+            raise ModelingError(f"state_transaction_invalid_accepted_tokens:{self.accepted_tokens.value!r}")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "transaction_id": encode(self.transaction_id), "action": encode(self.action),
+            "state_id": encode(self.state_id), "plane": encode(self.plane),
+            "checkpoint_version": encode(self.checkpoint_version), "active_version": encode(self.active_version),
+            "replica": encode(self.replica), "accepted_tokens": encode(self.accepted_tokens),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CrossStreamEventSpec:
+    """Explicit cross-stream synchronization event (never disguised as a data tensor)."""
+
+    event_id: EventId
+    op_kind: CrossStreamEventKind
+    stream_id: StreamId
+    peer_stream_id: Slot[StreamId] = EMPTY_SLOT
+    replica: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.event_id) is not EventId:
+            raise ModelingError(f"cross_stream_event_invalid_event_id:{self.event_id!r}")
+        if self.op_kind not in _EVENT_KINDS:
+            raise ModelingError(f"cross_stream_event_invalid_kind:{self.op_kind!r}")
+        if type(self.stream_id) is not StreamId:
+            raise ModelingError(f"cross_stream_event_invalid_stream_id:{self.stream_id!r}")
+        if self.peer_stream_id.present:
+            if type(self.peer_stream_id.value) is not StreamId:
+                raise ModelingError(f"cross_stream_event_invalid_peer_stream:{self.peer_stream_id.value!r}")
+            if self.peer_stream_id.value == self.stream_id:
+                raise ModelingError(f"cross_stream_event_same_stream:{self.stream_id.value}")
+        if type(self.replica) is not int or self.replica < 0:
+            raise ModelingError(f"cross_stream_event_invalid_replica:{self.replica!r}")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "event_id": encode(self.event_id), "op_kind": encode(self.op_kind),
+            "stream_id": encode(self.stream_id), "peer_stream_id": encode(self.peer_stream_id),
+            "replica": encode(self.replica),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureIntentSpec:
+    """Declarative frontend capture intent; final boundary verification runs post-ABI."""
+
+    capture_mode: CaptureIntentMode
+    capture_region_id: Slot[RegionId] = EMPTY_SLOT
+    allow_fallback_eager: bool = False
+    verification_state: CaptureVerificationState = "unverified_frontend_intent"
+
+    def __post_init__(self) -> None:
+        if self.capture_mode not in _CAPTURE_INTENT_MODES:
+            raise ModelingError(f"capture_intent_invalid_mode:{self.capture_mode!r}")
+        if self.capture_region_id.present and type(self.capture_region_id.value) is not RegionId:
+            raise ModelingError(f"capture_intent_invalid_region:{self.capture_region_id.value!r}")
+        if type(self.allow_fallback_eager) is not bool:
+            raise ModelingError("capture_intent_allow_fallback_eager_requires_bool")
+        if self.verification_state != "unverified_frontend_intent":
+            raise ModelingError(f"capture_intent_cannot_self_verify:{self.verification_state!r}")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "capture_mode": encode(self.capture_mode), "capture_region_id": encode(self.capture_region_id),
+            "allow_fallback_eager": encode(self.allow_fallback_eager),
+            "verification_state": encode(self.verification_state),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StateEventVerificationReceipt:
+    """Independent verification receipt for state versions, transactions, and cross-stream events."""
+
+    state_handles_verified: int
+    state_aliases_verified: int
+    transactions_committed: int
+    transactions_rolled_back: int
+    cross_stream_event_pairs: int
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "state_handles_verified": encode(self.state_handles_verified), "state_aliases_verified": encode(self.state_aliases_verified),
+            "transactions_committed": encode(self.transactions_committed), "transactions_rolled_back": encode(self.transactions_rolled_back),
+            "cross_stream_event_pairs": encode(self.cross_stream_event_pairs),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class LogicalOpNode:
     """Canonical SSA logical operator node with INV-SEMANTIC-FACTORIZATION."""
 
@@ -364,6 +617,12 @@ class LogicalOpNode:
     contraction_members: tuple[LogicalOpNode, ...] = ()
     speculative_role: Slot[SpeculativeRole] = EMPTY_SLOT
     kv_pointwise_kind: Slot[KvPointwiseKind] = EMPTY_SLOT
+    port_geometries: tuple[PortFourLayerGeometry, ...] = ()
+    state_aliases: tuple[StateAliasSpec, ...] = ()
+    state_transactions: tuple[StateTransactionOp, ...] = ()
+    cross_stream_events: tuple[CrossStreamEventSpec, ...] = ()
+    padding_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT
 
     @property
     def declares_component_exit(self) -> bool:
@@ -404,6 +663,12 @@ class LogicalOpNode:
             "contraction_members": [member.semantic_projection() for member in self.contraction_members],
             "speculative_role": encode(self.speculative_role),
             "kv_pointwise_kind": encode(self.kv_pointwise_kind),
+            "port_geometries": encode(self.port_geometries),
+            "state_aliases": encode(self.state_aliases),
+            "state_transactions": encode(self.state_transactions),
+            "cross_stream_events": encode(self.cross_stream_events),
+            "padding_plan": encode(self.padding_plan),
+            "capture_intent": encode(self.capture_intent),
         }
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
@@ -437,6 +702,12 @@ class LogicalOpNode:
             "contraction_members": encode(self.contraction_members),
             "speculative_role": encode(self.speculative_role),
             "kv_pointwise_kind": encode(self.kv_pointwise_kind),
+            "port_geometries": encode(self.port_geometries),
+            "state_aliases": encode(self.state_aliases),
+            "state_transactions": encode(self.state_transactions),
+            "cross_stream_events": encode(self.cross_stream_events),
+            "padding_plan": encode(self.padding_plan),
+            "capture_intent": encode(self.capture_intent),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -448,6 +719,8 @@ class LogicalOpNode:
             wire(self.sharding), wire(self.execution), wire(self.capture), wire(self.provenance), wire(self.stage),
             wire(self.requests), wire(self.stream), wire(self.source_boundary), wire(self.contraction_members),
             wire(self.speculative_role), wire(self.kv_pointwise_kind),
+            wire(self.port_geometries), wire(self.state_aliases), wire(self.state_transactions),
+            wire(self.cross_stream_events), wire(self.padding_plan), wire(self.capture_intent),
         )
 
 

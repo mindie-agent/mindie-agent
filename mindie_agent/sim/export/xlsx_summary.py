@@ -36,7 +36,7 @@ from mindie_agent.sim.schema.report import (
     MacroModuleRow,
     bundle_step_int_ns,
 )
-from mindie_agent.sim.schema.scenario import DualTrackBoundSummary
+from mindie_agent.sim.schema.scenario_contracts import DualTrackBoundSummary
 
 from .bundle import ExportBundle as SurfaceBundle
 from .modeling import intervention_label, ranked_opportunities

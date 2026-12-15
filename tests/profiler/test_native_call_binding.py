@@ -378,7 +378,6 @@ def test_ordinary_mapper_ranks_one_call_and_rejects_signature_mismatch() -> None
 
 
 def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
-    collective_builders = pytest.importorskip('mindie_agent.sim.prediction.frontend.collective_builders')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
     structure_module = pytest.importorskip('mindie_agent.sim.structure')
 
@@ -398,16 +397,15 @@ def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
         }
     ]
     op = _tp_allgather_node(0)
-    from mindie_agent.sim.schema.case import Software
-
-    lowered = list(collective_builders.lower_hccl_logical((op,), Software(), "bf16"))
-    lowered[0] = native_binding.declare_native_call(
-        lowered[0],
-        api={"namespace": "hccl", "entry": "HcclAllGather"},
-        source={"path": "hccl/all_gather.cc", "sha256": "a" * 64},
-        kernels=[{"name": "AivKernel", "role": "aiv", "evidence": "source_declared"}],
-        observed_aliases=aliases,
-    )
+    lowered = [
+        native_binding.declare_native_call(
+            op,
+            api={"namespace": "hccl", "entry": "HcclAllGather"},
+            source={"path": "hccl/all_gather.cc", "sha256": "a" * 64},
+            kernels=[{"name": "AivKernel", "role": "aiv", "evidence": "source_declared"}],
+            observed_aliases=aliases,
+        ),
+    ]
     structure = structure_module.export_op_structure(
         {0: tuple(lowered), 1: tuple(lowered)},
         model={},
@@ -659,13 +657,9 @@ def test_declared_input_output_role_multiplicity_and_ambiguous_hccl_alias_guards
     assert mapper.sample[0].get("native_call_occurrence") is None
 
     # 3. Same call_id across two distinct layer owners (sim v0.9.11 behavior) NEVER promotes to observed_proof!
-    collective_builders = pytest.importorskip('mindie_agent.sim.prediction.frontend.collective_builders')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
     structure_module = pytest.importorskip('mindie_agent.sim.structure')
     two_layer_ops = [_tp_allgather_node(layer) for layer in (0, 1)]
-    from mindie_agent.sim.schema.case import Software
-
-    lowered_two = list(collective_builders.lower_hccl_logical(tuple(two_layer_ops), Software(), "bf16"))
     lowered_two = [
         native_binding.declare_native_call(
             item,
@@ -674,9 +668,7 @@ def test_declared_input_output_role_multiplicity_and_ambiguous_hccl_alias_guards
             kernels=[{"name": "AivKernel", "role": "aiv", "evidence": "source_declared"}],
             observed_aliases=[alias],
         )
-        if item.semantic_kind != "barrier"
-        else item
-        for item in lowered_two
+        for item in two_layer_ops
     ]
     shared_cid_struct = structure_module.export_op_structure(
         {0: tuple(lowered_two)},

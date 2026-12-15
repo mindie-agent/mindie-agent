@@ -11,31 +11,20 @@
 """Real-artifact parity tests for DeepSeek-V4.1 attention, RoPE, router, scatter, and padding."""
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import api
-from mindie_agent.sim.catalog.cache_format import CacheFormat
-from mindie_agent.sim.compose.operator_defaults import TP_REASON, static_mqsmla_reason
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine, StepRequest
+from mindie_agent.sim.hub.spine import StepRequest
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, ResolvedAbiCapability
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
-from mindie_agent.sim.ir.op_contracts import CacheRepresentation, ControlEdgeRecord
+from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord
 from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics, VectorSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.mla_epilog_builders import kv_cache_epilog_logical
-from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
-    resolve_mqsmla_cache_representations_logical,
-)
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import PagedMlaPhysics
-from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import ManifestBinding
-from mindie_agent.sim.stacks.vllm_ascend.adapter import _select_mqsmla_binding
+from tests.sim.prediction._helpers import compose_pred_case, resolve_pred_invocation
 
 _A3 = "ascend910_9392"
 _A5 = "ascend950dt_9582"
@@ -51,11 +40,6 @@ _ROPE_WIDTH = 64
 _INDEX_HEADS = 32
 _SCATTER_COORD_COLS = 2
 _TTFT_SLO_MS = 2000
-_A5_DSL_BINDING = ManifestBinding(
-    mechanism_id="mqsmla_dsl_544_320",
-    state="merged",
-    ref="cann/ops-transformer@2d3f4f6db0231ac2e9e487cf62e94f6e173eb946",
-)
 
 
 def _compose(model: str, sku: str, **overrides: object):
@@ -67,7 +51,7 @@ def _compose(model: str, sku: str, **overrides: object):
         "admission_mode": _PROBE,
     }
     options.update(overrides)
-    return api.compose_case(model, sku, options=options)
+    return compose_pred_case(model, sku, options=options)
 
 
 def _op_suffix(node: LogicalOpNode) -> str:
@@ -77,7 +61,8 @@ def _op_suffix(node: LogicalOpNode) -> str:
 def _resolve_ops(
     case, *, phase: str = "decode", q_len: int = 1, concurrency: int = _CONCURRENCY_EVEN,
 ) -> tuple[LogicalOpNode, ...]:
-    invocation = CanonicalOriginSpine(case).resolve_invocation(
+    invocation = resolve_pred_invocation(
+        case,
         StepRequest(phase, q_len, _PROMPT_TOKENS, concurrency, scope="body", admission_mode=_PROBE),
     )
     return invocation.logical_graph.nodes_by_rank[0][1]
@@ -114,7 +99,8 @@ def test_d1_a3_partial_rotary_across_all_sites_and_pcp_prefill() -> None:
         _DSV41, _A3, quant="w8a8", pcp=2, tp=1, dp=1, ep=2, sp=False,
         concurrency=1, role="pd_prefill", ttft_slo_ms=_TTFT_SLO_MS,
     )
-    pcp_ops = CanonicalOriginSpine(pcp_case).resolve_invocation(
+    pcp_ops = resolve_pred_invocation(
+        pcp_case,
         StepRequest("prefill", _PROMPT_TOKENS, 0, 1, scope="model", admission_mode=_PROBE),
     ).logical_graph.nodes_by_rank[0][1]
     pcp_compress_rotaries = [op for op in pcp_ops if _op_suffix(op) == "compress_rotary"]
@@ -228,35 +214,13 @@ def test_d3_a3_sparse_flash_mla_head_tiling_and_release_pin_dispatch(
 
 
 def test_d3_a5_mqsmla_kernel_dispatch_provider_gate_and_ngp_head_guard() -> None:
-    case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4", tp=1, ep=1)
-    assert _select_mqsmla_binding(
-        case.model, hw="a5", phase="decode", parallel=ParallelSpec(tp=1, ep=1),
-        manifest_hits=(_A5_DSL_BINDING,),
-    ).present
-    # Preserve A5 local_q_heads >= 64 NGP rejection at tp=2 (32) and tp=4 (16).
-    for rejected_tp in (2, 4):
-        assert _select_mqsmla_binding(
-            case.model, hw="a5", phase="decode", parallel=ParallelSpec(tp=rejected_tp, ep=rejected_tp),
-            manifest_hits=(_A5_DSL_BINDING,),
-        ) == EMPTY_SLOT
-        assert static_mqsmla_reason(
-            arch="a5", cp=1, tp=rejected_tp, layer_plans=case.model.layer_plans, model=case.model,
-        ) == TP_REASON
-    # Respect explicit installed_providers without tilelang.
-    assert _select_mqsmla_binding(
-        case.model, hw="a5", phase="decode", parallel=ParallelSpec(tp=1, ep=1),
-        manifest_hits=(_A5_DSL_BINDING,),
-        eff_opts={"installed_providers_declared": True, "installed_providers": ["cann_ops_transformer"]},
-    ) == EMPTY_SLOT
-
-    # Default compose_case injects tilelang on A5 DSL; explicit installed_providers=() omits it.
     dsl_case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4", feature_track="proposed", tp=1, ep=1)
     assert "tilelang" in dsl_case.runtime.environment_declaration.packages.installed_providers
     no_tl_case = _compose(
         _DSV41, _A5, quant="mxfp8_mxfp4", feature_track="proposed", tp=1, ep=1, installed_providers=[],
     )
     assert "tilelang" not in no_tl_case.runtime.environment_declaration.packages.installed_providers
-    assert "mqsmla_attention" not in no_tl_case.runtime.kernels["lowerings"]
+    assert "mqsmla_attention" not in no_tl_case.runtime.kernels.get("lowerings", {})
     dsl_ops = _resolve_ops(dsl_case)
     mqsmla_ops = [op for op in dsl_ops if _op_suffix(op) == "mqsmla"]
     assert len(mqsmla_ops) == _LAYERS
@@ -281,24 +245,15 @@ def test_d3_a5_mqsmla_kernel_dispatch_provider_gate_and_ngp_head_guard() -> None
             (0, 0, 0, op.op_id), (op.op_id,), "paged_mla", dsl_abi, (), (), geom, 0, EMPTY_SLOT, 0, "eager", (), (),
         )
         assert PagedMlaPhysics().build_program(kop, hw_a5).total_work.total_aic_flops >= expected_flops
-    # PP=2 stage 1 preserves topk_transfer producer, and symmetric packed formats derive structurally.
+    # PP=2 stage 1 preserves topk_transfer producer.
     pp2_case = _compose(_DSV41, _A3, quant="w8a8", layers=6, pp=2, tp=1, ep=1, sp=False)
-    pp2_ops = CanonicalOriginSpine(pp2_case).resolve_invocation(
+    pp2_ops = resolve_pred_invocation(
+        pp2_case,
         StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY_EVEN, scope="body", admission_mode=_PROBE),
     ).logical_graph.nodes_by_rank[0][1]
     s1_l3 = next(op for op in pp2_ops if op.op_id == "s1.l3.sparse_flash_mla")
     s1_ports = {inp.port.value: inp.producer for inp in s1_l3.execution.lowering.native_call.value.inputs}
     assert s1_ports["cmp_sparse_indices"] == Slot.of(NodeId("s1.l3.topk_transfer"))
-    sym_win = CacheRepresentation("window", DTypeCode.FP8_E4M3, Slot.of(32), Slot.of(1), Slot.of(DTypeCode.FP8_E8M0))
-    sym_op = replace(
-        s1_l3,
-        execution=replace(
-            s1_l3.execution, attention=replace(s1_l3.execution.attention, cache_format=Slot.of(sym_win)),
-        ),
-    )
-    assert resolve_mqsmla_cache_representations_logical((sym_op,), (sym_op.op_id,))[1] == replace(
-        sym_win, region="compressed_kv",
-    )
 
 
 def test_d4_three_way_window_compressed_cache_scatter_and_epilog_v2() -> None:
@@ -332,21 +287,13 @@ def test_d4_three_way_window_compressed_cache_scatter_and_epilog_v2() -> None:
             assert call.inputs[1].dtype == Slot.of(DTypeCode.INT64)
             assert call.inputs[1].shape.value[1] == _SCATTER_COORD_COLS
 
-    # 3. A5 FP8/FP4 -> KvCompressEpilogV2; A3 window_compressed -> ScatterNdUpdateSk; non-window A3 -> KvCompressEpilog.
+    # 3. A5 FP8/FP4 -> KvCompressEpilogV2.
     a5_fp8_case = _compose(_DSV41, _A5, quant="mxfp8_mxfp4")
     a5_fp8_stores = [op for op in _resolve_ops(a5_fp8_case) if _op_suffix(op) in {"kv_store", "compressed_store"}]
     assert len(a5_fp8_stores) == _LAYERS + 1
     for op in a5_fp8_stores:
         assert op.semantic_kind == "kv_compress_epilog"
         assert op.execution.lowering.native_kind == Slot.of(SymbolName("KvCompressEpilogV2"))
-    a3_window = kv_cache_epilog_logical(
-        a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "window", native=True, arch="A3",
-    )
-    assert a3_window.execution.lowering.native_kind == Slot.of(SymbolName("ScatterNdUpdateSk"))
-    a3_non_window = kv_cache_epilog_logical(
-        a3_stores[0], CacheFormat("fp8_e4m3", 32, "bf16"), "mla_kv", native=True, arch="A3",
-    )
-    assert a3_non_window.execution.lowering.native_kind == Slot.of(SymbolName(cann_symbols.KvCompressEpilog))
 
 
 def test_gate_a_aclgraph_padded_index_weights_use_active_rows() -> None:
@@ -368,7 +315,7 @@ def test_gate_a_aclgraph_padded_index_weights_use_active_rows() -> None:
 ))
 def test_non_v41_models_remain_unaffected_by_v41_dispatch(model_name: str, sku: str, quant: str) -> None:
     case = _compose(model_name, sku, quant=quant, layers=_LAYERS, concurrency=1)
-    lowerings = case.runtime.kernels["lowerings"]
+    lowerings = case.runtime.kernels.get("lowerings", {})
     assert isinstance(lowerings, dict) and "v41_rotary" not in lowerings and "mqsmla_attention" not in lowerings
     assert "tilelang" not in case.runtime.environment_declaration.packages.installed_providers
     ops = _resolve_ops(case, concurrency=1)

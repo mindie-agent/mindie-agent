@@ -176,9 +176,15 @@ _SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 _SIM_PARAM_NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 _SIM_HEARTBEAT_STAGE_RE = re.compile(r"[A-Za-z0-9._:-]{0,128}")
 _SIM_POSITIONALS: Mapping[str, tuple[str, ...]] = {
-    "solve": (), "report": (), "export": (), "reconcile": (),
-    "diff-trace": (), "structure": ("case",), "catalog": ("name",), "predict-step": ("case",),
+    "explain": (),
+    "predict": (),
+    "compare": (),
+    "reconcile": (),
+    "sweep": (),
+    "catalog": ("name",),
+    "calibrate": (),
 }
+_SIM_REPEATABLE_LIST_PARAMS: frozenset[str] = frozenset({"arm", "combine", "override", "fit"})
 _SIM_ADMISSION_FIELDS = (
     "available_ram_gib", "total_ram_gib", "swap_used_gib", "swap_used_pct",
     "safe_workers", "candidate_count", "estimated_local_eta_s",
@@ -1417,6 +1423,23 @@ def _sim_budget(params: Mapping[str, Any]) -> int | float | None:
     return budget
 
 
+def _append_sim_flag(flags: list[str], key: str, value: Any) -> None:
+    flag = f"--{key.replace('_', '-')}"
+    if type(value) is bool:
+        if value:
+            flags.append(flag)
+        return
+    if key in _SIM_REPEATABLE_LIST_PARAMS and isinstance(value, list):
+        if not value or not all(isinstance(item, str) and item and "\0" not in item for item in value):
+            raise AdapterInputError(f"Invalid sim parameter params.{key}", error_code="invalid_argument")
+        flags.extend(f"{flag}={item}" for item in value)
+        return
+    if _sim_number(value) or (isinstance(value, str) and "\0" not in value):
+        flags.append(f"{flag}={value}")
+        return
+    raise AdapterInputError(f"Invalid sim parameter params.{key}", error_code="invalid_argument")
+
+
 def _sim_cli_args(subcommand: str, params: dict[str, Any], *, stdout_only: bool) -> tuple[str, ...]:
     _sim_budget(params)
     if "allow_slow_local" in params and type(params["allow_slow_local"]) is not bool:
@@ -1429,28 +1452,14 @@ def _sim_cli_args(subcommand: str, params: dict[str, Any], *, stdout_only: bool)
         if not isinstance(value, str) or not value or value.startswith("-") or "\0" in value:
             raise AdapterInputError(f"Invalid sim positional parameter params.{key}", error_code="invalid_argument")
         positionals.append(value)
-    flags = ["--stdout-only"] if stdout_only and subcommand in {"solve", "report", "export"} else []
+    flags = ["--stdout-only"] if stdout_only and subcommand != "catalog" else []
     for key, value in params.items():
         if (
             not _SIM_PARAM_NAME.fullmatch(key)
-            or key in {"help", "h", "json", "schema", "output", "receipt", "o"}
-            or (subcommand == "predict-step" and key not in {
-                "phase", "tokens", "context", "sequences", "scope", "provider", "discover_installed", "admission_mode",
-            })
+            or key in {"help", "h", "json", "schema", "out", "output", "receipt", "o"}
         ):
             raise AdapterInputError("Invalid sim parameter name", error_code="invalid_argument")
-        flag = f"--{key.replace('_', '-')}"
-        if type(value) is bool:
-            if value:
-                flags.append(flag)
-        elif subcommand == "structure" and key == "replicas" and isinstance(value, list) and value and all(
-            type(replica) is int and replica >= 0 for replica in value
-        ):
-            flags.extend((flag, *(str(replica) for replica in value)))
-        elif _sim_number(value) or (isinstance(value, str) and "\0" not in value):
-            flags.append(f"{flag}={value}")
-        else:
-            raise AdapterInputError(f"Invalid sim parameter params.{key}", error_code="invalid_argument")
+        _append_sim_flag(flags, key, value)
     return subcommand, "--json", *positionals, *flags
 
 
@@ -1618,8 +1627,6 @@ def _handle_sim_workflow(
     if subcommand == "read_artifact":
         return _read_sim_artifact(params, out_dir, deadline=deadline, cancel_token=cancel_token)
     stdout_only = params.pop("stdout_only", False)
-    if subcommand == "report" and not stdout_only:
-        params.setdefault("out_dir", str(out_dir.absolute()))
     return _run_sim_cli(
         _sim_cli_args(subcommand, params, stdout_only=stdout_only),
         cancel_token=cancel_token, deadline=deadline, progress=progress,

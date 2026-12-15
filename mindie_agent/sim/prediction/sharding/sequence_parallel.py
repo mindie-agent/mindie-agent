@@ -77,7 +77,6 @@ from mindie_agent.sim.ir.op_semantics import (
     TransferOffloadSemantics,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.model import ModelSpec
@@ -89,6 +88,7 @@ from mindie_agent.sim.schema.parallel import (
     TensorShardingSpec,
     derive_reshard,
 )
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
 
 _DEFAULT_OUTPUT_PORT = PortName("output")

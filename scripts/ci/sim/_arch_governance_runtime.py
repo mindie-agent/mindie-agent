@@ -26,7 +26,7 @@ import json
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from importlib import import_module
 from inspect import unwrap
@@ -193,7 +193,6 @@ _LEGACY_PACKAGE_SCCS: frozenset[frozenset[str]] = frozenset({
         'mindie_agent.sim.prediction.runtime',
     }),
     frozenset({'mindie_agent.sim.prediction.operators', 'mindie_agent.sim.prediction.sharding'}),
-    frozenset({'mindie_agent.sim.compose', 'mindie_agent.sim.sweep'}),
 })
 #: Ratcheted legacy intra-schema module SCCs (zero new schema cycles allowed).
 _LEGACY_SCHEMA_MODULE_SCCS: frozenset[frozenset[str]] = frozenset({
@@ -217,17 +216,16 @@ _AG011_DISPATCH_ROOTS = frozenset({
     'mindie_agent.sim.hub.leaf_registry',
     'mindie_agent.sim.hub.abi_resolver',
     'mindie_agent.sim.prediction.spine',
-    'mindie_agent.sim.prediction.frontend',
-    'mindie_agent.sim.prediction.frontend.body',
-    'mindie_agent.sim.prediction.frontend.iteration',
+    'mindie_agent.sim.frontend',
+    'mindie_agent.sim.frontend.driver',
     'mindie_agent.sim.prediction.program.recipes',
-    'mindie_agent.sim.prediction.body_defaults',
     'mindie_agent.sim.prediction.call_builders',
     'mindie_agent.sim.prediction.operators',
     'mindie_agent.sim.prediction.runtime.engine',
-    'mindie_agent.sim.compose.operator_defaults',
+    'mindie_agent.sim.resolve.runtime_bridge',
+    'mindie_agent.sim.resolve.stack_rules',
+    'mindie_agent.sim.agent.evaluator',
     'mindie_agent.sim.feature_mechanisms',
-    'mindie_agent.sim.stacks.registry',
 })
 #: Ratcheted legacy standalone operator contract modules (budget=0; all legacy orphans retired).
 _LEGACY_UNREACHABLE_OPERATOR_MODULES: frozenset[str] = frozenset()
@@ -991,7 +989,7 @@ def _check_ag010_package_sccs(
         ))
     for prefix, legacy_set in (
         ('mindie_agent.sim.schema.', _LEGACY_SCHEMA_MODULE_SCCS),
-        ('mindie_agent.sim.stacks.', frozenset()),
+        ('mindie_agent.sim.resolve.', frozenset()),
     ):
         scoped = {
             u: {v for v in vs if v.startswith(prefix)}
@@ -1201,7 +1199,6 @@ _AG014_CONFIG_EXEMPT_FILES = frozenset({
     "mindie_agent/sim/catalog/specs.py",
     "mindie_agent/sim/catalog/checkpoint_reader.py",
     "mindie_agent/sim/catalog/npu_checkpoints.py",
-    "mindie_agent/sim/stacks/vllm_ascend/checkpoint_registry.py",
 })
 _AG014_CONFIG_EXEMPT_PREFIXES = ("mindie_agent/sim/model_configs/",)
 _AG014_ALLOWED_TIER_TOKENS = frozenset({
@@ -1210,6 +1207,9 @@ _AG014_ALLOWED_TIER_TOKENS = frozenset({
 #: Verified upstream HuggingFace / vLLM wire-protocol enum tokens (exact match only).
 _AG014_UPSTREAM_WIRE_PROTOCOL_TOKENS = frozenset({
     "deepseek_mtp",
+    "glm_mtp",
+    "glm5_mtp",
+    "kimi_mtp",
     "qwen3_5_mtp",
     "qwen3_next_mtp",
 })
@@ -1944,7 +1944,20 @@ def verify_ag006_ownership(root: Path | None = None) -> tuple[Violation, ...]:
     return tuple(violations)
 
 
+_CONV_RECIPE = "ascend_causal_conv1d_update"
+_GATING_RECIPE = "ascend_gdn_decode_gating"
+_GDN_RECURRENT_RECIPE = "ascend_recurrent_gdn_fp32_state"
+_BF16_INDEXER_RECIPE = "bf16_lightning_indexer_v2"
+_INDEXER_COMPRESSION = 4
+_INDEXER_QUERY_HEADS = 4
+_INDEXER_HEAD_DIM = 128
+_INDEXER_TOPK = 512
+_INDEXER_PAGE_SIZE = 128
+_INDEXER_CAUSAL_MASK_MODE = 3
+
+
 def _check_shipped_case(root: Path, registry: DefaultLeafFamilyRegistry) -> list[Violation]:
+    import mindie_agent.sim.frontend.driver  # noqa: F401 - register clean-sheet spine hooks
     from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
     from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
     from mindie_agent.sim.hub.evaluator import leaf_occurrence
@@ -1958,9 +1971,9 @@ def _check_shipped_case(root: Path, registry: DefaultLeafFamilyRegistry) -> list
     spine = CanonicalOriginSpine(parse_case(raw), leaf_registry=Slot.of(registry))
     resolver = Slot.of(DefaultAbiCapabilityResolver())
     violations = []
-    for phase in ("prefill", "decode"):
+    for phase, tokens, context in (("prefill", 1024, 0), ("decode", 1, 1024)):
         request = StepRequest(
-            phase, tokens=1, context=1024, sequences=1, scope="model",
+            phase, tokens=tokens, context=context, sequences=1, scope="model",
             admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
         )
         try:
@@ -2003,49 +2016,45 @@ def _observe_leaf_program(spine, op, hardware) -> tuple[LeafExecutionProgram, tu
 
 
 def _gdn_decode_probe(registry: DefaultLeafFamilyRegistry):
-    from mindie_agent.sim import compose_case
-    from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
+    from mindie_agent.sim import (
+        DecodeRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        SimulationSpec,
+        resolve_scenario,
+        resolve_step,
+    )
+    from mindie_agent.sim.frontend import compile_logical_step
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-    from mindie_agent.sim.ir.physical_plan import RecurrentKernelSpec
+    from mindie_agent.sim.ir.leaf_specs import RecurrentKernelSpec
     from mindie_agent.sim.ir.total_values import Slot
-    from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
-        CONV,
-        GATING,
-        GDN_RECURRENT_RECIPE,
-    )
-    from mindie_agent.sim.prediction.structure import parse_case
-    from mindie_agent.sim.schema.stack import SimulationAdmissionMode
-    from mindie_agent.sim.schema.step import StepRequest
 
-    raw = compose_case(
-        "qwen3.5-35b-a3b", "a5", layers=1, concurrency=1, prompt_tokens=1, output_tokens=1,
+    spec = SimulationSpec(
+        model="qwen3.5-35b-a3b",
+        hardware=HardwareTarget(sku="a5"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
     )
-    case = parse_case(raw)
-    spine = CanonicalOriginSpine(case, resource_fusion=False, leaf_registry=Slot.of(registry))
-    request = StepRequest(
-        "decode", tokens=1, context=1024, sequences=1, scope="body",
-        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    step = resolve_step(resolve_scenario(spec), DecodeRequest(bs=1, ctx=1024))
+    compiled = compile_logical_step(step)
+    spine = CanonicalOriginSpine(
+        compiled.build_result.bridge.case, resource_fusion=False, leaf_registry=Slot.of(registry),
     )
-    environment = spine.resolve_environment(request)
-    invocation = spine.resolve_invocation(request, environment=environment)
-    plan = spine.compile_physical_plan(
-        invocation.program,
-        invocation,
-        Slot.of(DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry)),
-    )
+    environment = compiled.environment
+    plan = compiled.physical_plan
     variant_recipes = {
-        "causal_conv_update": CONV,
-        "gdn_decode": GDN_RECURRENT_RECIPE,
+        "causal_conv_update": _CONV_RECIPE,
+        "gdn_decode": _GDN_RECURRENT_RECIPE,
     }
     kernels = tuple(
         (variant_recipes[kernel.spec.variant], kernel)
         for kernel in plan.kernels_by_rank[0][1]
         if isinstance(kernel.spec, RecurrentKernelSpec) and kernel.spec.variant in variant_recipes
     )
-    external_recipes = {GATING, "decode_q_l2norm", "decode_k_l2norm"}
+    external_recipes = {_GATING_RECIPE, "decode_q_l2norm", "decode_k_l2norm"}
     external = tuple(
         node.op_id
-        for node in invocation.logical_graph.nodes_by_rank[0][1]
+        for node in compiled.verified_program.graph.nodes_by_rank[0][1]
         if node.semantic_kind in {"gdn_gating", "l2norm"}
         or (
             node.execution.lowering.source.present
@@ -2077,33 +2086,51 @@ def _probe_occurrence(node, family: str, spec, abi) -> PhysicalKernelOp:
 
 
 def _indexer_occurrence(environment: ResolvedStepEnvironment, query_tokens: int, context_tokens: int) -> PhysicalKernelOp:
-    from mindie_agent.sim.prediction.frontend.sparse_builders import (
-        make_bf16_lightning_node_logical,
-    )
+    from mindie_agent.sim.ir.bindings import DTypeCode
+    from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.total_values import Slot
 
-    node = make_bf16_lightning_node_logical(query_rows=query_tokens, context=context_tokens, phase="decode")
+    compressed_rows = (context_tokens + query_tokens) // _INDEXER_COMPRESSION
+    spec = SparseIndexerKernelSpec(
+        variant="lightning_indexer_fused_topk",
+        batch_size=1,
+        query_tokens=query_tokens,
+        scanned_rows=compressed_rows,
+        index_heads=_INDEXER_QUERY_HEADS,
+        index_dim=_INDEXER_HEAD_DIM,
+        block_size=1,
+        page_size=_INDEXER_PAGE_SIZE,
+        manager_block_size=_INDEXER_PAGE_SIZE,
+        topk_items=_INDEXER_TOPK,
+        fused_topk=True,
+        causal=True,
+        compress_ratio=_INDEXER_COMPRESSION,
+        request_spans=((query_tokens, query_tokens + context_tokens),),
+        query_dtype=DTypeCode.BF16,
+        cache_dtype=DTypeCode.BF16,
+        head_weight_dtype=DTypeCode.FP32,
+        layout_query="TND",
+        layout_key="PA_BBND",
+        sparse_mode=Slot.of(_INDEXER_CAUSAL_MASK_MODE),
+    )
     symbol = "aclnnLightningIndexer"
-    spec = node.execution.kernels.value.sparse_indexer.value
-    abi = _resolve_probe_abi(environment, replace(node, semantic_kind=symbol), "TND/PA_BBND")
+    node = LogicalOpNode("lightning_indexer", symbol, 0, "decode", (), (), (), (), "")
+    abi = _resolve_probe_abi(environment, node, "TND/PA_BBND")
     return _probe_occurrence(node, "sparse_indexer", spec, abi)
 
 
 def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation]:
     from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
-    from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
-        CONV,
-        GDN_RECURRENT_RECIPE,
-    )
-    from mindie_agent.sim.prediction.frontend.sparse_builders import BF16_V2_RECIPE
 
     spine, environment, kernels, external = _gdn_decode_probe(registry)
     expected = {
-        CONV: ("causal_conv", CONV),
-        GDN_RECURRENT_RECIPE: ("linear_attention", "ascend_gdn_decode"),
-        BF16_V2_RECIPE: ("sparse_indexer", "aclnnLightningIndexer"),
+        _CONV_RECIPE: ("causal_conv", _CONV_RECIPE),
+        _GDN_RECURRENT_RECIPE: ("linear_attention", "ascend_gdn_decode"),
+        _BF16_INDEXER_RECIPE: ("sparse_indexer", "aclnnLightningIndexer"),
     }
     indexer = _indexer_occurrence(environment, 1, 1024)
-    probes = (*kernels, (BF16_V2_RECIPE, indexer))
+    probes = (*kernels, (_BF16_INDEXER_RECIPE, indexer))
     violations = []
     if external:
         violations.append(Violation(
@@ -2122,7 +2149,7 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
         abi = op.validate_executable_abi()
         program, modules = _observe_leaf_program(spine, op, environment.hardware)
         spec = op.spec
-        if recipe_id == GDN_RECURRENT_RECIPE and (
+        if recipe_id == _GDN_RECURRENT_RECIPE and (
             spec.kind != "recurrent" or spec.variant != "gdn_decode"
             or not (spec.fused_qk_l2norm_ops and spec.fused_gdn_gate_ops)
             or spec.state_dtype != "fp32"
@@ -2187,14 +2214,26 @@ def _cache_ledgers(pattern: MemoryAccessPattern | None):
 
 
 def _indexer_query_probe() -> Callable[[int, int], float]:
-    from mindie_agent.sim import compose_case
+    from mindie_agent.sim import (
+        DecodeRequest,
+        ExpertOverrides,
+        HardwareTarget,
+        SimulationSpec,
+        resolve_scenario,
+        resolve_step,
+    )
+    from mindie_agent.sim.frontend import compile_logical_step
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-    from mindie_agent.sim.prediction.structure import parse_case
-    from mindie_agent.sim.schema.step import StepRequest
 
-    case = parse_case(compose_case("qwen3-32b", "a5", layers=1))
-    spine = CanonicalOriginSpine(case)
-    environment = spine.resolve_environment(StepRequest("decode", context=1024, scope="body"))
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku="a5"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    compiled = compile_logical_step(resolve_step(resolve_scenario(spec), DecodeRequest(bs=1, ctx=1024)))
+    spine = CanonicalOriginSpine(compiled.build_result.bridge.case, resource_fusion=False)
+    environment = compiled.environment
 
     def physical_flops(query_tokens: int, context_tokens: int) -> float:
         op = _indexer_occurrence(environment, query_tokens, context_tokens)
@@ -2207,12 +2246,10 @@ def _indexer_query_probe() -> Callable[[int, int], float]:
 
 
 def _expected_indexer_qk_flops(query_tokens: int, context_tokens: int) -> int:
-    from mindie_agent.sim.prediction.frontend import sparse_builders
-
     # Each query sees complete compressed key groups through its own token.
-    pairs = sum((context_tokens + row + 1) // sparse_builders._DEFAULT_COMPRESSION
+    pairs = sum((context_tokens + row + 1) // _INDEXER_COMPRESSION
                 for row in range(query_tokens))
-    return 2 * pairs * sparse_builders._DEFAULT_QUERY_HEADS * sparse_builders._DEFAULT_HEAD_DIM
+    return 2 * pairs * _INDEXER_QUERY_HEADS * _INDEXER_HEAD_DIM
 
 
 def verify_ag007_discrimination(
@@ -2263,7 +2300,6 @@ def verify_ag011_engine_reachability() -> tuple[Violation, ...]:
     """Verify registered leaf modules stay wired and a typed program executes through Engine."""
     from mindie_agent.sim.hub.evaluator import _typed_engine
     from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-    from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import GDN_RECURRENT_RECIPE
     from mindie_agent.sim.schema.common import ModelingError
 
     registry = DefaultLeafFamilyRegistry()
@@ -2281,7 +2317,7 @@ def verify_ag011_engine_reachability() -> tuple[Violation, ...]:
             ))
     try:
         spine, environment, kernels, _ = _gdn_decode_probe(registry)
-        op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
+        op, = (op for recipe, op in kernels if recipe == _GDN_RECURRENT_RECIPE)
         abi = op.validate_executable_abi()
         lowered = spine.lower_kernel(op, environment.hardware)
         if (

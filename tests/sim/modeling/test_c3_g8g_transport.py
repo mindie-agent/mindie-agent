@@ -17,17 +17,19 @@ from math import ceil
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import compare_modeling
 from mindie_agent.sim.ir.comparison import ModelingComparison, WorkClass
 from mindie_agent.sim.ir.modeling_contracts import Bottleneck, ModelingReport
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.modeling import ModelingExecution, build_modeling_report, check_bounds
 from mindie_agent.sim.modeling.report_builder import record_plan_execution
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedLeaf
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    compile_modeling_step,
+)
 
 pytestmark = pytest.mark.tier0
 
@@ -43,35 +45,66 @@ _FABRIC_TAGS = ("switch_rail", "hccs_port", "nic_port", "hccl")
 def _a5_case(
     quant: str = "w8a8_mxfp8", batch: int = 1, comm: str = "dynamic",
     fused_mc2: int = 0, mso: bool = False, capture: str = "full", force_eplb: bool = False,
-) -> Case:
-    opts: dict[str, object] = {
-        "admission_mode": _MODE, "layers": 1, "tp": 1, "dp": 2, "ep": 2, "quant": quant,
-        "concurrency": max(2, 2 * batch), "runtime_stack": "vllm_ascend", "moe_comm_mode": comm,
-        "installed_providers": ["cann_ops_transformer"], "enable_fused_mc2": fused_mc2,
-        "multistream_overlap_shared_expert": mso, "graph_capture_mode": capture,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    }
-    if force_eplb:
-        opts["enable_force_eplb"] = True
-    return sdk.compose_case(_A5_MODEL, _A5, options=opts)
+) -> SimulationSpec:
+    return build_modeling_spec(
+        _A5_MODEL,
+        _A5,
+        layers=1,
+        tp=1,
+        dp=2,
+        ep=2,
+        quant=quant,
+        concurrency=max(2, 2 * batch),
+        moe_comm_mode=comm,
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=fused_mc2,
+        multistream_shared_expert=mso,
+        capture=capture,
+        force_eplb=True if force_eplb else None,
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=_MODE,
+    )
 
 
 @lru_cache(maxsize=8)
-def _a3_case(comm: str = "alltoall", quant: str = "w8a8") -> Case:
-    return sdk.compose_case(_A3_MODEL, _A3, options={
-        "admission_mode": _MODE, "layers": 1, "tp": 4, "dp": 1, "ep": 4, "quant": quant,
-        "runtime_stack": "vllm_ascend", "moe_comm_mode": comm,
-        "enable_fused_mc2": 0, "multistream_overlap_shared_expert": False,
-    })
+def _a3_case(comm: str = "alltoall", quant: str = "w8a8") -> SimulationSpec:
+    return build_modeling_spec(
+        _A3_MODEL,
+        _A3,
+        layers=1,
+        tp=4,
+        dp=1,
+        ep=4,
+        quant=quant,
+        moe_comm_mode=comm,
+        fused_mc2=0,
+        multistream_shared_expert=False,
+        admission_mode=_MODE,
+    )
 
 
-def _decode_req(sequences: tuple[int, ...]) -> StepRequest:
-    return StepRequest("decode", tokens=1, sequences=sequences, context=64, scope="model", admission_mode=_MODE)
+def _decode_req(sequences: tuple[int, ...]) -> DecodeRequest:
+    if len(sequences) <= 1:
+        return DecodeRequest(bs=sum(sequences), ctx=64)
+    views = tuple(
+        RequestView(
+            request_id=f"r{replica}_req{idx}",
+            q_len=1,
+            context=64,
+            samples=True,
+            phase="decode",
+            mamba_block_table=(),
+        )
+        for replica, count in enumerate(sequences)
+        for idx in range(count)
+    )
+    return DecodeRequest(bs=sum(sequences), ctx=64, request_views=views)
 
 
-def _run(case: Case, request: StepRequest) -> tuple[PhysicalKernelPlan, ModelingExecution, ModelingReport]:
-    _, _, _, plan = compile_origin_step(case, request)
-    receipt, execution = record_plan_execution(plan, request.scope)
+def _run(spec: SimulationSpec, request: DecodeRequest) -> tuple[PhysicalKernelPlan, ModelingExecution, ModelingReport]:
+    compiled = compile_modeling_step(spec, request)
+    plan = compiled.physical_plan
+    receipt, execution = record_plan_execution(plan, compiled.bridge.request.scope)
     report = build_modeling_report(execution)
     assert report.t_sim_ns == receipt.summary.step_span_ns > 0
     assert check_bounds(execution, report.bounds)
@@ -98,7 +131,7 @@ def _run_a3(
 
 @lru_cache(maxsize=2)
 def _cmp_mc2_modes() -> ModelingComparison:
-    return compare_modeling(
+    return compare_modeling_specs(
         _a5_case(batch=4, comm="dynamic", fused_mc2=0, mso=False), _decode_req((4, 4)),
         alternatives=(
             ("fused_mc2", _a5_case(batch=4, comm="dynamic", fused_mc2=2, mso=False)),
@@ -110,7 +143,7 @@ def _cmp_mc2_modes() -> ModelingComparison:
 
 @lru_cache(maxsize=2)
 def _cmp_alt_modes() -> ModelingComparison:
-    return compare_modeling(
+    return compare_modeling_specs(
         _a5_case(batch=4, comm="alltoall", fused_mc2=0, mso=False), _decode_req((4, 4)),
         alternatives=(("allgather", _a5_case(batch=4, comm="allgather", fused_mc2=0, mso=False, force_eplb=True)),),
         target_reduction_pct=10, local_fusion=False, local_trials=False,

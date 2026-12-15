@@ -45,7 +45,7 @@ mindie = "mindie_agent.cli:main"
 mindie-askpass = "mindie_agent.remote.auth:askpass_main"
 
 [project.entry-points."mindie_agent.sim.bootstrap"]
-builtin = "mindie_agent.sim.stacks.registry:register_stack_hooks"
+builtin = "mindie_agent.sim.resolve.runtime_bridge:register_stack_hooks"
 
 [project.urls]
 Homepage = "https://gitcode.com/Ascend/MindIE-Agent"

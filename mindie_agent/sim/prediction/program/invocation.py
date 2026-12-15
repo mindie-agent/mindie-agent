@@ -43,8 +43,8 @@ from mindie_agent.sim.schema.invocation import (
 from mindie_agent.sim.schema.json_wire import decode_json_object
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Device, Hardware
+    from mindie_agent.sim.schema.runtime_contracts import Software
 
     from .binding import Recipe, RecipeContext, _IdentityValue
 

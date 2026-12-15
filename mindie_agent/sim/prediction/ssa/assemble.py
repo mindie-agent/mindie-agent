@@ -32,6 +32,7 @@ from mindie_agent.sim.ir import (
     op_enums,
     op_execution_contracts,
     op_extended_contracts,
+    op_semantics,
 )
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
@@ -43,22 +44,29 @@ from mindie_agent.sim.ir.logical_graph import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.ssa.infer import _expand_sharded_shape
 from mindie_agent.sim.prediction.ssa.params import (
+    _FP32_VARIANCE_TREE,
     _PAYLOAD_PORT,
     _WEIGHT_PORT,
     AttentionMetadataParams,
     AttentionParams,
     CacheStoreParams,
     CollectiveParams,
+    CrossStreamEventParams,
     DynamicQuantParams,
+    FillParams,
     GroupedMatmulParams,
+    InferredTensor,
     MatmulParams,
     MoeRoutingParams,
     MoeTransportParams,
     NativeVectorParams,
     NormParams,
     RecurrentParams,
+    RotaryParams,
     SparseIndexerParams,
     SsaBridgePhase,
+    StateTransactionParams,
+    SyncBarrierParams,
     VectorSsaParams,
     _EmittedRecord,
     _logical_bytes,
@@ -72,6 +80,102 @@ def _ssa_role(phase: SsaBridgePhase) -> LogicalRole:
     if phase == "denoise_step":
         return "denoise"
     return phase
+
+
+def _matmul_node_spec(
+    x: TensorValue, params: MatmulParams, out: InferredTensor,
+) -> tuple[op_semantics.LinearSemantics, op_domain_contracts.LogicalOpAttributes]:
+    in_dtype, w_dtype = x.dtype, params.weight_dtype.value_or(x.dtype)
+    m_dim = math.prod(x.layout.shape[:-1]) if len(x.layout.shape) > 1 else 1
+    semantics = op_semantics.LinearSemantics(
+        transpose_b=params.transpose_b, has_bias=params.has_bias, accum_dtype=params.accum_dtype,
+        act_quant=op_semantics.QuantPlaneSpec("unquantized", in_dtype),
+        weight_quant=op_semantics.QuantPlaneSpec("unquantized", w_dtype),
+        output_quant=op_semantics.QuantPlaneSpec("unquantized", out.dtype),
+    )
+    attrs = op_domain_contracts.LogicalOpAttributes(
+        matrix_geometry=Slot.of(op_domain_contracts.LogicalMatrixGeometry(m_dim, out.shape[-1], x.layout.shape[-1])),
+        transpose_b=Slot.of(params.transpose_b), weight_dtype=Slot.of(w_dtype),
+    )
+    return semantics, attrs
+
+
+def _grouped_matmul_node_spec(
+    x: TensorValue, params: GroupedMatmulParams, out: InferredTensor,
+) -> tuple[op_semantics.LinearSemantics, op_domain_contracts.LogicalOpAttributes]:
+    in_dtype, w_dtype = x.dtype, params.weight_dtype.value_or(x.dtype)
+    m_dim = math.prod(x.layout.shape[:-1]) if len(x.layout.shape) > 1 else 1
+    semantics = op_semantics.LinearSemantics(
+        transpose_b=params.transpose_b, has_bias=params.has_bias, accum_dtype=params.accum_dtype,
+        group_mode="grouped", group_list_encoding=params.group_list_encoding,
+        act_quant=op_semantics.QuantPlaneSpec("unquantized", in_dtype),
+        weight_quant=op_semantics.QuantPlaneSpec("unquantized", w_dtype),
+        output_quant=op_semantics.QuantPlaneSpec("unquantized", out.dtype),
+    )
+    attrs = op_domain_contracts.LogicalOpAttributes(
+        matrix_geometry=Slot.of(op_domain_contracts.LogicalMatrixGeometry(
+            m_dim, out.shape[-1], x.layout.shape[-1], group_rows=params.group_rows,
+        )),
+        transpose_b=Slot.of(params.transpose_b), weight_dtype=Slot.of(w_dtype),
+        group_list_type=Slot.of(params.group_list_encoding),
+    )
+    return semantics, attrs
+
+
+def _attention_node_attrs(
+    query: TensorValue, params: AttentionParams,
+) -> op_domain_contracts.LogicalOpAttributes:
+    attn_geom = (
+        params.attention_contract.value.geometry if params.attention_contract.present
+        else params.attention_spec.value if params.attention_spec.present else None
+    )
+    q_heads = (
+        attn_geom.num_q_heads if attn_geom is not None and attn_geom.num_q_heads > 0
+        else params.semantics.value.q_heads_local if params.semantics.present
+        else query.layout.shape[-2] if len(query.layout.shape) >= 3 else 0
+    )
+    h_dim = (
+        attn_geom.head_dim if attn_geom is not None and attn_geom.head_dim > 0
+        else query.layout.shape[-1] if query.layout.shape else 0
+    )
+    return op_domain_contracts.LogicalOpAttributes(
+        num_tokens=Slot.of(query.layout.shape[0]),
+        local_q_heads=Slot.of(q_heads) if q_heads > 0 else EMPTY_SLOT,
+        head_dim=Slot.of(h_dim) if h_dim > 0 else EMPTY_SLOT,
+        native_kind=Slot.of(params.attention_contract.value.abi) if params.attention_contract.present else EMPTY_SLOT,
+    )
+
+
+def _sparse_indexer_node_spec(
+    params: SparseIndexerParams, layer_idx: int,
+) -> tuple[op_semantics.SparseIndexerSemantics, op_domain_contracts.LogicalOpAttributes]:
+    spec = params.spec
+    sem = params.semantics.value if params.semantics.present else op_semantics.SparseIndexerSemantics(
+        "quant_lightning_int8" if spec.query_dtype == DTypeCode.INT8 else "lightning_fp16",
+        spec.index_heads, spec.index_dim, spec.topk_items,
+        spec.manager_block_size or spec.page_size or max(1, spec.block_size),
+        layer_idx, _FP32_VARIANCE_TREE,
+    )
+    nat_kind = (
+        Slot.of(SymbolName(params.native_call.value.native_kinds[0]))
+        if params.native_call.present and params.native_call.value.native_kinds else EMPTY_SLOT
+    )
+    attrs = op_domain_contracts.LogicalOpAttributes(
+        native_kind=nat_kind, head_dim=Slot.of(spec.index_dim), top_k=Slot.of(spec.topk_items),
+    )
+    return sem, attrs
+
+
+def _attention_metadata_attrs(
+    metadata_call: op_domain_contracts.NativeCallDeclaration, heads: int, head_dim: int,
+) -> op_domain_contracts.LogicalOpAttributes:
+    nat_sym = (
+        Slot.of(SymbolName(metadata_call.abi_id.value)) if metadata_call.abi_id.present and metadata_call.abi_id.value
+        else Slot.of(SymbolName(metadata_call.native_kinds[0])) if metadata_call.native_kinds else EMPTY_SLOT
+    )
+    return op_domain_contracts.LogicalOpAttributes(
+        native_kind=nat_sym, head_dim=Slot.of(head_dim), local_q_heads=Slot.of(heads),
+    )
 
 
 def _tensor_geometry(port: PortName, value: TensorValue) -> op_domain_contracts.TensorGeometry:
@@ -272,10 +376,12 @@ def _build_logical_node(
 ) -> LogicalOpNode:
     """Assemble one complete, strongly-typed SSA ``LogicalOpNode`` directly from ``record``."""
     node = record.node
-    primary_out = node.logical_outputs[0]
-    primary_val = record.outputs[0]
-    shape = primary_out.shape
-    storage_shape = primary_val.layout.storage_shape if primary_val.layout.storage_shape else shape
+    primary_out = node.logical_outputs[0] if node.logical_outputs else None
+    primary_val = record.outputs[0] if record.outputs else None
+    shape = primary_out.shape if primary_out is not None else ()
+    storage_shape = (
+        primary_val.layout.storage_shape if primary_val.layout.storage_shape else shape
+    ) if primary_val is not None else ()
     input_bindings = tuple(dict.fromkeys((
         op_contracts.PortBindingRecord(NodeId(v.producer), PortName(str(v.output)))
         for _, v in record.inputs if v.producer
@@ -288,6 +394,8 @@ def _build_logical_node(
     sharding = op_contracts.EMPTY_OP_SHARDING_CONTRACT
     execution = op_execution_contracts.EMPTY_OP_EXECUTION_CONTRACT
     source_boundary: SourceBoundaryKind = ""
+    logical_attrs = node.logical_attrs
+    event_stream = ""
     if record.params.present:
         match record.params.value:
             case MatmulParams() as mm:
@@ -329,7 +437,8 @@ def _build_logical_node(
                     hidden_size=Slot.of(shape[-1]) if shape else EMPTY_SLOT,
                 ))
             case VectorSsaParams() as vec:
-                quant, execution = _vector_contracts(vec, primary_out.dtype)
+                out_dt = primary_out.dtype if primary_out is not None else DTypeCode.BF16
+                quant, execution = _vector_contracts(vec, out_dt)
                 if vec.sharding_spec.present:
                     sharding = op_contracts.OpShardingContract(
                         assembled_shape=Slot.of(_expand_sharded_shape(shape, vec.sharding_spec)),
@@ -338,10 +447,11 @@ def _build_logical_node(
                 quant, execution, tensor_inputs = _attention_contracts(record, attn, shape, tensor_inputs)
             case SparseIndexerParams() as idx:
                 spec = idx.spec
+                out_dt = primary_out.dtype if primary_out is not None else spec.output_dtype
                 quant = op_contracts.OpQuantContract(
                     query_dtype=Slot.of(spec.query_dtype), kv_cache_dtype=Slot.of(spec.cache_dtype),
-                    weight_dtype=Slot.of(spec.head_weight_dtype), output_dtype=Slot.of(primary_out.dtype),
-                    selection_output_dtype=Slot.of(primary_out.dtype) if spec.fused_topk else EMPTY_SLOT,
+                    weight_dtype=Slot.of(spec.head_weight_dtype), output_dtype=Slot.of(out_dt),
+                    selection_output_dtype=Slot.of(out_dt) if spec.fused_topk else EMPTY_SLOT,
                 )
                 execution = op_execution_contracts.OpExecutionContract(
                     attention=op_execution_contracts.OpAttentionContract(
@@ -430,12 +540,23 @@ def _build_logical_node(
                         assembled_shape=Slot.of(_expand_sharded_shape(shape, nv.sharding_spec)),
                     )
                 execution = op_execution_contracts.OpExecutionContract(lowering=_lowering_from_native_call(nv.native_call))
+            case RotaryParams():
+                if primary_out is not None:
+                    quant = op_contracts.OpQuantContract(output_dtype=Slot.of(primary_out.dtype))
+            case FillParams() as fl:
+                quant = op_contracts.OpQuantContract(output_dtype=Slot.of(fl.dtype))
+            case SyncBarrierParams() as sb:
+                logical_attrs = replace(logical_attrs, barrier_role=Slot.of(sb.barrier_role))
+            case CrossStreamEventParams() as ev:
+                event_stream = ev.event.stream_id.value
+            case StateTransactionParams():
+                pass
     out_layout_decl = (
         Slot.of(op_domain_contracts.TensorLayoutDeclaration(
             shape=Slot.of(shape), strides=primary_val.layout.strides,
             storage_shape=Slot.of(storage_shape), offset=primary_val.layout.offset,
         ))
-        if storage_shape != shape else EMPTY_SLOT
+        if primary_val is not None and storage_shape != shape else EMPTY_SLOT
     )
     ports = op_contracts.OpPortContract(
         input_bindings=Slot.of(input_bindings) if input_bindings else EMPTY_SLOT,
@@ -447,9 +568,12 @@ def _build_logical_node(
         materialized=Slot.of(False) if node.semantic_kind == "view" else EMPTY_SLOT,
     )
     eff_layer = node.layer_idx if layer_idx is None else layer_idx
-    eff_stream = record.stream if record.stream else stream
+    eff_stream = record.stream if record.stream else (event_stream if event_stream else stream)
     return replace(
-        node, layer_idx=eff_layer, role=role, ports=ports, quant=quant, sharding=sharding,
-        execution=execution, capture=record.capture, stage=stage, requests=requests,
-        stream=eff_stream, source_boundary=source_boundary,
+        node, layer_idx=eff_layer, role=role, logical_attrs=logical_attrs, ports=ports,
+        quant=quant, sharding=sharding, execution=execution, capture=record.capture,
+        stage=stage, requests=requests, stream=eff_stream, source_boundary=source_boundary,
+        port_geometries=record.port_geometries, state_aliases=record.state_aliases,
+        state_transactions=record.state_transactions, cross_stream_events=record.cross_stream_events,
+        padding_plan=record.padding_plan, capture_intent=record.capture_intent,
     )

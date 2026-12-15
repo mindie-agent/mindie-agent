@@ -44,6 +44,7 @@ SUBCOMMAND_ROUTES: dict[str, str] = {
     "sharing": "mindie_agent.install.cli:run_sharing",
     "version": "mindie_agent.cli.main:run_version",
     "help": "mindie_agent.cli.main:run_help",
+    "guide": "mindie_agent.cli.guide:run",
     # Subsystem 2: Aggregated MCP gateway
     "mcp": "mindie_agent.mcp.__main__:main",
     # Subsystem 3: Remote operations
@@ -87,7 +88,7 @@ _PREFIX_PASSTHROUGH_SUBCOMMANDS: frozenset[str] = frozenset(
 )
 _RAW_STDIO_SUBCOMMANDS: frozenset[str] = frozenset({"mcp"})
 _ROUTED_SCHEMA_SUBCOMMANDS = frozenset(
-    {"install", "uninstall", "update", "sharing", "doctor", "remote"}
+    {"install", "uninstall", "update", "sharing", "doctor", "remote", "guide"}
 )
 _PARSER_ROUTES = {
     "install": "mindie_agent.install.cli:_build_install_parser",
@@ -96,6 +97,7 @@ _PARSER_ROUTES = {
     "sharing": "mindie_agent.install.cli:_build_sharing_parser",
     "doctor": "mindie_agent.install.doctor:build_doctor_parser",
     "remote": "mindie_agent.remote.cli:_build_parser",
+    "guide": "mindie_agent.cli.guide:_build_guide_parser",
     "sim": "mindie_agent.sim.cli:parser",
     "profiler": "mindie_agent.profiler.cli.main:_root_parser",
     **dict.fromkeys(_PREFIX_PASSTHROUGH_SUBCOMMANDS, "mindie_agent.coord.cli:build_coord_parser"),
@@ -108,6 +110,7 @@ _JSON_GUARD_SUBCOMMANDS: frozenset[str] = frozenset(
         "sharing",
         "doctor",
         "remote",
+        "guide",
         "sim",
         "profiler",
         "prof",
@@ -141,10 +144,11 @@ commands:
   diag        Zero-daemon diagnostics, health bundles, and trace inspection (alias: diagnostics)
   check       Preflight checkpoint and environment checks
   dbg         Zero-device-context Ascend fault triage and numerical precision tools (aliases: debug, debugger)
-  sim         Causal Ascend NPU performance simulator, deployment solver, and report exporter
+  sim         Causal Ascend NPU performance simulator, counterfactual comparator, and trace reconciler
   profiler    Remote Ascend NPU profiler, operator benchmarker, and trace analyzer (alias: prof)
   exp         Scientific experiment ledger with paired A/B evaluation gates
   workflow    Resumable Ascend NPU engineering workflows (profile-capture, calibrate-stack, model-advisor, model-ceiling) (alias: wf)
+  guide       Progressive on-demand tool guides for optimization workers (`list|show <topic>`)
   version     Print mindie-agent version (--version, -V)
   help        Show this help message (--help, -h)
 """
@@ -178,7 +182,7 @@ _ROOT_SCHEMA_JSON = (
     '],'
     '"positionals":[{"dest":"command","type":"string","required":false,'
     '"help":"Canonical subcommand name.","name":"command"}],'
-    '"subcommands":["check","container","dbg","dfx","diag","doctor","exp","help","host","install",'
+    '"subcommands":["check","container","dbg","dfx","diag","doctor","exp","guide","help","host","install",'
     '"kb","lease","mcp","probe","profiler","remote","sharing","sim","uninstall",'
     '"update","version","workflow"],'
     '"exit_codes":[0,1,2,3,4,10,11,130]}\n'
@@ -332,12 +336,12 @@ def _resolve_target(route_spec: str) -> object:
 
 def _is_operational(subcmd: str, pre: list[str]) -> bool:
     canon = _CANONICAL_ALIAS_MAP.get(subcmd, subcmd)
-    if canon in ("version", "help", "doctor", "dfx", "diag", "mcp"):
+    if canon in ("version", "help", "guide", "doctor", "dfx", "diag", "mcp"):
         return False
     if any(tok in _NON_OPERATIONAL_FLAGS for tok in pre):
         return False
     leaf = next((tok for tok in pre if not tok.startswith("-")), "")
-    if canon == "sim" and leaf in {"doctor", "quickstart", "remote-guide"}:
+    if canon == "sim" and leaf in {"catalog"}:
         return False
     if canon == "profiler" and leaf in {"doctor", "version"}:
         return False

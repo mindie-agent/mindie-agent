@@ -12,7 +12,9 @@
 
 [Role]
   Turn extracted profile facts into one complete ``mindie-sim`` Case through
-  ``mindie_sim.public.compose_case`` and attach the measured-profile provenance.
+  injected ``SimExportServices.compose_case`` (backed by ``sim.spec`` +
+  ``sim.resolve`` via ``integrations/profiler_adapter.py``) and attach the
+  measured-profile provenance.
 
 [Invariants]
   * Construction precedence is explicit model override, supplied sim model,
@@ -187,7 +189,7 @@ def _compose_kwargs(
 def _compose_case(
     compose: Any, model_arg: Any, facts: Mapping[str, Any], structural: Mapping[str, int],
 ) -> dict[str, Any]:
-    'Delegate the complete declared case to ``mindie_agent.sim.public.compose_case``.'
+    """Delegate the complete declared case to injected ``SimExportServices.compose_case``."""
     try:
         case = compose(model_arg, **_compose_kwargs(facts, structural))
     except TimeoutError:
@@ -1649,7 +1651,7 @@ def _set_spine_field_origin(container: JsonObject, field_name: str, origin: str)
 def _build_case(
     facts: Mapping[str, Any], observed: Mapping[str, Any], applied: Sequence[str],
 ) -> dict[str, Any]:
-    'Construct one case through ``mindie_agent.sim.public.compose_case``; no local fallback path.'
+    """Construct one case through injected ``SimExportServices.compose_case``; no local fallback."""
     hardware = facts["hardware"]
     if hardware is None:
         raise ProfilerUsageError("sim_case_incomplete:machine.hardware")

@@ -16,7 +16,6 @@ import re
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -43,10 +42,10 @@ from mindie_agent.sim.prediction.fusion_regions import (
     node_primary_shape,
 )
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.parallel import local_kv_heads as compute_local_kv_heads
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -66,7 +65,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.observations.multilevel import EvaluationRunner
     from mindie_agent.sim.schema.abi import AbiQueryKey
     from mindie_agent.sim.schema.model import ModelSpec
-    from mindie_agent.sim.schema.stack import ManifestBinding
+    from mindie_agent.sim.schema.stack_contracts import ManifestBinding
 
 _MIN_WORKLOAD_TRACE_LIMIT = 65536
 _TRACE_PER_OP_FACTOR, _TRACE_PER_SEQ_FACTOR, _TRACE_KV_PAGE_SIZE = 256, 128, 128
@@ -92,11 +91,8 @@ def materialize_sku_hardware(sku: str, *, profile_override: ResolvedSkuProfile |
 
 def compose_onboarding_case(model: _DocumentValue | Path | ModelSpec, sku: str, *, profile_override: ResolvedSkuProfile | None = None, **options: _DocumentValue) -> _DocumentDict:
     """Compose against the same candidate SKU declaration used for calibration."""
-    from mindie_agent.sim.compose import compose_case
-    with temporary_scaffold_profile(sku, profile_override):
-        # Forward captured keyword arguments using compose_case's own call binding.
-        compose: partial[_DocumentDict] = partial(compose_case)
-        return compose(model, sku, **options)
+    del model, sku, profile_override, options
+    raise ModelingError("compose_onboarding_case_requires_sim_resolve")
 
 def check_no_service_regimes(payload: _DocumentValue, *, path: str = "case") -> None:
     if isinstance(payload, Mapping):

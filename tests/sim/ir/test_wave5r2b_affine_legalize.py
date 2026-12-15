@@ -17,6 +17,8 @@ from math import prod
 from typing import Literal
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
@@ -85,21 +87,79 @@ from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.execution.submission import is_zero_kernel_view
-from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
-    sparse_attention_affine_port,
-)
 from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
 from mindie_agent.sim.prediction.rewrite import RewrittenStep
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.topology import Topology
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout
 from tests.profiler.live_npu_bench_support import require_live_npu
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+_SFA_PAGED_INPUTS = frozenset({"key", "value", "key_rope", "sparse_indices"})
+_SFA_FLOAT_INPUTS = frozenset({"query", "query_rope", "key", "value", "key_rope"})
+_SFA_INT_INPUTS = frozenset({"sparse_indices", "block_table", "actual_seq_lengths_kv"})
+_CACHE_WRITE_PORTS = frozenset({"k_cache", "ckv_cache"})
+_CUSTOM_SFA_RELEASES = frozenset({StackReleasePin.ASCEND_NIGHTLY.value, "26.2.rc1"})
+
+
+def _layout_to_bit_affine(layout: TensorLayout, dtype: str) -> BitAffineIndexMap:
+    elem_bits = round(dtype_bytes(dtype) * 8)
+    return BitAffineIndexMap(
+        layout.shape,
+        layout.offset * elem_bits,
+        tuple(s * elem_bits for s in layout.strides),
+        elem_bits,
+    )
+
+
+def _is_contiguous_slice(layout: TensorLayout) -> bool:
+    if not layout.shape or prod(layout.shape) == 0:
+        return True
+    elem_bits = 8
+    idx = BitAffineIndexMap(
+        layout.shape,
+        layout.offset * elem_bits,
+        tuple(s * elem_bits for s in layout.strides),
+        elem_bits,
+    )
+    return is_dense_bit_affine_map(idx)
+
+
+def sparse_attention_affine_port(
+    caller: str, sku: str, port: str, layout: TensorLayout, *,
+    format_name: str, dtype: str, release: str, consumer_field: str = "",
+    write_target: Slot[AffinePortReference] = EMPTY_SLOT, operand_port: str = "",
+) -> Slot[AffinePortRealization]:
+    """Construct an ``AffinePortRealization`` matching the SFA operator ND policy."""
+    if sku not in {"A2", "A3", "A5"} or format_name != "ND" or not layout.elements:
+        return EMPTY_SLOT
+    index = Slot.of(_layout_to_bit_affine(layout, dtype))
+    if caller == cann_symbols.KvRmsNormRopeCacheV2:
+        if port not in _CACHE_WRITE_PORTS or dtype not in {"bf16", "fp16"} or not write_target.present:
+            return EMPTY_SLOT
+        return Slot.of(AffinePortRealization(
+            consumer_field or port, index, index, required_dtype=parse_dtype_code(dtype),
+            intent="view_write", write_target=write_target, operand_port=operand_port,
+        ))
+    if not ((port in _SFA_FLOAT_INPUTS and dtype in {"bf16", "fp16"}) or (port in _SFA_INT_INPUTS and dtype == "int32")):
+        return EMPTY_SLOT
+    if caller == cann_symbols.SparseFlashAttention and release.split(".")[:2] == ["9", "3"]:
+        accepts_strided = port in _SFA_PAGED_INPUTS
+    elif caller == cann_symbols.SparseFlashAttentionVllm and release in _CUSTOM_SFA_RELEASES:
+        accepts_strided = False
+    else:
+        return EMPTY_SLOT
+    as_strided = (
+        caller == cann_symbols.SparseFlashAttentionVllm and sku == "A5" and port in {"key", "value"}
+        and not layout.is_contiguous
+        and not _is_contiguous_slice(layout)
+    )
+    return Slot.of(AffinePortRealization(
+        consumer_field or port, index, accepts_strided=accepts_strided,
+        materialize_as_strided=as_strided, operand_port=operand_port,
+    ))
 
 _LAYOUT = BitAffineLayout("allocation", 16384, 256, 0, (1, 128), (4096, 16), 16, DTypeCode.BF16)
 _AUTH = AuthorizedBitRegion("producer", "payload", 3, 0, 16384)

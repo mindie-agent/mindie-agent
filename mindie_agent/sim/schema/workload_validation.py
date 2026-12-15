@@ -175,7 +175,7 @@ def _validate_workload(
 ) -> tuple[_ReqT, ...]:
     """Validate before hashing ids; snapshot public sequence inputs immutably."""
     requests = _sequence_snapshot(value.requests, "workload.requests_invalid")
-    if not requests or any(not isinstance(item, request_type) for item in requests):
+    if any(not isinstance(item, request_type) for item in requests):
         raise ModelingError("workload.requests_invalid")
     for request in requests:
         _validate_request(request)

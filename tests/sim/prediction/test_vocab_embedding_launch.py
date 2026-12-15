@@ -18,20 +18,29 @@ from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.weight_terms import vocab_parallel_rows
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.requests import DecodeRequest, PrefillRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _RC, _NIGHTLY = StackReleasePin.ASCEND_V0340RC1, StackReleasePin.ASCEND_NIGHTLY
 _A2, _A3, _A5 = "Ascend910B4", "Ascend910_9382", "Ascend950DT_9582"
 
@@ -52,17 +61,24 @@ def test_standard_vocab_lookup_mask_and_sum(
     sku: str, pin: StackReleasePin, tp: int, quant: str,
     phase: Literal["prefill", "decode"], rows: int, lookup_launches: tuple[str, ...],
 ) -> None:
-    case = compose_case("qwen3-32b", sku, options={
-        "admission_mode": _PROBE, "layers": 1, "tp": tp, "stack_version": pin.value,
-        "quant": quant, "graph_capture_mode": "none",
-    })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest(
-        phase, tokens=rows if phase == "prefill" else 1, sequences=rows if phase == "decode" else 1,
-        context=32, scope="model", admission_mode=_PROBE,
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku=sku, num_devices=tp),
+        parallel=ParallelSpec(tp=tp),
+        env=RuntimeEnv(stack_pin=pin.value),
+        opt=OptimizationSpec(quant=quant, graph_capture="eager"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
     )
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(
+        scenario,
+        PrefillRequest(bs=1, prompt_len=rows) if phase == "prefill" else DecodeRequest(bs=rows, ctx=32),
+    )
+    compiled = compile_logical_step(step)
+    case = compiled.build_result.bridge.case
+    spine = CanonicalOriginSpine(case)
+    plan = compiled.physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -99,13 +115,19 @@ def test_standard_vocab_lookup_mask_and_sum(
 
 @pytest.mark.tier0
 def test_graph_bucket_preserves_lookup_and_mask_row_domain() -> None:
-    case = compose_case("qwen3-32b", _A3, options={
-        "admission_mode": _PROBE, "stack_version": _RC.value, "tp": 2, "layers": 1,
-        "quant": "bf16", "graph_capture_mode": "full",
-    })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest("decode", sequences=3, context=32, scope="model", admission_mode=_PROBE)
-    graph = spine.resolve_invocation(request).logical_graph
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku=_A3, num_devices=2),
+        parallel=ParallelSpec(tp=2),
+        env=RuntimeEnv(stack_pin=_RC.value),
+        opt=OptimizationSpec(quant="bf16", graph_capture="full"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=3, ctx=32)))
+    case = compiled.build_result.bridge.case
+    graph = compiled.verified_program.graph
     for _, nodes in graph.nodes_by_rank:
         by_id = {n.op_id: n for n in nodes}
         lookup, masked, reduced = (by_id[k] for k in ("embedding", "embedding.mask", "embedding_allreduce"))
@@ -119,14 +141,20 @@ def test_graph_bucket_preserves_lookup_and_mask_row_domain() -> None:
 @pytest.mark.tier0
 @pytest.mark.parametrize("tp", [1, 2])
 def test_exchange_masks_all_padded_rows_before_scattering_local_rows(tp: int) -> None:
-    case = compose_case("qwen3-30b-a3b", _A5, options={
-        "admission_mode": _PROBE, "layers": 1, "stack_version": _RC.value,
-        "quant": "bf16", "graph_capture_mode": "none", "tp": tp, "dp": 2, "ep": 1,
-        "max_num_batched_tokens": 32, "scoped_tp_config": {"embedding_tp": 2},
-    })
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", context=32, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spec = SimulationSpec(
+        model="qwen3-30b-a3b",
+        hardware=HardwareTarget(sku=_A5, num_devices=2 * tp),
+        parallel=ParallelSpec(tp=tp, dp=2, ep=1, scoped_tp=(("embedding_tp", 2),)),
+        env=RuntimeEnv(stack_pin=_RC.value),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        workload=WorkloadSpec(max_num_batched_tokens=32),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=32)))
+    case = compiled.build_result.bridge.case
+    plan = compiled.physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:

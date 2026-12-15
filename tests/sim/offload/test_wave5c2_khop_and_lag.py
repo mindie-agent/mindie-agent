@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
-from mindie_agent.sim.compose import compose_case
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, StoragePoolId
 from mindie_agent.sim.ir.leaf_linkage import (
@@ -33,7 +33,6 @@ from mindie_agent.sim.ir.leaf_program import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier, OneHopDirectDma
 from mindie_agent.sim.prediction.collectives.ports import RootComplexKey
-from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.offload import (
     OffloadPolicy,
     StateAccess,
@@ -55,7 +54,7 @@ from mindie_agent.sim.prediction.program.stages import KernelProgram, Stage
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.runtime.engine_types import Resource
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
@@ -64,10 +63,10 @@ pytestmark = pytest.mark.tier0
 
 @pytest.fixture(scope="module")
 def moe_case():
-    return parse_case(compose_case(
+    return compose_case(
         "qwen3-30b-a3b", "Ascend950DT_9582", dp=1, tp=1, ep=1,
         prompt_tokens=512, output_tokens=32, concurrency=1,
-    ))
+    )
 
 
 def _execution(case, policy, *, slow_rc=False):
@@ -375,7 +374,6 @@ def test_b4_offload_pure_logical_nodes_and_work(moe_case) -> None:
         KernelExecutionDeclarations,
         MatrixExecutionDeclaration,
     )
-    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
     from mindie_agent.sim.prediction.offload.accesses import (
         _accesses_from_ops,
         _declared_memory_accesses,
@@ -389,6 +387,7 @@ def test_b4_offload_pure_logical_nodes_and_work(moe_case) -> None:
         is_kv_or_state_entry_op,
         schedule_kv_iteration_offload,
     )
+    from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 
     routed_node = LogicalOpNode(
         "moe_gemm_0", "grouped_gemm", 0, "decode", (), (), (), (), "moe_ffn",

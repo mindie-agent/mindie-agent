@@ -82,22 +82,23 @@ def test_dual_and_path_must_bind_to_the_same_device_problem() -> None:
 
 def test_whitebox_runner_pure_ssa_and_witness_dag_sha_equivalence() -> None:
     """Lock pure ``LogicalOpNode`` / ``PhysicalKernelOp`` paths and ``program_dag_sha256`` equivalence."""
+    from _support.clean_step import compile_clean_step
+    from _support.clean_step import compose_clean_case as compose_case
     from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
     from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MatrixKernelSpec
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
     from mindie_agent.sim.onboarding import contracts as ob_contracts
     from mindie_agent.sim.onboarding import whitebox_runner as wr
-    from mindie_agent.sim.public.sdk import compose_case
     from mindie_agent.sim.schema.step import StepRequest
 
     case = compose_case("deepseek-v3.2", "Ascend950DT_9582", options={
         "admission_mode": SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
         "layers": 1, "tp": 1, "ep": 1, "quant": "bf16",
     })
-    req = StepRequest("decode", tokens=1, context=128, sequences=1, scope="body", admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE)
-    spine, compiled = wr.compile_onboarding_plan(case, req)
-    logical_nodes = spine.resolve_invocation(req).logical_graph.nodes_by_rank[0][1]
-    rank0_kernels = dict(compiled.physical_plan.kernels_by_rank)[0]
+    req = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE)
+    spine, _, graph, physical_plan = compile_clean_step(case, req)
+    logical_nodes = graph.nodes_by_rank[0][1]
+    rank0_kernels = dict(physical_plan.kernels_by_rank)[0]
 
     l3_nodes = wr._select_level_ops(logical_nodes, level="L3", payload={}, cid="ssa-l3")
     assert len(l3_nodes) == len(logical_nodes)
@@ -110,9 +111,9 @@ def test_whitebox_runner_pure_ssa_and_witness_dag_sha_equivalence() -> None:
     region, selected = wr.select_physical_region(rank0_kernels, l2_nodes, region_id="ssa-r0", hook_id="L2")
     assert region.op_ids == first_two and len(selected) == len(first_two)
 
-    table = spine._replay_primitive_table(compiled.physical_plan)
+    table = spine._replay_primitive_table(physical_plan)
     submitted = submit_iteration_plan(
-        compiled.physical_plan, rank0_kernels, spine.lower_kernel,
+        physical_plan, rank0_kernels, spine.lower_kernel,
         primitive_table=table, runner_step=False, record_execution=True,
     )
     engine = submitted.engine
@@ -134,7 +135,7 @@ def test_whitebox_runner_pure_ssa_and_witness_dag_sha_equivalence() -> None:
     gemm_kernel: PhysicalKernelOp = next(k for k in rank0_kernels if isinstance(k.spec, MatrixKernelSpec))
     gemm_node = next(n for n in logical_nodes if n.op_id == gemm_kernel.occurrence_key[-1])
     registry = DefaultLeafFamilyRegistry()
-    hw = compiled.physical_plan.hardware_env
+    hw = physical_plan.hardware_env
     family = leaf_occurrence(gemm_kernel, registry).family
     proof = _verify_leaf_probe(gemm_kernel, hw, registry, family, gemm_kernel.abi_binding.aclnn_symbol)
     assert proof["resolved_implementation"] == gemm_kernel.abi_binding.implementation_id
@@ -147,7 +148,7 @@ def test_whitebox_runner_pure_ssa_and_witness_dag_sha_equivalence() -> None:
     assert isinstance(mspec, MatrixKernelSpec)
     gemm_groups = gemm_node.execution.lowering.matrix_weight_bank_groups.value_or(0) or gemm_node.execution.lowering.matrix_groups.value_or(1)
     wr._verify_measured_binding(
-        (gemm_node,), kernels_by_id, compiled.case,
+        (gemm_node,), kernels_by_id, spine.case,
         {"actual_shape": {
             "matrix_groups": gemm_groups, "m": mspec.m, "n": mspec.n, "k": mspec.k,
             "dtype": mspec.dtype_a.value, "weight_dtype": mspec.dtype_b.value,
@@ -161,12 +162,12 @@ def test_whitebox_runner_pure_ssa_and_witness_dag_sha_equivalence() -> None:
     kv_len = attn_kernel.spec.sequences[0][1]
     assert kv_len == 129
     wr._verify_attention_binding(
-        attn_node, attn_kernel, compiled.case,
+        attn_node, attn_kernel, spine.case,
         {"recipe": attn_node.execution.lowering.implementation.text_or("") or attn_kernel.spec.variant},
         {
             "sequences": 1, "q_len": 1, "kv_len": kv_len,
             "page_count": wr._attention_page_count(attn_node) or (attn_kernel.spec.paged.value.page_counts[0] if attn_kernel.spec.paged.present and attn_kernel.spec.paged.value.page_counts else 1),
-            "kv_heads": 1, "heads": int(compiled.case.model.num_heads or 1),
+            "kv_heads": 1, "heads": int(spine.case.model.num_heads or 1),
             **({"query_layout": lay} if (lay := wr._attention_query_layout(attn_node)) else {}),
         },
         local_kv=1, cid="ssa-attn", step_tokens=1, step_seqs=1,

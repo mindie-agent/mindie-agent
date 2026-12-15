@@ -263,12 +263,23 @@ def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
 def kimi_dspark_for_checkpoint(
     model: ModelSpec, checkpoint_id: str,
 ) -> Slot[DraftSpec]:
-    """Use the selected companion's MLA geometry on both K3 targets."""
+    """Resolve the declared SWA2048 or MLA DSpark companion geometry for K3 targets."""
     if not any(plan.attention == "kda" for plan in model.layer_plans) or not any(
         plan.attention == "mla" and plan.mla_output_gate and plan.mla_use_nope
         for plan in model.layer_plans
     ):
         return EMPTY_SLOT
+    from mindie_agent.sim.catalog.companion_drafts import (
+        COMPANION_DRAFTS,
+        MLA_COMPANION_PROFILES,
+    )
+
+    key = checkpoint_id.casefold()
+    declared = COMPANION_DRAFTS.get(key)
+    if declared is not None and declared.kind == "dspark":
+        if declared.hidden_size != model.hidden_size:
+            raise ModelingError(f"draft_hidden_size_mismatch:{checkpoint_id}:{model.hidden_size}")
+        return Slot.of(declared.bind(model, checkpoint_id))
     companion = _external_dspark_config("kimi-k3-dspark-block5.json")
     c: dict[str, JsonValue] = {
         "hidden_size": wire_integer(companion["hidden_size"], "invalid_hidden_size"),
@@ -283,7 +294,13 @@ def kimi_dspark_for_checkpoint(
     if c["hidden_size"] != model.hidden_size:
         raise ModelingError(f"draft_hidden_size_mismatch:{checkpoint_id}:{model.hidden_size}")
     draft = _aux_kimi(c, companion).dspark.value
-    return Slot.of(replace(draft, source=merge_source(dict(draft.source), Slot.of({"checkpoint_repo": checkpoint_id}))))
+    bound = replace(
+        draft,
+        checkpoint_repo=checkpoint_id,
+        source=merge_source(dict(draft.source), Slot.of({"checkpoint_repo": checkpoint_id})),
+    )
+    profile = MLA_COMPANION_PROFILES.get(key)
+    return Slot.of(profile.bind(bound, model) if profile is not None else bound)
 
 
 def _aux_kimi(c: Mapping[str, JsonValue], config: Mapping[str, JsonValue]) -> AuxiliarySpec:

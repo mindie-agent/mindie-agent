@@ -23,9 +23,11 @@ from mindie_agent.sim.ir.feature_plan import (
     ParallelShardingFeatureConfig,
     ServingAndOffloadFeatureConfig,
 )
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.spec.codec import spec_from_dict
+from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 from scripts.ci.check_sim_decouple import module_findings
 
 pytestmark = pytest.mark.tier0
@@ -44,7 +46,7 @@ LOCAL_TP_PROPERTIES = (
 RETIRED_MODULE_NAMES = {
     "mindie_agent/sim/ir/__init__.py": ("ScopedTpConfig", "GraphCaptureMode", "CacheStateABI"),
     "mindie_agent/sim/ir/feature_plan.py": ("ScopedTpConfig", "GraphCaptureMode"),
-    "mindie_agent/sim/schema/case.py": (),
+    "mindie_agent/sim/schema/runtime_contracts.py": (),
     "mindie_agent/sim/schema/common.py": ("EPLB_VARIANCE_DAMPING",),
     "mindie_agent/sim/schema/parallel.py": LOCAL_TP_MODULE_NAMES,
     "mindie_agent/sim/schema/runtime_features.py": LOCAL_TP_MODULE_NAMES,
@@ -60,7 +62,7 @@ RETIRED_SOURCE_NAMES = {
     "mindie_agent/sim/ir/feature_plan.py": (
         "ScopedTpConfig", "GraphCaptureMode", "finegrained_tp", "FULL_DECODE_ONLY",
     ),
-    "mindie_agent/sim/schema/case.py": ("pipeline_microbatches", "enable_dbo", *LOCAL_TP_KEYS),
+    "mindie_agent/sim/schema/runtime_contracts.py": ("pipeline_microbatches", "enable_dbo", *LOCAL_TP_KEYS),
     "mindie_agent/sim/schema/common.py": ("EPLB_VARIANCE_DAMPING", *LOCAL_TP_KEYS),
     "mindie_agent/sim/schema/parallel.py": (*LOCAL_TP_MODULE_NAMES, *LOCAL_TP_PROPERTIES, *LOCAL_TP_KEYS),
     "mindie_agent/sim/schema/report.py": ("PENDING_KIND_TO_IMPLEMENT", *LOCAL_TP_KEYS),
@@ -116,19 +118,17 @@ def test_retired_fields_and_properties_are_absent(value, names):
 def test_legacy_local_tp_keys_are_rejected(key):
     with pytest.raises(ModelingError, match=key):
         ParallelSpec.from_mapping({key: 1})
-    with pytest.raises(ModelingError, match=key):
-        Software.from_mapping({key: 1})
-    with pytest.raises(ModelingError, match="unknown_field:parallel"):
-        Software.from_mapping({"parallel": {key: 1}})
+    with pytest.raises(SimDiagnosticError, match=key):
+        spec_from_dict({"model": "qwen3-8b", "hardware": {"sku": "Ascend910_9362"}, "parallel": {key: 1}})
 
     assert key not in ParallelSpec().to_dict()
 
 
 @pytest.mark.parametrize("key", ("pipeline_microbatches", "enable_dbo"))
 def test_retired_runtime_keys_are_rejected(key):
-    with pytest.raises(ModelingError, match=key):
-        Software.from_mapping({key: True})
-    assert key not in Software().to_dict()
+    with pytest.raises(SimDiagnosticError, match=key):
+        spec_from_dict({"model": "qwen3-8b", "hardware": {"sku": "Ascend910_9362"}, "opt": {key: True}})
+    assert key not in {f.name for f in fields(Software)}
 
 
 def test_retired_decode_capture_mode_is_rejected():
@@ -137,9 +137,8 @@ def test_retired_decode_capture_mode_is_rejected():
 
 
 def test_canonical_replacements_remain_available():
-    runtime = Software.from_mapping({"pp_microbatches": 2})
-    assert runtime.to_dict()["pp_microbatches"] == 2
-    assert Software.from_mapping(runtime.to_dict()) == runtime
+    runtime = Software(pp_microbatches=2)
+    assert runtime.pp_microbatches == 2
     assert CacheStateABI is not CacheDtypeBinding
     sharded = ParallelSpec.from_mapping({"dp": 4, "linear_sharding": {"attention_output": 4}})
     assert sharded.linear_sharding.width("attention_output") == 4

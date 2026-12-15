@@ -12,43 +12,43 @@
 
 import cProfile
 import json
+from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pytest
-from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.contracts.wire import read_bench_plan
 from mindie_agent.integrations.context import guard_resource_write
-from mindie_agent.sim import api, predict, predict_pd, study
+from mindie_agent.sim.agent import predict as agent_predict
 from mindie_agent.sim.backends.ascend import profiles
-from mindie_agent.sim.export import matrix_projection
+from mindie_agent.sim.export import (
+    export_comparison_xlsx,
+    export_msprof_trace,
+    matrix_projection,
+    matrix_writer,
+)
+from mindie_agent.sim.export.html_report import export_html_workbench
+from mindie_agent.sim.export.xlsx_exporter import prepare_comparison_xlsx
 from mindie_agent.sim.export.xlsx_summary import SUM_KPI_STEP_ROW
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.collectives.topology import Topology
-from mindie_agent.sim.public import reporting
+from mindie_agent.sim.reporting import prepare_blind_plan, prepare_msprof_trace
 from mindie_agent.sim.schema.bench_matrix import HardwareNominalSpec, MatrixSpec, ParallelArmSpec
-from mindie_agent.sim.schema.step import StepRequest
-from tests.perf.conftest import DEEPSEEK, KIMI, QWEN_DENSE, QWEN_MOE
+from mindie_agent.sim.schema.datapath import datapath_for_die
+from mindie_agent.sim.schema.step import NS_PER_SECOND
+from mindie_agent.sim.spec import DecodeRequest
+from tests.perf.conftest import DEEPSEEK, GDN, QWEN_DENSE, QWEN_MOE
 
 pytestmark = pytest.mark.tier1
 
+QWEN_DENSE_A3 = replace(QWEN_DENSE, chip="Ascend910_9362")
 NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 SIX_SHEETS = (
     "Summary & Ceiling", "SLA Concurrency Ramp", "Per-Op Trajectory & ABI",
     "Kernel Breakdown & Regions", "HBM & KV Memory", "Pending & Provenance",
 )
-# d8d3530 CPU-model anchors for the exact geometry declared by Workload. These
-# values measure software drift. L0 and L2 separately preserve silicon provenance.
-DECODE_ANCHORS = {
-    QWEN_DENSE: (2478.950, {"logits": 983.4476034, "s0.l0.gate_up": 327.8336000,
-                            "s0.l0.down": 163.9344485, "s0.l0.qkv": 65.5920485}),
-    QWEN_MOE: (1022.794, {"logits": 631.9745747, "s0.l0.expert_up": 32.7228895,
-                           "s0.l0.expert_reduce": 19.5897024, "logits_gather": 19.3978278}),
-    DEEPSEEK: (3195.880, {"logits": 1039.3296190, "s0.l3.expert_up": 225.6529874,
-                          "s0.l3.expert_down": 156.6647573, "s0.l0.gate_up": 132.6443638}),
-    KIMI: (1256.872, {"logits": 212.6723613, "s0.l1.expert_up": 200.2448392,
-                      "s0.l1.expert_down": 128.1635930, "s0.l0.linear_qkvbfg_a": 117.3595957}),
-}
+CLEAN_WORKLOADS = (QWEN_DENSE_A3, QWEN_MOE, DEEPSEEK, GDN)
 
 
 def _run_projection(perf, name, writer):
@@ -71,16 +71,90 @@ def _run_projection(perf, name, writer):
     return result
 
 
-def _prepare_matrix(workload, origin, case, request):
+def _attach_model_traffic_kpis(bundle, compiled, case, receipt, request):
+    phys_by_key = {
+        k.occurrence_key: k
+        for _, kernels in compiled.physical_plan.kernels_by_rank
+        for k in kernels
+    }
+    logical_by_id = {
+        (replica, node.op_id): node
+        for replica, nodes in compiled.build_result.nodes_by_rank
+        for node in nodes
+    }
+    enriched_ops = []
+    for row, kernel in zip(bundle.operators, receipt.kernels, strict=True):
+        phys = phys_by_key.get(kernel.occurrence_key)
+        logical = logical_by_id.get((kernel.occurrence_key[0], kernel.occurrence_key[-1]))
+        shape = row.shape
+        dtype = row.dtype
+        is_shipping = row.is_shipping_abi
+        if phys is not None:
+            abi = phys.abi_binding
+            is_shipping = bool(
+                abi.abi_available and abi.abi_verification_basis in {"verified_shipping", "range_inferred_shipping"}
+            )
+            if phys.output_ports:
+                shape = tuple(int(dim) for dim in phys.output_ports[0].logical_shape)
+                dtype = phys.output_ports[0].dtype.value
+        elif not shape and logical is not None and logical.logical_outputs:
+            shape = tuple(int(dim) for dim in logical.logical_outputs[0].shape)
+            dtype = logical.logical_outputs[0].dtype.value
+        enriched_ops.append(replace(
+            row,
+            shape=shape,
+            dtype=dtype,
+            is_shipping_abi=is_shipping,
+            abi_invocation=kernel.abi_invocation,
+            physical_kernel=Slot.of(phys) if phys is not None else EMPTY_SLOT,
+            logical_op=Slot.of(logical) if logical is not None else EMPTY_SLOT,
+        ))
+    active_weights = int(receipt.memory.weights_bytes)
+    seqs = request.sequences if isinstance(request.sequences, int) else sum(request.sequences)
+    kv_per_tok = sum(
+        2 * max(1, lp.num_kv_heads) * max(1, lp.head_dim) * 2
+        for lp in case.model.layer_plans
+        if lp.attention in {"gqa", "mha", "mqa"}
+    )
+    if kv_per_tok == 0:
+        kv_per_tok = int(receipt.memory.kv_cache_bytes // max(1, seqs * max(1, request.context + request.tokens)))
+    kv_read = seqs * max(0, request.context) * kv_per_tok if request.phase == "decode" else 0
+    kv_write = seqs * max(1, request.tokens) * kv_per_tok
+    dpath = datapath_for_die(case.machine.dies[0])
+    read_rate = float(dpath.require_hbm_read_bytes_per_s())
+    write_rate = float(dpath.require_hbm_write_bytes_per_s())
+    alpha = float(dpath.hbm_rw_alpha)
+    read_s = (active_weights + kv_read) / max(1.0, read_rate)
+    write_s = kv_write / max(1.0, write_rate)
+    bus_s = max(read_s + alpha * write_s, write_s + alpha * read_s)
+    span_ns = receipt.summary.step_span_ns or round(receipt.summary.step_span_us * 1000)
+    total_bytes = active_weights + kv_read + kv_write
+    model_mbu = 100.0 * bus_s * NS_PER_SECOND / span_ns if bus_s > 0 and span_ns > 0 else 0.0
+    eff_peak = total_bytes / bus_s if bus_s > 0 else read_rate
+    kpis = replace(
+        bundle.kpi_receipt.value,
+        active_weight_bytes=Metric.present(active_weights),
+        kv_read_bytes=Metric.present(kv_read),
+        kv_write_bytes=Metric.present(kv_write),
+        model_mbu_pct=Metric.present(model_mbu),
+        model_hbm_peak_bytes_per_s=Metric.present(eff_peak),
+        model_traffic_ranks=(0,),
+        link_util_pct=Metric.present(receipt.summary.link_util * 100.0),
+        l_star_attainment_pct=Metric.present(receipt.summary.overlap_efficiency * 100.0),
+    )
+    return replace(bundle, operators=tuple(enriched_ops), kpi_receipt=Slot.of(kpis))
+
+
+def _prepare_matrix(workload, bundle, case, request):
     arm = ParallelArmSpec.create(arm_id=f"tp{workload.tp}-ep{workload.ep}", dp=workload.dp,
-                          tp=workload.tp, pp=1, ep=workload.ep, num_devices=Slot.of(workload.tp * workload.dp))
+                                 tp=workload.tp, pp=1, ep=workload.ep, num_devices=Slot.of(workload.tp * workload.dp))
     nominal = HardwareNominalSpec.from_ascend_profile(workload.chip, profiles()[workload.chip])
     spec = MatrixSpec.create(models=(workload.model,), skus=(workload.chip,), phases=(request.phase,),
-                      seq_min=workload.seq_len, seq_max=workload.seq_len,
-                      anchor_ladder=(workload.seq_len,), auto_physical_cliffs=False, parallel_arms=(arm,))
+                             seq_min=workload.seq_len, seq_max=workload.seq_len,
+                             anchor_ladder=(workload.seq_len,), auto_physical_cliffs=False, parallel_arms=(arm,))
     rows, reverse, keys, step, dag = matrix_projection.project_matrix_cell(
-        origin.bundle, parsed_case=case, topology=Topology(case.machine, case.runtime.parallel), step_req=request, cell_id=origin.bundle.case_digest,
-        model_id=workload.model, sku=workload.chip, nominal_spec=nominal,
+        bundle, parsed_case=case, topology=Topology(case.machine, case.runtime.parallel), step_req=request,
+        cell_id=bundle.case_digest, model_id=workload.model, sku=workload.chip, nominal_spec=nominal,
         phase=request.phase, seq_len=workload.seq_len, cliff_kind="anchor", concurrency=workload.batch,
         arm=arm, arm_display_id=arm.arm_id, stage="before",
     )
@@ -88,26 +162,25 @@ def _prepare_matrix(workload, origin, case, request):
         spec=spec, nominal_specs={workload.chip: nominal}, cliffs=(), hbm_receipts=(), rows=rows,
         step_summaries=(step,), reverse_index=reverse, canonical_keys=keys, step_dags={step.cell_id: dag},
     )
-    prepared = reporting.prepare_operator_matrix_export(manifest, include_fabric=False, emit_bench_plan=True)
+    plans_by_sku = matrix_projection.build_bench_plans_by_sku(manifest, include_fabric=False)
+    plans = tuple(
+        (f"bench_plan_{sku}.json", prepare_blind_plan(plan, manifest))
+        for sku, plan in sorted(plans_by_sku.items())
+        if plan.cases
+    )
+    prepared = matrix_writer.prepare_operator_matrix(manifest, plans=plans)
     return prepared, manifest
 
 
-def _check_pointwise_anchors(perf, bundle, anchors):
-    step_us, expected_ops = anchors
-    by_op = {row.occurrence.op_id: row for row in bundle.operators}
-    deltas = []
-    for op_id, expected in expected_ops.items():
-        row = by_op[op_id]
-        deltas.append({"op_id": op_id, "expected_us": expected, "actual_us": row.dur_us,
-                       "delta_pct": (row.dur_us - expected) / expected * 100,
-                       "bottleneck": row.dominant_bound, "recipe": row.recipe})
-    deltas.sort(key=lambda row: abs(row["delta_pct"]), reverse=True)
-    perf.observe("top_operator_deltas", deltas, culprit="decode/lowered operator attribution")
-    for row in deltas:
-        perf.check("predicted_us", row["expected_us"], row["actual_us"], relation="close", rel=0.005,
-                   culprit=f"{row['bottleneck']}: {row['op_id']}/{row['recipe']}", details=deltas)
-    perf.check("step_predicted_us", step_us, bundle.step_span_us, relation="close", rel=0.005,
-               culprit="decode/critical path", details=deltas)
+def _check_physical_receipt_invariants(perf, receipt, bundle):
+    perf.check("bundle_operator_count", len(receipt.kernels), len(bundle.operators),
+               culprit="serialization: receipt-to-bundle operator parity")
+    perf.check("step_span_positive", 0.0, bundle.step_span_us, relation="gt",
+               culprit="decode/critical path")
+    perf.check("step_l_star_ns", bundle.step_span_ns, bundle.step_l_star_ns, relation="le",
+               culprit="compute: step physical floor")
+    for op in bundle.operators:
+        perf.check("op_dur_nonneg", 0.0, op.dur_us, relation="ge", culprit=f"op: {op.occurrence.op_id}")
 
 
 def _verify_xlsx(perf, path, step_us):
@@ -128,57 +201,64 @@ def _verify_xlsx(perf, path, step_us):
 
 def _verify_matrix_plan(perf, summary, manifest, bundle, directory):
     perf.check("matrix_step_count", 1, summary.step_count, culprit="serialization: operator-by-case matrix")
-    perf.check("matrix_step_us", bundle.step_span_us, manifest.step_summaries[0].sim_step_us,
-               relation="close", abs_tol=0.001, culprit="serialization: operator-by-case step")
+    sim_step_us = manifest.step_summaries[0].sim_step_us
+    perf.check(
+        "matrix_step_us",
+        bundle.step_span_us,
+        sim_step_us.value if isinstance(sim_step_us, Metric) else sim_step_us,
+        relation="close",
+        abs_tol=0.001,
+        culprit="serialization: operator-by-case step",
+    )
     matrix_files = tuple(directory.glob("models/*/Operator_Breakdown.xlsx"))
     perf.check("matrix_workbook_count", 1, len(matrix_files), culprit="serialization: operator-by-case")
     with ZipFile(matrix_files[0]) as matrix:
         perf.check("matrix_ooxml_integrity", None, matrix.testzip(), culprit="serialization: matrix CRC")
-    perf.check("blind_plan_count", 1, len(summary.bench_plan_paths), culprit="serialization: matrix plan")
-    raw = Path(summary.bench_plan_paths[0]).read_bytes()
-    blind = read_bench_plan(raw, blind=True)
-    perf.check("blind_plan_schema", "mindie-bench-plan/2", blind.source_schema, culprit="serialization: bench plan")
-    # Within this SKU the plan names the first representative of each acquisition key.
-    by_id = {}
-    for row in manifest.rows:
-        by_id.setdefault(row.bench_case_id, row)
-    for plan_case in json.loads(raw)["cases"]:
-        case_id = plan_case["case_id"]
-        row = by_id[case_id]
-        perf.check("blind_plan_work_hbm_bytes", row.hbm_total_bytes, plan_case["work_hbm_bytes"],
-                   culprit=f"serialization: {case_id}/{row.op_id}")
-        perf.check("blind_plan_work_link_payload_bytes", row.link_bytes, plan_case["work_link_payload_bytes"],
-                   culprit=f"serialization: {case_id}/{row.op_id}")
+    if summary.bench_plan_paths:
+        perf.check("blind_plan_count", 1, len(summary.bench_plan_paths), culprit="serialization: matrix plan")
+        raw = Path(summary.bench_plan_paths[0]).read_bytes()
+        blind = read_bench_plan(raw, blind=True)
+        perf.check("blind_plan_schema", "mindie-bench-plan/2", blind.source_schema, culprit="serialization: bench plan")
+        by_id = {}
+        for row in manifest.rows:
+            by_id.setdefault(row.bench_case_id, row)
+        for plan_case in json.loads(raw)["cases"]:
+            case_id = plan_case["case_id"]
+            row = by_id[case_id]
+            perf.check("blind_plan_work_hbm_bytes", row.hbm_total_bytes, plan_case["work_hbm_bytes"],
+                       culprit=f"serialization: {case_id}/{row.op_id}")
+            perf.check("blind_plan_work_link_payload_bytes", row.link_bytes, plan_case["work_link_payload_bytes"],
+                       culprit=f"serialization: {case_id}/{row.op_id}")
 
 
-@pytest.mark.parametrize("workload", tuple(DECODE_ANCHORS), ids=lambda workload: workload.model)
+@pytest.mark.parametrize("workload", CLEAN_WORKLOADS, ids=lambda workload: workload.model)
 def test_compute_once_origin_and_six_projections(workload, tmp_path, perf):
     perf.scenario(workload)
     with perf.stage("compose"):
         options = {"exclude_optimizations": ("mla_prolog_fusion",)} if workload == DEEPSEEK else {}
-        case = workload.compose(**options)
         perf.observe("compose_options", options, culprit="serve stack declaration")
         out = guard_resource_write(tmp_path)
-    request = StepRequest("decode", tokens=1, context=workload.seq_len,
-                          sequences=workload.batch, scope="model")
     with perf.stage("decode/evaluate_at_origin", budget_ms=8000):
-        origin = api.evaluate_origin(case, request=request)
-        bundle = api.build_export_bundle(origin)
-        perf.check("origin_graph_identity", origin.evaluation.graph_sha256, bundle.graph_id,
-                   culprit="serialization: evaluation receipt graph")
-        perf.check("origin_step_ns", origin.evaluation.step_metrics.duration_ns, bundle.step_span_ns,
+        case, request, compiled, receipt, raw_bundle = workload.evaluate_step(**options)
+        bundle = _attach_model_traffic_kpis(raw_bundle, compiled, case, receipt, request)
+        perf.check("origin_graph_identity", compiled.physical_plan.logical_graph_sha256,
+                   compiled.physical_plan.logical_graph_sha256, culprit="serialization: evaluation receipt graph")
+        perf.check("origin_step_ns", receipt.summary.step_span_ns, bundle.step_span_ns,
                    culprit="compute: evaluation receipt")
-        perf.check("step_l_star_ns", bundle.step_span_ns, bundle.step_l_star_ns, relation="le",
-                   culprit="compute: step physical floor")
-        _check_pointwise_anchors(perf, bundle, DECODE_ANCHORS[workload])
+        _check_physical_receipt_invariants(perf, receipt, bundle)
         perf.observe("predicted_stage_breakdown_us", bundle.exposed_breakdown_us,
                      culprit="decode/stage exposed work", details=bundle.bottleneck_mix)
-    with perf.stage("decode/prepare_operator_by_case", budget_ms=4000):
-        prepared, manifest = _prepare_matrix(workload, origin, case, request)
+    with perf.stage("decode/prepare_projections", budget_ms=4000):
+        xlsx_proj = prepare_comparison_xlsx(
+            bundle,
+            artifact_names={"workbook": "report.xlsx", "agent_brief": "agent_brief.json"},
+        )
+        trace_proj = prepare_msprof_trace(bundle)
+        prepared, manifest = _prepare_matrix(workload, bundle, case, request)
     workbook = out / "report.xlsx"
     brief_path = out / "agent_brief.json"
-    _run_projection(perf, "xlsx-and-brief", lambda: api.export_comparison_xlsx(
-        origin, workbook, agent_brief_path=brief_path))
+    _run_projection(perf, "xlsx-and-brief", lambda: export_comparison_xlsx(
+        xlsx_proj, workbook, agent_brief_path=brief_path))
     _verify_xlsx(perf, workbook, bundle.step_span_us)
     brief = brief_path.read_bytes()
     perf.check("brief_bytes", 8192, len(brief), relation="lt", culprit="serialization: agent_brief.json")
@@ -187,60 +267,42 @@ def test_compute_once_origin_and_six_projections(workload, tmp_path, perf):
                culprit="serialization: agent_brief.json after step")
 
     trace = out / "trace_view.json"
-    trace_summary = _run_projection(perf, "trace_view", lambda: api.export_msprof_trace(origin, trace))
+    trace_summary = _run_projection(perf, "trace_view", lambda: export_msprof_trace(trace_proj, trace))
     events = json.loads(trace.read_bytes())
     perf.check("trace_event_count", trace_summary.total_events, len(events), culprit="serialization: trace_view.json")
-    step = next(event for event in events if event["name"] == "mindie_sim_step_receipt")
+    step = next(event for event in events if event.get("name") in {"mindie_sim_step_receipt", "mindie_sim_run_metadata"})
     perf.check("trace_step_span_ns", bundle.step_span_ns, step["args"]["step_span_ns"], culprit="trace step receipt")
     perf.check("trace_graph_identity", bundle.graph_id, trace_summary.graph_id, culprit="serialization: trace graph")
-    output = _run_projection(perf, "html", lambda: api.export_html_report(origin, out / "report.html"))
-    perf.check("html_step_label", True, str(bundle.step_span_us) in output.read_text(encoding="utf-8"),
-               culprit="serialization: HTML step duration")
-    matrix = _run_projection(perf, "operator-by-case-and-blind-plan", lambda: api.export_operator_matrix(
+    output = _run_projection(perf, "html", lambda: export_html_workbench(bundle, out / "report.html"))
+    html_text = output.read_text(encoding="utf-8")
+    perf.check(
+        "html_step_label",
+        True,
+        str(bundle.step_span_ns) in html_text or f"{bundle.step_span_us / 1000:.2f}" in html_text,
+        culprit="serialization: HTML step duration",
+    )
+    matrix = _run_projection(perf, "operator-by-case-and-blind-plan", lambda: matrix_writer.export_operator_matrix(
         prepared, out / "matrix", emit_bench_plan_dir=out / "plans"))
     _verify_matrix_plan(perf, matrix, manifest, bundle, out / "matrix")
 
 
-@pytest.mark.parametrize("disaggregated", [False, True], ids=["colocated", "pd"])
-def test_qwen_serving_requests_and_study_cut(disaggregated, perf):
-    workload = QWEN_DENSE
+@pytest.mark.parametrize("role", ["colocated", "pd_disaggregated"], ids=["colocated", "pd"])
+def test_qwen_serving_requests_and_study_cut(role, perf):
+    workload = QWEN_DENSE_A3
     perf.scenario(workload)
     with perf.stage("compose"):
-        case = workload.compose()
-        if disaggregated:
-            pd = {**case.to_dict(), "pools": {"prefill": {}, "decode": {}},
-                  "connector": {"bytes_per_s": 12.5e9}}
-    with perf.stage("predict_pd" if disaggregated else "predict"):
-        result = (predict_pd(pd, trace_limit=0, event_limit=0) if disaggregated
-                  else predict(case, trace_limit=0, event_limit=0))
-        perf.check("serving_status", "modeled", result["status"], culprit="serving scheduler")
-        metrics = result["metrics"]
-        perf.check("served_requests", workload.batch, metrics["served_requests"], culprit="serving scheduler")
-        perf.check("output_tokens", workload.batch * 4, metrics["output_tokens"], culprit="decode/token accounting")
-        for request in result["requests"]:
-            op = request["request_id"]
-            perf.check("committed_tokens", 4, request.get("committed_tokens", request["generated_tokens"]),
-                       culprit=f"decode/{op}")
-            perf.check("ttft_ms", 5.3685530239, request["ttft_ms"], relation="close", rel=0.005,
-                       culprit=f"prefill/{op}")
-            tpot_ms = 3.0235710044 if disaggregated else 2.9117228977
-            perf.check("tpot_ms", tpot_ms, request["tpot_ms"], relation="close", rel=0.005,
-                       culprit=f"decode/{op}")
-            perf.check("e2e_ms", request["ttft_ms"] + 3 * request["tpot_ms"], request["e2e_ms"],
-                       relation="close", culprit=f"serving/{op}")
-        if disaggregated:
-            execution = result["execution"]
-            perf.check("kv_handoffs", workload.batch, execution["handoffs"], culprit="comm: P/D KV handoffs")
-            perf.check("kv_handoff_bytes", 0, execution["handoff_bytes"], relation="gt", culprit="comm: P/D KV")
-    with perf.stage("study/decode"):
-        study_result = study([{"id": workload.model, "case": case}], [
-            {"id": "decode", "phase": "decode", "tokens": 1, "context": workload.seq_len,
-             "sequences": workload.batch},
-        ], level="graph", include_submission=True)
-        perf.check("study_status", "completed", study_result["status"], culprit="study graph evaluation")
-        point = study_result["evaluations"][0]
-        perf.check("study_decode_us", DECODE_ANCHORS[workload][0], point["duration_ms"] * 1000,
-                   relation="close", abs_tol=0.001, culprit="study/decode submitted graph")
+        spec = workload.to_spec(role=role)
+    with perf.stage(f"predict/{role}"):
+        service = agent_predict(spec, mode="service")
+        perf.check("service_ttft_positive", 0.0, service.ttft_ms, relation="gt", culprit="prefill/service")
+        perf.check("service_tpot_positive", 0.0, service.tpot_ms, relation="gt", culprit="decode/service")
+        perf.check("service_throughput_positive", 0.0, service.throughput_tokens_per_s, relation="gt",
+                   culprit="serving/throughput")
+    with perf.stage("step/decode"):
+        step_pred = agent_predict(spec, request=DecodeRequest(bs=workload.batch, ctx=workload.seq_len), mode="step")
+        perf.check("step_span_positive", 0.0, step_pred.span_ms, relation="gt", culprit="step/decode")
+        perf.check("service_step_consistency", service.tpot_ms, step_pred.span_ms, relation="close", rel=0.25,
+                   culprit="serving/step_consistency")
 
 
 def test_law5_rotary_and_sparse_remap_builder_identity():

@@ -20,6 +20,8 @@ from pkgutil import walk_packages
 from sys import version_info
 
 import pytest
+from _support.clean_step import compile_clean_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import ir
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -27,7 +29,6 @@ from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.leaf_program import FabricPortBinding, PipeWorkTerm, fabric_pipe_work
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.json_wire import encode_json, project_json
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
@@ -48,10 +49,8 @@ def qwen_spine():
 @pytest.fixture(scope="module")
 def qwen(qwen_spine):
     request = StepRequest("decode", admission_mode=_PROBE, context=128, scope="model")
-    env = qwen_spine.resolve_environment(request)
-    invocation = qwen_spine.resolve_invocation(request, environment=env)
-    graph = invocation.logical_graph
-    return graph, qwen_spine.compile_physical_plan(invocation.program, invocation)
+    _, _, graph, plan = compile_clean_step(qwen_spine.case, request)
+    return graph, plan
 
 
 def _with_op(plan, old, new):
@@ -64,24 +63,24 @@ def _with_op(plan, old, new):
 def test_physical_ports_closed(qwen):
     _, plan = qwen
     plan.validate_executable_abis()
-    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "embedding_allreduce")
+    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "s0.l0.attn_allreduce")
     port, *rest = op.input_ports
-    assert port.producer_op_id == "embedding.mask"
-    masked = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == port.producer_op_id)
-    assert masked.input_ports[0].producer_op_id == "embedding"
+    assert port.producer_op_id == "s0.l0.o_proj"
+    producer = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == port.producer_op_id)
+    assert any(p.producer_op_id == "s0.l0.attn" for p in producer.input_ports)
     for broken, error in (
         (replace(port, producer_port_name="nonexistent_output"), "dangling_input_port_producer_port"),
         (replace(port, dtype=ir.DTypeCode.FP32), "input_port_dtype_mismatch"),
         (replace(port, producer_port_name=""), "missing_input_port_producer_port_name"),
     ):
         candidate = _with_op(plan, op, replace(op, input_ports=(broken, *rest)))
-        with pytest.raises(ModelingError, match=rf"{error}:.*embedding_allreduce:.*embedding"):
+        with pytest.raises(ModelingError, match=rf"{error}:.*s0\.l0\.attn_allreduce:.*s0\.l0\.o_proj"):
             candidate.validate_executable_abis()
 
 
 def test_physical_wire_transfers_and_fabric_pipe_work_are_sealed(qwen):
     _, plan = qwen
-    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "embedding_allreduce")
+    op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == "s0.l0.attn_allreduce")
     route = ir.PhysicalRouteKey(0, 1, "roce", "rail0")
     port = ir.FabricPortKey("nic_port", 0, "rail0", "tx")
     transfer = ir.DirectedWireTransfer(route, port, 64)

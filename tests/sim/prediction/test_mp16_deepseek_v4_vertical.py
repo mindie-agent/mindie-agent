@@ -18,9 +18,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog.draft_spec import optional_draft_spec
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.conservation import (
     DSA_INDEX_CARRY,
     StateTransitionObligation,
@@ -30,6 +28,11 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime.host_submission import is_zero_kernel_view
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import (
+    compile_pred_step,
+    compose_pred_case,
+    resolve_pred_invocation,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
@@ -41,11 +44,12 @@ _V41 = "deepseek-v4.1-flash"
 @pytest.mark.parametrize(("hardware", "quant"), [(_A3, "w8a8"), (_A5, "fp8")])
 @pytest.mark.parametrize("context", [512, 515])
 def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> None:
-    case = api.compose_case(_V4, hardware, options={
+    case = compose_pred_case(_V4, hardware, options={
         "layers": 8, "quant": quant, "prompt_tokens": context, "output_tokens": 8,
         "concurrency": 1, "admission_mode": _PROBE,
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(
+    invocation = resolve_pred_invocation(
+        case,
         StepRequest("decode", 1, context, 1, scope="body", admission_mode=_PROBE, state_version=7),
     )
     graph = invocation.logical_graph
@@ -54,7 +58,7 @@ def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> 
                    for (replica, _), *effect in graph.state_effects) == Counter(ledger.state_transitions)
     index_effects = tuple(effect for effect in graph.state_effects if effect[2] == "dsa_index")
     assert {effect[1] for effect in index_effects} == {2, 4, 6}
-    ops = {op.op_id: op for op in invocation.logical_graphs[0]}
+    ops = {op.op_id: op for op in invocation.logical_graph.nodes_by_rank[0][1]}
     nodes = {node.op_id: node for _, rank_nodes in graph.nodes_by_rank for node in rank_nodes}
     for (_, owner), native, resident, written, before, after in (
         (key, native, resident, written, before, after)
@@ -92,8 +96,8 @@ def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> 
 
 def test_v41_serial_mtp_and_parallel_dspark_use_distinct_companions() -> None:
     options = {"admission_mode": _PROBE, "layers": 16}
-    v4 = api.compose_case(_V4, _A3, options=options)
-    v41 = api.compose_case(_V41, _A3, options=options)
+    v4 = compose_pred_case(_V4, _A3, options=options)
+    v41 = compose_pred_case(_V41, _A3, options=options)
     mtp = optional_draft_spec(v4.model, "mtp")
     with pytest.raises(ModelingError, match=r"^catalog_draft_mode_unavailable:mtp$"):
         optional_draft_spec(v41.model, "mtp")
@@ -104,15 +108,16 @@ def test_v41_serial_mtp_and_parallel_dspark_use_distinct_companions() -> None:
 
 
 def test_v4_flash_hash_router_uses_full_vocabulary_table() -> None:
-    case = api.compose_case(_V4, _A3, options={
+    case = compose_pred_case(_V4, _A3, options={
         "layers": 1, "quant": "w8a8", "prompt_tokens": 512, "output_tokens": 8,
         "concurrency": 1, "admission_mode": _PROBE,
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(
+    invocation = resolve_pred_invocation(
+        case,
         StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE),
     )
     (router,) = (
-        op for op in invocation.logical_graphs[0]
+        op for op in invocation.logical_graph.nodes_by_rank[0][1]
         if op.execution.lowering.native_call.present
         and op.execution.lowering.native_call.value.native_kinds == ("MoeGatingTopKHash",)
     )
@@ -122,7 +127,7 @@ def test_v4_flash_hash_router_uses_full_vocabulary_table() -> None:
 
 
 def test_v41_native_declarations_and_engram_batch_grid() -> None:
-    case = api.compose_case(_V41, _A3, options={
+    case = compose_pred_case(_V41, _A3, options={
         "layers": 16, "quant": "w8a8", "prompt_tokens": 512, "output_tokens": 8,
         "concurrency": 1, "admission_mode": _PROBE,
     })
@@ -132,10 +137,11 @@ def test_v41_native_declarations_and_engram_batch_grid() -> None:
     runtime = replace(runtime, kernels={**runtime.kernels, "lowerings": {
         **lowerings, "mqsmla_attention": "cann_mixed_quant_sparse_flash_mla",
     }})
-    invocation = CanonicalOriginSpine(replace(case, runtime=runtime)).resolve_invocation(
+    invocation = resolve_pred_invocation(
+        replace(case, runtime=runtime),
         StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE),
     )
-    ops = invocation.logical_graphs[0]
+    ops = invocation.logical_graph.nodes_by_rank[0][1]
     calls = [op.execution.lowering.native_call.value for op in ops if op.execution.lowering.native_call.present]
     sparse = [call for call in calls if call.native_kinds == ("SparseFlashMla",)]
     assert len(sparse) == 16
@@ -155,17 +161,16 @@ def test_v41_native_declarations_and_engram_batch_grid() -> None:
 
 
 def test_engram_request_map_and_hash_bind_separate_physical_launches() -> None:
-    case = api.compose_case(_V41, _A3, options={
+    case = compose_pred_case(_V41, _A3, options={
         "layers": 4, "quant": "w8a8", "concurrency": 4, "admission_mode": _PROBE,
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", 1, 512, 4, scope="body", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    _, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", 1, 512, 4, scope="body", admission_mode=_PROBE),
+    )
     assert Counter(
         op.abi_binding.aclnn_symbol
         for _, kernels in plan.kernels_by_rank for op in kernels
-        if op.logical_attrs.native_kind.present
-        and op.logical_attrs.native_kind.value.value in {"_engram_req_index_kernel", "_hash_ids_kernel"}
+        if op.abi_binding.aclnn_symbol in {"_engram_req_index_kernel", "_hash_ids_kernel"}
     ) == Counter({"_engram_req_index_kernel": 1, "_hash_ids_kernel": 1})
 
 

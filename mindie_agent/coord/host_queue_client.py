@@ -453,6 +453,7 @@ def build_subreaper_start_spec(
         injected.append(("ASCEND_RT_VISIBLE_DEVICES", receipt.ascend_rt_visible_devices))
     if receipt.service_ports:
         injected.append(("MINDIE_SERVICE_PORT", str(receipt.service_ports[0])))
+        injected.append(("MINDIE_SERVICE_PORTS", ",".join(str(p) for p in receipt.service_ports)))
     if receipt.lease_id:
         injected.append(("MINDIE_LEASE_ID", receipt.lease_id))
     if receipt.fence_token:
@@ -1189,6 +1190,7 @@ class HostQueueClient:
         host: str | MachineRecord,
         *,
         lease_id: str | None = None,
+        active_only: bool = False,
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         """Read-only status query (PRAGMA query_only=ON; zero write lock)."""
@@ -1196,6 +1198,8 @@ class HostQueueClient:
         body: dict[str, Any] = {}
         if lease_id is not None:
             body["lease_id"] = lease_id
+        elif active_only:
+            body["active_only"] = True
         status = self._rpc(machine, "status", body, timeout_s=timeout_s)
         self._verify_queue_directory(status)
         if status["ok"]:
@@ -1273,7 +1277,7 @@ class HostQueueClient:
             if _atomic_install_script_local(Path(script_path), self._payload):
                 self._transport.upload_count += 1
             return script_path
-        self.status(machine, lease_id=lease_id, timeout_s=timeout_s)
+        self.status(machine, lease_id=lease_id, active_only=(lease_id is None), timeout_s=timeout_s)
         return script_path
 
     def submit_acquire(
@@ -1731,6 +1735,7 @@ class HostQueueClient:
             env_inject["ASCEND_RT_VISIBLE_DEVICES"] = receipt.ascend_rt_visible_devices
         if receipt.service_ports:
             env_inject["MINDIE_SERVICE_PORT"] = str(receipt.service_ports[0])
+            env_inject["MINDIE_SERVICE_PORTS"] = ",".join(str(p) for p in receipt.service_ports)
 
         # Step 4: Release gate on remote subreaper_daemon; rollback lease on pre-start error.
         try:

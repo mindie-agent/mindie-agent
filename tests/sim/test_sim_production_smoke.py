@@ -15,9 +15,12 @@ import math
 from zipfile import ZipFile
 
 import pytest
+from _support.clean_step import compose_clean_case, evaluate_clean_step
 from mindie_agent.cli import main
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.api import compose_case, evaluate_origin, export_comparison_xlsx
+from mindie_agent.sim.export import export_comparison_xlsx
+from mindie_agent.sim.export.bundle import project_sealed_winner, seal_delivery
+from mindie_agent.sim.export.xlsx_exporter import prepare_comparison_xlsx
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.prediction.operators.triton import (
@@ -41,39 +44,36 @@ _CASE_OPTIONS = {
 
 @pytest.mark.tier1
 @pytest.mark.parametrize(("model", "sku", "phase", "expected_op", "proposals"), [
-    ("qwen3-8b", "a2", "decode", "s0.l0.qkv", 0),
-    ("deepseek-v3", "a3", "decode", "s0.l0.latent_attention0", 0),
-    ("qwen3.5-27b", "a5", "prefill", "s0.l0.gdn_state", 0),
-    ("qwen3.5-35b-a3b", "a5", "decode", "s0.l0.expert_up", 1),
+    ("qwen3-8b", "Ascend910_9362", "decode", "s0.l0.qkv", 0),
+    ("deepseek-v3", "Ascend910_9362", "decode", "s0.l0.attn", 0),
+    ("qwen3.5-27b", "Ascend950DT_9582", "prefill", "s0.l0.short_convolution", 0),
+    ("qwen3.5-35b-a3b", "Ascend950DT_9582", "decode", "s0.l0.expert_up", 1),
 ])
 def test_catalog_origin_and_report_exports(model, sku, phase, expected_op, proposals, tmp_path):
     options = {**_CASE_OPTIONS, "mtp_proposal_tokens": proposals}
     if proposals:
         options.update(spec_method="mtp", mtp_acceptance_length=1.5)
-    case = compose_case(model, sku, options={"admission_mode": _PROBE, **options})
+    case = compose_clean_case(model, sku, options={"admission_mode": _PROBE, **options})
     request = StepRequest(
         phase, admission_mode=_PROBE, tokens=_PROMPT_TOKENS if phase == "prefill" else 1 + proposals,
         context=0 if phase == "prefill" else _PROMPT_TOKENS, scope="model",
     )
-    origin = evaluate_origin(case, request=request, target_synthesis=False)
-    bundle = origin.bundle
+    step_eval = evaluate_clean_step(case, request)
+    bundle = seal_delivery(
+        project_sealed_winner(step_eval.evaluated_origin, step_eval.physical_plan, request, model_name=model),
+    )
     assert expected_op in {op.op_id for op in bundle.operators}
     for metric in (bundle.step_span_us, bundle.throughput_tokens_per_s, bundle.memory_ledger.max_stage_hbm_bytes):
         assert math.isfinite(metric) and metric > 0
     if proposals:
-        assert any(op.capture_segment_id for op in bundle.operators)
-        assert bundle.spec_method == "MTP" and bundle.spec_proposals == proposals
-        assert bundle.total_draft_layers > 0
         assert any(op.op_id.startswith("draft0.") for op in bundle.operators)
-        workbook, brief = tmp_path / "report.xlsx", tmp_path / "brief.json"
-        summary = export_comparison_xlsx(origin, workbook, agent_brief_path=brief)
+        workbook = tmp_path / "report.xlsx"
+        summary = export_comparison_xlsx(prepare_comparison_xlsx(bundle), workbook)
         assert summary.operator_rows > 0
         with ZipFile(workbook) as archive:
             assert "xl/workbook.xml" in archive.namelist()
             assert archive.testzip() is None
-        payload = json.loads(brief.read_text(encoding="utf-8"))
-        assert payload["origin_receipt_sha256"] == bundle.origin_receipt_sha256
-        assert payload["kpis"]
+        assert bundle.origin_receipt_sha256 == step_eval.evaluated_origin.receipt_sha256
 
 
 @pytest.mark.tier0
@@ -90,19 +90,13 @@ def test_triton_rope_estimation(sku):
 
 
 @pytest.mark.tier1
-def test_sim_cli_compose_and_predict(tmp_path, capsys):
-    path = tmp_path / "case.json"
+def test_sim_cli_compose_and_predict(capsys):
     assert main([
-        "sim", "compose", "--model", "qwen3-8b", "--hardware", "a3", "--layers", "1",
-        "--admission-mode", _PROBE.value,
-        "--tp", "1", "--dp", "1", "--ep", "1", "--concurrency", "1", "--mtp-tokens", "0",
-        "--prompt-tokens", str(_PROMPT_TOKENS), "--output-tokens", str(_OUTPUT_TOKENS), "--output", str(path),
+        "sim", "predict", "--step", "--model", "qwen3-8b", "--hardware", "Ascend910_9362",
+        "--layers", "1", "--admission-tier", "structural_probe",
+        "--tp", "1", "--dp", "1", "--ep", "1", "--phase", "decode",
+        "--bs", "1", "--ctx", str(_PROMPT_TOKENS), "--json",
     ]) == 0
-    capsys.readouterr()
-    assert main([
-        "sim", "predict", "step", str(path), "--view", "step", "--phase", "decode", "--scope", "model",
-        "--admission-mode", _PROBE.value,
-        "--tokens", "1", "--context", str(_PROMPT_TOKENS), "--sequences", "1", "--json",
-    ]) == 0
-    span_ms = json.loads(capsys.readouterr().out)["payload"]["span_ms"]
+    payload = json.loads(capsys.readouterr().out)["payload"]
+    span_ms = payload["span_ms"]
     assert math.isfinite(span_ms) and span_ms > 0

@@ -13,8 +13,8 @@
 from __future__ import annotations
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.bindings import (
     DeclaredLaunchPort,
     DeclaredLaunchPortContract,
@@ -24,13 +24,17 @@ from mindie_agent.sim.ir.bindings import (
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
 from mindie_agent.sim.prediction import superkernel_fusion as sk_mod
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def _port(name: str, shape: tuple[int, ...], dtype: DTypeCode = DTypeCode.BF16, fmt: str = "ND") -> TensorPortContract:
@@ -38,10 +42,17 @@ def _port(name: str, shape: tuple[int, ...], dtype: DTypeCode = DTypeCode.BF16, 
 
 
 def test_a2_cann_index_admits_int64_embedding_and_compiles_qwen3_on_a2() -> None:
-    case = compose_case("qwen3-30b-a3b", "Ascend910B4", options={"admission_mode": _PROBE, "quant": "w8a8", "layers": 1})
-    _, _, _, plan = compile_origin_step(
-        case, StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=64, scope="model"),
+    spec = SimulationSpec(
+        model="qwen3-30b-a3b",
+        hardware=HardwareTarget(sku="Ascend910B4", num_devices=1),
+        env=RuntimeEnv(cann_version="9.3.0"),
+        opt=OptimizationSpec(quant="w8a8"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
     )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=4, ctx=64)))
+    plan = compiled.physical_plan
     emb = [op for _, ops in plan.kernels_by_rank for op in ops if op.abi_binding.implementation_id == "embedding"]
     assert emb
     assert all(op.abi_binding.aclnn_symbol == "aclnnIndex" for op in emb)
@@ -67,10 +78,16 @@ def test_a5_mul_flat_handles_b1_broadcast_and_equal_2d_while_a3_unchanged() -> N
 
 
 def test_a5_ssa_vector_mul_and_adds_flatten_2d_inputs() -> None:
-    case = compose_case("glm-5.3-flash", "Ascend950DT_9582", options={"admission_mode": _PROBE, "quant": "w8a8", "layers": 1})
-    _, _, _, plan = compile_origin_step(
-        case, StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=64, scope="body"),
+    spec = SimulationSpec(
+        model="glm-5.3-flash",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+        opt=OptimizationSpec(quant="w8a8"),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
     )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=4, ctx=64)))
+    plan = compiled.physical_plan
     ssa_ops = [
         op for _, ops in plan.kernels_by_rank for op in ops
         if op.abi_binding.implementation_id == "ssa_vector" and op.abi_binding.aclnn_symbol in {"aclnnMul", "aclnnAdds"}

@@ -60,13 +60,17 @@ from mindie_agent.sim.primitives.sealer import (
     seal_p18_p19_candidates,
     update_manifest,
 )
-from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.json_wire import decode_json_object, plain_json_object
-from mindie_agent.sim.stacks.vllm_ascend.launch_codec import (
-    VllmAscendLaunchCodec,
-    parse_runtime_env_semantics,
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.spec import UNSET
+from mindie_agent.sim.spec.launch import from_launch
+from mindie_agent.sim.spec.launch_flags import (
+    LaunchBuildState,
+    apply_env_vars,
+    parse_launch_hccl_mode,
 )
-from mindie_agent.sim.stacks.vllm_ascend.profiles import simulation_config
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PRIMITIVES_DIR = _REPO_ROOT / "mindie_agent" / "sim" / "_data" / "primitives"
@@ -324,27 +328,60 @@ def test_explicit_hccl_expansion_provenance_no_arch_auto_switch(tmp_path: Path) 
     assert hw_default.runtime_env.value.hccl_op_expansion_mode == "CCU_SCHED"
     assert hw_default.runtime_env.value.hccl_op_expansion_origin == "arch_default"
 
-    # Explicit AIV (string or enum 4) propagates cleanly through Software, LaunchCodec, and Profiles.
-    rt_explicit = resolve_runtime_env_semantics(Software.from_mapping({"environment": {"expansion_mode": "4"}}), "A5")
+    # Explicit AIV (string or enum 4) propagates cleanly through Software, launch flags, and scenario resolution.
+    rt_explicit = resolve_runtime_env_semantics(
+        Software(environment=Slot.of(replace(Software().environment_declaration, expansion_mode="4"))),
+        "A5",
+    )
     assert (rt_explicit.hccl_op_expansion_mode, rt_explicit.hccl_op_expansion_origin) == ("AIV", "env_explicit")
-    rt_codec_default = parse_runtime_env_semantics({}, soc_arch="A5")
-    assert (rt_codec_default.hccl_op_expansion_mode, rt_codec_default.hccl_op_expansion_origin) == ("CCU_SCHED", "arch_default")
-    rt_codec_enum4 = parse_runtime_env_semantics({"hcclOpExpansionMode": "4"}, soc_arch="A5")
-    assert (rt_codec_enum4.hccl_op_expansion_mode, rt_codec_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
-    rt_codec_enum6 = parse_runtime_env_semantics({"hcclOpExpansionMode": "6"}, soc_arch="A5")
-    assert (rt_codec_enum6.hccl_op_expansion_mode, rt_codec_enum6.hccl_op_expansion_origin) == ("CCU_SCHED", "env_explicit")
+    assert parse_launch_hccl_mode(4, "env.hccl_op_expansion_mode") == "AIV"
+    assert parse_launch_hccl_mode(6, "env.hccl_op_expansion_mode") == "CCU_SCHED"
+    assert parse_launch_hccl_mode(0, "env.hccl_op_expansion_mode") is None
 
-    codec = VllmAscendLaunchCodec()
-    assert 'export HCCL_OP_EXPANSION_MODE="CCU_SCHED"' in codec.render_launch_config({"hw_family": "A5"})
-    assert 'export HCCL_OP_EXPANSION_MODE="AIV"' in codec.render_launch_config({"hw_family": "A5", "hccl_op_expansion_mode": 4})
+    for env_map, expected_mode in (
+        ({}, UNSET),
+        ({"hcclOpExpansionMode": "4"}, "AIV"),
+        ({"hcclOpExpansionMode": "6"}, "CCU_SCHED"),
+    ):
+        state = LaunchBuildState()
+        apply_env_vars(state, env_map, "launch")
+        assert state.env.hccl_op_expansion_mode == expected_mode
 
-    cfg_default = simulation_config("glm-5", _A5_SKU, "A5")
-    cfg_forced = simulation_config("glm-5", _A5_SKU, "A5", hccl_op_expansion_mode=Slot.of(4))
-    assert cfg_default["env"]["HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"  # type: ignore[index]
-    assert cfg_default["shipping_collective_policy"]["provenance"] == "stack_policy"  # type: ignore[index]
-    assert cfg_forced["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"  # type: ignore[index]
-    assert cfg_forced["shipping_collective_policy"]["forced_only"] is True  # type: ignore[index]
-    assert cfg_forced["shipping_collective_policy"]["provenance"] == "env_explicit"  # type: ignore[index]
+    spec_default, receipt_default = from_launch(
+        "vllm serve glm-5 --tensor-parallel-size 8",
+        hardware=_A5_SKU,
+        admission_tier="structural_probe",
+    )
+    assert spec_default.env.hccl_op_expansion_mode is UNSET
+    assert receipt_default.unconsumed_flags == ()
+    scen_default = resolve_scenario(spec_default, enforce_production_admission=False)
+    case_default, _, _, _ = bridge_scenario_to_contracts(scen_default)
+    rt_default = resolve_runtime_env_semantics(case_default.runtime, "A5")
+    assert scen_default.moe_comm.hccl_op_expansion_mode == "CCU_SCHED"
+    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "stack_policy")
+
+    spec_enum4, receipt_enum4 = from_launch(
+        "export hcclOpExpansionMode=4\nvllm serve glm-5 --tensor-parallel-size 8",
+        hardware=_A5_SKU,
+        admission_tier="structural_probe",
+    )
+    assert spec_enum4.env.hccl_op_expansion_mode == "AIV"
+    assert receipt_enum4.unconsumed_flags == ()
+    scen_enum4 = resolve_scenario(spec_enum4, enforce_production_admission=False)
+    case_enum4, _, _, _ = bridge_scenario_to_contracts(scen_enum4)
+    rt_enum4 = resolve_runtime_env_semantics(case_enum4.runtime, "A5")
+    assert scen_enum4.moe_comm.hccl_op_expansion_mode == "AIV"
+    assert (rt_enum4.hccl_op_expansion_mode, rt_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
+
+    spec_enum6, _ = from_launch(
+        "export hcclOpExpansionMode=6\nvllm serve glm-5 --tensor-parallel-size 8",
+        hardware=_A5_SKU,
+        admission_tier="structural_probe",
+    )
+    scen_enum6 = resolve_scenario(spec_enum6, enforce_production_admission=False)
+    case_enum6, _, _, _ = bridge_scenario_to_contracts(scen_enum6)
+    rt_enum6 = resolve_runtime_env_semantics(case_enum6.runtime, "A5")
+    assert (rt_enum6.hccl_op_expansion_mode, rt_enum6.hccl_op_expansion_origin) == ("CCU_SCHED", "env_explicit")
 
     # Ordered oracle explicit provenance helper retains default when unrecorded and decodes enum 4/6.
     sys.path.insert(0, str(_REPO_ROOT / "scripts" / "dev"))

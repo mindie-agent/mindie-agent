@@ -1993,7 +1993,7 @@ class QuantSpec(_QuantSpecFields):
             return float(rows * cols * 2)
         if fmt in {"fp32", "float32"}:
             return float(rows * cols * _FP32_ELEMENT_BYTES)
-        if fmt in {"fp8", "fp8_e4m3", "fp8_e5m2", "int8", "w8a8"}:
+        if fmt in {"fp8", "fp8_e4m3", "fp8_e5m2", "mxfp8", "mx_fp8", "mxfp8_e4m3", "int8", "w8a8"}:
             return float(rows * cols)
         if fmt in {"mxfp4", "fp4", "fp4_e2m1", "int4", "w4a8", "w4a16"}:
             return float(rows * _ceil_div(cols, 2))
@@ -2038,6 +2038,16 @@ class QuantSpec(_QuantSpecFields):
             scale_rows = _ceil_div(rows, block_rows)
             scale_cols = _ceil_div(cols, block_cols)
             return data + scale_rows * scale_cols * float(scale_bytes)
+        if fmt in {"mxfp8", "mx_fp8", "mxfp8_e4m3"}:
+            data = float(rows * cols)
+            block_rows, block_cols = self.weight_block
+            if block_rows > 0 and block_cols > 0:
+                scale_rows = _ceil_div(rows, block_rows)
+                scale_cols = _ceil_div(cols, block_cols)
+                return data + scale_rows * scale_cols * float(scale_bytes)
+            group = max(1, int(self.expert_block or MX_SCALE_GROUP_SIZE))
+            scales = float(rows * _ceil_div(cols, group))
+            return data + scales
         if fmt in {"mxfp4", "fp4", "fp4_e2m1"}:
             group = max(1, int(self.expert_block))
             data = float(rows * _ceil_div(cols, 2))

@@ -14,6 +14,9 @@ from dataclasses import replace
 from math import prod
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_origin_step as evaluate_origin_step
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _typed_engine
@@ -31,9 +34,8 @@ from mindie_agent.sim.prediction.operators.matrix import MATRIX_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.matrix.dense_leaf import weight_scale_shape
 from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRIX_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.schema.workload import RequestView
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -108,7 +110,8 @@ def _qwen_step(sku: str, quant: str, request: StepRequest, *, tp: int = 1) -> tu
 
 
 def test_a3_qwen_w8a8_decode_reads_scales_and_reloads_int32_partials() -> None:
-    request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
+    views = tuple(RequestView(f"r{idx}", 4, 1024, True, "decode") for idx in range(4))
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, requests=views, scope="model")
     sku = "Ascend910_9382"
     receipt, width, local_inter = _qwen_step(sku, "w8a8", request, tp=2)
     down = next(row for row in receipt.kernels if row.occurrence_key[2:] == (0, "s0.l0.down"))
@@ -123,7 +126,8 @@ def test_a3_qwen_w8a8_decode_reads_scales_and_reloads_int32_partials() -> None:
 
 
 def test_a5_qwen_w8a8_decode_gate_up_dequantizes_bf16_in_ub() -> None:
-    request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, scope="model")
+    views = tuple(RequestView(f"r{idx}", 4, 1024, True, "decode") for idx in range(4))
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=4, context=1024, sequences=4, requests=views, scope="model")
     receipt, width, inter = _qwen_step("Ascend950DT_9582", "w8a8", request)
     gate_up = next(row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.gate_up")
     assert gate_up.core_type == "MIX"

@@ -276,7 +276,6 @@ ONBOARDING_TARGETS = tuple(
     for path in (
         "schema/structure_native.py",
         "observations/subgraph_parity.py",
-        "compose/structure_subgraphs.py",
         "schema/subgraph_math.py",
     )
 )

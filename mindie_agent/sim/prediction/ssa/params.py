@@ -38,7 +38,17 @@ from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, PortName
 from mindie_agent.sim.ir.cache_abi import dtype_bytes
 from mindie_agent.sim.ir.domain_types import OpFamilyId
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole
+from mindie_agent.sim.ir.logical_graph import (
+    CaptureIntentSpec,
+    CrossStreamEventSpec,
+    ExplicitPaddingPlan,
+    FourLayerTensorGeometry,
+    LogicalOpNode,
+    LogicalRole,
+    PortFourLayerGeometry,
+    StateAliasSpec,
+    StateTransactionOp,
+)
 from mindie_agent.sim.ir.op_semantics import (
     OpAlgebraicSemantics,
     VectorSemantics,
@@ -55,6 +65,9 @@ _DEFAULT_OUTPUT_PORT, _PAYLOAD_PORT, _SCALES_PORT = PortName("output"), PortName
 _RESIDUAL_PORT, _VIEW_PORT, _ELEMENTWISE_FAMILY = PortName("residual"), PortName("src"), OpFamilyId("elementwise")
 _LSE_PORT, _SPARSE_INDICES_PORT, _SPARSE_VALUES_PORT = PortName("lse"), PortName("sparse_indices"), PortName("sparse_values")
 _SCORES_PORT, _WEIGHT_PORT = PortName("scores"), PortName("weight")
+_COS_PORT, _SIN_PORT = PortName("cos"), PortName("sin")
+_Q_EMBED_PORT, _K_EMBED_PORT = PortName("q_embed"), PortName("k_embed")
+_ZERO_POINT_PORT = PortName("zero_point")
 _GDN_DEFAULT_GATING_PORTS = (PortName("g"), PortName("beta"))
 _FP32_VARIANCE_TREE = op_semantics.ReductionTreeSpec(
     (-1,), op_semantics.ReductionOrderKind.PAIRWISE_TREE, 1, DTypeCode.FP32,
@@ -136,6 +149,10 @@ class GroupedMatmulParams:
     tile_alignment: int = 1
 
 
+SsaCollectivePadPolicy: TypeAlias = Literal["forbid", "explicit_pad"]
+SsaRotaryMode: TypeAlias = Literal["sincos_table", "apply_qk"]
+
+
 @dataclass(frozen=True, slots=True)
 class CollectiveParams:
     kind: SsaCollectiveKind
@@ -147,6 +164,9 @@ class CollectiveParams:
     padded_extent: Slot[int] = EMPTY_SLOT
     output_layout: Slot[TensorLayout] = EMPTY_SLOT
     sharding_spec: Slot[SsaShardingFactor] = EMPTY_SLOT
+    pad_policy: SsaCollectivePadPolicy = "forbid"
+    valid_extent: Slot[int] = EMPTY_SLOT
+    padding_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +176,9 @@ class DynamicQuantParams:
     group: int = 0
     pack: int = 1
     mx_block: bool = False
+    return_zero_point: bool = False
+    zero_point_dtype: DTypeCode = DTypeCode.FP32
+    extra_outputs: tuple[op_domain_contracts.TensorGeometry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +237,8 @@ class AttentionParams:
     physical_query_rows: Slot[int] = EMPTY_SLOT
     physical_heads: Slot[int] = EMPTY_SLOT
     physical_kv_rows: Slot[int] = EMPTY_SLOT
+    lse_dtype: DTypeCode = DTypeCode.FP32
+    extra_outputs: tuple[op_domain_contracts.TensorGeometry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +267,19 @@ class AttentionMetadataParams:
 
 
 @dataclass(frozen=True, slots=True)
+class CompressedCachePlaneSpec:
+    """One heterogeneous compressed cache output plane with optional scale tensor."""
+
+    port: PortName
+    dtype: DTypeCode
+    trailing_dims: tuple[int, ...]
+    scale_port: Slot[PortName] = EMPTY_SLOT
+    scale_dtype: Slot[DTypeCode] = EMPTY_SLOT
+    scale_group_size: int = 0
+    scale_pack: int = 1
+
+
+@dataclass(frozen=True, slots=True)
 class CacheStoreParams:
     kind: SsaCacheStoreKind
     cache_format: Slot[op_contracts.CacheRepresentation] = EMPTY_SLOT
@@ -251,6 +289,51 @@ class CacheStoreParams:
     kv_layout: op_enums.TensorLayout = "ND"
     output_dtype: Slot[DTypeCode] = EMPTY_SLOT
     row_bytes: Slot[int] = EMPTY_SLOT
+    emit_output: bool = True
+    compressed_planes: tuple[CompressedCachePlaneSpec, ...] = ()
+    extra_outputs: tuple[op_domain_contracts.TensorGeometry, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RotaryParams:
+    """RoPE ``cos/sin`` table generation or heterogeneous ``(q, k)`` rotary application."""
+
+    mode: SsaRotaryMode = "apply_qk"
+    rope_dim: int = 0
+    cos_dtype: Slot[DTypeCode] = EMPTY_SLOT
+    sin_dtype: Slot[DTypeCode] = EMPTY_SLOT
+    output_dtype: Slot[DTypeCode] = EMPTY_SLOT
+    extra_outputs: tuple[op_domain_contracts.TensorGeometry, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FillParams:
+    """In-place (zero-output) or value-producing tensor fill."""
+
+    target_shape: tuple[int, ...]
+    dtype: DTypeCode
+    inplace: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SyncBarrierParams:
+    """Zero-output same-stream synchronization barrier."""
+
+    barrier_role: op_enums.BarrierRole = "input_ready"
+
+
+@dataclass(frozen=True, slots=True)
+class CrossStreamEventParams:
+    """Zero-output explicit cross-stream ``record_event`` / ``wait_event`` op."""
+
+    event: CrossStreamEventSpec
+
+
+@dataclass(frozen=True, slots=True)
+class StateTransactionParams:
+    """Zero-output state transaction ``begin`` / ``commit`` / ``rollback`` op."""
+
+    transaction: StateTransactionOp
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +402,7 @@ SsaPrimitiveParams: TypeAlias = (
     | NarrowParams | PermuteParams | ReshapeParams | VectorSsaParams
     | AttentionParams | SparseIndexerParams | AttentionMetadataParams | CacheStoreParams
     | MoeTransportParams | MoeRoutingParams | RecurrentParams | NativeVectorParams
+    | RotaryParams | FillParams | SyncBarrierParams | CrossStreamEventParams | StateTransactionParams
 )
 
 
@@ -333,6 +417,8 @@ class InferredTensor:
     layout: TensorLayout
     is_view: bool = False
     requires_materialization: bool = False
+    padding_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
+    four_layer_geometry: Slot[FourLayerTensorGeometry] = EMPTY_SLOT
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -353,3 +439,9 @@ class _EmittedRecord:
     recipe: str
     stream: str = ""
     capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT
+    port_geometries: tuple[PortFourLayerGeometry, ...] = ()
+    state_aliases: tuple[StateAliasSpec, ...] = ()
+    state_transactions: tuple[StateTransactionOp, ...] = ()
+    cross_stream_events: tuple[CrossStreamEventSpec, ...] = ()
+    padding_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT

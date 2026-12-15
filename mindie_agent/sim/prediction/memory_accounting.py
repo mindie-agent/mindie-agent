@@ -53,7 +53,6 @@ from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.capacity.residency import resolve_ledger_workspace_tokens
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import sparse_kv_host_capacity_bytes
 from mindie_agent.sim.schema.bench_matrix import HbmAdmissibilityReceipt
-from mindie_agent.sim.schema.case import Case, VisionAccountingOverride
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.memory import (
     _PREPARED_WEIGHT_GROUP,
@@ -72,7 +71,8 @@ from mindie_agent.sim.schema.memory import (
 )
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.stack import PreparedWeightSpec
+from mindie_agent.sim.schema.runtime_contracts import Case, VisionAccountingOverride
+from mindie_agent.sim.schema.stack_contracts import PreparedWeightSpec
 
 KV_QUANT_GROUP_SIZE = 128
 MIN_DENOM_EPS = 1e-9

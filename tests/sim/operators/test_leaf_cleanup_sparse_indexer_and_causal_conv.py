@@ -37,13 +37,10 @@ from mindie_agent.sim.ir.leaf_specs import (
     SparseIndexerKernelSpec,
     VectorNormKernelSpec,
 )
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, LogicalOpAttributes
+from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.native_index_pool_semantics import (
-    build_nonempty_inputs_contract,
-    build_pack_indices_contract,
-)
 from mindie_agent.sim.prediction.operators.causal_conv import leaf as causal_conv_leaf_module
 from mindie_agent.sim.prediction.operators.causal_conv.leaf import CAUSAL_CONV_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.sparse_indexer import leaf as sparse_indexer_leaf_module
@@ -145,9 +142,21 @@ def test_sparse_indexer_quant_v2_reduction_builds_physical_cube_and_aiv_stages()
 
 def test_sparse_indexer_vector_ssa_prep_lowers_via_vector_term_stages() -> None:
     hw = resolve_hardware_env(_A5)
-    source = DeclarationSource(name="keypool_prep", repository="vllm-ascend", revision="", path="keypool.py")
-    _, _, nonempty_sem, _ = build_nonempty_inputs_contract(
-        query="q", prep_shape=(4, 8, 64), req_shape=(4,), source=source,
+    prep_shape = (4, 8, 64)
+    req_shape = (4,)
+    nonempty_sem = VectorSemantics(
+        inputs=(
+            (PortName("q"), _port("q", prep_shape, "bf16")),
+            (PortName("req_ids"), _port("req_ids", req_shape, "int32")),
+        ),
+        terms=(
+            VectorTermBinding("valid_mask", "compare", "ge", ("req_ids", 0), req_shape, DTypeCode.INT32, result_dtype=Slot.of(DTypeCode.BOOL)),
+            VectorTermBinding("q_out", "indexed_move", "gather", ("q", "req_ids"), prep_shape, DTypeCode.BF16),
+        ),
+        outputs=(
+            (PortName("q_out"), _port("q_out", prep_shape, "bf16")),
+            (PortName("valid_mask"), _port("valid_mask", req_shape, "bool")),
+        ),
     )
     nonempty_op = _op(
         "sparse_indexer", "_prepare_nonempty_keypool_inputs_kernel", "_prepare_nonempty_keypool_inputs_kernel",
@@ -161,8 +170,17 @@ def test_sparse_indexer_vector_ssa_prep_lowers_via_vector_term_stages() -> None:
     assert nonempty_prog.memory_delta.ub_peak_bytes > 0
     assert all(stage.placement for stage in nonempty_prog.stages)
 
-    _, _, pack_sem, _ = build_pack_indices_contract(
-        indices="idx", native_rows=8, index_columns=64, local_tokens=4, output_width=64, source=source,
+    pack_sem = VectorSemantics(
+        inputs=(
+            (PortName("indices"), _port("indices", (8, 64), "int32")),
+            (PortName("row_map"), _port("row_map", (4,), "int32")),
+        ),
+        terms=(
+            VectorTermBinding("packed", "indexed_move", "gather", ("indices", "row_map"), (4, 64), DTypeCode.INT32),
+            VectorTermBinding("clamped", "compare", "ge", ("packed", 0), (4, 64), DTypeCode.INT32, result_dtype=Slot.of(DTypeCode.BOOL)),
+            VectorTermBinding("out_idx", "select", "where", ("clamped", "packed", -1), (4, 64), DTypeCode.INT32),
+        ),
+        outputs=((PortName("out_idx"), _port("out_idx", (4, 64), "int32")),),
     )
     pack_op = _op(
         "sparse_indexer", "_pack_indices_kernel", "_pack_indices_kernel",

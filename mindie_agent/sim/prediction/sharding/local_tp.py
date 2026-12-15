@@ -105,7 +105,6 @@ from mindie_agent.sim.ir.op_semantics import (
     VectorTermBinding,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Device, Hardware
 from mindie_agent.sim.schema.model import ModelSpec
@@ -119,6 +118,7 @@ from mindie_agent.sim.schema.parallel import (
     expert_tp_groups,
     local_tp_groups,
 )
+from mindie_agent.sim.schema.runtime_contracts import Case, Software
 from mindie_agent.sim.schema.workload import RequestView
 
 from .sequence_parallel import logical_role, tensor_spec

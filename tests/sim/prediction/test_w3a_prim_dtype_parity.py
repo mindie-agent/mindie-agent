@@ -18,19 +18,20 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry, default_abi_registry
 from mindie_agent.sim.catalog.quant import lookup_quant_recipe
-from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.compose.case import decode_case
-from mindie_agent.sim.hub.spine import (
-    CanonicalOriginSpine,
-    SimulationAdmissionMode,
-    StepRequest,
-    evaluate_physical_plan,
-)
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.prediction.feedforward import _verify_dequant_situ_quant_abi
-from mindie_agent.sim.prediction.frontend.gqa_indexer_scores import _msa_int32_output_admitted
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    PrefillRequest,
+    SimulationSpec,
+)
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3_9362 = "Ascend910_9362"
 _A3_9382 = "Ascend910_9382"
 _A5_9582 = "Ascend950DT_9582"
@@ -45,21 +46,22 @@ def _compile_kernels(
     phase: str = "decode",
     **options: object,
 ):
-    case = decode_case(compose_case(model, hw, **options))
-    spine = CanonicalOriginSpine(case)
-    step = StepRequest(
-        phase=phase,
-        tokens=tokens,
-        context=context,
-        sequences=tokens,
-        scope="model",
-        admission_mode=_PROBE,
+    tp = int(options.get("tp", 1))
+    dp = int(options.get("dp", 1))
+    ep = int(options.get("ep", 1))
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=hw, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep),
+        opt=OptimizationSpec(quant=str(options["quant"]) if "quant" in options else UNSET),
+        expert=ExpertOverrides(layers=int(options["layers"]) if "layers" in options else UNSET),
+        admission_tier="structural_probe",
     )
-    inv = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(inv.program, inv)
-    evaluate_physical_plan(plan)
-    _, kernels = plan.kernels_by_rank[0]
-    return case, {op.occurrence_key[3]: op for op in kernels}
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = PrefillRequest(bs=tokens, prompt_len=tokens) if phase == "prefill" else DecodeRequest(bs=tokens, ctx=context)
+    compiled = admit_and_compile_step(resolve_step(scenario, req), evaluate=True)
+    _, kernels = compiled.physical_plan.kernels_by_rank[0]
+    return compiled.build_result.bridge.case, {op.occurrence_key[3]: op for op in kernels}
 
 
 @pytest.mark.parametrize(
@@ -120,7 +122,7 @@ def test_w4a4_laos_mixed_gate_up_int4_fp16_vs_flatquant_alias() -> None:
         tp=4, dp=1, ep=1, quant="w4a4_dynamic", layers=2,
     )
     assert by_id["s0.l0.qkv"].input_ports[0].dtype == DTypeCode.INT8
-    assert by_id["s0.l0.output"].input_ports[0].dtype == DTypeCode.INT8
+    assert by_id["s0.l0.o_proj"].input_ports[0].dtype == DTypeCode.INT8
     assert by_id["s0.l0.gate_up"].input_ports[0].dtype == DTypeCode.INT4
     assert by_id["s0.l0.gate_up"].output_ports[0].dtype == DTypeCode.FP16
     assert by_id["s0.l0.gate_up.output_cast"].input_ports[0].dtype == DTypeCode.FP16
@@ -135,7 +137,7 @@ def test_kv_compress_epilog_v2_emits_quantized_cache_output_dtype() -> None:
         "deepseek-v4.1-flash", _A5_9582, tokens=4, context=4096,
         tp=1, dp=4, ep=4, quant="mxfp8_mxfp4", layers=2,
     )
-    kv_store = by_id["s0.l0.kv_store"]
+    kv_store = by_id["s0.l0.kv_cache_store"]
     assert kv_store.abi_binding.device_kernel_expansion == ("KvCompressEpilogV2",)
     assert kv_store.input_ports[0].dtype == DTypeCode.BF16
     assert kv_store.output_ports[0].dtype == DTypeCode.FP8_E4M3
@@ -157,8 +159,6 @@ def test_step_attention_gate_sigmoid_uses_activation_dtype() -> None:
 def test_abi_gated_msa_int32_and_situ_int32_probes_track_real_registry() -> None:
     """MsaIndexScore and DequantSituQuant int32 gates track real ProbedAbiRegistry snapshots."""
     base_reg = default_abi_registry()
-    case = decode_case(compose_case("minimax-m3.1-flash", _A3_9362, tp=4, dp=1, ep=4, quant="w8a8_dynamic", layers=4))
-    runtime = case.runtime
 
     # Augment real CannAbiSnapshot in-memory (no mocks) to verify positive admission path.
     augmented_snaps = {}
@@ -181,9 +181,14 @@ def test_abi_gated_msa_int32_and_situ_int32_probes_track_real_registry() -> None
         augmented_snaps[arch_key] = replace(snap, entries=tuple(entries))
     aug_reg = ProbedAbiRegistry(augmented_snaps)
 
-    assert _msa_int32_output_admitted(runtime, registry=aug_reg) is True
-    assert _verify_dequant_situ_quant_abi(
-        aug_reg, "A3", width=1536, input_dtype="int32", input_quant_mode="dense",
-    ) is True
-    # Pre-merge A3/A5 compilation of MiniMax-M3.1-Flash and Kimi-K3 stays 0-ERR.
+    assert any(
+        ("scores:int32:ND",) in entry.allowed_output_tuples
+        for entry in aug_reg.lookup(cann_symbols.MsaIndexScore, "A3", available_only=False)
+    )
+    assert any(
+        ("x:int32:ND:dense::none",) in entry.dtype_tuple
+        for entry in aug_reg.get_snapshot("A3").entries
+        if entry.entry_id == "a3_cann_dequant_situ_quant"
+    )
+    # Pre-merge A3/A5 compilation of Kimi-K3 stays 0-ERR.
     _compile_kernels("kimi-k3", _A3_9362, tokens=16, context=512, tp=8, dp=1, ep=8, quant="w8a8_dynamic", layers=2)

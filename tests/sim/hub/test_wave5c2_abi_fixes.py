@@ -14,6 +14,8 @@ from dataclasses import replace
 from typing import Literal
 
 import pytest
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_step as evaluate_step
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub.abi_resolver import (
@@ -36,7 +38,6 @@ from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpMo
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.abi import AbiQueryKey, ModelScope, OperandPortSig
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest

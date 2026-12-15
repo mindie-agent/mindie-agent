@@ -18,6 +18,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.sim.ir.leaf_specs import CausalConvParams, RecurrentKernelSpec
@@ -27,8 +29,6 @@ from mindie_agent.sim.prediction.operators.causal_conv.leaf import (
     _arch35_grid,
     update_geometry,
 )
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 from tests.sim.live_npu_arch import require_live_arch
@@ -63,7 +63,7 @@ def test_update_preserves_ring_and_fn_snapshots_before_reading(rows: int) -> Non
         "concurrency": rows * 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 0,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    step = StepRequest("decode", 1, 4096, (rows, rows), scope="body", admission_mode=_PROBE)
+    step = StepRequest("decode", 1, 4096, rows, scope="body", admission_mode=_PROBE)
     _, env, _, plan = compile_origin_step(case, step)
     hw = env.hardware
     (op,) = (k for k in plan.kernels_by_rank[0][1] if k.occurrence_key[-1] == "s0.l0.short_convolution")

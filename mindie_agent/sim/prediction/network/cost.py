@@ -40,7 +40,6 @@ from mindie_agent.sim.prediction.program.primitives import (
 )
 from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Device, FrozenHardwareView
 from mindie_agent.sim.schema.json_wire import (
@@ -51,6 +50,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_mapping,
 )
 from mindie_agent.sim.schema.report import US_PER_MS
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.step import MS_PER_SECOND
 
 from ..fusion_regions import node_primary_dtype, node_primary_shape

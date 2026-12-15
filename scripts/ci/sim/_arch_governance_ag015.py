@@ -114,65 +114,63 @@ _MERMAID_NON_GRAPH_PREFIXES = ("style ", "classDef ", "class ", "linkStyle ", "c
 
 _REVIEWED_INIT_ALL = frozenset({
     "__version__",
-    "observations",
+    # Clean-sheet Wave 0B user API surface (34 symbols)
+    "SimulationSpec", "from_launch", "UNSET",
+    "HardwareTarget", "ParallelSpec", "RuntimeEnv",
+    "OptimizationSpec", "SpeculationSpec", "WorkloadSpec", "ExpertOverrides",
+    "DecodeRequest", "PrefillRequest", "VerifyRequest", "DenoiseRequest",
+    "resolve_scenario", "resolve_step", "compute_resident_memory",
+    "compile_step", "predict", "analyze", "compare", "explain", "reconcile",
+    "sweep", "intervene", "expert",
+    "SimDiagnosticError", "CompositionReceipt", "ResolvedScenario", "ResolvedStep",
+    "ResidentMemoryReceipt", "CausalExplainMap", "StepPrediction", "ServicePrediction",
+    # Backend spine & hardware/analysis utilities
+    "CanonicalOriginSpine",
     "CapabilityGap", "UnmodeledCapabilityError",
-    "predict", "predict_pd", "graph_costs", "operator_costs",
+    "observations", "predict_pd", "graph_costs", "operator_costs",
     "target_graphs", "target_operators", "parse_case", "study",
-    "call_costs", "build_call",
-    "compose_case", "resolve_hardware_sku", "derive_hardware_sku",
+    "call_costs", "resolve_hardware_sku", "derive_hardware_sku",
     "EfficiencyCurve", "customize_model_spec",
     "HARDWARE_ARCHETYPE_TEMPLATES", "export_hardware_sku_template",
     "build_custom_hardware_machine", "register_custom_hardware_sku",
     "unregister_custom_hardware_sku", "clear_custom_hardware_skus",
     "list_custom_hardware_skus", "load_custom_hardware_skus_from_file",
-    "resolve_custom_hardware_sku", "compose_custom_case",
+    "resolve_custom_hardware_sku",
     "analyze_network_efficiency", "analyze_operator_row",
     "scale_case_hardware", "solve_sla_sizing",
-    "ep_group_exchange_volume", "ep_intra_node_volume", "standard_alltoall_volume",
     "analyze_shared_expert_overlap", "OffloadPolicy",
     "compute_speculative_accept_step",
-    "enumerate_parallel_candidates", "sweep_topologies",
-    "sweep_topology_grid", "sweep_topologies_iter",
+    "sweep_topologies", "sweep_topology_grid", "sweep_topologies_iter",
     "sweep_topology_grid_iter", "reconstruct_sweep_summary",
-    "solve_hardware_sla_throughput",
-    "sweep_pd_disaggregation_ratios", "compute_pareto_frontier",
-    "CORE_PROVIDER", "ENTRY_POINT_GROUP", "INTERFACE_VERSION",
-    "ExecutionEnvironment",
-    "Extension", "ExtensionContext", "ExtensionError", "Provider",
-    "FormulaTensorSpec", "FormulaKernelSpec", "FormulaKernelEvaluation",
-    "evaluate_formula_kernel", "simulate_formula_kernel",
-    "bind_kernel_implementation", "model_target_ceiling",
-    "load_extensions",
-    "simulate_operator", "simulate_native_call", "simulate_cann_call",
-    "simulate_graph", "simulate_model", "simulate_service",
+    "solve_hardware_sla_throughput", "sweep_pd_disaggregation_ratios",
     "Case", "Software", "Hardware", "Device", "Link",
-    "ModelSpec", "LayerPlan", "RequestSpec", "WorkloadSpec", "SloSpec",
-    "ParallelSpec", "ModelingError",
+    "ModelSpec", "LayerPlan", "RequestSpec", "SloSpec", "ModelingError",
     "OptimizationMechanism", "register_optimization_mechanism",
     "list_optimization_mechanisms",
     "RuntimeStackProfile", "StackMechanismBinding",
     "register_runtime_stack", "load_runtime_stack_manifest",
-    "compare_feature_tracks", "compare_modeling", "evaluate_modeling", "build_modeling_report", "ModelingReport", "MegaKernelFeasibilityProof",
-    "evaluate_origin",
+    "build_modeling_report", "MegaKernelFeasibilityProof", "ModelingReport",
 })
-_REVIEWED_LAZY_SUBMODULES = frozenset({"api", "cli", "cohort_accuracy", "structure"})
-_REVIEWED_LAZY_ALIASES: Mapping[str, str] = MappingProxyType({
-    "cli_export": 'mindie_agent.sim.cli.export',
-    "cohort_comparison": 'mindie_agent.sim.cohort_accuracy',
-})
+_REVIEWED_LAZY_SUBMODULES = frozenset({"api", "cohort_accuracy", "structure"})
+_REVIEWED_LAZY_ALIASES: Mapping[str, str] = MappingProxyType({})
 
 PUBLIC_ENTRYPOINT_CONTRACT: Mapping[str, object] = MappingProxyType({
     "cli_scripts": MappingProxyType({}),
-    "stack_bootstrap": ("mindie_agent.sim.stacks.registry", "register_stack_hooks"),
+    "stack_bootstrap": ("mindie_agent.sim.resolve.runtime_bridge", "register_stack_hooks"),
     "main_modules": ('mindie_agent.sim.__main__',),
     "init_all": _REVIEWED_INIT_ALL,
     "init_lazy_submodules": _REVIEWED_LAZY_SUBMODULES,
     "init_lazy_aliases": _REVIEWED_LAZY_ALIASES,
     "sdk_root_modules": (
+        'mindie_agent.sim.spec',
+        'mindie_agent.sim.resolve',
+        'mindie_agent.sim.frontend',
+        'mindie_agent.sim.explain',
+        'mindie_agent.sim.agent',
+        'mindie_agent.sim.cli',
         'mindie_agent.sim.api',
         'mindie_agent.sim.solve',
         'mindie_agent.sim.export',
-        'mindie_agent.sim.public',
     ),
     "python_m_roots": (
         'mindie_agent.sim.observations.scoreboard',
@@ -189,19 +187,23 @@ PUBLIC_ENTRYPOINT_CONTRACT: Mapping[str, object] = MappingProxyType({
         'mindie_agent.contracts.signatures',
         'mindie_agent.contracts.vocabulary',
         'mindie_agent.sim.structure',
-        'mindie_agent.sim.structure_values',
-        'mindie_agent.sim.structure_contracts',
-        'mindie_agent.sim.structure_implementations',
-        'mindie_agent.sim.structure_subgraphs',
-        'mindie_agent.sim.subgraph_math',
+        'mindie_agent.sim.structure.export',
+        'mindie_agent.sim.reconciliation.projection',
+        'mindie_agent.sim.runtime_advisor',
+        'mindie_agent.sim.schema.structure_values',
+        'mindie_agent.sim.schema.structure_contracts',
+        'mindie_agent.sim.prediction.structure_subgraphs',
+        'mindie_agent.sim.schema.subgraph_math',
     ),
 })
 
 _BOUNDED_DYNAMIC_IMPORT_SITES = frozenset({
     ("mindie_agent/sim/__init__.py", "__getattr__"),
+    ("mindie_agent/sim/cli/__init__.py", "__getattr__"),
+    ("mindie_agent/sim/frontend/driver.py", "_load_optional_capsule"),
     ("mindie_agent/sim/onboarding/contracts.py", "family_default_tiling_axes"),
     ("mindie_agent/sim/prediction/sharding/__init__.py", "__getattr__"),
-    ("mindie_agent/sim/stacks/registry.py", "_instantiate_plugin_from_module"),
+    ("mindie_agent/sim/spec/codec.py", "find_class"),
 })
 _GOVERNED_HOOK_NAMES = frozenset({
     "recipes", "lower_op", "lower_attention", "cache_store",
@@ -1114,7 +1116,8 @@ def _check_public_entrypoint_contract(
                 ))
             else:
                 seeds.append((expected_module, expected_symbol))
-                seeds.append((expected_module, "default_registry"))
+                if _symbol_exists_in_index(idx, "default_registry"):
+                    seeds.append((expected_module, "default_registry"))
 
     init_idx = indices.get(SIM_MODULE)
     if init_idx is None:
@@ -1172,10 +1175,11 @@ def _verify_init_contract(init_idx: _ModuleIndex) -> list[Violation]:
                 f"unreviewed lazy submodule {extra!r} in mindie_agent/sim/__init__.py",
             ))
     if actual_lazy_aliases is None:
-        violations.append(_make_violation(
-            RULE_B, _INIT_REL, 1, "init_lazy_aliases_opaque",
-            "mindie_agent/sim/__init__.py _LAZY_ALIASES must be a static string dict",
-        ))
+        if _REVIEWED_LAZY_ALIASES or alias_assigns:
+            violations.append(_make_violation(
+                RULE_B, _INIT_REL, 1, "init_lazy_aliases_opaque",
+                "mindie_agent/sim/__init__.py _LAZY_ALIASES must be a static string dict",
+            ))
     else:
         for key, val in sorted(actual_lazy_aliases.items()):
             if _REVIEWED_LAZY_ALIASES.get(key) != val:
@@ -1234,7 +1238,7 @@ def _leaf_descriptor_roots(
 
 
 def _parse_builtin_stack_plugins(indices: Mapping[str, _ModuleIndex]) -> list[tuple[str, str]]:
-    idx = indices.get('mindie_agent.sim.stacks.registry')
+    idx = indices.get("mindie_agent.sim.resolve.runtime_bridge")
     if idx is None:
         return []
     plugins: list[tuple[str, str]] = []
@@ -1647,9 +1651,29 @@ class _ReachabilitySolver:
 
     def _propagate_dynamic_registries(self) -> bool:
         before = (len(self.reached_modules), len(self.reached_symbols))
-        if "mindie_agent.sim.stacks.registry" in self.reached_modules:
+        if "mindie_agent.sim.resolve.runtime_bridge" in self.reached_modules:
             for mod, cls in self.stack_plugins:
                 self.mark_symbol(mod, cls)
+        if "mindie_agent.sim.cli" in self.reached_modules:
+            cli_init = self.indices["mindie_agent.sim.cli"]
+            for val in cli_init.top_assigns.get("_LAZY_ATTRS", ()):
+                if isinstance(val, ast.Dict):
+                    for target_val in val.values:
+                        if (
+                            isinstance(target_val, ast.Tuple)
+                            and len(target_val.elts) == 2
+                            and isinstance(target_val.elts[0], ast.Constant)
+                            and isinstance(target_val.elts[0].value, str)
+                            and isinstance(target_val.elts[1], ast.Constant)
+                            and isinstance(target_val.elts[1].value, str)
+                        ):
+                            self.mark_symbol(target_val.elts[0].value, target_val.elts[1].value)
+        if "mindie_agent.sim.frontend.driver" in self.reached_modules:
+            driver = self.indices["mindie_agent.sim.frontend.driver"]
+            for const_name in ("_NORM_RESIDUAL_MOD", "_SPMD_MOD", "_DIFFUSION_MOD"):
+                for val in driver.top_assigns.get(const_name, ()):
+                    if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                        self.mark_module(val.value)
         if "mindie_agent.sim.prediction.sharding" in self.reached_modules:
             sharding = self.indices["mindie_agent.sim.prediction.sharding"]
             for val in sharding.top_assigns.get("_SUBMODULES", ()):

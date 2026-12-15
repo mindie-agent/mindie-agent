@@ -15,10 +15,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import evaluate_clean_step as evaluate_step
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
 from mindie_agent.sim.schema.step import OriginStepEvaluation, OriginStepRow, StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,

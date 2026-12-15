@@ -27,12 +27,12 @@ from typing import Final, TypeAlias
 from mindie_agent.contracts.abi_registry import symbols as _cs
 from mindie_agent.sim.catalog.cache_format import C8_MLA_SCALE_DTYPE, C8_MLA_SCALE_GROUP
 from mindie_agent.sim.hub import abi_resolver as _ar
+from mindie_agent.sim.hub.lowering.ssa_ops import KV_COPY_MIN_ENTRIES
 from mindie_agent.sim.ir import bindings as _b
 from mindie_agent.sim.ir import leaf_specs as _ls
 from mindie_agent.sim.ir import op_execution_contracts as _ox
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.sparse_offload_builders import KV_COPY_MIN_ENTRIES
 from mindie_agent.sim.prediction.operators.attention.leaf import qfa_query_scale
 from mindie_agent.sim.schema.abi import OperandLayout, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes

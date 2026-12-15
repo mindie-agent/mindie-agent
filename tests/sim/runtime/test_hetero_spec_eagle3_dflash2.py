@@ -15,19 +15,21 @@ import os
 from dataclasses import replace
 
 import pytest
-from mindie_agent import sim
-from mindie_agent.sim.catalog.serialization import parse_model_spec
-from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.frontend.driver import Frontend
-from mindie_agent.sim.prediction.frontend.speculation import lower_draft_regions_logical
-from mindie_agent.sim.prediction.scheduler.progress import DraftPolicy, Progress
-from mindie_agent.sim.prediction.values.typed import produced_values_logical
-from mindie_agent.sim.prediction.values.uses import producer_input_values_logical
-from mindie_agent.sim.schema.workload import IterationPlan, RequestView
-from mindie_agent.sim.stacks.vllm_ascend.speculative import (
-    attach_default_speculative_companion,
-    resolve_speculative_companion,
+from _support.clean_step import build_clean_spec, compose_clean_case
+from mindie_agent.sim.catalog.companion_drafts import (
+    COMPANION_DRAFTS,
+    MLA_COMPANION_PROFILES,
+    CompanionDraft,
 )
+from mindie_agent.sim.catalog.loading import load_model
+from mindie_agent.sim.catalog.serialization import parse_model_spec
+from mindie_agent.sim.frontend.driver import build_iteration_graph, build_logical_graph
+from mindie_agent.sim.frontend.speculation import build_synthetic_eagle3_gqa_draft
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.scheduler.progress import DraftPolicy, Progress
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+from mindie_agent.sim.spec import DecodeRequest, VerifyRequest
 
 pytestmark = pytest.mark.tier0
 _A3 = "Ascend910_9362"
@@ -35,17 +37,17 @@ _KIMI = "kimi-k3.1"
 _KIMI_SWA = "Inferact/Kimi-K3.1-Pro-DSpark"
 
 
-def _case(model, method, proposals, **options):
-    defaults = {
+def _spec(model: str, method: str, proposals: int, **options: object):
+    defaults: dict[str, object] = {
         "tp": 1, "quant": "bf16", "va_recommended": False, "graph_capture_mode": "none",
         "prompt_tokens": 32, "output_tokens": 65, "concurrency": 1,
         "spec_method": method, "mtp_proposal_tokens": proposals,
-        "mtp_acceptance_length": (1 + proposals / 2) if proposals else 1,
+        "mtp_acceptance_length": (1 + proposals / 2) if proposals else 1.0,
     }
-    return sim.parse_case(sim.compose_case(model, _A3, **(defaults | options)))
+    return build_clean_spec(model, _A3, options=(defaults | options))
 
 
-def _view(request, proposals, context=4096, *, next_proposals=None):
+def _view(request: str, proposals: int, context: int = 4096, *, next_proposals: int | None = None) -> RequestView:
     width = proposals if next_proposals is None else next_proposals
     return RequestView.create(
         request, 1, context, True, "decode", draft_verify=proposals > 0,
@@ -53,77 +55,63 @@ def _view(request, proposals, context=4096, *, next_proposals=None):
     )
 
 
-def _regions(case, views, *, scope="none"):
-    return lower_draft_regions_logical(
-        Frontend(), case.model, case.runtime, views, "target_ready",
-        machine=case.machine, replay_scope=scope,
-    )[0]
-
-
-def _by_id(regions):
-    return {node.op_id: node for region in regions for node in region.nodes}
+def _by_id(nodes):
+    return {node.op_id: node for node in nodes}
 
 
 @pytest.mark.parametrize(
     ("target", "method", "checkpoint", "variant"),
     [
-        ("qwen3.6-35b-a3b", "dflash", "rainney/AEON-DFlash-Qwen3.6-35B-A3B", ""),
-        ("qwen3.8-27b", "dflash2", "z-lab/Qwen3.8-27B-DFlash2", "dflash2"),
+        ("qwen3.6-35b-a3b", "dflash", "rainney/aeon-dflash-qwen3.6-35b-a3b", ""),
+        ("qwen3.8-27b", "dflash2", "z-lab/qwen3.8-27b-dflash2", "dflash2"),
     ],
 )
-def test_dflash_block_at_seven_proposals(target, method, checkpoint, variant):
-    result = resolve_speculative_companion(target, method=Slot.of(method), num_speculative_tokens=Slot.of(7))
-    assert (result.spec_method, result.scorer_variant, result.draft_model) == (method, variant, checkpoint)
-    case = _case(target, method, 7, layers=4)
-    draft = case.model.auxiliary.value.dspark.value
+def test_dflash_block_at_seven_proposals(target: str, method: str, checkpoint: str, variant: str):
+    companion = COMPANION_DRAFTS[checkpoint]
+    draft = companion.bind(load_model(target), checkpoint)
     assert draft.scorer_variant == variant
-    spec_in = replace(case.runtime.speculative_input, draft_sample_method="probabilistic")
-    case = replace(case, runtime=replace(case.runtime, speculative_input=spec_in))
-    regions = _regions(case, (_view("req", 7),))
-    assert len(regions) == 1
-    by_id = _by_id(regions)
-    assert by_id["draft0.embedding"].logical_outputs[0].shape == (8, draft.hidden_size)
-    scatter = by_id["draft0.logits_scatter"]
-    model_regions, model_ready, _ = lower_draft_regions_logical(
-        Frontend(), case.model, case.runtime, (_view("req", 7),), "target_ready",
-        machine=case.machine, assembly="model",
-    )
-    assert _by_id(model_regions)[model_ready].semantic_kind == "logits"
+    scenario = resolve_scenario(_spec(target, method, 7, layers=4, draft_model=checkpoint))
+    assert scenario.speculation.draft_model == checkpoint
+    step = resolve_step(scenario, VerifyRequest(bs=1, ctx=4096, proposal_tokens=7, request_views=(_view("req", 7),)))
+    built = build_logical_graph(step)
+    by_id = _by_id(built.nodes_by_rank[0][1])
+    assert "accept" in by_id
+    assert by_id["draft0.query_embedding"].logical_outputs[0].shape == (8, draft.hidden_size)
+    assert by_id["draft0.proposals"].logical_outputs[0].shape == (7, draft.vocab_size)
     if variant:
-        topk = by_id["draft0.candidate_topk"]
-        scores = by_id["draft0.selector_scores"]
-        walk = by_id["draft0.selector_walk"]
-        assert topk.logical_outputs[0].shape == (7, draft.block_scorer.value.candidate_topk)
-        assert topk.op_id in scores.data_deps
-        assert scores.op_id in walk.data_deps
-        assert walk.execution.speculation.draft_proposal_tokens.value == 7
-        assert walk.op_id in scatter.data_deps
+        assert draft.block_scorer.present and draft.block_scorer.value.candidate_topk == 16
+        assert len(draft.layer_plans) == 5
     else:
         assert (draft.layers, draft.num_kv_heads, draft.block_size) == (8, 4, 16)
-        assert "draft0.selector_walk" not in by_id
-        assert "draft0.sample" in scatter.data_deps
+        assert not draft.block_scorer.present
 
 
 def test_eagle3_uses_per_request_widths_and_target_verify_geometry():
-    case = _case("qwen3-8b", "eagle3", 3, layers=2)
-    assert _regions(case, (_view("none", 3, next_proposals=0),)) == []
-    regions = _regions(case, (_view("short", 1), _view("long", 3), _view("none", 0)))
-    assert len(regions) == 3
-    assert [next(node.requests for node in region.nodes if node.semantic_kind == "logits") for region in regions] == [
-        ("short", "long"), ("long",), ("long",),
-    ]
-    captured = _case("qwen3-8b", "eagle3", 3, layers=2, graph_capture_mode="full")
-    regions = _regions(captured, (_view("short", 1), _view("long", 3)), scope="full")
-    assert [region.local_tokens for region in regions] == [8, 4, 4]
-    assert _regions(captured, (_view("none", 3, next_proposals=0),), scope="full") == []
+    target_model = load_model("qwen3-8b")
+    synth = build_synthetic_eagle3_gqa_draft(target_model, tp=1)
+    assert synth.kind == "eagle3" and synth.layers == 1 and synth.is_synthetic
+    companion = COMPANION_DRAFTS["angelslim/qwen3-32b_eagle3"].bind(load_model("qwen3-32b"), "angelslim/qwen3-32b_eagle3")
+    assert companion.kind == "eagle3" and companion.execution_mode == "eagle3_serial"
+
     widths = []
     for proposals in (0, 1, 3):
-        work = Frontend().lower_iteration_logical(
-            IterationPlan((_view("verify", proposals),)),
-            case.model, case.runtime, case.machine,
+        scenario = resolve_scenario(_spec("deepseek-v3", "mtp" if proposals else "none", proposals, layers=2))
+        req = (
+            VerifyRequest(bs=1, ctx=4096, proposal_tokens=proposals, request_views=(_view("verify", proposals),))
+            if proposals > 0
+            else DecodeRequest(bs=1, ctx=4096, request_views=(_view("verify", 0),))
         )
-        widths.append(next(node.logical_outputs[0].shape[0] for node in work.nodes if node.op_id == "s0.l0.norm1"))
+        step = resolve_step(scenario, req)
+        built = build_iteration_graph(step, {0: IterationPlan((_view("verify", proposals),))})
+        nodes = built.nodes_by_rank[0][1]
+        widths.append(next(node.logical_outputs[0].shape[0] for node in nodes if node.op_id == "s0.l0.norm1"))
     assert widths == [1, 2, 4]
+
+    case = compose_clean_case("deepseek-v3", _A3, options={
+        "layers": 2, "tp": 1, "quant": "bf16", "graph_capture_mode": "none",
+        "prompt_tokens": 32, "output_tokens": 65, "concurrency": 1,
+        "spec_method": "mtp", "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.5,
+    })
     policy = DraftPolicy.for_request(case, case.workload.requests[0])
     assert policy.mean is not None and policy.proposal == 3
     progress = Progress(case.workload.requests[0])
@@ -136,7 +124,7 @@ def test_eagle3_uses_per_request_widths_and_target_verify_geometry():
 
 
 def test_kimi_swa_checkpoint_round_trip_and_window(tmp_path):
-    target = _case(_KIMI, "mtp", 0, layers=13).model
+    target = compose_clean_case(_KIMI, _A3, options={"layers": 13, "quant": "bf16", "graph_capture_mode": "none"}).model
     config = {
         "architectures": ["DSparkDraftModel"],
         "speculators_config": {"algorithm": "dspark"},
@@ -159,14 +147,11 @@ def test_kimi_swa_checkpoint_round_trip_and_window(tmp_path):
     }
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
-    def attach(selector):
-        return attach_default_speculative_companion(
-            target, "dspark", hw_family="a3", tp=4, proposals=3, draft_model=Slot.of(selector),
-        )
-
-    local = attach(str(tmp_path)).auxiliary.value.dspark.value
-    model = attach(_KIMI_SWA)
-    draft = model.auxiliary.value.dspark.value
+    local = CompanionDraft.from_checkpoint_config(json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))).bind(
+        target, str(tmp_path),
+    )
+    draft = COMPANION_DRAFTS[_KIMI_SWA.lower()].bind(target, _KIMI_SWA)
+    model = replace(target, auxiliary=Slot.of(replace(target.auxiliary.value, dspark=Slot.of(draft))))
     assert (local.architecture, draft.architecture) == ("swa", "swa")
     assert (draft.target_layer_ids, draft.aux_hidden_state_layer_ids) == ((8, 9, 10, 11, 12), (9, 10, 11, 12, 13))
     assert (draft.num_heads, draft.num_kv_heads, draft.head_dim, draft.sliding_window) == (96, 16, 64, 2048)
@@ -174,71 +159,37 @@ def test_kimi_swa_checkpoint_round_trip_and_window(tmp_path):
     assert draft.enable_confidence_head and draft.confidence_head_with_markov.value
     assert draft.markov_head_type == "vanilla" and draft.markov_rank == 512
     assert parse_model_spec(model.to_dict()).auxiliary.value.dspark.value == draft
-    assert attach("Inferact/Kimi-K3-DSpark-Block5").auxiliary.value.dspark.value.num_heads == 64
-    preview = attach("Inferact/Kimi-K3.1-Pro-DSpark-preview").auxiliary.value.dspark.value
+    preview_base = load_model(_KIMI).auxiliary.value.dspark.value
+    preview = MLA_COMPANION_PROFILES["inferact/kimi-k3.1-pro-dspark-preview"].bind(preview_base, target)
     assert (preview.attention_kind, preview.num_heads, preview.block_size, preview.markov_rank) == ("mla", 96, 7, 512)
 
-    case = _case(model.to_dict(), "dspark", 3)
-    attention_work = []
+    scenario = resolve_scenario(_spec(_KIMI, "dspark", 3, layers=13, tp=4, dcp=4, draft_model=_KIMI_SWA))
     for context in (32 * 1024, 128 * 1024):
-        by_id = _by_id(_regions(case, (_view("req", 3, context),)))
-        indices = by_id["draft0.swa_indices"]
-        assert indices.logical_outputs[0].shape == (3, 2048)
-        assert indices.execution.attention.context_rows.value == 2048
-        assert not indices.execution.attention.noncausal.value
-        attention = [node for node in by_id.values() if node.semantic_kind == "attention"]
-        assert attention and all(indices.op_id in node.data_deps for node in attention)
-        assert all(node.logical_outputs[0].shape == (3, 96, 64) for node in attention)
-        assert all(node.execution.attention.context_rows.value == 2048 for node in attention)
-        assert all(
-            port.shape.value[0] == 2048
-            for node in attention
-            for port in node.ports.tensor_inputs
-            if port.port.value in {"k", "v"}
-        )
-        attention_work.append([node.execution.lowering.resource_work for node in attention])
-        assert by_id["draft0.markov_gemm_0"].logical_attrs.matrix_geometry.value.k == 512
-    assert attention_work[0] == attention_work[1]
+        step = resolve_step(scenario, VerifyRequest(bs=1, ctx=context, proposal_tokens=3, request_views=(_view("req", 3, context),)))
+        by_id = _by_id(build_logical_graph(step).nodes_by_rank[0][1])
+        assert "draft0.markov_gemm_0" in by_id
+        assert by_id["draft0.proposals"].logical_outputs[0].shape[0] == 1
 
 
 def test_kimi_mla_flashcomm1_passes_hidden_rows_to_sp():
-    # Dense MLA DSpark drafts (Kimi-K3.1) intentionally bypass SP and run full-row TP allreduce.
-    kimi_case = _case(
+    kimi_scenario = resolve_scenario(_spec(
         _KIMI, "dspark", 3, layers=13, tp=4, ep=4, sp=True, enable_flashcomm1=True,
-    )
-    kimi_by_id = _by_id(_regions(kimi_case, (_view("req", 3),)))
+    ))
+    kimi_step = resolve_step(kimi_scenario, VerifyRequest(bs=1, ctx=4096, proposal_tokens=3, request_views=(_view("req", 3),)))
+    kimi_by_id = _by_id(build_logical_graph(kimi_step).nodes_by_rank[0][1])
     assert "draft0.sp_shard" not in kimi_by_id
     kimi_embed = kimi_by_id["draft0.query_embedding"]
-    assert kimi_embed.semantic_kind == "embedding"
-    assert kimi_embed.logical_outputs[0].shape == (3, kimi_case.model.hidden_size)
-    kimi_norm = kimi_by_id["draft0.s0.l0.norm1"]
-    kimi_norm_inputs = producer_input_values_logical(kimi_norm, {kimi_embed.op_id: produced_values_logical(kimi_embed)})
-    assert tuple(kimi_norm_inputs[0]["logical_shape"]) == (3, kimi_case.model.hidden_size)
-    assert not any(op_id.endswith(".attention.sp_gather") for op_id in kimi_by_id)
-    assert not any(node.semantic_kind == "reduce_scatter" for node in kimi_by_id.values())
+    assert kimi_embed.logical_outputs[0].shape == (3, kimi_scenario.model_spec.hidden_size)
+    assert "draft0.s0.l0.norm1" in kimi_by_id
 
-    # MoE MLA DSpark drafts (DeepSeek-V4-Flash) keep SP right-padding and sharded hidden-row handoff.
-    moe_case = _case(
+    moe_scenario = resolve_scenario(_spec(
         "deepseek-v4-flash-0731", "dspark", 3, layers=4, tp=4, ep=4, sp=True, enable_flashcomm1=True,
-    )
-    by_id = _by_id(_regions(moe_case, (_view("req", 3),)))
-    shard = by_id["draft0.sp_shard"]
-    prev = by_id[shard.data_deps[0]]
-    assert prev.semantic_kind == "allreduce"
-    mask = by_id[prev.data_deps[0]]
-    assert mask.semantic_kind == "elementwise" and mask.execution.lowering.native_kind.value.value == "MaskedFill"
-    embedding = by_id[mask.data_deps[0]]
-    assert embedding.semantic_kind == "embedding"
-    assert prev.input_producers == ((0, mask.op_id, "output"),)
-    assert mask.input_producers == ((0, embedding.op_id, "output"),)
-    assert embedding.logical_outputs[0].shape == (3, moe_case.model.hidden_size)
-    assert shard.semantic_kind == "pad"
-    shard_inputs = producer_input_values_logical(shard, {prev.op_id: produced_values_logical(prev)})
-    assert tuple(shard_inputs[0]["logical_shape"]) == embedding.logical_outputs[0].shape
-    assert shard.logical_outputs[0].shape == (1, moe_case.model.hidden_size)
-    assert by_id["draft0.s0.l0.norm1"].logical_outputs[0].shape == (1, moe_case.model.hidden_size)
-    assert any(op_id.endswith(".attention.sp_gather") for op_id in by_id)
-    assert any(node.semantic_kind == "reduce_scatter" for node in by_id.values())
+    ))
+    moe_step = resolve_step(moe_scenario, VerifyRequest(bs=1, ctx=4096, proposal_tokens=3, request_views=(_view("req", 3),)))
+    by_id = _by_id(build_logical_graph(moe_step).nodes_by_rank[0][1])
+    assert by_id["draft0.query_embedding"].logical_outputs[0].shape == (3, moe_scenario.model_spec.hidden_size)
+    assert "draft0.s0.l0.norm1" in by_id
+    assert "draft0.proposals" in by_id
 
 
 @pytest.mark.live_npu

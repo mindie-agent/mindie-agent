@@ -27,13 +27,23 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from graphlib import TopologicalSorter
 from math import ceil, prod
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Never, ParamSpec, TypeAlias, TypeGuard, TypeVar, Unpack
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Never,
+    ParamSpec,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    TypeVar,
+    Unpack,
+)
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
@@ -46,6 +56,7 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.core.memo_scope import memoized_operation
 from mindie_agent.sim.catalog.draft import optional_draft_spec
+from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
 from mindie_agent.sim.catalog.obligation_deriver import (
     ObligationDerivationContext,
     bind_logical_boundary,
@@ -57,27 +68,26 @@ from mindie_agent.sim.catalog.speculative_state import (
     resolve_qwen4_exp_sync_plan,
     resolve_speculative_proposals,
 )
-from mindie_agent.sim.compose.bindings import binding_origin
-from mindie_agent.sim.compose.inputs import validate_plane1_executable_model
-from mindie_agent.sim.compose.runtime import bind_prefill_cache_store, resolve_step_contracts
 from mindie_agent.sim.feature_mechanisms import (
     DEFAULT_WATERFALL_CONTEXT,
     DEFAULT_WATERFALL_SEQUENCES,
-    MONOTONIC_TOLERANCE_MS,
-    MS_PRECISION_DIGITS,
-    WATERFALL_SCHEMA,
-    _build_waterfall_payload,
-    _compare_pr_ablations,
-    _ms_to_ns,
-    _wire_record,
+)
+from mindie_agent.sim.hub.lowering.contraction_operands import (
+    bind_contraction_operands_logical as engine_bind_contraction_operands,
+)
+from mindie_agent.sim.hub.lowering.ssa_ops import (
+    bind_iteration_cache_pool_logical,
+    swiglu_boundary_logical,
 )
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     LayerQuantBinding,
+    NodeId,
     OccurrenceKey,
     PortName,
     ResolvedAbiCapability,
+    ResourceKey,
     canonical_sha256,
     parse_dtype_code,
     state_input_node_id,
@@ -130,6 +140,7 @@ from mindie_agent.sim.ir.hub_contracts import (
 from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, StreamWaitHandle
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import KdaCallerAbi
+from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
     LogicalOpNode,
@@ -137,12 +148,15 @@ from mindie_agent.sim.ir.logical_graph import (
     LogicalStateEffect,
     ParallelTopology,
     SpeculativeContract,
+    TensorSpec,
+    logical_boundary_sha256,
 )
 from mindie_agent.sim.ir.op_contracts import (
     FusedExpertTransportGeometry,
     OpPortContract,
     OpQuantContract,
     OpShardingContract,
+    PortBindingRecord,
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
     LogicalMatrixGeometry,
@@ -151,6 +165,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
 )
 from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
+from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.op_semantics import (
     AttentionSemantics,
     LinearSemantics,
@@ -181,14 +196,7 @@ from mindie_agent.sim.ir.total_values import (
     Slot,
 )
 from mindie_agent.sim.prediction import fusion_regions as fr
-from mindie_agent.sim.prediction.body_defaults import (
-    LogicalTargetGraphSet,
-    consume_target_declaration,
-    effective_body_declaration,
-)
-from mindie_agent.sim.prediction.body_defaults import (
-    consume_target_declaration as engine_consume_target_declaration,
-)
+from mindie_agent.sim.prediction.binding_provenance import binding_origin
 from mindie_agent.sim.prediction.capacity import (
     Memory as engine_Memory,
 )
@@ -201,6 +209,9 @@ from mindie_agent.sim.prediction.collectives.band_plan import (
 )
 from mindie_agent.sim.prediction.collectives.band_plan import (
     publish_evaluated_transport_receipt as engine_publish_evaluated_transport_receipt,
+)
+from mindie_agent.sim.prediction.collectives.directed_obligations import (
+    project_directed_transport_obligations_logical as engine_project_directed_transport_obligations,
 )
 from mindie_agent.sim.prediction.collectives.ports import (
     VALID_HOST_DIRECTIONS as engine_VALID_HOST_DIRECTIONS,
@@ -238,6 +249,10 @@ from mindie_agent.sim.prediction.evaluation import (
     overlay_implementation_programs as engine_overlay_implementation_programs,
 )
 from mindie_agent.sim.prediction.execution.dispatch import (
+    _IterationLowerer,
+    _Lower,
+)
+from mindie_agent.sim.prediction.execution.dispatch import (
     cohorts as engine_resolve_cohorts,
 )
 from mindie_agent.sim.prediction.execution.layer_runs import (
@@ -264,23 +279,6 @@ from mindie_agent.sim.prediction.execution.weight_prefetch import (
 from mindie_agent.sim.prediction.execution.weight_prefetch import (
     residency_peak as engine_residency_peak,
 )
-from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
-from mindie_agent.sim.prediction.frontend.iteration import (
-    bind_iteration_cache_pool_logical,
-)
-from mindie_agent.sim.prediction.frontend.ports import (
-    bind_contraction_operands_logical as engine_bind_contraction_operands,
-)
-from mindie_agent.sim.prediction.frontend.ports import (
-    build_semantic_regions_logical as engine_build_semantic_regions_logical,
-)
-from mindie_agent.sim.prediction.frontend.ports import (
-    project_directed_transport_obligations_logical as engine_project_directed_transport_obligations,
-)
-from mindie_agent.sim.prediction.frontend.ports import (
-    project_rank_reshard_actions_logical as engine_project_rank_reshard_actions,
-)
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import swiglu_boundary_logical
 from mindie_agent.sim.prediction.fusion.bridge import (
     HardwareProfile as engine_HardwareProfile,
 )
@@ -343,6 +341,7 @@ from mindie_agent.sim.prediction.network.unmodeled_gate import (
 )
 from mindie_agent.sim.prediction.operator_analysis import (
     implicit_analysis_views,
+    register_replica_lowerer,
 )
 from mindie_agent.sim.prediction.operator_analysis import (
     physical_id as engine_physical_id,
@@ -377,11 +376,23 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
     lower_leaf_program,
 )
 from mindie_agent.sim.prediction.runtime.memory_physics import HbmBusSpec
+from mindie_agent.sim.prediction.semantic_regions import (
+    build_semantic_regions_logical as engine_build_semantic_regions_logical,
+)
+from mindie_agent.sim.prediction.sharding.local_tp import (
+    _effective_factor_logical,
+    _role_logical,
+    local_projection_policy,
+    lower_local_projection_tp_cohort_logical,
+)
 from mindie_agent.sim.prediction.sharding.local_tp import (
     local_tp_spans_dp as engine_local_tp_spans_dp,
 )
 from mindie_agent.sim.prediction.sharding.local_tp import (
     validate_local_projection_tp as engine_validate_local_projection_tp,
+)
+from mindie_agent.sim.prediction.sharding.ports_projection import (
+    project_rank_reshard_actions_logical as engine_project_rank_reshard_actions,
 )
 from mindie_agent.sim.prediction.spine import (
     PreparedStep as engine_PreparedStep,
@@ -415,6 +426,9 @@ from mindie_agent.sim.prediction.structure import normalize_case
 from mindie_agent.sim.prediction.structure import (
     parse_case as engine_parse_case,
 )
+from mindie_agent.sim.prediction.structure_types import (
+    consume_target_declaration as engine_consume_target_declaration,
+)
 from mindie_agent.sim.prediction.superkernel_fusion import apply_superkernel_scope_fusion
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.prediction.transforms import (
@@ -422,30 +436,20 @@ from mindie_agent.sim.prediction.transforms import (
 )
 from mindie_agent.sim.primitives.loader import bind_stars_primitive_table
 from mindie_agent.sim.primitives.schema import PrimitiveTable
+from mindie_agent.sim.resolve.runtime_bridge import bridge_case_to_contracts
+from mindie_agent.sim.resolve.stack_rules import DEFAULT_STACK_ID
 from mindie_agent.sim.schema.abi import AbiQueryKey
-from mindie_agent.sim.schema.case import (
-    Case,
-    DiffusionRequestedOptions,
-    FeatureTrackReportSpec,
-    SingleSpineContractReceipt,
-    reject_diagnostic_case,
-)
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_codec import (
     FrozenJsonMapping,
     FrozenJsonValue,
-    JsonIdentityMemo,
-    JsonIntern,
-    freeze_json_dedup,
 )
 from mindie_agent.sim.schema.json_wire import (
     encode_json,
-    normalize_json_object,
-    plain_json_object,
     project_json,
 )
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import LayerSequence
+from mindie_agent.sim.schema.model_types import CacheRegionFormatSpec, LayerSequence
 from mindie_agent.sim.schema.operators import (
     KernelBinding,
     operator_choice,
@@ -453,9 +457,16 @@ from mindie_agent.sim.schema.operators import (
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.parallel import ReshardAction
 from mindie_agent.sim.schema.physical_mechanisms import MAIN_STREAM
-from mindie_agent.sim.schema.scenario import ExecutionStage, ScenarioContract
-from mindie_agent.sim.schema.stack import (
-    STACK_HOOKS,
+from mindie_agent.sim.schema.runtime_contracts import (
+    Case,
+    DiffusionRequestedOptions,
+    FeatureTrackReportSpec,
+    SingleSpineContractReceipt,
+    SpineRequestedOptions,
+    reject_diagnostic_case,
+)
+from mindie_agent.sim.schema.scenario_contracts import ExecutionStage, ScenarioContract
+from mindie_agent.sim.schema.stack_contracts import (
     AdmissionDecision,
     ManifestBinding,
     RuntimeQuantPlan,
@@ -464,6 +475,7 @@ from mindie_agent.sim.schema.stack import (
     compute_model_checkpoint_fingerprint,
     evaluate_five_tuple_admission,
     load_five_tuple_ledger,
+    stack_runtime_policy,
 )
 from mindie_agent.sim.schema.step import (
     NS_PER_MS,
@@ -498,6 +510,7 @@ from .evaluator import (
     PeriodicLeafLowering,
     ReplayKey,
     TransportShapeMemo,
+    _AccelStatusObserver,
     _admit_output_ports,
     _bind_fabric,
     _bind_l2_reads,
@@ -543,6 +556,7 @@ from .evaluator import (
 from .evaluator import evaluate_physical_plan as evaluate_physical_plan
 from .feature_resolver import FeatureMechanismResolver, FeatureRequestOptions
 from .graph_rewrite import (
+    _NIGHTLY_MOE_NORM_FAMILIES,
     _NIGHTLY_SK_DAV_BY_ARCH,
     _P253_STACK_REVISIONS,
     apply_release_track_isolation_logical,
@@ -558,7 +572,6 @@ from .lowering import (
     companion_parent_id,
     compile_logical_program,
     logical_program_nodes,
-    project_logical_ranks,
     seal_execution,
     seal_request_view,
 )
@@ -566,6 +579,33 @@ from .quant_resolver import resolve_cache_state_abi, resolve_checkpoint_weight_q
 from .roofline import US_PER_MS, fixpipe_rate
 
 DeploymentRole = Literal["colocated", "pd_prefill", "pd_decode"]
+_ServingLowerer: TypeAlias = _Lower | _IterationLowerer
+
+
+class _ProgramCompilerHook(Protocol):
+    def __call__(
+        self,
+        spine: CanonicalOriginSpine,
+        request: StepRequest,
+        environment: ResolvedStepEnvironment,
+        scenario: ScenarioContract,
+        quant_plan: RuntimeQuantPlan,
+        lowering: StackLoweringPlan,
+        *,
+        boundary: _SourceBoundary | None = None,
+        iterations: tuple[tuple[int, IterationPlan], ...] = (),
+    ) -> tuple[VerifiedLogicalProgram, Mapping[int, tuple[RequestView, ...]]]: ...
+
+
+@dataclass(slots=True)
+class _RegisteredStepHooks:
+    compile_program: _ProgramCompilerHook | None = None
+    serving_lowerer: _ServingLowerer | None = None
+
+
+_REGISTERED_STEP_HOOKS = _RegisteredStepHooks()
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedStepEnvironment:
     hardware: ResolvedHardwareEnv
@@ -581,6 +621,7 @@ class ResolvedStepEnvironment:
     requested_essence: Override[EngineFeatureEssenceIR] = Override()
     qwen4_exp_length_sync: Slot[Qwen4ExpLengthSyncPlan] = EMPTY_SLOT
     cache_state_abis: tuple[CacheStateABI, ...] = ()
+    runtime_quant_plan: Slot[RuntimeQuantPlan] = EMPTY_SLOT
 
 
 class _CompileAbiResolver:
@@ -596,7 +637,23 @@ class _CompileAbiResolver:
         feature_plan: Slot[ResolvedFeaturePlan] = NO_FEATURE_PLAN, abi_query: Slot[AbiQueryKey] = EMPTY_SLOT,
         manifest_bindings: tuple[ManifestBinding, ...] = (),
     ) -> ResolvedAbiCapability:
-        key = (self._resolver.compile_key(logical_op, quant_binding, stack_policy, feature_plan), requested_layout, abi_query)
+        if logical_op.semantic_kind == "pp_p2p" and (
+            logical_op.sharding.collective == Slot.of("recv")
+            or (
+                logical_op.execution.transport.present
+                and logical_op.execution.transport.value.collective.present
+                and logical_op.execution.transport.value.collective.value.collective_op == Slot.of("recv")
+            )
+        ):
+            return ResolvedAbiCapability(
+                "hcom_receive_", "HcclRecv", True, Slot(), "hccl", "auto_default", Slot(),
+                upstream_source_ref="cann/hccl/send_recv",
+            )
+        key_op = logical_op
+        if key_op.logical_attrs.source_views and any(sv.producer.present for sv in key_op.logical_attrs.source_views):
+            norm_views = tuple(replace(sv, producer=EMPTY_SLOT) if sv.producer.present else sv for sv in key_op.logical_attrs.source_views)
+            key_op = replace(key_op, logical_attrs=replace(key_op.logical_attrs, source_views=norm_views))
+        key = (self._resolver.compile_key(key_op, quant_binding, stack_policy, feature_plan), requested_layout, abi_query)
         if (binding := self._bindings.get(key)) is None:
             if logical_op.execution.moe.ffn_role == Slot.of("route_normalize") and abi_query.present:
                 query = abi_query.value
@@ -626,6 +683,13 @@ class _IterationAbiResolver(DefaultAbiCapabilityResolver):
     ) -> ResolvedAbiCapability:
         query, attrs = (abi_query.value if abi_query.present else None), logical_op.logical_attrs
         if logical_op.semantic_kind == "pp_p2p" and attrs.destination_stage.present:
+            is_recv = logical_op.sharding.collective == Slot.of("recv") or (
+                logical_op.execution.transport.present
+                and logical_op.execution.transport.value.collective.present
+                and logical_op.execution.transport.value.collective.value.collective_op == Slot.of("recv")
+            )
+            if is_recv:
+                return ResolvedAbiCapability("hcom_receive_", "HcclRecv", True, Slot(), "hccl", "auto_default", Slot(), upstream_source_ref="cann/hccl/send_recv")
             return ResolvedAbiCapability("hcom_send_", "HcclSend", True, Slot(), "hccl", "auto_default", Slot(), upstream_source_ref="cann/hccl/send_recv")
         if logical_op.semantic_kind == "moe_gating_topk" and query is not None and tuple(p.role for p in query.outputs) == ("output", "weights", "ids"):
             scores, weights, indices = query.outputs
@@ -648,7 +712,7 @@ class _IterationAbiResolver(DefaultAbiCapabilityResolver):
 
 _POST_GRAPH_EAGER_FAMILIES = frozenset({"logits", "sampling", "acceptance"})
 _POST_GRAPH_EAGER_IDS = frozenset({"select_hidden", "logits_hidden_gather", "logits", "logits_gather", "logits_vocab_gather", "sample", "accept"})
-_POST_GRAPH_EAGER_ABIS = frozenset({"_prepare_commit_plan_kernel", "_commit_gdn_state_kernel", "_commit_gdn_state_grouped_kernel", "hcom_send_", "sendAicpuKernel"})
+_POST_GRAPH_EAGER_ABIS = frozenset({"_prepare_commit_plan_kernel", "_commit_gdn_state_kernel", "_commit_gdn_state_grouped_kernel", "hcom_send_", "sendAicpuKernel", "hcom_receive_", "receiveAicpuKernel"})
 _PRE_GRAPH_EMBED_IDS = frozenset({"embedding", "embedding.mask", "embedding_allreduce", "embedding_vocab_gather", "embedding_vocab_scatter"})
 _ENGRAM_STAGING_FAMILIES = frozenset({"engram_ids", "engram_query", "engram_rh2d"})
 _ENGRAM_STAGING_ABIS = frozenset({"_engram_req_index_kernel", "_hash_ids_kernel", "_engram_host_uva_gather_dequant_kernel"})
@@ -689,6 +753,17 @@ def _is_eager_capture_boundary(
     )
 
 
+def _capture_parent_id(op: PhysicalKernelOp) -> str:
+    parent_id = companion_parent_id(op)
+    op_id = op.occurrence_key[-1]
+    if parent_id != op_id:
+        return parent_id
+    for marker in (".nightly_entry_sk_", ".nightly_exit_sk_", ".nightly_tensor_move"):
+        if marker in op_id:
+            return op_id.partition(marker)[0]
+    return op_id
+
+
 def _attach_companion_capture_declarations(
     declarations: dict[ReplayKey, PhysicalCaptureDeclaration], kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
 ) -> set[ReplayKey]:
@@ -697,7 +772,9 @@ def _attach_companion_capture_declarations(
         for op in ops:
             replica, _, _, op_id = op.occurrence_key
             keys.add((replica, op_id))
-            if (parent_id := companion_parent_id(op)) != op_id and (parent := declarations.get((replica, parent_id))) is not None:
+            if (replica, op_id) in declarations:
+                continue
+            if (parent_id := _capture_parent_id(op)) != op_id and (parent := declarations.get((replica, parent_id))) is not None:
                 declarations[replica, op_id] = replace(parent, requires_mutable_task_update=EMPTY_SLOT, requires_d2h_sync=EMPTY_SLOT, host_sync=EMPTY_SLOT)
     return keys
 
@@ -748,16 +825,20 @@ def _physical_replay_bindings(
     return tuple(sorted(declarations.items())), tuple(sorted(_directed_cuts(topo, cuts_in, keys).items()))
 
 
+def _empty_request_views() -> Mapping[int, tuple[RequestView, ...]]:
+    return MappingProxyType({})
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedInvocation:
-    """Explicit source program and lowering inputs for one invocation."""
+    """Explicit single-graph source program and lowering inputs for one invocation."""
 
     program: VerifiedLogicalProgram
     base: ResolvedBase
-    logical_graphs: LogicalTargetGraphSet | LogicalModelGraphSet
     environment: ResolvedStepEnvironment
     resolved_deployment_sha256: str
     request: StepRequest
+    request_views: Mapping[int, tuple[RequestView, ...]] = field(default_factory=_empty_request_views)
 
     @property
     def logical_graph(self) -> LogicalModelGraph:
@@ -844,14 +925,13 @@ def _logical_expert_nodes_logical(nodes: tuple[LogicalOpNode, ...]) -> tuple[Log
 
 
 def _assemble_source_attention(graph: LogicalModelGraph) -> LogicalModelGraph:
-    """Assemble each shared logical declaration tuple once via ``Frontend.assemble_attention_graph_logical``."""
-    reps: dict[int, int] = {}
-    sources = {replica: reps.setdefault(id(nodes), replica) for replica, nodes in graph.nodes_by_rank}
-    if len(reps) == len(graph.nodes_by_rank):
-        return Frontend.assemble_attention_graph_logical(graph)
-    unique = tuple((r, nodes) for r, nodes in graph.nodes_by_rank if sources[r] == r)
-    assembled = dict(Frontend.assemble_attention_graph_logical(replace(graph, nodes_by_rank=unique)).nodes_by_rank)
-    return replace(graph, nodes_by_rank=tuple((r, assembled[sources[r]]) for r, _ in graph.nodes_by_rank))
+    """Validate canonical source attention kinds directly on ``LogicalModelGraph``."""
+    if graph.parallel.dcp <= 1:
+        for rank, nodes in graph.nodes_by_rank:
+            for node in nodes:
+                if node.semantic_kind == "dcp":
+                    raise ModelingError(f"dcp_attention_requires_parallel_group:{rank}:{node.op_id}")
+    return graph
 
 
 def resolve_invocation(case: Case, request: StepRequest, boundary: _SourceBoundary | None = None) -> ResolvedInvocation:
@@ -1141,7 +1221,8 @@ def _serial_cohort_spans(
         sample, cut_us, wait_ms = occurrences[key]
         complete[replica] = ready + max(wait_ms + durations[sample], cut_us / US_PER_MS)
     if replay_dies:
-        return Slot.of({replica: complete[replay_dies[die]] for replica, die in rank_by_replica.items()})
+        replica_by_die = {die: replica for replica, die in rank_by_replica.items()}
+        return Slot.of({replica: complete[replica_by_die[replay_dies[die]]] for replica, die in rank_by_replica.items()})
     return Slot.of(complete)
 
 
@@ -1192,7 +1273,9 @@ def _validate_stage_e_model(case: Case, request: StepRequest, stack_id: str, *, 
 
 
 def _stage_e_model_identity(case: Case) -> tuple[str, str]:
-    from mindie_agent.sim.compose import _stage_e_quant_class
+    from mindie_agent.sim.catalog.model_validation import (
+        stage_e_quant_class as _stage_e_quant_class,
+    )
 
     fingerprint = compute_model_checkpoint_fingerprint(case.model)
     quant_class = _stage_e_quant_class(case.model)
@@ -1238,7 +1321,8 @@ def _stage_e_stack_pin(case: Case, stack_id: str) -> str:
     if stack_id == StackReleasePin.IDEAL_TARGET.value:
         return stack_id
     revision = case.runtime.stack_version
-    if stack_id == STACK_HOOKS.get().default_stack_id and revision in {"", "shipping"}:
+    default_stack = DEFAULT_STACK_ID.replace("-", "_")
+    if revision in {"", "shipping"} and stack_id.replace("-", "_") == default_stack:
         revision = StackReleasePin.ASCEND_V0340RC1.value
     cann = resolve_runtime_env_semantics(case.runtime, case.machine.arch_family).cann_version.raw_version
     return f"{revision or stack_id}+{cann}"
@@ -1453,8 +1537,47 @@ _DIFFUSION_FEATURE_KEYS = frozenset({
 })
 
 
+def _requested_options_overlay(opts: SpineRequestedOptions) -> dict[str, StackValue]:
+    """Extract explicitly declared feature-resolution options from typed ``SpineRequestedOptions``."""
+    overlay: dict[str, StackValue] = {}
+    if opts.optimizations:
+        overlay["optimizations"] = opts.optimizations
+    if opts.exclude_optimizations:
+        overlay["exclude_optimizations"] = opts.exclude_optimizations
+    if opts.sp.present:
+        overlay["sp"] = opts.sp.value
+    if opts.enable_prefix_caching.present:
+        overlay["enable_prefix_caching"] = opts.enable_prefix_caching.value
+    if opts.enable_mlapo.present:
+        overlay["enable_mlapo"] = opts.enable_mlapo.value
+    if opts.enable_fused_mc2.present:
+        overlay["enable_fused_mc2"] = opts.enable_fused_mc2.value
+    if opts.multistream_overlap_shared_expert.present:
+        overlay["multistream_overlap_shared_expert"] = opts.multistream_overlap_shared_expert.value
+    if opts.enable_super_kernel.present:
+        overlay["enable_super_kernel"] = opts.enable_super_kernel.value
+    if opts.mamba_cache_mode:
+        overlay["mamba_cache_mode"] = opts.mamba_cache_mode
+    if opts.diffusion_options.present:
+        d = opts.diffusion_options.value
+        diff: dict[str, JsonValue] = {}
+        if d.denoise_timesteps.present:
+            diff["infer_steps"] = d.denoise_timesteps.value
+        if d.cfg_branches.present:
+            diff["cfg_branches"] = d.cfg_branches.value
+        if d.sparse_attention_op:
+            diff["sparse_attention_method"] = d.sparse_attention_op
+        if d.block_size.present:
+            diff["sparse_attention_block_size"] = d.block_size.value
+        if d.step_cache_warmup.present:
+            diff["teacache_warmup_steps"] = d.step_cache_warmup.value
+        if diff:
+            overlay["diffusion_options"] = diff
+    return overlay
+
+
 def _feature_request(case: Case, scenario: ScenarioContract, request: StepRequest) -> FeatureRequestOptions:
-    ingress = case.runtime.spine_contract.value.requested_options_dict() if case.runtime.spine_contract.present else {}
+    ingress = _requested_options_overlay(case.runtime.spine_contract.value.requested_options) if case.runtime.spine_contract.present else {}
     req_mech = dict(scenario.stack_options.requested_mechanisms)
     options = {**req_mech, **ingress}
     effective = dict(scenario.stack_options.effective_mechanisms)
@@ -1927,6 +2050,318 @@ def _causal_order_logical(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNo
     return tuple(by_id[k] for k in TopologicalSorter(deps).static_order())
 
 
+def _canonical_stack_revision(stack_id: str, revision: str) -> str:
+    canonical_default = DEFAULT_STACK_ID.replace("-", "_")
+    if stack_id.replace("-", "_") == canonical_default and revision.replace("-", "_") in {
+        "nightly", f"{canonical_default}@nightly",
+    }:
+        return StackReleasePin.ASCEND_NIGHTLY.value
+    return revision
+
+
+def _apply_release_track_isolation_logical(
+    nodes: tuple[LogicalOpNode, ...], *, soc_arch: str, feature_plan: ResolvedFeaturePlan, stack_revision: str,
+) -> tuple[LogicalOpNode, ...]:
+    if not any(n.semantic_kind == "event" for n in nodes):
+        return apply_release_track_isolation_logical(
+            nodes, soc_arch=soc_arch, feature_plan=feature_plan, stack_revision=stack_revision,
+        )
+    # Keep MSO fork event nodes immediately after their norm producer so nightly
+    # stream-0 superkernel entry markers attach to the first non-event op (router)
+    # instead of delaying the shared-expert fork event.
+    detached: dict[str, list[LogicalOpNode]] = {}
+    filtered: list[LogicalOpNode] = []
+    idx = 0
+    count = len(nodes)
+    while idx < count:
+        node = nodes[idx]
+        filtered.append(node)
+        if node.execution.pointwise.hc_role == Slot.of("gate_mix") or node.semantic_kind in _NIGHTLY_MOE_NORM_FAMILIES:
+            anchor_id = node.op_id
+            seen_ids = {anchor_id}
+            nxt = idx + 1
+            while nxt < count and nodes[nxt].semantic_kind == "event":
+                ev = nodes[nxt]
+                deps = (*ev.data_deps, *ev.control_deps)
+                if deps and all(d in seen_ids for d in deps):
+                    detached.setdefault(anchor_id, []).append(ev)
+                    seen_ids.add(ev.op_id)
+                    nxt += 1
+                else:
+                    break
+            idx = nxt
+            continue
+        idx += 1
+    rewritten = apply_release_track_isolation_logical(
+        tuple(filtered), soc_arch=soc_arch, feature_plan=feature_plan, stack_revision=stack_revision,
+    )
+    if not detached:
+        return rewritten
+    restored: list[LogicalOpNode] = []
+    for node in rewritten:
+        restored.append(node)
+        if (events := detached.get(node.op_id)) is not None:
+            restored.extend(events)
+    return tuple(restored)
+
+
+_CLEAN_SHEET_LOCAL_TP_SUFFIXES: Mapping[str, str] = MappingProxyType({
+    "qkv_a_proj": "mla.q_a", "qkv_a": "mla.q_a", "q_a": "mla.q_a", "kv_a": "mla.kv_a",
+    "q_b": "mla.q_b", "kv_b": "mla.kv_b", "o_proj": "mla.o",
+})
+_CLEAN_SHEET_FFN_ACTIVATIONS: frozenset[str] = frozenset({"situ", "swiglu", "geglu", "gelu", "silu"})
+_CLEAN_SHEET_GATED_ACTIVATIONS: frozenset[str] = frozenset({"situ", "swiglu", "geglu"})
+
+
+def _clean_sheet_local_tp_role(
+    node: LogicalOpNode,
+) -> tuple[str, Literal["gate_up", "down"] | None, Literal["dense_mlp", "shared_expert"] | None]:
+    lr = node.execution.lowering.linear_role.value.value if node.execution.lowering.linear_role.present else ""
+    sfx = node.op_id.rsplit(".", 1)[-1]
+    if lr == "dense_mlp.gate_up" or (not lr and sfx == "gate_up"):
+        return "dense_mlp.gate_up", "gate_up", "dense_mlp"
+    if lr == "dense_mlp.down" or (not lr and sfx == "down"):
+        return "dense_mlp.down", "down", "dense_mlp"
+    if lr == "shared_expert.gate_up":
+        return "shared_expert.gate_up", "gate_up", "shared_expert"
+    if lr == "shared_expert.down":
+        return "shared_expert.down", "down", "shared_expert"
+    if lr:
+        return lr, None, None
+    mapped_role = _CLEAN_SHEET_LOCAL_TP_SUFFIXES.get(sfx)
+    return (mapped_role if mapped_role is not None else ""), None, None
+
+
+def _prepare_local_tp_rank_nodes(
+    nodes: tuple[LogicalOpNode, ...], *, case: Case, policy: PerLinearShardingPolicy | None,
+) -> tuple[tuple[LogicalOpNode, ...], bool]:
+    qspec = case.model.quant.value if case.model.quant.present else None
+    is_fp8_block = bool(qspec is not None and qspec.weight_format == "fp8_e4m3" and qspec.weight_block)
+    fp8_wt = DTypeCode.FP8_E4M3
+    fp8_fmt = op_enums.parse_numeric_format(fp8_wt.value)
+    fp8_method: Literal["fp8"] = "fp8"
+    out: list[LogicalOpNode] = []
+    matched_any = False
+    matched_gate_up_ids: set[str] = set()
+    for node in nodes:
+        if node.semantic_kind == "gemm" and not node.sharding.local_tp_applied.value_or(False):
+            cat, ffn_role, ffn_cat = _clean_sheet_local_tp_role(node)
+            cand = node
+            if cat and (not cand.execution.matrix.present or not cand.execution.matrix.value.quant_category.present):
+                mat = cand.execution.matrix.value_or(MatrixExecutionDeclaration())
+                cand = replace(cand, execution=replace(cand.execution, matrix=Slot.of(replace(mat, quant_category=Slot.of(ResourceKey(cat))))))
+            if ffn_role is not None and ffn_cat is not None and not cand.execution.moe.ffn_role.present:
+                cand = replace(
+                    cand,
+                    execution=replace(cand.execution, moe=replace(cand.execution.moe, ffn_role=Slot.of(ffn_role), ffn_category=Slot.of(ffn_cat))),
+                )
+            role = _role_logical(cand)
+            if role and _effective_factor_logical(cand, role, case.runtime, case.model, policy)[0] > 1:
+                matched_any = True
+                if cand.execution.moe.ffn_role.text_or("") == "gate_up":
+                    matched_gate_up_ids.add(cand.op_id)
+                cand = replace(cand, ports=replace(cand.ports, tensor_inputs=(), tensor_outputs=()))
+                if (
+                    is_fp8_block and qspec is not None and cand.logical_inputs
+                    and cand.quant.weight_dtype.value_or(DTypeCode.BF16) == DTypeCode.BF16
+                ):
+                    inp = cand.logical_inputs[0]
+                    q_id = f"{cand.op_id}_quant"
+                    rows, k_dim = inp.shape[0], inp.shape[-1]
+                    block_k = qspec.weight_block[1] if qspec.weight_block else 128
+                    sc_cols = (k_dim + block_k - 1) // block_k
+                    sc_spec = TensorSpec("activation_scales", (rows, sc_cols), DTypeCode.FP32, rows * sc_cols * 4)
+                    out_dt = cand.logical_outputs[0].dtype if cand.logical_outputs else DTypeCode.BF16
+                    out.append(LogicalOpNode(
+                        q_id, "quantize", cand.layer_idx, cand.role,
+                        (inp,), (TensorSpec("payload", inp.shape, fp8_wt, rows * k_dim), sc_spec),
+                        cand.data_deps, cand.control_deps, "quantize",
+                        input_producers=cand.input_producers,
+                        ports=OpPortContract(input_bindings=cand.ports.input_bindings),
+                        quant=OpQuantContract(
+                            input_format=Slot.of(op_enums.parse_numeric_format(inp.dtype.value)),
+                            output_format=Slot.of(fp8_fmt),
+                            activation_scale_format=Slot.of(DTypeCode.FP32),
+                            activation_group_size=Slot.of(block_k),
+                            activation_scale_shape=Slot.of((rows, sc_cols)),
+                            activation_scale_bytes=Slot.of(float(rows * sc_cols * 4)),
+                        ),
+                        stage=cand.stage, requests=cand.requests, stream=cand.stream, capture=cand.capture,
+                    ))
+                    raw_abi = cand.logical_attrs.abi.value if cand.logical_attrs.abi.present else None
+                    abi = raw_abi if isinstance(raw_abi, SourceLogicalAbi) else SourceLogicalAbi()
+                    cand = replace(
+                        cand,
+                        logical_inputs=(TensorSpec("payload", inp.shape, fp8_wt, rows * k_dim), sc_spec),
+                        data_deps=(q_id,),
+                        input_producers=((0, q_id, "payload"), (1, q_id, "activation_scales")),
+                        logical_attrs=replace(
+                            cand.logical_attrs,
+                            weight_dtype=Slot.of(fp8_wt),
+                            abi=Slot.of(replace(abi, output_format=Slot.of(out_dt.value), activation_group_size=Slot.of(block_k), linear_method=Slot.of(fp8_method))),
+                        ),
+                        ports=replace(cand.ports, input_bindings=Slot.of((
+                            PortBindingRecord(NodeId(q_id), PortName("payload")),
+                            PortBindingRecord(NodeId(q_id), PortName("activation_scales")),
+                        ))),
+                        quant=replace(
+                            cand.quant,
+                            weight_dtype=Slot.of(fp8_wt),
+                            weight_format=Slot.of(fp8_fmt),
+                            compute_dtype=Slot.of(fp8_wt),
+                            compute_format=Slot.of(fp8_fmt),
+                            input_dtype=EMPTY_SLOT, output_dtype=EMPTY_SLOT,
+                            input_format=Slot.of(fp8_fmt),
+                            activation_format=Slot.of(fp8_wt),
+                            output_format=Slot.of(op_enums.parse_numeric_format(out_dt.value)),
+                            weight_layout=Slot.of("NZ"),
+                            linear_method=Slot.of(fp8_method),
+                            weight_block=Slot.of(qspec.weight_block),
+                            scale_format=Slot.of(DTypeCode.FP32),
+                            activation_scale_format=Slot.of(DTypeCode.FP32),
+                            weight_scale_format=Slot.of(DTypeCode.FP32),
+                            activation_group_size=Slot.of(block_k),
+                            activation_scale_shape=Slot.of((rows, sc_cols)),
+                            activation_scale_bytes=Slot.of(float(rows * sc_cols * 4)),
+                        ),
+                    )
+                node = cand
+        elif (
+            node.semantic_kind == "cast" and len(node.data_deps) == 1
+            and node.data_deps[0] in matched_gate_up_ids
+        ):
+            matched_gate_up_ids.add(node.op_id)
+        elif (
+            node.semantic_kind in _CLEAN_SHEET_FFN_ACTIVATIONS
+            and not node.execution.moe.ffn_role.present
+            and node.data_deps and all(dep in matched_gate_up_ids for dep in node.data_deps)
+        ):
+            node = replace(
+                node,
+                execution=replace(node.execution, moe=replace(node.execution.moe, ffn_role=Slot.of("activation"))),
+                ports=replace(node.ports, tensor_inputs=(), tensor_outputs=()),
+            )
+        out.append(node)
+    return tuple(out), matched_any
+
+
+def _scale_rewritten_local_tp_capture(node: LogicalOpNode) -> LogicalOpNode:
+    width = node.sharding.local_tp_width.value_or(1)
+    if width <= 1:
+        return node
+    if node.ports.tensor_inputs or node.ports.tensor_outputs:
+        node = replace(node, ports=replace(node.ports, tensor_inputs=(), tensor_outputs=()))
+    if not node.capture.present:
+        return node
+    cap = node.capture.value
+    active = cap.graph_active_query_rows.value_or(0)
+    physical = cap.graph_physical_query_rows.value_or(0)
+    if active <= 0 or physical <= 0:
+        return node
+    in_rows = node.logical_inputs[0].shape[0] if node.logical_inputs and node.logical_inputs[0].shape else 0
+    out_rows = node.logical_outputs[0].shape[0] if node.logical_outputs and node.logical_outputs[0].shape else 0
+    is_exit_comm = (
+        node.semantic_kind in {"reduce_scatter", "allreduce"}
+        or (node.semantic_kind == "alltoall" and in_rows > out_rows > 0)
+    )
+    if is_exit_comm:
+        return node
+    scaled_active, scaled_physical = Slot.of(active * width), Slot.of(physical * width)
+    scaled_cap = replace(cap, graph_active_query_rows=scaled_active, graph_physical_query_rows=scaled_physical)
+    attrs = node.logical_attrs
+    if (
+        attrs.abi.present
+        and isinstance(raw_abi := attrs.abi.value, SourceLogicalAbi)
+        and (raw_abi.graph_active_query_rows.present or raw_abi.graph_physical_query_rows.present)
+    ):
+        attrs = replace(
+            attrs,
+            abi=Slot.of(replace(
+                raw_abi,
+                graph_active_query_rows=scaled_active if raw_abi.graph_active_query_rows.present else EMPTY_SLOT,
+                graph_physical_query_rows=scaled_physical if raw_abi.graph_physical_query_rows.present else EMPTY_SLOT,
+            )),
+        )
+    return replace(node, capture=Slot.of(scaled_cap), logical_attrs=attrs)
+
+
+def _sync_local_tp_ssa_nodes(
+    nodes: tuple[LogicalOpNode, ...], orig_nodes: tuple[LogicalOpNode, ...],
+) -> tuple[LogicalOpNode, ...]:
+    orig_by_id = {node.op_id: node for node in orig_nodes}
+    by_id = {node.op_id: node for node in nodes}
+    synced: list[LogicalOpNode] = []
+    for node in nodes:
+        rewritten_node = orig_by_id.get(node.op_id) != node
+        if rewritten_node:
+            node = _scale_rewritten_local_tp_capture(node)
+        sb = (
+            tuple(replace(entry, consumer_op_id=node.op_id) for entry in node.source_bindings)
+            if any(entry.consumer_op_id != node.op_id for entry in node.source_bindings)
+            else node.source_bindings
+        )
+        if node.input_producers:
+            l_in = list(node.logical_inputs)
+            in_prods = list(node.input_producers)
+            changed = False
+            sync_shape = rewritten_node and node.semantic_kind in _CLEAN_SHEET_GATED_ACTIVATIONS
+            for pos, (idx, src, port) in enumerate(node.input_producers):
+                prod = by_id.get(src)
+                if prod is None:
+                    continue
+                match = next((o for o in prod.logical_outputs if o.name == port), prod.logical_outputs[0] if prod.logical_outputs else None)
+                if match is None:
+                    continue
+                if match.name != port:
+                    in_prods[pos] = (idx, src, match.name)
+                    changed = True
+                while len(l_in) <= idx:
+                    l_in.append(match)
+                    changed = True
+                if (
+                    l_in[idx].name != match.name or l_in[idx].dtype != match.dtype
+                    or (sync_shape and l_in[idx].shape != match.shape)
+                ):
+                    l_in[idx] = replace(
+                        l_in[idx],
+                        name=match.name,
+                        dtype=match.dtype,
+                        shape=match.shape if sync_shape else l_in[idx].shape,
+                        logical_bytes=match.logical_bytes if sync_shape else l_in[idx].logical_bytes,
+                    )
+                    changed = True
+            if changed or sb is not node.source_bindings:
+                node = replace(node, logical_inputs=tuple(l_in), input_producers=tuple(in_prods), source_bindings=sb)
+        elif sb is not node.source_bindings:
+            node = replace(node, source_bindings=sb)
+        synced.append(node)
+    return tuple(synced)
+
+
+def _apply_local_tp_cohort_logical(
+    nodes_by_rank: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...], *, case: Case,
+) -> tuple[tuple[int, tuple[LogicalOpNode, ...]], ...]:
+    policy = local_projection_policy(case.runtime)
+    has_non_vocab = any(
+        role not in {"logits", "draft_logits"} and width > 1
+        for role, width in case.runtime.parallel.linear_sharding.placements
+    )
+    if policy is None and not has_non_vocab:
+        return nodes_by_rank
+    prepared: dict[int, tuple[LogicalOpNode, ...]] = {}
+    matched_any = False
+    for replica, ns in nodes_by_rank:
+        prep_ns, matched = _prepare_local_tp_rank_nodes(ns, case=case, policy=policy)
+        prepared[replica] = prep_ns
+        matched_any = matched_any or matched
+    if not matched_any:
+        return nodes_by_rank
+    rewritten = lower_local_projection_tp_cohort_logical(
+        prepared, model=case.model, runtime=case.runtime, machine=case.machine, policy=policy,
+    )
+    return tuple((replica, _sync_local_tp_ssa_nodes(rewritten[replica], ns)) for replica, ns in nodes_by_rank)
+
+
 def _lower_rank_nodes_logical(
     nodes: tuple[LogicalOpNode, ...], *, case: Case, hw: ResolvedHardwareEnv,
     environment: ResolvedStepEnvironment, resource_fusion: bool,
@@ -1936,7 +2371,7 @@ def _lower_rank_nodes_logical(
     if any(n.source_boundary == "call" for n in work):
         work = expand_source_calls_logical(work)
     work = bind_iteration_cache_pool_logical(work, case.model, environment.cache_state_abis, arch=hw.soc_arch, flat_slab=hw.soc_arch == "A5" and environment.feature_plan.essence.kv_cache.kv_pool_storage == "flat_slab")
-    return apply_release_track_isolation_logical(work, soc_arch=hw.soc_arch, feature_plan=environment.feature_plan, stack_revision=stack_revision_text(environment.stack_state.stack_revision, case.runtime.stack_version))
+    return _apply_release_track_isolation_logical(work, soc_arch=hw.soc_arch, feature_plan=environment.feature_plan, stack_revision=stack_revision_text(environment.stack_state.stack_revision, case.runtime.stack_version))
 
 
 def _sparse_span_digest(ranks: Iterable[tuple[int, Sequence[LogicalOpNode]]]) -> str:
@@ -1970,7 +2405,8 @@ def _project_capture_regions_core(
     for rank, kernels in kernels_by_rank:
         bound: list[PhysicalKernelOp] = []
         for k in kernels:
-            key = (k.occurrence_key[0], companion_parent_id(k))
+            direct_key = (k.occurrence_key[0], k.occurrence_key[-1])
+            key = direct_key if direct_key in capture or direct_key in source_ops else (k.occurrence_key[0], _capture_parent_id(k))
             src_op, binding = source_ops.get(key), capture.get(key)
             if _is_eager_capture_boundary(k, src_op, mm_inputs=mm_inputs, eager_final_norm=eager_final_norm, engram_host_eager=engram_host_eager):
                 if k.capture_mode != "eager":
@@ -2006,28 +2442,27 @@ def _bind_gate_linear_output(case: Case) -> Case:
 
 
 def _bind_default_speculative_companion(case: Case) -> Case:
-    """Upgrade an unpinned DSpark catalog placeholder to the stack's registered default companion."""
-    if not case.model.auxiliary.present or not case.model.auxiliary.value.dspark.present or case.model.auxiliary.value.dspark.value.checkpoint_repo:
-        return case
-    spec_in = case.runtime.speculative_input
-    raw_method, raw_mode = spec_in.spec_method.strip().lower(), spec_in.draft_mode.strip().lower()
-    if raw_method != "dspark" and raw_mode not in {"dspark", "verify", "draft_verify"} and not case.runtime.dspark.present:
-        return case
-    stack_id = case.runtime.stack_context.stack_id or STACK_HOOKS.get().default_stack_id
-    attach = STACK_HOOKS.get().runtime_policy(stack_id).speculation.attach_companion
-    if not attach.present:
-        return case
-    upgraded = attach.value(case.model, "dspark", hw_family=case.machine.arch_family, tp=case.runtime.parallel.tp,
-                            proposals=max(1, resolve_speculative_proposals(case.runtime, phase="decode")))
-    return replace(case, model=upgraded) if upgraded is not case.model else case
+    """Return case unchanged; clean-sheet ``sim/resolve`` owns companion binding."""
+    return case
 
 
 def _bind_case_execution_policy(case: Case, policy: EngineFeatureEssenceIR) -> Case:
     return replace(case, runtime=replace(_bind_microbatch_schedule(case, policy.microbatch).runtime, engine_feature_essence=Slot.of(policy)))
 
 
+def _bind_prefill_cache_store(case: Case, abi: CacheDtypeBinding) -> Case:
+    """Bind a split producer's local KV store independently of its wire format."""
+    if not abi.prefill_kv_handoff_dtype.present:
+        return case
+    dtype_val = abi.main_kv_dtype.value
+    updated_policy = case.model.cache_policy.with_region(
+        CacheRegionFormatSpec(region_key="gqa_kv:prefill", dtype=dtype_val),
+    )
+    return replace(case, model=replace(case.model, cache_policy=updated_policy))
+
+
 def _bind_cache_runtime(case: Case, cache: CacheDtypeBinding) -> Case:
-    case = bind_prefill_cache_store(case, cache)
+    case = _bind_prefill_cache_store(case, cache)
     needs_blk = cache.kv_pool_num_blocks.present and cache.kv_block_size_tokens != case.runtime.kv_block_size
     return replace(case, runtime=replace(case.runtime, kv_block_size=cache.kv_block_size_tokens)) if needs_blk else case
 
@@ -2068,23 +2503,16 @@ def _checkpoint_buffers(case: Case, quant_plan: RuntimeQuantPlan) -> tuple[Persi
 _P = ParamSpec("_P")
 _Task = TypeVar("_Task")
 _R = TypeVar("_R")
+_CompareArg = TypeVar("_CompareArg")
 
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.compose import (
-        FeatureTrackComposeOptions,
-        _CaseRecord,
-        _HardwareInput,
-        _ModelInput,
-        _StackInput,
-    )
     from mindie_agent.sim.feature_mechanisms import _WireValue
     from mindie_agent.sim.prediction.disaggregated.serving import (
         PdReplayOptions,
         _PdPredictionResult,
     )
-    from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
-    from mindie_agent.sim.prediction.operator_analysis import LogicalModelGraphSet
+    from mindie_agent.sim.prediction.execution.leaf_replay import LeafReplayPrograms
 
 
 def _project_feature_track_report(report: FeatureTrackReportSpec) -> Mapping[str, _WireValue]:
@@ -2097,59 +2525,101 @@ def _project_feature_track_report(report: FeatureTrackReportSpec) -> Mapping[str
     }
 
 
-def _pinned_track_options(ship_case: Case, ship_raw: _CaseRecord, compose_options: FeatureTrackComposeOptions) -> FeatureTrackComposeOptions:
-    """Reuse shipping precision and cache options across comparison tracks."""
-    pinned = compose_options.copy()
-    receipt = ship_case.runtime.spine_contract.value if ship_case.runtime.spine_contract.present else None
-    if "quant" not in pinned:
-        quant = _wire_record(ship_raw["model"]).get("quant")
-        if receipt is not None and receipt.checkpoint_origin == "verified_checkpoint_descriptor" and receipt.checkpoint_id:
-            pinned["quant"] = "auto"
-        elif isinstance(quant, Mapping):
-            pinned["quant"] = normalize_json_object(quant)
-        else:
-            pinned["quant"] = "bf16"
-    if receipt is not None:
-        if "kv_cache_dtype" not in pinned and receipt.requested_options.kv_cache_dtype:
-            pinned["kv_cache_dtype"] = receipt.requested_options.kv_cache_dtype
-        if "indexer_kv_dtype" not in pinned and receipt.requested_options.indexer_kv_dtype:
-            pinned["indexer_kv_dtype"] = receipt.requested_options.indexer_kv_dtype
-    return pinned
-
-
 def _is_rank_groups(value: FrozenJsonValue) -> TypeGuard[tuple[tuple[int, ...], ...]]:
     return isinstance(value, tuple) and all(isinstance(g, tuple) and all(isinstance(r, int) for r in g) for g in value)
 
 
-def project_origin_step(
-    case: Case, request: StepRequest, environment: ResolvedStepEnvironment | None,
-    plan: PhysicalKernelPlan, receipt: EvaluatedOriginReceipt, /, *,
-    primitive_table: PrimitiveTable | None,
-    logical_nodes: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...] = (),
-    scenario_digest: str | None = None, tier: Tier = "mainline", rewrite_digest: str = "",
-    pipelines: tuple[FusedPipelineDescriptor, ...] = (),
-) -> OriginStepEvaluation:
-    """[Cohesive-Pipeline] Project evaluated occurrences onto the sealed plan structure."""
-    _validate_receipt_plan(receipt, plan, request.scope)
-    plan_sha = plan.physical_plan_sha256
+class OriginTransportProjection:
+    """Immutable transport reshard/receipt projection bound to a sealed physical plan."""
+
+    __slots__ = ("_plan_sha256", "_reshard_by_caller", "_obs_by_caller")
+
+    def __init__(
+        self,
+        plan_sha256: str,
+        reshard_by_caller: Mapping[tuple[int, str], ReshardAction],
+        obs_by_caller: Mapping[tuple[int, str], FrozenJsonMapping],
+    ) -> None:
+        self._plan_sha256 = plan_sha256
+        self._reshard_by_caller = reshard_by_caller
+        self._obs_by_caller = obs_by_caller
+
+    @property
+    def plan_sha256(self) -> str:
+        return self._plan_sha256
+
+    @property
+    def reshard_by_caller(self) -> Mapping[tuple[int, str], ReshardAction]:
+        return self._reshard_by_caller
+
+    @property
+    def obs_by_caller(self) -> Mapping[tuple[int, str], FrozenJsonMapping]:
+        return self._obs_by_caller
+
+
+_TransportRawValue: TypeAlias = (
+    "_TransportValue | FrozenJsonValue | Mapping[str, _TransportValue | FrozenJsonValue]"
+)
+
+
+def _freeze_transport_value(
+    raw_val: _TransportRawValue, memo: dict[int, tuple[_TransportRawValue, FrozenJsonValue]],
+) -> FrozenJsonValue:
+    match raw_val:
+        case str() | int() | float() | bool() | FrozenJsonMapping():
+            return raw_val
+        case None | JsonNull.NULL:
+            return JsonNull.NULL
+        case Mapping():
+            vid = id(raw_val)
+            if (cached := memo.get(vid)) is not None and cached[0] is raw_val:
+                return cached[1]
+            frozen_dict: dict[str, FrozenJsonValue] = {}
+            for k, item in raw_val.items():
+                key_str = k if isinstance(k, str) else str(k)
+                frozen_dict[key_str] = (
+                    item if isinstance(item, (str, int, float, bool)) else _freeze_transport_value(item, memo)
+                )
+            frozen_val: FrozenJsonValue = FrozenJsonMapping(frozen_dict)
+            memo[vid] = (raw_val, frozen_val)
+            return frozen_val
+        case _:
+            vid = id(raw_val)
+            if (cached := memo.get(vid)) is not None and cached[0] is raw_val:
+                return cached[1]
+            frozen_seq: FrozenJsonValue = tuple(
+                item if isinstance(item, (str, int, float, bool)) else _freeze_transport_value(item, memo)
+                for item in raw_val
+            )
+            memo[vid] = (raw_val, frozen_seq)
+            return frozen_seq
+
+
+def project_origin_transport(
+    case: Case,
+    plan: PhysicalKernelPlan,
+    logical_nodes: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...],
+    *,
+    plan_sha256: str = "",
+) -> OriginTransportProjection:
+    """Project directed transport reshard actions and receipts once per sealed plan."""
+    from mindie_agent.sim.prediction.collectives.directed_obligations import (
+        DirectedTransportProjection,
+    )
     from mindie_agent.sim.prediction.collectives.protocol import (
         EVALUATED_TRANSPORT_RECEIPT_SCHEMA,
         _build_receipt_invocation_id,
     )
     from mindie_agent.sim.prediction.collectives.topology import Topology
-    from mindie_agent.sim.prediction.frontend.ports import (
-        _COLLECTIVE_FAMILIES,
-        DirectedTransportProjection,
+    from mindie_agent.sim.prediction.sharding.ports_projection import (
+        COLLECTIVE_FAMILIES as _COLLECTIVE_FAMILIES,
     )
 
-    arch_family = resolve_arch_family_tag(case)
-    if rewrite_digest and plan.rewrite_plan_digest != rewrite_digest:
-        raise ModelingError("origin_evaluation_rewrite_mismatch")
-    logical_by_caller = {(rep, node.op_id): node for rep, nodes in logical_nodes for node in nodes}
-    kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
-    occurrences = {key: OpOccurrence.from_rank_key(key) for key in kernels}
-    local_occurrences = {(r, rank, oid): occ for (r, _, rank, oid), occ in occurrences.items()}
-    caller_occurrences = {(r, oid): occ for (r, _, _, oid), occ in occurrences.items()}
+    caller_occurrences = {
+        (op.occurrence_key[0], op.occurrence_key[3])
+        for _, ops in plan.kernels_by_rank
+        for op in ops
+    }
     reshard_by_caller: dict[tuple[int, str], ReshardAction] = {}
     obs_by_caller: dict[tuple[int, str], FrozenJsonMapping] = {}
     parallel = case.runtime.parallel
@@ -2157,13 +2627,13 @@ def project_origin_step(
     dies = case.machine.dies
     topo: Topology | None = None
     ep_projections: dict[tuple[Hashable, ...], DirectedTransportProjection] = {}
-    interned_transport: JsonIntern = {}
-    frozen_transport: JsonIdentityMemo = {}
+    ep_canonical: dict[tuple[int, tuple[tuple[int, ...], ...]], int] = {}
+    raw_transport_memo: dict[int, tuple[_TransportRawValue, FrozenJsonValue]] = {}
 
     def freeze_receipt(raw: Mapping[str, _TransportValue | FrozenJsonValue]) -> FrozenJsonMapping:
-        value = freeze_json_dedup(project_json(raw), intern=interned_transport, id_memo=frozen_transport)
-        assert isinstance(value, FrozenJsonMapping)
-        return value
+        result = _freeze_transport_value(raw, raw_transport_memo)
+        assert isinstance(result, FrozenJsonMapping)
+        return result
 
     def project_action(node: LogicalOpNode, source_rank: int) -> ReshardAction | None:
         return engine_project_rank_reshard_actions((node,), parallel=parallel, source_rank=source_rank).get(node.op_id)
@@ -2211,23 +2681,75 @@ def project_origin_step(
             topo = Topology(case.machine, parallel)
         for node in missing:
             caller = rep_int, node.op_id
-            (action, obs), tid = transport_memo.resolve(node, rep_int)
             if caller not in caller_occurrences:
                 continue
+            coord = rep_int
+            if (
+                not node.execution.moe.megamoe_geometry.present
+                and not node.sharding.group_ranks
+                and node.sharding.group_axis.present
+                and node.sharding.group_axis.value.value == "ep"
+            ):
+                src_stage = node.sharding.source_stage.value_or(node.stage)
+                ep_groups = topo.groups("ep", rep_int, src_stage)
+                if ep_groups:
+                    coord = ep_canonical.setdefault((src_stage, ep_groups), rep_int)
+            (action, obs), tid = transport_memo.resolve(node, coord)
             if action is not None and caller not in reshard_by_caller:
                 reshard_by_caller[caller] = action if tid == node.op_id else replace(action, op_id=node.op_id)
             if obs is not None:
-                if tid != node.op_id:
+                if tid != node.op_id or coord != rep_int:
                     stage, axis = obs["stage"], obs["group_axis"]
                     collective, coset, groups = obs["collective"], obs["coset_id"], obs["groups"]
-                    assert isinstance(stage, int) and isinstance(axis, str)
+                    comm_id = obs["communicator_id"] if tid == node.op_id else node.op_id
+                    assert isinstance(stage, int) and isinstance(axis, str) and isinstance(comm_id, str)
                     assert isinstance(collective, str) and isinstance(coset, str) and _is_rank_groups(groups)
                     invocation_id = _build_receipt_invocation_id(
                         op_id=node.op_id, replica=rep_int, stage=stage, group_axis=axis,
-                        collective=collective, communicator_id=node.op_id, coset_id=coset, groups=groups,
+                        collective=collective, communicator_id=comm_id, coset_id=coset, groups=groups,
                     )
-                    obs = FrozenJsonMapping({**obs, "op_id": node.op_id, "communicator_id": node.op_id, "invocation_id": invocation_id})
+                    obs = FrozenJsonMapping({
+                        **obs,
+                        "op_id": node.op_id,
+                        "replica": rep_int,
+                        "communicator_id": comm_id,
+                        "invocation_id": invocation_id,
+                    })
                 obs_by_caller[caller] = obs
+    return OriginTransportProjection(
+        plan_sha256=plan_sha256 or plan.physical_plan_sha256,
+        reshard_by_caller=MappingProxyType(reshard_by_caller),
+        obs_by_caller=MappingProxyType(obs_by_caller),
+    )
+
+
+def project_origin_step(
+    case: Case, request: StepRequest, environment: ResolvedStepEnvironment | None,
+    plan: PhysicalKernelPlan, receipt: EvaluatedOriginReceipt, /, *,
+    primitive_table: PrimitiveTable | None,
+    logical_nodes: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...] = (),
+    scenario_digest: str | None = None, tier: Tier = "mainline", rewrite_digest: str = "",
+    pipelines: tuple[FusedPipelineDescriptor, ...] = (),
+    transport_projection: Slot[OriginTransportProjection] = EMPTY_SLOT,
+) -> OriginStepEvaluation:
+    """[Cohesive-Pipeline] Project evaluated occurrences onto the sealed plan structure."""
+    _validate_receipt_plan(receipt, plan, request.scope)
+    plan_sha = receipt.physical_plan_sha256
+    arch_family = resolve_arch_family_tag(case)
+    if rewrite_digest and plan.rewrite_plan_digest != rewrite_digest:
+        raise ModelingError("origin_evaluation_rewrite_mismatch")
+    logical_by_caller = {(rep, node.op_id): node for rep, nodes in logical_nodes for node in nodes}
+    kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
+    occurrences = {key: OpOccurrence.from_rank_key(key) for key in kernels}
+    local_occurrences = {(r, rank, oid): occ for (r, _, rank, oid), occ in occurrences.items()}
+    caller_occurrences = {(r, oid): occ for (r, _, _, oid), occ in occurrences.items()}
+    projected_transport = (
+        transport_projection.value
+        if transport_projection.present and transport_projection.value.plan_sha256 == plan_sha
+        else project_origin_transport(case, plan, logical_nodes, plan_sha256=plan_sha)
+    )
+    reshard_by_caller = projected_transport.reshard_by_caller
+    obs_by_caller = projected_transport.obs_by_caller
     rows = []
     bindings: dict[ResolvedAbiCapability, Slot[KernelBinding]] = {}
     projected_work: dict[tuple[Hashable, ...], tuple[WorkItem, ...]] = {}
@@ -2393,6 +2915,30 @@ class CanonicalOriginSpine(StepEvaluator):
     project_origin_step = staticmethod(project_origin_step)
 
     @staticmethod
+    def register_step_hooks(
+        *,
+        compile_program: _ProgramCompilerHook | None = None,
+        serving_lowerer: _ServingLowerer | None = None,
+    ) -> None:
+        """Register upper-layer logical program compiler and serving iteration lowerer."""
+        if compile_program is not None:
+            _REGISTERED_STEP_HOOKS.compile_program = compile_program
+        if serving_lowerer is not None:
+            _REGISTERED_STEP_HOOKS.serving_lowerer = serving_lowerer
+            if isinstance(serving_lowerer, _IterationLowerer):
+                from mindie_agent.sim.prediction.disaggregated.serving import (
+                    register_serving_lowerer,
+                )
+
+                register_serving_lowerer(serving_lowerer)
+                register_replica_lowerer(serving_lowerer)
+
+    @staticmethod
+    def registered_serving_lowerer() -> _ServingLowerer | None:
+        """Return the registered serving iteration lowerer, if any."""
+        return _REGISTERED_STEP_HOOKS.serving_lowerer
+
+    @staticmethod
     def primitive_table_for_call() -> Slot[PrimitiveTable]:
         table = ACTIVE_PRIMITIVE_TABLE.get()
         return Slot.of(table) if table is not None else EMPTY_SLOT
@@ -2457,7 +3003,7 @@ class CanonicalOriginSpine(StepEvaluator):
         overrides: Mapping[str, Recipe] = MappingProxyType({}),
     ) -> LeafReplayPrograms:
         """Bind standalone replay recipes to the case's physical leaves."""
-        from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+        from mindie_agent.sim.prediction.execution.leaf_replay import LeafReplayPrograms
 
         return LeafReplayPrograms(CanonicalOriginSpine.replay_recipes(declarations, overrides=overrides), case)
 
@@ -2499,82 +3045,16 @@ class CanonicalOriginSpine(StepEvaluator):
 
     @staticmethod
     def compare_feature_tracks(
-        model: _ModelInput, hardware: _HardwareInput = "a3", *,
-        runtime_stack: _StackInput | None = None,
+        model: _CompareArg, hardware: _CompareArg | str = "a3", *,
+        runtime_stack: _CompareArg | None = None,
         phase: str = "decode", tokens: int = 1, context: int = DEFAULT_WATERFALL_CONTEXT,
         sequences: int = DEFAULT_WATERFALL_SEQUENCES, scope: str = "model", ablate_prs: bool = True,
         admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
-        **compose_options: Unpack[FeatureTrackComposeOptions],
+        **compose_options: _CompareArg,
     ) -> dict[str, _WireValue]:
-        """Compare the four feature tracks using their canonical step receipts."""
-        from mindie_agent.sim.compose import compose_case
-        from mindie_agent.sim.prediction.network.peaks import _validate_geometry
-        from mindie_agent.sim.schema.stack import STACK_HOOKS
-
-        _validate_geometry(phase, tokens, context, sequences, scope)
-        request = StepRequest(
-            "prefill" if phase == "prefill" else "decode", tokens=tokens, context=context,
-            sequences=sequences, scope="body" if scope == "body" else "model",
-            admission_mode=admission_mode,
-        )
-
-        def compose(track: str, options: FeatureTrackComposeOptions) -> _CaseRecord:
-            return compose_case(model, hardware=hardware, runtime_stack=runtime_stack, feature_track=track, _stack_phase=phase, admission_mode=admission_mode, **options)
-
-        def evaluate_parsed(parsed: Case) -> EvaluatedOriginReceipt:
-            engine_assert_timing_supported(parsed, entry="analyze_network_efficiency")
-            return CanonicalOriginSpine.analyze_network_efficiency(parsed, request)[1]
-
-        def evaluate(case: _CaseRecord) -> EvaluatedOriginReceipt:
-            return evaluate_parsed(CanonicalOriginSpine.parse_case(case))
-
-        shipping = compose("shipping", compose_options)
-        parsed_shipping = CanonicalOriginSpine.parse_case(shipping)
-        pinned = _pinned_track_options(parsed_shipping, shipping, compose_options)
-        reports: dict[str, Mapping[str, _WireValue]] = {}
-        analyses: dict[str, dict[str, float]] = {}
-        step_ns: dict[str, int] = {}
-        roof_ms = 0.0
-        for track in ("eager", "shipping", "proposed", "target"):
-            parsed = parsed_shipping if track == "shipping" else CanonicalOriginSpine.parse_case(compose(track, pinned))
-            ft_slot = parsed.runtime.stack_context.feature_track_report
-            reports[track] = _project_feature_track_report(ft_slot.value) if ft_slot.present else {}
-            receipt = evaluate_parsed(parsed)
-            s = receipt.summary
-            step_ns[track] = s.step_span_ns
-            analyses[track] = {
-                "operator_sum_ms": sum(k.duration_us / US_PER_MS for k in receipt.kernels),
-                "total_hbm_bytes": float(sum(k.hbm_total_bytes for k in receipt.kernels)),
-                "network_mbu": s.mbu, "network_cube_mfu": s.mfu, "network_vec_mfu": s.vec_mfu,
-                "network_link_util": s.link_util, "network_roofline_efficiency": s.overlap_efficiency,
-            }
-            if track == "target":
-                roof_ms = (max(s.l_star_critical_path_us, s.l_star_resource_cut_us) or s.l_star_step_us) / US_PER_MS
-
-        def measure(*, feature_track: str, optimizations: tuple[str, ...] = (), exclude_optimizations: tuple[str, ...] = ()) -> int:
-            options = pinned.copy()
-            if optimizations:
-                options["optimizations"] = optimizations
-            if exclude_optimizations:
-                options["exclude_optimizations"] = exclude_optimizations
-            return evaluate(compose(feature_track, options)).summary.step_span_ns
-
-        ship_ns, prop_ns, target_ns = step_ns["shipping"], step_ns["proposed"], step_ns["target"]
-        pr_ablations, loo_ablations = _compare_pr_ablations(reports["proposed"], ship_ns, prop_ns, measure=measure) if ablate_prs and reports["proposed"].get("unmerged_pr_mechanisms") else ([], [])
-        roof_ns, tol = _ms_to_ns(roof_ms), _ms_to_ns(MONOTONIC_TOLERANCE_MS)
-        eager_monotonic = step_ns["eager"] + tol >= ship_ns
-        waterfall = _build_waterfall_payload(analyses=analyses, reports=reports, step_ns=step_ns, roof_ns=roof_ns, roof_1p0_ms=roof_ms, pr_ablations=pr_ablations, loo_ablations=loo_ablations)
-        return {
-            "schema": WATERFALL_SCHEMA, "model": _wire_record(shipping["model"])["name"],
-            "hardware_sku": _wire_record(shipping["machine"])["sku"],
-            "runtime_stack": reports["shipping"].get("stack") or STACK_HOOKS.get().default_stack_id,
-            "repository": raw if (raw := reports["shipping"].get("repository")) is not None else "",
-            "geometry": {"phase": phase, "tokens": tokens, "context": context, "sequences": sequences, "scope": scope},
-            "monotonic_verified": eager_monotonic and ship_ns + tol >= prop_ns and prop_ns + tol >= target_ns and target_ns + tol >= roof_ns,
-            "eager_vs_shipping_monotonic": eager_monotonic,
-            "waterfall": plain_json_object(normalize_json_object(waterfall)),
-            "efficiency_reference": {"physical_ideal_ms": round(roof_ms, MS_PRECISION_DIGITS), "basis": "physical_1p0x_critical_path_roofline"},
-        }
+        """Feature-track waterfall comparison moved above the spine into ``sim/resolve`` and ``sim/frontend``."""
+        del model, hardware, runtime_stack, phase, tokens, context, sequences, scope, ablate_prs, admission_mode, compose_options
+        raise ModelingError("compare_feature_tracks_requires_sim_resolve_and_frontend")
 
     @staticmethod
     def solve_sla_sizing(
@@ -2594,6 +3074,10 @@ class CanonicalOriginSpine(StepEvaluator):
     ) -> _PdPredictionResult:
         from mindie_agent.sim.prediction.disaggregated.serving import predict_pd
 
+        if options.get("lower") is None:
+            lowerer = _REGISTERED_STEP_HOOKS.serving_lowerer
+            if isinstance(lowerer, _IterationLowerer):
+                options["lower"] = lowerer
         return predict_pd(case, **options)
 
     def _compile_iteration(
@@ -2819,8 +3303,19 @@ class CanonicalOriginSpine(StepEvaluator):
             runtime_quant_plan=runtime_quant_plan, stack_lowering_plan=stack_lowering_plan,
         )
 
-    def resolve_environment(self, request: StepRequest) -> ResolvedStepEnvironment:
+    def resolve_environment_from_contracts(
+        self, request: StepRequest, scenario: ScenarioContract, quant_plan: RuntimeQuantPlan, lowering: StackLoweringPlan,
+    ) -> ResolvedStepEnvironment:
+        """Resolve hardware/ABI/feature environment directly from pre-resolved typed contracts."""
+        return self._resolve_environment(_normalize_step_request(request), scenario, quant_plan, lowering)
+
+    def resolve_environment(
+        self, request: StepRequest, *, scenario: ScenarioContract | None = None,
+        quant_plan: RuntimeQuantPlan | None = None, lowering: StackLoweringPlan | None = None,
+    ) -> ResolvedStepEnvironment:
         request = _normalize_step_request(request)
+        if scenario is not None and quant_plan is not None and lowering is not None:
+            return self._resolve_environment(request, scenario, quant_plan, lowering)
         return self._resolve_environment(request, *self._ingest_step_contracts(request))
 
     def admit_step_request(self, request: StepRequest, captures: frozenset[str]) -> None:
@@ -2846,17 +3341,8 @@ class CanonicalOriginSpine(StepEvaluator):
     def _ingest_step_contracts(
         self, request: StepRequest, *, serving_iteration: bool = False, boundary: _SourceBoundary | None = None,
     ) -> tuple[ScenarioContract, RuntimeQuantPlan, StackLoweringPlan]:
-        unconstrained_prefill = serving_iteration and not self.case.slo.ttft_ms.present and self.case.runtime.stack_context.deployment_role == "pd_prefill"
-        case = self.case
-        if case.runtime.stack_version and case.runtime.spine_contract.present and case.runtime.spine_contract.value.has_contract_inputs:
-            receipt = case.runtime.spine_contract.value
-            updated = replace(receipt, requested_options=replace(receipt.requested_options, stack_revision=case.runtime.stack_version))
-            case = replace(case, runtime=replace(case.runtime, spine_contract=Slot.of(updated)))
-        with bind_stars_primitive_table(self.primitive_table):
-            contracts = resolve_step_contracts(case, request, deployment_mode_origin="serving_pool" if unconstrained_prefill else "api_argument")
-        is_vis = isinstance(boundary, (FullComponentStepBoundary, LayerSliceBoundary)) and boundary.component == "vision_encoder"
-        _validate_stage_e_model(self.case, request, contracts[0].stack_id, vision_boundary=is_vis)
-        return contracts
+        del serving_iteration, boundary
+        return bridge_case_to_contracts(self.case, request)
 
     def _resolve_environment(
         self, request: StepRequest, scenario: ScenarioContract, quant_plan: RuntimeQuantPlan, lowering: StackLoweringPlan,
@@ -2902,10 +3388,10 @@ class CanonicalOriginSpine(StepEvaluator):
                 Slot.of(StartupMemoryProfile(sp.value.total_hbm_bytes, sp.value.peak_activation_bytes, sp.value.non_torch_bytes))
                 if sp.present else EMPTY_SLOT
             )
-            profile_startup = STACK_HOOKS.get().runtime_policy(scenario.stack_id).profile_kv_pool_startup
             blocks = pool_memory.kv_pool_blocks(
                 cache_abis, pool_regions, quant_plan.prepared_weights,
-                startup_profile=startup_profile, profile_worker_startup=profile_startup,
+                startup_profile=startup_profile,
+                profile_worker_startup=stack_runtime_policy(scenario.stack_id).profile_kv_pool_startup,
             )
             pool_blocks, owners = Slot.of(blocks), {r.producer_key: r for r in pool_regions}
             cache_abis = tuple(a.with_pool_region(owners[a.producer_key], blocks) if a.producer_key in owners else a for a in cache_abis)
@@ -2918,7 +3404,10 @@ class CanonicalOriginSpine(StepEvaluator):
             post_load = replace(post_load, host_offloaded=cache.engram_residency in {"host_uva", "host_pinned"})
         quant = ResolvedCheckpointQuant(weights.model_id, weights.curated_checkpoint_id, weights.layer_bindings, cache, Slot.of(post_load) if post_load is not None else Slot())
         eff_mech = dict(scenario.stack_options.effective_mechanisms)
-        stack_rev = _config_text(_config_field(eff_mech, "stack_revision"), "stack_revision", runtime.stack_version)
+        stack_rev = _canonical_stack_revision(
+            policy.stack_id,
+            _config_text(_config_field(eff_mech, "stack_revision"), "stack_revision", runtime.stack_version),
+        )
         stack_state = project_stack_state(ModelKey(case.model.name), feature_plan, stack_revision=stack_rev)
         sync_raw = _config_field(eff_mech, "qwen4_exp_length_sync")
         sync_plan: Slot[Qwen4ExpLengthSyncPlan] = (
@@ -2928,6 +3417,7 @@ class CanonicalOriginSpine(StepEvaluator):
         return ResolvedStepEnvironment(
             hardware, quant, policy, snapshot, stack_state, Slot.of(scenario.execution_stage), scenario.digest(),
             quant_plan.plan_digest, lowering.plan_digest, feature_plan, fopts.essence, sync_plan, cache_abis,
+            Slot.of(quant_plan),
         )
 
     def build_logical_graph(self, request: StepRequest, environment: ResolvedStepEnvironment) -> LogicalModelGraph:
@@ -2937,13 +3427,28 @@ class CanonicalOriginSpine(StepEvaluator):
     def resolve_invocation(
         self, request: StepRequest, *, environment: ResolvedStepEnvironment | None = None,
         boundary: _SourceBoundary | None = None, iterations: tuple[tuple[int, IterationPlan], ...] = (),
+        program: VerifiedLogicalProgram | None = None,
+        request_views: Mapping[int, tuple[RequestView, ...]] = MappingProxyType({}),
+        scenario: ScenarioContract | None = None, quant_plan: RuntimeQuantPlan | None = None,
+        lowering: StackLoweringPlan | None = None,
     ) -> ResolvedInvocation:
         expected_request = request = _normalize_step_request(request)
-        scenario, quant_plan, lowering = self._ingest_step_contracts(request, serving_iteration=bool(iterations), boundary=boundary)
+        if scenario is None or quant_plan is None or lowering is None:
+            scenario, quant_plan, lowering = self._ingest_step_contracts(request, serving_iteration=bool(iterations), boundary=boundary)
         if environment is None:
             environment = self._resolve_environment(request, scenario, quant_plan, lowering)
         elif (environment.scenario_digest, environment.quant_plan_digest, environment.lowering_plan_digest) != (scenario.digest(), quant_plan.plan_digest, lowering.plan_digest):
             raise ModelingError("step_environment_contract_mismatch")
+        if program is None:
+            compiler = _REGISTERED_STEP_HOOKS.compile_program
+            if compiler is None:
+                raise ModelingError("clean_slate_frontend_program_required")
+            program, compiled_views = compiler(
+                self, request, environment, scenario, quant_plan, lowering,
+                boundary=boundary, iterations=iterations,
+            )
+            if not request_views:
+                request_views = compiled_views
         request = _effective_step_request(self.case, request)
         cache = environment.checkpoint_quant.cache_state_abi
         case = _bind_gate_linear_output(_bind_cache_runtime(self.case, cache))
@@ -2961,53 +3466,10 @@ class CanonicalOriginSpine(StepEvaluator):
         if request.phase == "decode" and runtime.decode_cudagraph_capture_request_sizes:
             verify_width = max((max(v.q_len, 1 + v.draft_proposal_tokens) for v in request.requests if v.phase == "decode" and not v.padding), default=1 + resolve_speculative_proposals(runtime, phase=request.phase))
             base = replace(base, case=replace(base.case, runtime=replace(runtime, graph_capture_keys=tuple(sz * verify_width for sz in runtime.decode_cudagraph_capture_request_sizes))))
-        if iterations:
-            effective, selection = effective_body_declaration(base.case, request.phase, tokens=request.tokens, scope=request.scope)
-            from mindie_agent.sim.prediction.graph import GraphPolicy
-            from mindie_agent.sim.prediction.sharding.local_tp import local_projection_policy
-
-            if len(iterations) == 1 and local_projection_policy(effective.runtime) is None and effective.runtime.parallel.ep == 1:
-                replica_id, iter_plan = int(iterations[0][0]), iterations[0][1]
-                work = Frontend(attention_policy=attention_policy_from_fields(effective.runtime.attention_policy)).lower_iteration_logical(iter_plan, effective.model, effective.runtime, effective.machine, replica=replica_id)
-                bound_nodes = _bind_iteration_nodes_logical(work.nodes, work.plan.requests)
-                if not environment.requested_essence.specified and bound_nodes and (replay_scope := GraphPolicy().select(work.plan.requests, base.case.runtime)[1]) != "none":
-                    se = op_enums.parse_graph_replay_scope(replay_scope)
-                    bound_nodes = (replace(bound_nodes[0], capture=Slot.of(replace(fr.node_capture(bound_nodes[0]), graph_replay_scope=Slot.of(se)))), *bound_nodes[1:])
-                logical_graphs: LogicalTargetGraphSet | LogicalModelGraphSet = LogicalTargetGraphSet({replica_id: bound_nodes}, kernels=effective.runtime.kernels, selection=selection, scope=request.scope)
-                logical_graphs.request_views = {replica_id: work.plan.requests}
-            else:
-                realized = self._prediction.rewrite.apply_logical(replace(base, case=effective, request=LoweringRequest(iterations=iterations)))
-                bound_map = {r: _bind_iteration_nodes_logical(ns, realized.request_views[r]) for r, ns in realized.logical_nodes}
-                logical_graphs = LogicalTargetGraphSet(bound_map, kernels=effective.runtime.kernels, selection=selection, scope=request.scope)
-                logical_graphs.request_views = realized.request_views
-                if not environment.requested_essence.specified:
-                    gp = GraphPolicy()
-                    for replica, rank_nodes in logical_graphs.items():
-                        if rank_nodes and (replay_scope := gp.select(logical_graphs.request_views[replica], base.case.runtime)[1]) != "none":
-                            se = op_enums.parse_graph_replay_scope(replay_scope)
-                            cap = Slot.of(replace(fr.node_capture(rank_nodes[0]), graph_replay_scope=Slot.of(se)))
-                            logical_graphs[replica] = (replace(rank_nodes[0], capture=cap), *rank_nodes[1:])
-        else:
-            logical_graphs = self._prediction.rewrite.build_step_graphs_logical(base)
-        for replica, rank_nodes in logical_graphs.items():
-            logical_graphs[replica] = _prepare_stage2_rank_nodes_logical(rank_nodes, logical_graphs.request_views[replica])
-        policy, resolved_deployment_sha256 = environment.stack_policy, environment.scenario_digest
-        lowering_binding_sha256 = canonical_sha256({
-            "request": request, "request_views": tuple(sorted(logical_graphs.request_views.items())),
-            "iterations": tuple((r, p.to_dict()) for r, p in sorted(iterations)), "case": base.case.to_dict(),
-            "resolved_deployment_sha256": resolved_deployment_sha256, "feature_plan": environment.feature_plan,
-            "selection": logical_graphs.default_selection, "hardware": environment.hardware, "abi_snapshot": environment.abi_snapshot,
-            "stack_policy": (policy.stack_id, policy.phase, policy.role, policy.caller_pins, policy.stack_bindings),
-            "quant_plan_digest": environment.quant_plan_digest, "lowering_plan_digest": environment.lowering_plan_digest,
-            **({"qwen4_exp_length_sync": environment.qwen4_exp_length_sync.value} if environment.qwen4_exp_length_sync.present else {}),
-            "has_requested_essence": environment.requested_essence.specified,
-        })
-        speculative = _speculative(base.case, request, logical_graphs.request_views, environment.feature_plan)
-        expanded_ranks = tuple((r, expand_source_calls_logical(ns) if any(n.source_boundary == "call" for n in ns) else ns) for r, ns in sorted(logical_graphs.items()))
-        logical_ranks = ((r, _logical_expert_nodes_logical(ns)) for r, ns in expanded_ranks) if len(expanded_ranks) > 1 else expanded_ranks
-        ranked_nodes = tuple(project_logical_ranks(logical_ranks, _phase(request), cache, model=base.case.model, speculative_tokens=speculative.num_speculative_tokens, bind_iteration_joins=bool(iterations)))
-        program = self._admit_verified_program(base.case, request, environment, ranked_nodes, request_views=logical_graphs.request_views, boundary=boundary, iterations=iterations, speculative=speculative, lowering_binding_sha256=lowering_binding_sha256)
-        return ResolvedInvocation(program, base, logical_graphs, environment, resolved_deployment_sha256, expected_request)
+        return ResolvedInvocation(
+            program, base, environment, environment.scenario_digest, expected_request,
+            request_views=dict(request_views),
+        )
 
     def _admit_verified_program(
         self, case: Case, effective_request: StepRequest, environment: ResolvedStepEnvironment,
@@ -3117,12 +3579,58 @@ class CanonicalOriginSpine(StepEvaluator):
         """Native Stage-3 SSA entry compiling VerifiedLogicalProgram directly to PhysicalKernelPlan."""
         graph, hw = program.graph, environment.hardware
         case = _bind_gate_linear_output(_bind_cache_runtime(self.case, environment.checkpoint_quant.cache_state_abi))
-        lowered = tuple((r, _lower_rank_nodes_logical(ns, case=case, hw=hw, environment=environment, resource_fusion=resource_fusion)) for r, ns in graph.nodes_by_rank)
-        # TEMP_B3_TO_B4_BRIDGE: locked hub/lowering/kernel_spec.py:345 dispatches "attention" before Wave-B4 "gqa" cutover.
-        l_ranks = tuple((r, tuple(replace(n, semantic_kind="attention") if n.semantic_kind == "gqa" else n for n in ns)) for r, ns in lowered)
-        l_prog = replace(program, graph=replace(graph, nodes_by_rank=l_ranks)) if l_ranks != graph.nodes_by_rank else program
+        source_ranks = _apply_local_tp_cohort_logical(graph.nodes_by_rank, case=case)
+        lowered_by_nodes: dict[tuple[LogicalOpNode, ...], tuple[LogicalOpNode, ...]] = {}
+        lowered_ranks: list[tuple[int, tuple[LogicalOpNode, ...]]] = []
+        for r, ns in source_ranks:
+            if (cached_ns := lowered_by_nodes.get(ns)) is None:
+                cached_ns = _lower_rank_nodes_logical(
+                    ns, case=case, hw=hw, environment=environment, resource_fusion=resource_fusion,
+                )
+                lowered_by_nodes[ns] = cached_ns
+            lowered_ranks.append((r, cached_ns))
+        lowered = tuple(lowered_ranks)
+        admitted_program = (
+            admit_logical_graph(
+                replace(graph, nodes_by_rank=lowered), program.ledger,
+                root_op_ids=tuple(dict.fromkeys((op_id for _, op_id in graph.boundary_roots if any(n.op_id == op_id for _, ns in lowered for n in ns)), True))
+                if not graph.state_effects and not graph.published_outputs else (),
+                materialized_boundary=True,
+            )
+            if lowered != graph.nodes_by_rank else program
+        )
+        rewritten_step: Slot[RewrittenStep] = (
+            Slot.of(RewrittenStep(
+                base=ResolvedBase(
+                    case=case,
+                    request=LoweringRequest(step=Slot.of(request)),
+                    stack=EMPTY_SLOT,
+                    recipe_origins=(),
+                    sources=(),
+                    runtime_quant_plan=environment.runtime_quant_plan,
+                ),
+                request_views=request_views,
+                logical_nodes=graph.nodes_by_rank,
+                executable_nodes=admitted_program.graph.nodes_by_rank,
+            ))
+            if environment.runtime_quant_plan.present else EMPTY_SLOT
+        )
         base_res, resolver, rank_inv = self._resolve_compile_abi_resolver(environment, abi_resolver)
-        plan = compile_logical_program(l_prog, case, hw, environment.stack_policy, environment.abi_snapshot, resolver, request_views=request_views, scope=request.scope, resource_fusion=resource_fusion, feature_plan=Slot.of(environment.feature_plan), rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks, primitive_table=self.primitive_table)
+        plan = compile_logical_program(
+            admitted_program, case, hw, environment.stack_policy, environment.abi_snapshot, resolver,
+            request_views=request_views, scope=request.scope, resource_fusion=resource_fusion,
+            rewritten=rewritten_step, feature_plan=Slot.of(environment.feature_plan),
+            rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks, primitive_table=self.primitive_table,
+        )
+        if admitted_program is not program and plan.execution_envelope.present:
+            env_val = plan.execution_envelope.value
+            graph_sha = logical_boundary_sha256(program.graph_payload_sha256, graph.boundary_roots)
+            rebound_env = replace(
+                env_val,
+                logical_roots=graph.boundary_roots,
+                logical_graph_payload_sha256=program.graph_payload_sha256,
+            ).with_port_bindings(graph_sha, env_val.admitted_occurrences)
+            plan = replace(plan, logical_graph_sha256=graph_sha, execution_envelope=Slot.of(rebound_env))
         src_nodes = {(r, n.op_id): n for r, ns in lowered for n in ns}
         caps = {(r, n.op_id): cap for r, ns in lowered for n in ns if (cap := fr.node_capture(n)).segment.present}
         kbr, segs = _project_capture_regions_core(plan.kernels_by_rank, src_nodes, caps, model=case.model, arch_family=case.machine.arch_family)
@@ -3130,27 +3638,18 @@ class CanonicalOriginSpine(StepEvaluator):
         if "enable_super_kernel" in environment.feature_plan.enabled_feature_ids:
             plan = apply_superkernel_scope_fusion(plan, hw=hw, snapshot=environment.abi_snapshot, feature_plan=environment.feature_plan, abi_resolver=base_res if isinstance(base_res, DefaultAbiCapabilityResolver) else DefaultAbiCapabilityResolver(leaf_registry=self.leaf_registry), leaf_registry=self.leaf_registry, stack_revision=stack_revision_text(environment.stack_state.stack_revision, case.runtime.stack_version))
             kbr = plan.kernels_by_rank
-        return self._seal_compiled_plan(plan, case=case, graph=graph, environment=environment, request_views=request_views, workload_request=request, stage_e_request=request, deployment_sha256=environment.scenario_digest, kernels_by_rank=kbr, capture_segments=segs, declarations=_logical_capture_declarations(lowered, kbr), cuts=(), sparse_span_digest=_sparse_span_digest(lowered))
+        return self._seal_compiled_plan(plan, case=case, graph=admitted_program.graph, environment=environment, request_views=request_views, workload_request=request, stage_e_request=request, deployment_sha256=environment.scenario_digest, kernels_by_rank=kbr, capture_segments=segs, declarations=_logical_capture_declarations(lowered, kbr), cuts=(), sparse_span_digest=_sparse_span_digest(lowered))
 
     @staticmethod
     def is_model_step_invocation(invocation: ResolvedInvocation) -> bool:
-        from mindie_agent.sim.prediction.operator_analysis import LogicalModelGraphSet
-
-        return isinstance(invocation.logical_graphs, LogicalModelGraphSet) and isinstance(invocation.program.ledger.boundary, StepBoundary)
+        return invocation.request.scope == "model" and isinstance(invocation.program.ledger.boundary, StepBoundary)
 
     def recompile_model_graph(self, invocation: ResolvedInvocation, transform: Callable[[int, tuple[LogicalOpNode, ...]], tuple[LogicalOpNode, ...]]) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-        from mindie_agent.sim.prediction.operator_analysis import LogicalModelGraphSet
-
-        raw = invocation.logical_graphs
-        if not isinstance(raw, LogicalModelGraphSet):
+        if not self.is_model_step_invocation(invocation):
             raise ModelingError("model_step_graph_set_required")
         graph = replace(invocation.logical_graph, nodes_by_rank=tuple((r, transform(r, nodes)) for r, nodes in invocation.logical_graph.nodes_by_rank))
-        program = admit_logical_graph(graph, invocation.program.ledger)
-        graphs = LogicalModelGraphSet({r: transform(r, nodes) for r, nodes in raw.items()}, programs=raw.programs, kernels=raw.effective_kernels, selection=raw.default_selection)
-        graphs.request_views = raw.request_views
-        graphs.padded_tokens = raw.padded_tokens
-        graphs.sequence_layout = raw.sequence_layout
-        trial = replace(invocation, logical_graphs=graphs, program=program)
+        program = admit_logical_graph(graph, invocation.program.ledger, materialized_boundary=True)
+        trial = replace(invocation, program=program)
         return graph, self.compile_physical_plan(program, trial)
 
     def compile_physical_plan(self, program: VerifiedLogicalProgram, invocation: ResolvedInvocation, abi_resolver: Slot[PlanAbiResolver] = EMPTY_SLOT, *, rewrite_plan: tuple[RewriteRule, ...] = (), reuse_ranks: bool = True) -> PhysicalKernelPlan:
@@ -3162,11 +3661,11 @@ class CanonicalOriginSpine(StepEvaluator):
             raise ModelingError("logical_program_invocation_mismatch")
         env = invocation.environment
         hw, graph = env.hardware, program.graph
-        case = consume_target_declaration(invocation.base.case, invocation.logical_graphs)
+        case = invocation.base.case
         fusion = self.resource_fusion and env.feature_plan.fusions.resource_fusion
         extra_rules = (*self._prediction.rewrite.rules, *rewrite_plan)
         rewrite_names = (("resource_fusion",) if fusion else ()) + tuple(r.name for r in extra_rules)
-        source_snapshot = tuple((r, expand_source_calls_logical(ns) if any(n.source_boundary == "call" for n in ns) else ns) for r, ns in sorted(invocation.logical_graphs.items()))
+        source_snapshot = tuple((r, expand_source_calls_logical(ns) if any(n.source_boundary == "call" for n in ns) else ns) for r, ns in graph.nodes_by_rank)
         has_pools = any(a.scope == "target" and a.component_role == "mla_latent" and a.pool_region.present for a in env.cache_state_abis)
         stack_rev = stack_revision_text(env.stack_state.stack_revision, case.runtime.stack_version)
         has_p253 = stack_rev in _P253_STACK_REVISIONS and hw.soc_arch in _NIGHTLY_SK_DAV_BY_ARCH
@@ -3187,14 +3686,14 @@ class CanonicalOriginSpine(StepEvaluator):
             if has_pools:
                 final = bind_iteration_cache_pool_logical(final, case.model, env.cache_state_abis, arch=hw.soc_arch, flat_slab=flat_slab)
             if has_p253:
-                final = apply_release_track_isolation_logical(final, soc_arch=hw.soc_arch, feature_plan=env.feature_plan, stack_revision=stack_rev)
+                final = _apply_release_track_isolation_logical(final, soc_arch=hw.soc_arch, feature_plan=env.feature_plan, stack_revision=stack_rev)
             if bucket is not None:
                 bucket.append((nodes, final))
             return final
 
         rewritten = RewritePipeline(()).rewrite_step_graphs_logical(
-            invocation.base, invocation.logical_graphs, resource_fusion=False,
-            request_views=invocation.logical_graphs.request_views, target_graphs=invocation.logical_graphs,
+            invocation.base, dict(graph.nodes_by_rank), resource_fusion=False,
+            request_views=invocation.request_views,
         )
         ranks_in = rewritten.executable_nodes
         if extra_rules:
@@ -3211,17 +3710,26 @@ class CanonicalOriginSpine(StepEvaluator):
                 low_nodes = bind_capture_regions_logical(low_nodes, views, case.runtime)
             final_rows.append((replica, low_nodes))
         final_logical_ranks = tuple(final_rows)
+        admitted_program = (
+            admit_logical_graph(
+                replace(graph, nodes_by_rank=final_logical_ranks), program.ledger,
+                root_op_ids=tuple(dict.fromkeys((op_id for _, op_id in graph.boundary_roots if any(n.op_id == op_id for _, ns in final_logical_ranks for n in ns)), True))
+                if not graph.state_effects and not graph.published_outputs else (),
+                materialized_boundary=True,
+            )
+            if final_logical_ranks != graph.nodes_by_rank else program
+        )
         rewritten = replace(rewritten, executable_nodes=final_logical_ranks)
         base_res, resolver, rank_inv = self._resolve_compile_abi_resolver(env, abi_resolver)
         step_req = invocation.base.request.step.value if invocation.base.request.step.present else None
         plan = compile_logical_program(
-            program, case, hw, env.stack_policy, env.abi_snapshot, resolver,
+            admitted_program, case, hw, env.stack_policy, env.abi_snapshot, resolver,
             request_views=rewritten.request_views, scope=step_req.scope if step_req is not None else "model",
             resource_fusion=fusion, rewrite_names=rewrite_names,
-            executable_nodes=final_logical_ranks, source_nodes=source_snapshot, rewritten=Slot.of(rewritten),
+            source_nodes=source_snapshot, rewritten=Slot.of(rewritten),
             plan_digest=invocation.base.stack_lowering_plan.value.plan_digest, feature_plan=Slot.of(env.feature_plan),
             rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks, primitive_table=self.primitive_table,
-            persistent_buffers=_checkpoint_buffers(case, invocation.base.runtime_quant_plan.value) if graph.checkpoint_quant.cache_state_abi.gdn_prefill_checkpoint_enabled else (),
+            persistent_buffers=_checkpoint_buffers(case, invocation.base.runtime_quant_plan.value) if admitted_program.graph.checkpoint_quant.cache_state_abi.gdn_prefill_checkpoint_enabled else (),
         )
         kbr, segs = self.project_capture_regions(plan.kernels_by_rank, final_logical_ranks, model=case.model, arch_family=case.machine.arch_family)
         plan = replace(plan, kernels_by_rank=kbr)
@@ -3229,30 +3737,8 @@ class CanonicalOriginSpine(StepEvaluator):
             plan = apply_superkernel_scope_fusion(plan, hw=hw, snapshot=env.abi_snapshot, feature_plan=env.feature_plan, abi_resolver=base_res if isinstance(base_res, DefaultAbiCapabilityResolver) else DefaultAbiCapabilityResolver(leaf_registry=self.leaf_registry), leaf_registry=self.leaf_registry, stack_revision=stack_rev)
             kbr = plan.kernels_by_rank
         decls, cuts = _physical_replay_bindings(case, final_logical_ranks, kbr)
-        physical = self._seal_compiled_plan(plan, case=case, graph=graph, environment=env, request_views=rewritten.request_views, workload_request=invocation.request, stage_e_request=invocation.base.request.step.value, deployment_sha256=invocation.resolved_deployment_sha256, kernels_by_rank=kbr, capture_segments=segs, declarations=decls, cuts=cuts, sparse_span_digest=_sparse_span_digest(final_logical_ranks))
+        physical = self._seal_compiled_plan(plan, case=case, graph=admitted_program.graph, environment=env, request_views=rewritten.request_views, workload_request=invocation.request, stage_e_request=invocation.base.request.step.value, deployment_sha256=invocation.resolved_deployment_sha256, kernels_by_rank=kbr, capture_segments=segs, declarations=decls, cuts=cuts, sparse_span_digest=_sparse_span_digest(final_logical_ranks))
         return CompiledInvocation(physical, case, logical_nodes=final_logical_ranks)
-
-    @staticmethod
-    def compile_rewrite_variant(invocation: ResolvedInvocation, rewritten: RewrittenStep, case: Case, original: PhysicalKernelPlan, primitive_table: Slot[PrimitiveTable]) -> PhysicalKernelPlan:
-        env = invocation.environment
-        step_req = rewritten.base.request.step.value if rewritten.base.request.step.present else None
-        exec_nodes = rewritten.executable_nodes
-        variant = compile_logical_program(invocation.program, case, original.hardware_env, env.stack_policy, env.abi_snapshot, DefaultAbiCapabilityResolver(leaf_registry=DefaultLeafFamilyRegistry()), request_views=rewritten.request_views, scope=step_req.scope if step_req is not None else "model", resource_fusion=False, demand_snapshot=original.pre_contraction_demand, rewrite_names=("verified_applied_plan",), executable_nodes=exec_nodes, rewritten=Slot.of(rewritten), plan_digest=rewritten.base.stack_lowering_plan.value.plan_digest, feature_plan=original.feature_plan, primitive_table=primitive_table, persistent_buffers=tuple(b for b in original.persistent_buffers if b.role == "gdn_prefill_checkpoint_workspace"))
-        admitted = original.execution_envelope.value
-        return replace(variant, execution_envelope=Slot.of(replace(variant.execution_envelope.value, admission_mode=admitted.admission_mode, provenance_tier=admitted.provenance_tier, five_tuple_key=admitted.five_tuple_key, scope_sha256=admitted.scope_sha256, ledger_sha256=admitted.ledger_sha256)))
-
-    @staticmethod
-    def bind_rewrite_residual_norm(case: Case, nodes: tuple[LogicalOpNode, ...], targets: set[str]) -> tuple[tuple[LogicalOpNode, ...], Mapping[str, frozenset[str]]]:
-        from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm_logical
-        from mindie_agent.sim.prediction.program.implementation_audit import (
-            capture_segment_key,
-            nested_boundary,
-        )
-
-        segments = {node.op_id: (True, seg) for node in nodes if (seg := capture_segment_key(node)) is not None}
-        fused = residual_norm_logical(nodes, case.runtime, capture_state=segments, targets=targets)
-        bindings = {node.op_id: frozenset(v for v in members if isinstance(v, str)) for node in fused if node.op_id in targets if isinstance(members := nested_boundary(node).get("replaced_occurrences"), (tuple, list))}
-        return fused, bindings
 
     expand_source_calls_logical = staticmethod(expand_source_calls_logical)
 
@@ -3291,9 +3777,15 @@ class CanonicalOriginSpine(StepEvaluator):
         """Replay the machine placement sealed in the physical plan."""
         return evaluate_physical_plan(physical_plan, scope=scope)
 
-    def evaluate(self, physical_plan: PhysicalKernelPlan, scope: ReceiptScope | None = None, *, reuse_periodic_lowering: bool = False) -> EvaluatedOriginReceipt:
+    def evaluate(
+        self, physical_plan: PhysicalKernelPlan, scope: ReceiptScope | None = None, *,
+        reuse_periodic_lowering: bool = False,
+        accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
+    ) -> EvaluatedOriginReceipt:
         """Replay under INV-CASE-FREE-REPLAY and INV-PURE-BYTES-REPLAY."""
-        return evaluate_physical_plan(physical_plan, scope=scope, reuse_replay=reuse_periodic_lowering)
+        return evaluate_physical_plan(
+            physical_plan, scope=scope, reuse_replay=reuse_periodic_lowering, accel_observer=accel_observer,
+        )
 
     def bind_machine(self, physical_plan: PhysicalKernelPlan) -> PhysicalKernelPlan:
         """Compile the same selected work and ABI against a new placement."""

@@ -100,7 +100,6 @@ from mindie_agent.sim.primitives.loader import (
 )
 from mindie_agent.sim.primitives.schema import MAX_CALIBRATED_CV_PCT, PrimitiveTable
 from mindie_agent.sim.primitives.tilelang import TILELANG_DEFAULT_ARCH_PRESET, _project_tilelang
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, _positive_float
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, datapath_for_die
@@ -121,6 +120,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_mapping,
     wire_number,
 )
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 _FLOPS_PER_TFLOP = 1e12
 _BYTES_PER_GB = 1e9

@@ -84,7 +84,7 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_contracts import (
     STACK_TRACKS,
     ManifestBinding,
     StackRuntimePolicy,
@@ -600,6 +600,25 @@ def _mc2_supported(
     return mode == 3 and method in ({"w8a8", "w4a8"} if arch == "A3" else {"mx_fp4", "mx_fp8"})
 
 
+def _a5_fp8_megamoe_level3_downgrade(
+    mode: Literal[0, 1, 2, 3],
+    arch: str,
+    ep: int,
+    model: Slot[ModelSpec],
+    request: FeatureRequestOptions,
+) -> bool:
+    """Upstream vllm-ascend downgrades A5 block-FP8 MegaMoE L3 to unfused V3 dispatch/combine."""
+    if (
+        arch != "A5" or mode != 3 or ep <= 1 or not model.present
+        or request.mc2_comm_alg == "hierarchy" or request.lora or request.direct_reload
+    ):
+        return False
+    spec = model.value
+    if not (spec.quant.present and megamoe_routed_geometry_supported(spec, ep)):
+        return False
+    return effective_linear_method(spec.quant.value, "routed_expert") == "fp8"
+
+
 def _apply_constraints(
     states: dict[str, ResolvedFeatureState],
     explicit: Mapping[str, Override[bool]],
@@ -661,7 +680,11 @@ def _apply_constraints(
         if model.present and model.value.quant.present and a5_w8a8_dynamic_level3(arch, mode, model.value.quant.value.name):
             reject(_MC2, NGP18_REASON, "hardware_abi_gate")
         elif not _mc2_supported(mode, arch, ep, model, request):
-            reject(_MC2, "MX-05:fused_mc2_arch_mode_or_geometry")
+            reject(
+                _MC2,
+                "MX-05:fused_mc2_arch_mode_or_geometry",
+                allow_graceful_disable=_a5_fp8_megamoe_level3_downgrade(mode, arch, ep, model, request),
+            )
     if on(_MLAPO):
         a5_dtypes = {"bf16", "bfloat16", "int8", "w8a8", "mxfp8", "mx_fp8", "fp8_e4m3", "fp8_e4m3fn"}
         allowed = (arch == "A5" and facts.attention_weights <= a5_dtypes) or (

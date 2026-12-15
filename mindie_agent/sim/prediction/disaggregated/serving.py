@@ -33,7 +33,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Sl
 from mindie_agent.sim.ir.workload_distribution import HandoffDemand
 from mindie_agent.sim.prediction.capacity.contracts import MemoryPolicy
 from mindie_agent.sim.prediction.evaluation import ExecutionProgramSelection, ReportValue
-from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
+from mindie_agent.sim.prediction.execution.dispatch import _IterationLowerer
 from mindie_agent.sim.prediction.operator_analysis import normalize_moe_route_for_lowering
 from mindie_agent.sim.prediction.program.binding import Recipe
 from mindie_agent.sim.prediction.program.catalog import submit_pipeline_catalog
@@ -43,11 +43,11 @@ from mindie_agent.sim.prediction.runtime.host_submission import DispatchInterval
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
 from mindie_agent.sim.prediction.scheduler.progress import Progress
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case, Software, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import PlainJsonValue, project_json, wire_mapping
 from mindie_agent.sim.schema.model import RequestSpec, SloSpec
-from mindie_agent.sim.schema.stack import PdKvTransferSpec
+from mindie_agent.sim.schema.runtime_contracts import Case, Software, reject_diagnostic_case
+from mindie_agent.sim.schema.stack_contracts import PdKvTransferSpec
 from mindie_agent.sim.schema.step import NS_PER_MS
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
@@ -203,12 +203,7 @@ def _pd_cases(raw: Mapping[str, ReplayValue], *, apply_defaults: bool) -> dict[s
         cases[name] = normalize_moe_route_for_lowering(
             replace(case, runtime=replace(case.runtime, stack_context=updated_ctx))
         )
-    if apply_defaults:
-        from ..body_defaults import service_program_defaults, serving_recipe_inventory
-
-        defaults: Callable[[Case], Case] = service_program_defaults
-        inventory: Callable[[Case], Case] = serving_recipe_inventory
-        cases = {name: inventory(defaults(case)) for name, case in cases.items()}
+    del apply_defaults
     return cases
 
 
@@ -243,7 +238,7 @@ class PdReplayOptions(TypedDict, total=False):
     recipes: ExecutionProgramSelection | Mapping[str, Recipe] | None
     submission: SubmissionPolicy | None
     memory_policy: MemoryPolicy | None
-    lower: Frontend | None
+    lower: _IterationLowerer | None
     trace_limit: int
     event_limit: int
     scope: str
@@ -267,11 +262,20 @@ class PdReplayOptions(TypedDict, total=False):
     transfer_spec: PdKvTransferSpec | None
 
 
+_REGISTERED_SERVING_LOWERER: _IterationLowerer | None = None
+
+
+def register_serving_lowerer(lowerer: _IterationLowerer) -> None:
+    """Register the clean-sheet serving iteration lowerer pushed down from ``CanonicalOriginSpine``."""
+    global _REGISTERED_SERVING_LOWERER
+    _REGISTERED_SERVING_LOWERER = lowerer
+
+
 def predict_pd(raw: Mapping[str, ReportValue], *,
                primitives: PrimitiveStore | None = None,
                recipes: ExecutionProgramSelection | Mapping[str, Recipe] | None = None,
                submission: SubmissionPolicy | None = None, memory_policy: MemoryPolicy | None = None,
-               lower: Frontend | None = None, trace_limit: int = DEFAULT_PD_TRACE_LIMIT,
+               lower: _IterationLowerer | None = None, trace_limit: int = DEFAULT_PD_TRACE_LIMIT,
                event_limit: int = DEFAULT_PD_EVENT_LIMIT, scope: str = "serving", phase: str | None = None,
                tokens: int | None = None, context: int | None = None, sequences: int | None = None,
                published: PublishedRows | None = None,
@@ -345,7 +349,7 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
         )
         for name, case in cases.items()
     }
-    from ..frontend.leaf_replay import LeafReplayPrograms
+    from ..execution.leaf_replay import LeafReplayPrograms
 
     execution = {
         name: DeclaredGraphReplay(
@@ -361,10 +365,11 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
     }
     for name in cases:
         _endpoint_execution(execution[name], memory[name], name)
-    lowerers = {name: lower or Frontend(
-                    attention_policy=attention_policy_from_fields(case.runtime.attention_policy),
-                    resource_fusion=resource_fusion)
-                for name, case in cases.items()}
+    if lower is None:
+        lower = _REGISTERED_SERVING_LOWERER
+    if lower is None:
+        raise ModelingError("clean_slate_frontend_lowerer_required")
+    lowerers: dict[str, _IterationLowerer] = {name: lower for name in cases}
     schedulers: dict[str, list[Scheduler]] = {}
     placement: dict[tuple[str, str], int] = {}
     fleet_admitted: set[str] = set()
@@ -411,7 +416,7 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
     )
     isolated_prefill = (
         evaluate_isolated_prefill is not None
-        and lower is None and recipes is None and primitives is None and submission is None
+        and recipes is None and primitives is None and submission is None
         and primitive_table is None and memory_policy is None and resource_fusion
         and published is None and not handoff_demands and not prefill_runtime.serving_io
         and _isolated_submission_supported(prefill_case, execution["prefill"])
@@ -496,7 +501,7 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
 
 def _schedule_pd_pools(
     cases: _Cases, engine: Engine, memory: _Memory, execution: _PdExecution,
-    lowerers: Mapping[str, Frontend], schedulers: _Schedulers, states: Sequence[Progress],
+    lowerers: Mapping[str, _IterationLowerer], schedulers: _Schedulers, states: Sequence[Progress],
     flights: _Flights, consumer_release: _Releases, consumer_registered: set[tuple[str, int]],
     consumer_callbacks: _ConsumerCallbacks, iterations: int, quota: Mapping[str, int], *,
     isolated_steps: Mapping[str, IsolatedStep], peak_batch: _Counts,
@@ -579,7 +584,7 @@ def _bind_pd_decode_consumer_releases(
 
 def _run_pd_loop(
     cases: _Cases, engine: Engine, connector: PDConnector, memory: _Memory, execution: _PdExecution,
-    lowerers: Mapping[str, Frontend], schedulers: _Schedulers, states: Sequence[Progress],
+    lowerers: Mapping[str, _IterationLowerer], schedulers: _Schedulers, states: Sequence[Progress],
     shared: Mapping[str, Progress], placement: _Placement, client_tails: Mapping[str, Event],
     published: PublishedRows | None, trace_limit: int, *, first_token_boundary: FirstTokenCommitBoundary,
     first_itl: dict[str, float], handoff_demands: Mapping[str, HandoffDemand], rank_locations: _RankLocations,

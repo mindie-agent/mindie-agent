@@ -37,7 +37,6 @@ from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import (
     ModelingError,
     SimulationDeadlineExceeded,
@@ -49,7 +48,8 @@ from mindie_agent.sim.schema.json_wire import (
     normalize_json_object,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import Scope, StepRequest
 from mindie_agent.sim.sweep.engine import (
     B1_STAGE,

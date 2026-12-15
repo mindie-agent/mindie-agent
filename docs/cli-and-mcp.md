@@ -15,7 +15,7 @@
 flowchart LR
   User["开发者 / AI 编程宿主"]
   MCP["常驻 MCP 网关<br/>mindie-agent mcp serve<br/>(11 个核心工具 · 零前置绑定)"]
-  CLI["按需懒加载 CLI<br/>mindie / mindie-agent<br/>(22 组工程子命令 · 毫秒级冷启动)"]
+  CLI["按需懒加载 CLI<br/>mindie / mindie-agent<br/>(23 组工程子命令 · 毫秒级冷启动)"]
   KB["四级工程知识库<br/>(535 知识单元 · 9 大领域)"]
   Remote["远端昇腾集群与容器<br/>(SSH 文件/补丁/长作业/租约)"]
   Engines["性能与诊断引擎<br/>(sim · profiler · dbg · check · exp)"]
@@ -29,7 +29,7 @@ flowchart LR
 | 交互入口 | 设计定位 | 适用场景 |
 | --- | --- | --- |
 | **聚合 MCP 网关**（`mindie-agent mcp serve`） | **零前置绑定 MCP 调用** + **静默按需挂载（零唤醒口令）** | 跨 8 大 AI 编程宿主随时检索昇腾经验库，像操作本地目录一样读写远端 NPU 主机/容器代码、打补丁、跑测试与管理后台长作业 |
-| **统一懒加载 CLI**（`mindie` / `mindie-agent`） | 22 个标准子命令 + 6 个短别名，统一支持 `--json` 与 `--schema` | 远端主机与容器开通、无守护进程设备租约队列（`HostQueue`）、五层因果性能仿真管线（`sim`）、远端原地只读流式剖析（`profiler`）、零上下文故障分诊（`dbg`）与实验账本（`exp`） |
+| **统一懒加载 CLI**（`mindie` / `mindie-agent`） | 23 个标准子命令 + 6 个短别名，统一支持 `--json` 与 `--schema` | 远端主机与容器开通、无守护进程设备租约队列（`HostQueue`）、五层因果性能仿真管线（`sim`）、远端原地只读流式剖析（`profiler`）、零上下文故障分诊（`dbg`）、实验账本（`exp`）与渐进式工具指南（`guide`） |
 
 ---
 
@@ -40,7 +40,7 @@ flowchart LR
 | 你对 AI Agent 说的话 | Agent 在幕后执行的协同动作 | 你直接获得的交付结果 |
 | --- | --- | --- |
 | *“连上远端昇腾机 `dev@192.0.2.10`，看看上面有几张 NPU 卡、哪些容器空闲，把默认目标设好。”* | 引导安全输入凭据执行 `mindie host auth` / `mindie probe` → 自动识别 Ascend 910B (A2) / 910C (A3) / 950DT (A5) 拓扑与容器状态 | 完成 SSH 免密配置、落盘默认目标别名，并输出每张 NPU 的显存余量与可用容器清单 |
-| *“先别占真机卡，帮我推演一下在 32 张 Ascend 910C (A3) 上跑 128K 上下文推理，Prefill/Decode 怎么配比能满足 TPOT <= 30ms？”* | 调用 `mindie sim report` / `mindie sim solve` 运行五层因果性能仿真管线，无需任何物理 NPU | 生成显存容量账本、最优并行与 PD 分离拓扑、算子级 MFU/MBU 拆解，以及可直接用 MindStudio Insight 打开的 `trace_view.json` 与 `.xlsx` 对比表 |
+| *“先别占真机卡，帮我推演一下在 32 张 Ascend 910C (A3) 上跑 128K 上下文推理，怎么切分并行与 Prefill/Decode 能满足 TPOT <= 30ms？”* | 调用 `mindie sim sweep` / `mindie sim predict --service` / `mindie sim compare` 运行单图主权因果性能仿真，无需任何物理 NPU | 生成逐 Die 显存账本、可行并行与 PD 排序清单、反事实优化对比（`ModelingComparison`）及双向因果瓶颈归因（`CausalExplainMap`） |
 | *“远端容器跑 `vllm-ascend` 图捕获报了 `EZ9999` 和 `507015`，帮我定位根因并修掉。”* | `kb_query` 按芯片与框架检索四级工程知识单元 → 远端流式执行 `mindie dbg decode-code` 与 `mindie dbg triage` → 通过 `remote_*` 原语打补丁复测 | 无需拉回整包 `plog`，几秒内给出错误码解释、首个根因异常栈、匹配的历史排障规程（`L2` SOP）及验证通过的修复补丁 |
 | *“远端 `/data/prof_run1` 有一份刚采完的 `msprof` 数据，帮我看看 Decode 阶段慢在通信还是算子访存。”* | 远端原地执行 `mindie profiler analyze --root /data/prof_run1 --auto-step`（零原始大文件回传） | 保持 GB 级原始 Trace 留在远端服务器，仅回传几 KB 的关键热点算子、HCCL 通信占比与流水气泡归因摘要 |
 | *“这台 8 卡开发机有同事在共用，帮我安全申请 2 张空闲 NPU 跑算子基准测试，别撞卡。”* | 调用 `mindie lease run default --count 2 -- <cmd>` 接入无守护进程设备租约队列（`HostQueue`） | 自动校验每 Die 空闲 HBM、分配单调围栏令牌（Fence Token）隔离 `ASCEND_RT_VISIBLE_DEVICES`，跑完即刻释放租约 |
@@ -69,17 +69,17 @@ mindie-agent mcp --schema
 
 ### 通过 `mindie_workflow` 调用因果仿真与有界产物读取
 
-开启 `--surface workflow` 或 `--surface all,workflow` 后，AI Agent 可零前置绑定直接通过 `mindie_workflow` 调用仿真引擎（`action: "start"`、`workflow: "sim"`、不传 `campaign_id`）。支持的 `params.subcommand` 包括 `solve`、`report`、`export`、`reconcile`、`diff-trace`、`structure`（位置参数 `params.case`，可选整数数组 `params.replicas`）、`catalog`（可选位置参数 `params.name`）以及只读分段读取 `read_artifact`；其余 CLI 选项统一以 `snake_case` 标量键值传入（开关型参数设为 `true`）。
+开启 `--surface workflow` 或 `--surface all,workflow` 后，AI Agent 可零前置绑定直接通过 `mindie_workflow` 调用仿真引擎（`action: "start"`、`workflow: "sim"`、不传 `campaign_id`）。支持的 `params.subcommand` 与最终 7 个规范 CLI 子命令 1:1 对应：`explain`、`predict`、`compare`、`reconcile`、`sweep`、`catalog`（支持可选位置参数 `params.name`）、`calibrate`，以及只读分段产物读取 `read_artifact`。其余 CLI 选项统一以 `snake_case` 标量键值传入（开关型参数设为 `true`；可重复参数 `arm`、`combine`、`override`、`fit` 支持传入非空字符串数组）；服务端自动注入 `--json`，并禁止透传 `out`/`output`/`receipt`/`schema`/`help` 等宿主侧控制键。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"solve","model":"qwen3-8b","hardware":"a3","deployment":"colocated","admission_mode":"uncertified_structural_probe","budget_s":60,"allow_slow_local":true}}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"sweep","model":"qwen3-8b","hardware":"a3","num_devices":8,"tp_grid":"1,2,4","mode":"step","admission_tier":"structural_probe","budget_s":60,"allow_slow_local":true}}}}
 ```
 
-此例显式选择未认证的结构探测。`solve`、`report`、`export` 与 `structure` 默认使用 `certified_shipping`，缺少精确 CANN 补丁号或五元组认证时会拒绝请求。仅做结构分析时，可传 `params.admission_mode` 为 `uncertified_structural_probe`。命令行对应 `mindie sim inspect structure … --admission-mode uncertified_structural_probe`。探测结果不能作为已认证的性能证据。
+此例显式通过 `params.admission_tier` 选择 `structural_probe`（可选值：`certified_shipping`、`structural_probe`、`counterfactual_hypothesis`）。默认 `certified_shipping` 绑定密封五元组认证账本，缺少精确认证覆盖时会拒绝请求；仅做结构探测或反事实假设时可显式传入对应档位，探测结果不可作为已认证性能证据。输入非法字段或已退役历史别名时，工具返回结构化 `SimDiagnosticError` 与单步自修复提示。
 
 - **看门狗与耗时预算**：`budget_s` 必须为正有限数且 **`<= 610 s`**（MCP 硬看门狗上限 `630 s`，默认 `300 s`，并在子进程预算后保留至少 `10 s` 清理宽限期）；`allow_slow_local` 为布尔值。若预检耗时准入判定本地算力不足，工具返回 `isError: true`、`status: "local_compute_insufficient"`、`decision: "offload_recommended"`、主机内存/Swap 遥测及精炼的 `recommended_actions`。
-- **零 `_meta` 直通与可选进度流**：标准调用无需传递任何 `_meta`、会话随机数或前置钩子；如需在长耗时求解期间流式接收进度，可按需传入标准 MCP `tools/call.params._meta.progressToken`，服务端将发送 `notifications/progress` 并在 `_meta["mindie-sim-heartbeat/1"]` 中附带结构化心跳字段（已完候选数、总候选数、已耗时长、ETA、活跃工作进程数与 RSS）。
-- **有界响应（`<= 8,192 B`）与 SHA-256 校验分段读取（`read_artifact`）**：完整的仿真 JSON-RPC 回复严格封顶在 **`8,192 B`**；超出上限时自动将完整结果原子落盘至受管运行目录 `$MINDIE_DATA_HOME/sim/.runs/<run_id>/` 并返回不透明产物描述符 `artifact://<run_id>/<role>`（传入 `stdout_only: true` 可关闭 MCP 溢出落盘；`report` 默认将发布产物写入该托管根目录，显式 `out_dir` 仍控制交付文件落盘位置）。随后可通过 `read_artifact` 分段读取：
+- **零 `_meta` 直通与可选进度流**：标准调用无需传递任何 `_meta`、会话随机数或前置钩子；如需在长耗时扫描期间流式接收进度，可按需传入标准 MCP `tools/call.params._meta.progressToken`，服务端将发送 `notifications/progress` 并在 `_meta["mindie-sim-heartbeat/1"]` 中附带结构化心跳字段（已完候选数、总候选数、已耗时长、ETA、活跃工作进程数与 RSS）。
+- **有界响应（`<= 8,192 B`）与 SHA-256 校验分段读取（`read_artifact`）**：完整的仿真 JSON-RPC 回复严格封顶在 **`8,192 B`**；超出上限时自动将完整结果原子落盘至受管运行目录 `$MINDIE_DATA_HOME/sim/.runs/<run_id>/` 并返回不透明产物描述符 `artifact://<run_id>/<role>`（传入 `stdout_only: true` 可在非 `catalog` 子命令上透传 `--stdout-only` 并关闭 MCP 溢出落盘）。随后可通过 `read_artifact` 分段读取：
 
 ```json
 {"action":"start","workflow":"sim","params":{"subcommand":"read_artifact","artifact_id":"artifact://<run_id>/<role>","offset":0,"length":4096,"expected_sha256":"<64-hex-digest>"}}
@@ -135,6 +135,7 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 | `mindie doctor` | `--remote`、`--network`、`--json` | **严格零磁盘写入**的本机运行时、远端 SSH 连通性与企业网络代理/CA 健康体检 |
 | `mindie sharing` | `status \| set <tier> \| allow-root <path> \| revoke-root <path> \| revoke`（`--json`） | 查看或调整 5 档隐私与共享授权级别及授权项目根目录白名单 |
 | `mindie mcp` | `serve [--host <id>] [--surface <csv>]`、`--schema` | 启动标准输入输出（stdio）聚合 MCP 服务网关 |
+| `mindie guide` | `list \| show <topic>`（`bootstrap \| profile \| model \| stack \| replay \| verify`、`--json`、`--schema`） | **零落盘**渐进式加载自主引导、剖析、屋顶线建模、全栈开源 CANN/HCCL/IR 仓定位、小样回放与验收指南（全八端宿主一致） |
 | `mindie version` | `--version`、`-V`、`--json`、`--schema` | 输出当前版本或标准 `mindie.result/1` 版本信封 |
 | `mindie help` | `help [subcommand]`、`--help`、`-h` | 查看全局或指定子命令的使用说明 |
 
@@ -146,7 +147,7 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 | `mindie host` | `add \| list \| show \| remove \| set-default \| auth \| mesh \| migrate` | 管理远端昇腾机器清单（`machines.json`）、建立多机并行 SSH 互通网格、迁移旧版配置 |
 | `mindie probe` | `[alias]`、`--all`、`--refresh`、`--timeout`、`--json` | 并发探测集群 NPU 型号（A2 / A3 双 Die / A5）、HBM 余量与驱动状态 |
 | `mindie container` | `create \| bind \| inspect \| remove`（`--framework vllm-ascend\|mindie\|mindie-sd\|xllm\|generic`、`--device-ids`、`--shm-size`） | 一键创建、复用或绑定昇腾开发容器并自动写入默认路由目标 |
-| `mindie lease` | `acquire \| status \| list \| heartbeat \| release \| run \| compile \| gang \| reclaim`（`--host-state-dir`） | 通过无守护进程设备租约队列（`HostQueue`）申请单机 NPU、零卡编译槽位或多机 Gang 协同租约；实行三级健康准入策略（`OK > Warning > Alarm` 优先排序准入，`Critical/Fault/Error/Offline` 强制拒收）并拦截非正 TTL |
+| `mindie lease` | `acquire \| status [--all] \| list \| heartbeat \| release \| run [--service-port auto[:N] --wait S] \| compile \| gang \| reclaim`（`--host-state-dir`） | 通过无守护进程设备租约队列（`HostQueue`）申请单机 NPU（伙伴防碎片选卡 + 多端口独占分配 `--service-port auto[:N]`）、零卡编译槽位或多机 Gang 协同租约；`status` 默认仅返活跃/排队租约（`--all` 查看历史）；实行三级健康准入策略（`OK > Warning > Alarm` 优先排序准入，`Critical/Fault/Error/Offline` 强制拒收）并拦截非正 TTL |
 
 ### 3. 四级工程知识库、预检与零上下文故障诊断
 
@@ -162,12 +163,12 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 
 | 领域 | 命令（含短别名） | 子动作与核心参数 | 用途说明 |
 | --- | --- | --- | --- |
-| **Simulator** | `mindie sim` | `report \| solve \| export \| export-trace \| export-xlsx \| matrix \| quickstart \| catalog \| onboard-sku \| onboard-operator \| reconcile \| diff-trace \| obs \| calibrate \| accuracy \| validate \| sweep \| sla \| efficiency \| feature-tracks \| compare \| optimize \| compose \| predict \| graph \| operators \| inspect \| build-accel \| doctor \| remote-guide \| extensions` | 纯 CPU **五层因果性能仿真管线**（56 个内置目录模型 + 5 类工作负载画像）：支持 A2 / A3 / A5 部署寻优、双语导出（`--lang both\|en\|zh`）、只读零落盘（`--stdout-only`）、主机算力预检准入（`--budget-s` / `--allow-slow-local`）、`doctor --no-compile` 与四层实测对账 |
+| **Simulator** | `mindie sim` | `explain \| predict \| compare \| reconcile \| sweep \| catalog \| calibrate` | 纯 CPU **单图主权因果性能仿真**（51 份架构 JSON + 90 条权重档案 + 5 类工作负载画像）：统一 `--from-script`（`from_launch()`）、`--format text\|md\|json`、`--out` 原子写入、`--json`、`--stdout-only`、`--schema`、结构化 `SimDiagnosticError` 与有序 Trace 对账 |
 | **Profiler** | `mindie profiler`（`prof`） | `capture \| analyze \| compare \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| export-raw \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | 受控 `msprof` / `torch_npu` 稳态采集、**远端原地只读流式剖析**（`sql` 强制单条只读 `SELECT/WITH/EXPLAIN/VALUES` 且越限报错）、全量 56 模型 `export-sim-case`、P15/P18 与 L0 算子微基准及免头文件算子 ABI 查询 |
 | **Experiment** | `mindie exp` | `init \| task \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | 科学优化实验账本：源码指纹去重、仿真预筛导入、四阶段 AB/BA 统计门禁、结构化 `EXPERIMENT_NOT_FOUND` 错误映射与一键升格知识库 |
 | **Workflow** | `mindie workflow`（`wf`） | `profile-capture \| calibrate-stack \| model-advisor \| model-ceiling`（`--budget-s`、`--allow-slow-local`、`--resume`）与 `status \| list \| inspect \| resume \| reconcile \| abort` | 基于 SQLite 持久化的断点可恢复端到端工作流：`model-ceiling` 支持预算封顶与部分进度回执续跑，`model-advisor` 执行零 NPU 权重头扫描并发布规范部署方案与启动包 |
 
-> **规范嵌套路由与兼容别名**：日常使用推荐规范嵌套 `mindie sim` 子命令：`predict (service|step|tiers|call)`、`inspect (case|structure)`、`compare (skus|study|cohorts)`、`obs (inventory|index|find|rows|validate|accuracy|scoreboard|subgraph-parity|bench-packets|diff-campaigns)`、`calibrate (record|bind-profiler)` 以及 `doctor` / `remote-guide`（`mindie sim doctor --no-compile` 支持零编译只读就绪体检）。平铺别名（`predict-step`、`predict-service`、`predict-tiers`、`compare-skus`、`compare-cohorts`、`study`、`structure`、`observations`）继续保留以兼容既有脚本。`mindie sim report --from-script` 通过 `STACK_HOOKS` 规范化 `vllm-ascend` 的 `FULL_DECODE_ONLY` 配置，并可解析用户主目录下的本地 HuggingFace 权重配置，同时在全部产物与错误路径中将私有路径脱敏为 `<redacted>`。`mindie doctor` 与 `mindie diag status` 均以纯只读方式读取 GitHub CLI `hosts.yml`（零 `gh` 子进程、零磁盘写入）。
+> **`mindie sim` 7 个规范子命令**：`explain`（双向 `Spec -> Policy -> Op -> Kernel -> Bottleneck` 因果归因，`--spec-field` / `--kernel-id` / `--bottleneck` / `--against-trace`）、`predict`（`--step` 单步预测默认或 `--service` 服务级 TTFT/TPOT/吞吐预测）、`compare`（受控反事实 `--arm` / `--combine` / `--interventions` 对比）、`reconcile`（预测内核与实测 `--trace` CSV/JSON 或 `--case`/`--capture`/`--kernel-csv` 四层对账）、`sweep`（`--tp-grid`..`--graph-capture-grid`、`--mode step|service`、`--rank-by`、`--budget-s`、`--allow-slow-local`，完整保留 OOM 与失败记录）、`catalog`（`[name]`、`--models`、`--hardware`、`--presets`、`--quant`、`--search`）与 `calibrate`（`--sku`、`--bundle`、`--fit`、`--campaign-id`）。`mindie doctor` 与 `mindie diag status` 均以纯只读方式读取 GitHub CLI `hosts.yml`（零 `gh` 子进程、零磁盘写入）。
 
 ### 实机优化前的检查
 
@@ -246,7 +247,13 @@ mindie profiler compare --target "$data_host" "$before" "$after" \
 - `--guard-reference` 需要同时指定 `--guard-kind`。独立金标 JSONL 每行包含 `key`、`prompt_sha256` 和字符串 `answer`，须完整覆盖两份日志中的校验请求。按 `text.strip() == answer` 统计 `guard.baseline_correct`、`guard.candidate_correct` 和两边都答错的 `guard.both_wrong`。其中 `guard.same_wrong` 统计两边给出相同错误答案的次数。没有金标时只报告输出是否一致。校验结果只代表所选样本。
 - 即使两次得分相同，也要核对原来正确而本次答错的 `guard.lost` 和本次答对的原错题数 `guard.gained`。对应的 `lost_label_lines` 和 `gained_label_lines` 各返回前 16 个金标文件行号，从 1 开始，计入空行。回执不包含问题、答案或请求键。
 
-**按需拆解和派工。** 先运行第一条命令。单 rank 的设备推断路径会选出连续批次最多的稳态 Decode 候选区间 `variant_window`。`top_variants` 将区间内完整的设备调用按核名、输入形状、精度和布局合并，按累计耗时返回前 8 组，包含调用次数。拿到代表性输入后即可分发互不依赖的小实验。多个调用方可能共用同一组输入，累计耗时可能重叠。使用调度标记或多个 rank 时不生成这组设备数据。
+**按需拆解和派工。** 先运行第一条命令。`inventory --phases` 默认每库限时 20 秒，普通清点为 5 秒，可用 `--timeout-s` 调整。若自行编写流式客户端，用 `record_decode_requests` 记录输出到达时间。遇到无效请求记录时，可去掉 `--decode-requests` 单独查看设备证据。
+
+单 rank 的设备推断路径会在输入嵌入行数变化时分段，即使输出投影行数相同。`variant_window` 优先选择连续批次最多的稳态 Decode 候选。缺少请求时序和工作负载标记时，若主干入口和输出行数相等且持续稳定，也会预览该区间，并保留 `workload=unknown` 和 `steady_decode_candidate=false`。可用它选小样，不能据此认定纯 Decode。
+
+`top_variants` 将区间内完整的设备调用按核名、输入形状、精度和布局合并，按累计耗时返回前 8 组，包含调用次数。拿到代表性输入后即可分发互不依赖的小实验。多个调用方可能共用同一组输入，累计耗时可能重叠。使用调度标记或多个 rank 时不生成这组设备数据。
+
+检查通信重叠时，按算子类型识别 `AivKernel` 的 HCOM 任务，避免同一任务同时充当计算和通信。`exposed_comm_ms` 统计未被其他计算覆盖的独立通信区间。`DispatchFFNCombine` 及其 W4A8、BF16 变体还包含专家计算，无法据其总耗时拆出内部通信。
 
 同一区间的 `repeated_sequences` 最多给出 4 个在不同周期内重复的短计算调用序列，按同流核名顺序匹配。可用首次出现的起止时间和流号回查源码。`total_ms` 是各次计算时长之和，期间可能穿插拷贝和同步。判断能否省去这些调用，还要检查数据依赖和关键路径。缺少可靠流号时列表为空。
 
@@ -309,12 +316,12 @@ mindie exp task recover --campaign decode --task pack --output recovered.patch -
 - 有效期内可用 `renew` 续期。仅在确认旧尝试和关联作业均已停止后，使用相同的 `--owner` 和 `--attempt` 执行 `requeue --confirmed-stopped`。过期不会自动重派，旧尝试的迟到交付不能覆盖新尝试。
 - 真机提交前用 `exp gate` 传入 `--exp-id`、实际设备数 `--slots` 和整轮时长上限 `--duration-seconds`。仅当决策为 `submit` 时申请设备。由工作负载的测量程序生成真实配对数据，`exp record` 可读取证据中的 `trials` 或单独的 `--pr-ab-file`。看板消息和补丁摘要都不能证明性能提升。
 
-### `mindie sim` 与工作流执行契约（双语导出、零落盘与主机算力防护）
+### `mindie sim` 与工作流执行契约（统一输入输出、诊断错误与主机算力防护）
 
-- **双语原子导出（`--lang both|en|zh`，默认 `both`）**：`report`、`export` 与 `export-xlsx` 默认同时生成中英双语 Excel 工作簿（`*_en.xlsx` 与 `*_zh.xlsx`）、零外网依赖离线交互式看板（`.html`）、双层 `msprof` 时间线（2-Tier `trace_view.json`，`< 25 MB`）及 `< 8 KB` 的 `agent_brief.json`；所有文件先在临时目录落盘、完成 `fsync` 与 `SHA-256` 校验，再通过 `.runs/<run_id>/` 与 `artifact_manifest.json` 原子发布。
-- **只读零落盘与退役参数**：`solve`、`sweep`、`sla`、`matrix`、`export`、`compose` 与 `report` 均支持 `--stdout-only`，在严格零磁盘写入、零溢出落盘的只读模式下直接返回内联 `mindie.result/1`（`<= 16,384 B`）。旧版标量 `--prefix-hit-rate` 参数已退役，请改用结构化前缀缓存与工作负载会话参数（`--workload`、`--prefix-cache-mode`、`--prefix-read-mode`、`--prefix-cache-key`）。
-- **主机算力预检准入与进程安全**：大规模网格求解（`solve`、`sweep`、`sla`、`matrix`、`export`、`compare-skus` 与 `workflow model-ceiling`）执行前会自动探测本机可用 CPU/内存/Swap 压力与 C11 加速状态；当无 C11 加速或受限主机预估耗时超过 `120 s`（或内存压力进入 `critical` 态）时快速拦截并返回退出码 `3`（`status: "local_compute_insufficient"`、`decision: "offload_recommended"`），附带远端卸载（`--target auto`）、本地编译加速（`mindie sim build-accel`）、缩小搜索空间或显式放行（`--allow-slow-local` / `--budget-s <秒>` / 环境变量 `MINDIE_SIM_BUDGET_S`）四步指引。
-- **零 `stdout` 污染心跳与断点续跑**：运行进度以 `mindie-sim-heartbeat/1` 帧仅输出至 `stderr`（可用 `--quiet` 关闭），严格保证 `--json` / `--stdout-only` 下标准输出 `0` 污染；收到 `SIGINT`/`SIGTERM` 时（退出码 `130`）在 **`<= 2 s`** 内清理全部子工作进程（`0` 孤儿残留）。使用 `mindie workflow model-ceiling --budget-s <秒>`（亦可用于 `--resume <campaign_id>`）可在触达时间预算时保留已完成网格单元与结构化部分回执（`partial_budget_exceeded` / `domain_outcome: "partial"`），随时无损续跑。
+- **统一零执行输入（`--from-script` / `from_launch()`）与正交覆盖**：`explain`、`predict`、`compare`、`reconcile`、`sweep` 共享同一套正交输入参数——既可通过 `--from-script <path|->` 经唯一零执行静态解析器 `from_launch()` 导入 `vllm serve` / `vllm-ascend`、`sglang`、`mindie-service`、`serve.sh`、JSON/YAML 或 Profiler `capture_meta`（绝不执行子进程，且显式分类所有未消费参数），也可使用 `--model` + `--hardware` 加并行/运行时/优化/投机/工作负载参数及可重复 `--override KEY=VALUE` 构造规范 `SimulationSpec`。
+- **统一输出渲染与只读零落盘**：全部 7 个子命令均支持 `--format text|md|json`（一屏文本、Markdown 或 JSON）、`--out <path>`（原子写入文件）、`--json`（输出标准 `mindie.result/1` 信封）、`--stdout-only`（严格零磁盘写入、零溢出落盘，抑制 `--out` 并保持纯 `stdout` 输出）以及 `--schema`（毫秒级零副作用导出 `mindie-cli-schema/1`）。
+- **结构化 `SimDiagnosticError`（退出码 `2`）**：遇到未知字段、历史旧拼写（如 `deployment_mode` -> `workload.role`、`tpot_ms` -> `workload.tpot_slo_ms`、`tensor_parallel_size` -> `parallel.tp`）、非法取值或准入违例时立即阻断并给出精确规范字段与近似匹配建议；`--json` 模式下自动映射为标准 `InputRepairHint` 供 AI Agent 单步修正。
+- **主机算力预检准入、零污染心跳与断点续跑**：大规模扫描（`mindie sim sweep` 与 `mindie workflow model-ceiling`）执行前自动探测本机可用 CPU/内存/Swap 压力与 C11 加速状态；当无 C11 加速或受限主机预估耗时超过 `120 s`（或内存压力进入 `critical` 态）时快速拦截并返回退出码 `3`（`status: "local_compute_insufficient"`、`decision: "offload_recommended"`），支持 `--budget-s <秒>`、`--allow-slow-local` 与环境变量 `MINDIE_SIM_BUDGET_S`。进度帧（`mindie-sim-heartbeat/1`）仅输出至 `stderr`（可用 `MINDIE_DFX_HEARTBEAT=0` 关闭），确保 `--json` / `--stdout-only` 下标准输出 `0` 污染；收到 `SIGINT`/`SIGTERM`（退出码 `130`）时在 **`<= 2 s`** 内清理全部子进程（`0` 孤儿残留）。`mindie workflow model-ceiling --budget-s <秒>`（含 `--resume <campaign_id>`）在触达预算时保留已完成网格单元与结构化部分回执（`partial_budget_exceeded` / `domain_outcome: "partial"`）以便无损续跑。
 
 ### 高频开发者 CLI 实战命令
 
@@ -331,9 +338,12 @@ mindie check preflight --json
 mindie dbg decode-code EZ9999
 mindie dbg triage a3-dev --root /root/ascend/log --window-sec 600 --json
 
-# 4. 纯 CPU 一键求解最优推理部署方案并导出 Excel 与 MindStudio Insight Trace
-mindie sim quickstart
-mindie sim report --model qwen3-32b --hardware a3 --num-devices 8 --context 32k --deployment-mode colocated --tpot-ms 25 --out-dir ./sim_out
+# 4. 纯 CPU 因果预测、反事实对比、因果归因与网格扫描（零 NPU 租约）
+mindie sim catalog --hardware
+mindie sim predict --model qwen3-32b --hardware a3 --num-devices 8 --tp 4 --dp 2 --service --tpot-slo-ms 25 --format md
+mindie sim explain --from-script ./serve.sh --hardware a3 --against-trace ./kernel_details.csv --out ./explain.md
+mindie sim compare --model deepseek-v3.2 --hardware a3 --num-devices 16 --tp 2 --dp 8 --ep 16 --arm mc2:opt.fused_mc2=1 --format text
+mindie sim sweep --model qwen3-32b --hardware a3 --num-devices 8 --tp-grid 2,4,8 --batch-grid 8,16 --budget-s 60 --stdout-only --json
 
 # 5. 免安装 CANN 头文件检索算子 C-ABI 签名，或从实测 Trace 生成冷 L2 独立算子复现脚本
 mindie profiler inspect-op-abi --version 9.3 --list
@@ -424,7 +434,7 @@ mindie --version --json
 | --- | --- | --- |
 | `0` | `OK` | 操作成功完成（含主操作成功但附带 `receipt_warning` 的情形） |
 | `1` | `RUNTIME_ERROR` | 运行期执行失败或状态文件损坏（读取 `error_code` 与 `remediation` 排障） |
-| `2` | `USAGE_ERROR` | 命令行参数错误、未知子命令或输入校验未通过（查看 `input_repair` 或运行 `--schema`） |
+| `2` | `USAGE_ERROR` | 命令行参数错误、未知子命令、输入校验未通过或 `SimDiagnosticError`（查看 `input_repair` 或运行 `--schema`） |
 | `3` | `DOMAIN_GATE_3` | 领域准入门禁拦截（例如 `sim` 预检耗时准入 `local_compute_insufficient` / `offload_recommended`、预算耗尽 `partial_budget_exceeded`、SLA 不可行、`profiler compare` 签名不可比，或 `exp gate` 命中重复候选） |
 | `4` | `DOMAIN_GATE_4` | 领域一致性校验冲突（例如剖析数据内部守恒或时序一致性违例） |
 | `10` | `PRECONDITION_DENIED` | 环境前置条件不满足（例如误将运行时置于 WSL2 DrvFS `/mnt/c` 挂载盘、缺少签名 Python 3.11+ 或企业 CA 证书无效） |

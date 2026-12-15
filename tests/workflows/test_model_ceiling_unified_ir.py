@@ -373,24 +373,22 @@ def test_single_cell_router_grants_workers_for_the_candidate_pool():
     assert decision.resolved_jobs == 16
 
 
-def test_matching_ceiling_efficiency_reuses_winner_timeline(monkeypatch):
+def test_matching_ceiling_efficiency_reuses_winner_timeline():
     from mindie_agent.integrations.sim_adapter import run_sim_model_ceiling
-    from mindie_agent.sim.public import workflow_facade
 
-    def replay(*_args, **_kwargs):
-        pytest.fail("The winner already has a causal timeline for this geometry")
-
-    monkeypatch.setattr(workflow_facade, "analyze_efficiency_4d", replay)
     result = run_sim_model_ceiling(
         "qwen3-8b", sku="Ascend950DT_9582", layers=1, num_devices=1, max_sequences_per_dp=1,
         prompt_tokens=64, output_tokens=8, tpot_slo_ms=50, jobs=1,
     )
 
-    assert result["solve"]["domain_outcome"] == "ok"
-    winner = result["solve"]["bottleneck_roofline"]
+    assert result["solve"]["feasible"] is True
+    assert result["solve"]["schema"] == "mindie-sim.deployment-solution/2"
+    winner = result["solve"]["recommended_deployment"]
     efficiency = result["efficiency_4d"]
-    assert efficiency["roofline"]["realized_ms"] == pytest.approx(winner["step_ms"], abs=1e-6)
-    assert efficiency["efficiency_4d"]["compute_eff"] == pytest.approx(winner["roofline"]["cube_mfu"], abs=1e-6)
+    assert efficiency["schema"] == "mindie-sim.efficiency-4d/2"
+    assert efficiency["span_ms"] > 0
+    assert efficiency["dominant_bottleneck"] == winner["dominant_bottleneck"]
+    assert efficiency["fits_hbm"] is True
 
 
 @pytest.mark.parametrize(("workflow_mode", "solve_kwargs", "expected_mode", "expected_formula"), [

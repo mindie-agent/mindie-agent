@@ -22,30 +22,63 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.modeling.opportunity_engine import ModelingReplay, validate_replay_pair
 from mindie_agent.sim.modeling.static_gamma import _edges, _prove, build_static_gamma_candidate
 from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR
-from mindie_agent.sim.public.api_support import evaluate_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.spec import DecodeRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
+from tests.sim.modeling._helpers import build_modeling_spec, compile_modeling_step
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _WIDTH = 2048
 
 
 def _resolve(batch=1, *, level=0, target="qwen3.6-35b-a3b", a3=False, layers=1):
-    options = {
-        "admission_mode": _PROBE, "layers": layers, "tp": 1, "dp": 2, "ep": 2,
-        "concurrency": 2 * batch, "prompt_tokens": 4096, "output_tokens": 8,
-        "quant": "w8a8_mxfp8", "enable_fused_mc2": level, "installed_providers": ["cann_ops_transformer"],
-        "moe_comm_mode": "dynamic", "graph_capture_mode": "full", "sp": False,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "multistream_overlap_shared_expert": False,
-    }
     if a3:
-        options = {"admission_mode": _PROBE, "layers": layers, "tp": 2, "dp": 1, "ep": 2,
-                   "quant": "bf16", "stack_version": StackReleasePin.ASCEND_V0340RC1.value}
-    case = compose_case(target, "Ascend910_9382" if a3 else "Ascend950DT_9582", options=options)
-    request = StepRequest("decode", 1, 4096, batch if a3 else (batch, batch), scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    return spine, spine.resolve_invocation(request)
+        spec = build_modeling_spec(
+            target,
+            "Ascend910_9382",
+            layers=layers,
+            tp=2,
+            dp=1,
+            ep=2,
+            quant="bf16",
+            stack_pin=StackReleasePin.ASCEND_V0340RC1.value,
+            admission_mode=_PROBE,
+        )
+        req = DecodeRequest(bs=batch, ctx=4096)
+    else:
+        spec = build_modeling_spec(
+            target,
+            "Ascend950DT_9582",
+            layers=layers,
+            tp=1,
+            dp=2,
+            ep=2,
+            sp=False,
+            concurrency=2 * batch,
+            prompt_tokens=4096,
+            output_tokens=8,
+            quant="w8a8_mxfp8",
+            fused_mc2=level,
+            installed_providers=("cann_ops_transformer",),
+            moe_comm_mode="dynamic",
+            capture="full",
+            multistream_shared_expert=False,
+            stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+            admission_mode=_PROBE,
+        )
+        req = DecodeRequest(bs=batch, ctx=4096)
+    compiled = compile_modeling_step(spec, req)
+    bridge = compiled.bridge
+    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
+    inv = spine.resolve_invocation(
+        bridge.request,
+        environment=compiled.compiled.environment,
+        program=compiled.verified_program,
+        request_views=bridge.request_views,
+        scenario=bridge.scenario_contract,
+        quant_plan=bridge.quant_plan,
+        lowering=bridge.lowering_plan,
+    )
+    return spine, inv
 
 
 def _ops(plan):
@@ -94,13 +127,13 @@ def test_static_gamma_readmits_and_replays_the_complete_model_step(batch, level)
         assert old.aiv_ops == batch * (5 * _WIDTH + 2)
         assert old.hbm_read_bytes == (2 * batch + 1) * _WIDTH * 2
     for item in (original, trial):
-        replay = evaluate_origin_step(spine, item, inv.request, ReplayOptions())
+        replay = spine.evaluate(item, inv.request.scope)
         assert {k.occurrence_key for k in replay.kernels} == set(_ops(item))
 
 
 def test_matching_only_tracks_the_parameter_add_and_rejects_other_users():
     spine, inv = _resolve()
-    nodes = inv.logical_graphs[0]
+    nodes = inv.logical_graph.nodes_by_rank[0][1]
     edges = _edges(nodes)
     norm = next(n for n in nodes if n.op_id in edges)
     shift = next(n for n in nodes if n.op_id == edges[norm.op_id])

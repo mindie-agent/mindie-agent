@@ -8,2013 +8,667 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""CLI command dispatch, bounded JSON ingress, and UTF-8/LF emission.
+"""Command executors for the 7 canonical ``mindie sim`` CLI subcommands.
 
-[Role] Execute parsed CLI commands by routing canonical subcommands through
-  ``mindie_agent.sim.api`` -> ``PredictionSpine`` and preserving all 29 legacy
-  command handlers, bounded 50 MiB JSON reads, and raw capture import.
-[Invariants] Every JSON read enforces ``MAX_CLI_JSON_BYTES`` (50 MiB). Output
-  files are written as UTF-8 with Unix LF endings and ``allow_nan=False``;
-  non-UTF-8 stdout streams fall back to ASCII-escaped JSON cleanly.
-[Timeouts & Locks] Bounded metadata reads and streaming observation imports;
-  propagates ``TimeoutError`` without masking.
-[Side-Effect Policy] Writes only explicitly requested output, index or store
-  paths.
+[Role] Execute ``explain``, ``predict``, ``compare``, ``reconcile``, ``sweep``,
+  ``catalog``, and ``calibrate`` exclusively above clean-sheet ``sim.spec``,
+  ``sim.resolve``, ``sim.agent``, ``sim.explain``, ``sim.backends``,
+  ``sim.model_catalog``, and ``sim.calibration``.
+[Invariants] Zero legacy ``sim/compose``, ``sim/public``, ``sim/stacks``, or
+  ``sim/schema/{case,scenario,stack}`` imports; every command returns an
+  immutable ``CliCommandOutput`` carrying structured JSON and rendered text.
+[Timeouts & Locks] Bounded CPU-only execution; ``sweep`` honors ``--budget-s``.
+[Side-Effect Policy] Read-only except when ``calibrate --fit --out`` seals a
+  bundle or caller writes ``--out``.
 """
 from __future__ import annotations
 
-import argparse
-import json
-import math
-import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import nullcontext
-from copy import copy
-from dataclasses import replace
+import itertools
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
-from typing import (
-    Literal,
-    NotRequired,
-    Protocol,
-    TextIO,
-    TypeAlias,
-    TypedDict,
-    TypeGuard,
-    TypeVar,
-    Unpack,
-)
+from typing import Final
 
-import mindie_agent.sim.api as sdk_api
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.core.dfx_progress import ProgressTracker, progress_stderr
-from mindie_agent.core.io import atomic_write_bytes
-from mindie_agent.core.observability import record_degraded
-from mindie_agent.core.outcome import Deadline
-from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
-from mindie_agent.sim.prediction.program.primitives import PrimitiveKey, PrimitiveStore
-from mindie_agent.sim.prediction.runtime.host_submission import submission_policy_for
-from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.sdk import _reject_diagnostic
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.contracts.ascend_identity import (
+    HARDWARE_TOPOLOGY_ALIASES,
+    ascend_sku_aliases,
+)
+from mindie_agent.contracts.calibration_custody import verify_calibration_bundle
+from mindie_agent.sim.agent import (
+    CalibrationBadge,
+    ServicePrediction,
+    StepPrediction,
+    SweepRankKey,
+    compare,
+    explain,
+    predict,
+    reconcile,
+    sweep,
+)
+from mindie_agent.sim.backends.ascend import profile as ascend_profile
+from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
+from mindie_agent.sim.backends.ascend import resolve_ascend_sku
+from mindie_agent.sim.calibration.primitive_fitter import (
+    decode_fit_capture,
+    fit_primitives,
+    seal_calibration_bundle,
+)
+from mindie_agent.sim.explain import RenderFormat
+from mindie_agent.sim.model_catalog import (
+    ARCHITECTURE_PRESET_ALIASES,
+    ARCHITECTURE_PRESET_CATALOG,
+    CATALOG,
+    MODEL_ALIASES,
+    load_model,
+)
+from mindie_agent.sim.primitives import load_primitives
+from mindie_agent.sim.reconciliation.ruler import require_reconciliation_runtime
 from mindie_agent.sim.schema.json_wire import (
-    JsonObject,
     PlainJsonValue,
-    normalize_json_object,
-    plain_json_value,
-    project_json,
+    plain_json_object,
     wire_mapping,
 )
-from mindie_agent.sim.schema.scenario import missing_scenario_error
-from mindie_agent.sim.schema.step import (
-    NS_PER_MS,
-    Phase,
-    ProfileStepEvidence,
-    ReplayOptions,
-    Scope,
-    StepRequest,
-    resolve_step_request,
+from mindie_agent.sim.spec import SimulationSpec
+from mindie_agent.sim.spec.diagnostics import invalid_value_error
+from mindie_agent.sim.spec.overrides import resolve_or
+
+from .inputs import (
+    build_spec_and_receipt,
+    build_step_request,
+    expected_kernels_from_prediction,
+    load_cli_json,
+    load_trace_kernels,
+    parse_csv_tokens,
+    parse_int_grid,
+    parse_interventions,
+)
+from .parser import SimCliArgs
+from .render import (
+    PlainJsonObject,
+    format_json_document,
+    render_comparison,
+    render_explain_output,
+    render_service_prediction,
+    render_step_prediction,
+    render_sweep_result,
 )
 
-from .export import EXPORT_COMMANDS, run_export_command
-from .extensions import evaluate_prediction_call, evaluate_prediction_step
-from .matrix import run_matrix_command
-from .onboarding import ONBOARDING_COMMANDS, run_onboarding_command
-from .options import (
-    SIM_BUDGET_ENV,
-    CliUsageError,
-    SimulationRun,
-    explicit_budget,
-    simulation_run,
-    temporary_environment,
+_BYTES_PER_GIB: Final[float] = float(1024 ** 3)
+_CATALOG_PREVIEW_LIMIT: Final[int] = 12
+_CANONICAL_QUANT_PRESETS: Final[tuple[str, ...]] = (
+    "bf16",
+    "fp16",
+    "w8a8",
+    "w8a8_dynamic",
+    "w4a8",
+    "w4a8_dynamic",
+    "w4a16",
+    "w8a16",
+    "fp8",
+    "mxfp8",
+    "mxfp4",
+    "fp4_e2m1",
+    "hif8",
 )
-from .sku import SKU_COMMANDS, run_sku_command
-
-_CANONICAL_STACK_TRACKS = frozenset({"eager", "shipping", "proposed", "target"})
-
-US_PER_MS = 1000.0
-MIB_BYTES = 1024 * 1024
-MAX_CLI_JSON_BYTES = 50 * MIB_BYTES
-BYTES_PER_GB = 1e9
-DEFAULT_POOL_RATIO = 0.0
 
 
-_PlainObject = dict[str, PlainJsonValue]
-_CliPayload: TypeAlias = (
-    None | JsonNull | bool | int | float | str
-    | Sequence["_CliPayload"] | Mapping[str, "_CliPayload"] | dict[str | None, int]
-)
-_ProgressPayload = _PlainObject | dict[str, _CliPayload]
-_Namespace: type[argparse.Namespace] = argparse.Namespace
-_T = TypeVar("_T")
+@dataclass(frozen=True, slots=True)
+class CliCommandOutput:
+    """Immutable result of one ``mindie sim`` command invocation."""
+
+    command: str
+    payload: PlainJsonObject
+    rendered: str
+    exit_code: int = 0
+    domain_error_code: str | None = None
 
 
-# Each view describes fields supplied by the corresponding argparse route.
-class _StepOptions(Protocol):
-    case: str
-    primitives: str | None
-    phase: Phase | None
-    tokens: int | None
-    context: int | None
-    sequences: int | None
-    scope: Scope | None
-    step_id: str | None
-    admission_mode: SimulationAdmissionMode
-    event_limit: int
+def _render_fmt(args: SimCliArgs) -> RenderFormat:
+    if args.output_format == "md":
+        return "md"
+    if args.output_format == "json":
+        return "json"
+    return "text"
 
 
-class _ServingOptions(_StepOptions, Protocol):
-    trace_limit: int
-
-
-class _StepViewOptions(_StepOptions, Protocol):
-    media_tokens_per_sequence: int | None
-    draft_prepare: bool
-    extension_path: list[str]
-    extension_package: list[str]
-    extension_entry_point: list[str]
-    discover_installed: bool
-    provider: str | None
-
-
-class _GeometryOptions(Protocol):
-    phase: Phase
-    tokens: int
-    context: int
-    sequences: int
-    scope: Scope
-
-
-class _HeadroomOptions(_GeometryOptions, Protocol):
-    model: str
-    hardware: str
-    admission_mode: SimulationAdmissionMode
-    language_model_only: bool
-    tp: int
-    dp: int
-    ep: int
-    pp: int
-    quant: str | None
-
-
-class _GraphOptions(_GeometryOptions, Protocol):
-    case: str
-    media_tokens_per_sequence: int | None
-    draft_prepare: bool
-    apply_body_defaults: bool
-    input_ready_ms: float
-    include_submission: bool
-    replay_scope: str | None
-    skip_isolated: bool
-    event_limit: int
-    export_structure: str | None
-    primitives: str | None
-
-
-class _OptimizeOptions(_GeometryOptions, Protocol):
-    admission_mode: SimulationAdmissionMode
-    case: str
-    primitives: str | None
-    stack: str | None
-    max_trials: int
-
-
-class _KvTransferOptions(Protocol):
-    kv_transfer_bytes_per_s: float | None
-    kv_transfer_bw_gbps: float | None
-
-
-class _PoolOptions(_KvTransferOptions, Protocol):
-    pool_dram_ratio: float | None
-    pool_ssd_ratio: float | None
-    pool_prefix_hit_ratio: float | None
-    ddr_bw_gbps: float | None
-    ssd_bw_gbps: float | None
-    arrival_rps: float | None
-
-
-class _FleetOptions(Protocol):
-    num_devices: int | None
-    ranks_per_node: int | None
-    layers: int | None
-
-
-class _ModelOptions(_FleetOptions, Protocol):
-    model: str
-    hardware: str
-    mtp_tokens: int | None
-    mtp_accept: float | None
-    quant: str | None
-    kv_cache_dtype: str | None
-    indexer_kv_dtype: str | None
-    topology_preset: str | None
-    ablate_prs: bool
-    spec_method: str | None
-
-
-class _SweepOptions(_PoolOptions, Protocol):
-    admission_mode: SimulationAdmissionMode
-    case: str
-    decode_case: str | None
-    mode: Literal["auto", "pd", "topology"]
-    deployment: str | None
-    pd_transfer_mode: str | None
-    num_devices: int | None
-    prompt_tokens: int | None
-    output_tokens: int | None
-    tpot_sla_ms: float | None
-    ttft_sla_ms: float | None
-    sla_ms: float | None
-    context: int | None
-    tokens_per_seq: int | None
-    output_budget: int | None
-    max_sequences_per_dp: int
-    phase: Phase
-    scope: Scope
-    allow_pp: bool
-    allow_pcp: bool
-    allow_dcp: bool
-    dcp_candidates: str | None
-    num_devices_grid: str | None
-    candidates: str | None
-    hardware_derivations: str | None
-    two_stage: bool
-    finalist_top_k: int | None
-    candidate_timeout_s: float | None
-    output_jsonl: str | None
-    checkpoint_jsonl: str | None
-    isolate_workers: bool
-    resume: bool
-    progress: bool
-    quiet: bool
-
-
-class _SlaOptions(Protocol):
-    admission_mode: SimulationAdmissionMode
-    case: str
-    phase: Phase
-    scope: Scope
-    sla_ms: float | None
-    context: int | None
-    output_budget: int | None
-    hbm_bw_scale: float | None
-    cube_flops_scale: float | None
-    vector_ops_scale: float | None
-    link_bw_scale: float | None
-    hbm_capacity_scale: float | None
-    scenarios: str | None
-    sensitivity: Literal["baseline", "full"]
-    tokens_per_seq: int | None
-    emitted_tokens_per_seq: float | None
-    max_sequences_per_dp: int
-
-
-class _SolveOptions(_ModelOptions, _PoolOptions, Protocol):
-    admission_mode: SimulationAdmissionMode
-    deployment: str | None
-    prompt_tokens: int | None
-    output_tokens: int | None
-    tpot_slo_ms: float | None
-    ttft_slo_ms: float | None
-    kv_pooling: str
-    max_sequences_per_dp: int | None
-    max_concurrency: int | None
-    raw_eager: bool
-    stack: str | None
-    compare_track: str | None
-    target_track: str | None
-    xlsx: str | None
-    trace: str | None
-    mode: str
-
-
-class _FeatureTrackOptions(_GeometryOptions, _ModelOptions, Protocol):
-    admission_mode: SimulationAdmissionMode
-    stack: str | None
-    stack_manifest: str | None
-    tp: int | None
-    dp: int | None
-    ep: int | None
-    pp: int | None
-    pcp: int | None
-    dcp: int | None
-
-
-class _EfficiencyOptions(_GeometryOptions, Protocol):
-    admission_mode: SimulationAdmissionMode
-    case: str
-    observed_durations: str | None
-    pmu: str | None
-    fit_targets: bool
-    skip_graph: bool
-
-
-def _slot(value: _T | None, /) -> Slot[_T]:
-    return EMPTY_SLOT if value is None else Slot.of(value)
-
-
-def _plain_mapping(value: PlainJsonValue, error: str) -> _PlainObject:
-    if isinstance(value, dict):
-        return value
-    raise CliUsageError(error)
-
-
-def _read_mapping(path: str | Path, /, *, bounded: bool = False) -> _PlainObject:
-    return _plain_mapping(read_json(path, bounded=bounded), "expected a JSON object")
-
-
-def _is_record_list(value: PlainJsonValue) -> TypeGuard[list[_PlainObject]]:
-    return isinstance(value, list) and all(isinstance(row, dict) for row in value)
-
-
-def _record_list(value: PlainJsonValue, error: str) -> list[_PlainObject]:
-    if _is_record_list(value):
-        return value
-    raise CliUsageError(error)
-
-
-def load_cli_json(path: str | Path) -> PlainJsonValue:
-    """Bounded CLI JSON ingress: size gate, UTF-8 and finite constants."""
-    target = Path(path)
-    if target.stat().st_size > MAX_CLI_JSON_BYTES:
-        raise CliUsageError("JSON input exceeds 50 MiB budget")
-    try:
-        raw = target.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise CliUsageError("invalid UTF-8 JSON input") from exc
-
-    def bad_const(token: str) -> None:
-        raise CliUsageError(f"non-finite JSON constant: {token}")
-
-    try:
-        value: PlainJsonValue = json.loads(raw, parse_constant=bad_const)
-        return value
-    except (ValueError, RecursionError) as exc:
-        raise CliUsageError(f"invalid JSON input: {exc}") from exc
-
-
-def _metadata_path(path: str | Path) -> Path:
-    target = Path(path)
-    if target.stat().st_size > MAX_CLI_JSON_BYTES:
-        raise ValueError("metadata_input_exceeds_50_MiB:use_streaming_observation_import")
-    return target
-
-
-def read_json(path: str | Path, /, *, bounded: bool = False) -> PlainJsonValue:
-    """Read a JSON file bounded to 50 MiB."""
-    target = _metadata_path(path)
-    if bounded:
-        return load_cli_json(target)
-    with target.open(encoding="utf-8-sig") as stream:
-        value: PlainJsonValue = json.load(stream)
-        return value
-
-
-def emit(value: _CliPayload, output: str | Path | None, /) -> None:
-    """Serialize JSON with Unix LF endings and CP936-safe stdout fallback."""
-    text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    data = text.encode("utf-8")
-    if output:
-        atomic_write_bytes(Path(output), data)
-        return
-    try:
-        print(text, end="")
-    except UnicodeEncodeError:
-        print(json.dumps(value, ensure_ascii=True, indent=2, allow_nan=False))
-
-
-
-
-def _export_structure_sidecar(opts: _GraphOptions, case: Case, path: Path) -> _PlainObject:
-    from mindie_agent.sim.public.structure import export_structure
-
-    structure = export_structure(
-        case,
-        phase=opts.phase,
-        tokens=opts.tokens,
-        context=opts.context,
-        sequences=opts.sequences,
-        scope=opts.scope,
-        media_tokens_per_sequence=opts.media_tokens_per_sequence,
-        apply_body_defaults=opts.apply_body_defaults,
-        draft_prepare=opts.draft_prepare,
+def run_explain(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim explain`` with optional ``--against-trace`` diff."""
+    spec, receipt = build_spec_and_receipt(args)
+    request = build_step_request(args, spec)
+    fmt = _render_fmt(args)
+    report = explain(
+        spec,
+        request=request,
+        spec_field=args.spec_field,
+        kernel_id=args.kernel_id,
+        bottleneck=args.bottleneck,
+        fmt=fmt,
+        kv_pool_num_blocks=args.kv_pool_num_blocks,
     )
-    report = _report_object(project_json(structure))
-    data = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    path.write_bytes(data)
-    nodes = report["nodes"]
-    if not isinstance(nodes, list):
-        raise ModelingError("structure_export_requires_nodes")
-    return {
-        "structure_export": {
-            "path": str(path),
-            "nodes": len(nodes),
-            "graph_scope": report.get("graph_scope"),
+    reconcile_summary = None
+    if args.against_trace is not None:
+        observed = load_trace_kernels(args.against_trace)
+        expected = expected_kernels_from_prediction(report.prediction)
+        reconcile_summary = reconcile(
+            report.prediction,
+            expected,
+            observed,
+            explain_map=report.explain_map,
+            fmt=fmt,
+        )
+    payload, rendered = render_explain_output(
+        report,
+        fmt=fmt,
+        receipt=receipt,
+        reconcile_summary=reconcile_summary,
+    )
+    return CliCommandOutput(command="explain", payload=payload, rendered=rendered)
+
+
+def run_predict(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim predict`` in ``--step`` (default) or ``--service`` mode."""
+    spec, receipt = build_spec_and_receipt(args)
+    fmt = _render_fmt(args)
+    if args.service:
+        svc_pred = predict(spec, mode="service", kv_pool_num_blocks=args.kv_pool_num_blocks)
+        payload, rendered = render_service_prediction(svc_pred, fmt=fmt, receipt=receipt)
+        return CliCommandOutput(command="predict", payload=payload, rendered=rendered)
+    request = build_step_request(args, spec)
+    step_pred = predict(
+        spec,
+        request=request,
+        mode="step",
+        kv_pool_num_blocks=args.kv_pool_num_blocks,
+    )
+    payload, rendered = render_step_prediction(step_pred, fmt=fmt, receipt=receipt)
+    return CliCommandOutput(command="predict", payload=payload, rendered=rendered)
+
+
+def run_compare(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim compare`` with controlled counterfactual arms."""
+    spec, receipt = build_spec_and_receipt(args)
+    request = build_step_request(args, spec)
+    interventions = parse_interventions(args)
+    fmt = _render_fmt(args)
+    baseline = predict(
+        spec,
+        request=request,
+        mode="step",
+        kv_pool_num_blocks=args.kv_pool_num_blocks,
+    )
+    comparison = compare(
+        baseline,
+        target_reduction_pct=args.target_reduction_pct,
+        interventions=interventions,
+        kv_pool_num_blocks=args.kv_pool_num_blocks,
+    )
+    payload, rendered = render_comparison(baseline, comparison, fmt=fmt, receipt=receipt)
+    return CliCommandOutput(command="compare", payload=payload, rendered=rendered)
+
+
+def run_reconcile(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim reconcile`` against an observed trace or profiler capture."""
+    fmt = _render_fmt(args)
+    if args.capture is not None and args.kernel_csv is not None and args.case is not None:
+        runtime = require_reconciliation_runtime()
+        report_obj = plain_json_object(runtime.reconcile_case_from_cli_args(args))
+        rendered = format_json_document(report_obj)
+        return CliCommandOutput(command="reconcile", payload=report_obj, rendered=rendered)
+    if args.trace is None:
+        raise invalid_value_error(
+            "trace",
+            None,
+            reason="Reconcile requires --trace <kernel_details.csv|trace.json> (or --case + --capture + --kernel-csv).",
+            suggested_fix="Pass --trace <kernel_details.csv> alongside --from-script or --model/--hardware.",
+            code="SIM_CLI_MISSING_TRACE",
+        )
+    spec, receipt = build_spec_and_receipt(args)
+    request = build_step_request(args, spec)
+    report = explain(
+        spec,
+        request=request,
+        fmt=fmt,
+        kv_pool_num_blocks=args.kv_pool_num_blocks,
+    )
+    observed = load_trace_kernels(args.trace)
+    expected = expected_kernels_from_prediction(report.prediction)
+    summary = reconcile(
+        report.prediction,
+        expected,
+        observed,
+        explain_map=report.explain_map,
+        fmt=fmt,
+    )
+    payload, rendered = render_explain_output(
+        report,
+        fmt=fmt,
+        receipt=receipt,
+        reconcile_summary=summary,
+    )
+    payload["schema"] = "mindie-sim.reconcile/2"
+    payload["matched"] = summary.matched
+    if fmt == "json":
+        rendered = format_json_document(payload)
+    return CliCommandOutput(command="reconcile", payload=payload, rendered=rendered)
+
+
+def _build_sweep_candidates(
+    args: SimCliArgs, base_spec: SimulationSpec,
+) -> list[tuple[str, SimulationSpec]]:
+    tps: tuple[int | None, ...] = parse_int_grid(args.tp_grid, "tp_grid") or (None,)
+    dps: tuple[int | None, ...] = parse_int_grid(args.dp_grid, "dp_grid") or (None,)
+    eps: tuple[int | None, ...] = parse_int_grid(args.ep_grid, "ep_grid") or (None,)
+    pps: tuple[int | None, ...] = parse_int_grid(args.pp_grid, "pp_grid") or (None,)
+    batches: tuple[int | None, ...] = parse_int_grid(args.batch_grid, "batch_grid") or (None,)
+    quants: tuple[str | None, ...] = parse_csv_tokens(args.quant_grid) or (None,)
+    captures: tuple[str | None, ...] = parse_csv_tokens(args.graph_capture_grid) or (None,)
+
+    candidates: list[tuple[str, SimulationSpec]] = []
+    for tp, dp, ep, pp, bs, quant, cap in itertools.product(tps, dps, eps, pps, batches, quants, captures):
+        spec = base_spec
+        parts: list[str] = []
+        if tp is not None:
+            spec = spec.with_parallel(tp=tp)
+            parts.append(f"tp={tp}")
+        if dp is not None:
+            spec = spec.with_parallel(dp=dp)
+            parts.append(f"dp={dp}")
+        if ep is not None:
+            spec = spec.with_parallel(ep=ep)
+            parts.append(f"ep={ep}")
+        if pp is not None:
+            spec = spec.with_parallel(pp=pp)
+            parts.append(f"pp={pp}")
+        if bs is not None:
+            spec = spec.with_workload(concurrency=bs)
+            parts.append(f"bs={bs}")
+        if quant is not None:
+            spec = spec.with_opt(quant=quant)
+            parts.append(f"quant={quant}")
+        if cap is not None:
+            spec = spec.with_opt(
+                graph_capture="eager" if cap == "eager" else ("piecewise" if cap == "piecewise" else "full")
+            )
+            parts.append(f"cap={cap}")
+        eff_tp = resolve_or(spec.parallel.tp, 1)
+        eff_dp = resolve_or(spec.parallel.dp, 1)
+        eff_pp = resolve_or(spec.parallel.pp, 1)
+        eff_pcp = resolve_or(spec.parallel.pcp, 1)
+        needed = max(1, eff_tp * eff_dp * eff_pp * eff_pcp)
+        if needed != spec.hardware.num_devices:
+            spec = spec.with_hardware(num_devices=needed)
+        label = ",".join(parts) if parts else "baseline"
+        candidates.append((label, spec))
+    return candidates
+
+
+def run_sweep(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim sweep`` across orthogonal parameter grids with budget support."""
+    base_spec, _receipt = build_spec_and_receipt(args)
+    candidates = _build_sweep_candidates(args, base_spec)
+    fmt = _render_fmt(args)
+    rank_by: SweepRankKey = (
+        "tpot_ms"
+        if args.rank_by == "tpot_ms"
+        else ("throughput_tokens_per_s" if args.rank_by == "throughput_tokens_per_s" else "step_time_ns")
+    )
+    started = time.monotonic()
+    budget_s = args.budget_s
+    if budget_s is not None and budget_s <= 0.0:
+        raise invalid_value_error(
+            "budget_s",
+            budget_s,
+            reason="budget_s must be positive.",
+            suggested_fix="Provide a positive --budget-s value.",
+            code="SIM_CLI_INVALID_BUDGET",
+        )
+
+    def _eval_one(item: SimulationSpec) -> StepPrediction | ServicePrediction:
+        if args.mode == "service":
+            return predict(item, mode="service", kv_pool_num_blocks=args.kv_pool_num_blocks)
+        req = build_step_request(args, item)
+        return predict(item, request=req, mode="step", kv_pool_num_blocks=args.kv_pool_num_blocks)
+
+    evaluated_pairs: list[tuple[str, SimulationSpec]] = []
+    budget_exceeded = False
+    for label, cand in candidates:
+        if budget_s is not None and (time.monotonic() - started) >= budget_s:
+            budget_exceeded = True
+            break
+        evaluated_pairs.append((label, cand))
+
+    sweep_res = sweep(evaluated_pairs, evaluator=_eval_one, rank_by=rank_by)
+    elapsed_s = max(time.monotonic() - started, 0.0)
+    if budget_s is not None and elapsed_s >= budget_s and len(evaluated_pairs) < len(candidates):
+        budget_exceeded = True
+    badge: CalibrationBadge | None = None
+    for pt in sweep_res.points:
+        if pt.prediction is not None:
+            badge = pt.prediction.calibration
+            break
+    partial_receipt: PlainJsonObject | None = None
+    if budget_exceeded and budget_s is not None:
+        partial_receipt = {
+            "status": "partial_budget_exceeded",
+            "budget_exceeded": True,
+            "budget_s": budget_s,
+            "elapsed_s": round(max(elapsed_s, budget_s), 6),
+            "completed_candidates": len(evaluated_pairs),
+            "total_candidates": len(candidates),
         }
-    }
-
-
-def _plain_object(value: JsonObject) -> _PlainObject:
-    return {key: plain_json_value(item) for key, item in value.items()}
-
-
-def _report_object(value: JsonValue) -> _PlainObject:
-    return _plain_object(wire_mapping(value, "expected a JSON report object"))
-
-
-def _inspect_case(raw_case: _PlainObject) -> _PlainObject:
-    from mindie_agent.sim.prediction.body_defaults import effective_body_declaration
-    from mindie_agent.sim.prediction.capacity import Memory
-    from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
-    from mindie_agent.sim.prediction.graph import GraphPolicy
-    from mindie_agent.sim.prediction.implementation_selection import (
-        combine_summaries,
-        records_summary,
-        resolve,
+    payload, rendered = render_sweep_result(
+        sweep_res,
+        fmt=fmt,
+        sku=base_spec.hardware.sku,
+        calibration=badge,
+        partial_budget=partial_receipt,
     )
-    from mindie_agent.sim.prediction.scheduler.batching import Scheduler
-    from mindie_agent.sim.schema.case import Software
-    from mindie_agent.sim.schema.workload import IterationPlan
-
-    case = parse_case(raw_case)
-    memory = Memory(case)
-    memory_report: _PlainObject = memory.to_dict()
-    scheduler = Scheduler(case, list(case.workload.requests), memory)
-    plan = scheduler.schedule(min(r.arrival_ms for r in case.workload.requests))
-    if plan is None:
-        return {
-            "case": _plain_object(case.to_dict()),
-            "memory": memory_report,
-            "operators": [],
-            "operator_selection_summary": {},
-        }
-    views = tuple(plan.requests)
-    phase = next((view.phase for view in views), "decode")
-    effective, selection = effective_body_declaration(
-        case, phase, tokens=max(1, sum(view.q_len for view in views)), scope="body"
-    )
-    advance: Callable[[IterationPlan], Software] = scheduler.next_runtime
-    runtime = advance(plan)
-    bucket, replay_scope = GraphPolicy().select(views, runtime)
-    padded = max(sum(view.q_len for view in views), bucket or 0)
-    runtime, records = resolve(
-        runtime, views, padded_tokens=padded, replay_scope=replay_scope
-    )
-    frontend = Frontend(attention_policy=attention_policy_from_fields(runtime.attention_policy))
-    work = frontend.lower_iteration_logical(plan, effective.model, runtime, effective.machine)
-    summary = combine_summaries([
-        selection.get("operator_selection_summary"),
-        records_summary(
-            arch_family=effective.machine.arch_family, phase=phase, records=records
-        ),
-    ])
-    return {
-        "case": _plain_object(case.to_dict()),
-        "memory": memory_report,
-        "operators": [
-            {**_report_object(project_json(node)), "deps": [*node.data_deps, *node.control_deps]}
-            for node in work.nodes
-        ],
-        "operator_selection_summary": plain_json_value(project_json(summary)),
-    }
+    if args.stdout_only:
+        payload["artifact_availability"] = "not_published_stdout_only"
+    if budget_exceeded:
+        return CliCommandOutput(
+            command="sweep",
+            payload=payload,
+            rendered=rendered,
+            exit_code=3,
+            domain_error_code="SIM_BUDGET_EXHAUSTED",
+        )
+    return CliCommandOutput(command="sweep", payload=payload, rendered=rendered)
 
 
-def _origin_step_span_ms(receipt: EvaluatedOriginReceipt, case: Case, *, include_submission: bool) -> float:
-    duration = receipt.summary.step_span_ns / NS_PER_MS
-    if include_submission:
-        submission = submission_policy_for(case.runtime.submission)
-        duration += submission.scheduler_ms + submission.completion_ms
-    return duration
-
-
-def _project_step_graph(
-    receipt: EvaluatedOriginReceipt, plan: PhysicalKernelPlan, operators: JsonObject,
-    *, duration_ms: float, include_submission: bool, isolated: bool, event_limit: int,
-) -> JsonObject:
-    bindings = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
-    timeline: list[JsonValue] = []
-    for kernel in receipt.kernels:
-        replica, stage, rank, op_id = kernel.occurrence_key
-        op = bindings[kernel.occurrence_key]
-        timeline.append({
-            "replica": replica, "stage": stage, "rank": rank, "op_id": op_id,
-            "family": kernel.family, "recipe": kernel.implementation_id,
-            "start_ms": kernel.start_us / US_PER_MS,
-            "end_ms": (kernel.start_us + kernel.duration_us) / US_PER_MS,
-            "duration_ms": kernel.duration_us / US_PER_MS,
-            "deps": [*op.data_deps, *op.control_deps],
-        })
-    def end_ns(kernel: EvaluatedKernelReceipt) -> int:
-        return kernel.end_ns
-
-    events: list[JsonValue] = [
-        {"name": kernel.occurrence_key[-1], "occurrence": list(kernel.occurrence_key),
-         "start_ms": kernel.start_us / US_PER_MS, "end_ms": kernel.end_ns / NS_PER_MS}
-        for kernel in sorted(receipt.kernels, key=end_ns)[-event_limit:]
-    ] if event_limit else []
-    report: JsonObject = {
-        "schema": "mindie-sim.graph/1",
-        "boundary": "submitted_device_graph" if include_submission else "device_graph",
-        "duration_ms": duration_ms,
-        "input_ready_ms": 0.0, "complete_ms": duration_ms,
-        "replicas": operators["replicas"], "operator_occurrences": len(timeline),
-        "timeline": timeline, "events": events,
-        "physical_plan_sha256": plan.physical_plan_sha256,
-        "receipt_sha256": receipt.receipt_sha256,
-    }
-    if isolated:
-        summary = receipt.summary
-        report["isolated"] = operators
-        report["bounds"] = {
-            "precedence": {"duration_ms": summary.l_star_critical_path_us / US_PER_MS},
-            "resource_capacity_ms": summary.l_star_resource_cut_us / US_PER_MS,
-            "combined_ms": summary.l_star_step_us / US_PER_MS,
-            "interpretation": "lower_bounds_for_this_declared_graph_not_optimization_savings",
-        }
-    return report
-
-
-def _project_step_efficiency(
-    receipt: EvaluatedOriginReceipt, request: StepRequest, operators: JsonObject, *, duration_ms: float,
-) -> JsonObject:
-    summary = receipt.summary
-    device_span_fraction = (summary.step_span_ns / NS_PER_MS) / duration_ms if duration_ms > 0 else 1.0
-    sequences = (
-        max(len(views) for _, views in request.requests_by_replica)
-        if request.requests_by_replica else request.sequences
-    )
-    return {
-        "schema": "mindie-sim.efficiency/1",
-        "geometry": {"phase": request.phase, "tokens": request.tokens, "context": request.context,
-                     "sequences": sequences if isinstance(sequences, int) else list(sequences), "scope": request.scope},
-        "total_flops": sum(kernel.compute_ops for kernel in receipt.kernels),
-        "total_vector_ops": sum(kernel.vector_ops for kernel in receipt.kernels),
-        "total_hbm_bytes": sum(kernel.hbm_total_bytes for kernel in receipt.kernels),
-        "total_link_bytes": sum(kernel.link_bytes for kernel in receipt.kernels),
-        "operator_sum_ms": operators["operator_sum_ms"],
-        "graph_duration_ms": duration_ms,
-        "network_cube_mfu": summary.mfu * device_span_fraction,
-        "network_vec_mfu": summary.vec_mfu * device_span_fraction,
-        "network_mbu": summary.mbu * device_span_fraction,
-        "network_link_util": summary.link_util * device_span_fraction,
-        "network_roofline_efficiency": summary.overlap_efficiency * device_span_fraction,
-        "critical_path_roofline_ms": summary.l_star_critical_path_us / US_PER_MS,
-        "physical_resource_cut_ms": summary.l_star_resource_cut_us / US_PER_MS,
-        "operators": operators["operators"],
-        "physical_plan_sha256": receipt.physical_plan_sha256,
-        "receipt_sha256": receipt.receipt_sha256,
-    }
-
-
-def _dispatch_predict_step(args: argparse.Namespace) -> _CliPayload:
-    opts: _StepViewOptions = args
-    match args:
-        case _Namespace(
-            view=str(view), include_submission=bool(include_submission),
-            isolated=bool(isolated), event_limit=int(event_limit),
-        ):
-            pass
-        case _:
-            raise CliUsageError("predict-step requires parsed view and replay options")
-    for enabled, flag, views in (
-        (include_submission, "--include-submission", ("graph", "efficiency")),
-        (isolated, "--isolated", ("graph",)),
-        (event_limit, "--event-limit", ("graph",)),
-    ):
-        if enabled and view not in views:
-            raise ModelingError(f"predict_step_flag_requires_view:{flag}:{','.join(views)}")
-    if event_limit < 0:
-        raise ModelingError("event_limit_must_be_nonnegative")
-    if view != "step" and (
-        opts.extension_path or opts.extension_package or opts.extension_entry_point
-        or opts.discover_installed or opts.provider is not None
-    ):
-        raise ModelingError("predict_step_extension_requires_view:step")
-    from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
-    from mindie_agent.sim.public.reporting import (
-        project_origin_operator_report,
-        verify_surface_projection,
-    )
-
-    raw = _read_mapping(opts.case)
-    _reject_diagnostic(raw)
-    case = parse_case(raw)
-    resolved = resolve_step_request(
-        case, phase=_slot(opts.phase), tokens=_slot(opts.tokens), context=_slot(opts.context),
-        sequences=_slot(opts.sequences), scope=_slot(opts.scope), step_id=_slot(opts.step_id),
-        media_tokens_per_sequence=_slot(opts.media_tokens_per_sequence), draft_prepare=opts.draft_prepare,
-        evidence=ProfileStepEvidence.from_software(case.runtime),
-    )
-    resolved = replace(resolved, request=replace(resolved.request, admission_mode=opts.admission_mode))
-    request = resolved.request
-    provenance = plain_json_value(project_json(resolved))
-    with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
-        if view == "step":
-            step: _PlainObject = evaluate_prediction_step(args, case, request, primitives=store)
-            return {**step, "step_request": provenance}
-        spine, _, _, plan = compile_origin_step(case, request, primitives=store)
-        receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
-        operators = project_origin_operator_report(plan, receipt, case=case)
-        verify_surface_projection((receipt,), {"physical_plan_sha256": plan.physical_plan_sha256})
-        if view == "operators":
-            body = {**operators, "physical_plan_sha256": plan.physical_plan_sha256,
-                    "receipt_sha256": receipt.receipt_sha256}
-        else:
-            duration_ms = _origin_step_span_ms(receipt, case, include_submission=include_submission)
-            if view == "graph":
-                body = _project_step_graph(
-                    receipt, plan, operators, duration_ms=duration_ms, include_submission=include_submission,
-                    isolated=isolated, event_limit=event_limit,
-                )
+def _hardware_catalog_rows(query: str) -> list[PlainJsonValue]:
+    rows: list[PlainJsonValue] = []
+    for sku, raw in sorted(ascend_profiles().items()):
+        if query and query not in sku.lower():
+            continue
+        arch = str(raw["architecture"]) if "architecture" in raw else ""
+        device = wire_mapping(raw["device"], "catalog_hardware_device")
+        mem_raw = device.get("memory_bytes")
+        mem_bytes = int(mem_raw) if isinstance(mem_raw, int) and not isinstance(mem_raw, bool) else 0
+        aliases: list[PlainJsonValue] = []
+        for alias in ascend_sku_aliases(sku):
+            topo = HARDWARE_TOPOLOGY_ALIASES.get(alias)
+            if topo is not None and topo[1] is not None:
+                aliases.append(f"{alias} ({topo[1]})")
             else:
-                body = _project_step_efficiency(receipt, request, operators, duration_ms=duration_ms)
-    return _report_object(project_json({
-        **body,
-        "graph_scope": request.scope,
-        "tokens_per_sequence": request.tokens,
-        "sequences": request.sequences,
-        "sequences_per_replica": request.sequences,
-        "draft_prepare": request.draft_prepare,
-        "deployment_scope": "saved_profile_replicas" if request.requests else "first_independent_dp_cohort",
-        "step_request": provenance,
-    }))
+                aliases.append(alias)
+        rows.append({
+            "sku": sku,
+            "architecture": arch,
+            "memory_bytes": mem_bytes,
+            "memory_gib": round(mem_bytes / _BYTES_PER_GIB, 2),
+            "aliases": aliases,
+        })
+    return rows
 
 
-def _dispatch_optimize(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
-    opts: _OptimizeOptions = args
-    from mindie_agent.sim.export.modeling import modeling_payload
-    from mindie_agent.sim.primitives.loader import load_primitives
-
-    case = parse_case(_read_mapping(opts.case))
-    if opts.stack and (not case.runtime.spine_contract.present or opts.stack != case.runtime.spine_contract.value.stack_id):
-        raise ModelingError("modeling_stack_must_match_composed_case")
-    tracker.stage("evaluate_cases", item=opts.case, items_total=1)
-    req = StepRequest(
-        phase=opts.phase,
-        tokens=opts.tokens,
-        context=opts.context,
-        sequences=opts.sequences,
-        scope=opts.scope,
-        admission_mode=opts.admission_mode,
-    )
-    result = sdk_api.evaluate_modeling(
-        case, req, search=True, max_trials=opts.max_trials,
-        primitive_table=load_primitives(Path(opts.primitives)) if opts.primitives else None,
-    )
-    tracker.advance(item=opts.case)
-    tracker.stage("materialize_receipt", carry_items=True)
-    return _plain_object(modeling_payload(result, opportunity_limit=3 if _stdout_only(args) else None))
+def _model_catalog_rows(query: str) -> list[PlainJsonValue]:
+    alias_map: dict[str, list[str]] = {}
+    for alias, target in MODEL_ALIASES.items():
+        alias_map.setdefault(target, []).append(alias)
+    rows: list[PlainJsonValue] = []
+    for key in sorted(CATALOG):
+        if query and query not in key.lower():
+            continue
+        aliases: list[PlainJsonValue] = [str(a) for a in sorted(alias_map[key])] if key in alias_map else []
+        rows.append({"name": key, "aliases": aliases})
+    return rows
 
 
-def _dispatch_headroom(args: argparse.Namespace) -> _PlainObject:
-    opts: _HeadroomOptions = args
-    mode = opts.admission_mode
-    request = StepRequest(
-        opts.phase, opts.tokens, opts.context, opts.sequences, opts.scope, admission_mode=mode,
-    )
-    case = sdk_api.compose_case(opts.model, opts.hardware, options={
-        "_stack_phase": opts.phase, "admission_mode": mode, "language_model_only": opts.language_model_only,
-        "tp": opts.tp, "dp": opts.dp, "ep": opts.ep, "pp": opts.pp, "quant": opts.quant,
-    })
-    result = sdk_api.compare_simulator_vs_modeler_headroom(case, request)
-    return {
-        "model_id": result.model_id, "hw_sku": result.hw_sku, "phase": result.phase, "scope": result.scope,
-        "units": result.units, "simulator_admission_mode": result.simulator_admission_mode.value,
-        "simulator_provenance_tier": result.simulator_provenance_tier.value,
-        "modeler_provenance_tier": result.modeler_provenance_tier.value,
-        "simulator_step_us": result.simulator_step_us, "modeler_ideal_step_us": result.modeler_ideal_step_us,
-        "roofline_floor_us": result.roofline_floor_us, "roofline_resource_cut_us": result.roofline_resource_cut_us,
-        "roofline_critical_path_us": result.roofline_critical_path_us,
-        "headroom_vs_ideal_us": result.headroom_vs_ideal_us, "headroom_vs_roofline_us": result.headroom_vs_roofline_us,
-        "headroom_vs_ideal_ratio": result.headroom_vs_ideal_ratio, "headroom_vs_roofline_ratio": result.headroom_vs_roofline_ratio,
-        "_stdout_markdown": (
-            f"**{result.model_id} on {result.hw_sku}** ({result.phase}, {result.scope})\n\n"
-            f"- Simulator ({result.simulator_provenance_tier}): {result.simulator_step_us:.3f} us\n"
-            f"- Ideal target ({result.modeler_provenance_tier}): {result.modeler_ideal_step_us:.3f} us\n"
-            f"- Roofline floor: {result.roofline_floor_us:.3f} us\n"
-            f"- Headroom to ideal target: {result.headroom_vs_ideal_us:.3f} us ({result.headroom_vs_ideal_ratio:.3f}×)\n"
-            f"- Headroom to roofline: {result.headroom_vs_roofline_us:.3f} us ({result.headroom_vs_roofline_ratio:.3f}×)"
-        ),
-    }
+def _preset_catalog_rows(query: str) -> list[PlainJsonValue]:
+    alias_map: dict[str, list[str]] = {}
+    for alias, target in ARCHITECTURE_PRESET_ALIASES.items():
+        alias_map.setdefault(target, []).append(alias)
+    rows: list[PlainJsonValue] = []
+    for key in sorted(ARCHITECTURE_PRESET_CATALOG):
+        if query and query not in key.lower():
+            continue
+        aliases: list[PlainJsonValue] = [str(a) for a in sorted(alias_map[key])] if key in alias_map else []
+        rows.append({"name": key, "aliases": aliases})
+    return rows
 
 
-def _dispatch_sdk(args: argparse.Namespace) -> _CliPayload:
-    cmd: str = args.command
-    opts: _ServingOptions = args
-    if cmd in {"predict", "predict-service"}:
-        scope: Scope | Literal["serving"] | None = args.scope
-        geometry = (opts.phase, opts.tokens, opts.context, opts.sequences)
-        step_selected = opts.step_id is not None or any(value is not None for value in geometry)
-        if scope == "serving" and step_selected:
-            raise ModelingError("predict_serving_scope_conflicts_with_step_geometry")
-        raw = _read_mapping(opts.case)
-        _reject_diagnostic(raw)
-        case = parse_case(raw)
-        prov = case.runtime.profiler_provenance
-        saved_step = (
-            cmd == "predict"
-            and prov.present
-            and prov.value.profile_step_geometry.present
+def run_catalog(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim catalog`` to inspect models, SKUs, presets, and quant."""
+    fmt = _render_fmt(args)
+    if args.name:
+        target = args.name.strip()
+        low = target.lower()
+        is_known_model = (
+            low in CATALOG
+            or low in MODEL_ALIASES
+            or low in ARCHITECTURE_PRESET_CATALOG
+            or low in ARCHITECTURE_PRESET_ALIASES
+            or Path(target).expanduser().exists()
         )
-        fixed_step = scope != "serving" and (step_selected or saved_step or scope in {"model", "body"})
-        if opts.event_limit and fixed_step:
-            raise ModelingError("predict_event_limit_requires_serving_replay")
-        if opts.event_limit < 0:
-            raise ModelingError("event_limit_must_be_nonnegative")
-        replay = ReplayOptions(event_limit=opts.event_limit)
-        with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
-            if fixed_step:
-                resolved = resolve_step_request(
-                    case, phase=_slot(opts.phase), tokens=_slot(opts.tokens), context=_slot(opts.context),
-                    sequences=_slot(opts.sequences), scope=_slot(opts.scope), step_id=_slot(opts.step_id),
-                    evidence=ProfileStepEvidence.from_software(case.runtime),
-                )
-                resolved = replace(resolved, request=replace(resolved.request, admission_mode=opts.admission_mode))
-                step = sdk_api.evaluate_step(case, resolved.request, primitives=store)
-                return {**_report_object(project_json(step)), "step_request": plain_json_value(project_json(resolved))}
-            result = sdk_api.evaluate_service(case, replay=replay, primitives=store, admission_mode=opts.admission_mode)
-        payload = _report_object(project_json(result))
-        summary = _plain_mapping(payload["summary"], "expected a serving summary object")
-        for field in ("admission_mode", "provenance_tier", "ledger_sha256"):
-            if field in summary:
-                payload[field] = summary[field]
-        if "traces" in summary:
-            traces = summary["traces"]
-            if not isinstance(traces, list):
-                raise ModelingError("expected a serving trace array")
-            summary["traces"] = traces[:max(0, opts.trace_limit)]
-        return payload
-    if cmd == "predict-step":
-        return _dispatch_predict_step(args)
-    if cmd == "predict-tiers":
-        raw = _read_mapping(opts.case)
-        _reject_diagnostic(raw)
-        case = parse_case(raw)
-        resolved = resolve_step_request(
-            case, phase=_slot(opts.phase), tokens=_slot(opts.tokens), context=_slot(opts.context),
-            sequences=_slot(opts.sequences), scope=_slot(opts.scope), step_id=_slot(opts.step_id),
-            evidence=ProfileStepEvidence.from_software(case.runtime),
-        )
-        resolved = replace(resolved, request=replace(resolved.request, admission_mode=opts.admission_mode))
-        isolated: bool = args.isolated
-        replay = ReplayOptions(isolated=isolated, event_limit=opts.event_limit)
-        with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
-            tiers = sdk_api.evaluate_three_tiers(case, resolved.request, replay=replay, primitives=store)
-        return _plain_object({**tiers.wire_fields(project_json), "step_request": project_json(resolved)})
-    return None
-
-
-def _kv_transfer_gbps(args: _KvTransferOptions) -> float | None:
-    if args.kv_transfer_bytes_per_s is not None:
-        return args.kv_transfer_bytes_per_s / BYTES_PER_GB
-    return args.kv_transfer_bw_gbps
-
-
-def _dispatch_sweep(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
-    opts: _SweepOptions = args
-    from mindie_agent.sim.sweep.engine import enumerate_case_candidates
-
-    from .options import apply_case_mapping_overrides, case_overrides, load_hardware_derivations
-
-    overrides: _PlainObject = _report_object(project_json(case_overrides(args)))
-    case_data: _PlainObject = _report_object(project_json(apply_case_mapping_overrides(_read_mapping(opts.case), overrides)))
-    parsed = parse_case(case_data)
-    grids = [int(item) for item in opts.num_devices_grid.split(",")] if opts.num_devices_grid else None
-    dcp = [int(item) for item in opts.dcp_candidates.split(",")] if opts.dcp_candidates else None
-    explicit = (
-        _record_list(read_json(opts.candidates, bounded=True), "expected an array of sweep candidates")
-        if opts.candidates else None
-    )
-    derivations: list[_PlainObject] | None = None
-    if opts.hardware_derivations:
-        derivations = [_report_object(project_json(row)) for row in load_hardware_derivations(opts.hardware_derivations)]
-    devices = opts.num_devices or len(parsed.machine.dies)
-    if opts.mode == "topology":
-        if opts.arrival_rps is not None or _kv_transfer_gbps(opts) is not None:
-            raise CliUsageError("KV transfer rate and --arrival-rps require a PD sweep")
-        count = 0
-        for width in grids or [devices]:
-            candidates: list[_PlainObject] = enumerate_case_candidates(
-                parsed, num_devices=width, allow_dp=True, allow_ep=True, allow_pp=opts.allow_pp,
-                allow_pcp=opts.allow_pcp, allow_dcp=opts.allow_dcp, candidate_tps=None,
-                ep_candidates=None, pp_candidates=None, pcp_candidates=None,
-                dcp_candidates=dcp, explicit=explicit,
-            )
-            count += len(candidates)
-        count *= max(1, len(derivations or ()))
-    else:
-        count = max(1, devices - 1) if opts.mode == "pd" else devices
-    with simulation_run(args, count, heartbeat=opts.mode != "auto") as execution:
-        return _run_sweep(opts, tracker, case_data, grids, dcp, explicit, derivations, execution)
-
-
-def _run_sweep(
-    args: _SweepOptions, tracker: ProgressTracker, case_data: _PlainObject,
-    grids: list[int] | None, dcp_candidates: list[int] | None,
-    explicit: list[_PlainObject] | None, derivations: list[_PlainObject] | None,
-    execution: SimulationRun,
-) -> _PlainObject:
-    from mindie_agent.sim.sweep import (
-        reconstruct_sweep_summary,
-        solve_optimal_deployment,
-        sweep_pd_disaggregation_ratios,
-        sweep_topologies_iter,
-    )
-
-    if args.mode == "auto":
-        tracker.stage("build_topology", item=args.case)
-        parsed = parse_case(case_data)
-        tracker.stage("evaluate_cases", item=args.case, items_total=1)
-        result: _PlainObject = solve_optimal_deployment(
-            _plain_object(parsed.model.to_dict()),
-            parsed.machine.to_dict(),
-            num_devices=args.num_devices,
-            prompt_tokens=args.prompt_tokens,
-            output_tokens=args.output_tokens,
-            ttft_sla_ms=args.ttft_sla_ms,
-            tpot_sla_ms=args.tpot_sla_ms,
-            deployment=args.deployment, admission_mode=args.admission_mode,
-            pd_transfer_mode=args.pd_transfer_mode,
-            kv_transfer_bw_gbps=_kv_transfer_gbps(args),
-            arrival_rps=args.arrival_rps,
-            pool_dram_ratio=args.pool_dram_ratio,
-            pool_ssd_ratio=float(args.pool_ssd_ratio or DEFAULT_POOL_RATIO),
-            pool_prefix_hit_ratio=float(args.pool_prefix_hit_ratio or DEFAULT_POOL_RATIO),
-            ddr_bw_gbps=args.ddr_bw_gbps,
-            ssd_bw_gbps=args.ssd_bw_gbps,
-            granted_workers=execution.workers,
-            deadline_monotonic=execution.deadline,
-            budget_s=execution.budget_s,
-            quiet=args.quiet,
-        )
-        tracker.advance(item=args.case)
-        return result
-    if args.mode == "pd":
-        if args.num_devices is None:
-            raise missing_scenario_error(("num_devices",))
-        decode_data = _read_mapping(args.decode_case) if args.decode_case else case_data
-        tracker.stage("evaluate_cases", item=args.case, items_total=1)
-        result = sweep_pd_disaggregation_ratios(
-            case_data,
-            decode_data,
-            total_dies=int(args.num_devices),
-            prompt_tokens=args.prompt_tokens,
-            output_tokens=args.output_tokens,
-            ttft_sla_ms=args.ttft_sla_ms,
-            tpot_sla_ms=args.tpot_sla_ms,
-            kv_transfer_bw_gbps=_kv_transfer_gbps(args),
-            arrival_rps=args.arrival_rps,
-            pd_transfer_mode=args.pd_transfer_mode or "direct_blocking_d2d", admission_mode=args.admission_mode,
-            pool_dram_ratio=args.pool_dram_ratio,
-            pool_ssd_ratio=float(args.pool_ssd_ratio or DEFAULT_POOL_RATIO),
-            pool_prefix_hit_ratio=float(args.pool_prefix_hit_ratio or DEFAULT_POOL_RATIO),
-            ddr_bw_gbps=args.ddr_bw_gbps,
-            ssd_bw_gbps=args.ssd_bw_gbps,
-        )
-        tracker.advance(item=args.case)
-        if result["best_configuration"] is None:
-            result.update(domain_outcome="infeasible", error_code="SIM_NO_ADMISSIBLE_PLACEMENT",
-                          infeasible_receipt={"reason": "no_feasible_pd_ratio", "tried_dies": [args.num_devices]})
-        return result
-    tracker.stage("build_topology", item=args.case)
-    if args.resume and not (args.output_jsonl or args.checkpoint_jsonl):
-        raise CliUsageError("--resume requires --checkpoint-jsonl or --output-jsonl")
-    completed: set[str] = set()
-    best: _PlainObject | None = None
-
-    def progress(row: _PlainObject) -> None:
-        nonlocal best
-        candidate_id = str(row["candidate_id"])
-        completed.add(candidate_id)
-        if row.get("feasible") and (best is None or _feasible_tps(row) > _feasible_tps(best)):
-            best = row
-        execution.heartbeat.update(len(completed), execution.candidate_count, execution.workers)
-        tracker.advance(item=candidate_id)
-        if args.progress:
-            print(
-                f"{candidate_id} {row.get('status', '')} "
-                f"{row.get('evaluation_stage', '')} d={row.get('num_devices', '')} "
-                f"b1={row.get('step_ms_at_b1')}",
-                file=sys.stderr, flush=True,
-            )
-
-    tracker.stage("evaluate_cases", item=args.case, items_total=len(explicit) if explicit and not args.two_stage else None)
-    rows: Iterator[_PlainObject] = sweep_topologies_iter(
-        case_data,
-        candidates=explicit,
-        num_devices=args.num_devices,
-        num_devices_grid=grids,
-        sla_ms=args.sla_ms,
-        context=args.context,
-        tokens_per_seq=args.tokens_per_seq,
-        output_budget=args.output_budget,
-        max_sequences_per_dp=args.max_sequences_per_dp,
-        phase=args.phase,
-        scope=args.scope,
-        admission_mode=args.admission_mode,
-        allow_pp=args.allow_pp,
-        allow_pcp=args.allow_pcp,
-        allow_dcp=args.allow_dcp,
-        dcp_candidates=dcp_candidates,
-        hardware_derivations=derivations,
-        two_stage=args.two_stage,
-        finalist_top_k=args.finalist_top_k,
-        candidate_timeout_s=args.candidate_timeout_s,
-        deadline_monotonic=execution.deadline,
-        jobs=execution.workers,
-        output_jsonl=args.output_jsonl,
-        checkpoint_jsonl=args.checkpoint_jsonl,
-        isolate_workers=args.isolate_workers,
-        resume=args.resume,
-        progress_callback=progress,
-    )
-
-    def ranked_rows() -> Iterator[_PlainObject]:
-        yield from rows
-        tracker.stage("rank_pareto", carry_items=True)
-
-    try:
-        result = reconstruct_sweep_summary(ranked_rows())
-    except TimeoutError:
-        if monotonic() < execution.deadline:
-            raise
-        record_degraded(
-            "SIM_BUDGET_EXHAUSTED", "Topology sweep reached its deadline.", component="sim.cli",
-            fallback_used="partial_sweep_receipt",
-        )
-        partial: _PlainObject = _report_object(project_json(execution.partial(len(completed), best)))
-        return partial
-    candidates = _record_list(result["candidates"], "expected sweep candidate receipts")
-    pending = sum(row.get("status") in {"screened", "timeout"} for row in candidates)
-    if any(row.get("status") == "timeout" for row in candidates) or (pending and not result["pareto_frontier"]):
-        result.update(
-            domain_outcome="partial", error_code="SIM_UNRESOLVED_TAIL",
-            coverage_receipt={"status": "unresolved", "total_candidates": len(candidates),
-                              "unresolved_candidates_total": pending},
-        )
-    elif not result["pareto_frontier"]:
-        tried_dies: list[PlainJsonValue] = list(sorted({_integer(row["num_devices"]) for row in candidates}))
-        result.update(
-            domain_outcome="infeasible", error_code="SIM_NO_ADMISSIBLE_PLACEMENT",
-            infeasible_receipt={"reason": "no_feasible_topology",
-                                "tried_dies": tried_dies},
-        )
-    return result
-
-
-def _dispatch_sla(args: argparse.Namespace) -> _CliPayload:
-    opts: _SlaOptions = args
-    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-    from mindie_agent.sim.prediction.network.sla import DEFAULT_SLA_SCENARIOS
-
-    from .options import apply_case_mapping_overrides, case_overrides
-
-    overrides: _PlainObject = _report_object(project_json(case_overrides(args)))
-    case_data: _PlainObject = _report_object(project_json(apply_case_mapping_overrides(_read_mapping(opts.case), overrides)))
-    parsed = parse_case(case_data)
-    slo = parsed.slo.ttft_ms if opts.phase == "prefill" else parsed.slo.tpot_ms
-    resolved_sla = opts.sla_ms if opts.sla_ms is not None else slo.value if slo.present else None
-    resolved_output = opts.output_budget
-    if resolved_output is None:
-        scenario_declared = parsed.runtime.stack_context.scenario_declared
-        reqs = parsed.workload.requests
-        if scenario_declared.value_or(True) and reqs and reqs[0].request_id != "__structure_probe__":
-            resolved_output = reqs[0].output_tokens
-    context = opts.context
-    missing = [
-        name for name, val in (
-            ("sla_ms", resolved_sla),
-            ("context", context),
-            ("output_budget", resolved_output),
-        ) if val is None
-    ]
-    if resolved_sla is None or context is None or resolved_output is None:
-        raise missing_scenario_error(missing)
-    has_custom_scale = any(
-        v is not None for v in (
-            opts.hbm_bw_scale, opts.cube_flops_scale, opts.vector_ops_scale,
-            opts.link_bw_scale, opts.hbm_capacity_scale,
-        )
-    )
-    scenarios: list[_PlainObject] | None
-    if opts.scenarios:
-        scenarios = _record_list(read_json(opts.scenarios), "expected an array of SLA scenarios")
-    elif has_custom_scale:
-        scenarios = [
-            {
-                "id": "baseline", "label": "1x Baseline",
-                "hbm_bw_scale": 1.0, "cube_flops_scale": 1.0,
-                "vector_ops_scale": 1.0, "link_bw_scale": 1.0,
-                "hbm_capacity_scale": 1.0,
-            },
-            {
-                "id": "scaled", "label": "Custom Scaled",
-                "hbm_bw_scale": 1.0 if opts.hbm_bw_scale is None else opts.hbm_bw_scale,
-                "cube_flops_scale": 1.0 if opts.cube_flops_scale is None else opts.cube_flops_scale,
-                "vector_ops_scale": 1.0 if opts.vector_ops_scale is None else opts.vector_ops_scale,
-                "link_bw_scale": 1.0 if opts.link_bw_scale is None else opts.link_bw_scale,
-                "hbm_capacity_scale": 1.0 if opts.hbm_capacity_scale is None else opts.hbm_capacity_scale,
-            },
-        ]
-    else:
-        scenarios = None
-    scenario_count = len(scenarios) if scenarios is not None else (
-        len(DEFAULT_SLA_SCENARIOS) if opts.sensitivity == "full" else 1
-    )
-    # The canonical solver evaluates scenarios serially at this entrypoint.
-    with simulation_run(args, scenario_count, serial=True) as execution:
-        report = CanonicalOriginSpine.solve_sla_sizing(
-            normalize_json_object(case_data),
-            sla_ms=float(resolved_sla),
-            context=context,
-            tokens_per_seq=opts.tokens_per_seq,
-            emitted_tokens_per_seq=opts.emitted_tokens_per_seq,
-            max_sequences_per_dp=opts.max_sequences_per_dp,
-            phase=opts.phase,
-            scope=opts.scope,
-            output_budget=int(resolved_output),
-            admission_mode=opts.admission_mode,
-            scenarios=scenarios,
-            sensitivity=opts.sensitivity,
-            deadline_monotonic=execution.deadline,
-            jobs=execution.workers,
-        )
-        execution.heartbeat.update(scenario_count, scenario_count, execution.workers)
-    result = _report_object(project_json(report))
-    result["sensitivity"] = opts.sensitivity
-    result["jobs"] = execution.workers
-    rows = report["scenarios"]
-    unresolved = sum(row.get("feasibility_status") == "unresolved" for row in rows)
-    if unresolved:
-        result.update(
-            domain_outcome="partial", error_code="SIM_UNRESOLVED_TAIL",
-            coverage_receipt={"status": "unresolved", "total_candidates": len(rows),
-                              "unresolved_candidates_total": unresolved},
-        )
-    elif rows and not any(row["feasible"] for row in rows):
-        oom = all(row.get("feasibility_status") == "capacity_infeasible" for row in rows)
-        result.update(
-            domain_outcome="infeasible",
-            error_code="SIM_INFEASIBLE_HBM_OOM" if oom else "SIM_INFEASIBLE_SLA",
-            infeasible_receipt={"reason": "hbm_capacity_oom" if oom else "sla_infeasible",
-                                "tried_dies": [len(parsed.machine.dies)]},
-        )
-    return result
-
-
-def _integer(value: PlainJsonValue) -> int:
-    if isinstance(value, (int, float, str)):
-        return int(value)
-    raise ModelingError("expected an integer field")
-
-
-def _feasible_tps(row: _PlainObject) -> float:
-    if "tps_feasible" not in row:
-        return 0.0  # An unevaluated candidate contributes nothing to this ranking.
-    value = row["tps_feasible"]
-    if isinstance(value, (int, float)):
-        return value
-    raise ModelingError("expected numeric feasible TPS")
-
-
-def _dispatch_catalog(args: argparse.Namespace) -> _CliPayload:
-    """Fast (< 50ms) discovery for models, hardware SKUs, topology presets, and quant modes."""
-    match args:
-        case _Namespace(hardware=bool(want_hw)):
-            pass
-        case _:
-            want_hw = False
-    match args:
-        case _Namespace(presets=bool(want_presets)):
-            pass
-        case _:
-            want_presets = False
-    match args:
-        case _Namespace(quant=bool(want_quant)):
-            pass
-        case _:
-            want_quant = False
-    if not (want_hw or want_presets or want_quant):
-        from mindie_agent.sim.model_catalog import list_models, load_model
-        match args:
-            case _Namespace(name=str(name)) if name:
-                return load_model(name).to_dict()
-            case _:
-                return list_models()
-
-    out: JsonObject = {"schema": "mindie-sim.catalog/1"}
-    if want_hw:
-        from mindie_agent.sim.public.workflow_catalog import list_hardware_skus
-
-        fields = (
-            "sku", "architecture", "aliases", "base_sku", "memory_bytes", "hbm_gib",
-            "hbm_bw_tbps", "compute_peaks", "matrix_peaks_tflops", "vector_peaks_tops",
-            "aic_count", "aiv_count", "l0_calibrated", "evidence_basis",
-        )
-        hardware = [normalize_json_object(row) for row in list_hardware_skus(include_derived=True)]
-        out["hardware"] = [
-            {field: row[field] for field in fields if field in row}
-            for row in hardware
-        ]
-    if want_presets:
-        from mindie_agent.sim.backends.ascend import ASCEND_TOPOLOGY_PRESETS
-        out["presets"] = {name: project_json(cfg) for name, cfg in sorted(ASCEND_TOPOLOGY_PRESETS.items())}
-    if want_quant:
-        from mindie_agent.sim.catalog.quant import QUANTIZATION_PRESETS
-        from mindie_agent.sim.compose.inputs import _QUANT_ALIASES
-        presets: list[JsonValue] = list(sorted(QUANTIZATION_PRESETS))
-        out["quant"] = {
-            "presets": presets,
-            "aliases": dict(sorted(_QUANT_ALIASES.items())),
-            "cache_dtypes": ["bf16", "fp16", "fp8_e4m3", "fp8", "int8", "c8"],
-        }
-    return out
-
-
-def _estimate_solve_candidates(args: argparse.Namespace) -> int:
-    opts: _FleetOptions = args
-    from mindie_agent.sim.compose import DEFAULT_RANKS_PER_NODE
-    from mindie_agent.sim.sweep.pd import _dp_choices_for_candidate, _parallel_width_grid
-
-    # Use a one-node estimate when no fleet size is supplied. Count the base
-    # PP/TP/DP grid before model-specific pruning and optional search axes.
-    devices = opts.num_devices
-    if devices is None:
-        devices = opts.ranks_per_node or DEFAULT_RANKS_PER_NODE
-    devices = max(1, devices)
-    widths = _parallel_width_grid(devices)
-    layers = opts.layers or devices
-    return sum(
-        len(_dp_choices_for_candidate(devices, pp * tp, widths=widths, pinned={}))
-        for pp in widths if pp <= layers
-        for tp in widths if pp * tp <= devices
-    )
-
-
-def _dispatch_solve(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
-    opts: _SolveOptions = args
-    if opts.deployment is None:
-        raise CliUsageError("solve requires --deployment")
-    # The shipping solver currently propagates deadlines through the active
-    # context. Keep candidate evaluation in-process so that context reaches it.
-    # The CLI owns environment validation and its typed deadline.
-    with (
-        simulation_run(args, _estimate_solve_candidates(args), heartbeat=False, serial=True) as execution,
-        temporary_environment(**{SIM_BUDGET_ENV: None}),
-    ):
-        result = _run_solve(args, tracker, execution.workers)
-        cov = result.get("coverage_receipt")
-        if isinstance(cov, dict) and cov.get("status") == "deadline_exceeded":
-            completed = _integer(cov.get("realized_evals", 0))
-            unresolved = _integer(cov.get("unresolved_candidates", 0))
-            total = max(completed + unresolved, execution.candidate_count, completed + 1)
-            cov.update({
-                "status": "partial_budget_exceeded",
-                "budget_exceeded": True,
-                "completed_candidates": completed,
-                "total_candidates": total,
-                "budget_s": execution.budget_s,
-                "elapsed_s": monotonic() - execution.started,
-                "c11_active": execution.c11_active,
-                "best_feasible_so_far": result.get("recommended_deployment"),
-                "remediation": "Increase --budget-s or narrow the candidate search.",
-            })
-            result["status"] = "partial_budget_exceeded"
-            result["budget_exceeded"] = True
-            result["domain_outcome"] = "partial"
-            result["error_code"] = "SIM_BUDGET_EXHAUSTED"
-        return result
-
-
-def _run_solve(args: argparse.Namespace, tracker: ProgressTracker, workers: int) -> _PlainObject:
-    opts: _SolveOptions = args
-    from mindie_agent.sim.public.reporting import solve_deployment
-    if opts.spec_method is not None:
-        raise CliUsageError("solve does not support --spec-method")
-    compare_track = opts.compare_track
-    target_track = opts.target_track
-    if compare_track is not None:
-        compare_track = compare_track.strip()
-        if compare_track not in _CANONICAL_STACK_TRACKS:
-            raise ModelingError(f"invalid_stack_track:{compare_track!r}")
-    if target_track is not None:
-        target_track = target_track.strip()
-        if target_track not in _CANONICAL_STACK_TRACKS:
-            raise ModelingError(f"invalid_stack_track:{target_track!r}")
-    tracker.stage("evaluate_cases", item=opts.model, items_total=1)
-    solved = solve_deployment(
-        opts.model,
-        opts.hardware,
-        admission_mode=opts.admission_mode,
-        num_devices=opts.num_devices,
-        prompt_tokens=opts.prompt_tokens,
-        output_tokens=opts.output_tokens,
-        tpot_slo_ms=opts.tpot_slo_ms,
-        ttft_slo_ms=opts.ttft_slo_ms,
-        mtp_tokens=opts.mtp_tokens,
-        mtp_accept=opts.mtp_accept,
-        kv_pooling=opts.kv_pooling,
-        deployment=opts.deployment,
-        quant=opts.quant,
-        kv_cache_dtype=opts.kv_cache_dtype,
-        indexer_kv_dtype=opts.indexer_kv_dtype,
-        topology_preset=opts.topology_preset,
-        ranks_per_node=opts.ranks_per_node,
-        layers=opts.layers,
-        max_sequences_per_dp=opts.max_sequences_per_dp,
-        ablate_prs=bool(opts.ablate_prs),
-        pool_dram_ratio=opts.pool_dram_ratio,
-        pool_ssd_ratio=float(opts.pool_ssd_ratio or DEFAULT_POOL_RATIO),
-        pool_prefix_hit_ratio=float(opts.pool_prefix_hit_ratio or DEFAULT_POOL_RATIO),
-        ddr_bw_gbps=opts.ddr_bw_gbps,
-        ssd_bw_gbps=opts.ssd_bw_gbps,
-        kv_transfer_bw_gbps=_kv_transfer_gbps(opts),
-        raw_eager=bool(opts.raw_eager),
-        runtime_stack=opts.stack,
-        xlsx_path=opts.xlsx,
-        trace_path=opts.trace,
-        compare_track=compare_track,
-        target_track=target_track,
-        mode=str(opts.mode or "modeling"),
-        granted_workers=workers,
-        max_concurrency=opts.max_concurrency, arrival_rps=opts.arrival_rps,
-    )
-    result = _report_object(project_json(solved))
-    bindings = result.get("resolved_deployment_bindings")
-    if _stdout_only(args) and bindings:
-        from mindie_agent.sim.public.workflow_launch import render_stack_launch_config
-
-        binding = _record_list(bindings, "expected resolved deployment bindings")[0]
-        stack = binding["stack_id"]
-        if not isinstance(stack, str):
-            raise ModelingError("expected a deployment stack ID")
-        launch = _report_object(project_json(render_stack_launch_config(result, stack=stack)))
-        verification: _PlainObject = {
-            key: launch[key] for key in ("codec_verified", "launch_status", "warnings") if key in launch
-        }
-        verification["verified_in_memory"] = True
-        result["launch_verification"] = verification
-    tracker.advance(item=opts.model)
-    return result
-
-
-_ObservedSteps = Mapping[str, Mapping[str, _PlainObject]]
-_StepAccuracyTier = Literal["tier1_single_op_2pct", "tier2_in_domain_step_6pct", "tier3_blind_ood_12pct"]
-
-
-class _StudyOptions(TypedDict, total=False):
-    level: str
-    serving: bool
-    top_families: int
-    include_submission: bool
-    max_evaluations: int
-    observed_steps: _ObservedSteps | None
-    accuracy_tier: _StepAccuracyTier
-    admission_mode: SimulationAdmissionMode
-
-
-class _Study(Protocol):
-    def __call__(
-        self, candidates: list[_PlainObject], probes: list[_PlainObject], /, *,
-        primitives: PrimitiveStore | None, tracker: ProgressTracker, **options: Unpack[_StudyOptions],
-    ) -> _PlainObject: ...
-
-
-def _is_observed_steps(value: PlainJsonValue) -> TypeGuard[_ObservedSteps]:
-    return isinstance(value, dict) and all(
-        isinstance(probes, dict) and all(isinstance(probe, dict) for probe in probes.values())
-        for probes in value.values()
-    )
-
-
-def _study_options(value: PlainJsonValue) -> _StudyOptions:
-    error = "study manifest requires an options object with study options"
-    options = _plain_mapping(value, error)
-    result: _StudyOptions = {}
-    for name, item in options.items():
-        match name, item:
-            case "admission_mode", str(mode):
-                result["admission_mode"] = SimulationAdmissionMode(mode)
-            case "level", str(level):
-                result["level"] = level
-            case "serving", bool(serving):
-                result["serving"] = serving
-            case "top_families", int(top_families) if type(top_families) is int:
-                result["top_families"] = top_families
-            case "include_submission", bool(include_submission):
-                result["include_submission"] = include_submission
-            case "max_evaluations", int(max_evaluations) if type(max_evaluations) is int:
-                result["max_evaluations"] = max_evaluations
-            case "observed_steps", None:
-                result["observed_steps"] = None
-            case "observed_steps", _ if _is_observed_steps(item):
-                result["observed_steps"] = item
-            case "observed_steps", dict():
-                raise ValueError("study_observed_steps_require_candidate_probe_mapping")
-            case "accuracy_tier", "tier1_single_op_2pct" | "tier2_in_domain_step_6pct" | "tier3_blind_ood_12pct" as tier:
-                result["accuracy_tier"] = tier
-            case "accuracy_tier", str() if options.get("observed_steps") is None:
-                # Study only consumes the tier when it has matched step observations.
-                continue
-            case "accuracy_tier", str():
-                raise ValueError("study_observations_require_graph_level_and_step_accuracy_tier")
-            case _:
-                raise CliUsageError(error)
-    return result
-
-
-def _dispatch_study(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
-    from mindie_agent.sim.study import study
-
-    manifest: str = args.manifest
-    primitives: str | None = args.primitives
-    packet = _plain_mapping(load_cli_json(manifest), "study manifest requires a JSON object")
-    candidates = _record_list(packet.get("candidates"), "study manifest requires a nonempty candidates array of objects")
-    if not candidates:
-        raise CliUsageError("study manifest requires a nonempty candidates array of objects")
-    probes = _record_list(packet.get("probes"), "study manifest requires a nonempty probes array of objects")
-    if not probes:
-        raise CliUsageError("study manifest requires a nonempty probes array of objects")
-    options = _study_options(packet.get("options", {}))
-    match args:
-        case _Namespace(admission_mode=SimulationAdmissionMode() as mode):
-            options["admission_mode"] = mode
-    if any(not isinstance(row.get("case"), (str, dict)) for row in candidates):
-        raise CliUsageError("study candidates require a case object or path")
-    if any(not {"phase", "tokens"} <= row.keys() for row in probes):
-        raise CliUsageError("study probes require phase and tokens")
-    root = Path(manifest).resolve().parent
-    candidates = [
-        {**row, "case": read_json(root / path)} if isinstance(path := row["case"], str) else row
-        for row in candidates
-    ]
-    evaluate: _Study = study
-    with PrimitiveStore(primitives) if primitives else nullcontext(None) as store:
-        return evaluate(candidates, probes, primitives=store, tracker=tracker, **options)
-
-
-def _dispatch_core_analysis(args: argparse.Namespace) -> _CliPayload:
-    cmd: str = args.command
-    if cmd == "call":
-        declaration_path: str = args.declaration
-        case_path: str = args.case
-        declaration = read_json(declaration_path)
-        if not isinstance(declaration, dict):
-            raise ModelingError("call_declaration_requires_mapping")
-        result: _PlainObject = evaluate_prediction_call(
-            args, normalize_json_object(_read_mapping(case_path)), declaration,
-        )
-        return result
-    if cmd == "compare-calls":
-        from mindie_agent.sim.observations.captures import compare_calls
-        from mindie_agent.sim.observations.comparison import Report, call_observations
-
-        case_path = args.case
-        protocol_path: str = args.protocol
-        root: str = args.root
-        include_submission: bool = args.include_submission
-        submission_path: str | None = args.submission
-        max_predictions: int = args.max_predictions
-        max_conditions: int = args.max_conditions
-        protocol = _read_mapping(protocol_path)
-
-        def read_observations(_: Mapping[str, _T], /, *, root: str | Path) -> Iterator[Report]:
-            return call_observations(protocol, root=root)
-
-        report = compare_calls(
-            _read_mapping(case_path),
-            protocol,
-            root=root,
-            include_submission=include_submission,
-            submission=_read_mapping(submission_path) if submission_path else None,
-            max_predictions=max_predictions,
-            max_conditions=max_conditions,
-            historical_reader=read_observations,
-        )
-        return _report_object(project_json(report))
-    if cmd == "accuracy":
-        from mindie_agent.sim.observations.comparison import accuracy_report
-
-        packet_path: str = args.packet
-        return accuracy_report(_read_mapping(packet_path))
-    if cmd in {"graph", "operators"}:
-        from mindie_agent.sim.prediction.operator_analysis import operator_costs, target_graphs
-
-        opts: _GraphOptions = args
-        raw = _read_mapping(opts.case)
-        _reject_diagnostic(raw)
-        case = parse_case(raw)
-        graphs = target_graphs(
-            case, phase=opts.phase, tokens=opts.tokens, context=opts.context,
-            sequences=opts.sequences, scope=opts.scope,
-            media_tokens_per_sequence=opts.media_tokens_per_sequence,
-            draft_prepare=opts.draft_prepare,
-            apply_body_defaults=opts.apply_body_defaults,
-        )
-        geometry = {
-            "graph_scope": opts.scope,
-            "tokens_per_sequence": opts.tokens,
-            "sequences_per_replica": opts.sequences,
-            "draft_prepare": opts.draft_prepare,
-            "deployment_scope": "first_independent_dp_cohort",
-        }
-        if cmd == "operators":
-            return _report_object(project_json({**operator_costs(case, graphs), **geometry}))
-
-        from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-
-        inputs = {"analysis_input": opts.input_ready_ms} if opts.scope == "body" else None
-        exported = (
-            _export_structure_sidecar(opts, case, Path(opts.export_structure))
-            if opts.export_structure else {}
-        )
-        with PrimitiveStore(opts.primitives) if opts.primitives else nullcontext(None) as store:
-            graph = CanonicalOriginSpine.evaluate_graph_costs(
-                case, graphs, primitives=store, external_inputs=inputs,
-                input_ready_ms=opts.input_ready_ms, include_submission=opts.include_submission,
-                replay_scope=opts.replay_scope, isolated=not opts.skip_isolated,
-                trace_limit=opts.event_limit,
-            )
-        return _report_object(project_json({
-            **graph,
-            "phase": opts.phase,
-            "context": opts.context,
-            **geometry,
-            "media_tokens_per_sequence": opts.media_tokens_per_sequence,
-            "execution_geometry": {
-                "phase": opts.phase,
-                "tokens": opts.tokens,
-                "context": opts.context,
-                "sequences": opts.sequences,
-                "scope": opts.scope,
-                "media_tokens_per_sequence": opts.media_tokens_per_sequence,
-                "draft_prepare": opts.draft_prepare,
-            },
-            **exported,
-        }))
-    if cmd == "inspect":
-        case_path = args.case
-        return _inspect_case(_read_mapping(case_path))
-    return None
-
-
-def _json_value_complete(value: PlainJsonValue, suffix: str, eof: bool) -> bool:
-    # A number may continue across a chunk boundary.
-    numeric = type(value) in (int, float)
-    if numeric and suffix and suffix in ".eE0123456789":
-        if eof or suffix.isdecimal():
-            raise CliUsageError("invalid JSON number")
-        return False
-    return eof or not numeric or bool(suffix)
-
-
-def _iter_json_values_stream(path: Path) -> Iterator[PlainJsonValue]:
-    """Read successive JSON values, including values spanning multiple lines."""
-    if path.stat().st_size > MAX_CLI_JSON_BYTES:
-        raise CliUsageError("JSON input exceeds 50 MiB budget")
-    def bad_constant(token: str) -> None:
-        raise CliUsageError(f"non-finite JSON constant: {token}")
-
-    def finite_float(token: str) -> float:
-        value = float(token)
-        if not math.isfinite(value):
-            raise CliUsageError("non-finite JSON number")
-        return value
-
-    decoder = json.JSONDecoder(parse_constant=bad_constant, parse_float=finite_float)
-    chunk_size = 64 * 1024
-    try:
-        with path.open(encoding="utf-8-sig") as stream:
-            buffer = stream.read(chunk_size)
-            eof = len(buffer) < chunk_size
-            while buffer or not eof:
-                buffer = buffer.lstrip(" \t\r\n")
-                parse_error = None
-                if buffer:
-                    try:
-                        decoded: tuple[PlainJsonValue, int] = decoder.raw_decode(buffer)
-                        value, end = decoded
-                    except json.JSONDecodeError as exc:
-                        parse_error = exc
-                    else:
-                        if _json_value_complete(value, buffer[end:end + 1], eof):
-                            yield value
-                            buffer = buffer[end:]
-                            continue
-                if eof:
-                    if parse_error is not None:
-                        raise CliUsageError("invalid JSON input at end of stream") from parse_error
-                    break
-                chunk = stream.read(chunk_size)
-                eof = len(chunk) < chunk_size
-                buffer += chunk
-    except (ValueError, RecursionError) as exc:
-        raise CliUsageError("invalid JSON input") from exc
-
-
-class _SampleOptions(TypedDict):
-    duration_ms: float
-    run_id: str
-    repeat_index: int
-    source: str
-    split: NotRequired[str]
-
-
-def _sample_options(sample: _PlainObject) -> _SampleOptions:
-    match sample:
-        case {"duration_ms": float() | int() as duration, "run_id": str(run_id),
-              "repeat_index": int(repeat_index), "source": str(source), **extra}:
-            result: _SampleOptions = {
-                "duration_ms": duration, "run_id": run_id,
-                "repeat_index": repeat_index, "source": source,
+        if is_known_model:
+            model = load_model(target)
+            quant_name = model.quant.value.name if model.quant.present else model.weight_dtype
+            payload: PlainJsonObject = {
+                "schema": "mindie-sim.catalog-entry/2",
+                "kind": "model",
+                "name": model.name,
+                "layers": model.layers,
+                "hidden_size": model.hidden_size,
+                "num_heads": model.num_heads,
+                "num_kv_heads": model.num_kv_heads,
+                "ffn": model.ffn,
+                "num_experts": model.num_experts,
+                "top_k": model.top_k,
+                "vocab_size": model.vocab_size,
+                "quant": quant_name,
             }
-            match extra:
-                case {"split": str(split)} if len(extra) == 1:
-                    result["split"] = split
-                case _ if extra:
-                    raise CliUsageError("unexpected primitive sample fields")
-            return result
-        case _:
-            raise CliUsageError("primitive sample requires duration, run ID, repeat index, and source")
-
-
-def _dispatch_observations(args: argparse.Namespace) -> _CliPayload:
-    cmd: str = args.command
-    if cmd == "observations":
-        from mindie_agent.sim.observations.captures import ObservationIndex
-
-        index_path: str = args.index
-        directories: list[str] = args.scan
-        profiler: str | None = args.attach_profiler
-        pattern: str | None = args.find
-        with ObservationIndex(index_path) as index:
-            for directory in directories:
-                index.scan(directory)
-            if profiler:
-                index.attach_profiler_catalogue(profiler)
-            return index.find_sources(pattern) if pattern else index.inventory()
-    if cmd == "profiler-rows":
-        from itertools import islice
-
-        from mindie_agent.sim.observations.captures import ProfilerCatalogue, profiler_rows
-
-        source: str = args.source
-        limit: int = args.limit
-        after: str | None = args.after
-        if Path(source).suffix == ".csv":
-            return list(islice(profiler_rows(source), min(1000, limit)))
-        with ProfilerCatalogue(source) as catalog:
-            return list(catalog.variants(limit=limit, after=after))
-    if cmd == "validate":
-        from mindie_agent.sim.observations.captures import compare, service_observation
-
-        prediction: str = args.prediction
-        observation: str = args.observation
-        boundary: str = args.boundary
-        return _report_object(project_json(compare(
-            _read_mapping(prediction), service_observation(observation), boundary=boundary,
-        )))
-    if cmd == "calibrate":
-        verb: str = args.calibration_verb
-        store_path: str = args.store
-        if verb == "record":
-            samples: str = args.samples
-            with PrimitiveStore(store_path, writable=True) as store:
-                for value in _iter_json_values_stream(Path(samples)):
-                    sample = _plain_mapping(value, "expected a primitive sample object")
-                    key = PrimitiveKey.from_mapping(_plain_mapping(sample.pop("key"), "expected a primitive key object"))
-                    store.record(key, **_sample_options(sample))
-                return store.inventory()
-        if verb == "bind-profiler":
-            from mindie_agent.sim.observations.captures import import_profiler
-
-            catalogue: str = args.catalogue
-            bindings: str = args.bindings
-            with PrimitiveStore(store_path, writable=True) as store:
-                return _report_object(project_json(
-                    import_profiler(catalogue, store, _iter_json_values_stream(Path(bindings)))
-                ))
-    return None
-
-
-class _ComposeCliOptions(TypedDict, total=False):
-    tp: int | None
-    dp: int | None
-    ep: int | None
-    pp: int | None
-    pcp: int | None
-    dcp: int | None
-    num_devices: int | None
-    ranks_per_node: int | None
-    layers: int | None
-    n_routed_experts: int | None
-    num_experts_per_tok: int | None
-    prompt_tokens: int | None
-    output_tokens: int | None
-    concurrency: int | None
-    max_num_seqs: int | None
-    max_num_batched_tokens: int | None
-    max_model_len: int | None
-    mtp_proposal_tokens: int | None
-    aic_count: int | None
-    aiv_count: int | None
-    memory_bytes: int | None
-    block_size: int | None
-    prefix_tokens: int
-    redundant_experts_per_rank: int
-    mtp_acceptance_length: float | None
-    ttft_slo_ms: float | None
-    tpot_slo_ms: float | None
-    hbm_peak_bytes_per_s: float | None
-    mte2_ceiling_bytes_per_s: float | None
-    hbm_efficiency: float | None
-    mte2_efficiency: float | None
-    sp: bool | None
-    va_recommended: bool | None
-    engram_cpu_offload: bool | None
-    multistream_overlap_shared_expert: bool | None
-    enable_shared_expert_dp: bool | None
-    recover_ssm: bool | None
-    async_scheduling: bool
-    raw_eager: bool
-    require_scenario: bool
-    quant: str | None
-    graph_capture_mode: str | None
-    spec_method: str | None
-    parallel: str | None
-    deployment: str | None
-    role: str | None
-    topology_preset: str | None
-    kv_cache_dtype: str | None
-    indexer_kv_dtype: str | None
-    collective_startup_mode: str | None
-    runtime_stack: str | None
-    matrix_compute_policy: str
-    prefix_cache_mode: str
-    prefix_read_mode: str
-    homogeneous_graph_reuse: str
-    prefix_cache_key: str
-    feature_track: str
-    hardware_derivation: _PlainObject | None
-    optimizations: Sequence[str]
-    exclude_optimizations: Sequence[str]
-
-
-def _is_compose_options(value: Mapping[str, _CliPayload]) -> TypeGuard[_ComposeCliOptions]:
-    if value.keys() - _ComposeCliOptions.__annotations__.keys():
-        return False
-    for name, item in value.items():
-        match name, item:
-            case ("prefix_tokens" | "redundant_experts_per_rank", int()):
-                continue
-            case ("async_scheduling" | "raw_eager" | "require_scenario", bool()):
-                continue
-            case ("sp" | "va_recommended" | "engram_cpu_offload" | "multistream_overlap_shared_expert" | "enable_shared_expert_dp" | "recover_ssm", None | bool()):
-                continue
-            case ("matrix_compute_policy" | "prefix_cache_mode" | "prefix_read_mode" | "homogeneous_graph_reuse" | "prefix_cache_key" | "feature_track", str()):
-                continue
-            case ("quant" | "graph_capture_mode" | "spec_method" | "parallel" | "deployment" | "role" | "topology_preset" | "kv_cache_dtype" | "indexer_kv_dtype" | "collective_startup_mode" | "runtime_stack", None | str()):
-                continue
-            case ("optimizations" | "exclude_optimizations", Sequence() as options) if all(isinstance(option, str) for option in options):
-                continue
-            case ("hardware_derivation", None | dict()):
-                continue
-            case ("hbm_efficiency" | "mte2_efficiency", None):
-                continue
-            case ("hbm_efficiency" | "mte2_efficiency", bool()):
-                raise ModelingError(f"efficiency_curve_invalid:{item!r}")
-            case ("hbm_efficiency" | "mte2_efficiency", int() | float()):
-                continue
-            case ("hbm_efficiency" | "mte2_efficiency", _):
-                raise ModelingError(f"efficiency_curve_invalid:{item!r}")
-            case ("mtp_acceptance_length" | "ttft_slo_ms" | "tpot_slo_ms" | "hbm_peak_bytes_per_s" | "mte2_ceiling_bytes_per_s", None | int() | float()):
-                continue
-            case (
-                "tp" | "dp" | "ep" | "pp" | "pcp" | "dcp" | "num_devices" | "ranks_per_node"
-                | "layers" | "n_routed_experts" | "num_experts_per_tok" | "prompt_tokens" | "output_tokens"
-                | "concurrency" | "max_num_seqs" | "max_num_batched_tokens" | "max_model_len"
-                | "mtp_proposal_tokens" | "aic_count" | "aiv_count" | "memory_bytes" | "block_size",
-                None | int(),
-            ):
-                continue
-        raise CliUsageError(f"invalid compose option: {name}")
-    return True
-
-
-def _dispatch_compose(args: argparse.Namespace, tracker: ProgressTracker) -> dict[str, _CliPayload]:
-    from mindie_agent.sim.compose import compose_case
-
-    from .options import compose_case_kwargs
-
-    model: str | None = args.model
-    hardware: str | None = args.hardware
-    if not model:
-        raise ValueError("compose_requires_model")
-    tracker.stage("build_topology", item=model, items_total=1)
-    compose_options = _report_object(project_json(compose_case_kwargs(args)))
-    if not _is_compose_options(compose_options):
-        raise CliUsageError("unexpected compose options")
-    mode: SimulationAdmissionMode = args.admission_mode
-    language_model_only: bool = args.language_model_only
-    result = compose_case(
-        model=model, hardware=hardware or "a3", admission_mode=mode,
-        language_model_only=language_model_only, **compose_options,
-    )
-    tracker.advance(item=model)
-    return {**result}
-
-
-def _read_json_report(path: str | None, loader: Callable[[TextIO], _T]) -> _T | None:
-    if not path:
-        return None
-    with _metadata_path(path).open(encoding="utf-8-sig") as stream:
-        return loader(stream)
-
-
-def _load_durations(stream: TextIO) -> Mapping[str, float]:
-    durations: Mapping[str, float] = json.load(stream)
-    return durations
-
-
-def _load_pmu(stream: TextIO) -> Mapping[str, Mapping[str, float]]:
-    pmu: Mapping[str, Mapping[str, float]] = json.load(stream)
-    return pmu
-
-
-def _dispatch_compose_and_efficiency(args: argparse.Namespace) -> _CliPayload:
-    cmd: str = args.command
-    if cmd == "feature-tracks":
-        from mindie_agent.sim.compose import FeatureTrackComposeOptions
-        from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-
-        opts: _FeatureTrackOptions = args
-        ft_kw: FeatureTrackComposeOptions = dict(
-            tp=opts.tp or 1, dp=opts.dp or 1, ep=opts.ep or 1,
-            pp=opts.pp or 1, pcp=opts.pcp or 1, dcp=opts.dcp or 1,
-            num_devices=opts.num_devices, ranks_per_node=opts.ranks_per_node,
-            layers=opts.layers, quant=opts.quant,
-            kv_cache_dtype=opts.kv_cache_dtype,
-            indexer_kv_dtype=opts.indexer_kv_dtype,
-            topology_preset=opts.topology_preset,
-            mtp_proposal_tokens=opts.mtp_tokens or 0, spec_method=opts.spec_method,
-        )
-        if opts.mtp_accept is not None:
-            ft_kw["mtp_acceptance_length"] = float(opts.mtp_accept)
-        result = CanonicalOriginSpine.compare_feature_tracks(
-            opts.model, opts.hardware,
-            runtime_stack=(opts.stack_manifest or opts.stack),
-            phase=opts.phase, tokens=opts.tokens, context=opts.context,
-            sequences=opts.sequences, scope=opts.scope,
-            ablate_prs=bool(opts.ablate_prs), admission_mode=opts.admission_mode,
-            **ft_kw,
-        )
-        return _report_object(project_json(result))
-    if cmd == "efficiency":
-        from mindie_agent.sim.prediction.network.analysis import (
-            analyze_network_efficiency,
-            fit_case_roofline_regimes,
-        )
-
-        geometry: _EfficiencyOptions = args
-        case_data = _read_mapping(geometry.case)
-        _reject_diagnostic(case_data)
-        if geometry.fit_targets:
-            base = analyze_network_efficiency(
-                case_data, phase=geometry.phase, tokens=geometry.tokens,
-                context=geometry.context, sequences=geometry.sequences, scope=geometry.scope,
-                admission_mode=geometry.admission_mode,
+            if fmt == "json":
+                return CliCommandOutput(command="catalog", payload=payload, rendered=format_json_document(payload))
+            text = (
+                f"Model: {model.name} | layers={model.layers} hidden={model.hidden_size} "
+                f"heads={model.num_heads}/{model.num_kv_heads} ffn={model.ffn} "
+                f"experts={model.num_experts}(top_k={model.top_k}) quant={quant_name}"
             )
-            regimes: _PlainObject = fit_case_roofline_regimes(case_data, baseline_analysis=base)
-            return _report_object(project_json({
-                **base,
-                "baseline_analysis": base,
-                "fitted_roofline_regimes": regimes["fitted_regimes"],
-                "schema": "mindie-sim.efficiency/1",
-            }))
-        return _report_object(project_json(analyze_network_efficiency(
-            case_data, phase=geometry.phase, tokens=geometry.tokens,
-            context=geometry.context, sequences=geometry.sequences, scope=geometry.scope,
-            observed_durations_ms=_read_json_report(geometry.observed_durations, _load_durations),
-            pmu_by_op=_read_json_report(geometry.pmu, _load_pmu),
-            run_graph=not geometry.skip_graph, admission_mode=geometry.admission_mode,
-        )))
-    return None
+            return CliCommandOutput(command="catalog", payload=payload, rendered=text)
+        known_skus = {s.lower(): s for s in ascend_profiles()}
+        matched_sku = known_skus.get(low)
+        canonical_sku = matched_sku if matched_sku is not None else ""
+        if not canonical_sku:
+            for sku in ascend_profiles():
+                if low == sku.lower().removeprefix("ascend") or low in {a.lower() for a in ascend_sku_aliases(sku)}:
+                    canonical_sku = sku
+                    break
+        prof_slot = ascend_profile(canonical_sku) if canonical_sku else None
+        if prof_slot is not None and prof_slot.present:
+            table = load_primitives(canonical_sku)
+            cal = sum(1 for c in table.primitives.values() if c.status == "calibrated")
+            raw_prof = prof_slot.value
+            device = wire_mapping(raw_prof["device"], "catalog_hardware_device")
+            mem_raw = device.get("memory_bytes")
+            mem_bytes = int(mem_raw) if isinstance(mem_raw, int) and not isinstance(mem_raw, bool) else 0
+            mem_gib = round(mem_bytes / _BYTES_PER_GIB, 2)
+            arch_name = str(raw_prof["architecture"]) if "architecture" in raw_prof else ""
+            sku_payload: PlainJsonObject = {
+                "schema": "mindie-sim.catalog-entry/2",
+                "kind": "hardware",
+                "sku": canonical_sku,
+                "architecture": arch_name,
+                "memory_bytes": mem_bytes,
+                "memory_gib": mem_gib,
+                "calibrated_primitives": cal,
+                "total_primitives": len(table.primitives),
+                "calibrated": table.provenance.calibrated,
+            }
+            if fmt == "json":
+                return CliCommandOutput(command="catalog", payload=sku_payload, rendered=format_json_document(sku_payload))
+            text = (
+                f"[SKU:{canonical_sku} | {'calibrated' if table.provenance.calibrated else 'nominal_uncalibrated'} "
+                f"{cal}/{len(table.primitives)}] arch={arch_name} mem={mem_gib} GiB"
+            )
+            return CliCommandOutput(command="catalog", payload=sku_payload, rendered=text)
+        raise invalid_value_error(
+            "name",
+            target,
+            reason=f"Catalog entry {target!r} not found in models or hardware SKUs.",
+            suggested_fix="Run 'mindie sim catalog --models --hardware' to list valid entries.",
+            code="SIM_CATALOG_NOT_FOUND",
+        )
+
+    query = (args.search or "").strip().lower()
+    show_all = not (args.models or args.hardware_list or args.presets or args.quant_list)
+    cat_payload: PlainJsonObject = {"schema": "mindie-sim.catalog/2"}
+    lines: list[str] = ["MindIE-Sim Catalog"]
+    if show_all or args.models:
+        models = _model_catalog_rows(query)
+        cat_payload["models"] = models
+        names = [str(m["name"]) for m in models[:_CATALOG_PREVIEW_LIMIT] if isinstance(m, dict)]
+        lines.append(f"Models ({len(models)}): {', '.join(names)}{' ...' if len(models) > _CATALOG_PREVIEW_LIMIT else ''}")
+    if show_all or args.hardware_list:
+        hw_rows = _hardware_catalog_rows(query)
+        cat_payload["hardware"] = hw_rows
+        skus = [str(h["sku"]) for h in hw_rows[:_CATALOG_PREVIEW_LIMIT] if isinstance(h, dict)]
+        lines.append(f"Hardware SKUs ({len(hw_rows)}): {', '.join(skus)}{' ...' if len(hw_rows) > _CATALOG_PREVIEW_LIMIT else ''}")
+    if show_all or args.presets:
+        presets = _preset_catalog_rows(query)
+        cat_payload["presets"] = presets
+        lines.append(f"Architecture Presets ({len(presets)})")
+    if show_all or args.quant_list:
+        q_names: list[PlainJsonValue] = [
+            q for q in _CANONICAL_QUANT_PRESETS if not query or query in q.lower()
+        ]
+        cat_payload["quant"] = q_names
+        lines.append(f"Quantization Presets ({len(q_names)}): {', '.join(str(x) for x in q_names[:_CATALOG_PREVIEW_LIMIT])}")
+    if fmt == "json":
+        return CliCommandOutput(command="catalog", payload=cat_payload, rendered=format_json_document(cat_payload))
+    if fmt == "md":
+        rendered = "\n".join(f"- {line}" if idx > 0 else f"## {line}" for idx, line in enumerate(lines))
+    else:
+        rendered = "\n".join(lines)
+    return CliCommandOutput(command="catalog", payload=cat_payload, rendered=rendered)
 
 
-def _dispatch_reconciliation(args: argparse.Namespace) -> JsonObject:
-    from mindie_agent.sim.reconciliation.ruler import require_reconciliation_runtime
-
-    return require_reconciliation_runtime().reconcile_case_from_cli_args(args)
-
-
-def _dispatch_case_export(args: argparse.Namespace) -> _PlainObject:
-    from .export import (
-        _CaseArguments,
-        _evaluate_export_arm,
-        _EvaluationOptions,
-        _export_destinations,
-        _ExportArguments,
-        _publish_exports,
-        _read_bounded_json_object,
-    )
-
-    case_args: _CaseArguments = args
-    flags: _ExportArguments = args
-    mode: SimulationAdmissionMode = args.admission_mode
-    if case_args.context is None:
-        raise CliUsageError("export requires explicit --context")
-    destinations = _export_destinations(args)
-    raw = _read_bounded_json_object(case_args.case, "case")
-    _reject_diagnostic(raw, mode)
-    request = StepRequest(
-        case_args.phase, case_args.tokens, case_args.context, case_args.sequences, case_args.scope, admission_mode=mode,
-    )
-    options: _EvaluationOptions = {}
-    after = None
-    if flags.command == "export-xlsx":
-        options = {
-            "weight_quant": flags.weight_quant, "cache_dtype": flags.cache_dtype,
-            "engram_host_offload": flags.engram_offload,
+def run_calibrate(args: SimCliArgs) -> CliCommandOutput:
+    """Execute ``mindie sim calibrate`` for SKU status, bundle verification, or fitting."""
+    fmt = _render_fmt(args)
+    if args.fit_captures:
+        captures = []
+        for path_str in args.fit_captures:
+            raw = load_cli_json(path_str)
+            if not isinstance(raw, dict):
+                raise invalid_value_error(
+                    "fit",
+                    path_str,
+                    reason="Calibration fit capture must be a JSON object.",
+                    suggested_fix="Provide valid primitive fit capture JSON files.",
+                    code="SIM_CALIBRATE_INVALID_CAPTURE",
+                )
+            captures.append(decode_fit_capture(raw))
+        fit = fit_primitives(tuple(captures), campaign_id=args.campaign_id)
+        sealed_dir: str | None = None
+        bundle_sha = ""
+        if args.out is not None and not args.stdout_only:
+            out_dir = Path(args.out).expanduser()
+            custody = seal_calibration_bundle(fit, out_dir)
+            sealed_dir = str(out_dir)
+            bundle_sha = custody.bundle_sha256
+        fit_sku = fit.environment.sku
+        prim_count = len(fit.table.primitives)
+        fit_payload: PlainJsonObject = {
+            "schema": "mindie-sim.calibrate-fit/2",
+            "sku": fit_sku,
+            "campaign_id": args.campaign_id,
+            "fitted_primitives": prim_count,
+            "bundle_dir": sealed_dir,
+            "bundle_sha256": bundle_sha,
         }
-        if flags.compare_case:
-            compared = _read_bounded_json_object(flags.compare_case, "compare_case")
-            _reject_diagnostic(compared)
-            after = _evaluate_export_arm(compared, request, flags.observations_after, **options)
-        elif flags.observations_after:
-            raise CliUsageError("--observations-after requires --compare-case")
-    before = _evaluate_export_arm(raw, request, flags.observations, **options)
-    return _report_object(project_json(_publish_exports(args, before, after, destinations)))
+        if fmt == "json":
+            return CliCommandOutput(command="calibrate", payload=fit_payload, rendered=format_json_document(fit_payload))
+        text = (
+            f"[SKU:{fit_sku} | calibrated {prim_count} primitives] "
+            f"campaign={args.campaign_id} bundle={sealed_dir or 'in-memory'}"
+        )
+        return CliCommandOutput(command="calibrate", payload=fit_payload, rendered=text)
+
+    if args.bundle is not None:
+        bundle_path = Path(args.bundle).expanduser()
+        custody = verify_calibration_bundle(bundle_path)
+        b_payload: PlainJsonObject = {
+            "schema": "mindie-sim.calibrate-bundle/2",
+            "bundle_dir": str(bundle_path),
+            "sku": custody.sku_id,
+            "bundle_sha256": custody.bundle_sha256,
+            "verified": True,
+        }
+        if fmt == "json":
+            return CliCommandOutput(command="calibrate", payload=b_payload, rendered=format_json_document(b_payload))
+        text = f"[SKU:{custody.sku_id} | bundle_verified] sha256={custody.bundle_sha256[:12]} path={bundle_path}"
+        return CliCommandOutput(command="calibrate", payload=b_payload, rendered=text)
+
+    skus: tuple[str, ...]
+    if args.sku is not None:
+        canonical, _ = resolve_ascend_sku(args.sku)
+        skus = (canonical,)
+    else:
+        skus = tuple(sorted(ascend_profiles()))
+    entries: list[PlainJsonValue] = []
+    lines: list[str] = []
+    for sku in skus:
+        table = load_primitives(sku)
+        cal = sum(1 for cell in table.primitives.values() if cell.status == "calibrated")
+        total = len(table.primitives)
+        status = (
+            "nominal_uncalibrated"
+            if not table.provenance.calibrated
+            else ("transferred_analytical" if table.sku != sku else ("calibrated" if cal == total else "partial_calibrated"))
+        )
+        entries.append({
+            "sku": sku,
+            "status": status,
+            "calibrated_primitives": cal,
+            "total_primitives": total,
+            "table_sha256": table.envelope_sha256,
+            "effective_table_sha256": table.canonical_envelope_sha256(),
+            "cann_version": table.cann_version,
+        })
+        lines.append(f"[SKU:{sku} | {status} {cal}/{total}] table={table.envelope_sha256[:12]}")
+    cal_payload: PlainJsonObject = {
+        "schema": "mindie-sim.calibrate-status/2",
+        "skus": entries,
+    }
+    if fmt == "json":
+        return CliCommandOutput(command="calibrate", payload=cal_payload, rendered=format_json_document(cal_payload))
+    return CliCommandOutput(command="calibrate", payload=cal_payload, rendered="\n".join(lines[:20]))
 
 
-def _dispatch(args: argparse.Namespace) -> _CliPayload:
-    cmd: str = args.command
-    if cmd == "headroom":
-        return _dispatch_headroom(args)
-    if cmd == "screen":
-        from mindie_agent.sim.public.workflow_screen import run_screen
-
-        return _report_object(project_json(run_screen(args)))
-    if cmd == "quickstart":
-        from .report import run_quickstart_command
-
-        return _report_object(project_json(run_quickstart_command(args)))
-    if cmd == "export" and (budget := explicit_budget(args)) is not None:
-        from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
-
-        started = monotonic()
-        # Origin projection and publication can run between engine polls.
-        deadline = Deadline(started + budget, cleanup_grace_s=10.0)
-        work_deadline = deadline.deadline_monotonic - min(deadline.cleanup_grace_s, budget / 2)
-        active = ACTIVE_DEADLINE_MONO
-        previous = active.get()
-        token = active.set(Slot.of(min(previous.value, work_deadline) if previous.present else work_deadline))
-        try:
-            exported: _PlainObject = _report_object(project_json(run_export_command(args)))
-            return exported
-        finally:
-            active.reset(token)
-    if cmd in {"export-trace", "export-xlsx"}:
-        return _dispatch_case_export(args)
-    if cmd in EXPORT_COMMANDS:
-        exported = _report_object(project_json(run_export_command(args)))
-        return exported
-    if cmd == "matrix":
-        plan_only: bool = args.plan_only
-        if plan_only:
-            args = copy(args)
-            args.allow_slow_local = True
-        matrix: _PlainObject = _report_object(project_json(run_matrix_command(args)))
-        return matrix
-    if cmd in {"reconcile", "diff-trace"}:
-        return _plain_object(_dispatch_reconciliation(args))
-    if cmd == "diff-campaigns":
-        from mindie_agent.sim.reconciliation import diff_campaigns
-
-        baseline: str = args.baseline
-        candidate: str = args.candidate
-        return diff_campaigns(baseline, candidate)
-    if cmd == "catalog":
-        return _dispatch_catalog(args)
-    if cmd == "sla":
-        return _dispatch_sla(args)
-    if cmd in SKU_COMMANDS:
-        run_sku: Callable[[argparse.Namespace], _PlainObject] = run_sku_command
-        return run_sku(args)
-    if cmd in ONBOARDING_COMMANDS:
-        onboarding: _PlainObject = _report_object(project_json(run_onboarding_command(args)))
-        return onboarding
-    if cmd == "build-accel":
-        from mindie_agent.sim.prediction.runtime.accel_build import build_accel
-
-        force: bool = args.force
-        check: bool = args.check
-        return build_accel(force=bool(force), check_only=bool(check))
-    for handler in (_dispatch_sdk, _dispatch_core_analysis, _dispatch_observations, _dispatch_compose_and_efficiency):
-        result = handler(args)
-        if result is not None:
-            return result
-    raise ValueError("unknown_command")
-
-
-def _report_progress(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
-    model: str | None = args.model
-    script: str | None = args.from_script
-    item = model or script or "report"
-    tracker.stage("evaluate_cases", item=item, items_total=1)
-    result: _PlainObject = _report_object(project_json(run_export_command(args)))
-    tracker.advance(item=item)
-    return result
-
-
-def _onboard_progress(args: argparse.Namespace, tracker: ProgressTracker) -> _PlainObject:
-    stage: str = args.stage
-    tracker.stage("evaluate_cases", item=stage, items_total=1)
-    result: _PlainObject = _report_object(project_json(run_onboarding_command(args)))
-    tracker.advance(item=stage)
-    return result
-
-
-_PROGRESS_COMMANDS: dict[str, Callable[[argparse.Namespace, ProgressTracker], _ProgressPayload]] = {
-    "solve": _dispatch_solve, "sweep": _dispatch_sweep, "optimize": _dispatch_optimize,
-    "study": _dispatch_study, "compose": _dispatch_compose, "report": _report_progress,
-    "onboard-sku": _onboard_progress,
-}
-
-
-def _stdout_only(args: argparse.Namespace) -> bool:
-    match args:
-        case _Namespace(stdout_only=True):
-            return True
-        case _:
-            return False
-
-
-def _progress_output_dir(args: argparse.Namespace) -> Path | None:
-    if _stdout_only(args):
-        return None
-    match args:
-        case _Namespace(out_dir=(str() | Path()) as directory) if directory:
-            return Path(directory)
-        case _Namespace(output=(str() | Path()) as output) if output:
-            pass
-        case _Namespace(output_jsonl=(str() | Path()) as output) if output:
-            pass
-        case _Namespace(checkpoint_jsonl=(str() | Path()) as output) if output:
-            pass
-        case _Namespace(xlsx=(str() | Path()) as output) if output:
-            pass
-        case _Namespace(trace=(str() | Path()) as output) if output:
-            pass
-        case _:
-            return None
-    parent = Path(output).parent
-    return parent if parent != Path(".") else None
-
-
-def _progress_item(args: argparse.Namespace) -> str:
-    match args:
-        case _Namespace(model=(str() | Path()) as model) if model:
-            return str(model)
-        case _Namespace(case=(str() | Path()) as case_path) if case_path:
-            return str(case_path)
-        case _Namespace(manifest=(str() | Path()) as manifest) if manifest:
-            return str(manifest)
-        case _:
-            return ""
-
-
-def dispatch(
-    args: argparse.Namespace, /, *, on_tracker: Callable[[ProgressTracker], None] | None = None,
-) -> _CliPayload:
-    """Execute one parsed command namespace and return its report payload."""
-    cmd: str = args.command
-    command = _PROGRESS_COMMANDS.get(cmd)
-    if command is None:
-        return _dispatch(args)
-    tracker = ProgressTracker("sim", cmd, out_dir=_progress_output_dir(args), emit_stderr=progress_stderr())
-    if on_tracker is not None:
-        on_tracker(tracker)
-    with tracker:
-        tracker.stage("load_model", item=_progress_item(args))
-        result = command(args, tracker)
-        tracker.stage("materialize_receipt", carry_items=True)
-        if (result.get("status") == "failed" or result.get("ok") is False
-                or (cmd == "study" and result.get("status") == "partial")):
-            tracker.fail(str(result.get("error") or result.get("reason") or "Simulation returned a failed receipt"))
-    if tracker.directory is not None and cmd != "compose":
-        timings: dict[str, PlainJsonValue] = dict(tracker.stage_timings_ms())
-        result["dfx_stage_timings_ms"] = timings
-    return result
+def execute_command(args: SimCliArgs) -> CliCommandOutput:
+    """Dispatch parsed ``SimCliArgs`` to its canonical command executor."""
+    if args.command == "explain":
+        return run_explain(args)
+    if args.command == "predict":
+        return run_predict(args)
+    if args.command == "compare":
+        return run_compare(args)
+    if args.command == "reconcile":
+        return run_reconcile(args)
+    if args.command == "sweep":
+        return run_sweep(args)
+    if args.command == "catalog":
+        return run_catalog(args)
+    if args.command == "calibrate":
+        return run_calibrate(args)
+    raise invalid_value_error(
+        "command",
+        args.command,
+        reason=f"Unknown or missing sim subcommand {args.command!r}.",
+        suggested_fix="Choose one of: explain, predict, compare, reconcile, sweep, catalog, calibrate.",
+        code="SIM_CLI_UNKNOWN_COMMAND",
+    )
 
 
 __all__ = [
-    "CliUsageError",
-    "MAX_CLI_JSON_BYTES",
-    "dispatch",
-    "emit",
-    "load_cli_json",
-    "read_json",
+    "CliCommandOutput",
+    "execute_command",
+    "run_calibrate",
+    "run_catalog",
+    "run_compare",
+    "run_explain",
+    "run_predict",
+    "run_reconcile",
+    "run_sweep",
 ]

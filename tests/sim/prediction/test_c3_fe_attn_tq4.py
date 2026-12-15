@@ -14,11 +14,10 @@ from __future__ import annotations
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3, _A5 = "Ascend910_9382", "Ascend950DT_9582"
@@ -27,13 +26,13 @@ _A3, _A5 = "Ascend910_9382", "Ascend950DT_9582"
 @pytest.mark.tier0
 @pytest.mark.parametrize("pin", [StackReleasePin.ASCEND_V0340RC1, StackReleasePin.ASCEND_NIGHTLY])
 def test_packed_sparse_attention_and_index_q_use_distinct_prolog_results(pin: StackReleasePin) -> None:
-    case = compose_case("kimi-k3.1", _A5, options={
+    case = compose_pred_case("kimi-k3.1", _A5, options={
         "admission_mode": _PROBE, "layers": 4, "quant": "mxfp8_mxfp4",
         "stack_version": pin.value, "tp": 2, "ep": 2,
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", sequences=1, context=16, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", sequences=1, context=16, scope="model", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -61,13 +60,13 @@ def test_packed_sparse_attention_and_index_q_use_distinct_prolog_results(pin: St
 @pytest.mark.tier0
 @pytest.mark.parametrize(("sku", "quant"), [(_A3, "bf16"), (_A5, "w8a8_dynamic")])
 def test_mla_batched_projection_preserves_independent_head_batches(sku: str, quant: str) -> None:
-    case = compose_case("deepseek-v3.2", sku, options={
+    case = compose_pred_case("deepseek-v3.2", sku, options={
         "admission_mode": _PROBE, "layers": 1, "quant": quant, "tp": 4,
         "stack_version": StackReleasePin.ASCEND_V0340RC1.value, "graph_capture_mode": "none",
     })
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", sequences=3, context=32, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", sequences=3, context=32, scope="model", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -91,14 +90,14 @@ def test_mla_batched_projection_preserves_independent_head_batches(sku: str, qua
 @pytest.mark.tier0
 @pytest.mark.parametrize(("tp", "pin"), [(2, StackReleasePin.ASCEND_V0340RC1), (4, StackReleasePin.ASCEND_NIGHTLY)])
 def test_static_sfa_publishes_five_native_values_and_two_distinct_caches(tp: int, pin: StackReleasePin) -> None:
-    case = compose_case("deepseek-v3.2", _A3, options={
+    case = compose_pred_case("deepseek-v3.2", _A3, options={
         "admission_mode": _PROBE, "layers": 1, "quant": "w8a8", "tp": tp,
         "stack_version": pin.value, "graph_capture_mode": "none",
     })
-    spine = CanonicalOriginSpine(case)
     rows, heads = 3, 128 // tp
-    inv = spine.resolve_invocation(StepRequest("decode", sequences=rows, context=32, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spine, _, _, plan = compile_pred_step(
+        case, StepRequest("decode", sequences=rows, context=32, scope="model", admission_mode=_PROBE),
+    )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
@@ -135,7 +134,7 @@ def test_static_sfa_publishes_five_native_values_and_two_distinct_caches(tp: int
 
 @pytest.mark.tier0
 def test_static_sparse_checkpoint_keeps_unquantized_indexer_when_ascend950_omits_mlapo() -> None:
-    case = compose_case("Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot", _A5, options={
+    case = compose_pred_case("Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "stack_version": StackReleasePin.ASCEND_V0340RC1.value,
     })
     assert case.model.quant.value.format_for("mla.q_b") == "int8"

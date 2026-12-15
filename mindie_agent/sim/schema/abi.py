@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal, TypeAlias
 
@@ -47,7 +47,7 @@ from mindie_agent.sim.schema.json_wire import encode_json, slot_wire_value
 
 from .common import ModelingError
 from .datapath import SourceRef
-from .stack import STACK_TRACKS, StackTrack
+from .stack_contracts import STACK_TRACKS, StackTrack
 
 ABI_CATALOG_SCHEMA = "mindie-sim.abi-catalog/1"
 ABI_MATRIX_SCHEMA = "mindie-sim.abi-catalog/2"
@@ -1061,9 +1061,7 @@ class ProbedAbiEntry:
                 verified_cann_versions=[version.raw_version for version in self.verified_cann_versions],
                 optional_provider_pkg=slot_wire_value(self.optional_provider_pkg),
             )
-        from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
-
-        return stack_wire_codec().encode_abi_wire(out)
+        return encode_abi_wire(out)
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -1244,8 +1242,6 @@ class AbiSupportVerdict:
             raise ModelingError(f"abi_verdict_custom_synthesis_requires_target_track:{self.pr_track}")
 
     def to_dict(self) -> JsonObject:
-        from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
-
         payload: JsonObject = {
             "abi_id": self.abi_id,
             "status": self.status,
@@ -1272,7 +1268,35 @@ class AbiSupportVerdict:
             "cann_check_params_ref": self.cann_check_params_ref,
             "device_kernel_expansion": list(self.device_kernel_expansion),
         }
-        return stack_wire_codec().encode_abi_wire(payload)
+        return encode_abi_wire(payload)
+
+
+_ABI_WIRE_DECODE_KEYS = {"vllm_ascend_track": "upstream_track", "vllm_ascend_ref": "upstream_ref"}
+_ABI_WIRE_ENCODE_KEYS = {"upstream_track": "vllm_ascend_track", "upstream_ref": "vllm_ascend_ref"}
+_ABI_WIRE_DECODE_BACKENDS = {"vllm_ascend_csrc": "ascend_custom_ops"}
+_ABI_WIRE_ENCODE_BACKENDS = {"ascend_custom_ops": "vllm_ascend_csrc"}
+
+
+def decode_abi_wire(payload: Mapping[str, JsonValue]) -> JsonObject:
+    """Normalize sealed ABI catalog entries into neutral simulator field names."""
+    wire: JsonObject = {
+        (_ABI_WIRE_DECODE_KEYS.get(key) or key): value
+        for key, value in payload.items()
+    }
+    if isinstance(backend := wire.get("backend_kind"), str) and backend in _ABI_WIRE_DECODE_BACKENDS:
+        wire["backend_kind"] = _ABI_WIRE_DECODE_BACKENDS[backend]
+    return wire
+
+
+def encode_abi_wire(payload: Mapping[str, JsonValue]) -> JsonObject:
+    """Preserve sealed ABI catalog wire names covered by payload SHA-256 digests."""
+    wire: JsonObject = {
+        (_ABI_WIRE_ENCODE_KEYS.get(key) or key): value
+        for key, value in payload.items()
+    }
+    if isinstance(backend := wire.get("backend_kind"), str) and backend in _ABI_WIRE_ENCODE_BACKENDS:
+        wire["backend_kind"] = _ABI_WIRE_ENCODE_BACKENDS[backend]
+    return wire
 
 
 def _entry_id(entry: ProbedAbiEntry) -> str:

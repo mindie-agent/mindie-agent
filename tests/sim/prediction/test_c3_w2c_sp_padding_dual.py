@@ -17,7 +17,6 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.leaf_linkage import (
@@ -43,9 +42,9 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
     lower_leaf_program,
 )
 from mindie_agent.sim.prediction.sharding import sequence_parallel
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 pytestmark = pytest.mark.tier0
 
@@ -158,13 +157,13 @@ def test_sp_dual_pad_producer_causal_ssa_and_zero_extra_when_divisible() -> None
 
 def test_sp_dual_pad_end_to_end_abi_conservation_and_no_double_floor() -> None:
     # A3 with M=1, TP=4 -> M_p=4 > M: causal MemSet -> PadV3 with independent 1x floors.
-    case_a3 = compose_case("minimax-m3.1-flash", _A3, options={
+    case_a3 = compose_pred_case("minimax-m3.1-flash", _A3, options={
         "layers": 4, "tp": 4, "dp": 1, "ep": 4, "quant": "bf16",
         "sp": True, "enable_flashcomm1": True, "stack_version": _RC1, "admission_mode": _PROBE,
     })
-    spine_a3 = CanonicalOriginSpine(case_a3)
-    inv_pad = spine_a3.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
-    plan_pad = spine_a3.compile_physical_plan(inv_pad.program, inv_pad)
+    spine_a3, _, _, plan_pad = compile_pred_step(
+        case_a3, StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE),
+    )
     plan_pad.validate_executable_abis()
     assert plan_pad.verify_work_conservation().value.is_clean
     receipt_pad = spine_a3.evaluate(plan_pad, "model")
@@ -209,8 +208,9 @@ def test_sp_dual_pad_end_to_end_abi_conservation_and_no_double_floor() -> None:
     assert r0_rec["sp_shard"].duration_us > 2.0 * single_floor_ms * 1000.0
 
     # Divisible batch (M=4, TP=4 -> M_p == M): zero extra pad/memset launches.
-    inv_eq = spine_a3.resolve_invocation(StepRequest("decode", 1, 256, 4, scope="model", admission_mode=_PROBE))
-    plan_eq = spine_a3.compile_physical_plan(inv_eq.program, inv_eq)
+    _, _, _, plan_eq = compile_pred_step(
+        case_a3, StepRequest("decode", 1, 256, 4, scope="model", admission_mode=_PROBE),
+    )
     plan_eq.validate_executable_abis()
     assert plan_eq.verify_work_conservation().value.is_clean
     eq_ids = {k.occurrence_key[-1] for k in plan_eq.kernels_by_rank[0][1]}
@@ -218,13 +218,13 @@ def test_sp_dual_pad_end_to_end_abi_conservation_and_no_double_floor() -> None:
     assert "sp_shard" not in eq_ids
 
     # A5 live silicon binds single-kernel PadV3 (not _CausalDualLaunchProgram).
-    case_a5 = compose_case("minimax-m3.1-flash", _A5, options={
+    case_a5 = compose_pred_case("minimax-m3.1-flash", _A5, options={
         "layers": 4, "tp": 4, "dp": 1, "ep": 4, "quant": "bf16",
         "sp": True, "enable_flashcomm1": True, "stack_version": _RC1, "admission_mode": _PROBE,
     })
-    spine_a5 = CanonicalOriginSpine(case_a5)
-    inv_a5 = spine_a5.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
-    plan_a5 = spine_a5.compile_physical_plan(inv_a5.program, inv_a5)
+    spine_a5, _, _, plan_a5 = compile_pred_step(
+        case_a5, StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE),
+    )
     plan_a5.validate_executable_abis()
     a5_ops = {k.occurrence_key[-1]: k for k in plan_a5.kernels_by_rank[0][1]}
     assert "s0.l0.tp_attn.reduce_scatter.pad" in a5_ops

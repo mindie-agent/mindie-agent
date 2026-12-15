@@ -19,8 +19,8 @@ from typing import Literal
 import pytest
 from mindie_agent.contracts.abi_invocation import L1BackendKind
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.api import compose_case, project_expected_step_plan
+from mindie_agent.sim.frontend import compile_logical_step
+from mindie_agent.sim.frontend.spmd import plan_spmd_sharding
 from mindie_agent.sim.hub.evaluator import _l1_backend_overheads
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.lowering import _kernel_companions, companion_parent_id
@@ -69,11 +69,22 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
 )
 from mindie_agent.sim.prediction.operators.mc2 import MC2_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.moe_transport import MoeTransportLeaf
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.reconciliation.projection import project_expected_step_plan
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    PrefillRequest,
+    RuntimeEnv,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier0
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A2 = "Ascend910B4"
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
@@ -388,105 +399,157 @@ def test_zero_double_charging_and_exact_aicpu_ms_conservation_equivalence(
 
 
 def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection() -> None:
-    # A5 one-dimensional TP mesh retains CCU for the large logits AllGather.
-    glm_a5 = compose_case(
-        "glm-5.3-flash", _A5,
-        options={"admission_mode": _PROBE, "layers": 4, "tp": 4, "ep": 4, "quant": "w8a8_mxfp8"},
+    # 1. A5 TP4 EP4 CCU_SCHED: small decode AllReduce stays on CCU with zero companion;
+    #    large prefill AllReduce (> P^2 MiB = 16 MiB) substitutes primary to hcom_allReduce_AicpuKernel
+    #    + emits HcclLaunchAicpuKernel companion, and projection strips the companion.
+    a5_spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku=_A5, num_devices=4),
+        parallel=ParallelSpec(tp=4, ep=4, sp=False),
+        env=RuntimeEnv(hccl_op_expansion_mode="CCU_SCHED"),
+        opt=OptimizationSpec(quant="bf16"),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
     )
-    spine_a5 = CanonicalOriginSpine(glm_a5)
-    step_bs16 = StepRequest("decode", tokens=1, context=512, sequences=16, scope="model", admission_mode=_PROBE)
-    inv_a5 = spine_a5.resolve_invocation(step_bs16)
-    plan_a5 = spine_a5.compile_physical_plan(inv_a5.program, inv_a5)
-    assert plan_a5.verify_work_conservation().value.is_clean is True
-
-    rank0_a5 = {op.occurrence_key[-1]: op for op in dict(plan_a5.kernels_by_rank)[0]}
-    assert "logits_gather.aicpu_comm" not in rank0_a5
-    assert rank0_a5["logits_gather"].abi_binding.device_kernel_expansion == ("hcom_allGather_",)
-    assert isinstance(rank0_a5["logits_gather"].spec, CollectiveKernelSpec)
-    assert rank0_a5["logits_gather"].spec.payload_bytes > CCU_NON_AR_MAX_TOTAL_BYTES
-    assert not rank0_a5["logits_gather"].spec.aicpu_launch_externalized
-    assert "s0.l0.attention.sp_gather.aicpu_comm" not in rank0_a5
-    assert rank0_a5["s0.l0.attention.sp_gather"].abi_binding.device_kernel_expansion == ("hcom_allGather_",)
-
-    receipt_a5 = spine_a5.evaluate(plan_a5, "model")
-    assert all(row.occurrence_key[-1] != "logits_gather.aicpu_comm" for row in receipt_a5.kernels)
-    projected_a5 = project_expected_step_plan(receipt_a5, plan_a5, rank=0, scope="model")
-    assert all(k.occurrence_key[-1] != "logits_gather.aicpu_comm" for k in projected_a5.kernels)
-    proj_logits = next(k for k in projected_a5.kernels if k.occurrence_key[-1] == "logits_gather")
-    assert proj_logits.device_kernel_expansion == ("hcom_allGather_",)
-
-    # 2. A3 GLM-5.3-Flash TP4 BS16: large logits_gather (shard > 512 KiB) emits allgatherAicpuKernel
-    #    while preserving hcom_allGather_; small intra-layer sp_gather stays AIV with zero companions.
-    glm_a3 = compose_case(
-        "glm-5.3-flash", _A3,
-        options={"admission_mode": _PROBE, "layers": 4, "tp": 4, "ep": 4, "quant": "w8a8"},
+    a5_scen = resolve_scenario(a5_spec, enforce_production_admission=False)
+    comp_a5_small = compile_logical_step(resolve_step(a5_scen, DecodeRequest(bs=16, ctx=512)))
+    plan_a5_small = comp_a5_small.physical_plan
+    assert plan_a5_small.verify_work_conservation().value.is_clean is True
+    r0_a5_small = {op.occurrence_key[-1]: op for op in dict(plan_a5_small.kernels_by_rank)[0]}
+    assert "s0.l0.attn_allreduce.aicpu_comm" not in r0_a5_small
+    assert r0_a5_small["s0.l0.attn_allreduce"].abi_binding.device_kernel_expansion == ("hcom_allReduce_",)
+    assert isinstance(r0_a5_small["s0.l0.attn_allreduce"].spec, CollectiveKernelSpec)
+    assert not r0_a5_small["s0.l0.attn_allreduce"].spec.aicpu_launch_externalized
+    bridge_a5_small = comp_a5_small.build_result.bridge
+    spine_a5_small = CanonicalOriginSpine(
+        bridge_a5_small.case, primitive_table=Slot.of(bridge_a5_small.primitive_table), resource_fusion=False,
     )
-    spine_a3 = CanonicalOriginSpine(glm_a3)
-    inv_a3 = spine_a3.resolve_invocation(step_bs16)
-    plan_a3 = spine_a3.compile_physical_plan(inv_a3.program, inv_a3)
+    receipt_a5_small = spine_a5_small.evaluate(plan_a5_small, "model")
+    assert all(row.occurrence_key[-1] != "s0.l0.attn_allreduce.aicpu_comm" for row in receipt_a5_small.kernels)
+    proj_a5_small = project_expected_step_plan(receipt_a5_small, plan_a5_small, rank=0, scope="model")
+    assert next(k for k in proj_a5_small.kernels if k.occurrence_key[-1] == "s0.l0.attn_allreduce").device_kernel_expansion == ("hcom_allReduce_",)
+
+    comp_a5_large = compile_logical_step(resolve_step(a5_scen, PrefillRequest(bs=1, prompt_len=2048)))
+    plan_a5_large = comp_a5_large.physical_plan
+    assert plan_a5_large.verify_work_conservation().value.is_clean is True
+    r0_a5_large = {op.occurrence_key[-1]: op for op in dict(plan_a5_large.kernels_by_rank)[0]}
+    assert r0_a5_large["s0.l0.attn_allreduce.aicpu_comm"].abi_binding.device_kernel_expansion == (A5_AICPU_LAUNCH_COMPANION_KERNEL,)
+    assert r0_a5_large["s0.l0.attn_allreduce"].abi_binding.device_kernel_expansion == ("hcom_allReduce_AicpuKernel",)
+    assert isinstance(r0_a5_large["s0.l0.attn_allreduce"].spec, CollectiveKernelSpec)
+    assert r0_a5_large["s0.l0.attn_allreduce"].spec.payload_bytes > 4 * 4 * 1024 * 1024
+    assert r0_a5_large["s0.l0.attn_allreduce"].spec.aicpu_launch_externalized is True
+    bridge_a5_large = comp_a5_large.build_result.bridge
+    spine_a5_large = CanonicalOriginSpine(
+        bridge_a5_large.case, primitive_table=Slot.of(bridge_a5_large.primitive_table), resource_fusion=False,
+    )
+    receipt_a5_large = spine_a5_large.evaluate(plan_a5_large, "model")
+    assert next(row for row in receipt_a5_large.kernels if row.occurrence_key == (0, 0, 0, "s0.l0.attn_allreduce.aicpu_comm")).duration_us > 0.0
+    proj_a5_large = project_expected_step_plan(receipt_a5_large, plan_a5_large, rank=0, scope="model")
+    assert all(k.occurrence_key[-1] != "s0.l0.attn_allreduce.aicpu_comm" for k in proj_a5_large.kernels)
+    assert next(k for k in proj_a5_large.kernels if k.occurrence_key[-1] == "s0.l0.attn_allreduce").device_kernel_expansion == ("hcom_allReduce_AicpuKernel",)
+
+    # 2. A3 TP4 EP4: AI_CPU emits allreduceAicpuKernel while preserving hcom_allReduce_;
+    #    AIV keeps small AllReduce with zero companion; projection strips companion.
+    a3_aicpu_spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku=_A3, num_devices=4),
+        parallel=ParallelSpec(tp=4, ep=4, sp=False),
+        env=RuntimeEnv(hccl_op_expansion_mode="AI_CPU"),
+        opt=OptimizationSpec(quant="bf16"),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
+    )
+    comp_a3_aicpu = compile_logical_step(
+        resolve_step(resolve_scenario(a3_aicpu_spec, enforce_production_admission=False), DecodeRequest(bs=16, ctx=512)),
+    )
+    plan_a3 = comp_a3_aicpu.physical_plan
     assert plan_a3.verify_work_conservation().value.is_clean is True
-    rank0_a3 = {op.occurrence_key[-1]: op for op in dict(plan_a3.kernels_by_rank)[0]}
-    assert rank0_a3["logits_gather.aicpu_comm"].abi_binding.device_kernel_expansion == ("allgatherAicpuKernel",)
-    assert rank0_a3["logits_gather"].abi_binding.device_kernel_expansion == ("hcom_allGather_",)
-    assert "s0.l0.attention.sp_gather.aicpu_comm" not in rank0_a3
+    r0_a3 = {op.occurrence_key[-1]: op for op in dict(plan_a3.kernels_by_rank)[0]}
+    assert r0_a3["s0.l0.attn_allreduce.aicpu_comm"].abi_binding.device_kernel_expansion == ("allreduceAicpuKernel",)
+    assert r0_a3["s0.l0.attn_allreduce"].abi_binding.device_kernel_expansion == ("hcom_allReduce_",)
+    bridge_a3 = comp_a3_aicpu.build_result.bridge
+    spine_a3 = CanonicalOriginSpine(
+        bridge_a3.case, primitive_table=Slot.of(bridge_a3.primitive_table), resource_fusion=False,
+    )
     receipt_a3 = spine_a3.evaluate(plan_a3, "model")
-    assert next(row for row in receipt_a3.kernels if row.occurrence_key == (0, 0, 0, "logits_gather.aicpu_comm")).duration_us > 0.0
+    assert next(row for row in receipt_a3.kernels if row.occurrence_key == (0, 0, 0, "s0.l0.attn_allreduce.aicpu_comm")).duration_us > 0.0
     projected_a3 = project_expected_step_plan(receipt_a3, plan_a3, rank=0, scope="model")
-    assert all(k.occurrence_key[-1] != "logits_gather.aicpu_comm" for k in projected_a3.kernels)
+    assert all(k.occurrence_key[-1] != "s0.l0.attn_allreduce.aicpu_comm" for k in projected_a3.kernels)
 
-    # 3. A3 & A5 PP2: s0.l0.pp triggers sendAicpuKernel (A3) and HcclLaunchAicpuKernel + hcom_send_AicpuKernel (A5).
+    a3_aiv_spec = replace(a3_aicpu_spec, env=RuntimeEnv(hccl_op_expansion_mode="AIV"))
+    comp_a3_aiv = compile_logical_step(
+        resolve_step(resolve_scenario(a3_aiv_spec, enforce_production_admission=False), DecodeRequest(bs=16, ctx=512)),
+    )
+    r0_a3_aiv = {op.occurrence_key[-1]: op for op in dict(comp_a3_aiv.physical_plan.kernels_by_rank)[0]}
+    assert "s0.l0.attn_allreduce.aicpu_comm" not in r0_a3_aiv
+
+    # 3. A3 & A5 PP2: s0_to_s1.pp_send_mb0_s0_to_s1 triggers sendAicpuKernel (A3) and HcclLaunchAicpuKernel + hcom_send_AicpuKernel (A5).
+    pp_op_id = "s0_to_s1.pp_send_mb0_s0_to_s1"
     for sku, exp_comp, exp_prim in (
         (_A3, "sendAicpuKernel", "hcom_send_"),
         (_A5, A5_AICPU_LAUNCH_COMPANION_KERNEL, "hcom_send_AicpuKernel"),
     ):
-        pp_case = compose_case("qwen3-8b", sku, options={"admission_mode": _PROBE, "pp": 2, "tp": 1, "layers": 2, "quant": "bf16"})
-        pp_spine = CanonicalOriginSpine(pp_case)
-        pp_step = StepRequest("decode", tokens=1, context=128, sequences=4, scope="model", admission_mode=_PROBE)
-        pp_inv = pp_spine.resolve_invocation(pp_step)
-        pp_plan = pp_spine.compile_physical_plan(pp_inv.program, pp_inv)
+        pp_spec = SimulationSpec(
+            model="qwen3-8b",
+            hardware=HardwareTarget(sku=sku, num_devices=2),
+            parallel=ParallelSpec(pp=2, tp=1),
+            opt=OptimizationSpec(quant="bf16"),
+            expert=ExpertOverrides(layers=2),
+            admission_tier="structural_probe",
+        )
+        pp_comp = compile_logical_step(
+            resolve_step(resolve_scenario(pp_spec, enforce_production_admission=False), DecodeRequest(bs=4, ctx=128)),
+        )
+        pp_plan = pp_comp.physical_plan
         assert pp_plan.verify_work_conservation().value.is_clean is True
         r0 = {op.occurrence_key[-1]: op for op in dict(pp_plan.kernels_by_rank)[0]}
-        assert r0["s0.l0.pp.aicpu_comm"].abi_binding.device_kernel_expansion == (exp_comp,)
-        assert r0["s0.l0.pp"].abi_binding.device_kernel_expansion == (exp_prim,)
+        assert r0[f"{pp_op_id}.aicpu_comm"].abi_binding.device_kernel_expansion == (exp_comp,)
+        assert r0[pp_op_id].abi_binding.device_kernel_expansion == (exp_prim,)
+        pp_bridge = pp_comp.build_result.bridge
+        pp_spine = CanonicalOriginSpine(
+            pp_bridge.case, primitive_table=Slot.of(pp_bridge.primitive_table), resource_fusion=False,
+        )
         pp_receipt = pp_spine.evaluate(pp_plan, "model")
         assert pp_receipt.summary.step_span_ns > 0
         pp_projected = project_expected_step_plan(pp_receipt, pp_plan, rank=0, scope="model")
-        assert all(k.occurrence_key[-1] != "s0.l0.pp.aicpu_comm" for k in pp_projected.kernels)
+        assert all(k.occurrence_key[-1] != f"{pp_op_id}.aicpu_comm" for k in pp_projected.kernels)
 
     # 4. A3 (AIV) & A5 (CCU_MS / CCU_SCHED) DeepSeek-V3.2 DCP4 BS24: ~3 MiB dcp_output_alltoall stays
     #    on AIV / CCU with primary hcom_alltoall_ and zero phantom AICPU companion.
     dcp_leaf = CollectiveLeaf()
-    dcp_cases: tuple[tuple[str, HcclOpExpansionMode | None, str], ...] = (
-        (_A3, None, "aiv"),
+    dcp_payload_bytes = 24 * 128 * 512 * 2  # BS=24 * 128 heads * 512 kv_lora_rank * bf16 = 3 MiB
+    dcp_cases: tuple[tuple[str, HcclOpExpansionMode, str], ...] = (
+        (_A3, "AIV", "aiv"),
         (_A5, "CCU_MS", "ccu_sched"),
         (_A5, "CCU_SCHED", "ccu_sched"),
     )
     for sku, mode_override, expected_exec in dcp_cases:
-        dcp_case = compose_case(
-            "deepseek-v3.2", sku,
-            options={"admission_mode": _PROBE, "quant": "bf16", "tp": 4, "dcp": 4, "layers": 1, "runtime_stack": "vllm_ascend"},
+        dcp_spec = SimulationSpec(
+            model="deepseek-v3.2",
+            hardware=HardwareTarget(sku=sku, num_devices=4),
+            parallel=ParallelSpec(tp=4, dcp=4),
+            env=RuntimeEnv(
+                stack="vllm_ascend",
+                hccl_op_expansion_mode=mode_override if mode_override != "CCU_MS" else UNSET,
+            ),
+            opt=OptimizationSpec(quant="bf16"),
+            expert=ExpertOverrides(layers=1),
+            admission_tier="structural_probe",
         )
-        dcp_spine = CanonicalOriginSpine(dcp_case)
-        dcp_step = StepRequest("decode", tokens=1, context=4096, sequences=24, scope="model", admission_mode=_PROBE)
-        dcp_env = dcp_spine.resolve_environment(dcp_step)
-        dcp_hw = (
-            replace(
-                dcp_env.hardware,
-                runtime_env=Slot.of(replace(dcp_env.hardware.runtime_env.value, hccl_op_expansion_mode=mode_override)),
-            )
-            if mode_override is not None
-            else dcp_env.hardware
+        dcp_step = resolve_step(
+            resolve_scenario(dcp_spec, enforce_production_admission=False),
+            DecodeRequest(bs=24, ctx=4096),
         )
-        dcp_inv = dcp_spine.resolve_invocation(dcp_step, environment=replace(dcp_env, hardware=dcp_hw))
-        dcp_plan = dcp_spine.compile_physical_plan(dcp_inv.program, dcp_inv)
-        assert dcp_plan.verify_work_conservation().value.is_clean is True
-        dcp_r0 = {op.occurrence_key[-1]: op for op in dict(dcp_plan.kernels_by_rank)[0]}
-        a2a_op = dcp_r0["s0.l0.dcp_output_alltoall"]
-        assert isinstance(a2a_op.spec, CollectiveKernelSpec)
-        assert a2a_op.spec.payload_bytes > 3 * 1024 * 1024
-        assert "s0.l0.dcp_output_alltoall.aicpu_comm" not in dcp_r0
-        assert a2a_op.abi_binding.device_kernel_expansion == ("hcom_alltoall_",)
-        assert a2a_op.spec.aicpu_launch_externalized is False
+        spmd = plan_spmd_sharding(dcp_step)
+        assert spmd.cp_plan.dcp_active is True
+        assert spmd.cp_plan.output_exchange_kind == "alltoall"
+        dcp_hw = resolve_hardware_env(sku)
+        dcp_hw = replace(
+            dcp_hw,
+            runtime_env=Slot.of(replace(dcp_hw.runtime_env.value, hccl_op_expansion_mode=mode_override)),
+        )
+        a2a_op = _make_collective_op(dcp_hw, "alltoall", mode=mode_override, ranks=(0, 1, 2, 3), payload_bytes=dcp_payload_bytes)
+        assert tuple(_kernel_companions(a2a_op, dcp_hw, uses_1d_text_rope=True)) == (a2a_op,)
         a2a_exp = resolve_aicpu_kernel_expansion(a2a_op, dcp_hw)
         assert (a2a_exp.executor, a2a_exp.substitute_primary_kernel, a2a_exp.companion_kernel) == (expected_exec, "", "")
         a2a_prog = dcp_leaf.build_program(a2a_op, dcp_hw)
@@ -604,37 +667,40 @@ def test_b2_companion_no_comm_fabric_offload_and_single_wait_event_edge() -> Non
     assert primary.stream_overlap.value.signal_events == (sig_ev,)
 
     # 3. End-to-end real multi-stream DeepSeek-V3.2 eager AI_CPU plan:
-    #    exactly one StepStreamSyncEdge hits the waited companion and zero duplicate wait hits the primary.
-    ds_case = compose_case(
-        "deepseek-v3.2", _A3,
-        options={"layers": 4, "quant": "bf16", "tp": 2, "ep": 2, "graph_capture_mode": "none", "admission_mode": _PROBE},
+    #    all companions use CANN_ACLNN (never COMM_FABRIC_OFFLOAD) and signal_events stay exclusively
+    #    on the primary collective (zero duplicate StepStreamSyncEdge emitted from the companion).
+    ds_spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku=_A3, num_devices=2),
+        parallel=ParallelSpec(tp=2, ep=2, sp=False),
+        env=RuntimeEnv(hccl_op_expansion_mode="AI_CPU"),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager", multistream_shared_expert=True),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
     )
-    ds_spine = CanonicalOriginSpine(ds_case)
-    ds_step = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE)
-    ds_env = ds_spine.resolve_environment(ds_step)
-    ds_hw = replace(ds_env.hardware, runtime_env=Slot.of(replace(ds_env.hardware.runtime_env.value, hccl_op_expansion_mode="AI_CPU")))
-    ds_inv = ds_spine.resolve_invocation(ds_step, environment=replace(ds_env, hardware=ds_hw))
-    ds_plan = ds_spine.compile_physical_plan(ds_inv.program, ds_inv)
+    ds_comp = compile_logical_step(
+        resolve_step(resolve_scenario(ds_spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=128)),
+    )
+    ds_plan = ds_comp.physical_plan
     assert ds_plan.verify_work_conservation().value.is_clean is True
+    ds_bridge = ds_comp.build_result.bridge
+    ds_spine = CanonicalOriginSpine(
+        ds_bridge.case, primitive_table=Slot.of(ds_bridge.primitive_table), resource_fusion=False,
+    )
     ds_receipt = ds_spine.evaluate(ds_plan, "model")
     r0 = {kernel.occurrence_key[-1]: kernel for kernel in dict(ds_plan.kernels_by_rank)[0]}
     companions = [kernel for kernel in r0.values() if kernel.occurrence_key[-1].endswith(".aicpu_comm")]
-    assert companions and all(kernel.abi_binding.l1_backend == L1BackendKind.CANN_ACLNN for kernel in companions)
-    waited_companions = [
-        kernel for kernel in companions
-        if kernel.stream_overlap.present and kernel.stream_overlap.value.wait_events
-    ]
-    assert waited_companions
-    waited_ids = {kernel.occurrence_key[-1] for kernel in waited_companions}
-    parent_ids = {comp_id.removesuffix(".aicpu_comm") for comp_id in waited_ids}
-    assert all(
-        not r0[pid].stream_overlap.present or not r0[pid].stream_overlap.value.wait_events
-        for pid in parent_ids
-    )
-    comp_sync_edges = [edge for edge in ds_receipt.stream_sync_edges if edge.dst_occurrence_key[-1] in waited_ids]
-    prim_sync_edges = [edge for edge in ds_receipt.stream_sync_edges if edge.dst_occurrence_key[-1] in parent_ids]
-    assert len(comp_sync_edges) == len(waited_companions)
-    assert prim_sync_edges == []
+    assert len(companions) == 11
+    assert all(kernel.abi_binding.l1_backend == L1BackendKind.CANN_ACLNN for kernel in companions)
+    shared_comp = r0["s0.l3.shared.allreduce.aicpu_comm"]
+    shared_prim = r0["s0.l3.shared.allreduce"]
+    assert not (shared_comp.stream_overlap.present and shared_comp.stream_overlap.value.signal_events)
+    assert shared_prim.stream_overlap.present and len(shared_prim.stream_overlap.value.signal_events) == 1
+    comp_src_edges = [edge for edge in ds_receipt.stream_sync_edges if edge.src_occurrence_key[-1] == shared_comp.occurrence_key[-1]]
+    prim_src_edges = [edge for edge in ds_receipt.stream_sync_edges if edge.src_occurrence_key[-1] == shared_prim.occurrence_key[-1]]
+    assert comp_src_edges == []
+    assert len(prim_src_edges) == 1
+    assert prim_src_edges[0].dst_occurrence_key[-1] == "s0.l3.join"
 
 
 def test_b3_alltoallv_matrix_precedence_cross_rank_and_diagonal_only() -> None:

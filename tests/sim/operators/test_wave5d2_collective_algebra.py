@@ -14,12 +14,13 @@
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import build_typed_replay, leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import _collective_spec, _logical_attributes
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import CacheDtypeBinding, DTypeCode
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, StreamWaitHandle
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
@@ -36,10 +37,8 @@ from mindie_agent.sim.prediction.collectives.readiness import (
 from mindie_agent.sim.prediction.operators.collectives import CollectiveLeaf
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.values.typed import typed_value
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import QuantizedAllReduceOverride
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.runtime_policies import QuantizedAllReduceOverride
 from mindie_agent.sim.schema.step import StepRequest
 from tests.sim.operators.test_collectives_mc2_and_attention_roofline import (
     _check_single_kernel_step,
@@ -238,7 +237,7 @@ def test_quant_allreduce_amax_sync_uses_max_in_abi_and_leaf():
         ),
     ))
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=1, context=32, scope="body")
-    graph = CanonicalOriginSpine(case).resolve_invocation(request).logical_graph
+    _, _, graph, _ = compile_origin_step(case, request)
     sync = tuple(op for op in graph.nodes_by_rank[0][1] if op.op_id.endswith(".quant_ar_amax_sync"))
     assert len(sync) == 2
     hw = resolve_hardware_env("Ascend910B4")

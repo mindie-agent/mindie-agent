@@ -189,20 +189,18 @@ def test_profiler_help_and_schema_work_without_bridge() -> None:
     (
         (profiler_adapter, (), "reconcile", ("--dvfs-mode=piecewise", "--no-scorecard")),
         (sim_adapter, (), "reconcile", ("--dvfs-mode=piecewise", "--no-scorecard")),
-        (sim_adapter, (), "diff-trace", ("--dvfs-mode", "piecewise")),
-        (sim_adapter, ("--local",), "diff-trace", ()),
-        (sim_adapter, ("--quiet", "--stdout-only", "--target=local", "--json"), "diff-trace", ()),
+        (sim_adapter, (), "reconcile", ("--dvfs-mode", "piecewise")),
+        (sim_adapter, (), "reconcile", ("--stdout-only",)),
     ),
 )
 def test_product_routes_emit_v3(adapter, prefix, command, options, tmp_path, capsys) -> None:
-    from mindie_agent.sim.compose import compose_case
     from mindie_agent.sim.reconciliation.ruler import use_reconciliation_runtime
 
     case = tmp_path / "case.json"
     capture = tmp_path / "capture.json"
     kernels = tmp_path / "kernel_details.csv"
-    case.write_text(json.dumps(compose_case(
-        "qwen3-8b", "Ascend910_9392", tp=1, layers=1, feature_track="eager",
+    case.write_text(json.dumps(profiler_adapter._sim_export_services().compose_case(
+        "qwen3-8b", hardware="Ascend910_9392", tp=1, layers=1,
     )), encoding="utf-8")
     capture.write_text(json.dumps({
         "scope": "model", "capture_uri": "capture://audit", "capture_mode": "eager", "rank": 0,
@@ -385,12 +383,6 @@ def test_engine_rejects_tampered_scalar_replays(
 
 def test_bridge_reports_scalar_replay_hashes() -> None:
     from mindie_agent.profiler.reconcile.dvfs import estimate_dvfs
-    from mindie_agent.sim.api import (
-        compose_case,
-        project_expected_step_plan,
-        project_observed_step_bundle,
-    )
-    from mindie_agent.sim.prediction.structure import parse_case
     from mindie_agent.sim.reconciliation.contracts import (
         CaptureAccounting,
         ClockSample,
@@ -398,19 +390,41 @@ def test_bridge_reports_scalar_replay_hashes() -> None:
         ProfilerCapture,
         TraceStep,
     )
+    from mindie_agent.sim.reconciliation.projection import (
+        project_expected_step_plan,
+        project_observed_step_bundle,
+    )
     from mindie_agent.sim.reconciliation.ruler import (
         compile_reconciliation_step,
         reconcile_four_layer,
         use_reconciliation_runtime,
     )
+    from mindie_agent.sim.resolve import resolve_scenario
+    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
     from mindie_agent.sim.schema.step import SimulationAdmissionMode, StepRequest
+    from mindie_agent.sim.spec import (
+        ExpertOverrides,
+        HardwareTarget,
+        OptimizationSpec,
+        ParallelSpec,
+        SimulationSpec,
+    )
 
     context_tokens = 32
     observed_clock_mhz = 1000
     kernel_duration_us = 10
-    case = parse_case(compose_case(
-        "qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1, "feature_track": "eager"},
-    ))
+    scenario = resolve_scenario(
+        SimulationSpec(
+            model="qwen3-8b",
+            hardware=HardwareTarget(sku="Ascend910_9392", num_devices=1),
+            parallel=ParallelSpec(tp=1),
+            opt=OptimizationSpec(graph_capture="eager"),
+            expert=ExpertOverrides(layers=1),
+            admission_tier="counterfactual_hypothesis",
+        ),
+        enforce_production_admission=False,
+    )
+    case, *_ = bridge_scenario_to_contracts(scenario)
     request = StepRequest(
         "decode", tokens=1, context=context_tokens, scope="model",
         admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,

@@ -30,10 +30,10 @@ from mindie_agent.sim.ir.feature_plan import (
     MicrobatchSchedulePolicy,
 )
 from mindie_agent.sim.ir.total_values import JsonValue
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import RequestSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.speculative import SpeculativeSpec
 from mindie_agent.sim.schema.workload import RequestView
 

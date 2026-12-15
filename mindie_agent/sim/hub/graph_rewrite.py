@@ -44,7 +44,6 @@ from mindie_agent.sim.ir.domain_types import (
     parse_stack_revision,
 )
 from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
-from mindie_agent.sim.ir.graph_rewriter import SubgraphRewriteSession
 from mindie_agent.sim.ir.hub_contracts import CannAbiSnapshot
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.logical_graph import (
@@ -69,11 +68,11 @@ from mindie_agent.sim.prediction.rewrite_mhc_rules import (
     rewrite_hyper_connections_logical as rewrite_hyper_connections_logical,
 )
 from mindie_agent.sim.prediction.values.typed import LoweringValue, typed_value
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.operators import rewritten_control_edges as rewritten_control_edges
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.tensors import TensorLayout
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -662,8 +661,19 @@ def _nightly_sk_marker_node(anchor: LogicalOpNode, *, op_id: str, symbol: str, c
 def _nightly_allreduce_tensor_move_node(ar: LogicalOpNode, shape: tuple[int, ...]) -> LogicalOpNode:
     dt = fr.node_primary_dtype(ar)
     nbytes = round(prod(shape) * dtype_bytes(dt.value))
-    p_port = Slot.of(ar.ports.input_bindings.value[0].port) if ar.ports.input_bindings.present and ar.ports.input_bindings.value else EMPTY_SLOT
-    in_g = (op_domain_contracts.TensorGeometry(PortName("x"), Slot.of(dt), Slot.of(shape), producer=Slot.of(NodeId(ar.data_deps[0])), producer_port=p_port),)
+    src_op = ar.data_deps[0]
+    if ar.input_producers and ar.input_producers[0][1] == src_op and ar.input_producers[0][2]:
+        p_port: Slot[PortName] = Slot.of(PortName(ar.input_producers[0][2]))
+    elif ar.ports.input_bindings.present and ar.ports.input_bindings.value:
+        p_port = Slot.of(ar.ports.input_bindings.value[0].port)
+    else:
+        p_port = EMPTY_SLOT
+    tm_bindings = (
+        Slot.of((op_contracts.PortBindingRecord(NodeId(src_op), p_port.value),))
+        if ar.ports.input_bindings.present and p_port.present
+        else EMPTY_SLOT
+    )
+    in_g = (op_domain_contracts.TensorGeometry(PortName("x"), Slot.of(dt), Slot.of(shape), producer=Slot.of(NodeId(src_op)), producer_port=p_port),)
     out_g = (op_domain_contracts.TensorGeometry(PortName("out"), Slot.of(dt), Slot.of(shape)),)
     return LogicalOpNode(
         op_id=f"{ar.op_id}.nightly_tensor_move", semantic_kind="tensor_copy", layer_idx=ar.layer_idx, role=ar.role,
@@ -672,7 +682,7 @@ def _nightly_allreduce_tensor_move_node(ar: LogicalOpNode, shape: tuple[int, ...
         data_deps=ar.data_deps, control_deps=(), quant_role="tensor_copy", input_producers=ar.input_producers,
         semantics=Slot.of(_nightly_copy_semantics("copied", shape, dt, nbytes)),
         stage=ar.stage, requests=ar.requests, stream=ar.stream, capture=ar.capture,
-        ports=op_contracts.OpPortContract(input_shape=Slot.of(shape), output_shape=Slot.of(shape), input_bindings=ar.ports.input_bindings, tensor_inputs=in_g, tensor_outputs=out_g),
+        ports=op_contracts.OpPortContract(input_shape=Slot.of(shape), output_shape=Slot.of(shape), input_bindings=tm_bindings, tensor_inputs=in_g, tensor_outputs=out_g),
         execution=op_execution_contracts.OpExecutionContract(lowering=op_execution_contracts.OpLoweringContract(
             aclnn_symbol=Slot.of(SymbolName(cann_symbols.InplaceCopy)), native_kind=Slot.of(SymbolName("TensorMove")),
             native_kinds=(SymbolName("TensorMove"),),
@@ -690,10 +700,12 @@ def _clone_payload_bytes(shape: tuple[int, ...], dt: DTypeCode, capture: Slot[op
 
 def _nightly_rotary_inputs(node: LogicalOpNode, by_id: Mapping[str, LogicalOpNode]) -> LogicalOpNode:
     """Honor the out-of-place Triton Q/K contract from a28bbccfd, rotary_embedding.py:279-283."""
+    existing_ti = node.ports.tensor_inputs
     if (
         node.execution.lowering.native_kind != Slot.of(SymbolName("_triton_rope"))
         or fr.node_primary_dtype(node) not in _NIGHTLY_TENSOR_MOVE_DTYPES
-        or node.ports.affine_realizations or node.ports.tensor_inputs
+        or node.ports.affine_realizations
+        or (existing_ti and tuple(g.port.value for g in existing_ti) != ("query", "key"))
     ):
         return node
     bindings = tuple((b.producer.value, b.port.value) for b in node.ports.input_bindings.value_or(()))
@@ -720,7 +732,14 @@ def _nightly_rotary_inputs(node: LogicalOpNode, by_id: Mapping[str, LogicalOpNod
         # CopyNpuToNpu D2D DMA (0 AICore kernels, modeled inline by triton/profiles).
         if _clone_payload_bytes(operand.shape, operand.dtype, node.capture) > _D2D_COPY_LIMIT_BYTES:
             copies.append(affine_legalize.AffinePortRealization(role, intent="dense_copy", required_dtype=operand.dtype))
-    return replace(node, ports=replace(node.ports, tensor_inputs=tuple(operands), affine_realizations=tuple(copies)))
+    return replace(
+        node,
+        ports=replace(
+            node.ports,
+            tensor_inputs=existing_ti or tuple(operands),
+            affine_realizations=tuple(copies),
+        ),
+    )
 
 
 def rotary_physical_inputs_logical(node: LogicalOpNode, inputs: _Values, *, extent: int) -> _Values:
@@ -761,26 +780,34 @@ def apply_release_track_isolation_logical(
     # a28bbccfd, npu_communicator.py:204-210. Both the ordinary path and
     # an ineligible quantized request clone the payload. Only a reduction
     # already expanded by the quantized communicator skips that clone.
-    ar_targets = [
-        (n, sh) for n in work
+    ar_shapes = {
+        n.op_id: sh for n in work
         if n.semantic_kind in {"allreduce", "tp_allreduce"} and (sh := fr.node_primary_shape(n))
         and (n.semantic_kind == "tp_allreduce" or n.sharding.group_axis == Slot.of(AxisName("tp")))
         and n.sharding.comm_group_size != Slot.of(1) and not n.sharding.quantized_allreduce.value_or(False)
         and f"{n.op_id}.nightly_tensor_move" not in existing
         and (dt := fr.node_primary_dtype(n)) in _NIGHTLY_TENSOR_MOVE_DTYPES and len(n.data_deps) == 1
         and _clone_payload_bytes(sh, dt, n.capture) > _D2D_COPY_LIMIT_BYTES
-    ]
-    if ar_targets:
-        session = SubgraphRewriteSession(work)
-        for orig_ar, shape in ar_targets:
-            ar = session.by_id.get(orig_ar.op_id)
-            if ar is None:
+    }
+    if ar_shapes:
+        expanded: list[LogicalOpNode] = []
+        for node in work:
+            if (shape := ar_shapes.get(node.op_id)) is None:
+                expanded.append(node)
                 continue
-            tm = _nightly_allreduce_tensor_move_node(ar, shape)
-            rw_ports = replace(ar.ports, input_bindings=Slot.of((op_contracts.PortBindingRecord(NodeId(tm.op_id), PortName("out")),))) if ar.ports.input_bindings.present else ar.ports
-            rw_ar = replace(ar, data_deps=(tm.op_id,), logical_inputs=tm.logical_outputs, input_producers=((0, tm.op_id, "out"),), ports=rw_ports)
-            fr.apply_subgraph_rewrite_session(session, (ar,), (tm, rw_ar), {NodeId(ar.op_id): NodeId(ar.op_id)})
-        work = session.result()
+            tm = _nightly_allreduce_tensor_move_node(node, shape)
+            rw_ti = tuple(
+                replace(g, producer=Slot.of(NodeId(tm.op_id)), producer_port=Slot.of(PortName("out")))
+                for g in node.ports.tensor_inputs
+            )
+            rw_ports = replace(
+                node.ports,
+                input_bindings=Slot.of((op_contracts.PortBindingRecord(NodeId(tm.op_id), PortName("out")),)) if node.ports.input_bindings.present else node.ports.input_bindings,
+                tensor_inputs=rw_ti,
+            )
+            rw_ar = replace(node, data_deps=(tm.op_id,), logical_inputs=tm.logical_outputs, input_producers=((0, tm.op_id, "out"),), ports=rw_ports)
+            expanded.extend((tm, rw_ar))
+        work = tuple(expanded)
     if not (
         feature_plan.moe.multistream_overlap_shared_expert and feature_plan.capture.capture_mode != "NONE"
         and not feature_plan.capture.raw_eager_baseline and "enable_super_kernel" not in feature_plan.enabled_feature_ids
@@ -869,7 +896,7 @@ def bind_capture_regions_logical(
 
 def expand_source_calls_logical(nodes: Sequence[LogicalOpNode]) -> tuple[LogicalOpNode, ...]:
     """Expand source-owned call boundaries on an SSA ``LogicalOpNode`` sequence."""
-    from mindie_agent.sim.prediction.frontend.context_parallel_attention import (
+    from mindie_agent.sim.prediction.sharding.context_parallel import (
         expand_dcp_merge_call_logical,
     )
 

@@ -18,7 +18,6 @@ from functools import lru_cache
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import compare_modeling, evaluate_modeling
 from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.comparison import ModelingComparison
 from mindie_agent.sim.ir.decision_contracts import DecisionCandidate, DecisionLimit
@@ -36,11 +35,15 @@ from mindie_agent.sim.primitives.schema import (
     compute_envelope_sha256,
     parse_primitive_table,
 )
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    compile_modeling_step,
+    evaluate_modeling_spec,
+    evaluate_step_spec,
+)
 
 pytestmark = pytest.mark.tier0
 _MODE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -49,19 +52,30 @@ _PR = "Ascend950PR_9579"
 
 
 @lru_cache(maxsize=4)
-def _case(sku: str, admission: SimulationAdmissionMode = _MODE) -> Case:
-    return compose_case("qwen3.6-35b-a3b", sku, options={
-        "admission_mode": admission, "layers": 1, "tp": 1, "dp": 2, "ep": 2, "quant": "w8a8_mxfp8",
-        "concurrency": 2, "prompt_tokens": 4096, "output_tokens": 128,
-        "runtime_stack": "vllm_ascend", "moe_comm_mode": "dynamic",
-        "installed_providers": ["cann_ops_transformer"], "enable_fused_mc2": 0,
-        "multistream_overlap_shared_expert": False, "graph_capture_mode": "full",
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    })
+def _case(sku: str, admission: SimulationAdmissionMode = _MODE) -> SimulationSpec:
+    return build_modeling_spec(
+        "qwen3.6-35b-a3b",
+        sku,
+        layers=1,
+        tp=1,
+        dp=2,
+        ep=2,
+        quant="w8a8_mxfp8",
+        concurrency=2,
+        prompt_tokens=4096,
+        output_tokens=128,
+        moe_comm_mode="dynamic",
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=0,
+        multistream_shared_expert=False,
+        capture="full",
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=admission,
+    )
 
 
-def _request(admission: SimulationAdmissionMode = _MODE) -> StepRequest:
-    return StepRequest("decode", tokens=1, sequences=(1, 1), context=4096, scope="model", admission_mode=admission)
+def _request() -> DecodeRequest:
+    return DecodeRequest(bs=2, ctx=4096)
 
 
 @lru_cache(maxsize=4)
@@ -81,7 +95,7 @@ def _scaled_hbm_table(factor: float) -> PrimitiveTable:
 @lru_cache(maxsize=4)
 def _dt_recorded(factor: float | None) -> tuple[PhysicalKernelPlan, ModelingExecution]:
     table = load_primitives(_DT) if factor is None else _scaled_hbm_table(factor)
-    _, _, _, plan = compile_origin_step(_case(_DT), _request(), primitive_table=table)
+    plan = compile_modeling_step(_case(_DT), _request(), primitive_table=table).physical_plan
     _, execution = record_plan_execution(plan, "model")
     return plan, execution
 
@@ -89,13 +103,13 @@ def _dt_recorded(factor: float | None) -> tuple[PhysicalKernelPlan, ModelingExec
 @lru_cache(maxsize=2)
 def _dt_report(factor: float | None) -> ModelingReport:
     table = load_primitives(_DT) if factor is None else _scaled_hbm_table(factor)
-    return evaluate_modeling(_case(_DT), _request(), primitive_table=table)
+    return evaluate_modeling_spec(_case(_DT), _request(), primitive_table=table)
 
 
 @lru_cache(maxsize=2)
 def _dt_compare(factor: float | None) -> ModelingComparison:
     table = load_primitives(_DT) if factor is None else _scaled_hbm_table(factor)
-    return compare_modeling(_case(_DT), _request(), target_reduction_pct=10, local_fusion=False, primitive_table=table)
+    return compare_modeling_specs(_case(_DT), _request(), target_reduction_pct=10, local_fusion=False, primitive_table=table)
 
 
 def test_950dt_and_950pr_calibration_isolation_and_p19_gap() -> None:
@@ -116,7 +130,7 @@ def test_950dt_and_950pr_calibration_isolation_and_p19_gap() -> None:
 
     req = _request()
     dt_comp = _dt_compare(None)
-    pr_comp = compare_modeling(_case(_PR), req, target_reduction_pct=10, local_fusion=False)
+    pr_comp = compare_modeling_specs(_case(_PR), req, target_reduction_pct=10, local_fusion=False)
     assert dt_comp.baseline.table_sku == _DT and (dt_comp.baseline.calibrated, dt_comp.baseline.primitives) == (20, 20)
     assert dt_comp.baseline.table_sha256 == dt.envelope_sha256
     assert dt_comp.baseline.effective_table_sha256 == dt.canonical_envelope_sha256()
@@ -126,27 +140,27 @@ def test_950dt_and_950pr_calibration_isolation_and_p19_gap() -> None:
     assert pr_comp.baseline.effective_table_sha256 == dt.canonical_envelope_sha256()
     assert all(not screen.empirical for screen in pr_comp.screens)
     with pytest.raises(ModelingError, match="sync_latency_unpriced:P13_crosscore_sync"):
-        compare_modeling(_case(_PR), req, target_reduction_pct=10, local_fusion=False, primitive_table=pr)
+        compare_modeling_specs(_case(_PR), req, target_reduction_pct=10, local_fusion=False, primitive_table=pr)
 
     with pytest.raises(ModelingError, match=f"primitive_table_sku_mismatch:{_PR}:{_DT}"):
-        compare_modeling(_case(_DT), req, target_reduction_pct=10, local_fusion=False, primitive_table=pr)
+        compare_modeling_specs(_case(_DT), req, target_reduction_pct=10, local_fusion=False, primitive_table=pr)
     cert = SimulationAdmissionMode.CERTIFIED_SHIPPING
     with pytest.raises(ModelingError, match="five_tuple_not_certified"):
-        compare_modeling(_case(_PR, cert), _request(cert), target_reduction_pct=10, local_fusion=False)
+        compare_modeling_specs(_case(_PR, cert), _request(), target_reduction_pct=10, local_fusion=False)
 
 
 def test_950pr_explicit_dt_transfer_must_not_claim_calibrated_label() -> None:
     dt = load_primitives(_DT)
-    result = compare_modeling(_case(_PR), _request(), target_reduction_pct=10, local_fusion=False, primitive_table=dt)
+    result = compare_modeling_specs(_case(_PR), _request(), target_reduction_pct=10, local_fusion=False, primitive_table=dt)
     assert result.baseline.calibrated == 0
     assert all(not screen.empirical for screen in result.screens)
 
 
 def test_950pr_default_sealed_table_matches_bound_rate_overlay() -> None:
     case, req = _case(_PR), _request()
-    _, _, _, plan = compile_origin_step(case, req)
-    comp = compare_modeling(case, req, target_reduction_pct=10, local_fusion=False)
-    explicit = compare_modeling(case, req, target_reduction_pct=10, local_fusion=False, primitive_table=load_primitives(_DT))
+    plan = compile_modeling_step(case, req).physical_plan
+    comp = compare_modeling_specs(case, req, target_reduction_pct=10, local_fusion=False)
+    explicit = compare_modeling_specs(case, req, target_reduction_pct=10, local_fusion=False, primitive_table=load_primitives(_DT))
     assert plan.hardware_env.rate_overlay.value.envelope_sha256 == comp.baseline.effective_table_sha256
     assert comp.baseline.span_ns == explicit.baseline.span_ns
     assert comp.baseline.calibrated == 0
@@ -170,10 +184,14 @@ def test_explicit_and_effective_table_digests_track_custom_table() -> None:
     assert rep_orig.primitive_table_sha256 == dt.envelope_sha256
     assert rep_cust.primitive_table_sha256 == custom.envelope_sha256 != rep_orig.primitive_table_sha256
     case, req = _case(_DT), _request()
-    step_orig = evaluate_step(case, req, primitive_table=dt)
-    step_cust = evaluate_step(case, req, primitive_table=custom)
-    assert step_orig.primitive_table_digest == dt.canonical_envelope_sha256()
-    assert step_cust.primitive_table_digest == custom.canonical_envelope_sha256() != step_orig.primitive_table_digest
+    step_orig = evaluate_step_spec(case, req, primitive_table=dt)
+    step_cust = evaluate_step_spec(case, req, primitive_table=custom)
+    assert step_orig.physical_plan.hardware_env.rate_overlay.value.envelope_sha256 == dt.canonical_envelope_sha256()
+    assert (
+        step_cust.physical_plan.hardware_env.rate_overlay.value.envelope_sha256
+        == custom.canonical_envelope_sha256()
+        != step_orig.physical_plan.hardware_env.rate_overlay.value.envelope_sha256
+    )
 
 
 def test_split_declared_vs_effective_digest_and_tamper_rejection() -> None:
@@ -181,12 +199,12 @@ def test_split_declared_vs_effective_digest_and_tamper_rejection() -> None:
     case, req = _case(_DT), _request()
     orig, cust = _dt_compare(None).baseline, _dt_compare(0.5).baseline
     split = replace(dt, primitives=custom.primitives, _envelope=FrozenJsonMapping())
-    comp_split = compare_modeling(case, req, target_reduction_pct=10, local_fusion=False, primitive_table=split)
+    comp_split = compare_modeling_specs(case, req, target_reduction_pct=10, local_fusion=False, primitive_table=split)
     assert comp_split.baseline.table_sha256 == dt.envelope_sha256
     assert comp_split.baseline.effective_table_sha256 == custom.canonical_envelope_sha256() != orig.effective_table_sha256
     assert comp_split.baseline.span_ns == cust.span_ns
 
-    comp_ctrl = compare_modeling(
+    comp_ctrl = compare_modeling_specs(
         case, req, alternatives=(("ctrl", case),), target_reduction_pct=10, local_fusion=False, primitive_table=dt,
     )
     trial = comp_ctrl.trials[0]
@@ -203,7 +221,7 @@ def test_replaced_primitive_table_must_not_seal_stale_envelope_digest() -> None:
     mutated = replace(dt, primitives=custom.primitives)
     assert mutated.envelope_sha256 == dt.envelope_sha256
     assert mutated.canonical_envelope_sha256() == custom.canonical_envelope_sha256() != dt.canonical_envelope_sha256()
-    comp = compare_modeling(_case(_DT), _request(), target_reduction_pct=10, local_fusion=False, primitive_table=mutated)
+    comp = compare_modeling_specs(_case(_DT), _request(), target_reduction_pct=10, local_fusion=False, primitive_table=mutated)
     assert comp.baseline.span_ns > _dt_report(None).bounds.t_sim_ns
     assert comp.baseline.effective_table_sha256 == mutated.canonical_envelope_sha256()
 
@@ -212,7 +230,7 @@ def test_assess_candidate_must_reject_effective_table_drift_with_same_envelope_s
     dt, custom = load_primitives(_DT), _scaled_hbm_table(0.5)
     split = replace(dt, primitives=custom.primitives, _envelope=FrozenJsonMapping())
     _, ex_orig = _dt_recorded(None)
-    _, _, _, plan_split = compile_origin_step(_case(_DT), _request(), primitive_table=split)
+    plan_split = compile_modeling_step(_case(_DT), _request(), primitive_table=split).physical_plan
     _, ex_split = record_plan_execution(plan_split, "model")
     region = tuple(leaf.program.occurrence_key for leaf in ex_orig.trace.leaves if leaf.program.family == "grouped_moe")
     with pytest.raises(ModelingError, match="decision_primitive_table_mismatch"):

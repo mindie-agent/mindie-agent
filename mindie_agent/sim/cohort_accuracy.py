@@ -37,7 +37,6 @@ from mindie_agent.contracts.reconciliation import (
     within_law5_limit,
 )
 from mindie_agent.contracts.reconciliation import kendall_tau_b as kendall_tau_b
-from mindie_agent.sim.prediction.body_defaults import consume_target_declaration
 from mindie_agent.sim.prediction.evaluation import (
     ExecutionProgramSelection,
     expand_programs_logical,
@@ -45,7 +44,7 @@ from mindie_agent.sim.prediction.evaluation import (
 from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
 from mindie_agent.sim.prediction.operator_analysis import target_graphs_logical
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.prediction.structure_types import consume_target_declaration
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
     JsonObject,
@@ -59,6 +58,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_mapping,
     wire_number,
 )
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import Phase, Scope
 
 from .hub.spine import CanonicalOriginSpine

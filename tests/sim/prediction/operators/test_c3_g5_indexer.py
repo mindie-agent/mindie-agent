@@ -13,26 +13,68 @@
 from __future__ import annotations
 
 import os
+from math import prod
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
+from mindie_agent.sim.ir.hub_contracts import ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
-from mindie_agent.sim.ir.leaf_specs import CacheCommitKernelSpec, SparseIndexerKernelSpec
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.leaf_specs import (
+    CacheCommitKernelSpec,
+    LeafKernelSpec,
+    SparseIndexerKernelSpec,
+)
+from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, TensorPortContract
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.sparse_indexer import SPARSE_INDEXER_LEAF
 from mindie_agent.sim.prediction.operators.sparse_indexer.scheduling import index_schedule
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    PrefillRequest,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.profiler.live_npu_bench_support import require_live_npu
-from tests.sim.operators.test_leaf_cleanup_sparse_indexer_and_causal_conv import _op, _port
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+_EMPTY_ATTRS = LogicalOpAttributes()
+
+
+def _port(name: str, shape: tuple[int, ...], dtype: str | DTypeCode = DTypeCode.BF16) -> TensorPortContract:
+    dtype_code = parse_dtype_code(dtype)
+    size = int(prod(shape) * dtype_bytes(dtype_code))
+    return TensorPortContract(name, "ND", dtype_code, shape, shape, size, size)
+
+
+def _op(
+    family: str,
+    impl: str,
+    symbol: str,
+    spec: LeafKernelSpec,
+    *,
+    launch: str = "aclnn",
+    inputs: tuple[TensorPortContract, ...] = (),
+    outputs: tuple[TensorPortContract, ...] = (),
+    attrs: LogicalOpAttributes = _EMPTY_ATTRS,
+) -> PhysicalKernelOp:
+    abi = ResolvedAbiCapability(impl, symbol, True, EMPTY_SLOT, launch, "caller", EMPTY_SLOT)
+    return PhysicalKernelOp(
+        (0, 0, 0, family), (family,), family, abi, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
+        input_ports=inputs, output_ports=outputs, logical_attrs=attrs,
+    )
 
 
 def _quantized(rows: int, *, dtype: DTypeCode = DTypeCode.INT8) -> PhysicalKernelOp:
@@ -133,11 +175,20 @@ def test_qli_mixed_request_owners_cover_each_key_once(arch35: bool) -> None:
     ("decode", 1, 512, 0), ("decode", 1, 513, 1), ("prefill", 15, 0, 7),
 ))
 def test_mxfp4_live_slots_mask_both_cache_planes(phase: str, tokens: int, context: int, stored: int) -> None:
-    case = compose_case("deepseek-v4.1-flash", _A5, options={
-        "admission_mode": _PROBE, "quant": "mxfp8_mxfp4", "tp": 1, "dp": 1, "ep": 1, "layers": 3,
-    })
-    request = StepRequest(phase, tokens, context, 1, admission_mode=_PROBE, scope="model")
-    spine, _, _, plan = compile_origin_step(case, request)
+    spec = SimulationSpec(
+        model="deepseek-v4.1-flash",
+        hardware=HardwareTarget(sku=_A5, num_devices=1),
+        parallel=ParallelSpec(tp=1, dp=1, ep=1),
+        opt=OptimizationSpec(quant="mxfp8_mxfp4"),
+        expert=ExpertOverrides(layers=3),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    req = PrefillRequest(bs=1, prompt_len=tokens, prefix_len=context) if phase == "prefill" else DecodeRequest(bs=1, ctx=context)
+    compiled = admit_and_compile_step(resolve_step(scenario, req), evaluate=False)
+    bridge = compiled.build_result.bridge
+    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table))
+    plan = compiled.physical_plan
     op = next(op for op in plan.kernels_by_rank[0][1] if op.occurrence_key[-1] == "s0.l2.index_store")
     assert isinstance(op.spec, CacheCommitKernelSpec)
     assert (op.spec.index_input_rows, op.spec.slot_count, op.spec.tokens) == (tokens, tokens, stored)
@@ -171,13 +222,19 @@ def test_mxfp4_index_cache_keeps_data_and_scale_stores_separate() -> None:
 
 @pytest.mark.parametrize("sku", (_A3, _A5))
 def test_real_indexer_operands_compressor_and_slot_scatter(sku: str) -> None:
-    case = compose_case("deepseek-v4-flash", sku, options={
-        "admission_mode": _PROBE, "quant": "bf16", "tp": 1, "dp": 1, "ep": 1, "layers": 3,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "graph_capture_mode": "decode_only_graph_capture",
-        "concurrency": 2, "prompt_tokens": 512, "output_tokens": 16,
-    })
-    request = StepRequest("decode", 1, 527, 2, scope="model", admission_mode=_PROBE)
-    _, _, graph, plan = compile_origin_step(case, request)
+    spec = SimulationSpec(
+        model="deepseek-v4-flash",
+        hardware=HardwareTarget(sku=sku, num_devices=1),
+        parallel=ParallelSpec(tp=1, dp=1, ep=1),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin="nightly"),
+        opt=OptimizationSpec(quant="bf16", graph_capture="full"),
+        workload=WorkloadSpec(concurrency=2, prompt_tokens=512, output_tokens=16),
+        expert=ExpertOverrides(layers=3),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=2, ctx=527)), evaluate=False)
+    graph, plan = compiled.verified_program.graph, compiled.physical_plan
     kernels = {op.occurrence_key[3]: op for op in plan.kernels_by_rank[0][1]}
     key = "s0.l2.quant_lightning_indexer_v2"
     qli = kernels[key]

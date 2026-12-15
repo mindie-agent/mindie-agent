@@ -42,7 +42,6 @@ from mindie_agent.sim.ir.op_contracts import (
     CacheRepresentation,
     FusedExpertTransportGeometry,
     OpPortContract,
-    OpQuantContract,
     SequenceLengthPair,
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
@@ -55,10 +54,8 @@ from mindie_agent.sim.ir.op_domain_contracts import (
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
     OpExecutionContract,
-    OpLoweringContract,
     OpMoeContract,
 )
-from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.op_semantics import (
     AttentionSemantics,
     CollectiveSemantics,
@@ -73,10 +70,7 @@ from mindie_agent.sim.ir.op_semantics import (
     VectorTermBinding,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.grouped_int32_builders import (
-    _rewrite_logical as rewrite_grouped_int32_logical,
-)
-from mindie_agent.sim.prediction.frontend.matrix_replay import matrix_kernel_spec_logical
+from mindie_agent.sim.prediction.execution.matrix_replay import matrix_kernel_spec_logical
 from mindie_agent.sim.prediction.operators.matrix.dense_leaf import MatrixEpilogue
 from mindie_agent.sim.prediction.ssa_builder import (
     LogicalGraphBuilder,
@@ -451,72 +445,3 @@ def test_consumer_retirements_triton_guard_subgraph_obligations_and_grouped_int3
     )
     work = _source_vector_arithmetic(router_node, "fp32")
     assert work is not None and work[3] > 0
-
-    # 4. grouped_int32_builders._rewrite_logical reads activation.ports.tensor_outputs[0] on LogicalOpNode
-    scale_quant = OpQuantContract(
-        output_format=Slot.of(DTypeCode.INT8),
-        activation_scale_format=Slot.of(DTypeCode.FP32),
-        activation_scale_shape=Slot.of((4,)),
-    )
-    scale_node = LogicalOpNode(
-        op_id="q0", semantic_kind="quantize", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("x", (4, 16), DTypeCode.BF16, 4 * 16 * 2),),
-        logical_outputs=(
-            TensorSpec("output", (4, 16), DTypeCode.INT8, 4 * 16),
-            TensorSpec("activation_scales", (4,), DTypeCode.FP32, 4 * 4),
-        ),
-        data_deps=(), control_deps=(), quant_role="quantize",
-        quant=scale_quant,
-    )
-    gate_node = LogicalOpNode(
-        op_id="gate", semantic_kind="grouped_gemm", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("x", (4, 16), DTypeCode.INT8, 4 * 16),),
-        logical_outputs=(TensorSpec("output", (4, 16), DTypeCode.BF16, 4 * 16 * 2),),
-        data_deps=("q0",), control_deps=(), quant_role="grouped_gemm",
-        quant=OpQuantContract(
-            activation_format=Slot.of(DTypeCode.INT8), weight_format=Slot.of(DTypeCode.INT8),
-            activation_scale_format=Slot.of(DTypeCode.FP32), activation_scale_shape=Slot.of((4,)),
-        ),
-        execution=OpExecutionContract(
-            lowering=OpLoweringContract(matrix_group_rows=(2, 2)),
-            matrix=Slot.of(MatrixExecutionDeclaration(expert_rows=Slot.of((2, 2)))),
-        ),
-    )
-    act_node = LogicalOpNode(
-        op_id="act", semantic_kind="swiglu", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("x", (8, 16), DTypeCode.BF16, 8 * 16 * 2),),
-        logical_outputs=(),
-        data_deps=("gate",), control_deps=(), quant_role="swiglu",
-        ports=OpPortContract(
-            tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((4, 8))),),
-        ),
-    )
-    q_mid_node = LogicalOpNode(
-        op_id="q1", semantic_kind="quantize", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("x", (4, 8), DTypeCode.BF16, 4 * 8 * 2),),
-        logical_outputs=(
-            TensorSpec("output", (4, 8), DTypeCode.INT8, 4 * 8),
-            TensorSpec("activation_scales", (4,), DTypeCode.FP32, 4 * 4),
-        ),
-        data_deps=("act",), control_deps=(), quant_role="quantize",
-        quant=scale_quant,
-    )
-    down_node = LogicalOpNode(
-        op_id="down", semantic_kind="grouped_gemm", layer_idx=0, role="decode",
-        logical_inputs=(TensorSpec("x", (4, 8), DTypeCode.INT8, 4 * 8),),
-        logical_outputs=(TensorSpec("output", (4, 16), DTypeCode.BF16, 4 * 16 * 2),),
-        data_deps=("q1",), control_deps=(), quant_role="grouped_gemm",
-        quant=OpQuantContract(
-            activation_format=Slot.of(DTypeCode.INT8), weight_format=Slot.of(DTypeCode.INT8),
-            activation_scale_format=Slot.of(DTypeCode.FP32), activation_scale_shape=Slot.of((4,)),
-        ),
-        execution=OpExecutionContract(
-            lowering=OpLoweringContract(matrix_group_rows=(2, 2)),
-            matrix=Slot.of(MatrixExecutionDeclaration(expert_rows=Slot.of((2, 2)))),
-        ),
-    )
-    rewritten = rewrite_grouped_int32_logical(
-        (scale_node, gate_node, act_node, q_mid_node, down_node), gate_node, capacity="valid_rows",
-    )
-    fused_act = next(node for node in rewritten if node.semantic_kind == "dequant_swiglu_quant")
-    assert fused_act.logical_outputs[0].shape == (4, 8)

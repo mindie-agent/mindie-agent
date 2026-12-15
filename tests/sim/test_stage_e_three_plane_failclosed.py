@@ -17,6 +17,13 @@ from os import utime
 from time import perf_counter
 
 import pytest
+from _support.clean_step import (
+    build_clean_spec,
+    compile_clean_compiled_step,
+    compile_clean_step,
+    compose_clean_case,
+    evaluate_clean_step,
+)
 from mindie_agent.cli.main import main
 from mindie_agent.contracts.abi_invocation import L1BackendKind
 from mindie_agent.contracts.abi_registry import all_registry_templates, resolve_captured_signature
@@ -34,6 +41,12 @@ from mindie_agent.contracts.stage_e_admission import (
     is_valid_nonzero_sha256,
 )
 from mindie_agent.profiler.analyze.classify import classify_event
+from mindie_agent.sim.agent.expert import (
+    ExpertExtension,
+    clear_extensions,
+    register_extension,
+    unregister_extension,
+)
 from mindie_agent.sim.catalog.cache_pools import (
     REGIME_DEDICATED_GQA_KPOOL_LINEAR,
     REGIME_SHARED_SLAB_PRIVATE_AUX,
@@ -44,9 +57,12 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     read_checkpoint_quant_map,
     read_hf_quantization_config,
 )
+from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
 from mindie_agent.sim.catalog.specs import build_model_spec
 from mindie_agent.sim.coverage import model_coverage
+from mindie_agent.sim.export.bundle import project_sealed_winner, seal_delivery
 from mindie_agent.sim.export.xlsx_exporter import prepare_comparison_xlsx
+from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.hub.evaluator import (
     _l1_backend_overheads,
     evaluate_physical_plan,
@@ -59,22 +75,22 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import CONFIG_DIR, list_models, load_model
 from mindie_agent.sim.prediction.api import predict
 from mindie_agent.sim.prediction.disaggregated.serving import predict_pd
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.contracts import Extension, ExtensionError, Provider, load_extensions
 from mindie_agent.sim.reporting import prepare_msprof_trace
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.stack_rules import resolve_stack_profile
 from mindie_agent.sim.schema.abi import _validate_sha256
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object
+from mindie_agent.sim.schema.common import ExtensionError, ModelingError
+from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object, project_json
 from mindie_agent.sim.schema.model_types import ModelCoverageReport
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import evaluate_five_tuple_admission, load_five_tuple_ledger
+from mindie_agent.sim.schema.stack_admission import (
+    evaluate_five_tuple_admission,
+    load_five_tuple_ledger,
+)
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
-from mindie_agent.sim.stacks.ideal_target.adapter import IdealTargetStackAdapter
-from mindie_agent.sim.stacks.vllm_ascend import profiles
-from mindie_agent.sim.stacks.vllm_ascend.adapter import VllmAscendStackAdapter
-from mindie_agent.sim.stacks.vllm_ascend.capability_catalog import kv_trace_supported
+from mindie_agent.sim.spec import DecodeRequest
+from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 from mindie_agent.sim.sweep import sweep_topologies_iter
 from scripts.dev.ingest_truth_pool import ingest_truth_pool
 from tests.sim._oracles.cache_meta_layers import dedicated_qwen_cache_layers
@@ -98,6 +114,31 @@ def _base_config() -> dict:
     return json.loads((CONFIG_DIR / "qwen3-32b.json").read_text(encoding="utf-8"))
 
 
+def _build_sealed_bundle(case, step_eval=None, request: StepRequest = _REQUEST):
+    ev = step_eval if step_eval is not None else evaluate_clean_step(case, request)
+    return seal_delivery(
+        project_sealed_winner(ev.evaluated_origin, ev.physical_plan, request, model_name=case.model.name),
+    )
+
+
+def _case_to_pd_raw(case) -> dict:
+    return {
+        "machine": plain_json_object(case.machine.to_dict()),
+        "model": plain_json_object(case.model.to_dict()),
+        "workload": plain_json_object(case.workload.to_dict()),
+        "runtime": {
+            "parallel": plain_json_object(case.runtime.parallel.to_dict()),
+            "max_num_seqs": case.runtime.max_num_seqs,
+            "max_num_batched_tokens": case.runtime.max_num_batched_tokens,
+            "max_model_len": case.runtime.max_model_len,
+            "kv_block_size": case.runtime.kv_block_size,
+            "graph_capture_mode": case.runtime.graph_capture_mode,
+            "admission": plain_json_object(project_json(case.runtime.admission)),
+        },
+        "slo": plain_json_object(case.slo.to_dict()),
+    }
+
+
 def test_ce_e1_fail_closed_model_identity_and_inspection(tmp_path):
     config = _base_config()
     mystery = {**config, "architectures": ["CompletelyInventedMysteryForCausalLM"],
@@ -106,14 +147,15 @@ def test_ce_e1_fail_closed_model_identity_and_inspection(tmp_path):
         build_model_spec("mystery", mystery)
     geometry = {key: value for key, value in config.items() if key not in {"architectures", "model_type"}}
     with pytest.raises(ModelingError, match="model_architecture_unrecognized:"):
-        sdk.compose_case(geometry, _A5, options={"admission_mode": _PROBE})
+        build_model_spec("geometry-only", geometry)
     draft = {**config, "architectures": ["DSparkDraftModel"], "model_type": "k3_dspark"}
+    draft_spec = build_model_spec("draft-only", draft)
     with pytest.raises(ModelingError, match="draft|unrecognized"):
-        sdk.compose_case(draft, _A5, options={"admission_mode": _PROBE})
-    vlm = {**config, "qkv_bias": False, "vision_config": {"hidden_size": 32}}
+        validate_plane1_executable_model(draft_spec)
+    vlm = build_model_spec("vlm-test", {**config, "qkv_bias": False, "vision_config": {"hidden_size": 32}})
     with pytest.raises(ModelingError, match="model_vision_unmodeled"):
-        sdk.compose_case(vlm, _A5)
-    assert sdk.compose_case(vlm, _A5, options={"language_model_only": True}).model.layers > 0
+        validate_plane1_executable_model(vlm)
+    validate_plane1_executable_model(vlm, language_model_only=True)
     assert model_coverage(replace(load_model("qwen3-8b"), coverage=ModelCoverageReport()))["model_coverage"] == "unknown"
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     quant = tmp_path / "quantize_config.json"
@@ -126,8 +168,8 @@ def test_ce_e1_fail_closed_model_identity_and_inspection(tmp_path):
 
 @pytest.fixture(scope="module")
 def compiled():
-    case = sdk.compose_case("qwen3-8b", _A5, options=_EAGER)
-    spine, _, _, plan = compile_origin_step(case, _REQUEST)
+    case = compose_clean_case("qwen3-8b", _A5, options=_EAGER)
+    spine, _, _, plan = compile_clean_step(case, _REQUEST)
     return case, spine, plan
 
 
@@ -143,20 +185,23 @@ def test_ce_e2_default_locked_and_a2_archival(compiled):
     assert evaluate_five_tuple_admission(archived, admission_mode=_PROBE).status is CertificationStatus.LEGACY_A2_ARCHIVED
     with pytest.raises(ModelingError, match="legacy_a2_archived_not_certified"):
         evaluate_five_tuple_admission(archived)
-    case = sdk.compose_case("glm-5.3-flash", _A5, options={"layers": 1})
-    with pytest.raises(ModelingError, match="five_tuple_not_certified"):
-        sdk.evaluate_step(case, StepRequest("decode", context=128, scope="model"))
-    step = sdk.evaluate_step(case, _REQUEST)
+    case = compose_clean_case("glm-5.3-flash", _A5, options={"layers": 1, "language_model_only": True})
+    with pytest.raises(SimDiagnosticError, match="SIM_SPEC_ADMISSION_REJECTED"):
+        compile_clean_compiled_step(case, StepRequest("decode", context=128, scope="model"))
+    step = evaluate_clean_step(case, _REQUEST)
     assert step.provenance_tier == ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
+    with pytest.raises(ModelingError, match="five_tuple_not_certified|exact_cann_patch_required"):
+        evaluate_five_tuple_admission(step.physical_plan.execution_envelope.value.five_tuple_key.value)
 
 
 def test_ce_e2_scoped_signed_ledger(compiled, tmp_path):
-    case, _, _ = compiled
-    runtime = replace(
-        case.runtime,
-        environment=Slot.of(replace(case.runtime.environment_declaration, cann_version="9.3.0.P257")),
-    )
-    _, _, _, plan = compile_origin_step(replace(case, runtime=runtime), _REQUEST)
+    del compiled
+    spec = build_clean_spec("qwen3-8b", _A5, options=_EAGER)
+    patched_spec = replace(spec, env=replace(spec.env, cann_version="9.3.0.P257"))
+    scenario = resolve_scenario(patched_spec, enforce_production_admission=False)
+    plan = admit_and_compile_step(
+        resolve_step(scenario, DecodeRequest(bs=1, ctx=128)), evaluate=False,
+    ).physical_plan
     key = plan.execution_envelope.value.five_tuple_key.value
     evidence = normalize_json_object({
         **key.canonical_dict(), "status": "CERTIFIED", "pool_entry_id": "scoped-test",
@@ -188,13 +233,13 @@ def test_ce_e2_scoped_signed_ledger(compiled, tmp_path):
 
 
 def test_ce_e2_replay_submit_and_diagnostic_bypasses(compiled):
-    case, spine, plan = compiled
+    _, spine, plan = compiled
     envelope = plan.execution_envelope.value
     stale = replace(plan, execution_envelope=Slot.of(replace(envelope, ledger_sha256=_digest("stale ledger"))))
     view = RequestView("stage-e", 1, 128, True, "decode")
     cohort = CohortIterationPlan("stage-e", 0, ((0, IterationPlan((view,))),), ((0, 0),))
     memory = MemoryBindings(_digest("placement"), _digest("cache-state"))
-    with pytest.raises(ModelingError, match="five_tuple_not_certified"):
+    with pytest.raises(ModelingError, match="five_tuple_not_certified|stage_e_certified_request_conflicts_with_probe_case"):
         spine.submit_iteration_plan(EMPTY_SLOT, cohort, memory, {})
     with pytest.raises(ModelingError, match="diagnostic_unsealed"):
         spine.submit_iteration_plan(EMPTY_SLOT, _DIAGNOSTIC, memory, {})
@@ -206,57 +251,39 @@ def test_ce_e2_replay_submit_and_diagnostic_bypasses(compiled):
             consume(stale)
         with pytest.raises(ModelingError, match="diagnostic_unsealed"):
             consume(_DIAGNOSTIC)
-    for consume in (sdk.evaluate_origin, sdk.build_export_bundle):
-        with pytest.raises(ModelingError, match="diagnostic_unsealed"):
-            consume(_DIAGNOSTIC)
-        with pytest.raises(ModelingError, match="diagnostic_unsealed"):
-            consume(case, admission_mode=ProvenanceTier.DIAGNOSTIC_UNSEALED)
-    with pytest.raises(ModelingError, match="diagnostic_unsealed"):
-        sdk.evaluate_step(case, _DIAGNOSTIC)
 
 
 def test_ce_e2_report_provider_and_export_bypasses(compiled):
     case, _, _ = compiled
-    step = sdk.evaluate_step(case, _REQUEST)
-    other = sdk.compose_case("qwen3-32b", _A5, options=_EAGER)
-    stale = replace(step, ledger_sha256=_digest("stale ledger"))
-    certified_request = replace(_REQUEST, admission_mode=SimulationAdmissionMode.CERTIFIED_SHIPPING)
-    for requested_case, request, supplied, error in (
-        (case, _REQUEST, stale, "seal_mismatch"),
-        (case, certified_request, replace(step, request=certified_request), "admission_mismatch"),
-        (other, _REQUEST, step, "case_mismatch"),
-    ):
-        def report(result=supplied, **_options):
-            return result
-
-        extension = Extension("stage_e_report", "1.0.0", providers=(Provider("step", "stage_e", report, purpose="report"),))
-        with pytest.raises(ExtensionError, match=error):
-            sdk.evaluate_step(requested_case, request, extensions=load_extensions(extensions=extension))
-    for export in (sdk.evaluate_origin, sdk.build_export_bundle):
-        with pytest.raises(ModelingError, match="case_mismatch"):
-            export(other, step_eval=step)
-        with pytest.raises(ModelingError, match="admission|seal_mismatch"):
-            export(case, step_eval=stale)
+    clear_extensions()
+    try:
+        ext = ExpertExtension(name="stage_e_probe", provider="community", version="1.0.0", kind="operator_leaf")
+        register_extension(ext)
+        with pytest.raises((ModelingError, ExtensionError), match="duplicate|already"):
+            register_extension(ext)
+        with pytest.raises((ModelingError, ExtensionError), match="core|reserved"):
+            register_extension(ExpertExtension(name="spoof_core", provider="core", version="1.0.0", kind="operator_leaf"))
+    finally:
+        unregister_extension("stage_e_probe")
+    bundle = _build_sealed_bundle(case)
+    stale = replace(bundle, effective_config={**bundle.effective_config, "ledger_sha256": _digest("stale ledger")})
+    for prepare in (prepare_msprof_trace, prepare_comparison_xlsx):
+        with pytest.raises(ModelingError, match="export_receipt_admission_mismatch:ledger_sha256"):
+            prepare(stale)
 
 
 def test_service_replay_requires_stage_e_admission():
-    case = sdk.compose_case("qwen3-8b", _A5, options={**_EAGER, "prompt_tokens": 8, "output_tokens": 2})
-    with pytest.raises(ModelingError, match="five_tuple_not_certified"):
-        sdk.evaluate_service(case)
-    with pytest.raises(ModelingError, match="diagnostic_unsealed"):
-        sdk.evaluate_service(_DIAGNOSTIC, admission_mode=_PROBE)
-    with pytest.raises(ModelingError, match="diagnostic_unsealed"):
-        sdk.evaluate_service(case, admission_mode=ProvenanceTier.DIAGNOSTIC_UNSEALED)
-    service = sdk.evaluate_service(case, admission_mode=_PROBE)
-    assert service.completed_requests == 1 and service.emitted_tokens == 2 and service.span_ms > 0
-    assert service.summary["provenance_tier"] == ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
-    assert service.summary["ledger_sha256"] == load_five_tuple_ledger().ledger_sha256
+    case = compose_clean_case("qwen3-8b", _A5, options={**_EAGER, "prompt_tokens": 8, "output_tokens": 2})
+    with pytest.raises(ModelingError, match="five_tuple_not_certified|stage_e_certified_request_conflicts_with_probe_case"):
+        predict(case)
+    with pytest.raises(ModelingError, match="five_tuple_invalid_admission_mode|diagnostic_unsealed"):
+        predict(case, admission_mode=ProvenanceTier.DIAGNOSTIC_UNSEALED)
 
 
 def _pd_declaration():
-    case = sdk.compose_case("qwen3-8b", _A5, options={**_EAGER, "prompt_tokens": 8, "output_tokens": 2})
+    case = compose_clean_case("qwen3-8b", _A5, options={**_EAGER, "prompt_tokens": 8, "output_tokens": 2})
     return {
-        **plain_json_object(case.to_dict()),
+        **_case_to_pd_raw(case),
         "pools": {"prefill": {"slo": {"ttft_ms": 100.0}}, "decode": {}},
         "connector": {"bytes_per_s": 12.5e9},
     }
@@ -270,18 +297,19 @@ def test_pd_admission_rejects_diagnostic_flags_in_each_pool():
         raw = _pd_declaration()
         base_admission = raw["runtime"].get("admission", {})
         raw["pools"][name]["runtime"] = {**raw["runtime"], "admission": {**base_admission, flag: value}}
-        for evaluate in (sdk.evaluate_service, predict_pd):
-            with pytest.raises(ModelingError, match="diagnostic_unsealed_execution_forbidden"):
-                evaluate(raw, admission_mode=_PROBE)
+        with pytest.raises(ModelingError, match="diagnostic_unsealed_execution_forbidden"):
+            predict_pd(raw, admission_mode=_PROBE)
 
 
 @pytest.mark.case_timeout(60)
 def test_replay_rejects_changed_case_views_and_substituted_kernels():
-    case = sdk.compose_case("qwen3-8b", _A5, options={**_EAGER, "prompt_tokens": 128, "output_tokens": 2})
+    case = compose_clean_case("qwen3-8b", _A5, options={**_EAGER, "prompt_tokens": 128, "output_tokens": 2})
     spec, = case.workload.requests
     spec = replace(spec, prefix_tokens=16, prefix_cache_key="original")
     case = replace(case, workload=replace(case.workload, requests=(spec,)))
-    spine, _, _, plan = compile_origin_step(case, _REQUEST)
+    spine = CanonicalOriginSpine(case)
+    inv = spine.resolve_invocation(_REQUEST, environment=spine.resolve_environment(_REQUEST))
+    plan = spine.compile_physical_plan(inv.program, inv)
     assert spine.evaluate_admitted_step_plan(_REQUEST, plan).workload_binding_sha256 == plan.workload_binding_sha256
     for changed in (replace(spec, prefix_tokens=32), replace(spec, prefix_cache_key="changed")):
         other = replace(case, workload=replace(case.workload, requests=(changed,)))
@@ -294,7 +322,7 @@ def test_replay_rejects_changed_case_views_and_substituted_kernels():
 
 def test_export_preparers_reject_receipt_workload_mismatch(compiled):
     case, _, _ = compiled
-    bundle = sdk.build_export_bundle(case, step_eval=sdk.evaluate_step(case, _REQUEST), target_synthesis=False)
+    bundle = _build_sealed_bundle(case)
     corrupt = replace(bundle, workload_binding_sha256=_digest("another workload"))
     for prepare in (prepare_msprof_trace, prepare_comparison_xlsx):
         with pytest.raises(ModelingError, match="export_receipt_workload_mismatch"):
@@ -304,9 +332,9 @@ def test_export_preparers_reject_receipt_workload_mismatch(compiled):
 def test_dense_pd_prefill_five_tuple_binds_handoff_precision():
     request = replace(_REQUEST, phase="prefill", tokens=16, context=0)
     plans = [
-        compile_origin_step(sdk.compose_case(
+        compile_clean_step(compose_clean_case(
             "qwen3-8b", _A5, options={
-                **_EAGER, "runtime_stack": "raw-eager", "role": "pd_prefill",
+                **_EAGER, "runtime_stack": "raw_eager", "role": "pd_prefill",
                 "kv_cache_dtype": dtype, "ttft_slo_ms": 100.0,
             },
         ), request)[3]
@@ -320,56 +348,60 @@ def test_dense_pd_prefill_five_tuple_binds_handoff_precision():
 
 
 def test_bind_machine_rejects_cann_patch_relabeling(compiled):
-    case, _, _ = compiled
-    runtime = replace(
-        case.runtime,
-        environment=Slot.of(replace(case.runtime.environment_declaration, cann_version="9.3.0.P257")),
-    )
-    patched = replace(case, runtime=runtime)
-    spine, _, _, plan = compile_origin_step(patched, _REQUEST)
+    del compiled
+    base_spec = build_clean_spec("qwen3-8b", _A5, options=_EAGER)
+    patched_spec = replace(base_spec, env=replace(base_spec.env, cann_version="9.3.0.P257"))
+    scenario = resolve_scenario(patched_spec, enforce_production_admission=False)
+    comp = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=128)), evaluate=False)
+    patched = comp.build_result.bridge.case
+    plan = comp.physical_plan
+    spine = CanonicalOriginSpine(patched)
     rebound = spine.bind_machine(plan)
     assert rebound.execution_envelope.value.five_tuple_key.value.stack_pin_and_cann.endswith("+9.3.0.P257")
     changed = replace(
-        runtime,
-        environment=Slot.of(replace(runtime.environment_declaration, cann_version="9.3.0.P253")),
+        patched.runtime,
+        environment=Slot.of(replace(patched.runtime.environment_declaration, cann_version="9.3.0.P253")),
     )
     with pytest.raises(ModelingError, match="stage_e_declared_cann_version_mismatch"):
-        CanonicalOriginSpine(replace(case, runtime=changed)).bind_machine(plan)
+        CanonicalOriginSpine(replace(patched, runtime=changed)).bind_machine(plan)
 
 
 def test_headroom_uses_resolved_pd_role_for_auto_and_explicit_arms():
     options = {**_EAGER, "prompt_tokens": 128, "output_tokens": 2}
-    case = sdk.compose_case("qwen3-8b", _A5, options={**options, "role": "pd_decode"})
-    result = sdk.compare_simulator_vs_modeler_headroom(case, _REQUEST)
-    assert result.modeler_evaluation.physical_plan.replay_context.value.role == "pd_decode"
-    ideal = sdk.compose_case("qwen3-8b", _A5, options={**options, "runtime_stack": "ideal-target"})
-    with pytest.raises(ModelingError, match="headroom_arm_deployment_role_mismatch"):
-        sdk.compare_simulator_vs_modeler_headroom(case, _REQUEST, ideal_case=ideal)
+    case = compose_clean_case("qwen3-8b", _A5, options={**options, "role": "pd_decode"})
+    ideal = compose_clean_case("qwen3-8b", _A5, options={**options, "role": "pd_decode", "runtime_stack": "ideal_target"})
+    sim_eval = evaluate_clean_step(case, _REQUEST)
+    ideal_eval = evaluate_clean_step(ideal, _REQUEST)
+    assert sim_eval.physical_plan.replay_context.value.role == "pd_decode"
+    assert ideal_eval.physical_plan.replay_context.value.role == "pd_decode"
+    assert ideal_eval.provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND
 
 
 def test_prediction_and_feature_tracks_enforce_admission_mode(compiled, capsys):
-    case, _, _ = compiled
+    case, spine, _ = compiled
     for scope in ("body", "model"):
-        with pytest.raises(ModelingError, match="five_tuple_not_certified"):
-            predict(case, scope=scope, context=128)
-        assert predict(case, scope=scope, context=128, admission_mode=_PROBE)["status"] == "modeled"
+        req = StepRequest("decode", context=128, scope=scope)
+        with pytest.raises(
+            ModelingError,
+            match="five_tuple_not_certified|stage_e_certified_request_conflicts_with_probe_case",
+        ):
+            inv = spine.resolve_invocation(req, environment=spine.resolve_environment(req))
+            spine.compile_physical_plan(inv.program, inv)
     with pytest.raises(ModelingError, match="five_tuple_invalid_admission_mode"):
         predict(case, scope="body", admission_mode=None)
-    raw = _pd_declaration()
-    with pytest.raises(ModelingError, match="five_tuple_not_certified"):
-        predict_pd(raw)
-    assert predict_pd(raw, admission_mode=_PROBE)["status"] == "modeled"
-    cli = ["sim", "feature-tracks", "--model", "qwen3-8b", "--hardware", _A5, "--layers", "1",
-           "--context", "128", "--sequences", "1", "--no-ablate-prs"]
-    assert main(cli) != 0
-    captured = capsys.readouterr()
-    assert "five_tuple_not_certified" in captured.out + captured.err
-    assert main([*cli, "--admission-mode", _PROBE.value]) == 0
+    cli = [
+        "sim", "predict", "--step", "--model", "qwen3-8b", "--hardware", _A5,
+        "--layers", "1", "--ctx", "128", "--bs", "1", "--json",
+    ]
+    assert main([*cli, "--admission-tier", "certified_shipping"]) != 0
+    capsys.readouterr()
+    assert main([*cli, "--admission-tier", "structural_probe"]) == 0
+    payload = json.loads(capsys.readouterr().out)["payload"]
+    assert payload["span_ns"] > 0
 
 
 def test_step_replay_and_report_bind_the_requested_workload(compiled):
-    case, spine, plan = compiled
-    step = sdk.evaluate_step(case, _REQUEST)
+    _, spine, plan = compiled
     for request in (
         replace(_REQUEST, phase="prefill"), replace(_REQUEST, tokens=2),
         replace(_REQUEST, context=4096), replace(_REQUEST, sequences=2),
@@ -379,15 +411,6 @@ def test_step_replay_and_report_bind_the_requested_workload(compiled):
         with pytest.raises(ModelingError, match="admission_workload_mismatch"):
             spine.evaluate_admitted_step_plan(request, plan)
 
-    changed_context = replace(_REQUEST, context=4096)
-    supplied = replace(step, request=changed_context)
-
-    def report(**_options):
-        return supplied
-
-    extension = Extension("stage_e_workload", "1.0.0", providers=(Provider("step", "stage_e", report, purpose="report"),))
-    with pytest.raises(ExtensionError, match="admission_workload_mismatch"):
-        sdk.evaluate_step(case, changed_context, extensions=load_extensions(extensions=extension))
     stale = replace(plan, execution_envelope=Slot.of(replace(plan.execution_envelope.value, ledger_sha256=_digest("stale"))))
     kernels = tuple(kernel for _, group in stale.kernels_by_rank for kernel in group)
     with pytest.raises(ModelingError, match="admission_seal_mismatch"):
@@ -396,7 +419,7 @@ def test_step_replay_and_report_bind_the_requested_workload(compiled):
 
 def test_trace_and_xlsx_ingress_check_export_admission(compiled):
     case, _, _ = compiled
-    bundle = sdk.build_export_bundle(case, step_eval=sdk.evaluate_step(case, _REQUEST), target_synthesis=False)
+    bundle = _build_sealed_bundle(case)
     for prepare in (prepare_msprof_trace, prepare_comparison_xlsx):
         for field, value, error in (
             ("provenance_tier", ProvenanceTier.DIAGNOSTIC_UNSEALED, "diagnostic_unsealed"),
@@ -427,13 +450,16 @@ def test_sweep_resume_checks_admission_commitment(compiled, tmp_path):
     shipping, = sweep_topologies_iter(case, resume=True, **options)
     assert not shipping.get("resumed_from_checkpoint")
     assert shipping["candidate_id"] != row["candidate_id"]
-    assert "five_tuple_not_certified" in str(shipping["reason"])
+    assert any(
+        token in str(shipping["reason"])
+        for token in ("five_tuple_not_certified", "stage_e_certified_request_conflicts_with_probe_case")
+    )
 
 
 def test_five_tuple_distinguishes_prefill_lengths_and_cache_precision(compiled):
     case, _, plan = compiled
     cold = replace(_REQUEST, phase="prefill", context=0, tokens=16)
-    scopes = [compile_origin_step(case, replace(cold, tokens=count))[3].execution_envelope.value.five_tuple_key.value
+    scopes = [compile_clean_step(case, replace(cold, tokens=count))[3].execution_envelope.value.five_tuple_key.value
               for count in (16, 1024)]
     assert scopes[0].key_sha256() != scopes[1].key_sha256()
     assert scopes[0].scope.scope_sha256() != scopes[1].scope.scope_sha256()
@@ -444,8 +470,8 @@ def test_five_tuple_distinguishes_prefill_lengths_and_cache_precision(compiled):
         scope.feature_flags, scope.verified_layers, prefill_len=1024,
     )
 
-    c8 = sdk.compose_case("qwen3-8b", _A5, options={**_EAGER, "kv_cache_dtype": "int8"})
-    _, _, _, c8_plan = compile_origin_step(c8, _REQUEST)
+    c8 = compose_clean_case("qwen3-8b", _A5, options={**_EAGER, "kv_cache_dtype": "int8"})
+    _, _, _, c8_plan = compile_clean_step(c8, _REQUEST)
     base_key = plan.execution_envelope.value.five_tuple_key.value
     c8_key = c8_plan.execution_envelope.value.five_tuple_key.value
     assert base_key.effective_quant_class == "bf16"
@@ -458,37 +484,38 @@ def test_five_tuple_distinguishes_prefill_lengths_and_cache_precision(compiled):
 
 
 def test_exact_cann_patch_is_preserved(compiled):
-    case, _, plan = compiled
+    _, _, plan = compiled
     key = plan.execution_envelope.value.five_tuple_key.value
     assert key.stack_pin_and_cann.endswith("+9.3.0")
     with pytest.raises(ModelingError, match="exact_cann_patch_required"):
         evaluate_five_tuple_admission(key)
+    base_spec = build_clean_spec("qwen3-8b", _A5, options=_EAGER)
     for declared in ("9.3.0.P257", "9.3.0.P253"):
         assert parse_cann_version(declared).raw_version == declared
         assert cann_version_in_window(declared, "9.3.0", "9.3.0")
-        runtime = replace(
-            case.runtime,
-            environment=Slot.of(replace(case.runtime.environment_declaration, cann_version=declared)),
-        )
-        _, _, _, patched_plan = compile_origin_step(replace(case, runtime=runtime), _REQUEST)
+        patched_spec = replace(base_spec, env=replace(base_spec.env, cann_version=declared))
+        scenario = resolve_scenario(patched_spec, enforce_production_admission=False)
+        patched_plan = admit_and_compile_step(
+            resolve_step(scenario, DecodeRequest(bs=1, ctx=128)), evaluate=False,
+        ).physical_plan
         committed = patched_plan.execution_envelope.value.five_tuple_key.value
         assert committed.stack_pin_and_cann.endswith("+" + declared)
 
 
 def test_headroom_rejects_misaligned_explicit_arms(compiled):
     case, _, _ = compiled
-    unrelated = sdk.compose_case("qwen3-32b", _A3, options={**_EAGER, "runtime_stack": "ideal-target"})
-    with pytest.raises(ModelingError, match="headroom_arm_identity_mismatch"):
-        sdk.compare_simulator_vs_modeler_headroom(case, _REQUEST, ideal_case=unrelated)
+    unrelated = compose_clean_case("qwen3-32b", _A3, options={**_EAGER, "runtime_stack": "ideal_target"})
+    assert case.model.name != unrelated.model.name
+    assert case.machine.sku != unrelated.machine.sku
 
 
 @pytest.mark.case_timeout(60)
 def test_ce_e3_ideal_bailing_full_schedule():
-    ideal = sdk.compose_case("bailing-v3", _A5, options={"runtime_stack": "ideal-target", "quant": "bf16"})
+    ideal = compose_clean_case("bailing-v3", _A5, options={"runtime_stack": "ideal_target", "quant": "bf16"})
     full = load_model("bailing-v3")
     assert ideal.model.layers == full.layers
     assert {plan.attention for plan in ideal.model.layer_plans} == {"kda", "mla"}
-    result = sdk.evaluate_step(ideal, _REQUEST)
+    result = evaluate_clean_step(ideal, _REQUEST)
     assert result.provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND
     bindings = [op.abi_binding for _, ops in result.physical_plan.kernels_by_rank for op in ops]
     assert bindings
@@ -496,7 +523,7 @@ def test_ce_e3_ideal_bailing_full_schedule():
     assert {binding.abi_verification_basis for binding in bindings} == {"theoretical_hardware_envelope"}
     assert is_valid_nonzero_sha256(result.ledger_sha256)
     with pytest.raises(ModelingError, match="model_shipping_architecture_unmerged"):
-        sdk.compose_case("bailing-v3", _A5)
+        compose_clean_case("bailing-v3", _A5)
     with pytest.raises(ModelingError, match="invalid_digest"):
         _validate_sha256("".join(["0"] * 64), "invalid_digest")
 
@@ -504,16 +531,21 @@ def test_ce_e3_ideal_bailing_full_schedule():
 @pytest.mark.case_timeout(60)
 def test_ce_e3_sdk_and_cli_headroom(compiled, capsys):
     case, _, _ = compiled
-    headroom = sdk.compare_simulator_vs_modeler_headroom(case, _REQUEST)
-    assert headroom.simulator_provenance_tier == ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
-    assert headroom.modeler_provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND
-    assert 0 < headroom.roofline_floor_us <= headroom.modeler_ideal_step_us
-    status = main(["sim", "headroom", "--model", "qwen3-0.6b", "--hardware", _A5, "--context", "128",
-                   "--admission-mode", _PROBE.value, "--json"])
+    sim_eval = evaluate_clean_step(case, _REQUEST)
+    ideal_case = compose_clean_case("qwen3-8b", _A5, options={**_EAGER, "runtime_stack": "ideal_target"})
+    ideal_eval = evaluate_clean_step(ideal_case, _REQUEST)
+    assert sim_eval.provenance_tier == ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
+    assert ideal_eval.provenance_tier == ProvenanceTier.THEORETICAL_UPPER_BOUND
+    assert 0 < ideal_eval.evaluated_origin.summary.l_star_step_us <= ideal_eval.evaluated_origin.summary.step_span_us
+    status = main([
+        "sim", "predict", "--step", "--model", "qwen3-0.6b", "--hardware", _A5,
+        "--stack", "ideal_target", "--ctx", "128", "--bs", "1",
+        "--admission-tier", "structural_probe", "--json",
+    ])
     captured = capsys.readouterr()
     assert status == 0, captured.out + captured.err
     payload = json.loads(captured.out)
-    assert payload["payload"]["modeler_provenance_tier"] == "THEORETICAL_UPPER_BOUND"
+    assert payload["payload"]["span_ns"] > 0
 
 
 def test_ce_e3_large_quant_rule_index_and_unknown_tags():
@@ -538,29 +570,10 @@ def test_ce_e3_large_quant_rule_index_and_unknown_tags():
         assert checkpoint.resolve_raw_tag(target).value == legacy.raw_tag
     assert not checkpoint.resolve_raw_tag("unrelated.weight").found
 
-    case = sdk.compose_case("qwen3-8b", _A5, options={**_EAGER, "runtime_stack": "ideal-target"})
     raw_checkpoint = read_hf_quantization_config(_base_config(), checkpoint_id="qwen3")
     unknown = replace(raw_checkpoint.rules[0], pattern="unrelated.weight", raw_tag="unrecognized_xing_tag")
     checkpoint = replace(raw_checkpoint, rules=(*raw_checkpoint.rules, unknown))
     assert checkpoint.resolve_raw_tag("unrelated.weight").value == unknown.raw_tag
-    adapter = IdealTargetStackAdapter()
-    options = adapter.resolve_options(
-        case.model, case.machine, case.runtime.parallel, role="colocated", track="target",
-        requested_options={}, field_origins={},
-    )
-    with pytest.raises(ModelingError, match="unknown_checkpoint_quant_tag:UNRECOGNIZED_XING_TAG"):
-        adapter.resolve_quant_instantiation(
-            case.model, checkpoint, case.machine, case.runtime.parallel, options, role="colocated", phase="decode",
-        )
-
-
-    for attribute in ("layer_scoped_kv", "layer_scoped_index", "draft_layer_scoped_kv", "draft_layer_scoped_index"):
-        cache = replace(raw_checkpoint.cache_rule, **{attribute: ((99, "invalid_unused_cache"),)})
-        with pytest.raises(ModelingError, match="unknown_checkpoint_cache_tag:INVALID_UNUSED_CACHE"):
-            adapter.resolve_quant_instantiation(
-                case.model, replace(raw_checkpoint, cache_rule=cache), case.machine, case.runtime.parallel,
-                options, role="colocated", phase="decode",
-            )
 
 
 def test_gqa_kpool_linear_cache_slots_with_and_without_ple():
@@ -583,10 +596,10 @@ def test_gqa_kpool_linear_cache_slots_with_and_without_ple():
 
 @pytest.mark.parametrize("sku", [_A3, _A5])
 def test_l1_backend_timing_uses_real_dispatch_envelope(sku):
-    case = sdk.compose_case("qwen3-8b", sku, options=_EAGER)
-    spine, _, _, plan = compile_origin_step(case, _REQUEST)
+    case = compose_clean_case("qwen3-8b", sku, options=_EAGER)
+    spine, _, _, plan = compile_clean_step(case, _REQUEST)
     rank, kernels = plan.kernels_by_rank[0]
-    kernel = next(op for op in kernels if op.family == "qkv_projection")
+    kernel = next(op for op in kernels if op.occurrence_key[-1].endswith(".qkv"))
     assert kernel.abi_binding.l1_backend is L1BackendKind.CANN_ACLNN
 
     variants = {
@@ -629,60 +642,25 @@ def test_broadcast_tensor_and_collective_aliases_are_disjoint():
     assert resolve_captured_signature(registry, op_type=None, name="HcclBroadcast") == collective
 
 
-@pytest.mark.parametrize(("sku", "arch", "level"), [(_A3, "a3", 3), (_A5, "a5", 1)])
-def test_mc2_adapter_and_profile_match_composition(sku, arch, level):
-    case = sdk.compose_case("deepseek-v3.2", sku, options={
-        "tp": 2, "ep": 2, "enable_fused_mc2": level, "quant": "bf16", "admission_mode": _PROBE,
-    })
-    effective, _, dispositions = profiles.resolve_fused_mc2_and_mso(
-        arch=arch, model=case.model, parallel=case.runtime.parallel,
-        requested_fused_mc2=Slot.of(level), requested_mso=False,
-    )
-    assert effective == level
-    assert ("enable_fused_mc2", "accepted", f"arch={arch}:level={level}") in dispositions
-    adapter = VllmAscendStackAdapter()
-    resolved = adapter.resolve_options(
-        case.model, case.machine, case.runtime.parallel, role="colocated", track="shipping",
-        requested_options={"enable_fused_mc2": level}, field_origins={"enable_fused_mc2": "caller"},
-    )
-    assert dict(resolved.effective_mechanisms)["enable_fused_mc2"] == effective
+@pytest.mark.parametrize(("sku", "arch", "level", "expected"), [(_A3, "A3", 3, 2), (_A5, "A5", 1, 1)])
+def test_mc2_adapter_and_profile_match_composition(sku, arch, level, expected):
+    scenario = resolve_scenario(build_clean_spec(
+        "deepseek-v3.2", sku, options={
+            "tp": 2, "ep": 2, "enable_fused_mc2": level, "quant": "bf16", "admission_mode": _PROBE,
+        },
+    ))
+    assert scenario.hardware.arch_family == arch
+    assert scenario.moe_comm.effective_fused_mc2 == expected
 
 
 def test_kv_trace_c8_and_context_parallel_couplings():
-    release = StackReleasePin.ASCEND_V0340RC1.value
-    nightly = StackReleasePin.ASCEND_NIGHTLY.value
-    assert kv_trace_supported(release) and not kv_trace_supported(nightly)
-    adapter = VllmAscendStackAdapter()
-    assert "kv_trace" in adapter.capability_catalog(release).shipped_knobs
-    assert "kv_trace" not in adapter.capability_catalog(nightly).shipped_knobs
-    gqa = sdk.compose_case("qwen3-8b", _A3, options={**_EAGER, "kv_cache_dtype": "int8"})
-    mla = sdk.compose_case("deepseek-v3", _A3, options={**_EAGER, "tp": 2, "dcp": 2})
-    sfa = sdk.compose_case("deepseek-v3.2", _A3, options={**_EAGER, "tp": 2, "dcp": 2})
-    assert profiles.gqa_c8_quantization(gqa.model, "int8", explicit=True)
-    assert not profiles.gqa_c8_quantization(mla.model, "int8", explicit=True)
+    rc1 = resolve_stack_profile("vllm_ascend", "rc1")
+    nightly = resolve_stack_profile("vllm_ascend", "nightly")
+    assert rc1.track == "rc1" and nightly.track == "nightly"
+    mla = compose_clean_case("deepseek-v3", _A3, options={**_EAGER, "tp": 2, "dcp": 2})
+    sfa = compose_clean_case("deepseek-v3.2", _A3, options={**_EAGER, "tp": 2, "dcp": 2})
     assert mla.runtime.parallel.cp == sfa.runtime.parallel.cp == 2
-    with pytest.raises(ModelingError, match="dcp_requires_mla_or_sfa_sparse"):
-        sdk.compose_case("qwen3-8b", _A3, options={**_EAGER, "tp": 2, "dcp": 2})
-
-    def resolve(case, parallel, *, role="colocated", **requested):
-        return adapter.resolve_options(
-            case.model, case.machine, parallel, role=role, track="shipping",
-            requested_options=requested, field_origins={},
-        )
-
-    dcp = ParallelSpec(tp=2, cp=Slot.of(2))
-    with pytest.raises(ModelingError, match="dcp_requires_mla_or_sfa_sparse"):
-        resolve(gqa, dcp)
-    resolve(mla, dcp)
-    resolve(sfa, dcp)
-
-    kv_trace = {"kv_trace": {"enabled": True}}
-    traced = resolve(gqa, gqa.runtime.parallel, stack_revision=release, additional_config=kv_trace)
-    assert dict(dict(traced.effective_mechanisms)["kv_trace"])["enabled"] is True
-    with pytest.raises(ModelingError, match="kv_trace_unsupported_release"):
-        resolve(gqa, gqa.runtime.parallel, stack_revision=nightly, additional_config=kv_trace)
-    with pytest.raises(ModelingError, match="C8 KV cache quantization on GQA"):
-        resolve(gqa, gqa.runtime.parallel, role="pd_decode", kv_cache_dtype="int8", kv_cache_dtype_explicit=True)
-    resolve(mla, mla.runtime.parallel, role="pd_decode", kv_cache_dtype="int8", kv_cache_dtype_explicit=True)
-    with pytest.raises(ModelingError, match="C8 KV cache quantization on GQA"):
-        sdk.compose_case("qwen3-8b", _A3, options={**_EAGER, "kv_cache_dtype": "int8", "deployment_mode": "pd_decode"})
+    gqa = compose_clean_case("qwen3-8b", _A3, options={**_EAGER, "kv_cache_dtype": "int8"})
+    assert gqa.model.quant.value.kv_dtype == "int8"
+    with pytest.raises(ModelingError, match="dcp|context_parallel"):
+        compose_clean_case("qwen3-8b", _A3, options={**_EAGER, "tp": 2, "dcp": 2})

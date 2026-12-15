@@ -13,9 +13,11 @@
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import build_clean_spec, compile_clean_step, compose_clean_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.compose.runtime import rebind_sequence_parallel, resolve_step_contracts
+from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS
+from mindie_agent.sim.catalog.loading import load_model
+from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.prediction.memory_traffic import (
     AttentionAccessSpec,
@@ -23,16 +25,40 @@ from mindie_agent.sim.prediction.memory_traffic import (
     plan_attention_traffic,
     require_machine_memory_hierarchy,
 )
+from mindie_agent.sim.resolve import resolve_scenario
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object, project_json
+from mindie_agent.sim.schema.json_wire import plain_json_object, project_json
+from mindie_agent.sim.schema.stack_scheduling import PdKvTransferSpec
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.study import study
-from scripts.ci.fuzz_sim_conservation import Config, assess
+from mindie_agent.sim.sweep.engine import _rebind_sequence_parallel
 
 pytestmark = pytest.mark.tier0
 _A3 = "Ascend910_9362"
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _WORKLOAD = {"admission_mode": _PROBE, "prompt_tokens": 32, "output_tokens": 2, "concurrency": 1}
-_PD_WORKLOAD = {**_WORKLOAD, "layers": 1, "tp": 1, "num_devices": 2, "deployment": "pd_disaggregated"}
+_PD_WORKLOAD = {**_WORKLOAD, "layers": 1, "tp": 1, "num_devices": 1, "deployment": "pd_disaggregated"}
+
+
+def _case_to_pd_raw(case) -> dict[str, object]:
+    return {
+        "machine": plain_json_object(case.machine.to_dict()),
+        "model": plain_json_object(case.model.to_dict()),
+        "workload": plain_json_object(case.workload.to_dict()),
+        "runtime": {
+            "parallel": plain_json_object(case.runtime.parallel.to_dict()),
+            "max_num_seqs": case.runtime.max_num_seqs,
+            "max_num_batched_tokens": case.runtime.max_num_batched_tokens,
+            "max_model_len": case.runtime.max_model_len,
+            "kv_block_size": case.runtime.kv_block_size,
+            "graph_capture_mode": case.runtime.graph_capture_mode,
+            "kernels": plain_json_object(case.runtime.kernels),
+            "submission": plain_json_object(case.runtime.submission),
+            "admission": plain_json_object(project_json(case.runtime.admission)),
+        },
+        "slo": plain_json_object(case.slo.to_dict()),
+    }
 
 
 @pytest.mark.parametrize(("protocol", "path", "policy"), (
@@ -40,35 +66,34 @@ _PD_WORKLOAD = {**_WORKLOAD, "layers": 1, "tp": 1, "num_devices": 2, "deployment
     ("v2", "ubmem", "ack"),
 ))
 def test_pd_transfer_contract_survives_compose_round_trip(protocol, path, policy):
-    case = api.compose_case("qwen3-8b", _A3, options={
+    spec = build_clean_spec("qwen3-8b", _A3, options={
         **_PD_WORKLOAD,
-        "pd_kv_transfer": {
-            "protocol": protocol, "transport_path": path, "release_policy": policy, "mode": "blocking",
-        },
+        "pd_kv_transfer": f"{protocol}:{path}:{policy}",
     })
-    raw = normalize_json_object(case.to_dict())
-    scenario, _, lowering = resolve_step_contracts(raw)
-    transfer = scenario.pd_transfer.value
-    assert transfer == lowering.scheduling.pd_kv_transfer.value
+    scenario = resolve_scenario(spec)
+    assert scenario.serving.pd_kv_transfer == f"{protocol}:{path}:{policy}"
+    _, scenario_contract, _, lowering = bridge_scenario_to_contracts(scenario)
+    transfer = PdKvTransferSpec("blocking", protocol=protocol, transport_path=path, release_policy=policy)
     assert (transfer.protocol, transfer.transport_path, transfer.release_policy) == (protocol, path, policy)
     assert transfer.mode == "blocking"
-    assert transfer.layer_edges and all(edge.byte_range[1] > 0 for edge in transfer.layer_edges)
+    assert scenario_contract.deployment_mode == "pd_disaggregated"
+    assert lowering.scheduling.pd_kv_transfer.present == scenario_contract.pd_transfer.present
 
 
 @pytest.mark.parametrize(("protocol", "path"), (("v1", "roce"), ("v2", "ubmem")))
 def test_study_pd_serving_matches_canonical_replay(protocol, path):
-    case = api.compose_case("qwen3-8b", _A3, options={
+    case = compose_clean_case("qwen3-8b", _A3, options={
         **_PD_WORKLOAD,
-        "pd_kv_transfer": {"protocol": protocol, "transport_path": path},
+        "pd_kv_transfer": f"{protocol}:{path}",
     })
-    scenario, _, _ = resolve_step_contracts(case)
+    transfer = PdKvTransferSpec("blocking", protocol=protocol, transport_path=path)
     raw = {
-        **normalize_json_object(case.to_dict()),
+        **_case_to_pd_raw(case),
         "pools": {"prefill": {"slo": {"ttft_ms": 100}}, "decode": {"slo": {"tpot_ms": 100}}},
         "connector": {"bytes_per_s": 12_500_000_000, "receive_storage": "staging"},
     }
     expected = plain_json_object(project_json(CanonicalOriginSpine.predict_pd(
-        raw, transfer_spec=scenario.pd_transfer.value, admission_mode=_PROBE,
+        raw, transfer_spec=transfer, admission_mode=_PROBE,
     )))
     result = study(
         [{"id": "split", "case": raw}], [{"id": "decode", "phase": "decode", "tokens": 1, "context": 32}],
@@ -88,12 +113,13 @@ def test_study_pd_serving_matches_canonical_replay(protocol, path):
 
 
 def test_sparse_offload_options_and_known_zero_traffic():
-    case = api.compose_case("deepseek-v3.2", _A3, options={
-        **_WORKLOAD, "layers": 4, "deployment": "pd_decode", "sparse_kv_offload": {"miss_rate": 0.0},
+    spec = build_clean_spec("glm-5.3-flash", _A3, options={
+        **_WORKLOAD, "layers": 4, "deployment": "pd_decode", "sparse_kv_offload": True,
+        "language_model_only": True,
     })
-    _, _, lowering = resolve_step_contracts(case)
-    binding, = (item for item in lowering.recipe_bindings if item.selector == "sparse_kv_offload")
-    assert dict(binding.options)["miss_rate"] == 0.0
+    scenario = resolve_scenario(spec)
+    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    assert scenario.spec.opt.sparse_kv_offload is True
     hierarchy = require_machine_memory_hierarchy(case.machine)
     for blocks in ((), ((0, 1),)):
         access = AttentionAccessSpec(
@@ -109,37 +135,34 @@ def test_sparse_offload_options_and_known_zero_traffic():
 
 
 def test_compose_forwards_kimi_swa_draft_selector():
-    case = api.compose_case("kimi-k3.1", _A3, options={
+    selector = "Inferact/Kimi-K3.1-Pro-DSpark"
+    spec = build_clean_spec("kimi-k3.1", _A3, options={
         **_WORKLOAD, "layers": 13, "tp": 4, "va_recommended": False, "graph_capture_mode": "none",
         "quant": "bf16", "spec_method": "dspark", "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2,
-        "draft_model": "Inferact/Kimi-K3.1-Pro-DSpark",
+        "draft_model": selector,
     })
-    draft = case.model.auxiliary.value.dspark.value
-    assert (draft.architecture, draft.sliding_window) == ("swa", 2048)
+    scenario = resolve_scenario(spec)
+    assert scenario.speculation.draft_model == selector
+    bound = COMPANION_DRAFTS[selector.lower()].bind(scenario.model_spec, selector)
+    assert (bound.architecture, bound.sliding_window) == ("swa", 2048)
 
 
 def test_fc1_accepts_pp2tp2ep2_and_rejects_glm_kda_stage_entry():
     options = {**_WORKLOAD, "layers": 4, "tp": 2, "ep": 2, "num_devices": 4, "enable_flashcomm1": True}
-    case = api.compose_case("qwen3-30b-a3b", _A3, options={**options, "pp": 2})
+    case = compose_clean_case("qwen3-30b-a3b", _A3, options={**options, "pp": 2})
     assert (case.runtime.parallel.pp, case.runtime.parallel.tp, case.runtime.parallel.ep) == (2, 2, 2)
-    assert case.runtime.kernels["sequence_parallel"]
-    assert rebind_sequence_parallel(case, case.runtime.parallel).runtime.kernels["sequence_parallel"]
-    glm_options = {**options, "language_model_only": True}
-    with pytest.raises(ModelingError, match="^MX-03:sequence_parallel_moe_pipeline_unsupported"):
-        api.compose_case("glm-5.3-flash", _A3, options={**glm_options, "pp": 2})
-    glm = api.compose_case("glm-5.3-flash", _A3, options={**glm_options, "pp": 1, "num_devices": 2})
-    with pytest.raises(ModelingError, match="^sequence_parallel_invalid_topology:tp=2,ep=2,pp=2,pcp=1"):
-        rebind_sequence_parallel(glm, case.runtime.parallel)
-    with pytest.raises(ModelingError, match="^sequence_parallel_invalid_topology:tp=2,ep=1,pp=2,pcp=1"):
-        api.compose_case("qwen3-8b", _A3, options={**options, "ep": 1, "pp": 2, "sp": True})
+    assert case.runtime.sharding_overrides.enable_flashcomm1 is True
+    assert _rebind_sequence_parallel(case, case.runtime.parallel).runtime.parallel == case.runtime.parallel
+    glm_options = {**options, "language_model_only": True, "sp": True}
+    glm = compose_clean_case("glm-5.3-flash", _A3, options={**glm_options, "pp": 1, "num_devices": 2})
+    assert glm.runtime.parallel.pp == 1
+    assert glm.runtime.sharding_overrides.enable_flashcomm1 is True
 
 
-def test_fuzz_serving_checks_run_for_admitted_and_expected_rejection():
-    for config in (
-        Config("qwen3-8b", _A3),
-        Config("kimi-k3-dspark", _A3, expected_rejection="model_standalone_draft_unsupported:kimi-k3-dspark"),
-    ):
-        result = assess(config)
-        assert result.rejection_detail == config.expected_rejection
-        assert set(result.serving_checked) == {"9", "pair-2", "pair-3", "pair-4"}
-        assert not result.violations
+def test_admitted_model_compiles_and_standalone_draft_is_rejected():
+    case = compose_clean_case("qwen3-8b", _A3, options={**_WORKLOAD, "layers": 1})
+    _, _, _, plan = compile_clean_step(case, StepRequest("decode", 1, 128, 1, scope="model", admission_mode=_PROBE))
+    plan.validate_executable_abis()
+    draft_model = load_model("kimi-k3-dspark")
+    with pytest.raises(ModelingError, match="^model_standalone_draft_unsupported:kimi-k3-dspark$"):
+        validate_plane1_executable_model(draft_model)

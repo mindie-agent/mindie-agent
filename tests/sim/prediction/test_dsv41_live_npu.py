@@ -19,10 +19,9 @@ from typing import Any
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import STAGE_E_ACTIVE_SKUS, SimulationAdmissionMode
-from mindie_agent.sim import api
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.prediction._helpers import compose_pred_case, evaluate_pred_step
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _MODEL = "deepseek-v4.1-flash"
@@ -70,16 +69,15 @@ def _first_kernel(
 def _compile_and_evaluate(
     sku: str, options: dict[str, Any], required_symbols: set[str],
 ) -> PhysicalKernelPlan:
-    case = api.compose_case(_MODEL, sku, options={"layers": _LAYERS, "admission_mode": _PROBE, **options})
-    spine = CanonicalOriginSpine(case)
+    case = compose_pred_case(_MODEL, sku, options={"layers": _LAYERS, "admission_mode": _PROBE, **options})
     request = StepRequest("decode", 1, _CONTEXT, 1, scope="model", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    result = evaluate_pred_step(case, request)
+    plan = result.physical_plan
     assert plan.hardware_env.canonical_sku == sku
     plan.validate_executable_abis()
     conservation = plan.verify_work_conservation().value
     assert conservation.is_clean and conservation.checked_entries > 0
-    receipt = spine.evaluate(plan, request.scope)
+    receipt = result.evaluated_origin
     assert receipt.summary.step_span_ns > 0 and len(receipt.kernels) > 0
     observed_symbols = {
         sym for _, rank_kernels in plan.kernels_by_rank
@@ -257,12 +255,12 @@ def test_dsv41_live_npu_spine_parity_w8a8_w4a8_and_dspark() -> None:
             },
             common_a3 | {"GroupedMatmulSwigluQuant", "DequantSwigluQuant", "RotaryPositionEmbedding"},
         )
-        assert any(k.occurrence_key[-1] == "draft0.embedding" for _, ks in plan.kernels_by_rank for k in ks)
+        assert any(k.occurrence_key[-1] == "draft0.query_embedding" for _, ks in plan.kernels_by_rank for k in ks)
         core = _run_dsv41_core_ops(torch, torch_npu, dev)
         torch_npu.npu.synchronize()
         paired: tuple[tuple[str, str | None, tuple[Any, ...]], ...] = (
             ("RmsNorm", "s0.l0.norm1", (core["norm"],)),
-            ("DynamicQuant", None, (core["qx"], core["act_scale"])),
+            ("DynamicQuant", "s0.l0.shared.gate_up_quant", (core["qx"], core["act_scale"])),
             ("DequantSwigluQuant", None, (core["dq_out"], core["dq_scale"])),
             ("GroupedMatmul", None, (core["g_out"],)),
             ("MoeTokenUnpermute", "s0.l0.unpack", (core["unperm"],)),

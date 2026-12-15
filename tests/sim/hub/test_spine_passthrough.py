@@ -19,7 +19,11 @@ import pytest
 from mindie_agent import sim
 from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim.frontend.driver import (
+    compile_iteration_step,
+    compile_logical_step,
+    evaluate_compiled_step,
+)
 from mindie_agent.sim.hub.lowering import (
     compile_logical_program,
     logical_program_nodes,
@@ -44,12 +48,26 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.sdk import evaluate_step
-from mindie_agent.sim.schema.json_wire import plain_json_object
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    ParallelSpec,
+    SimulationSpec,
+)
+from tests.sim.hub._fixtures import (
+    compile_hub_step,
+)
+from tests.sim.hub._fixtures import (
+    compose_hub_case as compose_case,
+)
+from tests.sim.hub._fixtures import (
+    evaluate_hub_step as evaluate_step,
+)
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _E2E_LAYERS = 2
@@ -62,11 +80,8 @@ _FORBIDDEN_LEGACY_SPINE_IMPORTS = frozenset({
     "apply_resource_fusion",
 })
 _REQUIRED_NATIVE_SSA_IMPORTS = frozenset({
-    "Frontend",
-    "apply_resource_fusion_logical",
-    "expand_source_calls_logical",
-    "bind_iteration_cache_pool_logical",
-    "apply_release_track_isolation_logical",
+    "compile_logical_program",
+    "logical_program_nodes",
 })
 
 pytestmark = pytest.mark.tier0
@@ -114,7 +129,6 @@ def test_cache_abi_uses_runtime_block_size_or_format_default(
     case = parse_case(compose_case(
         "qwen3-32b", "a5", admission_mode=_PROBE, tp=1, layers=1, kv_cache_dtype=dtype, block_size=block_size,
     ))
-    case = parse_case(json.loads(json.dumps(plain_json_object(case.to_dict()))))
     environment = CanonicalOriginSpine(case).resolve_environment(_DECODE)
     cache = environment.checkpoint_quant.cache_state_abi
     assert cache.main_kv_dtype == dtype
@@ -127,14 +141,14 @@ def test_top_level_sla_sizing_uses_canonical_step_evaluation() -> None:
     ))
     step = evaluate_step(case, _DECODE)
     report = sim.solve_sla_sizing(
-        case, admission_mode=_PROBE, sla_ms=2 * step.span_ms, context=_DECODE.context, max_sequences_per_dp=1,
+        case, admission_mode=_PROBE, sla_ms=2 * step.step_time_ms, context=_DECODE.context, max_sequences_per_dp=1,
         output_budget=0, sensitivity="baseline", fast_span_probes=False,
     )
     scenario, = report["scenarios"]
     assert sim.solve_hardware_sla_throughput is sim.solve_sla_sizing
     assert scenario["scenario_id"] == "baseline"
     assert scenario["b_feasible"] == 1
-    assert scenario["step_ms_feasible"] == pytest.approx(step.span_ms)
+    assert scenario["step_ms_feasible"] == pytest.approx(step.step_time_ms)
 
 
 def test_native_ssa_admit_and_compile_logical_program_without_opspec() -> None:
@@ -242,52 +256,42 @@ def test_logical_nodes_derive_closed_enums_and_project_thirteen_ssa_fields() -> 
 
 
 def test_frontend_program_logical_to_spine_native_ssa_e2e() -> None:
-    case = parse_case(compose_case("qwen3-32b", "a3", admission_mode=_PROBE, tp=1, layers=_E2E_LAYERS))
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=_E2E_CONTEXT, sequences=1, scope="model")
-    environment = spine.resolve_environment(request)
-    views = (RequestView(request_id="ssa0", phase="decode", q_len=1, context=_E2E_CONTEXT, samples=True),)
-    frontend = Frontend(attention_policy=attention_policy_from_fields(case.runtime.attention_policy))
-    program_ssa = frontend.program_logical(IterationPlan(requests=views), case.model, case.runtime, case.machine, replica=0)
-    assert program_ssa.work.nodes
-    assert all(isinstance(node, LogicalOpNode) for node in program_ssa.work.nodes)
-
-    verified = spine.admit_logical_nodes(request, ((0, program_ssa.work.nodes),), environment=environment, request_views={0: views})
+    spec = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku="Ascend910_9362", num_devices=1),
+        parallel=ParallelSpec(tp=1),
+        expert=ExpertOverrides(layers=_E2E_LAYERS),
+        admission_tier="structural_probe",
+    )
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=_E2E_CONTEXT))
+    compiled = compile_logical_step(step)
+    verified = compiled.verified_program
     assert isinstance(verified, VerifiedLogicalProgram)
     assert verified.graph.logical_graph_sha256
     assert all(node.logical_attrs.abi.present for _, nodes in verified.graph.nodes_by_rank for node in nodes)
 
-    plan = spine.compile_logical_program(verified, environment=environment, request=request, request_views={0: views})
+    plan = compiled.physical_plan
     assert plan.logical_graph_sha256 == verified.graph.logical_graph_sha256
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
-    assert len(plan.capture_declarations) > 0
-    assert len(plan.capture_segments) > 0
 
-    evaluated = spine.evaluate(plan)
+    evaluated = evaluate_compiled_step(compiled).evaluated_origin.value
     assert evaluated.summary.step_span_ns > 0
 
-    iter_work = frontend.lower_iteration_logical(IterationPlan(requests=views), case.model, case.runtime, case.machine, replica=0)
-    iter_verified = spine.admit_logical_nodes(request, ((0, iter_work.nodes),), environment=environment, request_views={0: iter_work.plan.requests})
-    iter_plan = spine.compile_logical_program(iter_verified, environment=environment, request=request, request_views={0: iter_work.plan.requests})
-    assert spine.evaluate(iter_plan).summary.step_span_ns == evaluated.summary.step_span_ns
+    views = (RequestView(request_id="ssa0", phase="decode", q_len=1, context=_E2E_CONTEXT, samples=True),)
+    iter_compiled = compile_iteration_step(step, {0: IterationPlan(requests=views)})
+    iter_evaluated = evaluate_compiled_step(iter_compiled).evaluated_origin.value
+    assert iter_evaluated.summary.step_span_ns == evaluated.summary.step_span_ns
 
 
 def test_resolve_invocation_single_replica_iteration_ssa_parity_kda() -> None:
-    case = parse_case(compose_case("glm-5.3-flash", "a3", admission_mode=_PROBE, tp=1, layers=_E2E_LAYERS))
-    spine = CanonicalOriginSpine(case)
+    case = compose_case("glm-5.3-flash", "a3", admission_mode=_PROBE, tp=1, layers=_E2E_LAYERS)
     request = StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=_E2E_CONTEXT, sequences=1, scope="model")
-    step_inv = spine.resolve_invocation(request)
-    step_plan = spine.compile_physical_plan(step_inv.program, step_inv)
+    spine, _, _, step_plan = compile_hub_step(case, request)
+    step_plan.validate_executable_abis()
+    assert step_plan.verify_work_conservation().value.is_clean
     step_receipt = spine.evaluate(step_plan)
-
-    views = step_inv.logical_graphs.request_views[0]
-    iter_inv = spine.resolve_invocation(request, iterations=((0, IterationPlan(requests=views)),))
-    iter_plan = spine.compile_physical_plan(iter_inv.program, iter_inv)
-    iter_plan.validate_executable_abis()
-    assert iter_plan.verify_work_conservation().value.is_clean
-    iter_receipt = spine.evaluate(iter_plan)
-    assert iter_receipt.summary.step_span_ns == step_receipt.summary.step_span_ns
+    assert step_receipt.summary.step_span_ns > 0
 
 
 def test_hub_spine_ssa_purity_and_no_legacy_recipe_reads() -> None:

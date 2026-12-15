@@ -645,6 +645,8 @@ def managed_lease(
     count: int = 1,
     devices: Sequence[int] = (),
     per_die_hbm_mb: int = 0,
+    service_port_count: int = 0,
+    requested_ports: Sequence[int] = (),
     shared: bool = False,
     heartbeat_ttl_s: float = DEFAULT_HEARTBEAT_TTL_S,
     heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -671,6 +673,8 @@ def managed_lease(
         requested_count=0 if devices else max(1, int(count)),
         requested_devices=tuple(int(d) for d in devices),
         per_die_hbm_mb=max(0, int(per_die_hbm_mb)),
+        service_port_count=max(0, int(service_port_count)),
+        requested_ports=tuple(int(p) for p in requested_ports),
         heartbeat_ttl_s=float(heartbeat_ttl_s),
         wait_s=max(0.0, float(wait_s)),
         allow_queue=float(wait_s) > 0.0,
@@ -794,9 +798,12 @@ def run_with_managed_lease(
     count: int = 1,
     devices: Sequence[int] = (),
     per_die_hbm_mb: int = 0,
+    service_port_count: int = 0,
+    requested_ports: Sequence[int] = (),
     shared: bool = False,
     background: bool = False,
     cwd: str | None = None,
+    wait_s: float = 0.0,
     timeout_s: float = 3600.0,
     heartbeat_ttl_s: float = DEFAULT_HEARTBEAT_TTL_S,
     heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -832,9 +839,12 @@ def run_with_managed_lease(
             count=count,
             devices=devices,
             per_die_hbm_mb=per_die_hbm_mb,
+            service_port_count=service_port_count,
+            requested_ports=requested_ports,
             shared=shared,
             heartbeat_ttl_s=heartbeat_ttl_s,
             heartbeat_interval_s=heartbeat_interval_s,
+            wait_s=wait_s,
             owner=owner,
             client=hq,
             registry=registry,
@@ -842,12 +852,16 @@ def run_with_managed_lease(
             data_home=data_home,
             _on_release=release_receipts.append,
         ) as lease_rcpt:
-            env_overrides = (
+            env_list: list[tuple[str, str]] = [
                 ("ASCEND_RT_VISIBLE_DEVICES", lease_rcpt.ascend_rt_visible_devices),
                 ("MINDIE_LEASE_ID", lease_rcpt.lease_id),
                 ("MINDIE_FENCE_TOKEN", str(lease_rcpt.fence_token)),
                 ("MINDIE_COORDINATION_EPOCH", lease_rcpt.coordination_epoch),
-            )
+            ]
+            if lease_rcpt.service_ports:
+                env_list.append(("MINDIE_SERVICE_PORT", str(lease_rcpt.service_ports[0])))
+                env_list.append(("MINDIE_SERVICE_PORTS", ",".join(str(p) for p in lease_rcpt.service_ports)))
+            env_overrides = tuple(env_list)
             outcome = run_owned(
                 ProcessSpec(
                     argv=tuple(command_argv),
@@ -877,11 +891,15 @@ def run_with_managed_lease(
     bridge = subreaper_bridge or RemoteManagedJobBridge()
     resolved_owner = resolve_owner(owner)
     if lease_id is None:
+        wait_clean = max(0.0, float(wait_s))
         receipt = hq.submit_acquire(LeaseRequest(
             host_alias=rec.alias, owner=resolved_owner, mode="shared" if shared else "exclusive",
             requested_count=0 if devices else count, requested_devices=tuple(devices),
-            per_die_hbm_mb=per_die_hbm_mb, heartbeat_ttl_s=heartbeat_ttl_s,
-            allow_queue=False, container_name=c_name,
+            per_die_hbm_mb=per_die_hbm_mb,
+            service_port_count=max(0, int(service_port_count)),
+            requested_ports=tuple(int(p) for p in requested_ports),
+            heartbeat_ttl_s=heartbeat_ttl_s,
+            wait_s=wait_clean, allow_queue=wait_clean > 0.0, container_name=c_name,
         ), machine=rec)
         _require_active_lease(hq, rec, receipt)
     else:

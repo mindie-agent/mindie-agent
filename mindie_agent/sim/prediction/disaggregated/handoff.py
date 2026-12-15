@@ -44,8 +44,6 @@ from mindie_agent.sim.catalog.draft_geometry import draft_layer_plans
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.workload_distribution import HandoffDemand
 from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
-from mindie_agent.sim.schema.case import Case as CaseSpec
-from mindie_agent.sim.schema.case import Software, SparseKvOffloadBudgetSpec
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.hardware_links import disjoint_destination_rank_offset
@@ -59,6 +57,8 @@ from mindie_agent.sim.schema.json_wire import (
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.schema.runtime_contracts import Software, SparseKvOffloadBudgetSpec
 
 from ..capacity import Memory
 from ..disaggregated.ranges import (

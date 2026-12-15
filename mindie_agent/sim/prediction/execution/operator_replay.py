@@ -56,19 +56,19 @@ from mindie_agent.sim.ir.op_contracts import PeerTraffic as PeerTrafficDeclarati
 from mindie_agent.sim.ir.op_execution_contracts import EMPTY_OP_EXECUTION_CONTRACT
 from mindie_agent.sim.ir.op_extended_contracts import CollectiveExecutionDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
-from mindie_agent.sim.prediction.body_defaults import (
-    LogicalTargetGraphSet,
-    consume_target_declaration,
-)
 from mindie_agent.sim.prediction.execution.cohort_traffic import (
     bind_cohort_traffic_logical,
     collective_participant_replicas_logical,
 )
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.prediction.structure_types import (
+    LogicalTargetGraphSet,
+    consume_target_declaration,
+)
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import PlainJsonValue, plain_json_value, project_json
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 from ..collectives.topology import Topology
 from ..fusion_regions import (
@@ -970,7 +970,7 @@ def _cached_operator_row_logical(
                 publish_evaluated_transport_receipt,
             )
 
-            from ..frontend.ports import _transport_record
+            from ..collectives.directed_obligations import _transport_record
 
             rebound_src = {
                 k: v for k, v in cached_receipt.items()
@@ -1074,7 +1074,7 @@ def cohort_operator_costs_logical(
         engine.advance(horizon=input_ready_ms)
         early_service = {k: v for k, v in engine.serviced.items() if v and "stream_quota@" not in k}
         engine.advance(until=tuple(item.completion for item in participants), first=False)
-        from ..frontend.ports import _transport_record
+        from ..collectives.directed_obligations import _transport_record
 
         rows, attributed = list[_OperatorCostRow](), dict[str, float]()
         duration = max(_completion_time(item.completion) for item in participants) - input_ready_ms
@@ -1474,7 +1474,7 @@ def _build_explicit_band_plan_logical(
     from mindie_agent.sim.schema.hardware_links import api_bytes_from_link_volume
     from mindie_agent.sim.schema.parallel import ReshardAction
 
-    from ..frontend.ports import _is_mesh_axis_name
+    from ..sharding.ports_projection import _is_mesh_axis_name
 
     match _resolve_collective_family_logical(node):
         case "allreduce" | "reduce_scatter" | "allgather" | "alltoall" | "alltoallv" as norm_family:
@@ -1583,7 +1583,7 @@ def _publish_row_transport_receipt_logical(
 ) -> tuple[_TransportRecord | None, list[list[int]] | None]:
     """Publish the single canonical evaluated transport receipt for one isolated SSA row."""
     from ..collectives.band_plan import BandCollectivePlan
-    from ..frontend.ports import resolve_directed_transport_obligation_logical
+    from ..collectives.directed_obligations import resolve_directed_transport_obligation_logical
 
     entry = resolve_directed_transport_obligation_logical(
         node, topology=execution.topology, replica=replica,

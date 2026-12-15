@@ -14,7 +14,7 @@ Covers:
 - Hermetic execution of `mindie_agent.profiler` with only its shared foundation installed,
   using `python3 -I -B -S` and an import guard against other subsystems and optional modules, across
   `version`, `doctor`, `inventory`, `analyze --source csv`, `sql`, `aclgraph sq-budget`,
-  `inspect-op-abi`, `repro-op`, and stdlib `iter_trace_events`.
+  `inspect-op-abi`, `inventory --phases`, and stdlib `iter_trace_events`.
 - AST isolation across `mindie_agent/profiler/**`.
 - Seam S1 `G-DFX` entry-bar contracts (`G-DFX-01`, `G-DFX-02`, `G-DFX-03`, `G-DFX-06`,
   `G-DFX-07`, `G-DFX-08`, `G-DFX-09`) verified against `mindie_profiler` CLI & primitives.
@@ -238,9 +238,13 @@ assert acl["need"] == 512, acl
 rc, out, err = _call(["inspect-op-abi", "--list", "--page", "1"])
 assert rc == 0 and json.loads(out)["schema"] == "mindie-op-abi-registry/3", (rc, out, err)
 
-# 8. repro-op
+# 8. Inspect the same builder through the supported CLI. The retired repro command stays absent.
 rc, out, err = _call(["repro-op", "--abi-id", "builder.absorbed_mla"])
-assert rc == 0 and json.loads(out)["abi_id"] == "builder.absorbed_mla", (rc, out, err)
+assert rc == 2 and "unknown command 'repro-op'" in err, (rc, out, err)
+rc, out, err = _call(["inspect-op-abi", "builder.absorbed_mla"])
+assert rc == 0 and json.loads(out)["card"]["abi_id"] == "builder.absorbed_mla", (rc, out, err)
+rc, out, err = _call(["inventory", "--phases", "--root", {str(local_db)!r}])
+assert rc == 0 and json.loads(out)["mode"] == "phases", (rc, out, err)
 
 # 9. stdlib iter_trace_events (array root + traceEvents object root) without ijson
 ev_arr = list(iter_trace_events(Path({str(trace_arr)!r})))

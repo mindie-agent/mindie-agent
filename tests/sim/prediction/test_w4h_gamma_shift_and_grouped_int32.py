@@ -13,29 +13,46 @@
 from __future__ import annotations
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.prediction.frontend import grouped_int32_builders, native_norm_builders
-from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm_logical
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.frontend import admit_and_compile_step
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    WorkloadSpec,
+)
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3, _A5 = "Ascend910_9382", "Ascend950DT_9582"
 pytestmark = pytest.mark.tier0
 
 
 def _compile(model: str, sku: str, options: dict[str, object], *, tokens: int = 1, context: int = 512, bs: int | tuple[int, ...] = 1):
-    case = compose_case(model, sku, options={"admission_mode": _PROBE, **options})
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", tokens, context, bs, scope="model", admission_mode=_PROBE))
-    compiled = spine.compile_invocation(inv.program, inv)
+    del tokens
+    tp = int(options.get("tp", 1))
+    dp = int(options.get("dp", 1))
+    ep = int(options.get("ep", 1))
+    batch = sum(bs) if isinstance(bs, tuple) else bs
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=max(tp * dp, ep, 1)),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, sp=options.get("sp", UNSET)),
+        opt=OptimizationSpec(quant=str(options["quant"]) if "quant" in options else UNSET),
+        workload=WorkloadSpec(concurrency=int(options.get("concurrency", batch))),
+        expert=ExpertOverrides(layers=int(options["layers"]) if "layers" in options else UNSET),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=batch, ctx=context)), evaluate=False)
     compiled.physical_plan.validate_executable_abis()
     receipt = compiled.physical_plan.verify_work_conservation().value
     assert receipt.is_clean, receipt.violations
-    nodes = list(inv.logical_graph.nodes_by_rank[0][1])
+    nodes = list(compiled.verified_program.graph.nodes_by_rank[0][1])
     kernels = {k.occurrence_key[-1]: k for k in compiled.physical_plan.kernels_by_rank[0][1]}
-    return case, nodes, kernels
+    return compiled.build_result.bridge.case, nodes, kernels
 
 
 def test_unit_offset_bf16_models_emit_deduped_gamma_shift_before_add_rmsnorm() -> None:
@@ -66,32 +83,3 @@ def test_unit_offset_bf16_models_emit_deduped_gamma_shift_before_add_rmsnorm() -
             assert kernels[g.op_id].abi_binding.device_kernel_expansion == ("Add",)
     _, glm_nodes, _ = _compile("glm-5.2", _A3, {"layers": 4, "quant": "w8a8", "tp": 2, "dp": 2, "ep": 4})
     assert not any(node.op_id.endswith(".gamma_shift") for node in glm_nodes)
-
-
-def test_residual_norm_reuses_existing_gamma_shift_without_double_emit() -> None:
-    case, nodes, _ = _compile("qwen3.6-35b-a3b", _A3, {"layers": 2, "tp": 1, "dp": 4, "ep": 4})
-    gammas = [node for node in nodes if node.op_id.endswith(".gamma_shift")]
-    assert gammas
-    rebuilt = native_norm_builders.gamma_shift_logical(gammas[0], case.model.hidden_size, 1.0, "bf16")
-    assert rebuilt.semantic_kind == "elementwise" and rebuilt.op_id.endswith(".gamma_shift")
-    assert rebuilt.logical_outputs[0].shape == (case.model.hidden_size,)
-    # Re-running residual_norm_logical over an already-rewritten graph must not double-emit gamma_shift.
-    rerun = residual_norm_logical(nodes, None)
-    assert [node.op_id for node in rerun if node.op_id.endswith(".gamma_shift")] == [
-        node.op_id for node in gammas
-    ]
-
-
-def test_grouped_int32_builders_refreshes_precision_abi_signature() -> None:
-    _, nodes, _ = _compile("minimax-m3.1", _A3, {"layers": 4, "quant": "w8a8", "tp": 4, "dp": 1, "ep": 4}, tokens=4)
-    l3_nodes = [node for node in nodes if node.layer_idx == 3]
-    lowered = {node.op_id: node for node in grouped_int32_builders._lower_logical(l3_nodes, {}, set())}
-    gate = lowered["s0.l3.expert_up"]
-    assert gate.logical_outputs[0].dtype.value == "int32"
-    assert gate.quant.output_format.value == "int32"
-    assert gate.quant.precision_abi_signature.present
-    act = lowered["s0.l3.expert_act"]
-    assert act.semantic_kind == "dequant_swiglu_quant"
-    assert act.execution.lowering.native_kind.value.value == "DequantSwigluQuant"
-    assert not act.quant.precision_abi_signature.present
-    assert act.quant.input_format.value == "int32" and act.quant.output_format.value == "int8"

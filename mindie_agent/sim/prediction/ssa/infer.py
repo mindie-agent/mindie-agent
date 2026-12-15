@@ -28,24 +28,36 @@ from mindie_agent.sim.ir.affine_legalize import BITS_PER_BYTE, AffinePortRealiza
 from mindie_agent.sim.ir.bindings import BitAffineIndexMap, DTypeCode, ModelingError, PortName
 from mindie_agent.sim.ir.cache_abi import dtype_bytes
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
+from mindie_agent.sim.ir.logical_graph import ExplicitPaddingPlan
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
+from mindie_agent.sim.ir.tensor_geometry import (
+    derive_divisible_padding,
+    rotary_sincos_four_layer_geometry,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.ssa.params import (
+    _COS_PORT,
     _DEFAULT_OUTPUT_PORT,
     _GDN_DEFAULT_GATING_PORTS,
+    _K_EMBED_PORT,
     _LSE_PORT,
     _PAYLOAD_PORT,
+    _Q_EMBED_PORT,
     _RESIDUAL_PORT,
     _SCALES_PORT,
     _SCORES_PORT,
+    _SIN_PORT,
     _SPARSE_INDICES_PORT,
     _SPARSE_VALUES_PORT,
     _VALID_ELEMENT_BIT_WIDTHS,
+    _ZERO_POINT_PORT,
     AttentionMetadataParams,
     AttentionParams,
     CacheStoreParams,
     CollectiveParams,
+    CrossStreamEventParams,
     DynamicQuantParams,
+    FillParams,
     GroupedMatmulParams,
     InferredTensor,
     MatmulParams,
@@ -57,9 +69,12 @@ from mindie_agent.sim.prediction.ssa.params import (
     PermuteParams,
     RecurrentParams,
     ReshapeParams,
+    RotaryParams,
     SparseIndexerParams,
     SsaPrimitiveParams,
     SsaShardingFactor,
+    StateTransactionParams,
+    SyncBarrierParams,
     VectorSsaParams,
     _logical_bytes,
 )
@@ -268,8 +283,11 @@ def _infer_grouped_matmul(primary: TensorValue, spec: GroupedMatmulParams) -> tu
 def _infer_collective(in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: CollectiveParams) -> tuple[InferredTensor, ...]:
     if spec.group_size < 1:
         raise ModelingError(f"ssa_collective_invalid_group_size:{spec.group_size}")
+    derived_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
     if spec.kind == "allreduce":
         out_shape = in_shape
+        if spec.padding_plan.present:
+            derived_plan = spec.padding_plan
     else:
         rank = len(in_shape)
         if rank < 1 or not -rank <= spec.dim < rank:
@@ -277,11 +295,42 @@ def _infer_collective(in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: Coll
         axis_idx = spec.dim % rank
         extent = in_shape[axis_idx]
         if spec.kind == "reduce_scatter":
-            if extent % spec.group_size != 0:
-                raise ModelingError(f"ssa_reduce_scatter_indivisible:extent={extent}:group={spec.group_size}")
-            new_extent = extent // spec.group_size
+            if spec.padding_plan.present:
+                plan = spec.padding_plan.value
+                if plan.axis != axis_idx or plan.alignment != spec.group_size or plan.valid_extent != extent:
+                    raise ModelingError(
+                        f"ssa_reduce_scatter_padding_plan_mismatch:axis={plan.axis}:align={plan.alignment}:valid={plan.valid_extent}:extent={extent}"
+                    )
+                new_extent = plan.padded_extent // spec.group_size
+                derived_plan = Slot.of(plan)
+            elif extent % spec.group_size != 0:
+                if spec.pad_policy != "explicit_pad":
+                    raise ModelingError(f"ssa_reduce_scatter_indivisible:extent={extent}:group={spec.group_size}")
+                plan = derive_divisible_padding(extent, spec.group_size, axis=axis_idx)
+                new_extent = plan.padded_extent // spec.group_size
+                derived_plan = Slot.of(plan)
+            else:
+                new_extent = extent // spec.group_size
+                if spec.pad_policy == "explicit_pad":
+                    derived_plan = Slot.of(derive_divisible_padding(extent, spec.group_size, axis=axis_idx))
         elif spec.kind == "allgather":
             new_extent = extent * spec.group_size
+            if spec.padding_plan.present:
+                plan = spec.padding_plan.value
+                if plan.axis != axis_idx or plan.alignment != spec.group_size or plan.padded_extent != new_extent:
+                    raise ModelingError(
+                        f"ssa_allgather_padding_plan_mismatch:axis={plan.axis}:padded={plan.padded_extent}:out={new_extent}"
+                    )
+                derived_plan = Slot.of(plan)
+            elif spec.valid_extent.present:
+                valid = spec.valid_extent.value
+                if type(valid) is not int or not 0 <= valid <= new_extent:
+                    raise ModelingError(f"ssa_allgather_invalid_valid_extent:{valid}:out={new_extent}")
+                derived_plan = Slot.of(ExplicitPaddingPlan(
+                    axis=axis_idx, valid_extent=valid, padded_extent=new_extent,
+                    pad_after=new_extent - valid, alignment=spec.group_size,
+                    local_padded_extent=Slot.of(extent),
+                ))
         elif spec.kind == "alltoall":
             new_extent = spec.received_extent.value_or(extent)
             if new_extent < 0:
@@ -303,17 +352,23 @@ def _infer_collective(in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: Coll
         layout = replace(layout, storage_shape=storage)
     if spec.output_layout.present:
         layout = _validate_storage_layout(spec.output_layout.value, out_shape, tag="ssa_collective")
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, layout),)
+    return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, layout, padding_plan=derived_plan),)
 
 
 def _infer_quant(in_shape: tuple[int, ...], spec: DynamicQuantParams) -> tuple[InferredTensor, ...]:
     if len(in_shape) < 1:
         raise ModelingError("ssa_dynamic_quant_requires_at_least_1d_input")
     scale_shape, _ = scale_tensor_shape(in_shape[:-1], in_shape[-1], group=spec.group, pack=spec.pack)
-    return (
+    outputs: list[InferredTensor] = [
         InferredTensor(_PAYLOAD_PORT, spec.payload_dtype, TensorLayout.contiguous(in_shape)),
         InferredTensor(_SCALES_PORT, spec.scale_dtype, TensorLayout.contiguous(scale_shape)),
-    )
+    ]
+    seen = {_PAYLOAD_PORT.value, _SCALES_PORT.value}
+    if spec.return_zero_point:
+        outputs.append(InferredTensor(_ZERO_POINT_PORT, spec.zero_point_dtype, TensorLayout.contiguous(scale_shape)))
+        seen.add(_ZERO_POINT_PORT.value)
+    extra = _infer_extra_outputs(spec.extra_outputs, seen, "ssa_dynamic_quant")
+    return (*outputs, *extra)
 
 
 def _infer_norm(inputs: tuple[TensorValue, ...], in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: NormParams) -> tuple[InferredTensor, ...]:
@@ -421,9 +476,13 @@ def _infer_attention(inputs: tuple[TensorValue, ...], spec: AttentionParams) -> 
         attn_geom.output_dtype if attn_geom is not None else q_dtype,
     )
     primary = InferredTensor(_DEFAULT_OUTPUT_PORT, out_dtype, out_layout)
-    if not spec.return_lse:
-        return (primary,)
-    return (primary, InferredTensor(_LSE_PORT, DTypeCode.FP32, TensorLayout.contiguous(out_layout.shape[:-1])))
+    outs: list[InferredTensor] = [primary]
+    seen = {_DEFAULT_OUTPUT_PORT.value}
+    if spec.return_lse:
+        outs.append(InferredTensor(_LSE_PORT, spec.lse_dtype, TensorLayout.contiguous(out_layout.shape[:-1])))
+        seen.add(_LSE_PORT.value)
+    extra = _infer_extra_outputs(spec.extra_outputs, seen, "ssa_attention")
+    return (*outs, *extra)
 
 
 def _infer_sparse_indexer(spec: SparseIndexerParams) -> tuple[InferredTensor, ...]:
@@ -476,13 +535,84 @@ def _infer_attention_metadata(spec: AttentionMetadataParams) -> tuple[InferredTe
 
 
 def _infer_cache_store(primary: TensorValue, spec: CacheStoreParams) -> tuple[InferredTensor, ...]:
+    if spec.compressed_planes:
+        if len(primary.layout.shape) < 1:
+            raise ModelingError("ssa_cache_store_compressed_requires_rank_ge_1")
+        leading = primary.layout.shape[:1]
+        outs: list[InferredTensor] = []
+        seen: set[str] = set()
+        for plane in spec.compressed_planes:
+            trailing = _validate_nonneg_shape(plane.trailing_dims, "ssa_cache_store_plane")
+            if not trailing:
+                raise ModelingError(f"ssa_cache_store_plane_empty_trailing:{plane.port.value}")
+            if plane.port.value in seen:
+                raise ModelingError(f"ssa_cache_store_duplicate_output_port:{plane.port.value}")
+            seen.add(plane.port.value)
+            plane_shape = (*leading, *trailing)
+            outs.append(InferredTensor(plane.port, plane.dtype, TensorLayout.contiguous(plane_shape)))
+            if plane.scale_port.present:
+                if not plane.scale_dtype.present:
+                    raise ModelingError(f"ssa_cache_store_plane_missing_scale_dtype:{plane.scale_port.value.value}")
+                sp = plane.scale_port.value
+                if sp.value in seen:
+                    raise ModelingError(f"ssa_cache_store_duplicate_output_port:{sp.value}")
+                seen.add(sp.value)
+                scale_shape, _ = scale_tensor_shape(
+                    plane_shape[:-1], plane_shape[-1], group=plane.scale_group_size, pack=plane.scale_pack,
+                )
+                outs.append(InferredTensor(sp, plane.scale_dtype.value, TensorLayout.contiguous(scale_shape)))
+        extra = _infer_extra_outputs(spec.extra_outputs, seen, "ssa_cache_store")
+        return (*outs, *extra)
+    if not spec.emit_output:
+        return _infer_extra_outputs(spec.extra_outputs, set(), "ssa_cache_store")
     out_dtype = spec.output_dtype.value_or(
         spec.cache_format.value.dtype if spec.cache_format.present else primary.dtype,
     )
     layout = TensorLayout.contiguous(primary.layout.shape)
     if _is_padded_contiguous(primary):
         layout = _validate_storage_layout(replace(layout, storage_shape=primary.layout.storage_shape), primary.layout.shape, tag="ssa_cache_store")
-    return (InferredTensor(_DEFAULT_OUTPUT_PORT, out_dtype, layout),)
+    primary_out = InferredTensor(_DEFAULT_OUTPUT_PORT, out_dtype, layout)
+    extra = _infer_extra_outputs(spec.extra_outputs, {_DEFAULT_OUTPUT_PORT.value}, "ssa_cache_store")
+    return (primary_out, *extra)
+
+
+def _infer_rotary(inputs: tuple[TensorValue, ...], spec: RotaryParams) -> tuple[InferredTensor, ...]:
+    primary = inputs[0]
+    in_shape = primary.layout.shape
+    if len(in_shape) < 1:
+        raise ModelingError("ssa_rotary_requires_rank_ge_1")
+    if spec.mode == "sincos_table":
+        tokens = in_shape[0]
+        rope_dim = spec.rope_dim if spec.rope_dim > 0 else (in_shape[-1] if len(in_shape) >= 2 else 0)
+        if rope_dim < 1:
+            raise ModelingError(f"ssa_rotary_invalid_rope_dim:{rope_dim}")
+        cos_dt = spec.cos_dtype.value_or(spec.output_dtype.value_or(primary.dtype))
+        sin_dt = spec.sin_dtype.value_or(spec.output_dtype.value_or(primary.dtype))
+        cos_geom = rotary_sincos_four_layer_geometry(tokens=tokens, rope_dim=rope_dim, dtype=cos_dt)
+        sin_geom = rotary_sincos_four_layer_geometry(tokens=tokens, rope_dim=rope_dim, dtype=sin_dt)
+        outs = [
+            InferredTensor(_COS_PORT, cos_dt, TensorLayout.contiguous((tokens, rope_dim)), four_layer_geometry=Slot.of(cos_geom)),
+            InferredTensor(_SIN_PORT, sin_dt, TensorLayout.contiguous((tokens, rope_dim)), four_layer_geometry=Slot.of(sin_geom)),
+        ]
+        extra = _infer_extra_outputs(spec.extra_outputs, {_COS_PORT.value, _SIN_PORT.value}, "ssa_rotary")
+        return (*outs, *extra)
+    q_dt = spec.output_dtype.value_or(primary.dtype)
+    outs = [InferredTensor(_Q_EMBED_PORT, q_dt, TensorLayout.contiguous(in_shape))]
+    seen = {_Q_EMBED_PORT.value}
+    if len(inputs) >= 2:
+        k_val = inputs[1]
+        k_dt = spec.output_dtype.value_or(k_val.dtype)
+        outs.append(InferredTensor(_K_EMBED_PORT, k_dt, TensorLayout.contiguous(k_val.layout.shape)))
+        seen.add(_K_EMBED_PORT.value)
+    extra = _infer_extra_outputs(spec.extra_outputs, seen, "ssa_rotary")
+    return (*outs, *extra)
+
+
+def _infer_fill(spec: FillParams) -> tuple[InferredTensor, ...]:
+    shape = _validate_nonneg_shape(spec.target_shape, "ssa_fill")
+    if spec.inplace:
+        return ()
+    return (InferredTensor(_DEFAULT_OUTPUT_PORT, spec.dtype, TensorLayout.contiguous(shape)),)
 
 
 def _infer_moe_transport(primary: TensorValue, spec: MoeTransportParams) -> tuple[InferredTensor, ...]:
@@ -611,6 +741,10 @@ def infer_outputs(inputs: tuple[TensorValue, ...], params: SsaPrimitiveParams) -
             return _infer_attention_metadata(params)
         case NativeVectorParams():
             return _infer_native_vector(inputs, params)
+        case FillParams():
+            return _infer_fill(params)
+        case SyncBarrierParams() | CrossStreamEventParams() | StateTransactionParams():
+            return ()
         case _:
             pass
     if not inputs:
@@ -646,3 +780,5 @@ def infer_outputs(inputs: tuple[TensorValue, ...], params: SsaPrimitiveParams) -
             return _infer_moe_routing(primary, params)
         case RecurrentParams():
             return _infer_recurrent(primary, params)
+        case RotaryParams():
+            return _infer_rotary(inputs, params)

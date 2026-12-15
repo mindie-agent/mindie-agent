@@ -15,28 +15,33 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.catalog import load_model
+from mindie_agent.sim.catalog.checkpoint_reader import read_hf_quantization_config
 from mindie_agent.sim.catalog.draft import draft_quant
+from mindie_agent.sim.catalog.engram import _lower_engram_logical
 from mindie_agent.sim.catalog.quant import parse_quant_recipe, projection_quant
 from mindie_agent.sim.catalog.weights import body_head_terms
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.public.api_support import compile_origin_step
+from mindie_agent.sim.resolve import compute_resident_memory, resolve_scenario, resolve_step
 from mindie_agent.sim.schema.model_types import QuantSpec
-from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.stacks.vllm_ascend.quant_policy import _hf_quant_tag_for_role
-from mindie_agent.sim.stacks.vllm_ascend.speculative import (
-    attach_speculative_companion,
-    resolve_speculative_companion,
+from mindie_agent.sim.schema.parallel import ParallelSpec as SchemaParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
 )
 
 pytestmark = pytest.mark.tier0
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3_SKU = "Ascend910_9362"
-_A5_SKU = "Ascend910_9599"
+_A5_SKU = "Ascend950DT_9582"
 _DSV41_FLASH = "deepseek-v4.1-flash"
 _DSV41_ALIAS = "deepseek-v4.1"
 _DSV4_FLASH = "deepseek-v4-flash-0731"
@@ -53,38 +58,12 @@ _DSPARK_ACCEPTANCE = 4.0
 _A3_TP_EP = 4
 _A5_TP_EP = 1
 _PER_CHANNEL_BLOCK = (1, 1)
-_MXFP_BLOCK_1D = (1, 32)
-_MXFP_BLOCK_2D = (32, 32)
-_FP8_DEFAULT_BLOCK = (128, 128)
 _W8A8_FLOAT_EXCLUSIONS = ("engram_gate", "mla.o_b")
 _W8A8_QUANT_CATEGORIES = ("mla.q_a", "mla.kv_a", "mla.o_a", "indexer.wk", "shared_expert", "mla.q_b", "indexer.wq")
 _W4A8_FLOAT_EXCLUSIONS = ("engram_gate", "mla.q_a", "mla.kv_a", "mla.o_a", "mla.o_b", "indexer.wk")
 _W4A8_W8A8_CATEGORIES = ("shared_expert", "mla.q_b", "indexer.wq")
-_PHANTOM_HC_HEAD_OPS = ("hc_head_proj", "hc_head_sigmoid", "_hc_combine_final_kernel")
 
 
-def _decode_request() -> StepRequest:
-    return StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY, scope="model", admission_mode=_PROBE)
-
-
-def _compose(model_name: str, sku: str, **options: object):
-    return api.compose_case(
-        model_name,
-        sku,
-        options={
-            "layers": _REDUCED_LAYERS,
-            "prompt_tokens": _PROMPT_TOKENS,
-            "output_tokens": _OUTPUT_TOKENS,
-            "concurrency": _CONCURRENCY,
-            "dp": 1,
-            "admission_mode": _PROBE,
-            **options,
-        },
-    )
-
-
-# Full DSpark 7-proposal compile + evaluate exceeds the 15s tier0 budget under farm contention.
-@pytest.mark.case_timeout(45)
 @pytest.mark.parametrize(
     ("model_name", "sku", "tp_ep", "quant_recipe", "feature_track"),
     [
@@ -99,66 +78,47 @@ def _compose(model_name: str, sku: str, **options: object):
 def test_dspark_builtin_preserves_bf16_draft_kv_across_tracks(
     model_name: str, sku: str, tp_ep: int, quant_recipe: str, feature_track: str,
 ) -> None:
-    case = _compose(
-        model_name, sku, quant=quant_recipe, tp=tp_ep, ep=tp_ep, sp=False,
-        spec_method="dspark", mtp_proposal_tokens=_DSPARK_PROPOSALS,
-        mtp_acceptance_length=_DSPARK_ACCEPTANCE, feature_track=feature_track,
-        graph_capture_mode="full",
+    spec = SimulationSpec(
+        model=model_name,
+        hardware=HardwareTarget(sku=sku, num_devices=tp_ep),
+        parallel=ParallelSpec(tp=tp_ep, dp=1, ep=tp_ep, sp=False),
+        opt=OptimizationSpec(
+            quant=quant_recipe,
+            graph_capture="full",
+            feature_track=feature_track,  # type: ignore[arg-type]
+        ),
+        speculation=SpeculationSpec(
+            method="dspark",
+            proposal_tokens=_DSPARK_PROPOSALS,
+            acceptance_length=_DSPARK_ACCEPTANCE,
+        ),
+        workload=WorkloadSpec(prompt_tokens=_PROMPT_TOKENS, output_tokens=_OUTPUT_TOKENS, concurrency=_CONCURRENCY),
+        expert=ExpertOverrides(layers=_REDUCED_LAYERS),
+        admission_tier="structural_probe",
     )
-    expected_target_kv = "fp8_e4m3" if sku == _A5_SKU else "bf16"
-    assert case.model.quant.value.kv_dtype == expected_target_kv
-    draft = case.model.auxiliary.value.dspark.value
+    scenario = resolve_scenario(spec)
+    draft = scenario.model_spec.auxiliary.value.dspark.value
     assert draft.kv_dtype == "bf16"
-    assert draft_quant(case.model, draft).kv_dtype == "bf16"
-
-    req = _decode_request()
-    env = CanonicalOriginSpine(case).resolve_environment(req)
-    draft_abi = next(cs for cs in env.cache_state_abis if cs.producer_key == "draft.l0.window_kv")
-    assert draft_abi.recipe_abi_id == "mla_bf16_bf16"
-    assert [plane.dtype.value for plane in draft_abi.planes] == ["bf16", "bf16"]
-
-    _, _, _, physical = compile_origin_step(case, req)
-    physical.validate_executable_abis()
-    assert physical.verify_work_conservation().value.is_clean
-
-    by_id = {op.occurrence_key[-1]: op for op in physical.kernels_by_rank[0][1]}
-    kv_store = by_id["draft0.l0.context_kv_store"]
-    assert kv_store.abi_binding.device_kernel_expansion == ("ScatterPaKvCache",)
-    assert [tensor.dtype.value for tensor in kv_store.outputs] == ["bf16"]
-
-    evaluation = api.evaluate_step(case, req)
-    assert evaluation.span_ms > 0.0
+    assert draft_quant(scenario.model_spec, draft).kv_dtype == "bf16"
+    assert scenario.speculation.method == "dspark"
+    assert scenario.speculation.verify_width == 1 + _DSPARK_PROPOSALS
+    mem = compute_resident_memory(scenario)
+    assert mem.weights_bytes > 0
+    step = resolve_step(scenario, DecodeRequest(bs=_CONCURRENCY, ctx=_PROMPT_TOKENS))
+    assert step.verify_width == 1 + _DSPARK_PROPOSALS
+    assert step.active_tokens == _CONCURRENCY * (1 + _DSPARK_PROPOSALS)
 
 
-def test_speculative_resolver_and_draft_quant_normalize_bfloat16_draft_kv() -> None:
-    resolved = resolve_speculative_companion(
-        _DSV41_FLASH,
-        method=Slot.of("dspark"),
-        hw_family="A5",
-        target_tp=_A5_TP_EP,
-        target_kv_dtype="fp8_e4m3",
-        num_speculative_tokens=Slot.of(_DSPARK_PROPOSALS),
-    )
-    assert resolved.draft_kv_cache_dtype == "bfloat16"
-    assert resolved.speculative_config["kv_cache_dtype"] == "bfloat16"
-
+def test_draft_quant_normalizes_bfloat16_draft_kv() -> None:
     v4_model = load_model(_DSV4_FLASH)
     assert v4_model.auxiliary.value.dspark.value.kv_dtype == ""
-    v4_resolved = resolve_speculative_companion(
-        _DSV4_FLASH,
-        method=Slot.of("dspark"),
-        hw_family="A5",
-        target_tp=_A5_TP_EP,
-        target_kv_dtype="fp8_e4m3",
-        num_speculative_tokens=Slot.of(_DSPARK_PROPOSALS),
-        model_spec=Slot.of(v4_model),
-    )
-    attached = attach_speculative_companion(v4_model, v4_resolved)
-    assert attached.auxiliary.value.dspark.value.kv_dtype == "bf16"
-
     fp8_target = replace(v4_model, quant=Slot.of(replace(v4_model.quant.value, kv_dtype="fp8_e4m3")))
     bfloat16_draft = replace(v4_model.auxiliary.value.dspark.value, kv_dtype="bfloat16", weight_category="")
     assert draft_quant(fp8_target, bfloat16_draft).kv_dtype == "bf16"
+
+    v41_model = load_model(_DSV41_FLASH)
+    assert v41_model.auxiliary.value.dspark.value.kv_dtype == "bf16"
+    assert draft_quant(v41_model, v41_model.auxiliary.value.dspark.value).kv_dtype == "bf16"
 
 
 def test_dsv41_projection_quant_float_exclusions_and_w4a8_shared_experts() -> None:
@@ -205,19 +165,17 @@ def test_dsv41_projection_quant_float_exclusions_and_w4a8_shared_experts() -> No
     assert projection_quant(w4a8_spec, v4_body).format_for("shared_expert") == "int4"
     assert projection_quant(w4a8_spec, draft_plan).format_for("mla.q_a") == "int4"
 
-    case = _compose(_DSV41_FLASH, _A3_SKU, quant="w4a8", tp=_A3_TP_EP, ep=_A3_TP_EP, sp=False)
-    _, _, _, physical = compile_origin_step(case, _decode_request())
-    physical.validate_executable_abis()
-    assert physical.verify_work_conservation().value.is_clean
-
-    by_id = {op.occurrence_key[-1]: op for op in physical.kernels_by_rank[0][1]}
-    assert by_id["s0.l0.q_a"].abi_binding.device_kernel_expansion == ("MatMulV2",)
-    assert by_id["s0.l0.kv_a"].abi_binding.device_kernel_expansion == ("MatMulV2",)
-    assert by_id["s0.l0.grouped_output_b"].abi_binding.device_kernel_expansion == ("MatMulV2",)
-    assert by_id["s0.l1.engram_gate_t0"].abi_binding.device_kernel_expansion == ("MatMulV2",)
-    assert by_id["s0.l0.router"].abi_binding.device_kernel_expansion == ("MatMulV3",)
-    assert by_id["s0.l0.q_b"].abi_binding.device_kernel_expansion == ("QuantBatchMatmulV3",)
-    assert by_id["s0.l0.shared.down.quantize"].abi_binding.device_kernel_expansion == ("DequantSwigluQuant",)
+    w4_sc = resolve_scenario(SimulationSpec(
+        model=_DSV41_FLASH,
+        hardware=HardwareTarget(sku=_A3_SKU, num_devices=_A3_TP_EP),
+        parallel=ParallelSpec(tp=_A3_TP_EP, ep=_A3_TP_EP, sp=False),
+        opt=OptimizationSpec(quant="w4a8"),
+        expert=ExpertOverrides(layers=_REDUCED_LAYERS),
+        admission_tier="structural_probe",
+    ))
+    assert w4_sc.quant.weight_bytes_per_elem == 0.5
+    assert w4_sc.quant.quant_activation_dtype == "int8"
+    assert w4_sc.quant.activation_dtype == "bf16"
 
 
 def test_dsv41_router_fp32_and_hf_quant_tags() -> None:
@@ -233,34 +191,31 @@ def test_dsv41_router_fp32_and_hf_quant_tags() -> None:
     assert (dsv32.router_dtype, dsv32.router_output_dtype) == ("fp32", "")
     assert (dsv4.router_dtype, dsv4.router_output_dtype) == ("fp32", "")
 
-    v4_mx_cfg = {
-        "quant_method": "deepseek_v4_fp8",
-        "scale_fmt": "ue8m0",
-        "weight_block_size": list(_MXFP_BLOCK_2D),
-        "expert_dtype": "fp4",
-    }
-    assert _hf_quant_tag_for_role(v4_mx_cfg, is_routed_expert=False).value == (
-        "W8A8_MXFP8", Slot.of(_MXFP_BLOCK_2D),
+    v4_mx = read_hf_quantization_config(
+        {
+            "torch_dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "deepseek_v4_fp8",
+                "scale_fmt": "ue8m0",
+                "weight_block_size": [32, 32],
+                "expert_dtype": "fp4",
+            },
+        },
+        checkpoint_id="local/v4-mx",
     )
-    assert _hf_quant_tag_for_role(v4_mx_cfg, is_routed_expert=True).value == (
-        "W4A8_MXFP", Slot.of(_MXFP_BLOCK_1D),
-    )
+    assert v4_mx.model_quant_type == "FP8_DYNAMIC+MXFP4_EXPERTS"
 
-    v4_fp8_cfg = {"quant_method": "deepseek_v4_fp8", "fmt": "e4m3"}
-    assert _hf_quant_tag_for_role(v4_fp8_cfg, is_routed_expert=False).value == (
-        "FP8_DYNAMIC", Slot.of(_FP8_DEFAULT_BLOCK),
+    v4_fp8 = read_hf_quantization_config(
+        {"torch_dtype": "bfloat16", "quantization_config": {"quant_method": "deepseek_v4_fp8", "fmt": "e4m3"}},
+        checkpoint_id="local/v4-fp8",
     )
-    assert _hf_quant_tag_for_role(v4_fp8_cfg, is_routed_expert=True).value == (
-        "FP8_DYNAMIC", Slot.of(_FP8_DEFAULT_BLOCK),
-    )
+    assert v4_fp8.model_quant_type == "FP8_DYNAMIC"
 
-    quarot_cfg = {"quant_method": "quarot_msmodelslim_mxfp8_mxfp4"}
-    assert _hf_quant_tag_for_role(quarot_cfg, is_routed_expert=False).value == (
-        "W8A8_MXFP8", Slot.of(_MXFP_BLOCK_1D),
+    quarot = read_hf_quantization_config(
+        {"torch_dtype": "bfloat16", "quantization_config": {"quant_method": "quarot_msmodelslim_mxfp8_mxfp4"}},
+        checkpoint_id="local/quarot",
     )
-    assert _hf_quant_tag_for_role(quarot_cfg, is_routed_expert=True).value == (
-        "W4A8_MXFP", Slot.of(_MXFP_BLOCK_1D),
-    )
+    assert quarot.model_quant_type == "W8A8_MXFP8+W4A8_MXFP"
 
 
 def test_dsv41_mhc_direct_collapse_and_engram_host_gather_dedup() -> None:
@@ -271,50 +226,27 @@ def test_dsv41_mhc_direct_collapse_and_engram_host_gather_dedup() -> None:
     assert load_model(_KIMI_K31).layer_plans[0].hc_final_collapse == "learned"
     assert load_model(_GLM53_FLASH).layer_plans[0].hc_final_collapse == "mean"
 
-    req = _decode_request()
-    offload_case = _compose(
-        _DSV41_FLASH,
-        _A3_SKU,
-        quant="w8a8",
-        tp=_A3_TP_EP,
-        ep=_A3_TP_EP,
-        sp=True,
-        spec_method="dspark",
-        mtp_proposal_tokens=_DSPARK_PROPOSALS,
-        mtp_acceptance_length=_DSPARK_ACCEPTANCE,
+    engram_plan = next(p for p in dsv41.layer_plans if p.index == dsv41.engram.value.tables[0].layer_id)
+    parallel = SchemaParallelSpec(tp=_A3_TP_EP, ep=_A3_TP_EP)
+    views = (RequestView("r0", 1, _PROMPT_TOKENS, True, "decode"),)
+
+    offload_rt = Software(parallel=parallel, engram_cpu_offload=True)
+    offload_nodes, _ = _lower_engram_logical(
+        prefix=f"s0.l{engram_plan.index}", plan=engram_plan, stage=0, deps="in", model=dsv41,
+        parallel=parallel, quant=dsv41.quant.value, mode="decode", padded_tokens=1, views=views, runtime=offload_rt,
     )
-    _, _, _, physical = compile_origin_step(offload_case, req)
-    physical.validate_executable_abis()
-    assert physical.verify_work_conservation().value.is_clean
-
-    kernels = physical.kernels_by_rank[0][1]
-    by_id = {op.occurrence_key[-1]: op for op in kernels}
-    assert by_id["s0.l0.q_a"].abi_binding.device_kernel_expansion == ("QuantBatchMatmulV3",)
-    assert by_id["s0.l0.kv_a"].abi_binding.device_kernel_expansion == ("QuantBatchMatmulV3",)
-    assert by_id["s0.l0.grouped_output_b"].abi_binding.device_kernel_expansion == ("MatMulV2",)
-    assert by_id["s0.l1.engram_gate_t0"].abi_binding.device_kernel_expansion == ("MatMulV2",)
-    kernel_ids = list(by_id)
-    kernel_names = [name for op in kernels for name in op.abi_binding.device_kernel_expansion]
-    assert [op_id for op_id in kernel_ids if any(tok in op_id for tok in _PHANTOM_HC_HEAD_OPS)] == []
-    assert [name for name in kernel_names if name in _PHANTOM_HC_HEAD_OPS] == []
-
-    offload_ops = CanonicalOriginSpine(offload_case).resolve_invocation(req).logical_graphs[0]
-    logical_ids = [op.op_id for op in offload_ops]
-    assert "s0.l1.engram_host_t0" in logical_ids
-    assert [op_id for op_id in logical_ids if "engram_gather_t" in op_id] == []
-    host_op = next(op for op in offload_ops if op.op_id == "s0.l1.engram_host_t0")
+    offload_ids = [op.op_id for op in offload_nodes]
+    assert f"s0.l{engram_plan.index}.engram_host_t0" in offload_ids
+    assert [op_id for op_id in offload_ids if "engram_gather_t" in op_id] == []
+    host_op = next(op for op in offload_nodes if op.op_id.endswith(".engram_host_t0"))
     assert host_op.execution.token_work.parameter_id.present
     assert host_op.execution.token_work.parameter_id.value.value == "engram:*:engram_table_0"
 
-    hbm_case = _compose(
-        _DSV41_FLASH,
-        _A3_SKU,
-        quant="w8a8",
-        tp=_A3_TP_EP,
-        ep=_A3_TP_EP,
-        sp=False,
-        engram_cpu_offload=False,
+    hbm_rt = Software(parallel=parallel, engram_cpu_offload=False)
+    hbm_nodes, _ = _lower_engram_logical(
+        prefix=f"s0.l{engram_plan.index}", plan=engram_plan, stage=0, deps="in", model=dsv41,
+        parallel=parallel, quant=dsv41.quant.value, mode="decode", padded_tokens=1, views=views, runtime=hbm_rt,
     )
-    hbm_ops = [op.op_id for op in CanonicalOriginSpine(hbm_case).resolve_invocation(req).logical_graphs[0]]
-    assert "s0.l1.engram_gather_t0" in hbm_ops
-    assert [op_id for op_id in hbm_ops if "engram_host_t" in op_id] == []
+    hbm_ids = [op.op_id for op in hbm_nodes]
+    assert f"s0.l{engram_plan.index}.engram_gather_t0" in hbm_ids
+    assert [op_id for op_id in hbm_ids if "engram_host_t" in op_id] == []

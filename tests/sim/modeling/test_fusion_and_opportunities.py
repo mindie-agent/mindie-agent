@@ -30,9 +30,11 @@ from mindie_agent.sim.modeling import (
     capture_execution,
 )
 from mindie_agent.sim.modeling.opportunity_engine import search_optimizations
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compile_modeling_step,
+    make_step_workload,
+)
 
 
 @lru_cache(maxsize=8)
@@ -40,15 +42,18 @@ def _compile(
     capture: str = "none", *, context: int = 16, tp: int = 1, hardware: str = "A5", tokens: int = 1,
 ) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
     probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case("qwen3-32b", hardware, options={
-        "admission_mode": probe, "layers": 1, "tp": tp, "quant": "bf16", "runtime_stack": "vllm_ascend",
-        "graph_capture_mode": capture,
-    })
-    request = StepRequest(
-        "decode" if tokens == 1 else "prefill", admission_mode=probe, tokens=tokens, context=context, scope="model",
+    spec = build_modeling_spec(
+        "qwen3-32b",
+        hardware,
+        layers=1,
+        tp=tp,
+        quant="bf16",
+        capture=capture,
+        admission_mode=probe,
     )
-    _, _, graph, plan = compile_origin_step(case, request)
-    return graph, plan
+    request = make_step_workload("decode" if tokens == 1 else "prefill", batch=1, tokens=tokens, context=context)
+    compiled = compile_modeling_step(spec, request)
+    return compiled.logical_graph, compiled.physical_plan
 
 
 def _run(plan: PhysicalKernelPlan) -> ModelingExecution:
@@ -207,6 +212,8 @@ def test_deterministic_ssa_reuse_requires_end_to_end_saving() -> None:
         if op.spec.kind != "vector_norm" or not op.spec.vector_terms.present:
             return op
         semantics = op.spec.vector_terms.value
+        if len(semantics.terms) != 2 or semantics.terms[1].operation != "where":
+            return op
         predicate, select = semantics.terms
         shape = select.iteration_shape
         fp32, bf16 = DTypeCode.FP32, DTypeCode.BF16

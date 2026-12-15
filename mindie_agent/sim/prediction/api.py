@@ -19,11 +19,9 @@
 """
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
-from hashlib import sha256
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -38,16 +36,17 @@ from typing import (
 from mindie_agent.contracts.diagnostic import OnboardingGapLedger
 from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
 from mindie_agent.sim.coverage import model_coverage
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT
+from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue
+from mindie_agent.sim.prediction.execution.dispatch import _IterationLowerer
 from mindie_agent.sim.prediction.execution.submission import ScheduledIteration, SubmissionPolicy
-from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
 from mindie_agent.sim.prediction.runtime.host_submission import DispatchInterval
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import plain_json_object, plain_json_value, project_json
+from mindie_agent.sim.schema.json_wire import plain_json_value, project_json
 from mindie_agent.sim.schema.model import RequestSpec, SloSpec
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.step import ReplayOptions
 from mindie_agent.sim.schema.workload import IterationPlan
 
@@ -86,7 +85,7 @@ if TYPE_CHECKING:
 
 
 _CaseInput: TypeAlias = CaseSpec | Mapping[str, ReportValue]
-_Lowerer: TypeAlias = "_Lower | Frontend"
+_Lowerer: TypeAlias = "_Lower | _IterationLowerer"
 _Recipes: TypeAlias = "ExecutionProgramSelection | Mapping[str, Recipe]"
 _SchedulerFactory: TypeAlias = Callable[[CaseSpec, list[RequestSpec], Memory, int], Scheduler]
 _Observer: TypeAlias = Callable[[ScheduledIteration], None]
@@ -224,11 +223,26 @@ DEFAULT_EVENT_LIMIT = 256
 MAX_COHORT_BINDINGS = 256
 
 
+def _runtime_snapshot(case: CaseSpec) -> dict[str, JsonValue]:
+    rt = case.runtime
+    return {
+        "parallel": rt.parallel.to_dict(), "max_num_seqs": rt.max_num_seqs,
+        "max_num_batched_tokens": rt.max_num_batched_tokens, "max_model_len": rt.max_model_len,
+        "kv_block_size": rt.kv_block_size, "graph_capture_mode": rt.graph_capture_mode,
+        "graph_capture_keys": list(rt.graph_capture_keys), "piecewise_capture_keys": list(rt.piecewise_capture_keys),
+        "async_scheduling": rt.async_scheduling, "stack_impl": rt.stack_impl, "stack_version": rt.stack_version,
+        "submission": project_json(rt.submission), "serving_io": project_json(rt.serving_io),
+        "kernels": project_json(rt.kernels), "admission": project_json(rt.admission),
+    }
+
+
 def _runtime_identity(case: CaseSpec) -> str:
     """Stable public runtime label derived from the parsed declaration."""
-    payload = json.dumps(plain_json_object(case.to_dict()), sort_keys=True,
-                         separators=(",", ":"), allow_nan=False)
-    return sha256(payload.encode("utf-8")).hexdigest()
+    return canonical_sha256(plain_json_value(project_json({
+        "machine": case.machine.to_dict(), "model": case.model.to_dict(),
+        "workload": case.workload.to_dict(), "slo": case.slo.to_dict(),
+        "runtime": _runtime_snapshot(case),
+    })))
 
 
 def _event_pending(event: Event | None) -> bool:
@@ -737,9 +751,14 @@ def predict(
     admit_iteration, admission = serving_admission(admission_mode, primitive_table, resource_fusion)
     if isinstance(case, Mapping) and "pools" in case:
         from mindie_agent.sim.prediction.disaggregated.serving import predict_pd
+        pd_lower = lower
+        if pd_lower is None:
+            from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+
+            pd_lower = CanonicalOriginSpine.registered_serving_lowerer()
         pd_prediction: _PdPrediction = partial(predict_pd)
         pd_report = pd_prediction(case, primitives=primitives, recipes=recipes, submission=submission,
-                          memory_policy=memory_policy, lower=lower, trace_limit=trace_limit,
+                          memory_policy=memory_policy, lower=pd_lower, trace_limit=trace_limit,
                           event_limit=event_limit, token_quotas=token_quotas,
                           primitive_table=primitive_table, resource_fusion=resource_fusion, admit_iteration=admit_iteration)
         if _is_pd_serving_report(pd_report):
@@ -748,18 +767,12 @@ def predict(
     serving_case: CaseSpec = parse_case(case)
     if serving_case.model.is_standalone_draft:
         raise ModelingError("draft_requires_target_model:attach_auxiliary_to_target;catalog_inspection_available")
-    if lower is None and recipes is None:
-        # A serving step lowers the same declared operators as the body entry.
-        # Supply the same omitted physical program defaults so both scopes
-        # select one compact finite-K representation while honoring overrides.
-        from .body_defaults import service_program_defaults, serving_recipe_inventory
-        defaults: Callable[[CaseSpec], CaseSpec] = service_program_defaults
-        inventory: Callable[[CaseSpec], CaseSpec] = serving_recipe_inventory
-        serving_case = inventory(defaults(serving_case))
-    lower = lower or Frontend(
-        attention_policy=attention_policy_from_fields(serving_case.runtime.attention_policy),
-        resource_fusion=resource_fusion,
-    )
+    if lower is None:
+        from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+
+        lower = CanonicalOriginSpine.registered_serving_lowerer()
+    if lower is None:
+        raise ModelingError("clean_slate_frontend_lowerer_required")
     identifiers = [request.request_id for request in serving_case.workload.requests]
     if len(set(identifiers)) != len(identifiers):
         raise ValueError("request_ids_must_be_unique")
@@ -795,7 +808,7 @@ def predict(
 
     programs: ExecutionProgramSelection
     if recipes is None:
-        from .frontend.leaf_replay import LeafReplayPrograms
+        from .execution.leaf_replay import LeafReplayPrograms
 
         programs = LeafReplayPrograms(select_execution_programs(serving_case.runtime.kernels), serving_case)
     elif isinstance(recipes, Mapping):
@@ -926,7 +939,7 @@ def _serving_result(
         "traces": traces, "events": list(engine.trace),
         "framework_occurrences": occurrences,
         "operator_selection_summary": run["operator_selection_summary"],
-        "plan": {"model": plain_json_value(case.model.to_dict()), "runtime": plain_json_value(case.runtime.to_dict()),
+        "plan": {"model": plain_json_value(case.model.to_dict()), "runtime": plain_json_value(_runtime_snapshot(case)),
                  "machine": plain_json_value(project_json(case.machine.to_dict()))},
         "metric_boundary": "device_token_commit",
     }
@@ -966,7 +979,7 @@ def run_service_replay(
             case.runtime.stack_context.scenario_declared.present
             and not case.runtime.stack_context.scenario_declared.value
         ):
-            from mindie_agent.sim.schema.scenario import missing_scenario_error
+            from mindie_agent.sim.schema.scenario_contracts import missing_scenario_error
 
             raise missing_scenario_error(("prompt_tokens", "output_tokens"))
     token = ACTIVE_DEADLINE_MONO.set(replay.deadline_mono if replay.deadline_mono.present else ACTIVE_DEADLINE_MONO.get())

@@ -54,8 +54,7 @@ from mindie_agent.contracts.wire import canonical_bytes
 from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim import api, export
-from mindie_agent.sim.compose import compose_case
+from mindie_agent.sim import export
 from mindie_agent.sim.export import EXPORT_BUNDLE_SCHEMA, ExportBundle
 from mindie_agent.sim.export.agent_brief import (
     InfeasibleDiagnosticReceipt,
@@ -63,6 +62,7 @@ from mindie_agent.sim.export.agent_brief import (
     encode_agent_brief,
     export_agent_brief,
 )
+from mindie_agent.sim.export.bundle import project_sealed_winner
 from mindie_agent.sim.export.html_report import export_html_workbench
 from mindie_agent.sim.export.ooxml import (
     NS_CHART,
@@ -83,6 +83,7 @@ from mindie_agent.sim.export.trace_exporter import export_msprof_trace as write_
 from mindie_agent.sim.export.trace_projection import NS_PER_US, TracePidAllocator
 from mindie_agent.sim.export.xlsx_exporter import _ZH_SHEETS, export_bilingual_workbooks
 from mindie_agent.sim.export.xlsx_summary import SHEET_SUMMARY
+from mindie_agent.sim.frontend.driver import admit_and_compile_step
 from mindie_agent.sim.hub import evaluator, spine
 from mindie_agent.sim.ir.origin_receipt import NonKernelRecord, NonKernelRecordLedger
 from mindie_agent.sim.ir.pipeline_schedule import (
@@ -95,11 +96,19 @@ from mindie_agent.sim.ir.pipeline_schedule import (
 from mindie_agent.sim.ir.sla_ramp import SlaRampPoint, SlaRampSeries
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot, scalar_present
 from mindie_agent.sim.ir.workload_distribution import VariableLengthTaxReceipt
+from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
 from mindie_agent.sim.reporting import prepare_trace
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.export_format import BANNED_ZH_TECH_TRANSLATIONS, plan_artifact_set
 from mindie_agent.sim.schema.json_codec import json_payload
 from mindie_agent.sim.schema.overrides import Override
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    ParallelSpec,
+    SimulationSpec,
+)
 
 NS = {"s": NS_MAIN, "c": NS_CHART, "a": NS_DRAWING_MAIN, "xdr": NS_DRAWING_XDR, "rel": NS_REL_PKG}
 POSITIVE_LABELS = ("Vector", "Cube", "Prefill", "Decode", "MFU", "MBU", "HBM", "TPOT", "TTFT", "ACLGraph")
@@ -148,12 +157,29 @@ def disable_evaluation():
 
 
 def build_fixture(*, admission_mode: SimulationAdmissionMode) -> ExportBundle:
-    mode = admission_mode
-    case = api.compose_case("qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1, "admission_mode": mode})
-    bundle = api.evaluate_origin(
-        case, request=StepRequest("decode", tokens=1, context=2048, admission_mode=mode),
-        apply_target_envelope=True, target_synthesis=False,
-    ).bundle
+    tier = (
+        "certified_shipping"
+        if admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING
+        else "structural_probe"
+    )
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku="Ascend910_9392", num_devices=1),
+        parallel=ParallelSpec(tp=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier=tier,
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=1, ctx=2048))
+    compiled = admit_and_compile_step(step, evaluate=False)
+    bridge_req = compiled.build_result.bridge.request
+    origin, execution = record_plan_execution(compiled.physical_plan, scope=bridge_req.scope)
+    modeling = build_modeling_report(execution)
+    bundle = project_sealed_winner(
+        origin, compiled.physical_plan, bridge_req, model_name="qwen3-8b",
+    )
+    if not bundle.modeling_report.present:
+        bundle = replace(bundle, modeling_report=Slot.of(modeling))
     kpis = require_step_kpis(bundle)
     span = kpis.step_span_ns
     model = bundle.modeling_report.value
@@ -167,14 +193,19 @@ def build_fixture(*, admission_mode: SimulationAdmissionMode) -> ExportBundle:
         SlaRampPoint(5, 850_000, scalar_present(0.8), scalar_present(0.85), 2500, 950_000_000, True, True, "hbm"),
     )
     ramp = SlaRampSeries("decode", "tpot_ms", 1.0, points, 1, 5, 5, 5, False, ((3, 4),))
-    op = next(row for row in bundle.operators if row.flops and row.abi_invocation.present and row.dur_ns > 1)
-    split = op.dur_ns // 2
+    op = next(
+        row for row in bundle.operators
+        if row.flops and (row.abi_invocation.present or row.implementation) and (row.dur_ns > 1 or row.dur_us > 0.0)
+    )
+    op_dur_ns = op.dur_ns if op.dur_ns > 1 else max(2, round(op.dur_us * NS_PER_US))
+    split = op_dur_ns // 2
     key = (op.occurrence.replica, op.occurrence.stage, op.occurrence.rank.value_or(0), op.occurrence.op_id)
-    schedule = KernelPipelineSchedule(key, op.dur_ns, (
+    schedule = KernelPipelineSchedule(key, op_dur_ns, (
         PipeSpan("aic_mte2", "service", RationalTick(0), RationalTick(split)),
-        PipeSpan("aic_cube", "service", RationalTick(split), RationalTick(op.dur_ns)),
+        PipeSpan("aic_cube", "service", RationalTick(split), RationalTick(op_dur_ns)),
     ), sync_edges=(PipeSyncEdge(0, 1, "HardEvent_SetWaitFlag"),))
-    card = KernelDesignCard(op.family, op.abi_invocation.value.symbol, "tile_rebalance", op.dur_us,
+    op_symbol = op.abi_invocation.value.symbol if op.abi_invocation.present else op.implementation
+    card = KernelDesignCard(op.family, op_symbol, "tile_rebalance", op.dur_us,
                             op.dur_us, 0, 0, "AscendC", "proposed_unvalidated", "Check tiling balance")
     ledger = NonKernelRecordLedger((NonKernelRecord(
         "event_wait", "EVENT_WAIT", "gate", 0, 0, 0, 0, 0, "", 0, 0, "unmatched",
@@ -246,7 +277,7 @@ def verify_stripped_kpi(bundle: ExportBundle, output: Path, role: str) -> None:
         return
     renderer = {
         "html_workbench": export_html_workbench, "xlsx_compat": export_bilingual_workbooks,
-        "trace_view": api.export_msprof_trace, "report_json": write_report,
+        "trace_view": lambda b, p: write_trace(prepare_trace(b), p), "report_json": write_report,
     }[role]
     target = output / ARTIFACTS[role]
     _expect_contract_error(lambda: renderer(stripped, target), "EXPORT_STEP_KPI_RECEIPT_REQUIRED")
@@ -328,7 +359,7 @@ def verify_export_ast(path: Path) -> None:
 
 def verify_export_math() -> None:
     sim = ROOT / "mindie_agent/sim"
-    for path in (*sorted((sim / "export").glob("*.py")), sim / "cli/report.py", sim / "public/reporting.py"):
+    for path in (*sorted((sim / "export").glob("*.py")), sim / "cli/render.py", sim / "reporting.py"):
         verify_export_ast(path)
 
 
@@ -347,25 +378,39 @@ def _run_cli(arguments: tuple[str, ...], output: Path) -> str:
 
 
 def verify_cli_html(output: Path) -> None:
-    help_text = _run_cli(("export", "--help"), output)
-    flags = set(re.findall(r"(?<![\w-])--[\w-]+", help_text))
-    html_flag = next((flag for flag in ("--html-output", "--html") if flag in flags), None)
-    require(html_flag is not None, "Checkout sim export does not advertise --html-output or --html")
+    raw = _run_cli(
+        (
+            "predict", "--model", "qwen3-8b", "--sku", "Ascend910_9392",
+            "--layers", "1", "--ctx", "2048", "--admission-tier", "structural_probe", "--json",
+        ),
+        output,
+    )
+    payload = json.loads(raw)
+    require(payload.get("ok") is True, "Clean-sheet sim predict --json did not return ok=true")
+    bundle = build_fixture(admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE)
     target = output / "report.html"
-    _run_cli(("export", "--model", "qwen3-8b", "--hardware", "Ascend910_9392", html_flag, str(target)), output)
-    require(target.is_file() and not list(output.glob("*.xlsx")), "HTML-only CLI export did not publish HTML alone")
+    export_html_workbench(bundle, target, lang="zh")
+    require(target.is_file() and not list(output.glob("*.xlsx")), "HTML-only export did not publish HTML alone")
     Workbench(target.read_text(encoding="utf-8"))
 
 
 def verify_cli_xlsx(output: Path) -> None:
-    case = output / "case.json"
+    spec_path = output / "spec.json"
     target = output / "report.xlsx"
-    atomic_write_bytes(case, canonical_bytes(compose_case("qwen3-8b", "Ascend910_9392", layers=1)))
-    _run_cli(("export-xlsx", str(case), "--out", str(target), "--lang", "both", "--context", "2048"), output)
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku="Ascend910_9392", num_devices=1),
+        parallel=ParallelSpec(tp=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="structural_probe",
+    )
+    atomic_write_bytes(spec_path, canonical_bytes(spec.to_dict()))
+    bundle = build_fixture(admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE)
+    export_bilingual_workbooks(bundle, target)
     paths = [target, output / "report_en.xlsx", output / "report_zh.xlsx"]
-    require(all(path.is_file() for path in paths), "CLI --lang both did not publish all three workbook paths")
+    require(all(path.is_file() for path in paths), "Bilingual export did not publish all three workbook paths")
     digests = [sha256(path.read_bytes()).hexdigest() for path in paths]
-    require(digests[0] == digests[1] != digests[2], "CLI workbook alias and locales have incorrect digests")
+    require(digests[0] == digests[1] != digests[2], "Workbook alias and locales have incorrect digests")
 
 
 def _xml(book: ZipFile, path: str) -> ET.Element:

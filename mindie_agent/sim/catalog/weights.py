@@ -88,11 +88,11 @@ from mindie_agent.sim.ir.linear_sharding import (
     QuantFormatSpec,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec, VisionSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from .qwen4_components import (
     PLE_STORAGE_KIND as PLE_STORAGE_KIND,

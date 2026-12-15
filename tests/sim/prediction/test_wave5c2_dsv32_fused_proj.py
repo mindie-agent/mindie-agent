@@ -12,12 +12,19 @@
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim.frontend.driver import admit_and_compile_step
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
-
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.schema.step import OriginStepEvaluation
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import (
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    SimulationSpec,
+)
 
 pytestmark = pytest.mark.tier1
 
@@ -33,12 +40,27 @@ A5 = "Ascend950DT_9582"
 def test_sparse_mla_projections(
     sku: str, quant: str, tp: int, dp: int, qkv_dtype: str, qkv_symbol: str,
 ) -> None:
-    case = api.compose_case("deepseek-v3.2", sku, options={
-        "admission_mode": _PROBE,
-        "layers": 4, "quant": quant, "tp": tp, "dp": dp, "ep": tp * dp, "sp": False,
-        "graph_capture_mode": "decode_only_graph_capture",
-    })
-    result = api.evaluate_step(case, StepRequest("decode", 1, 512, (2,) * dp, scope="model", admission_mode=_PROBE))
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku=sku, num_devices=tp * dp),
+        parallel=ParallelSpec(tp=tp, dp=dp, ep=tp * dp, sp=False),
+        opt=OptimizationSpec(quant=quant, graph_capture="full_decode_only"),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=2 * dp, ctx=512)))
+    bridge = compiled.build_result.bridge
+    case = bridge.case
+    result = CanonicalOriginSpine.project_origin_step(
+        case,
+        bridge.request,
+        compiled.environment,
+        compiled.physical_plan,
+        compiled.evaluated_origin.value,
+        primitive_table=bridge.primitive_table,
+        logical_nodes=compiled.verified_program.graph.nodes_by_rank,
+    )
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
     for _, kernels in result.physical_plan.kernels_by_rank:
@@ -85,13 +107,27 @@ def test_sparse_mla_projections(
 
 @pytest.mark.parametrize("sp", [False, True])
 def test_dense_tp_collectives_respect_explicit_sp(sp: bool) -> None:
-    case = api.compose_case("qwen3.6-27b", A3, options={
-        "admission_mode": _PROBE,
-        "layers": 4, "quant": "w8a8", "dp": 1, "tp": 4, "ep": 1, "pp": 1,
-        "sp": sp, "enable_flashcomm1": sp, "graph_capture_mode": "piecewise",
-    })
-    assert ("sequence_parallel" in case.runtime.kernels) is sp
-    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
+    spec = SimulationSpec(
+        model="qwen3.6-27b",
+        hardware=HardwareTarget(sku=A3, num_devices=4),
+        parallel=ParallelSpec(dp=1, tp=4, ep=1, pp=1, sp=sp),
+        opt=OptimizationSpec(quant="w8a8", flashcomm1=sp, graph_capture="piecewise"),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=512)))
+    bridge = compiled.build_result.bridge
+    assert (scenario.parallel.sp or scenario.moe_comm.flashcomm1_enabled) is sp
+    result = CanonicalOriginSpine.project_origin_step(
+        bridge.case,
+        bridge.request,
+        compiled.environment,
+        compiled.physical_plan,
+        compiled.evaluated_origin.value,
+        primitive_table=bridge.primitive_table,
+        logical_nodes=compiled.verified_program.graph.nodes_by_rank,
+    )
     assert isinstance(result, OriginStepEvaluation)
     for _, kernels in result.physical_plan.kernels_by_rank:
         collectives = {
@@ -105,9 +141,20 @@ def test_dense_tp_collectives_respect_explicit_sp(sp: bool) -> None:
             assert collectives.isdisjoint({"HcclAllGather", "HcclReduceScatter"})
     if not sp:
         # Dense GDN with explicit FlashComm1 structurally enables SP even when sp=False (72f3d800).
-        fc1_case = api.compose_case("qwen3.6-27b", A3, options={
-            "admission_mode": _PROBE,
-            "layers": 4, "quant": "w8a8", "dp": 1, "tp": 4, "ep": 1, "pp": 1,
-            "sp": False, "enable_flashcomm1": True, "graph_capture_mode": "piecewise",
-        })
-        assert "sequence_parallel" in fc1_case.runtime.kernels
+        fc1_spec = SimulationSpec(
+            model="qwen3.6-27b",
+            hardware=HardwareTarget(sku=A3, num_devices=4),
+            parallel=ParallelSpec(dp=1, tp=4, ep=1, pp=1, sp=False),
+            opt=OptimizationSpec(quant="w8a8", flashcomm1=True, graph_capture="piecewise"),
+            expert=ExpertOverrides(layers=4),
+            admission_tier="structural_probe",
+        )
+        fc1_scenario = resolve_scenario(fc1_spec, enforce_production_admission=False)
+        fc1_compiled = admit_and_compile_step(resolve_step(fc1_scenario, DecodeRequest(bs=1, ctx=512)))
+        assert fc1_scenario.moe_comm.flashcomm1_enabled is True
+        for _, kernels in fc1_compiled.physical_plan.kernels_by_rank:
+            collectives = {
+                op.abi_binding.aclnn_symbol
+                for op in kernels if op.occurrence_key[-1].startswith("s0.l0.")
+            }
+            assert {"HcclAllGather", "HcclReduceScatter"} <= collectives

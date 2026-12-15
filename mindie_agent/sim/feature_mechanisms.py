@@ -61,17 +61,17 @@ from mindie_agent.sim.schema.parallel import (
     right_padded_sequence_parallel,
     validate_right_padded_sequence_parallel,
 )
-from mindie_agent.sim.schema.stack import (
+from mindie_agent.sim.schema.stack_contracts import (
     MANIFEST_BINDING_STATES,
     ManifestBinding,
     StackValue,
     _eval_capability_predicate,
 )
-from mindie_agent.sim.schema.stack import RuntimeQuantPlan as RuntimeQuantPlan
-from mindie_agent.sim.schema.stack import WorkloadDomain as WorkloadDomain
+from mindie_agent.sim.schema.stack_contracts import RuntimeQuantPlan as RuntimeQuantPlan
+from mindie_agent.sim.schema.stack_contracts import WorkloadDomain as WorkloadDomain
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.stack import ManifestBindingState
+    from mindie_agent.sim.schema.stack_contracts import ManifestBindingState
 
 
 # These Python payloads also carry tuples, read-only mappings and native None.

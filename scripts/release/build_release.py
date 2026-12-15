@@ -80,7 +80,7 @@ _REQUIRED_ENTRY_POINTS = {
         "mindie-askpass": "mindie_agent.remote.auth:askpass_main",
     },
     "mindie_agent.sim.bootstrap": {
-        "builtin": "mindie_agent.sim.stacks.registry:register_stack_hooks",
+        "builtin": "mindie_agent.sim.resolve.runtime_bridge:register_stack_hooks",
     },
 }
 FORBIDDEN_WHEEL_DIRS: frozenset[str] = frozenset({"tests", "docs", "scripts", "corpora", "__pycache__"})

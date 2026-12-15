@@ -28,36 +28,35 @@ from dataclasses import dataclass, replace
 from itertools import islice
 from typing import TYPE_CHECKING, TypeAlias, TypedDict, TypeGuard
 
-from mindie_agent.sim.compose.bindings import (
-    ALLOWED_BINDING_ORIGINS,
-    AUTOMATIC_LOWERINGS_KEY,
-    RECIPE_BINDING_ORIGINS_KEY,
-    binding_note,
-    binding_origin,
-    is_automatic_lowering,
-    operator_selection_summary,
-    record_binding_origin,
-    selected_note,
-    with_automatic_lowering,
-)
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration
 from mindie_agent.sim.ir.op_domain_contracts import NativeSelection
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import JsonObject, project_json
-from mindie_agent.sim.schema.stack import StackValue
+from mindie_agent.sim.schema.runtime_contracts import Software
+from mindie_agent.sim.schema.stack_contracts import StackValue
 from mindie_agent.sim.schema.workload import RequestView
 
-from .frontend.software_bindings import (
+from .binding_provenance import (
+    ALLOWED_BINDING_ORIGINS,
+    AUTOMATIC_LOWERINGS_KEY,
+    RECIPE_BINDING_ORIGINS_KEY,
+    Selection,
     alternatives,
+    binding_note,
+    binding_origin,
+    is_automatic_lowering,
     is_policy,
+    operator_selection_summary,
     plan_record,
+    record_binding_origin,
     require_selection,
     select,
+    selected_note,
+    with_automatic_lowering,
 )
 from .native_binding import (
     NativeField,
@@ -71,7 +70,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 
     from .evaluation import ReportValue
-    from .frontend.software_bindings import Selection
     from .graph import GraphPolicy
 
 CaptureAssignment: TypeAlias = tuple[bool | None, CaptureSegmentKey | None]
@@ -99,7 +97,7 @@ __all__ = (
 
 class _SelectionNotes(TypedDict, total=False):
     selected_native: Sequence[Mapping[str, str]]
-    degraded_fallbacks: Sequence[Mapping[str, str]]
+    analytical_degradations: Sequence[Mapping[str, str]]
 
 
 class SelectionSummary(_SelectionNotes, total=False):
@@ -180,11 +178,11 @@ def combine_summaries(summaries: Iterable[_SelectionValue | SelectionSummary]) -
         arch = arch or str(summary.get("arch_family") or "")
         if (phase := str(summary.get("phase") or "")) and phase not in phases:
             phases.append(phase)
-        for note in summary.get("selected_native", ()):
+        for note in summary.get("selected_native") or ():
             if (key := (note.get("family"), note.get("binding"))) not in seen_sel:
                 seen_sel.add(key)
                 selected.append(dict(note))
-        for note in summary.get("degraded_fallbacks", ()):
+        for note in summary.get("analytical_degradations") or ():
             if (key := (note.get("family"), note.get("reason"))) not in seen_deg:
                 seen_deg.add(key)
                 degraded.append(dict(note))
@@ -192,7 +190,7 @@ def combine_summaries(summaries: Iterable[_SelectionValue | SelectionSummary]) -
         "arch_family": arch,
         "phase": "+".join(phases) if phases else "unknown",
         "selected_native": selected,
-        "degraded_fallbacks": degraded,
+        "analytical_degradations": degraded,
         "selection_warnings": [f"{n['family']}->{n['fallback']}:{n['reason']}" for n in degraded],
     }
 
@@ -207,7 +205,9 @@ def prepared_selection(bindings: Mapping[str, StackValue], selector: str) -> Sel
         for case in cases:
             if "target" in _array(_record(case["domain"]).get("model_scopes")):
                 return None if case["binding"] == "analytical" else select({selector: case["binding"]}, selector)
-        otherwise = raw.get("otherwise", "analytical")
+        if "otherwise" not in raw:
+            return None
+        otherwise = raw["otherwise"]
         return None if otherwise in ("analytical", "error") else select({selector: otherwise}, selector)
     choices = [require_selection({selector: b}, selector) for b in alternatives(raw, selector) if b != "analytical"]
     if choices and any((c.name, c.options) != (choices[0].name, choices[0].options) for c in choices[1:]):
@@ -226,7 +226,13 @@ def _matches(domain: Mapping[str, _SelectionValue], geometry: Mapping[str, int |
                 return False
         else:
             bounds = _record(limits)
-            low, high, actual = bounds.get("min", 0), bounds.get("max", float("inf")), geometry[key]
+            low: _SelectionValue = 0
+            if "min" in bounds:
+                low = bounds["min"]
+            high: _SelectionValue = float("inf")
+            if "max" in bounds:
+                high = bounds["max"]
+            actual = geometry[key]
             if not isinstance(low, (int, float)) or not isinstance(high, (int, float)):
                 raise ModelingError(f"implementation_domain_invalid_bounds:{key}")
             if not isinstance(actual, int) or not low <= actual <= high:
@@ -243,7 +249,9 @@ def resolve(
     global_views: Sequence[RequestView] | None = None, model_scope: str = "target",
 ) -> tuple[Software, tuple[SelectionRecord, ...]]:
     """Select against this model call, before PCP/SP row partitioning."""
-    bindings = runtime.kernels.get("lowerings", {})
+    bindings: StackValue = {}
+    if "lowerings" in runtime.kernels:
+        bindings = runtime.kernels["lowerings"]
     if not isinstance(bindings, dict):
         raise ModelingError("implementation_selection_lowerings_expected")
     if not any(is_policy(raw) for raw in bindings.values()):

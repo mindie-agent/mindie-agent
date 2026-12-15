@@ -43,7 +43,7 @@ from mindie_agent.sim.schema.report import (
     WorkbookParts as WorkbookPartsView,
 )
 from mindie_agent.sim.schema.report import XlsxExportSummary as XlsxExportSummary
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import FrozenJsonMapping
 
 from .action_plan import ComparisonPlan, build_comparison_plan

@@ -16,8 +16,9 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.core.outcome import ExitCode, PreconditionError
-from mindie_agent.sim.public.calibration_bundle import load_bound_primitives
-from mindie_agent.sim.public.calibration_bundle import load_calibration_bundle as load_sim_bundle
+from mindie_agent.integrations.sim_adapter import load_sim_calibration_bundle
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.primitives.loader import load_primitives, verify_calibration_bundle
 from mindie_agent.workflows import calibrate_stack
 from mindie_agent.workflows.api import CampaignState, FailureClass, UnitState, WorkflowRunOptions
 from mindie_agent.workflows.calibrate_stack import (
@@ -25,6 +26,7 @@ from mindie_agent.workflows.calibrate_stack import (
     load_calibration_bundle,
     run_calibrate_stack,
 )
+from mindie_agent.workflows.calibration_staging import read_calibration_manifest
 from mindie_agent.workflows.cli import main
 from mindie_agent.workflows.kernel import inspect_campaign
 from mindie_agent.workflows.profile_capture import resume_profile_capture, run_profile_capture
@@ -68,10 +70,14 @@ def test_offline_repeatable_captures_seal_primitive_and_fabric_members(tmp_path:
     manifest = load_calibration_bundle(output, target_sku="a5")
     assert manifest.schema_version == "mindie-calibration-bundle/2"
     assert set(manifest.sim_alignment.overlay_refs) == {"primitives_overlay_dir", "fabric_profile"}
-    sim = load_sim_bundle(output, target_sku="a5")
-    assert sim["raw_bundle"]["fit_capture_hashes"] == sorted(hashes)
-    assert sim["raw_bundle"]["holdout_capture_hashes"] == []
-    assert load_bound_primitives(sim).provenance.calibrated
+    raw_bundle, manifest_file = read_calibration_manifest(output, failure=ValueError)
+    sim = load_sim_calibration_bundle(manifest_file, target_sku="Ascend950DT_9582")
+    assert raw_bundle["fit_capture_hashes"] == sorted(hashes)
+    assert raw_bundle["holdout_capture_hashes"] == []
+    verified = verify_calibration_bundle(manifest_file)
+    assert verified.primitives_overlay_dir.present
+    bound_table = load_primitives(sim["sku_id"], primitives_dir=Slot.of(verified.primitives_overlay_dir.value))
+    assert bound_table.provenance.calibrated
     snapshot = inspect_campaign(state / "archive")
     assert [unit["stage_id"] for unit in snapshot["units"]] == ["env_abi", "primitive_fit"]
     assert sum(artifact["schema_version"] == "mindie-sim.primitive-fit-capture/1"
@@ -210,7 +216,8 @@ def test_holdout_matches_device_elapsed_only(tmp_path: Path, elapsed: float | No
         assert not output.exists()
         return
     assert summary.exit_code is ExitCode.OK, summary.message
-    bundle = load_sim_bundle(output, target_sku="a5")["raw_bundle"]
+    bundle, manifest_file = read_calibration_manifest(output, failure=ValueError)
+    load_sim_calibration_bundle(manifest_file, target_sku="Ascend950DT_9582")
     assert len(bundle["fit_capture_hashes"]) == 2
     assert bundle["holdout_capture_hashes"] == [hashlib.sha256(observations.read_bytes()).hexdigest()]
     paired, = bundle["sim_alignment"]["holdout_comparisons"]

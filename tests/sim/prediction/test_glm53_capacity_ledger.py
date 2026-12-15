@@ -15,14 +15,13 @@ from decimal import Decimal
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.capacity.ledger import StartupMemoryProfile, compute_kv_pool_blocks
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
+from tests.sim.prediction._helpers import compose_pred_case, resolve_pred_environment
 
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
@@ -39,7 +38,7 @@ def _case(
     kv_dtype: str, index_dtype: str, *,
     hw: str = _A3, layers: int = 16, experts: int = 64, tp: int = 4, dp: int = 1,
 ) -> Case:
-    return compose_case("glm-5.3-flash", hw, options={
+    return compose_pred_case("glm-5.3-flash", hw, options={
         "admission_mode": _PROBE, "layers": layers, "n_routed_experts": experts, "quant": (
             "w8a8" if hw == _A3 else "w8a8_mxfp8"
         ),
@@ -54,7 +53,7 @@ def _case(
 ])
 def test_startup_page_classes(kv, index, main_row, index_planes, block, small_page):
     case = _case(kv, index)
-    abis = CanonicalOriginSpine(case).resolve_environment(_STEP).cache_state_abis
+    abis = resolve_pred_environment(case, _STEP).cache_state_abis
     mla = next(abi for abi in abis if abi.component_role == "mla_latent")
     indexer = next(abi for abi in abis if abi.component_role == "index_k")
     state = next(abi for abi in abis if abi.component_role == "recurrent_state")
@@ -135,7 +134,7 @@ def test_u133_startup_blocks(capture):
 
     # Verify the observed count lies inside the one interval supported by the
     # printed budget, using the real ledger allocation path at both endpoints.
-    abis = CanonicalOriginSpine(case).resolve_environment(_STEP).cache_state_abis
+    abis = resolve_pred_environment(case, _STEP).cache_state_abis
     bounds = []
     for limit in (budget - _ROUNDING_GIB, budget + _ROUNDING_GIB):
         runtime = replace(
@@ -165,7 +164,7 @@ def test_startup_covers_recurrent_state_once_and_respects_override():
     case = _case("int8", "int8")
     runtime = replace(case.runtime, gpu_memory_utilization=1)
     memory = Memory(replace(case, runtime=runtime))
-    abis = CanonicalOriginSpine(case).resolve_environment(_STEP).cache_state_abis
+    abis = resolve_pred_environment(case, _STEP).cache_state_abis
     weights = max(die.checkpoint_weight_bytes for die in memory.resident_memory_receipt().dies)
     stride = 4 * (1_148_928 + 87_040)
     blocks = 11
@@ -182,12 +181,12 @@ def test_startup_covers_recurrent_state_once_and_respects_override():
 
 
 def test_single_page_paired_sfa_startup_matches_baseline():
-    case = compose_case("kimi-k3.1", _A3, options={
+    case = compose_pred_case("kimi-k3.1", _A3, options={
         "admission_mode": _PROBE, "layers": 4, "n_routed_experts": 64, "tp": 4, "ep": 4,
         "quant": "bf16", "kv_cache_dtype": "bf16", "max_num_batched_tokens": 2048, "max_num_seqs": 16,
     })
     assert not Memory(case).kpool_startup_layout().present
-    binding = CanonicalOriginSpine(case).resolve_environment(_STEP).checkpoint_quant.cache_state_abi
+    binding = resolve_pred_environment(case, _STEP).checkpoint_quant.cache_state_abi
     assert binding.kv_block_size_tokens == 1536
     assert binding.kv_pool_regions[0].slab_bytes_per_pool_block == 2_162_688
     assert binding.kv_pool_num_blocks.value == 22_645

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeGuard
@@ -78,15 +78,10 @@ from mindie_agent.sim.ir.op_semantics import (
     SaturationMode,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.common import dtype_bytes as dtype_bytes
-from mindie_agent.sim.schema.json_wire import (
-    JsonTree,
-    normalize_json_object,
-    plain_json_object,
-    project_json,
-)
+from mindie_agent.sim.schema.json_wire import JsonTree, project_json
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 from .evaluation import (
     ExecutionProgramSelection,
@@ -104,7 +99,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.model_types import QuantSpec
 
     from .execution.streams import _MetadataValue
-    from .frontend.grouped_call_builders import GroupedCallback
     from .graph_analysis import _ExecutionSummary, _ResourceRow
     from .runtime.state import _TaskTraceRecord
 
@@ -265,7 +259,7 @@ def call_costs(
 
     single_nodes = tuple(ops)
     if any(uses_leaf_program(node) for node in single_nodes):
-        from .frontend.leaf_replay import LeafReplayPrograms
+        from .execution.leaf_replay import LeafReplayPrograms
 
         book = LeafReplayPrograms(book, parsed)
     single_nodes = expand_programs_logical(book, single_nodes)
@@ -1663,61 +1657,6 @@ class CallDefinition:
     nodes: tuple[LogicalOpNode, ...] = ()
 
 
-def _activation(arguments: _CallArguments) -> CallDefinition:
-    allowed = ("variant", "tokens", "intermediate", "dtype", "phase")
-    if unexpected := [name for name in arguments if name not in allowed]:
-        raise TypeError(f"ActivationCallSpec.__init__() got an unexpected keyword argument '{unexpected[0]}'")
-    if missing := [name for name in ("variant", "tokens", "intermediate") if name not in arguments]:
-        raise TypeError(f"ActivationCallSpec.__init__() missing required arguments: {', '.join(missing)}")
-    variant = arguments["variant"]
-    if not isinstance(variant, str) or variant not in ACTIVATION_CALLS:
-        raise ModelingError(f"activation_call_variant_unsupported:{variant}")
-    reason = "activation_call_requires_positive_integer_tensor_shape"
-    tokens = _positive_integer(arguments["tokens"], reason)
-    intermediate = _positive_integer(arguments["intermediate"], reason)
-    if "dtype" in arguments:
-        dtype = arguments["dtype"]
-        if not isinstance(dtype, str):
-            raise ModelingError(f"activation_call_dtype_unsupported:{dtype}")
-    else:
-        dtype = "bf16"
-    raw_phase = arguments.get("phase")
-    phase = "prefill" if raw_phase is None else raw_phase
-    if not isinstance(phase, str):
-        raise ModelingError(f"activation_call_phase_unsupported:{phase}")
-    call = build_activation_call(ActivationCallSpec(variant, tokens, intermediate, dtype, phase))
-    return CallDefinition(
-        call.ops, call.recipes, call.coverage,
-        _string_list(call.coverage["unresolved"], "activation_call_unresolved_requires_sequence"),
-        nodes=call.nodes,
-    )
-
-
-def _gdn(arguments: _CallArguments) -> CallDefinition:
-    from mindie_agent.sim.prediction.frontend.gdn_call_builders import make_call
-    role = arguments["role"]
-    if not isinstance(role, str):
-        raise ModelingError(f"gdn_call_branch_not_implemented:{role}")
-    call = make_call(role, normalize_json_object({key: value for key, value in arguments.items()
-                                                if key != "role"}))
-    return CallDefinition(call.ops, {}, call.ledger, call.limitations, nodes=call.ops)
-
-
-def _quantized_grouped(arguments: _CallArguments) -> CallDefinition:
-    from mindie_agent.sim.prediction.frontend.grouped_call_builders import (
-        build_quantized_grouped_call,
-    )
-    call = build_quantized_grouped_call(plain_json_object(normalize_json_object(arguments)))
-    return CallDefinition(call.ops, call.recipes, call.ledger, call.limitations, nodes=call.ops)
-
-
-def _quantized_grouped_source(arguments: _CallArguments) -> GroupedCallback:
-    from mindie_agent.sim.prediction.frontend.grouped_call_builders import (
-        build_quantized_grouped_source_call,
-    )
-    return build_quantized_grouped_source_call(plain_json_object(normalize_json_object(arguments)))
-
-
 # ---------------------------------------------------------------------------
 # Canonical standalone aclnn ABI declarations
 # ---------------------------------------------------------------------------
@@ -1867,7 +1806,7 @@ def _attach_abi_logical(
 
 
 def _recipes(kind: str, recipe: str) -> tuple[ExecutionProgramSelection, Recipe | None]:
-    from mindie_agent.sim.prediction.frontend.matrix_replay import MatrixReplayRecipe
+    from mindie_agent.sim.prediction.execution.matrix_replay import MatrixReplayRecipe
 
     if kind in {NATIVE_MATRIX_KIND, NATIVE_GROUPED_KIND}:
         selected = MatrixReplayRecipe()
@@ -1931,26 +1870,10 @@ def build_native_call(arguments: _CallArguments) -> CallDefinition:
     return CallDefinition((node,), recipes, ledger, limitations, nodes=(node,))
 
 
-CALL_BUILDERS: Mapping[str, Callable[[_CallArguments], CallDefinition | GroupedCallback]] = MappingProxyType({
-    "activation": _activation, "gdn": _gdn, "quantized_grouped": _quantized_grouped,
-    "quantized_grouped_source": _quantized_grouped_source, cann_symbols.CANN_CALL_NAMESPACE: build_native_call,
-})
-
-
-def build_call(declaration: _CallArguments) -> CallDefinition | GroupedCallback:
-    """Build one callback; repetition/submission belongs to ``call_costs``."""
-    declaration = _mapping(declaration, "call_declaration_requires_mapping")
-    name = declaration.get("builder")
-    if not isinstance(name, str) or name not in CALL_BUILDERS:
-        raise ModelingError(f"call_builder_unsupported:{name}")
-    arguments = declaration.get("arguments", {})
-    return CALL_BUILDERS[name](_mapping(arguments, "call_arguments_requires_mapping"))
-
-
 NATIVE_ABI_ALIASES = _NATIVE_ABI_ALIASES
 NATIVE_ABI_SCHEMA = cann_symbols.CANN_NATIVE_ABI_SCHEMA
 
 __all__ = (
-    "CALL_BUILDERS", "CallDefinition", "NATIVE_ABI_ALIASES", "NATIVE_ABI_REGISTRY",
-    "NATIVE_ABI_SCHEMA", "build_call", "build_native_call", "resolve_native_abi",
+    "CallDefinition", "NATIVE_ABI_ALIASES", "NATIVE_ABI_REGISTRY",
+    "NATIVE_ABI_SCHEMA", "build_native_call", "resolve_native_abi",
 )

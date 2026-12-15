@@ -120,7 +120,6 @@ from mindie_agent.sim.schema.bench_matrix import (
 from mindie_agent.sim.schema.bench_matrix import (
     resolve_fabric_collective_abi as _schema_resolve_fabric_collective_abi,
 )
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import (
     _PEAK_DTYPE_ALIASES,
     ModelingError,
@@ -146,6 +145,7 @@ from mindie_agent.sim.schema.report import (
     StepKpiReceipt,
     matrix_hbm_bytes,
 )
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import OpOccurrence, StepRequest, resolve_arch_family_tag
 
 _MatrixValue: TypeAlias = (

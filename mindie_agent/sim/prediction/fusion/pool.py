@@ -45,8 +45,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from mindie_agent.sim.prediction.engine import Allocation, Engine, Event
+from mindie_agent.sim.prediction.execution.leaf_replay import LeafReplayPrograms
 from mindie_agent.sim.prediction.execution.weight_prefetch import PREFETCH_TASK_PRIORITY
-from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
 from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms, RecipeBinding
 from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 

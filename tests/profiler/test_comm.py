@@ -111,6 +111,29 @@ def test_windowing_and_positive_tp1_absence(tmp_path):
     assert rank["coverage"]["sidecar_out_of_window"] == 1
 
 
+@pytest.mark.parametrize("op", ["DispatchFFNCombine", "DispatchFFNCombineW4A8", "DispatchFFNCombineBF16",
+                                "aclnnDispatchFFNCombineW4A8", "_C_ascend.dispatch_ffn_combine"])
+def test_fused_expert_work_is_not_pure_communication(tmp_path: Path, op: str) -> None:
+    from mindie_agent.profiler.analyze.analyze import analyze_profile
+    from mindie_agent.profiler.analyze.classify import classify_event
+
+    assert not classify_event(name=op, op_type=op, core="MIX_AIC").is_comm
+    assert classify_event(name=op, table="COMMUNICATION_OP").is_comm
+    assert classify_event(name="MoeDistributeDispatch", op_type="MoeDistributeDispatch").is_comm
+    assert classify_event(name="MoeDistributeCombine", op_type="MoeDistributeCombine").is_comm
+    rank = tmp_path / "rank_0"
+    rank.mkdir()
+    (rank / "kernel_details.csv").write_text(
+        _HEADER + f"0,{op},{op},MIX_AIC,10,300,0\n"
+        "0,AivKernel,hcom_allGather_,AI_VECTOR_CORE,310,16,0\n"
+        "0,AivKernel,hcom_allReduce_,AI_VECTOR_CORE,326,12,0\n", encoding="utf-8",
+    )
+    window, = analyze_profile(tmp_path, full_range=True)["window_accounting"]
+    assert window["comm_event_count"] == 2
+    assert window["exposed_comm_ms"] == pytest.approx(0.028)
+    assert window["device_busy_union_ms"] == pytest.approx(0.328)
+
+
 def test_local_broadcast_and_aiv_children_do_not_add_collectives(tmp_path):
     from mindie_agent.profiler.analyze.classify import classify_event
 

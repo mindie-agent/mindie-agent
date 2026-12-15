@@ -76,7 +76,7 @@ def _span_rows(value: WireValue | None) -> tuple[tuple[int, ...], ...]:
 
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
+    from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
     from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 

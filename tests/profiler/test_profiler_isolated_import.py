@@ -80,7 +80,11 @@ def test_profiler_standalone_zero_mindie_sim_dependency_firewall(tmp_path: Path)
         'mindie_agent.sim.schema',
         'mindie_agent.sim.backends',
         'mindie_agent.sim.subgraph_math',
-        'mindie_agent.sim.compose.inputs',
+        'mindie_agent.sim.spec',
+        'mindie_agent.sim.resolve',
+        'mindie_agent.sim.frontend',
+        'mindie_agent.sim.agent',
+        'mindie_agent.sim.cli',
     )
     violations: list[str] = []
     for py_path in sorted((REPO_ROOT / "mindie_agent" / "profiler").rglob("*.py")):

@@ -23,8 +23,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, runtime_checkable
 
-from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
 from mindie_agent.sim.prediction.runtime.contracts import Event
+from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 from mindie_agent.sim.schema.common import ModelingError
 
 from .accesses import StateAccess, _accesses_from_ops, _unique_accesses

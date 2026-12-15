@@ -64,8 +64,8 @@ from .streams import collective_native_basis_logical as _collective_native_basis
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonValue
-    from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.invocation import InvocationTiming
+    from mindie_agent.sim.schema.runtime_contracts import Case
     from mindie_agent.sim.schema.workload import RequestView
 
     from ..collectives.band_plan import BandCollectivePlan
@@ -74,12 +74,12 @@ if TYPE_CHECKING:
     from ..collectives.topology import Topology
     from ..communication import CommunicationWork, RoutedHop, RoutedMessage
     from ..engine import Engine, Resource
-    from ..frontend.iteration import LogicalIterationWork
     from ..graph import ParticipantProfile
     from ..program.stages import KernelProgram, NativeProgram
     from ..runtime.dp_cohort_dedup import CohortDedupEligibility, _DedupEligibilityView
     from ..runtime.host_submission import ScheduledIteration
     from ..runtime.stage import Program, Stage
+    from ..structure_types import LogicalIterationWork
     from .cohort_native import _NativeTransport
     from .dispatch import _MemoryBindingInput, _StateAccessRows
     from .streams import _LedgerBoundCost

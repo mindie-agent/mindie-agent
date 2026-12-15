@@ -29,7 +29,7 @@ from mindie_agent.contracts.stage_e_admission import (
     is_supported_effective_quant_class,
     is_valid_nonzero_sha256,
 )
-from mindie_agent.sim.schema.stack import load_five_tuple_ledger
+from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 
 
 def audit_tracks(path: Path | None = None) -> dict[str, object]:

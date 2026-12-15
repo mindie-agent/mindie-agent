@@ -17,33 +17,47 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim import compare_modeling
 from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.comparison import WorkClass
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.primitives.loader import load_primitives
-from mindie_agent.sim.public.sdk import compose_case, evaluate_step
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.schema.step import ReplayOptions
+from mindie_agent.sim.spec import DecodeRequest, SimulationSpec
+from tests.sim.modeling._helpers import (
+    build_modeling_spec,
+    compare_modeling_specs,
+    evaluate_step_spec,
+)
 
 pytestmark = pytest.mark.tier0
 _MODE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A5 = "Ascend950DT_9582"
 
 
-def _case(batch: int, *, mode: int = 0, capture: str = "full") -> Case:
-    return compose_case("qwen3.6-35b-a3b", _A5, options={
-        "admission_mode": _MODE, "layers": 1, "tp": 1, "dp": 2, "ep": 2, "quant": "w8a8_mxfp8",
-        "concurrency": 2 * batch, "prompt_tokens": 4096, "output_tokens": 128,
-        "runtime_stack": "vllm_ascend", "moe_comm_mode": "dynamic",
-        "installed_providers": ["cann_ops_transformer"], "enable_fused_mc2": mode,
-        "multistream_overlap_shared_expert": False, "graph_capture_mode": capture,
-        "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-    })
+def _case(batch: int, *, mode: int = 0, capture: str = "full") -> SimulationSpec:
+    return build_modeling_spec(
+        "qwen3.6-35b-a3b",
+        _A5,
+        layers=1,
+        tp=1,
+        dp=2,
+        ep=2,
+        quant="w8a8_mxfp8",
+        concurrency=2 * batch,
+        prompt_tokens=4096,
+        output_tokens=128,
+        moe_comm_mode="dynamic",
+        installed_providers=("cann_ops_transformer",),
+        fused_mc2=mode,
+        multistream_shared_expert=False,
+        capture=capture,
+        stack_pin=StackReleasePin.ASCEND_NIGHTLY.value,
+        admission_mode=_MODE,
+    )
 
 
-def _request(batch: int) -> StepRequest:
-    return StepRequest("decode", tokens=1, sequences=(batch, batch), context=4096, scope="model", admission_mode=_MODE)
+def _request(batch: int) -> DecodeRequest:
+    return DecodeRequest(bs=batch, ctx=4096)
 
 
 @pytest.mark.case_timeout(60)  # Six independent full graph replays including the two reference arms.
@@ -51,15 +65,15 @@ def _request(batch: int) -> StepRequest:
 def test_replay_increments_are_direct_differences_of_identical_local_controls(batch: int) -> None:
     case, mega = _case(batch), _case(batch, mode=2)
     request = _request(batch)
-    result = compare_modeling(
+    result = compare_modeling_specs(
         case, request, alternatives=(("mega", mega),), target_reduction_pct=10, local_trials=True,
     )
     ref = result.baseline
     trials = {row.step.name: row for row in result.trials}
     native, local, both = trials["mega"], trials["baseline+retile_mn"], trials["mega+retile_mn"]
     for arm, summary in ((case, ref), (mega, native.step)):
-        direct = evaluate_step(arm, request)
-        assert summary.span_ns == direct.evaluated_origin.summary.step_span_ns
+        direct = evaluate_step_spec(arm, request)
+        assert summary.span_ns == direct.evaluated_origin.value.summary.step_span_ns
         assert summary.physical_plan_sha256 == direct.physical_plan.physical_plan_sha256
         assert summary.table_sku == _A5 and (summary.calibrated, summary.primitives) == (20, 20)
         sealed = load_primitives(_A5)
@@ -96,7 +110,7 @@ def test_replay_increments_are_direct_differences_of_identical_local_controls(ba
 
 def test_zero_change_and_slowdown_survive_screening() -> None:
     ref = _case(1)
-    result = compare_modeling(
+    result = compare_modeling_specs(
         ref, _request(1), alternatives=(("control", ref), ("eager", _case(1, capture="none"))),
         local_fusion=False, target_reduction_pct=20,
     )
@@ -112,11 +126,11 @@ def test_zero_change_and_slowdown_survive_screening() -> None:
 def test_comparison_rejects_changed_requests_duplicate_names_and_partial_replay() -> None:
     ref, request = _case(1), _request(1)
     with pytest.raises(ModelingError, match="changed_workload_or_stack"):
-        compare_modeling(ref, request, alternatives=(("different", _case(16)),), target_reduction_pct=10)
+        compare_modeling_specs(ref, request, alternatives=(("different", _case(16)),), target_reduction_pct=10)
     with pytest.raises(ModelingError, match="ambiguous_trial"):
-        compare_modeling(ref, request, alternatives=(("baseline", ref),), target_reduction_pct=10)
+        compare_modeling_specs(ref, request, alternatives=(("baseline", ref),), target_reduction_pct=10)
     with pytest.raises(ModelingError, match="complete_step"):
-        compare_modeling(ref, request, target_reduction_pct=10, replay=ReplayOptions(event_limit=10))
+        compare_modeling_specs(ref, request, target_reduction_pct=10, replay=ReplayOptions(event_limit=10))
     for target in (0, 100, True):
         with pytest.raises(ModelingError, match="invalid_target_reduction"):
-            compare_modeling(ref, request, target_reduction_pct=target)
+            compare_modeling_specs(ref, request, target_reduction_pct=target)

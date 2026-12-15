@@ -45,11 +45,11 @@ from mindie_agent.sim.ir.total_values import (
     scalar_present,
 )
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError, SimulationDeadlineExceeded
 from mindie_agent.sim.schema.hardware import Link
 from mindie_agent.sim.schema.json_wire import JsonTree, project_json
 from mindie_agent.sim.schema.parallel import GlobalRank, ParallelSpec, RankTable
+from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 from ..capacity import Memory
@@ -314,7 +314,7 @@ def solve_sla_sizing(
         if phase != "denoise_step" else None
     )
     prefill = phase == "prefill"
-    from ..frontend.body_spec import describe_included_components
+    from ..structure_types import describe_included_components
     return {"schema": "mindie-sim.hardware-sla/1", "sla_ms": sla_ms, "context": context, "phase": phase, "scope": scope, "timing_boundary": "target_body_only" if scope == "body" else "full_model_step", "included_components": describe_included_components(parsed, scope=scope), "tokens_per_seq": q_tokens, "emitted_tokens_per_seq": emit_tokens, "prefill_tokens_per_seq": q_tokens if prefill else None, "decode_emitted_tokens_per_seq": decode_emit_tokens if phase != "denoise_step" else None, "dp": dp, "max_sequences_per_dp": b_max,
             "sla_metric": _SLA_METRICS[phase],
             "solver": {"monotonicity_assumed": run.monotone_ramp,

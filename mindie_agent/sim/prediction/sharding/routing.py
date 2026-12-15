@@ -30,7 +30,6 @@ from mindie_agent.sim.ir.op_domain_contracts import ExpertAssignmentLedger
 from mindie_agent.sim.ir.op_enums import MoeCommMode
 from mindie_agent.sim.ir.stack_protocol import ForceEplbSourceDescriptor
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.hardware import Hardware
@@ -41,6 +40,7 @@ from mindie_agent.sim.schema.json_codec import (
 )
 from mindie_agent.sim.schema.model_types import LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.runtime_features import split_routing_features
 from mindie_agent.sim.schema.workload import RequestView
 

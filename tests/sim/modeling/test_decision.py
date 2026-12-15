@@ -35,9 +35,8 @@ from mindie_agent.sim.modeling.report_builder import record_plan_execution
 from mindie_agent.sim.prediction.runtime import Engine, Resource
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedPlacement
 from mindie_agent.sim.primitives import load_primitives
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest
+from tests.sim.modeling._helpers import build_modeling_spec, compile_modeling_step
 
 _LEFT = (0, 0, 0, "identical")
 _RIGHT = (1, 0, 1, "identical")
@@ -120,13 +119,20 @@ def test_signed_economics_and_direction_without_inventing_pending_gains() -> Non
 @lru_cache(maxsize=2)
 def _compile_a5(batch: int) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
     mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
-    case = sdk.compose_case("qwen3.6-35b-a3b", "A5", options={
-        "admission_mode": mode, "layers": 1, "tp": 1, "dp": 2, "ep": 2, "quant": "w8a8_mxfp8",
-        "runtime_stack": "vllm_ascend", "moe_comm_mode": "dynamic", "installed_providers": ["cann_ops_transformer"],
-    })
-    request = StepRequest("decode", sequences=batch, context=4096, scope="model", admission_mode=mode)
-    _, _, graph, plan = compile_origin_step(case, request)
-    return graph, plan
+    spec = build_modeling_spec(
+        "qwen3.6-35b-a3b",
+        "A5",
+        layers=1,
+        tp=1,
+        dp=2,
+        ep=2,
+        quant="w8a8_mxfp8",
+        moe_comm_mode="dynamic",
+        installed_providers=("cann_ops_transformer",),
+        admission_mode=mode,
+    )
+    compiled = compile_modeling_step(spec, DecodeRequest(bs=batch, ctx=4096))
+    return compiled.logical_graph, compiled.physical_plan
 
 
 @lru_cache(maxsize=2)

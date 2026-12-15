@@ -31,6 +31,12 @@ from mindie_agent.sim.catalog.draft_spec import optional_draft_spec
 from mindie_agent.sim.catalog.obligation_deriver import derive_subgraph_demand_ledger
 from mindie_agent.sim.hub import abi_resolver as _ar
 from mindie_agent.sim.hub import graph_rewrite as _gr
+from mindie_agent.sim.hub.lowering.ssa_ops import (
+    MX32_SCALE_GROUP,
+    bind_mc2_call_logical,
+    materialize_sp_padding_ops_logical,
+    swiglu_boundary_logical,
+)
 from mindie_agent.sim.ir import leaf_specs as _ls
 from mindie_agent.sim.ir import logical_graph as _lg
 from mindie_agent.sim.ir import op_enums
@@ -38,16 +44,13 @@ from mindie_agent.sim.ir import op_semantics as _os
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir import subgraph_conservation as _sc
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.moe_native_calls import bind_mc2_call_logical
-from mindie_agent.sim.prediction.frontend.moe_router_builders import MX32_SCALE_GROUP
-from mindie_agent.sim.prediction.frontend.shared_expert_builders import swiglu_boundary_logical
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL
 from mindie_agent.sim.prediction.operators.mla_prolog.leaf import _layer_rotary_dim
 from mindie_agent.sim.prediction.rewrite import RewrittenStep
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.runtime_contracts import Case
 
 from . import abi_query as _aq
 from . import contractions as _ct
@@ -111,8 +114,17 @@ def compile_rank(
         data, ctrls = exec_e[op.op_id]
         srcs = _t.node_source_ids(op)
         base_n = next((log_by_id[s] for s in srcs if s in log_by_id), None) or _ct.standalone_logical_node(op, quant.cache_state_abi)
-        if native_logical and op.op_id in log_by_id and glue is None:
+        if (
+            native_logical and op.op_id in log_by_id and glue is None
+            and not op.contraction_members and base_n.op_id == op.op_id
+            and len(srcs) <= 1 and op.execution.lowering == base_n.execution.lowering
+            and op.logical_attrs.materialization_reason == base_n.logical_attrs.materialization_reason
+        ):
             node = replace(base_n, data_deps=data, control_deps=ctrls) if (data != base_n.data_deps or ctrls != base_n.control_deps) else base_n
+            if not node.logical_attrs.abi.present and op.execution.lowering.kernel.present:
+                # Frontend native vectors (e.g. dcp_output_pack) bind their Triton symbol on
+                # lowering.kernel; project the SourceLogicalAbi so the resolver can select it.
+                node = replace(node, logical_attrs=replace(node.logical_attrs, abi=_sm.logical_attributes(op, quant.cache_state_abi).abi))
         else:
             la = replace(_sm.logical_attributes(op, quant.cache_state_abi), iteration_attention_join_rows=base_n.logical_attrs.iteration_attention_join_rows)
             sk = op_enums.parse_kernel_family(_sm.semantic_kind(op))
@@ -324,7 +336,7 @@ def _freeze_sources_logical(
 
 
 def _compile_plan_logical(
-    program: _ir.VerifiedLogicalProgram, executable_nodes: _RankNodes,
+    program: _ir.VerifiedLogicalProgram,
     request_views: _ReqViews, case: Case, hw: HwEnv, policy: _t.Policy, snap: _t.AbiSnap,
     resolver: _t.PlanAbiResolver, *, resource_fusion: bool, rewrite_names: tuple[str, ...],
     plan_digest: str, scope: _Scope, rewritten: Slot[RewrittenStep] = EMPTY_SLOT,
@@ -332,11 +344,11 @@ def _compile_plan_logical(
     link_scopes_by_replica: Mapping[int, Mapping[str, str]] = MappingProxyType({}),
     feature_plan: _t.FeatSlot = EMPTY_SLOT, reuse_ranks: bool = True,
     rank_invariant_ep_owner: bool = False, primitive_table: _PrimSlot = EMPTY_SLOT,
-    persistent_buffers: _Bufs = (), native_logical: bool = False,
+    persistent_buffers: _Bufs = (),
 ) -> _pp.PhysicalKernelPlan:
     graph, topology = program.graph, Topology(case.machine, case.runtime.parallel)
     witnesses: dict[tuple[int, str], _pp.FloatingTransposePrecision] = {}
-    sources = tuple((rep, _ct.bind_floating_mla_transpose_bmm(rep, ns, hw, witnesses)) for rep, ns in executable_nodes)
+    sources = tuple((rep, _ct.bind_floating_mla_transpose_bmm(rep, ns, hw, witnesses)) for rep, ns in graph.nodes_by_rank)
     if not demand_snapshot.present:
         demand_snapshot = Slot.of(_freeze_sources_logical(graph, sources, source_nodes, topology, hw))
     logical, k_map = dict(graph.nodes_by_rank), defaultdict[int, list[_pp.PhysicalKernelOp]](list)
@@ -357,6 +369,7 @@ def _compile_plan_logical(
     cmb_n = nat_fus and "_hc_combine_norm_kernel" in snap.available_symbols
     for rep, r_nodes in sources:
         log_n = logical[rep]
+        r_nodes = materialize_sp_padding_ops_logical(r_nodes)
         if nat_fus and hw.soc_arch == "A5":
             r_nodes = _ct.bind_situ_mx(r_nodes, snap, case.model)
         if do_gsw:
@@ -376,7 +389,7 @@ def _compile_plan_logical(
             else tuple(compile_rank(
                 rep, log_n, hw, policy, snap, resolver, graph, topology, feature_plan, case, reqs,
                 prepared=prep, prepared_replica=prep_r, reused=reused.value_or({}),
-                native_logical=native_logical, link_scopes=lookup_or(link_scopes_by_replica, rep, _EMPTY_MAP),
+                native_logical=True, link_scopes=lookup_or(link_scopes_by_replica, rep, _EMPTY_MAP),
             ))
         )
         if reuse_ranks and tpl is None and not t_aff:
@@ -475,19 +488,18 @@ def compile_logical_program(
     program: _ir.VerifiedLogicalProgram, case: Case, hw: HwEnv, policy: _t.Policy, snap: _t.AbiSnap,
     resolver: _t.PlanAbiResolver, *, request_views: _ReqViews = MappingProxyType({}), scope: _Scope = "model",
     resource_fusion: bool = False, rewrite_names: tuple[str, ...] = (), demand_snapshot: _DemandSlot = EMPTY_SLOT,
-    executable_nodes: _RankNodes = (), source_nodes: _RankNodes = (), rewritten: Slot[RewrittenStep] = EMPTY_SLOT,
+    source_nodes: _RankNodes = (), rewritten: Slot[RewrittenStep] = EMPTY_SLOT,
     plan_digest: str = "", link_scopes_by_replica: Mapping[int, Mapping[str, str]] = MappingProxyType({}),
     feature_plan: _t.FeatSlot = EMPTY_SLOT, reuse_ranks: bool = True, rank_invariant_ep_owner: bool = False,
     primitive_table: _PrimSlot = EMPTY_SLOT, persistent_buffers: _Bufs = (),
 ) -> _pp.PhysicalKernelPlan:
-    """Native Stage-3 SSA compiler entry accepting VerifiedLogicalProgram and post-rewrite nodes directly."""
-    eff_exec = executable_nodes if executable_nodes else program.graph.nodes_by_rank
+    """Native Stage-3 SSA compiler entry accepting VerifiedLogicalProgram directly."""
     eff_digest = plan_digest or program.graph.lowering_binding_sha256
     return _compile_plan_logical(
-        program, eff_exec, request_views, case, hw, policy, snap, resolver,
+        program, request_views, case, hw, policy, snap, resolver,
         resource_fusion=resource_fusion, rewrite_names=rewrite_names, plan_digest=eff_digest,
         scope=scope, rewritten=rewritten, demand_snapshot=demand_snapshot, source_nodes=source_nodes,
         link_scopes_by_replica=link_scopes_by_replica, feature_plan=feature_plan, reuse_ranks=reuse_ranks,
         rank_invariant_ep_owner=rank_invariant_ep_owner, primitive_table=primitive_table,
-        persistent_buffers=persistent_buffers, native_logical=not bool(executable_nodes),
+        persistent_buffers=persistent_buffers,
     )

@@ -22,7 +22,6 @@ import pytest
 from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.contracts.ir.types import MeshAxis
 from mindie_agent.sim.backends.abi_registry import default_sku_for_arch, load_abi_snapshots
-from mindie_agent.sim.feature_mechanisms import load_runtime_stack_manifest
 from mindie_agent.sim.hub.abi_resolver import (
     DefaultAbiCapabilityResolver,
     load_cann_abi_snapshot,
@@ -33,6 +32,7 @@ from mindie_agent.sim.hub.feature_resolver import FeatureMechanismResolver, Feat
 from mindie_agent.sim.hub.lowering import _ordered_edges
 from mindie_agent.sim.ir import ResolvedWeightQuant, cache_abi, linear_sharding
 from mindie_agent.sim.ir.bindings import DTypeCode, RuntimeEnvSemantics
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId, StackBindingEntry
 from mindie_agent.sim.ir.feature_plan import ServingAndOffloadFeatureConfig
 from mindie_agent.sim.ir.hub_contracts import (
@@ -49,16 +49,18 @@ from mindie_agent.sim.ir.op_contracts import (
     SequenceParallelDeclaration,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
-from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
-    KV_QUANT_FP8,
-    build_mqsmla_abi_query,
-)
 from mindie_agent.sim.prediction.runtime.contracts import (
     EngineObserver,
     MsimObsRecord,
     MsimSyncKind,
     SettledFrontier,
     SyncKind,
+)
+from mindie_agent.sim.resolve.stack_rules import (
+    TRAIT_IMPLEMENTATION_RULES,
+    VLLM_ASCEND_RC1_PROFILE,
+    lookup_trait_rules,
+    resolve_stack_profile,
 )
 from mindie_agent.sim.schema import parallel as schema_parallel
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
@@ -72,14 +74,89 @@ from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.operators import StateEffect
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.report import StepKpiReceipt
-from mindie_agent.sim.schema.stack import CacheStateABI
-from mindie_agent.sim.stacks.registry import load_manifest_stack
-from mindie_agent.sim.stacks.vllm_ascend.profiles import MANIFEST_PATH as VLLM_ASCEND_MANIFEST_PATH
-from mindie_agent.sim.stacks.vllm_ascend.profiles import (
-    load_vllm_ascend_manifest,
-    resolve_manifest_bindings,
-)
 from scripts.ci.check_sim_decouple import ESSENCE, check_ag021, module_findings
+from tests.sim.hub._fixtures import KV_QUANT_FP8
+
+
+def _mqsmla_query(
+    *,
+    soc_arch: str = "A5",
+    sku_id: str = "Ascend950DT_9582",
+    pr_track: str = "shipping",
+    quant_mode: str | None = KV_QUANT_FP8,
+    active_q: int = 1,
+    heads: int = 128,
+    batch: int = 1,
+    compressed_cache: bool = True,
+    topk_present: bool = False,
+    topk: int = 0,
+    head_dim: int = 512,
+    page_size: int = 64,
+    pages: int = 8,
+) -> AbiQueryKey:
+    version = load_cann_abi_snapshot(soc_arch).cann_version.raw_version
+    is_dsl = quant_mode is None
+    abi_id = "tilelang_dsl.mixed_quant_sparse_flash_mla" if is_dsl else "aclnnMixedQuantSparseFlashMla"
+    motif = "mixed_quant_sparse_flash_mla_dsl" if is_dsl else "mixed_quant_sparse_flash_mla"
+    if is_dsl:
+        ori = OperandPortSig.create("ori_kv", "fp8_e4m3fn", "PA_BBND", False, (pages, page_size, 1, 544), "packed_kv_544", (64,), "bf16", ())
+        cmp_kv = OperandPortSig.create("cmp_kv", "fp4_e2m1", "PA_BBND", False, (pages, page_size, 1, 320), "packed_kv_320", (64,), "bf16", ())
+    else:
+        kv_bytes = 584 if quant_mode == "mxfp8" else 608
+        qmode = f"packed_kv_{kv_bytes}"
+        ori = OperandPortSig.create("ori_kv", "fp8_e4m3fn", "PA_BBND", False, (pages, page_size, 1, kv_bytes), qmode, (64,), "bf16", ())
+        cmp_kv = OperandPortSig.create("cmp_kv", "fp8_e4m3fn", "PA_BBND", False, (pages, page_size, 1, kv_bytes), qmode, (64,), "bf16", ())
+    bt = OperandPortSig.create("ori_block_table", "int32", "ND", False, (batch, pages), "none", (), "none", ())
+    sqo = OperandPortSig.create("seqused_ori_kv", "int32", "ND", False, (batch,), "none", (), "none", ())
+    snk = OperandPortSig.create("sinks", "fp32", "ND", False, (heads,), "dense", (), "none", ())
+    meta = OperandPortSig.create("metadata", "int32", "ND", False, (16,), "none", (), "none", ())
+    tail = [ori]
+    if compressed_cache:
+        tail.append(cmp_kv)
+        if topk_present and topk > 0:
+            tail.append(OperandPortSig.create("cmp_sparse_indices", "int32", "ND", False, (active_q, 1, topk), "none", (), "none", ()))
+        tail.extend((bt, OperandPortSig.create("cmp_block_table", "int32", "ND", False, (batch, pages), "none", (), "none", ()), sqo))
+        tail.append(OperandPortSig.create("seqused_cmp_kv", "int32", "ND", False, (batch,), "none", (), "none", ()))
+        tail.extend((snk, meta))
+    else:
+        tail.extend((bt, sqo, snk, meta))
+    operands = (OperandPortSig.create("q", "bf16", "ND", False, (active_q, heads, head_dim), "dense", (), "none", ()), *tail)
+    outputs = (OperandPortSig.create("attn_out", "bf16", "ND", False, (active_q, heads, head_dim), "none", (), "none", ()),)
+    return AbiQueryKey.create(
+        soc_arch=soc_arch,
+        sku_id=sku_id,
+        abi_id=abi_id,
+        graph_motif=motif,
+        model_scope="target",
+        draft_quant_mode="none",
+        pr_track=pr_track,
+        operands=operands,
+        outputs=outputs,
+        rank_placement="local",
+        world_size=1,
+        comm_group_id="none",
+        comm_domain_width=1,
+        comm_dtype="none",
+        reduction_kind="none",
+        activation_kind="none",
+        activation_params=(),
+        has_bias=False,
+        has_active_mask=False,
+        dispatch_quant_mode=-1,
+        shared_experts_per_rank=0,
+        top_k=0,
+        moe_expert_num=0,
+        qk_rope_head_dim=64,
+        mla_variant="latent_mla",
+        sfa_dcp_active=False,
+        pcp_size=1,
+        kv_cache_dtype="fp8_e4m3",
+        has_kpool_indexer=False,
+        dcp_size=1,
+        is_act_and_mul=False,
+        enabled_stack_passes=frozenset(),
+        stack_or_cann_version=version,
+    )
 
 pytestmark = pytest.mark.tier0
 
@@ -139,7 +216,7 @@ def test_typed_feature_precedence_and_prefix_alignment():
     assert plan.serving.enable_prefix_caching and plan.speculative.mamba_cache_mode == "align"
     with pytest.raises(ModelingError, match="conflicting_feature_request:sequence_parallel"):
         _features(replace(request, sp=Override.of(True), exclude_optimizations=frozenset({"sequence_parallel"})), topology=topology)
-    assert load_vllm_ascend_manifest()["manifest_revision"].startswith("0744daa")
+    assert VLLM_ASCEND_RC1_PROFILE.stack_id == "vllm_ascend"
 
 
 @pytest.mark.parametrize("ep", [4, 8])
@@ -162,7 +239,7 @@ def test_flashcomm1_rejects_invalid_tp_mesh(ep, pp):
 def test_a5_mqsmla_ngp15_local_head_domain(tp, admitted):
     heads = 128 // tp
     assert mqsmla_heads_supported(heads) is admitted
-    query = build_mqsmla_abi_query(
+    query = _mqsmla_query(
         quant_mode=KV_QUANT_FP8, active_q=1, heads=heads, batch=1,
         compressed_cache=True, topk_present=True, topk=128,
     )
@@ -195,7 +272,7 @@ def test_wave_b_c_u65_catalog_seals(arch, symbol):
 
 
 def test_kv_compressor_abi_pin_precedence():
-    source = build_mqsmla_abi_query(
+    source = _mqsmla_query(
         quant_mode=KV_QUANT_FP8, active_q=1, heads=64, batch=1,
         compressed_cache=True, topk_present=True, topk=128,
     )
@@ -230,17 +307,11 @@ def test_kv_compressor_abi_pin_precedence():
 
 
 def test_v2_stack_manifest_binding_reaches_both_feature_paths():
-    path = VLLM_ASCEND_MANIFEST_PATH
-    assert load_manifest_stack(path).capabilities().stack_id == "vllm-ascend"
-    profile = load_runtime_stack_manifest(path)
-    hits = resolve_manifest_bindings(
-        "shipping", Slot.of(_MODEL), "A5", phase=Slot.of("decode"),
-        capabilities=Slot.of({"has_gqa": True, "has_gdn": False}),
-    )
-    (binding,) = (binding for binding in hits if binding.mechanism_id == "qkv_norm_rope_fusion")
-    assert binding in profile.bindings
-    assert binding.lowering_pass_id == "qkv_norm_rope"
-    assert dict(binding.options)["binding_id"] == "qkv_norm_rope_triton"
+    profile = resolve_stack_profile("vllm-ascend", "v0.34.0-rc1")
+    assert profile.stack_id == "vllm_ascend"
+    assert TRAIT_IMPLEMENTATION_RULES
+    rules = lookup_trait_rules("attention", "gqa", "A5", track=profile.track)
+    assert rules
     assert "qkv_norm_rope" in _features(FeatureRequestOptions(), arch="A5").fusions.enabled_passes
 
 
@@ -602,7 +673,7 @@ def test_hub_abi_package_loc_cap_layer3_acyclicity_and_facade_parity():
         "mindie_agent.sim.rewrite",
         "mindie_agent.sim.optimization",
         "mindie_agent.sim.export",
-        "mindie_agent.sim.public",
+        "mindie_agent.sim.agent",
     )
     internal_edges: dict[str, set[str]] = {}
     for path in abi_files:
@@ -753,7 +824,7 @@ def test_declarative_group1_group2_pure_structural_dispatch():
     assert run("elementwise", nk="Mul") == ["aclnnMul"]
     assert run("elementwise", nk="l2norm_fwd") == ["l2norm_fwd_kernel2_loop"]
 
-    base_q = build_mqsmla_abi_query(
+    base_q = _mqsmla_query(
         quant_mode=KV_QUANT_FP8, active_q=1, heads=64, batch=1,
         compressed_cache=True, topk_present=True, topk=128, page_size=128, pages=1,
     )

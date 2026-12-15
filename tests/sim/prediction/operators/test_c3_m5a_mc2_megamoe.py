@@ -19,22 +19,28 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.frontend import admit_and_compile_step, evaluate_compiled_step
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import DirectedPeerFlow
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_MOE_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.mc2.ep_dispatch_combine import _source_payload_passes
 from mindie_agent.sim.prediction.operators.mc2.leaf import MC2_LEAF_DESCRIPTOR, combine_layout
 from mindie_agent.sim.prediction.operators.mc2.megamoe_waves import split_peer_flows, wave_groups
-from mindie_agent.sim.public.api_support import evaluate_origin_step
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.profiler.live_npu_bench_support import visible_live_phy_ids
 
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A5 = "Ascend950DT_9582"
 _H, _I, _TOPK, _EXPERTS = 2048, 512, 8, 256
 _LAYER_WEIGHT = 3 * _H * _I
@@ -42,21 +48,33 @@ _LAYER_SCALE = _LAYER_WEIGHT // 32
 
 
 def _program(level, batch, quant="w8a8_mxfp8", layers=1):
-    case = compose_case("qwen3.6-35b-a3b", _A5, options={
-        "admission_mode": _PROBE, "quant": quant, "layers": layers,
-        "tp": 1, "dp": 2, "ep": 2, "concurrency": 2 * batch,
-        "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": level,
-        "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
-        "graph_capture_mode": "full", "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-        "multistream_overlap_shared_expert": False, "sp": False,
-    })
-    step = StepRequest("decode", 1, 4096, (batch, batch), scope="model", admission_mode=_PROBE)
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spec = SimulationSpec(
+        model="qwen3.6-35b-a3b",
+        hardware=HardwareTarget(sku=_A5, num_devices=2),
+        parallel=ParallelSpec(tp=1, dp=2, ep=2, sp=False),
+        env=RuntimeEnv(
+            stack="vllm-ascend",
+            stack_pin="nightly",
+            installed_providers=frozenset({"cann_ops_transformer"}),
+        ),
+        opt=OptimizationSpec(
+            quant=quant,
+            fused_mc2=level,
+            moe_comm_mode="dynamic",
+            graph_capture="full",
+            multistream_shared_expert=False,
+        ),
+        workload=WorkloadSpec(concurrency=2 * batch, prompt_tokens=4096, output_tokens=8),
+        expert=ExpertOverrides(layers=layers),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=batch, ctx=4096))
+    compiled = admit_and_compile_step(step, evaluate=False)
+    plan = compiled.physical_plan
     assert plan.verify_work_conservation().value.is_clean
     assert plan.feature_plan.value.moe.enable_fused_mc2 == level
-    return spine, plan, step
+    return compiled, plan, step
 
 
 def _logical_reads(program, names):
@@ -117,7 +135,7 @@ def _routed(ops, hw, level, batch, rows, banks):
     assert published["expert_token_nums"] == _EXPERTS // 2 * 8
     assert published["ep_recv_counts"] == _EXPERTS * 4
     assert "expand_scales" not in published
-    launches = [ops["expert_down.quantize"], ops["expert_down"]]
+    launches = [ops["expert_down_quant"], ops["expert_down"]]
     assert all(k.spec.m == rows and k.spec.grouped.value.declared_active_banks == banks for k in launches)
     programs = tuple(GROUPED_MOE_DESCRIPTOR.kernel.build_program(k, hw) for k in launches)
     assert all(_logical_reads(p, {"group_list"}) == _EXPERTS // 2 * 8 for p in programs)
@@ -132,8 +150,8 @@ def test_two_layers_preserve_expert_work_and_cold_weights_through_fusion(batch, 
     # remains symmetric, while active-expert occupancy drives bank touches.
     shared_work = []
     for level in (0, 2):
-        spine, plan, request = _program(level, batch, layers=2)
-        replay = evaluate_origin_step(spine, plan, request, ReplayOptions())
+        compiled, plan, _ = _program(level, batch, layers=2)
+        replay = evaluate_compiled_step(compiled).evaluated_origin.value
         by_key = {k.occurrence_key: k for k in replay.kernels}
         assert len(plan.kernels_by_rank) == 2
         shared = []

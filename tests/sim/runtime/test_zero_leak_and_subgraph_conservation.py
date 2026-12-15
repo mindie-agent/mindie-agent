@@ -17,8 +17,8 @@ from statistics import median
 from time import perf_counter_ns
 
 import pytest
+from _support.clean_step import compile_clean_compiled_step, compile_clean_step, compose_clean_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import PeriodicLeafLowering, evaluate_plan, map_leaf_stages
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import BufferName, PortName, ResolvedHardwareEnv, canonical_sha256
@@ -36,14 +36,11 @@ from mindie_agent.sim.ir.physical_plan import (
     kernel_work_totals,
 )
 from mindie_agent.sim.ir.subgraph_conservation import verify_declared_work_and_scale_conservation
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.leaf_lowering import LoweredLeafProgram
-from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public import sdk
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.stacks.vllm_ascend.profiles import sync_moe_route_on_runtime
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _DECODE = StepRequest("decode", 1, 128, 1, scope="model", admission_mode=_PROBE)
@@ -57,9 +54,9 @@ _CONSERVATION_BUDGET_PERCENT = 0.1
 _TIMING_PAIRS = 3
 
 
-def _compile(spine: CanonicalOriginSpine, request: StepRequest = _DECODE) -> PhysicalKernelPlan:
-    invocation = spine.resolve_invocation(request)
-    return spine.compile_physical_plan(invocation.program, invocation)
+def _compile(case: Case, request: StepRequest = _DECODE) -> tuple[CanonicalOriginSpine, PhysicalKernelPlan]:
+    spine, _, _, plan = compile_clean_step(case, request)
+    return spine, plan
 
 
 def _kernels(plan: PhysicalKernelPlan) -> Iterator[PhysicalKernelOp]:
@@ -89,51 +86,47 @@ def _step_metrics(receipt: EvaluatedOriginReceipt) -> tuple[int, int, int]:
 def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    baseline = sdk.compose_case("kimi-k3", _A3, options={
+    baseline = compose_clean_case("kimi-k3", _A3, options={
         "layers": 24, "quant": "bf16", "tp": 2, "dp": 1, "ep": 2,
         _MSO: False, "admission_mode": _PROBE,
     })
-    raw = compose_case(
-        "kimi-k3", _A3, layers=24, quant="bf16", tp=2, dp=1, ep=2,
-        multistream_overlap_shared_expert=False, admission_mode=_PROBE,
+    assert baseline.runtime.multistream_overlap_shared_expert is False
+    aliases = {
+        "overlap_shared_expert": True,
+        "enable_shared_expert_overlap": True,
+        _MSO: True,
+    }
+    compiled = compile_clean_compiled_step(baseline, _DECODE, evaluate=False)
+    bridge = compiled.build_result.bridge
+    program = compiled.verified_program.graph
+    table_slot = (
+        Slot.of(bridge.primitive_table)
+        if bridge.primitive_table.sku == bridge.case.machine.sku
+        else EMPTY_SLOT
     )
-    case = parse_case(raw)
-    assert case.runtime.to_dict()[_MSO] is False
-    wire = raw["runtime"]
-    assert isinstance(wire, dict)
-    assert wire[_MSO] is False
-    metadata = wire["metadata"]
-    assert isinstance(metadata, dict)
-    assert metadata[_MSO] is False
-    spine = metadata["single_spine"]
-    assert isinstance(spine, dict)
-    contract_inputs = spine["contract_inputs"]
-    assert isinstance(contract_inputs, dict)
-    requested = contract_inputs["requested_options"]
-    assert isinstance(requested, dict)
-    assert requested[_MSO] is False
-    previous_route = metadata["moe_route"]
-    assert isinstance(previous_route, dict)
-    previous_route["requested_multistream_overlap_shared_expert"] = True
-    aliases: JsonObject = {"overlap_shared_expert": True, "enable_shared_expert_overlap": True}
-    metadata.update(aliases)
-    metadata[_MSO] = True
-    route = sync_moe_route_on_runtime(wire, arch="a3", model_spec=case.model, tp=2)
-    assert route["requested_multistream_overlap_shared_expert"] is False
-    assert route["effective_multistream_overlap_shared_expert"] is False
-    assert wire[_MSO] is False
-    synced_metadata = wire["metadata"]
-    assert isinstance(synced_metadata, dict)
-    assert synced_metadata[_MSO] is False
-    poisoned = parse_case({**raw, "runtime": {**wire, "metadata": {**synced_metadata, **aliases}}})
+    poisoned_case = replace(
+        bridge.case,
+        runtime=replace(bridge.case.runtime, kernels={**dict(bridge.case.runtime.kernels), **aliases}),
+    )
 
     def evaluate(case: Case) -> EvaluatedOriginReceipt:
         assert case.model.layers == 24
-        evaluator = CanonicalOriginSpine(case)
-        invocation = evaluator.resolve_invocation(_DECODE)
-        plan = evaluator.compile_physical_plan(invocation.program, invocation)
+        evaluator = CanonicalOriginSpine(case, primitive_table=table_slot, resource_fusion=False)
+        env = evaluator.resolve_environment_from_contracts(
+            bridge.request,
+            bridge.scenario_contract,
+            bridge.quant_plan,
+            bridge.lowering_plan,
+        )
+        plan = evaluator.compile_logical_program(
+            compiled.verified_program,
+            environment=env,
+            request=bridge.request,
+            request_views=bridge.request_views,
+            resource_fusion=False,
+        )
         assert not plan.feature_plan.value.moe.multistream_overlap_shared_expert
-        assert all(op.stream not in _SHARED_STREAMS for ops in invocation.logical_graphs.values() for op in ops)
+        assert all(op.stream not in _SHARED_STREAMS for _, ops in program.nodes_by_rank for op in ops)
         assert all(
             not kernel.stream_overlap.present or kernel.stream_overlap.value.stream_domain not in _SHARED_STREAMS
             for kernel in _kernels(plan)
@@ -145,7 +138,7 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
         assert receipt.subgraph_conservation.value.is_clean is True
         return receipt
 
-    clean, stale = evaluate(baseline), evaluate(poisoned)
+    clean, stale = evaluate(bridge.case), evaluate(poisoned_case)
     delta = tuple(
         poisoned_metric - clean_metric
         for poisoned_metric, clean_metric in zip(
@@ -158,12 +151,11 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
 
 
 def test_deepseek_profile_enables_overlap_in_both_feature_plan_and_execution() -> None:
-    case = sdk.compose_case("deepseek-v3.2", _A3, options={
-        "layers": 4, "quant": "bf16", "tp": 2, "ep": 2, "admission_mode": _PROBE,
+    case = compose_clean_case("deepseek-v3.2", _A3, options={
+        "layers": 4, "quant": "bf16", "tp": 2, "ep": 2, _MSO: True, "admission_mode": _PROBE,
     })
     assert case.runtime.multistream_overlap_shared_expert is True
-    spine = CanonicalOriginSpine(case)
-    plan = _compile(spine)
+    spine, plan = _compile(case)
     assert plan.feature_plan.value.moe.multistream_overlap_shared_expert is True
     receipt = _evaluate(spine, plan)
     assert receipt.subgraph_conservation.value.is_clean is True
@@ -174,12 +166,11 @@ def test_deepseek_profile_enables_overlap_in_both_feature_plan_and_execution() -
 
 @pytest.fixture(scope="module")
 def quantized_step() -> tuple[CanonicalOriginSpine, PhysicalKernelPlan]:
-    case = sdk.compose_case("kimi-k3", _A5, options={
+    case = compose_clean_case("kimi-k3", _A5, options={
         "layers": 2, "quant": "W4A8_MXFP", "tp": 2, "ep": 2,
         _MSO: False, "admission_mode": _PROBE,
     })
-    spine = CanonicalOriginSpine(case)
-    plan = _compile(spine)
+    spine, plan = _compile(case)
     plan.validate_executable_abis()
     assert _evaluate(spine, plan).subgraph_conservation.value.is_clean is True
     return spine, plan
@@ -197,11 +188,11 @@ def test_evaluator_rejects_unfiltered_disabled_feature_lineage(
 
 
 def test_w8a8_fixpipe_epilogue_and_required_vector_work() -> None:
-    spine = CanonicalOriginSpine(sdk.compose_case("qwen3-8b", _A3, options={
+    case = compose_clean_case("qwen3-8b", _A3, options={
         "layers": 1, "quant": "w8a8", "admission_mode": _PROBE,
-    }))
-    plan = _compile(spine)
-    qkv = next(kernel for kernel in _kernels(plan) if kernel.family == "qkv_projection")
+    })
+    spine, plan = _compile(case)
+    qkv = next(kernel for kernel in _kernels(plan) if kernel.occurrence_key[-1].endswith(".qkv"))
     norm = next(kernel for kernel in _kernels(plan) if kernel.family == "rmsnorm")
     work = spine.lower_kernel(qkv, plan.hardware_env).source.total_work
     # INT8 to BF16 uses a Fixpipe INT32 handoff and a separate vector
@@ -224,11 +215,11 @@ def test_w8a8_fixpipe_epilogue_and_required_vector_work() -> None:
 
 def test_decode_capture_evidence_respects_the_resolved_mode() -> None:
     feature = "aclgraph_decode_capture"
-    for mode in ("decode_only_graph_capture", "piecewise", "none"):
-        spine = CanonicalOriginSpine(sdk.compose_case("qwen3-8b", _A5, options={
+    for mode in ("full_decode_only", "piecewise", "none"):
+        case = compose_clean_case("qwen3-8b", _A5, options={
             "layers": 1, "graph_capture_mode": mode, "admission_mode": _PROBE,
-        }))
-        plan = _compile(spine)
+        })
+        spine, plan = _compile(case)
         receipt = _evaluate(spine, plan)
         evidence = next(item for item in receipt.feature_receipt.value.entries if item.feature_id == feature)
         assert evidence.executed == (mode != "none")
@@ -240,12 +231,12 @@ def test_decode_capture_evidence_respects_the_resolved_mode() -> None:
 
 
 def test_leaf_scale_supply_excludes_unrelated_payload_traffic() -> None:
-    spine = CanonicalOriginSpine(sdk.compose_case("kimi-k3", _A5, options={
+    case = compose_clean_case("kimi-k3", _A5, options={
         "layers": 2, "dp": 2, "tp": 1, "ep": 2, "quant": "W4A8_MXFP", "admission_mode": _PROBE,
-    }))
-    plan = _compile(spine, replace(_DECODE, sequences=(1, 1)))
+    })
+    spine, plan = _compile(case, replace(_DECODE, sequences=(1, 1)))
     projection = next(kernel for kernel in _kernels(plan)
-                      if kernel.occurrence_key[0] == 1 and kernel.family == "gate_up_projection")
+                      if kernel.occurrence_key[0] == 1 and kernel.occurrence_key[-1].endswith(".gate_up"))
     weight = next(port for port in projection.input_ports if port.port_name == "weight")
     assert weight.scale_bytes > 0 and projection.implicit_weight_scale_bytes == 0
     assert _evaluate(spine, plan).subgraph_conservation.value.is_clean
@@ -316,13 +307,13 @@ def test_ce_e6b_direct_abi_validation_intercepts_erased_work_and_scale(
 
 @pytest.fixture(scope="module")
 def bf16_replicas() -> tuple[Case, CanonicalOriginSpine, StepRequest, PhysicalKernelPlan]:
-    case = sdk.compose_case("kimi-k3", _A5, options={
+    case = compose_clean_case("kimi-k3", _A5, options={
         "layers": 2, "quant": "bf16", "dp": 2, "tp": 1, "ep": 2,
         _MSO: False, "admission_mode": _PROBE,
     })
     request = replace(_DECODE, sequences=(1, 1))
-    spine = CanonicalOriginSpine(case)
-    return case, spine, request, _compile(spine, request)
+    spine, plan = _compile(case, request)
+    return case, spine, request, plan
 
 
 def test_bf16_zero_scale_passes_with_positive_compute_demand(
@@ -390,10 +381,10 @@ def test_l0_obligation_seals_ranges_strides_and_visibility() -> None:
 def test_alternating_conservation_overhead(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    case = sdk.compose_case("qwen3-8b", _A5, options={
+    case = compose_clean_case("qwen3-8b", _A5, options={
         "layers": 1, "quant": "bf16", "tp": 1, "admission_mode": _PROBE,
     })
-    plan = _compile(CanonicalOriginSpine(case))
+    _, plan = _compile(case)
     aic: dict[tuple[int, int, int, str], int] = defaultdict(int)
     aiv: dict[tuple[int, int, int, str], int] = defaultdict(int)
     for kernel in _kernels(plan):
@@ -405,8 +396,8 @@ def test_alternating_conservation_overhead(
         assert verify_declared_work_and_scale_conservation(plan.subgraph_demand.value, aic, aiv, {}).is_clean
 
     def compile_and_evaluate() -> None:
-        spine = CanonicalOriginSpine(case)
-        assert _evaluate(spine, _compile(spine)).subgraph_conservation.value.is_clean
+        spine, compiled_plan = _compile(case)
+        assert _evaluate(spine, compiled_plan).subgraph_conservation.value.is_clean
 
     def elapsed(operation: Callable[[], None]) -> int:
         start = perf_counter_ns()

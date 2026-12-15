@@ -13,11 +13,10 @@
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.conservation import logical_state_planes
-from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
+from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _PREPARE = "_minimax_qknorm_rope_cache_kernel"
@@ -29,18 +28,17 @@ pytestmark = pytest.mark.tier0
 @pytest.mark.parametrize("sku", ("Ascend910_9382", "Ascend950DT_9582"))
 @pytest.mark.parametrize("model", ("minimax-m3", "minimax-m3.1-flash"))
 def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str) -> None:
-    case = compose_case(model, sku, options={"layers": 4, "quant": "bf16"})
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE))
-    compiled = spine.compile_invocation(invocation.program, invocation)
-    physical = compiled.physical_plan
+    case = compose_pred_case(model, sku, options={"layers": 4, "quant": "bf16"})
+    _, _, logical_graph, physical = compile_pred_step(
+        case, StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE),
+    )
     physical.validate_executable_abis()
     receipt = physical.verify_work_conservation().value
     assert receipt.checked_entries > 0
     assert receipt.enforcement_mode == "strict_fail_closed"
     assert not receipt.violations
 
-    ops = {op.op_id: op for _, nodes in compiled.logical_nodes for op in nodes}
+    ops = {op.op_id: op for _, nodes in logical_graph.nodes_by_rank for op in nodes}
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}
     assert not any(
         "split_qkv_rmsnorm_mrope_kernel" in kernel.abi_binding.device_kernel_expansion
@@ -72,7 +70,7 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
         assert f"{prefix}.index_topk" not in ops
         assert ops[f"{prefix}.index_wq"].ports.alias_of.value.value == f"{prefix}.qkv"
         assert ops[f"{prefix}.index_wk"].ports.alias_of.value.value == f"{prefix}.qkv"
-        logical_nodes = {n.op_id: n for _, nodes in invocation.program.graph.nodes_by_rank for n in nodes}
+        logical_nodes = {n.op_id: n for _, nodes in logical_graph.nodes_by_rank for n in nodes}
         assert logical_state_planes(logical_nodes[f"{prefix}.rope"]) == ("kv_k", "kv_v", "dsa_index")
         prepare = rotary.native_implementation.value
         assert prepare.native_kinds == (_PREPARE,)
@@ -100,11 +98,10 @@ def test_minimax_native_caller_contracts_on_conserved_plan(model: str, sku: str)
 
 
 def test_minimax_a3_w8a8_shared_expert_uses_dequant_swiglu_quant() -> None:
-    case = compose_case("minimax-m3.1", "Ascend910_9382", options={"layers": 4, "quant": "w8a8"})
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE))
-    compiled = spine.compile_invocation(invocation.program, invocation)
-    physical = compiled.physical_plan
+    case = compose_pred_case("minimax-m3.1", "Ascend910_9382", options={"layers": 4, "quant": "w8a8"})
+    _, _, _, physical = compile_pred_step(
+        case, StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE),
+    )
     physical.validate_executable_abis()
     assert physical.verify_work_conservation().value.is_clean
     kernels = {kernel.occurrence_key[-1]: kernel for _, rank in physical.kernels_by_rank for kernel in rank}

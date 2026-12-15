@@ -62,11 +62,12 @@ def _build_minimal_valid_repo(root: Path) -> None:
         '[project]\nname = "mindie-agent"\n\n[project.scripts]\n',
     )
     init_all = sorted(ag015.PUBLIC_ENTRYPOINT_CONTRACT["init_all"])
+    lazy_aliases = dict(ag015.PUBLIC_ENTRYPOINT_CONTRACT["init_lazy_aliases"])
     init_lines = [
         "from . import api as _api_ref",
         "__all__ = " + repr(init_all),
         '_LAZY_SUBMODULES = frozenset({"api", "cli", "cohort_accuracy", "structure"})',
-        '_LAZY_ALIASES = {"cli_export": "mindie_agent.sim.cli.export", "cohort_comparison": "mindie_agent.sim.cohort_accuracy"}',
+        "_LAZY_ALIASES = " + repr(lazy_aliases),
     ]
     _write(root / "mindie_agent" / "sim" / "__init__.py", "\n".join(init_lines) + "\n")
     _write(root / "mindie_agent" / "sim" / "__main__.py", 'from mindie_agent.sim.cli import main\n')

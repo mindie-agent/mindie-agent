@@ -57,11 +57,11 @@ from typing import (
 
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS, profiles
+from mindie_agent.sim.backends.ascend import resolve_ascend_sku as resolve_hardware_sku
 from mindie_agent.sim.catalog.implementation_evidence import (
     operator_birth_certificate,
     operator_contract_wire,
 )
-from mindie_agent.sim.compose import compose_case, resolve_hardware_sku
 from mindie_agent.sim.hub.abi_resolver import ProbedAbiRegistry, resolve_abi_registry
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics, RecurrentSemantics
@@ -80,7 +80,6 @@ from mindie_agent.sim.prediction.fusion_regions import (
 )
 from mindie_agent.sim.prediction.spine import PreparedStep
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
@@ -88,10 +87,9 @@ from mindie_agent.sim.schema.json_wire import (
     JsonValue,
     PlainJsonValue,
     decode_json_object,
-    normalize_json_object,
     plain_json_value,
 )
-from mindie_agent.sim.schema.step import LoweringRequest, StepRequest
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.structure_native import WireMap
 
 REAL_NPU_TASK_TYPES: frozenset[str] = frozenset({
@@ -2673,8 +2671,8 @@ def _resolve_live_target_device(
 ) -> tuple[str, str]:
     """Bind an explicit target or a registered case SKU to its architecture."""
     machine = parsed_case.machine if parsed_case is not None else None
-    case_sku = resolve_hardware_sku(machine.sku) if machine is not None else None
-    override = resolve_hardware_sku(hardware_sku) if hardware_sku is not None else None
+    case_sku = resolve_hardware_sku(machine.sku)[0] if machine is not None else None
+    override = resolve_hardware_sku(hardware_sku)[0] if hardware_sku is not None else None
     if case_sku and override and case_sku != override:
         raise ModelingError(f"live_parity_device_conflict:--sku {override} conflicts with case SKU {case_sku}")
     sku = override or case_sku or (_DEFAULT_SKU_BY_ARCH.get(device_arch) if device_arch is not None else None)
@@ -3182,20 +3180,8 @@ def build_predicted_nodes_from_case(
     resolved_arch, _ = _resolve_live_target_device(
         case, device_arch=device_arch, hardware_sku=None,
     )
-    from mindie_agent.sim.compose.runtime import resolve_step_contracts
-
-    step_req = StepRequest(phase, tokens=tokens, context=context, sequences=sequences)
-    sc, qp, lp = resolve_step_contracts(case, step_req)
-    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-
-    prepared = CanonicalOriginSpine(case).lower(
-        case, LoweringRequest(step=Slot.of(step_req)),
-        scenario_contract=sc, runtime_quant_plan=qp, stack_lowering_plan=lp,
-    )
-    preds = build_predicted_nodes_from_prepared_step(
-        prepared, device_arch=resolved_arch, registry=registry,
-    )
-    return prepared, preds
+    del tokens, context, sequences, registry, resolved_arch
+    raise ModelingError("resolve_step_contracts_requires_sim_resolve")
 
 
 @dataclass(frozen=True, slots=True)
@@ -3552,8 +3538,8 @@ def _compose_offline_case(
         kwargs["sp"] = True
     if cfg.enable_sfa_dcp_sharded_indexer:
         kwargs["enable_sfa_dcp_sharded_indexer"] = True
-    case = plain_json_value(normalize_json_object(compose_case(cfg.model_id, sku, **kwargs)))
-    return _capture_record(case)
+    del sku, kwargs
+    raise ModelingError("compose_case_requires_sim_resolve")
 
 
 def build_offline_expected_nodes(

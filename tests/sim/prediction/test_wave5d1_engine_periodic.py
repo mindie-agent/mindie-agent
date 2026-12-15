@@ -62,6 +62,7 @@ from mindie_agent.sim.prediction.engine_periodic import (
     structural_equal,
 )
 from mindie_agent.sim.prediction.program.binding import RecipeContext, _IdentityValue
+from tests.sim.hub._fixtures import compose_hub_case
 
 pytestmark = pytest.mark.tier0
 
@@ -281,7 +282,6 @@ def _program_recipe_context(
 def test_b4_program_binding_and_audit_pure_ssa() -> None:
     from dataclasses import replace
 
-    from mindie_agent.sim import api
     from mindie_agent.sim.prediction.mechanism import Work
     from mindie_agent.sim.prediction.program.implementation_audit import (
         add_input_ports,
@@ -337,8 +337,8 @@ def test_b4_program_binding_and_audit_pure_ssa() -> None:
     seg_l = capture_segment_key(logical)
     assert seg_l is not None and seg_l.capture_pool_key == "pool0"
     assert capture_segment_key(phys) is None
-    case = api.compose_case("qwen3-32b", "Ascend910_9362", options={
-        "layers": 2, "quant": "bf16", "va_recommended": False,
+    case = compose_hub_case("qwen3-32b", "Ascend910_9362", options={
+        "layers": 2, "quant": "bf16",
         "prompt_tokens": 32, "output_tokens": 8, "concurrency": 1,
     })
     rt = replace(case.runtime, graph_mode="aclgraph", splitting_ops=Slot.of(("split_impl",)))
@@ -357,7 +357,6 @@ def test_b4_program_binding_and_audit_pure_ssa() -> None:
 def test_b4_program_invocation_kernel_groups_and_physical_key_pure_ssa() -> None:
     from dataclasses import replace
 
-    from mindie_agent.sim import api
     from mindie_agent.sim.ir.op_domain_contracts import KernelGroupBuffer, KernelGroupDeclaration
     from mindie_agent.sim.prediction.program.invocation import (
         InvocationPolicy,
@@ -404,8 +403,8 @@ def test_b4_program_invocation_kernel_groups_and_physical_key_pure_ssa() -> None
 
     # invocation identity, policy matching, and hardware_invocation
     recipe = _NoopRecipe()
-    case = api.compose_case("qwen3-32b", "Ascend910_9362", options={
-        "layers": 2, "quant": "bf16", "va_recommended": False,
+    case = compose_hub_case("qwen3-32b", "Ascend910_9362", options={
+        "layers": 2, "quant": "bf16",
         "prompt_tokens": 32, "output_tokens": 8, "concurrency": 1,
     })
     id_l = invocation_identity(case, logical_l1, "decode", device)

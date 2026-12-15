@@ -52,10 +52,10 @@ def _tool_result(response: dict) -> dict:
 
 
 def test_sim_json_trace_uses_shared_redaction(tmp_path):
-    model = ROOT / "tests/sim/fixtures/hf-standard-families/deepseek-v2-lite.json"
     op_id = f"ascend-node-12/{_PRIVATE_IP}"
-    run = _run(sys.executable, "-B", "-m", "mindie_agent", "sim", "compose", "--model", str(model),
-               "--hardware", "a3", "--prompt-tokens", "128", "--output-tokens", "8", "--json",
+    run = _run(sys.executable, "-B", "-m", "mindie_agent", "sim", "predict", "--step", "--model", "qwen3-8b",
+               "--hardware", "Ascend910_9362", "--prompt-tokens", "128", "--output-tokens", "8",
+               "--layers", "1", "--admission-tier", "counterfactual_hypothesis", "--json",
                env=(("MINDIE_DFX_TRACE", "1"), ("MINDIE_DFX_DIR", str(tmp_path)),
                     ("MINDIE_DFX_OP_ID", op_id)))
     assert run.exit_code == 0, run.stderr
@@ -410,7 +410,7 @@ def test_upgrade_bootstrap_receipt_and_cold_cli(tmp_path):
     assert sum(isinstance(node, (ast.Import, ast.ImportFrom)) for node in imports) <= 4
     check = _run(sys.executable, "-B", "-c", "import sys; from mindie_agent.sim.cli import parser; "
                  "parser(); assert not any(name.startswith("
-                 "('mindie_agent.sim.schema.case', 'mindie_agent.sim.schema.bench_matrix', "
+                 "('mindie_agent.sim.schema.runtime_contracts', 'mindie_agent.sim.schema.bench_matrix', "
                  "'mindie_agent.sim.ir', 'mindie_agent.sim.prediction')) for name in sys.modules)")
     assert check.exit_code == 0, check.stderr
 

@@ -14,10 +14,10 @@ from collections import Counter
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
 from mindie_agent.sim.hub.abi_resolver import _DECLARED_TRITON_ABIS
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim.hub._fixtures import compose_hub_case, evaluate_hub_step
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3 = "Ascend910_9362"
@@ -26,7 +26,7 @@ _A5 = "Ascend950DT_9582"
 
 def _kernel_symbols(model: str, hw: str, **opts: object) -> Counter[str]:
     dp = int(opts.get("dp", 1))
-    case = api.compose_case(model, hw, options={"admission_mode": _PROBE, "layers": 4, **opts})
+    case = compose_hub_case(model, hw, options={"admission_mode": _PROBE, "layers": 4, **opts})
     spine = CanonicalOriginSpine(case)
     inv = spine.resolve_invocation(StepRequest("decode", 1, 512, (1,) * dp, scope="model", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(inv.program, inv)
@@ -70,8 +70,8 @@ def test_dsv32_c8kv_dsv4_compressor_and_dsv41_flagship_isolation() -> None:
     assert d32["KvQuantSparseFlashAttention"] > 0
     assert d32["InterleaveRope"] > 0
     assert d32["_triton_rope_siso"] > 0
-    case = api.compose_case("deepseek-v3.2", _A3, options={"admission_mode": _PROBE, "layers": 4, **opts})
-    assert api.evaluate_step(case, StepRequest("decode", 1, 512, (1,) * 4, scope="model", admission_mode=_PROBE))
+    case = compose_hub_case("deepseek-v3.2", _A3, options={"admission_mode": _PROBE, "layers": 4, **opts})
+    assert evaluate_hub_step(case, StepRequest("decode", 1, 512, (1,) * 4, scope="model", admission_mode=_PROBE))
     d4 = _kernel_symbols("deepseek-v4-flash", _A3, quant="w4a8_dynamic", tp=1, dp=2, ep=2)
     assert d4["Compressor"] > 0 and d4["Muls"] > 0
     d41 = _kernel_symbols("deepseek-v4.1-flash", _A3, quant="w4a8", tp=1, dp=2, ep=2)

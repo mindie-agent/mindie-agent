@@ -11,8 +11,8 @@
 """Audit ordered Stage E device launches against profiler CSV occurrences.
 
 The JSON manifest has a ``cases`` array. Each case supplies ``case_id``,
-``family``, ``model``, ``hardware``, ``options`` for compose_case and ``step``
-for StepRequest. ``stack_pin`` selects a canonical Stage E stack and CANN
+``family``, ``model``, ``hardware``, ``options`` for ``from_launch`` and ``step``
+for ``StepWorkloadRequest``. ``stack_pin`` selects a canonical Stage E stack and CANN
 release. Positive cases supply ``captures`` mapping decimal physical
 rank IDs to CSV paths relative to the manifest. A CSV must contain exactly
 the profiler rows for the model step and rank under audit. Negative golden
@@ -33,7 +33,7 @@ import sys
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
@@ -46,11 +46,10 @@ from mindie_agent.contracts.abi_signatures import AbiSignatureRegistry
 from mindie_agent.contracts.stage_e_admission import (
     STAGE_E_ACTIVE_SKUS,
     STAGE_E_OFFICIAL_TRACK_PINS,
-    SimulationAdmissionMode,
     StackReleasePin,
 )
-from mindie_agent.sim.hub.abi_resolver import SuperKernelAbiBinding, load_cann_abi_snapshot
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.agent import predict
+from mindie_agent.sim.hub.abi_resolver import SuperKernelAbiBinding
 from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
@@ -60,14 +59,20 @@ from mindie_agent.sim.ir.physical_plan import (
     PhysicalTensorLayout,
     kernel_work_totals,
 )
-from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.public.sdk import compose_case
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import (
+    DecodeRequest,
+    DenoiseRequest,
+    PrefillRequest,
+    SimDiagnosticError,
+    StepWorkloadRequest,
+    VerifyRequest,
+    from_launch,
+)
 
 _TIER_ONE_FAMILY_COUNT = 7
 _NEGATIVE_GOLDEN_COUNT = 33
-_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 class Launch(NamedTuple):
@@ -2367,37 +2372,140 @@ def reject_prediction_overrides(value: object) -> None:
             reject_prediction_overrides(item)
 
 
+def _step_request_from_manifest(step: Mapping[str, object]) -> StepWorkloadRequest:
+    phase = str(step.get("phase") or "decode").strip().lower()
+    raw_seqs = step.get("sequences")
+    if isinstance(raw_seqs, list) and raw_seqs and all(type(item) is int for item in raw_seqs):
+        seq_ctxs = tuple(int(item) for item in raw_seqs)
+        bs, ctx = len(seq_ctxs), max(seq_ctxs)
+    else:
+        seq_ctxs = ()
+        bs = int(raw_seqs) if isinstance(raw_seqs, int) and not isinstance(raw_seqs, bool) else 1
+        ctx_raw = step.get("context")
+        ctx = int(ctx_raw) if isinstance(ctx_raw, int) and not isinstance(ctx_raw, bool) else 1024
+    tokens_raw = step.get("tokens")
+    tokens = int(tokens_raw) if isinstance(tokens_raw, int) and not isinstance(tokens_raw, bool) else 1
+    if phase == "prefill":
+        prefix_raw = step["prefix_tokens"] if "prefix_tokens" in step else step.get("prefix_len")
+        prefix = int(prefix_raw) if isinstance(prefix_raw, int) and not isinstance(prefix_raw, bool) else 0
+        prompt_len = max(1, tokens if tokens > 1 else ctx)
+        return PrefillRequest(bs=bs, prompt_len=prompt_len, prefix_len=min(prefix, max(0, prompt_len - 1)))
+    if phase == "verify":
+        prop_raw = step["proposal_tokens"] if "proposal_tokens" in step else max(1, tokens - 1)
+        prop = int(prop_raw) if isinstance(prop_raw, int) and not isinstance(prop_raw, bool) else 1
+        return VerifyRequest(bs=bs, ctx=ctx, proposal_tokens=prop)
+    if phase in {"denoise", "denoise_step"}:
+        lat_raw = step["latent_tokens"] if "latent_tokens" in step else max(1, tokens)
+        lat = int(lat_raw) if isinstance(lat_raw, int) and not isinstance(lat_raw, bool) else max(1, tokens)
+        return DenoiseRequest(bs=bs, latent_tokens=lat)
+    if seq_ctxs:
+        return DecodeRequest(bs=bs, ctx=ctx, context_lens=seq_ctxs)
+    return DecodeRequest(bs=bs, ctx=ctx)
+
+
+def _launch_inputs_from_options(
+    model: str,
+    options: Mapping[str, object],
+    pin: StackReleasePin | None,
+    cann_version: str | None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    payload: dict[str, object] = {"model": model}
+    overrides: dict[str, object] = {}
+    parallel: dict[str, object] = {}
+    additional: dict[str, object] = {}
+    speculative: dict[str, object] = {}
+    compilation: dict[str, object] = {}
+    workload: dict[str, object] = {}
+    expert: dict[str, object] = {}
+    if pin is not None:
+        payload["stack_pin"] = pin.value
+    if cann_version is not None:
+        payload["cann_version"] = cann_version
+    for axis in ("tp", "dp", "ep", "pp", "pcp", "dcp", "cp", "sp"):
+        if axis in options and options[axis] is not None:
+            parallel[axis] = options[axis]
+    if "pp_layer_partition" in options and options["pp_layer_partition"] is not None:
+        overrides["parallel.pp_layer_partition"] = options["pp_layer_partition"]
+    for src_key, add_key in (
+        ("enable_fused_mc2", "enable_fused_mc2"), ("fused_mc2", "enable_fused_mc2"),
+        ("enable_flashcomm1", "enable_flashcomm1"), ("flashcomm1", "enable_flashcomm1"),
+        ("enable_force_eplb", "enable_force_eplb"), ("force_eplb", "enable_force_eplb"),
+        ("enable_mlapo", "enable_mlapo"), ("mlapo", "enable_mlapo"),
+        ("enable_shared_expert_dp", "enable_shared_expert_dp"),
+        ("multistream_overlap_shared_expert", "multistream_overlap_shared_expert"),
+        ("multistream_shared_expert", "multistream_overlap_shared_expert"),
+        ("enable_npugraph_ex", "enable_npugraph_ex"), ("npugraph_ex", "enable_npugraph_ex"),
+        ("enable_sfa_dcp_sharded_indexer", "sfa_dcp_sharded_indexer"),
+        ("sfa_dcp_sharded_indexer", "sfa_dcp_sharded_indexer"),
+        ("scoped_tp_config", "finegrained_tp_config"), ("scoped_tp", "finegrained_tp_config"),
+    ):
+        if src_key in options and options[src_key] is not None:
+            additional[add_key] = options[src_key]
+    if "quant" in options and options["quant"] is not None:
+        raw_q = options["quant"]
+        payload["quantization"] = str(raw_q["name"]) if isinstance(raw_q, Mapping) and "name" in raw_q else str(raw_q)
+    for k in ("kv_cache_dtype", "indexer_kv_dtype", "role", "block_size", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+        if k in options and options[k] is not None:
+            payload[k] = options[k]
+    if (gm := options.get("graph_capture_mode") or options.get("cudagraph_mode")) is not None:
+        compilation["cudagraph_mode"] = str(gm)
+    for src_key, spec_key in (
+        ("spec_method", "method"), ("mtp_proposal_tokens", "num_speculative_tokens"),
+        ("proposal_tokens", "num_speculative_tokens"), ("mtp_acceptance_length", "acceptance_length"),
+        ("draft_model", "draft_model"), ("draft_enforce_eager", "draft_enforce_eager"),
+        ("recover_ssm", "recover_ssm"),
+    ):
+        if src_key in options and options[src_key] is not None:
+            speculative[spec_key] = options[src_key]
+    for wl_key in ("prompt_tokens", "output_tokens", "concurrency", "prefix_tokens"):
+        if wl_key in options and options[wl_key] is not None:
+            workload[wl_key] = options[wl_key]
+    for exp_key in ("layers", "n_routed_experts", "num_experts_per_tok", "promote_dense_to_moe", "language_model_only"):
+        if exp_key in options and options[exp_key] is not None:
+            expert[exp_key] = options[exp_key]
+    if parallel:
+        payload["parallel"] = parallel
+    if additional:
+        payload["additional_config"] = additional
+    if speculative:
+        payload["speculative_config"] = speculative
+    if compilation:
+        payload["compilation_config"] = compilation
+    if workload:
+        payload["workload"] = workload
+    if expert:
+        overrides["expert"] = expert
+    if "serve_argv" in options and options["serve_argv"] is not None:
+        payload["serve_argv"] = options["serve_argv"]
+    return payload, overrides
+
+
 def _audit_case(entry: dict, root: Path) -> dict:
     reject_prediction_overrides(entry)
     expected_error = entry.get("expected_error")
     result = {"case_id": entry["case_id"], "family": entry["family"], "negative": expected_error is not None}
     if entry["hardware"] not in STAGE_E_ACTIVE_SKUS:
         raise ValueError(f"{entry['case_id']}: expected a canonical Stage E hardware SKU")
-    options = {**entry["options"], "admission_mode": _PROBE}
-    step = dict(entry["step"])
-    if isinstance(step.get("sequences"), list):
-        step["sequences"] = tuple(step["sequences"])
-    request = StepRequest(**{**step, "admission_mode": _PROBE})
+    request = _step_request_from_manifest(entry["step"])
     pin = StackReleasePin(entry["stack_pin"]) if "stack_pin" in entry else None
     version = STAGE_E_OFFICIAL_TRACK_PINS[pin] if pin is not None else None
     try:
-        case = compose_case(entry["model"], entry["hardware"], options=options)
-        if pin is not None and version is not None:
-            environment = replace(case.runtime.environment_declaration, cann_version=version)
-            case = replace(case, runtime=replace(
-                case.runtime, stack_version=pin.value,
-                environment=Slot.of(environment),
-            ))
-            providers = case.runtime.environment_declaration.installed_providers
-            snapshot = load_cann_abi_snapshot(case.machine.arch_family, version, installed_providers=providers)
-            spine = CanonicalOriginSpine(case, abi_snapshot=Slot.of(snapshot))
-        else:
-            spine = CanonicalOriginSpine(case)
-        invocation = spine.resolve_invocation(request)
-        plan = spine.compile_physical_plan(invocation.program, invocation)
+        payload, overrides = _launch_inputs_from_options(entry["model"], entry["options"], pin, version)
+        spec, launch_receipt = from_launch(
+            payload,
+            hardware=entry["hardware"],
+            overrides=overrides or {},
+            admission_tier="structural_probe",
+        )
+        scenario = resolve_scenario(spec, launch_receipt=launch_receipt)
+        resolved_step = resolve_step(scenario, request)
+        prediction = predict(resolved_step)
+        if prediction.physical_plan is None or prediction.evaluated_origin is None:
+            raise ModelingError("launch_parity_requires_native_origin_evaluation")
+        plan = prediction.physical_plan
         plan.validate_executable_abis()
-        receipt = spine.evaluate(plan, request.scope)
-    except ModelingError as exc:
+        receipt = prediction.evaluated_origin
+    except (ModelingError, SimDiagnosticError) as exc:
         diagnostic = str(exc)
         return {**result, "passed": bool(expected_error and expected_error in diagnostic), "diagnostic": diagnostic}
     if expected_error is not None:

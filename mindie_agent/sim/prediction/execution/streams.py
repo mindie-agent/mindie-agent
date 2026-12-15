@@ -60,9 +60,9 @@ from ..program.binding import _ServiceCurve as _ServiceCurve
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.bindings import PrimitiveTableBinding
     from mindie_agent.sim.primitives.schema import PrimitiveTable
-    from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.hardware import Device, FrozenHardwareView
     from mindie_agent.sim.schema.json_wire import JsonObject
+    from mindie_agent.sim.schema.runtime_contracts import Case
 
     from ..mechanism import Geometry, OperatorPlan
     from ..network.cost import CostLedger, CostModel, OpCost, _RegimeOptions

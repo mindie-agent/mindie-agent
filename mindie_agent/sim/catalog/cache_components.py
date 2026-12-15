@@ -35,7 +35,7 @@ from .cache_traits import kv_producer_dtype
 from .context_parallel import dcp_indexer_sharded, layer_dcp_degree
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.runtime_contracts import Software
 
 C8_SCALE_RESERVED_BYTES = 4
 
@@ -259,7 +259,7 @@ def _gqa_layer_row_bytes(
     v_dim = int(plan.v_head_dim or k_dim)
     key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=Slot.of(plan), phase=phase)
     if int8_fa3 or key_fmt.dtype == val_fmt.dtype == "int8":
-        from mindie_agent.sim.schema.stack import stack_runtime_policy
+        from mindie_agent.sim.schema.stack_contracts import stack_runtime_policy
 
         stack = runtime.value.stack_context.stack_id if runtime.present else ""
         overrides = stack and stack_runtime_policy(stack).quantized_kv_producer_overrides

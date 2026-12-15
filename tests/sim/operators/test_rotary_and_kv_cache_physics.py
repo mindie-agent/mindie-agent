@@ -14,9 +14,11 @@ from dataclasses import replace
 from math import ceil
 
 import pytest
+from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import compose_clean_case as compose_case
+from _support.clean_step import compose_clean_case as compose_origin_case
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import _calibrated_stars_spec, _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
@@ -34,8 +36,6 @@ from mindie_agent.sim.prediction.operators.rotary.common import (
 from mindie_agent.sim.prediction.runtime.host_submission import StarsDescriptorQueue, StarsSpec
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.api_support import compile_origin_step
-from mindie_agent.sim.public.sdk import compose_case as compose_origin_case
 from mindie_agent.sim.schema.step import StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -48,10 +48,7 @@ _SPLIT_MROPE = "split_qkv_rmsnorm_mrope_kernel"
 def _qwen_cache(sku, request):
     case = compose_case("qwen3-32b", sku, admission_mode=_PROBE, tp=2, layers=1, quant="w8a8",
                         prompt_tokens=2048, output_tokens=2)
-    spine = CanonicalOriginSpine(parse_case(case))
-    env = spine.resolve_environment(request)
-    invocation = spine.resolve_invocation(request, environment=env)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    spine, env, _, plan = compile_origin_step(case, request)
     cache = next(op for _, ops in plan.kernels_by_rank for op in ops if op.family == "cache_store")
     assert cache.abi_binding.launch_path == "torch_npu"
     leaf = spine.lower_kernel(cache, env.hardware).source

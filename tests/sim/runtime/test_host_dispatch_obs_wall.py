@@ -18,8 +18,10 @@ from itertools import pairwise
 from time import monotonic_ns
 
 import pytest
+from _support.clean_step import build_clean_spec, compose_clean_case, evaluate_clean_step
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim import api
+from mindie_agent.sim.export.bundle import project_sealed_winner
+from mindie_agent.sim.frontend.driver import build_logical_graph
 from mindie_agent.sim.ir.origin_receipt import ObsWallTiming
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.api import predict
@@ -37,10 +39,11 @@ from mindie_agent.sim.prediction.runtime.host_submission import (
     settle_obs_wall,
 )
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
-from mindie_agent.sim.public.origin import _discover_model_archetypes, finalize_evaluation
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+from mindie_agent.sim.spec import VerifyRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A5 = "Ascend950DT_9582"
@@ -98,7 +101,7 @@ def test_shared_signal_counts_once_per_signal_across_consumers() -> None:
 
 @pytest.fixture
 def isolated_replay():
-    case = api.compose_case("qwen3-8b", _A5, options={
+    case = compose_clean_case("qwen3-8b", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "num_devices": 1,
         "prompt_tokens": 32, "output_tokens": 4, "concurrency": 1,
     })
@@ -114,7 +117,7 @@ def isolated_replay():
 def test_isolated_pd_preserves_origin_wall_and_reserves_only_forward(isolated_replay) -> None:
     case, replay = isolated_replay
     view = RequestView.create("request", 1, 128, True, "decode")
-    evaluated = api.evaluate_step(case, StepRequest("decode", 1, 128, requests=(view,), admission_mode=_PROBE))
+    evaluated = evaluate_clean_step(case, StepRequest("decode", 1, 128, requests=(view,), admission_mode=_PROBE))
     assert isinstance(evaluated, OriginStepEvaluation)
     origin = evaluated.evaluated_origin
     sealed = origin.summary.obs_wall.value
@@ -160,21 +163,22 @@ def test_pd_retirement_trace_attributes_scheduler_and_completion(isolated_replay
 
 
 def test_mtp_origin_archetypes_follow_the_executed_dspark_slot() -> None:
-    case = api.compose_case("deepseek-v4.1-flash", "Ascend910_9362", options={
+    opts = {
         "admission_mode": _PROBE, "layers": 4, "tp": 1, "spec_method": "dspark",
         "mtp_proposal_tokens": 1, "mtp_acceptance_length": 1.0,
-    })
+    }
+    case = compose_clean_case("deepseek-v4.1-flash", "Ascend910_9362", options=opts)
     aux = case.model.auxiliary.value
     assert not aux.mtp.present
     dspark = aux.dspark
     assert dspark.value.kind == "dspark"
-    archetypes, schedule, _, _, layers = _discover_model_archetypes(case, include_draft=True)
-    draft = [entry for entry in archetypes if entry.scope == "draft"]
-    draft_schedule = [entry for entry in schedule if entry.scope == "draft"]
-    assert layers == dspark.value.layers > 0
-    assert draft and all("DSpark" in entry.title for entry in draft)
-    assert draft_schedule and all("DSpark" in entry.label for entry in draft_schedule)
-    assert {entry.archetype_id for entry in draft_schedule} == {entry.archetype_id for entry in draft}
+    assert dspark.value.layers > 0
+    scenario = resolve_scenario(build_clean_spec("deepseek-v4.1-flash", "Ascend910_9362", options=opts))
+    built = build_logical_graph(resolve_step(scenario, VerifyRequest(bs=1, ctx=128, proposal_tokens=1)))
+    draft_nodes = [node for node in built.nodes_by_rank[0][1] if node.op_id.startswith("draft0.")]
+    draft_layers = {node.layer_idx for node in draft_nodes if node.layer_idx >= 0}
+    assert len(draft_layers) == dspark.value.layers
+    assert any(node.op_id == "draft0.proposals" for node in draft_nodes)
 
 
 @pytest.mark.parametrize("mode", ("full", "piecewise", "shipping_eager", "raw_eager"))
@@ -182,12 +186,12 @@ def test_origin_wall_is_monotonic_at_capture_bucket_edges(mode: str) -> None:
     options = {"admission_mode": _PROBE, "layers": 1, "tp": 1, "concurrency": _BUCKET + 1,
                "graph_capture_mode": mode if mode in {"full", "piecewise"} else "none",
                "raw_eager": mode == "raw_eager"}
-    case = api.compose_case("qwen3-8b", _A5, options=options)
+    case = compose_clean_case("qwen3-8b", _A5, options=options)
     timings = []
     buckets = []
     for sequences in (_BUCKET - 1, _BUCKET, _BUCKET + 1):
         request = StepRequest("decode", 1, 128, sequences, scope="model", admission_mode=_PROBE)
-        evaluated = api.evaluate_step(case, request)
+        evaluated = evaluate_clean_step(case, request)
         assert isinstance(evaluated, OriginStepEvaluation)
         summary = evaluated.evaluated_origin.summary
         timing = summary.obs_wall.value
@@ -213,7 +217,7 @@ def test_origin_wall_is_monotonic_at_capture_bucket_edges(mode: str) -> None:
 
 
 def test_two_async_decode_steps_observe_result_before_next_dispatch() -> None:
-    case = api.compose_case("qwen3-8b", _A5, options={
+    case = compose_clean_case("qwen3-8b", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "concurrency": 1,
         "async_scheduling": True, "graph_capture_mode": "full",
         "prompt_tokens": 32, "output_tokens": 4,
@@ -238,21 +242,20 @@ def test_two_async_decode_steps_observe_result_before_next_dispatch() -> None:
 
 
 def test_speculative_origin_preserves_eagle3_labels_and_clock() -> None:
-    case = api.compose_case("qwen3-8b", _A5, options={
+    case = compose_clean_case("qwen3-32b", _A5, options={
         "admission_mode": _PROBE, "layers": 4, "tp": 1, "spec_method": "eagle3",
+        "draft_model": "angelslim/qwen3-32b_eagle3",
         "mtp_proposal_tokens": 2, "mtp_acceptance_length": 1.0,
-        "graph_capture_mode": "decode_only_graph_capture", "prompt_tokens": 512, "output_tokens": 16,
+        "graph_capture_mode": "full_decode_only", "prompt_tokens": 512, "output_tokens": 16,
     })
     request = StepRequest("decode", 3, 512, 1, scope="model", admission_mode=_PROBE)
-    evaluated = api.evaluate_step(case, request)
+    evaluated = evaluate_clean_step(case, request)
     assert isinstance(evaluated, OriginStepEvaluation)
-    origin = finalize_evaluation(case, request=request, step_eval=evaluated)
-    assert origin.bundle.spec_method == "EAGLE3"
-    draft = [entry for entry in origin.bundle.archetypes if entry.scope == "draft"]
-    assert draft and all("EAGLE3" in entry.title for entry in draft)
+    bundle = project_sealed_winner(evaluated.evaluated_origin, evaluated.physical_plan, request, model_name="qwen3-32b")
+    assert bundle.spec_method.upper() == "EAGLE3"
     timing = evaluated.evaluated_origin.summary.obs_wall.value
     _assert_complement(timing)
-    assert origin.bundle.kpi_receipt.value.obs_wall.value == timing
+    assert bundle.kpi_receipt.value.obs_wall.value == timing
 
 
 @pytest.mark.live_npu

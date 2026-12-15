@@ -15,14 +15,18 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields, replace
 from functools import cache
+from json import dumps as json_dumps
 from math import isfinite
 from pathlib import Path
 from random import Random
+from tempfile import TemporaryDirectory
 from typing import Literal, TypeVar
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import audit_post_lowering_capture, compile_logical_step
 from mindie_agent.sim.hardware_derivation import derive_hardware_sku
+from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import kernel_receipt
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -69,9 +73,19 @@ from mindie_agent.sim.ir.physical_plan import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.primitives.loader import load_primitives
-from mindie_agent.sim.public.sdk import compose_case
-from mindie_agent.sim.schema.case import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
+from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    HardwareTarget,
+    OptimizationSpec,
+    ParallelSpec,
+    PrefillRequest,
+    RuntimeEnv,
+    SimulationSpec,
+    WorkloadSpec,
+)
 from tests.property._pbt import for_all
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -151,13 +165,94 @@ def _kernel(
     )
 
 
-def _compile(
-    case: Case, request: StepRequest,
-) -> tuple[CanonicalOriginSpine, PhysicalKernelPlan]:
-    spine = CanonicalOriginSpine(case)
-    environment = spine.resolve_environment(request)
-    invocation = spine.resolve_invocation(request, environment=environment)
-    return spine, spine.compile_physical_plan(invocation.program, invocation)
+def _resolve_inline_scenario(
+    config: dict[str, str | int | bool | list[str]],
+    sku: str,
+    *,
+    num_devices: int = 1,
+    tp: int = 1,
+    dp: int = 1,
+    ep: int = 1,
+    sp: bool = False,
+    raw_eager: bool = False,
+    moe_comm_mode: Literal["alltoall"] | None = None,
+    fused_mc2: int | None = None,
+    graph_capture: Literal["eager", "piecewise", "full"] | None = None,
+) -> ResolvedScenario:
+    with TemporaryDirectory(prefix="mindie-pbt-lstar-") as stage:
+        cfg_path = Path(stage) / "config.json"
+        cfg_path.write_text(json_dumps(config), encoding="utf-8")
+        raw_dtype = str(config.get("torch_dtype", "bfloat16"))
+        quant = "fp16" if raw_dtype == "float16" else "bf16"
+        spec = SimulationSpec(
+            model=str(cfg_path),
+            hardware=HardwareTarget(sku=sku, num_devices=num_devices),
+            parallel=ParallelSpec(tp=tp, dp=dp, ep=ep, pp=1, sp=True if sp else UNSET),
+            env=RuntimeEnv(
+                stack="raw_eager" if raw_eager else UNSET,
+                cann_version="9.3",
+            ),
+            opt=OptimizationSpec(
+                quant=quant,
+                graph_capture=graph_capture if graph_capture is not None else ("eager" if raw_eager else UNSET),
+                moe_comm_mode=moe_comm_mode if moe_comm_mode is not None else UNSET,
+                fused_mc2=fused_mc2 if fused_mc2 is not None else UNSET,
+                feature_track="eager" if raw_eager else UNSET,
+            ),
+            workload=WorkloadSpec(prompt_tokens=16, output_tokens=2, concurrency=1),
+            admission_tier="structural_probe",
+        )
+        scenario = resolve_scenario(spec, enforce_production_admission=False)
+        model_name = str(config.get("name") or "pbt-inline-model")
+        return replace(scenario, model_spec=replace(scenario.model_spec, name=model_name))
+
+
+def _compile_scenario(
+    scenario: ResolvedScenario,
+    workload_request: DecodeRequest | PrefillRequest,
+    *,
+    scope: Literal["model", "body"] = "model",
+    exclude_optimizations: tuple[str, ...] = (),
+) -> tuple[Case, CanonicalOriginSpine, PhysicalKernelPlan]:
+    resolved_step = resolve_step(scenario, workload_request)
+    compiled = compile_logical_step(resolved_step)
+    bridge = compiled.build_result.bridge
+    case = bridge.case
+    feature_options = (
+        Slot.of(FeatureRequestOptions(exclude_optimizations=frozenset(exclude_optimizations)))
+        if exclude_optimizations
+        else EMPTY_SLOT
+    )
+    spine = CanonicalOriginSpine(
+        case,
+        primitive_table=Slot.of(bridge.primitive_table),
+        feature_options=feature_options,
+        resource_fusion=False,
+    )
+    if not exclude_optimizations and scope == bridge.request.scope:
+        return case, spine, compiled.physical_plan
+    step_req = replace(bridge.request, scope=scope)
+    env = spine.resolve_environment_from_contracts(
+        step_req,
+        bridge.scenario_contract,
+        bridge.quant_plan,
+        bridge.lowering_plan,
+    )
+    raw_plan = spine.compile_logical_program(
+        compiled.verified_program,
+        environment=env,
+        request=step_req,
+        request_views=bridge.request_views,
+        resource_fusion=False,
+    )
+    plan, _ = audit_post_lowering_capture(
+        capture_intent=compiled.build_result.capture_intent,
+        verified_program=compiled.verified_program,
+        physical_plan=raw_plan,
+        bridge=bridge,
+        env=env,
+    )
+    return case, spine, plan
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,14 +304,12 @@ def test_unseen_model_composes_and_evaluates_with_bound_runtime(
                            rng.choice((1, 2, 4)))
 
     def check(shape: _ModelShape) -> None:
-        case = compose_case(shape.config(), _SKUS[arch], options={
-            "admission_mode": _PROBE,
-            "num_devices": 1, "tp": 1, "dp": 1, "ep": 1, "prompt_tokens": 16, "output_tokens": 2,
-            # The fused split-QKV, RMSNorm and MRoPE Triton ABI requires BF16.
-            "exclude_optimizations": ("qkv_norm_rope_fusion",) if dtype == "fp16" else (),
-        })
-        request = StepRequest("decode", context=16, sequences=2, scope="model", admission_mode=_PROBE)
-        spine, plan = _compile(case, request)
+        scenario = _resolve_inline_scenario(shape.config(), _SKUS[arch])
+        case, spine, plan = _compile_scenario(
+            scenario,
+            DecodeRequest(bs=2, ctx=16),
+            scope="model",
+        )
         assert plan.hardware_env.soc_arch == arch
         assert (case.model.hidden_size, case.model.layers, case.model.num_experts, case.model.vocab_size,
                 case.model.activation_dtype, case.model.num_heads, case.model.num_kv_heads) == (
@@ -227,7 +320,7 @@ def test_unseen_model_composes_and_evaluates_with_bound_runtime(
         assert ops
         for op in ops:
             op.validate_executable_abi()
-        receipt = spine.evaluate(plan, request.scope)
+        receipt = spine.evaluate(plan, "model")
         assert receipt.summary.step_span_us > 0
         _assert_bound(receipt.summary.step_span_us, receipt.summary.l_star_step_us)
         assert {row.occurrence_key for row in receipt.kernels} == {op.occurrence_key for op in ops}
@@ -301,12 +394,8 @@ def _prepare_replay(arch: _Arch) -> _Replay:
     # The compiled baseline depends only on inline geometry and bundled
     # simulator assets. Each evaluation replaces its kernel plan immutably.
     shape = _ModelShape(512, 1, 0, 1024, "bf16", 8, 2)
-    case = compose_case(shape.config(), _SKUS[arch], options={
-        "admission_mode": _PROBE,
-        "num_devices": 2, "tp": 1, "dp": 1, "ep": 1,
-        "prompt_tokens": 16, "output_tokens": 2, "raw_eager": True,
-    })
-    spine, plan = _compile(case, StepRequest("decode", context=16, scope="model", admission_mode=_PROBE))
+    scenario = _resolve_inline_scenario(shape.config(), _SKUS[arch], num_devices=2, tp=2, raw_eager=True)
+    _, spine, plan = _compile_scenario(scenario, DecodeRequest(bs=1, ctx=16), scope="model")
     return _Replay(spine, plan)
 
 
@@ -774,15 +863,18 @@ class _Transport:
 
 
 def _transport(
-    sample: _Transport, phase: Literal["prefill", "decode"], spine: CanonicalOriginSpine,
+    sample: _Transport, phase: Literal["prefill", "decode"], scenario: ResolvedScenario,
 ) -> tuple[int, float]:
     # Compose and lower from requests so the guard covers construction of the
     # route witness and the transport leaf's consumption of that witness.
-    request = (StepRequest("prefill", tokens=sample.num_tokens, scope="body", admission_mode=_PROBE) if phase == "prefill"
-               else StepRequest("decode", context=16, sequences=sample.num_tokens, scope="body", admission_mode=_PROBE))
-    environment = spine.resolve_environment(request)
-    invocation = spine.resolve_invocation(request, environment=environment)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    wl_req: DecodeRequest | PrefillRequest = (
+        PrefillRequest(bs=1, prompt_len=sample.num_tokens)
+        if phase == "prefill"
+        else DecodeRequest(bs=sample.num_tokens, ctx=16)
+    )
+    _, spine, plan = _compile_scenario(
+        scenario, wl_req, scope="body",
+    )
     (dispatch,) = (op for _, ops in plan.kernels_by_rank for op in ops
                    if isinstance(op.spec, MoeDispatchKernelSpec) and op.spec.stage == "dispatch")
     assert dispatch.hccl_group.present and len(dispatch.hccl_group.value.ranks) == 2
@@ -793,18 +885,21 @@ def _transport(
     return row.link_bytes, row.duration_us
 
 
-def _transport_spine(sample: _Transport) -> CanonicalOriginSpine:
+def _transport_scenario(sample: _Transport) -> ResolvedScenario:
     heads = max(8, sample.hidden // 128)
     shape = _ModelShape(sample.hidden, 1, 16, 1024, sample.dtype, heads, 2)
-    case = compose_case(shape.config(top_k=sample.top_k), _SKUS[sample.arch], options={
-        "admission_mode": _PROBE,
-        "tp": 2, "dp": 1, "ep": 2, "num_devices": 2, "prompt_tokens": 16, "output_tokens": 2,
-        "moe_comm_mode": "alltoall", "enable_fused_mc2": 0,
-        # Split live tokens across the two source ranks without capture padding.
-        "sp": True, "graph_capture_mode": "none",
-        "exclude_optimizations": ("qkv_norm_rope_fusion",),
-    })
-    return CanonicalOriginSpine(case)
+    return _resolve_inline_scenario(
+        shape.config(top_k=sample.top_k),
+        _SKUS[sample.arch],
+        num_devices=2,
+        tp=2,
+        dp=1,
+        ep=2,
+        sp=True,
+        moe_comm_mode="alltoall",
+        fused_mc2=0,
+        graph_capture="eager",
+    )
 
 
 # Each case compiles both phases for twelve full multi-die payload pairs.
@@ -824,9 +919,11 @@ def test_moe_transport_preserves_assignment_payload(request, axis: str, strict: 
     def check(sample: _Transport) -> None:
         bigger = replace(sample, **{axis: 2 * getattr(sample, axis)})
         phase = "prefill" if axis == "num_tokens" else "decode"
-        spine = _transport_spine(sample)
-        low_bytes, low_us = _transport(sample, phase, spine)
-        high_bytes, high_us = _transport(bigger, phase, spine if axis == "num_tokens" else _transport_spine(bigger))
+        scenario = _transport_scenario(sample)
+        low_bytes, low_us = _transport(sample, phase, scenario)
+        high_bytes, high_us = _transport(
+            bigger, phase, scenario if axis == "num_tokens" else _transport_scenario(bigger),
+        )
         # Two TP source ranks partition assignments once. Half of each source's
         # BF16/FP16 rows go to its peer. The receipt prices one representative.
         expected = sample.num_tokens * sample.top_k * sample.hidden * 2 // (2 * 2)

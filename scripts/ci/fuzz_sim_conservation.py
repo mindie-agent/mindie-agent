@@ -47,11 +47,9 @@ from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.backends.ascend_channels import default_ranks_per_node
 from mindie_agent.sim.catalog.context_parallel import legal_dcp_values
-from mindie_agent.sim.compose.inputs import infer_workload_domain
-from mindie_agent.sim.compose.runtime import resolve_step_contracts
 from mindie_agent.sim.ir.bindings import canonical_json_value
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import ARCHITECTURE_PRESET_CATALOG, CATALOG, load_model
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.speculative import SpeculativeSpec
@@ -80,10 +78,20 @@ from scripts.ci.sim.math_fuzz_pairs import (
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
     from mindie_agent.sim.schema.bench_matrix import OperatorMatrixManifest, OperatorMatrixRow
-    from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.report import EvaluationReceipt, OriginReceipt
+    from mindie_agent.sim.schema.runtime_contracts import Case
     from mindie_agent.sim.schema.step import StepEvaluation, StepRequest
+    from mindie_agent.sim.spec import SimulationSpec, StepWorkloadRequest
+
+
+def infer_workload_domain(model: ModelSpec) -> str:
+    """Infer workload domain (diffusion/vlm/llm) from clean-sheet ModelSpec."""
+    if model.domain == "diffusion":
+        return "diffusion"
+    if model.domain == "vlm" or model.vision.present or dict(model.catalog_facts).get("vision_declared") is True:
+        return "vlm"
+    return "llm"
 
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -140,26 +148,70 @@ class Config:
     def spec_label(self) -> str:
         return f"{self.proposals}->{self.accepted}" if self.proposals else "none"
 
-    def compose(self, *, shared_expert_overlap: bool | None = None) -> tuple[Case, StepRequest]:
-        from mindie_agent.sim import api
-        from mindie_agent.sim.schema.step import StepRequest
+    def to_spec(self, *, shared_expert_overlap: bool | None = None) -> SimulationSpec:
+        from mindie_agent.sim.spec import (
+            UNSET,
+            ExpertOverrides,
+            HardwareTarget,
+            OptimizationSpec,
+            ParallelSpec,
+            SimulationSpec,
+            SpeculationSpec,
+            WorkloadSpec,
+        )
 
         model = load_model(self.model)
-        case = api.compose_case(self.model, self.sku, options={
-            "admission_mode": _PROBE,
-            "language_model_only": infer_workload_domain(model) == "vlm"
-            or dict(model.catalog_facts).get("vision_declared") is True,
-            "tp": self.tp, "dp": self.dp, "ep": self.ep, "pp": self.pp,
-            "pcp": self.pcp, "dcp": self.dcp, "sp": self.sp, "num_devices": self.world_size,
-            "quant": "bf16" if self.quant == "c8" else self.quant,
-            "kv_cache_dtype": "c8" if self.quant == "c8" else None,
-            "layers": self.layers, "prompt_tokens": self.seq_len,
-            "output_tokens": OUTPUT_TOKENS, "concurrency": self.local_batch,
-            "mtp_proposal_tokens": self.proposals, "mtp_acceptance_length": self.accepted + 1,
-            "spec_method": self.spec_method,
-            **({} if shared_expert_overlap is None
-               else {"multistream_overlap_shared_expert": shared_expert_overlap}),
-        })
+        lm_only = (
+            infer_workload_domain(model) == "vlm"
+            or dict(model.catalog_facts).get("vision_declared") is True
+        )
+        return SimulationSpec(
+            model=self.model,
+            hardware=HardwareTarget(sku=self.sku, num_devices=self.world_size),
+            parallel=ParallelSpec(
+                tp=self.tp, dp=self.dp, ep=self.ep, pp=self.pp,
+                pcp=self.pcp, dcp=self.dcp, sp=self.sp,
+            ),
+            opt=OptimizationSpec(
+                quant="bf16" if self.quant == "c8" else self.quant,
+                kv_cache_dtype="c8" if self.quant == "c8" else UNSET,
+                multistream_shared_expert=(
+                    shared_expert_overlap if shared_expert_overlap is not None else UNSET
+                ),
+            ),
+            speculation=SpeculationSpec(
+                method=self.spec_method if self.spec_method != "none" else UNSET,
+                proposal_tokens=self.proposals if self.proposals else UNSET,
+                acceptance_length=float(self.accepted + 1) if self.proposals else UNSET,
+            ),
+            workload=WorkloadSpec(
+                prompt_tokens=self.seq_len,
+                output_tokens=OUTPUT_TOKENS,
+                concurrency=self.local_batch,
+            ),
+            expert=ExpertOverrides(
+                layers=self.layers,
+                language_model_only=True if lm_only else UNSET,
+            ),
+            admission_tier="structural_probe",
+        )
+
+    def _step_workload(self) -> StepWorkloadRequest:
+        from mindie_agent.sim.spec import DecodeRequest, DenoiseRequest, PrefillRequest
+
+        if self.phase == "prefill":
+            return PrefillRequest(bs=self.batch, prompt_len=self.seq_len, prefix_len=0)
+        if self.phase == "denoise_step":
+            return DenoiseRequest(bs=self.batch, latent_tokens=self.seq_len, step_index=0, total_steps=1)
+        return DecodeRequest(bs=self.batch, ctx=self.seq_len)
+
+    def compose(self, *, shared_expert_overlap: bool | None = None) -> tuple[Case, StepRequest]:
+        from mindie_agent.sim.resolve import resolve_scenario
+        from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+        from mindie_agent.sim.schema.step import StepRequest
+
+        scenario = resolve_scenario(self.to_spec(shared_expert_overlap=shared_expert_overlap))
+        case, _, _, _ = bridge_scenario_to_contracts(scenario)
         has_context = self.phase == "decode"
         request = StepRequest(
             self.phase, tokens=self.proposals + 1 if has_context else self.seq_len,
@@ -168,6 +220,54 @@ class Config:
             admission_mode=_PROBE,
         )
         return case, request
+
+    def evaluate_step(
+        self,
+        *,
+        shared_expert_overlap: bool | None = None,
+        poisoned_legacy_overlap: bool = False,
+    ) -> tuple[Case, StepRequest, OriginStepEvaluation]:
+        from mindie_agent.sim.frontend import compile_logical_step
+        from mindie_agent.sim.hub.spine import CanonicalOriginSpine, project_origin_step
+        from mindie_agent.sim.ir.provenance import OpaqueProvenance
+        from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+
+        scenario = resolve_scenario(self.to_spec(shared_expert_overlap=shared_expert_overlap))
+        resolved_step = resolve_step(scenario, self._step_workload())
+        compiled = compile_logical_step(resolved_step)
+        bridge = compiled.build_result.bridge
+        case = bridge.case
+        if poisoned_legacy_overlap and case.runtime.spine_contract.present:
+            receipt = case.runtime.spine_contract.value
+            poisoned_notes = OpaqueProvenance.from_pairs((
+                ("overlap_shared_expert", "True"),
+                ("enable_shared_expert_overlap", "True"),
+            ))
+            requested = replace(
+                receipt.requested_options,
+                unmapped_legacy_notes=receipt.requested_options.unmapped_legacy_notes.merged(poisoned_notes),
+            )
+            case = replace(
+                case,
+                runtime=replace(
+                    case.runtime,
+                    spine_contract=Slot.of(replace(receipt, requested_options=requested)),
+                ),
+            )
+        table = bridge.primitive_table
+        table_slot = Slot.of(table) if table.sku == case.machine.sku else EMPTY_SLOT
+        spine = CanonicalOriginSpine(case, primitive_table=table_slot, resource_fusion=False)
+        origin_receipt = spine.evaluate(compiled.physical_plan, scope=bridge.request.scope)
+        step = project_origin_step(
+            case,
+            bridge.request,
+            compiled.environment,
+            compiled.physical_plan,
+            origin_receipt,
+            primitive_table=table,
+            logical_nodes=compiled.verified_program.graph.nodes_by_rank,
+        )
+        return case, bridge.request, step
 
 
 # Front-load the export strata and all three TP=1 data-parallel widths.
@@ -593,7 +693,7 @@ def xlsx_values(path: Path) -> tuple[float, float]:
 def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: OriginReceipt,
                     memory: ResidentMemoryLedger) -> OperatorMatrixManifest:
     from mindie_agent.sim.export import matrix_projection as matrix_origin
-    from mindie_agent.sim.public.reporting import _MatrixCaseTopology
+    from mindie_agent.sim.prediction.topology import Topology
     from mindie_agent.sim.schema.bench_matrix import (
         HardwareNominalSpec,
         HbmAdmissibilityReceipt,
@@ -615,7 +715,7 @@ def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: Or
         mtp_acceptance_length=Slot.of(config.accepted + 1),
     )
     rows, reverse, keys, step, dag = matrix_origin.project_matrix_cell(
-        bundle, parsed_case=case, topology=_MatrixCaseTopology(case.machine, case.runtime.parallel), step_req=request, cell_id=bundle.case_digest,
+        bundle, parsed_case=case, topology=Topology(case.machine, case.runtime.parallel), step_req=request, cell_id=bundle.case_digest,
         model_id=config.model, sku=config.sku, nominal_spec=nominal, phase=config.phase,
         seq_len=config.seq_len, cliff_kind="anchor", concurrency=config.local_batch,
         arm=arm, arm_display_id=arm.arm_id, stage="before",
@@ -669,10 +769,107 @@ def check_matrix(manifest: OperatorMatrixManifest, origin: OriginReceipt, evalua
         yield from export_value("blind-plan/link-payload", entry["work_link_payload_bytes"], row.link_bytes)
 
 
+def _project_origin_receipt(
+    config: Config, request: StepRequest, step: OriginStepEvaluation,
+) -> OriginReceipt:
+    from mindie_agent.contracts.ir.spine import (
+        EvaluationReceipt,
+        FractionMetric,
+        Interval,
+        OpEvalMetrics,
+        PhysicalBound,
+    )
+    from mindie_agent.sim.export.bundle import project_sealed_winner
+    from mindie_agent.sim.schema.report import OriginReceipt
+
+    bundle = project_sealed_winner(
+        step.evaluated_origin,
+        step.physical_plan,
+        request,
+        prompt_tokens=config.seq_len,
+        output_tokens=OUTPUT_TOKENS,
+        model_name=config.model,
+    )
+    if config.phase == "decode":
+        bundle = replace(
+            bundle,
+            spec_proposals=config.proposals,
+            avg_accepted_tokens=float(config.accepted + 1),
+        )
+
+    def _ratio_metric(val: float) -> FractionMetric:
+        return FractionMetric(numerator=val, denominator=1.0, unit="ratio", value=val, unavailable=None)
+
+    summary = step.evaluated_origin.summary
+    step_metrics = OpEvalMetrics(
+        occurrence_id="step",
+        eligible_owners=(),
+        supply_id="origin",
+        evidence_kind="origin_receipt",
+        window=Interval(begin_ns=0, end_ns=max(1, bundle.step_span_ns)),
+        duration_ns=bundle.step_span_ns,
+        exposed_ns=bundle.step_span_ns,
+        hidden_ns=0,
+        useful_cube_ops=0,
+        issued_cube_ops=0,
+        useful_vector_ops=0,
+        issued_vector_ops=0,
+        hbm_read_bytes=0,
+        hbm_write_bytes=0,
+        cube_mfu=_ratio_metric(summary.mfu),
+        vector_util=_ratio_metric(summary.vec_mfu),
+        read_mbu=_ratio_metric(summary.read_mbu),
+        write_mbu=_ratio_metric(summary.write_mbu),
+        total_mbu=_ratio_metric(summary.mbu),
+        two_row_mbu=_ratio_metric(summary.mbu),
+        directed_link_util=(),
+        logical_link_payload_bytes=sum(k.link_bytes for k in step.evaluated_origin.kernels),
+        cube_vector_overlap=(),
+        overlap_ratio=_ratio_metric(summary.overlap_efficiency),
+        bound=PhysicalBound(
+            graph_sha256=bundle.graph_id,
+            scope=request.scope,
+            dispatch="origin",
+            unavailable=None,
+            lower_ns=float(bundle.step_l_star_ns),
+            feasible_ns=float(bundle.step_span_ns),
+            gap_ns=float(max(0, bundle.step_span_ns - bundle.step_l_star_ns)),
+            headroom=0.0,
+            residual_ns=0.0,
+            proof_id=None,
+        ),
+    )
+    eval_receipt = EvaluationReceipt(
+        graph_sha256=bundle.graph_id,
+        cohort_id=bundle.case_digest,
+        occurrence_metrics=(),
+        layer_metrics=(),
+        phase_metrics=(),
+        step_metrics=step_metrics,
+        memory_peaks=(),
+        service=None,
+        bench_case_ids=(),
+    )
+    return OriginReceipt(
+        evaluation=Slot.of(eval_receipt),
+        bundle=bundle,
+        resident_memory=EMPTY_SLOT,
+        occurrence_work=(),
+    )
+
+
 def check_exports(config: Config, case: Case, request: StepRequest, origin: OriginReceipt,
                   memory: ResidentMemoryLedger, out: Path) -> Iterator[Violation]:
-    from mindie_agent.sim import api
-    from mindie_agent.sim.public import reporting
+    from mindie_agent.sim.export import (
+        build_bench_plans_by_sku,
+        export_comparison_xlsx,
+        export_msprof_trace,
+        export_operator_matrix,
+    )
+    from mindie_agent.sim.export.html_report import export_html_workbench
+    from mindie_agent.sim.export.matrix_writer import prepare_operator_matrix
+    from mindie_agent.sim.export.xlsx_exporter import prepare_comparison_xlsx
+    from mindie_agent.sim.reporting import prepare_blind_plan, prepare_msprof_trace
 
     bundle = origin.bundle
     evaluation = slot_value(origin.evaluation)
@@ -684,10 +881,14 @@ def check_exports(config: Config, case: Case, request: StepRequest, origin: Orig
     yield from export_value("origin/span-us", bundle.step_span_us, evaluation.step_metrics.duration_ns / 1000)
     workbook, brief = out / "report.xlsx", out / "agent_brief.json"
     trace, matrix_path = out / "trace_view.json", out / "matrix"
+    xlsx_proj = prepare_comparison_xlsx(
+        bundle, artifact_names={"xlsx": workbook.name, "agent_brief": brief.name}, lang="en",
+    )
+    trace_proj = prepare_msprof_trace(bundle)
     with cProfile.Profile() as profiler:
-        xlsx = api.export_comparison_xlsx(origin, workbook, agent_brief_path=brief)
-        trace_summary = api.export_msprof_trace(origin, trace)
-        report = api.export_html_report(origin, out / "report.html")
+        xlsx = export_comparison_xlsx(xlsx_proj, workbook, agent_brief_path=brief, lang="en")
+        trace_summary = export_msprof_trace(trace_proj, trace)
+        report = export_html_workbench(bundle, out / "report.html")
     peak = bundle.memory_ledger.max_stage_hbm_bytes
     step_ms, xlsx_peak = xlsx_values(workbook)
     yield from export_value("xlsx/step-ms", step_ms, bundle.step_span_ns / 1_000_000)
@@ -715,9 +916,14 @@ def check_exports(config: Config, case: Case, request: StepRequest, origin: Orig
         yield from export_value("html/step-ns", summary["step_span_ns"], bundle.step_span_ns)
         yield from export_value("html/fits-hbm", summary["hbm_feasible"], memory.fits_hbm)
     manifest = matrix_manifest(config, case, request, origin, memory)
-    prepared = reporting.prepare_operator_matrix_export(manifest, include_fabric=False, emit_bench_plan=True)
+    plans_by_sku = build_bench_plans_by_sku(manifest, include_fabric=False)
+    blind_plans = tuple(
+        (f"bench_plan_{sku}.json", prepare_blind_plan(plan_doc, manifest))
+        for sku, plan_doc in sorted(plans_by_sku.items())
+    )
+    prepared = prepare_operator_matrix(manifest, plans=blind_plans)
     with profiler:
-        matrix = api.export_operator_matrix(prepared, matrix_path, emit_bench_plan_dir=out / "plans")
+        matrix = export_operator_matrix(prepared, matrix_path, emit_bench_plan_dir=out / "plans")
     calls = {f"{entry.code.co_filename}:{entry.code.co_name}": entry.callcount
              for entry in profiler.getstats() if not isinstance(entry.code, str)
              and "mindie_agent" in entry.code.co_filename and (
@@ -761,9 +967,6 @@ class Assessment:
 
 
 def assess(config: Config, export: bool = False, out: Path | None = None) -> Assessment:
-    from mindie_agent.sim import api
-    from mindie_agent.sim.public import reporting
-
     violations: list[Violation] = []
     checked: list[str] = []
     incomplete: list[Incomplete] = []
@@ -775,10 +978,8 @@ def assess(config: Config, export: bool = False, out: Path | None = None) -> Ass
             violations.extend(check(config))
             serving_checked.append(stage)
         serving_checked.append(SERVING_MATH_LAW.law_id)
-        stage = "compose"
-        case, request = config.compose()
         stage = "lower/evaluate"
-        step = api.evaluate_step(case, request)
+        case, request, step = config.evaluate_step()
         if isinstance(step, OriginStepEvaluation):
             stage = "6"
             violations.extend(check_subgraph_conservation(step.physical_plan, step.evaluated_origin))
@@ -788,9 +989,9 @@ def assess(config: Config, export: bool = False, out: Path | None = None) -> Ass
             checked.append(stage)
             stage = "8"
             violations.extend(check_zero_leak(step.physical_plan, step.evaluated_origin))
-            scenario, _, _ = resolve_step_contracts(case, step.request)
-            for spec in scenario.stack_options.speculative.entries:
-                violations.extend(check_spec_bounds(spec))
+            if config.proposals > 0:
+                pmf = tuple(float(i == config.accepted) for i in range(config.proposals + 1))
+                violations.extend(check_spec_bounds(SpeculativeSpec(config.proposals, accepted_distribution=Slot.of(pmf))))
             violations.extend(check_spec_bounds(SpeculativeSpec(2, accepted_distribution=Slot.of((0.0, 5e-9, 1.0)))))
             checked.append(stage)
             stage = SERVING_MATH_LAW.law_id
@@ -817,7 +1018,7 @@ def assess(config: Config, export: bool = False, out: Path | None = None) -> Ass
             violations.extend(check_precision(config, step))
             checked.append(stage)
         stage = "origin"
-        origin = api.evaluate_origin(case, step_eval=step) if export else reporting.evaluate_origin(case, step_eval=step)
+        origin = _project_origin_receipt(config, request, step)
         stage = "1"
         violations.extend(check_timing(origin, step))
         checked.append(stage)

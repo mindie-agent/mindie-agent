@@ -56,7 +56,6 @@ from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import JsonNull
 from mindie_agent.sim.schema.abi import AbiQueryKey, AbiSupportVerdict
-from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model_types import LayerPlan
@@ -117,6 +116,7 @@ from mindie_agent.sim.schema.report import (
     AscendKernelDescriptor,
     OperatorExportRow,
 )
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.structure_native import WireFields
 
 _LAYER_PATTERN = re.compile(r"(?:^|\.)l(\d+)(?:\.|$)")

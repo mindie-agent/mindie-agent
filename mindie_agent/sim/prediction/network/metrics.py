@@ -25,7 +25,7 @@ from mindie_agent.sim.ir.total_values import JsonNull
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonTree
 from mindie_agent.sim.schema.model import SloSpec
-from mindie_agent.sim.schema.scenario import (
+from mindie_agent.sim.schema.scenario_contracts import (
     evaluate_macro_wall_trigger as evaluate_macro_wall_trigger,
 )
 

@@ -38,11 +38,11 @@ from mindie_agent.sim.schema.json_wire import (
 from mindie_agent.sim.schema.subgraphs import EventPortSpec, PortSet
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.frontend.iteration import LogicalIterationWork
     from mindie_agent.sim.prediction.runtime.engine import Engine
-    from mindie_agent.sim.schema.case import Case
+    from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
     from mindie_agent.sim.schema.hardware import Device
     from mindie_agent.sim.schema.model import RequestSpec
+    from mindie_agent.sim.schema.runtime_contracts import Case
 
 
 class _TransferOptions(TypedDict, total=False):

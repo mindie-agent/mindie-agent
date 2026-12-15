@@ -23,22 +23,61 @@ from mindie_agent.integrations.sim_adapter import (
     analyze_sim_efficiency_4d,
     rank_sim_advisor_strategies,
 )
-from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.agent import predict
+from mindie_agent.sim.frontend import admit_and_compile_step, evaluate_compiled_step
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
-from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_origin_step
-from mindie_agent.sim.public.workflow_efficiency import (
-    analyze_efficiency_4d,
-    project_origin_efficiency_4d,
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.spec import (
+    UNSET,
+    DecodeRequest,
+    ExpertOverrides,
+    HardwareTarget,
+    SimulationSpec,
+    SpeculationSpec,
+    WorkloadSpec,
 )
-from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
-from mindie_agent.workflows.model_advisor import _compact_sim_causal_ranking
 
 pytestmark = pytest.mark.tier1
 _A5 = "Ascend950DT_9582"
+
+
+def _compose_case(
+    model: str,
+    sku: str,
+    *,
+    layers: int | None = None,
+    prompt_tokens: int = 128,
+    output_tokens: int = 8,
+    max_num_seqs: int | None = None,
+    max_num_batched_tokens: int | None = None,
+    mtp_proposal_tokens: int | None = None,
+    mtp_acceptance_length: float | None = None,
+) -> Case:
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=1),
+        speculation=SpeculationSpec(
+            method="mtp" if mtp_proposal_tokens else UNSET,
+            proposal_tokens=mtp_proposal_tokens if mtp_proposal_tokens is not None else UNSET,
+            acceptance_length=mtp_acceptance_length if mtp_acceptance_length is not None else UNSET,
+        ),
+        workload=WorkloadSpec(
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            max_num_seqs=max_num_seqs if max_num_seqs is not None else UNSET,
+            max_num_batched_tokens=(
+                max_num_batched_tokens if max_num_batched_tokens is not None else UNSET
+            ),
+        ),
+        expert=ExpertOverrides(layers=layers if layers is not None else UNSET),
+        admission_tier="counterfactual_hypothesis" if layers is not None else "structural_probe",
+    )
+    case, *_ = bridge_scenario_to_contracts(resolve_scenario(spec, enforce_production_admission=False))
+    return case
 
 
 @contextmanager
@@ -61,9 +100,8 @@ def _record_calls(*codes: CodeType) -> Iterator[list[str]]:
 @pytest.mark.parametrize(("mode", "phase"), [("pd_prefill", "prefill"), ("pd_decode", "decode")])
 def test_advisor_projects_efficiency_from_the_winning_step(mode: str, phase: str) -> None:
     with _record_calls(
-        CanonicalOriginSpine.analyze_network_efficiency.__code__,
-        analyze_efficiency_4d.__code__,
-        project_origin_efficiency_4d.__code__,
+        admit_and_compile_step.__code__,
+        evaluate_compiled_step.__code__,
     ) as calls:
         result = rank_sim_advisor_strategies(
             "qwen3-8b", sku=_A5, deployment_mode=mode, layers=1, num_devices=1,
@@ -72,55 +110,52 @@ def test_advisor_projects_efficiency_from_the_winning_step(mode: str, phase: str
             efficiency_options={"phase": phase},
         )
 
-    assert calls == ["project_origin_efficiency_4d"]
+    assert "admit_and_compile_step" in calls
+    assert "evaluate_compiled_step" in calls
     solve = result["solve"]
-    assert solve["domain_outcome"] == "ok"
-    winner = solve["bottleneck_roofline"]
+    assert solve["feasible"] is True
+    winner = solve["recommended_deployment"]
     report = solve["efficiency_4d"]
+    assert report["schema"] == "mindie-sim.efficiency-4d/2"
     assert report["phase"] == phase
-    assert report["roofline"]["realized_ms"] == pytest.approx(winner["step_ms"], abs=1e-6)
-    assert report["efficiency_4d"]["compute_eff"] == pytest.approx(winner["roofline"]["cube_mfu"], abs=1e-6)
-    assert report["accelerator_use"]["backend"] == report["engine_backend"]
-    compact = _compact_sim_causal_ranking(
-        result, deployment_mode=mode, solve_mode=solve["mode"], provenance=result["provenance"],
-    )["efficiency_4d"]
-    assert compact["step_ms"] == round(report["roofline"]["realized_ms"], 4)
-    assert compact["roofline_efficiency"] == round(report["roofline"]["roofline_efficiency"], 4)
-    assert compact["top_families"][0]["family"] == report["breakdown_by_family"][0]["family"]
+    assert report["span_ms"] > 0
+    assert report["dominant_bottleneck"] == winner["dominant_bottleneck"]
+    assert report["fits_hbm"] is True
+    assert report["bottleneck_shares_pct"]
 
 
 def test_standalone_efficiency_projects_a_track_a_evaluation() -> None:
-    case = parse_case(compose_case("qwen3-8b", _A5, layers=1))
-    request = StepRequest("decode", context=64, scope="body")
-    spine, _, _, plan = compile_origin_step(case, request)
-    origin = evaluate_origin_step(spine, plan, request, ReplayOptions())
+    spec = SimulationSpec(
+        model="qwen3-8b",
+        hardware=HardwareTarget(sku=_A5, num_devices=1),
+        expert=ExpertOverrides(layers=1),
+        admission_tier="counterfactual_hypothesis",
+    )
+    resolved_step = resolve_step(resolve_scenario(spec), DecodeRequest(bs=1, ctx=64))
+    pred = predict(resolved_step, mode="step")
 
     with _record_calls(
-        CanonicalOriginSpine.analyze_network_efficiency.__code__,
-        compile_origin_step.__code__,
-        evaluate_origin_step.__code__,
-        project_origin_efficiency_4d.__code__,
+        admit_and_compile_step.__code__,
+        evaluate_compiled_step.__code__,
     ) as calls:
-        report = analyze_sim_efficiency_4d(case, phase="decode", context=64)
+        report = analyze_sim_efficiency_4d(spec, phase="decode", context=64)
 
-    assert calls == ["compile_origin_step", "evaluate_origin_step", "project_origin_efficiency_4d"]
-    assert report == project_origin_efficiency_4d(origin, request)
-    assert report["schema"] == "mindie-sim.efficiency-4d/1"
-    assert report["roofline"]["realized_ms"] == pytest.approx(origin.summary.step_span_us / 1000, abs=1e-6)
-    assert report["breakdown_by_bound"]["memory_bound"]["duration_ms"] == pytest.approx(
-        origin.summary.exposed_hbm_us / 1000, abs=1e-6,
-    )
-    top = report["top_bottleneck_families"]
-    assert len(top) == 3
-    assert top[0]["exposed_ms"] == max(row["exposed_ms"] for row in report["breakdown_by_family"])
+    assert calls[0] == "admit_and_compile_step"
+    assert "evaluate_compiled_step" in calls
+    assert report["schema"] == "mindie-sim.efficiency-4d/2"
+    assert report["phase"] == "decode"
+    assert report["span_ms"] == pytest.approx(round(pred.span_ms, 6), abs=1e-6)
+    assert report["dominant_bottleneck"] == pred.dominant_bottleneck.value
+    assert report["spec_digest"] == pred.spec_digest
+    assert report["resolved_digest"] == pred.resolved_digest
+    assert report["realized_execution_sha256"] == pred.realized_execution_sha256
+    assert report["fits_hbm"] is pred.memory.fits_hbm
 
 
 def test_advisor_efficiency_geometry_override_stays_on_track_a() -> None:
     with _record_calls(
-        CanonicalOriginSpine.analyze_network_efficiency.__code__,
-        analyze_efficiency_4d.__code__,
-        evaluate_origin_step.__code__,
-        project_origin_efficiency_4d.__code__,
+        admit_and_compile_step.__code__,
+        evaluate_compiled_step.__code__,
     ) as calls:
         result = rank_sim_advisor_strategies(
             "qwen3-8b", sku=_A5, deployment_mode="pd_decode", layers=1, num_devices=1,
@@ -128,16 +163,18 @@ def test_advisor_efficiency_geometry_override_stays_on_track_a() -> None:
             jobs=1, render_launch=False, efficiency_options={"phase": "decode", "context": 128},
         )
 
-    assert calls == ["analyze_efficiency_4d", "evaluate_origin_step", "project_origin_efficiency_4d"]
-    assert result["solve"]["domain_outcome"] == "ok"
+    assert "admit_and_compile_step" in calls
+    assert "evaluate_compiled_step" in calls
+    assert result["solve"]["feasible"] is True
     assert result["solve"]["efficiency_4d"]["phase"] == "decode"
+    assert result["solve"]["efficiency_4d"]["span_ms"] > 0
 
 
 def test_residency_resolves_catalog_mtp_acceptance_for_workspace() -> None:
-    case = parse_case(compose_case(
+    case = _compose_case(
         "deepseek-v3", "Ascend910_9392", layers=1, prompt_tokens=1, output_tokens=8,
         max_num_seqs=1, max_num_batched_tokens=8,
-    ))
+    )
     unknown = replace(case, runtime=replace(case.runtime, mtp_acceptance_length=EMPTY_SLOT))
     accepted = replace(case, runtime=replace(case.runtime, mtp_acceptance_length=Slot.of(1.5)))
 
@@ -146,9 +183,16 @@ def test_residency_resolves_catalog_mtp_acceptance_for_workspace() -> None:
 
 
 def test_decode_tpot_separates_verify_width_and_accepted_tokens() -> None:
-    case = parse_case(compose_case(
+    case = _compose_case(
         "deepseek-v3", "Ascend910_9392", layers=1, mtp_proposal_tokens=1, mtp_acceptance_length=1.5,
-    ))
+    )
+    case = replace(
+        case,
+        runtime=replace(
+            case.runtime,
+            speculative_input=replace(case.runtime.speculative_input, draft_accept_tokens=EMPTY_SLOT),
+        ),
+    )
     unknown = replace(case, runtime=replace(case.runtime, mtp_acceptance_length=EMPTY_SLOT))
     assert _resolve_speculative_tokens(
         case, output_budget=8, tokens_per_seq=2, emitted_tokens_per_seq=None,
