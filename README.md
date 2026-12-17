@@ -64,13 +64,7 @@ MindIE-Agent 同时服务于 **AI 编程助手用户** 与 **昇腾底层开发�
 帮我安装并配置 MindIE-Agent（https://gitcode.com/Ascend/MindIE-Agent），自动接入当前客户端并运行一次 mindie doctor 环境体检。
 ```
 
-接入完成后**无需记忆任何唤醒斜杠命令**——日常写前端或通用代码时保持零打扰；一旦对话涉及昇腾环境、算子、推理框架或远端集群，Agent 会静默按需调用 MCP 工具与命令行引擎。
-
-**优化已有推理服务**时，替换下面的模型、负载、服务器和路径。有 TTFT、TPOT 或达标率要求时一并写明。还没有部署或 Profiling 时可以省略相应路径。
-
-> 帮我优化 Qwen4 在单卡 A5 上的稳态 Decode 吞吐。8 路并发，6 条输入 256 token，2 条输入 2048 token，每条输出 96 token。服务器是已登记的 `inference-a`，启动脚本在 `/srv/model/start.sh`，Profiling 在 `/srv/traces/run-1`。保持模型精度，允许使用子代理。
-
-[优化编排 Skill（`mindie-swarm`，手动触发）](skills/mindie-swarm/SKILL.md) 指导执行者先用已有数据和小样筛选，再用独立整网对照验收。需要自己复核时，参阅[任务分发、远端执行与指标口径](docs/cli-and-mcp.md#多宿主优化任务交接)。
+接入完成后**无需记忆任何唤醒斜杠命令**——日常写通用代码时零打扰；只要对话涉及昇腾环境、算子、推理框架或远端集群，Agent 会按需静默调用 MCP 工具和命令行引擎。
 
 <details>
 <summary>🤖 <b>AI Agent 自动安装执行协议（点击展开 / Agent 读取本页时自动执行）</b></summary>
@@ -126,6 +120,26 @@ mindie doctor
 ```
 
 > `mindie-agent` 与短别名 `mindie` 完全等价，冷启动耗时 `< 25 ms`。企业代理与私有 CA 证书配置详见 **[企业网络与离线部署指南](./docs/install/enterprise-network.md)**。
+
+### 装完就能跑：Qwen4 8 卡自主调优示例（`mindie-swarm`）
+
+如果不想一步步手调参数，想直接让 Agent 带队做完一整套推理优化（自己起容器、跑基线、采 Profiling、并行改框架和写算子/融合，最后交出实测数据和可复现补丁），直接手动触发 [`mindie-swarm`](skills/mindie-swarm/SKILL.md) 就行。把下面这段 **Qwen4 8 卡 Ascend A5 调优提示词**里的机器名、权重路径和目标换成你自己的，直接发给 Agent：
+
+```text
+/mindie-swarm 在 a5-dev 上用 8 张 A5 卡优化 Qwen4，尽量逼近 8 卡理论上限：
+- 模型权重：/data/models/Qwen4-35B-A3B-w4a8c8-mxfp
+- 预装镜像与代码版本（可选，留空由 Agent 自动识别；本机已有镜像会直接复用，不必重新拉镜像）：
+  quay.io/ascend/vllm-ascend:nightly-main-a5
+- 测试场景：输入 128k、输出 1k，95% 前缀缓存命中率，测试集基于 GSM8K 构造
+- SLO 约束：TPOT p50 <= 30 ms（p90 不限），保证模型精度无明显劣化、无复读或乱码
+- 独立工作目录：a5-dev 上的 /data/work/qwen4_opt
+- 允许并行使用子代理推进，产出完整对比数据、理论上限分析与可复现补丁。
+```
+
+**套用到自己环境时的 3 个小提示：**
+- **不同客户端怎么唤醒**：Claude Code / Antigravity / Kimi / OpenCode 写 `/mindie-swarm`，Codex 写 `$mindie-swarm`，ZCode 写 `/skill mindie-swarm`。
+- **提前把已有环境告诉它更省事**：先用 `mindie remote auth setup` 登记好服务器别名（替换上面的 `a5-dev`）；如果机器上已经有现成镜像、代码 commit、启动脚本或 Profiling 目录，一并贴进去就能跳过冷拉镜像和重复建环境。
+- **零起点也能直接跑**：哪怕只给“模型权重 + 机器 + 场景 + SLO”，`mindie-swarm` 也会先对照官方 Recipe 和纯 CPU 仿真选一个靠谱的起点，再按“单算子验证 → 快速边界探针 → 整机对照验收”一路推进，不会盲目瞎调参。需要人工复核指标或跨宿主交接时，参考 [多宿主优化任务交接](docs/cli-and-mcp.md#多宿主优化任务交接)。
 
 ---
 

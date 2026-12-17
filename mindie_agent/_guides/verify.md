@@ -3,8 +3,8 @@
 Local microbenches prove mechanism; fast serving probes filter losers in 2 minutes; full multi-wave sweeps and accuracy sign-off run ONLY for real winners. Keep verification fast, honest, and free of self-invented bureaucracy.
 
 ## 1. Hard Funnel: Gate-2 Fast Probe -> Gate-3 Winners-Only Sweep
-- **Gate 2 — Fast SLO-Boundary Serving Probe (MANDATORY before multi-round sweeps)**:
-  - Before running any multi-concurrency or multi-wave sweep, run **ONE fast probe at the baseline's SLO-boundary concurrency `C = C_base`** (short wave / fast step-time check, ~1–2 min) via automatic `lease run`.
+- **Gate 2 — Fast End-State SLO-Boundary Serving Probe (MANDATORY before multi-round sweeps)**:
+  - Before running any multi-concurrency or multi-wave sweep, run **ONE fast probe at `C = C_base` on the active target End-State config (`work/ENDSTATE.md`)** (short wave / fast step-time check, ~1–2 min) via automatic `lease run`, rather than evaluating end-state patches on a lower-ceiling fallback topology unless a verified blocker reopened topology.
   - **No real step-time, TPOT, or throughput gain at `C = C_base` -> STOP immediately; NEVER waste NPU time on multi-C / multi-wave sweeps!**
 - **Batch-and-Gate for large `M_fit`**:
   - When `M_fit` spans many dies/nodes, filter kernel/code patches via Gate-1 Tier-0 microbenches first (`mindie-agent guide show replay`), merge compatible winners into one candidate bundle, and test them together inside one bounded `lease run` / `lease gang` window rather than rebooting the full model for every minor patch.
@@ -29,7 +29,7 @@ Local microbenches prove mechanism; fast serving probes filter losers in 2 minut
 ## 4. Automatic Lease, Compare & Experiment Ledger Commands
 - **Automatic task-scoped leases (`lease run` / `lease run --background` primary — remote subreaper auto-heartbeats every 30s for multi-hour jobs and auto-releases on exit/stop; crash-recovery heartbeat TTL capped at `<= 600s`)**:
   - Run managed NPU job (auto-acquire + auto-heartbeat + auto-release; add `--background` for servers/2h+ jobs; pass `--count "$slots"` OR `--devices "$devices"`): `mindie-agent lease run "$host" --count "$slots" --service-port auto --timeout "$seconds" --json -- bash "$launch" "$run_id"`.
-  - 0-NPU build slot (dispatches asynchronously and returns `job_id`; await via `mindie-agent remote job status --target "${host}-host" --job-id "$job_id"`): `mindie-agent lease compile "$host" --slots 1 --wait 120 --json -- bash "$build"`.
+  - 0-NPU build slot (waits until build exit by default; add `--background` only to detach): `mindie-agent lease compile "$host" --slots 1 --wait 120 --json -- bash "$build"`.
   - Multi-node / PD gang reservation (`<= 600s` TTL): `mindie-agent lease gang --hosts "$hosts" --count "$slots" --topology multi_node_roce --json`.
   - Read-only queue status: `mindie-agent lease status "$host" --json`.
   - For a manual capture (TTL up to 600 s), save the output of `mindie-agent lease acquire "$host" --count "$slots" --service-port auto --wait 60 --json` to `lease.json`. Run the executable replay with `mindie-agent profiler capture --lease-file lease.json -- bash "$replay"`. Release the lease with `mindie-agent lease release "$lease_id" --json` even if the capture fails.

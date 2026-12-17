@@ -64,13 +64,7 @@ Open **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**
 Please install and set up MindIE-Agent (https://gitcode.com/Ascend/MindIE-Agent) for my current coding client, then run mindie doctor to verify the setup.
 ```
 
-Once installed, **there are zero activation slash commands to memorize**. Non-Ascend projects experience zero prompt bloat; whenever your prompt touches Ascend hardware, kernels, serving engines, or remote clusters, your agent invokes the right MCP tools and CLI engines automatically.
-
-**To optimize serving**, substitute your model, load, server and paths below. Include any TTFT, TPOT or attainment targets. Omit launch or trace paths if unavailable.
-
-> Improve steady decode throughput for Qwen4 on one A5. Run eight concurrent requests, six with 256 input tokens and two with 2048. Generate 96 tokens each. Use registered server `inference-a`, launch script `/srv/model/start.sh` and profile `/srv/traces/run-1`. Preserve model accuracy. You may use subagents.
-
-The [manual-invocation optimization swarm skill (`mindie-swarm`)](skills/mindie-swarm/SKILL.md) guides agents through screening with existing data and small tests, followed by independent whole-service comparisons. For manual verification see [task handoff, remote execution and metric definitions](docs/cli-and-mcp.en.md#handing-optimization-tasks-between-hosts).
+Once installed, **there are zero activation slash commands to memorize**—everyday non-Ascend work stays completely untouched, and whenever a conversation involves Ascend hardware, kernels, serving frameworks, or remote clusters, your agent calls the right MCP tools and CLI engines on demand.
 
 <details>
 <summary>🤖 <b>AI Agent Auto-Setup Playbook (Click to expand / Parsed directly by AI Agents)</b></summary>
@@ -126,6 +120,26 @@ mindie doctor
 ```
 
 > Both `mindie-agent` and its short alias `mindie` invoke the same `< 25 ms` lazy CLI router. For corporate proxies and custom root CAs, see the **[Enterprise Network & Air-Gap Guide](./docs/install/enterprise-network.en.md)**.
+
+### Ready-to-Run Example: Autonomous 8-Card Qwen4 Optimization (`mindie-swarm`)
+
+If you'd rather not tune serving flags and kernels by hand, let your agent lead the whole optimization campaign—spinning up the container, establishing a strong baseline, profiling on live silicon, dispatching parallel framework and kernel/fusion subagents, and handing back verified numbers with reproducible patches. Invoke [`mindie-swarm`](skills/mindie-swarm/SKILL.md) explicitly with a prompt like this **Qwen4 on 8× Ascend A5** example (swap in your own host and paths):
+
+```text
+/mindie-swarm Optimize Qwen4 on 8 Ascend A5 cards on a5-dev, pushing as close to the 8-card theoretical ceiling as possible:
+- Model weights: /data/models/Qwen4-35B-A3B-w4a8c8-mxfp
+- Preinstalled image & version (optional—omit to auto-detect; local images are reused directly without a cold docker pull):
+  quay.io/ascend/vllm-ascend:nightly-main-a5
+- Workload: 128k input, 1k output, 95% prefix-cache hit rate, GSM8K-based evaluation set
+- SLO constraints: TPOT p50 <= 30 ms (p90 unconstrained), no noticeable accuracy regression, no repetition or garbled output
+- Isolated workspace: /data/work/qwen4_opt on a5-dev
+- Parallel subagents allowed; deliver full before/after numbers, ceiling analysis, and reproducible patches.
+```
+
+**Three quick tips when adapting this to your setup:**
+- **Host trigger syntax**: use `/mindie-swarm` on Claude Code / Antigravity / Kimi / OpenCode, `$mindie-swarm` on Codex, and `/skill mindie-swarm` on ZCode.
+- **Share existing setup to save time**: register your server alias first with `mindie remote auth setup` (replacing `a5-dev`); if you already have a pre-pulled image, exact commit, launch script, or profiling directory, paste them into the prompt so the agent reuses them instead of rebuilding from scratch.
+- **Works from zero setup too**: even with only weights, host, workload, and SLO, `mindie-swarm` builds a strong starting baseline from official recipes and CPU causal modeling, then filters every change through a strict funnel (`unit/kernel gate → fast SLO-boundary probe → full-cluster sign-off`). See [handing optimization tasks between hosts](docs/cli-and-mcp.en.md#handing-optimization-tasks-between-hosts) for verification details.
 
 ---
 

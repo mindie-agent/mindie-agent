@@ -50,7 +50,7 @@ jobs:
           cd "${WORKSPACE}"
 
           python3 --version
-          python3 -m pip install --no-cache-dir --upgrade build pytest openpyxl "PyYAML>=6.0,<7" "packaging>=24.0"
+          python3 -m pip install --no-cache-dir --upgrade build hatchling pytest openpyxl "PyYAML>=6.0,<7" "packaging>=24.0"
 
           echo "[BuildArtifact] 解包 Build 作业上传的流水线 artifact"
           rm -rf /tmp/mindie-dist

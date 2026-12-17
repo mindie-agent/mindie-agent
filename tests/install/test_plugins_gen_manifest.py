@@ -443,7 +443,7 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
     assert "work/BOARD.md" in src_skill
     assert "M_fit" in src_skill and "M_target" in src_skill
     assert "mindie-agent lease" in src_skill
-    assert "Stage 0" in src_skill
+    assert "event-driven" in src_skill and "End-State" in src_skill
     assert "No-Black-Box-Surrender" in src_skill
     assert "wait_agent" not in src_skill and "spawn_teammate" not in src_skill
     assert "profiler bench pr-ab" not in src_skill and "pr-ab-submit.json" not in src_skill
