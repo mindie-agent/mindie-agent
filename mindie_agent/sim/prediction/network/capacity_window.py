@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TypedDict, TypeVar
 
-from mindie_agent.sim.schema.json_wire import JsonTree, wire_array, wire_mapping, wire_number
+from mindie_agent.sim.schema.json_wire import JsonTree, wire_number
 from mindie_agent.sim.schema.memory import ResidentMemoryReceipt
 from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.workload import (
@@ -96,7 +96,7 @@ class _StageRankWindow(_StageRankCapacity):
     hbm_utilization_ratio: float
 
 
-class CapacityTotals(TypedDict):
+class _CapacityTotalsWire(TypedDict):
     supply_bytes: float
     workspace_bytes: float
     active_kv_bytes: float
@@ -106,7 +106,135 @@ class CapacityTotals(TypedDict):
     fits: bool
 
 
-def _stage_rank_capacity_facts(memory: Memory) -> list[_StageRankCapacity]:
+@dataclass(frozen=True, slots=True)
+class _RankCapacity:
+    replica: int
+    stage: int
+    rank: int
+    basis: str
+    capacity_bytes: float
+    fixed_bytes: float
+    external_held_bytes: float
+    supply_bytes: float
+    workspace_bytes: float
+    fixed_allocations: dict[str, float]
+    hbm_bytes_per_die: float
+    weight_bytes: float
+    c8_bytes: float
+
+
+@dataclass(frozen=True, slots=True)
+class _RankWindow:
+    fixed: _RankCapacity
+    active_kv_bytes: float
+    retiring_kv_bytes: float
+    batch_wave_kv_bytes: float
+    wave_retiring_kv_bytes: float
+    staging_bytes: float
+    peak_kv_bytes: float
+    headroom_bytes: float
+    active_headroom_bytes: float
+    used_bytes: float
+    hbm_utilization_ratio: float
+
+    def to_wire(self) -> _StageRankWindow:
+        return {
+            "replica": self.fixed.replica,
+            "stage": self.fixed.stage,
+            "rank": self.fixed.rank,
+            "basis": self.fixed.basis,
+            "capacity_bytes": self.fixed.capacity_bytes,
+            "fixed_bytes": self.fixed.fixed_bytes,
+            "external_held_bytes": self.fixed.external_held_bytes,
+            "supply_bytes": self.fixed.supply_bytes,
+            "workspace_bytes": self.fixed.workspace_bytes,
+            "fixed_allocations": self.fixed.fixed_allocations,
+            "hbm_bytes_per_die": self.fixed.hbm_bytes_per_die,
+            "active_kv_bytes": self.active_kv_bytes,
+            "retiring_kv_bytes": self.retiring_kv_bytes, "batch_wave_kv_bytes": self.batch_wave_kv_bytes,
+            "wave_retiring_kv_bytes": self.wave_retiring_kv_bytes, "staging_bytes": self.staging_bytes,
+            "peak_kv_bytes": self.peak_kv_bytes, "headroom_bytes": self.headroom_bytes,
+            "active_headroom_bytes": self.active_headroom_bytes, "used_bytes": self.used_bytes,
+            "hbm_utilization_ratio": self.hbm_utilization_ratio,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _StageWindow:
+    stage: int
+    supply_bytes: float
+    capacity_bytes: float
+    fixed_bytes: float
+    external_held_bytes: float
+    workspace_bytes: float
+    active_kv_bytes: float
+    retiring_kv_bytes: float
+    batch_wave_kv_bytes: float
+    wave_retiring_kv_bytes: float
+    staging_bytes: float
+    peak_bytes: float
+    used_bytes: float
+    headroom_bytes: float
+    active_headroom_bytes: float
+    hbm_bytes_per_die: float
+    hbm_utilization_ratio: float
+
+    def to_wire(self) -> dict[str, float]:
+        return {
+            "stage": self.stage, "supply_bytes": self.supply_bytes, "capacity_bytes": self.capacity_bytes,
+            "fixed_bytes": self.fixed_bytes, "external_held_bytes": self.external_held_bytes,
+            "workspace_bytes": self.workspace_bytes, "active_kv_bytes": self.active_kv_bytes,
+            "retiring_kv_bytes": self.retiring_kv_bytes, "batch_wave_kv_bytes": self.batch_wave_kv_bytes,
+            "wave_retiring_kv_bytes": self.wave_retiring_kv_bytes, "staging_bytes": self.staging_bytes,
+            "peak_bytes": self.peak_bytes, "used_bytes": self.used_bytes, "headroom_bytes": self.headroom_bytes,
+            "active_headroom_bytes": self.active_headroom_bytes, "hbm_bytes_per_die": self.hbm_bytes_per_die,
+            "hbm_utilization_ratio": self.hbm_utilization_ratio,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowSpan:
+    active_tokens_per_sequence: int
+    retiring_tokens_per_sequence: int
+    wave_tokens_per_sequence: int
+    lookahead_tokens: int
+    delayed_release_steps: int
+    steps_per_wave: int
+    retiring_waves: int
+    staggered_delayed_sequences: int
+    wave_delayed_sequences: int
+
+    def to_wire(self) -> dict[str, int]:
+        return {
+            "active_tokens_per_sequence": self.active_tokens_per_sequence,
+            "retiring_tokens_per_sequence": self.retiring_tokens_per_sequence,
+            "wave_tokens_per_sequence": self.wave_tokens_per_sequence,
+            "lookahead_tokens": self.lookahead_tokens, "delayed_release_steps": self.delayed_release_steps,
+            "steps_per_wave": self.steps_per_wave, "retiring_waves": self.retiring_waves,
+            "staggered_delayed_sequences": self.staggered_delayed_sequences,
+            "wave_delayed_sequences": self.wave_delayed_sequences,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityTotals:
+    supply_bytes: float
+    workspace_bytes: float
+    active_kv_bytes: float
+    retiring_kv_bytes: float
+    peak_bytes: float
+    headroom_bytes: float
+    fits: bool
+
+    def to_wire(self) -> _CapacityTotalsWire:
+        return {
+            "supply_bytes": self.supply_bytes, "workspace_bytes": self.workspace_bytes,
+            "active_kv_bytes": self.active_kv_bytes, "retiring_kv_bytes": self.retiring_kv_bytes,
+            "peak_bytes": self.peak_bytes, "headroom_bytes": self.headroom_bytes, "fits": self.fits,
+        }
+
+
+def _stage_rank_capacity_facts(memory: Memory) -> list[_RankCapacity]:
     """Read the T08 per-rank supply from ``rank_capacity_plans``/``to_dict``.
 
     ``headroom_bytes`` is the AllocationPlan supply after resident weights,
@@ -119,29 +247,25 @@ def _stage_rank_capacity_facts(memory: Memory) -> list[_StageRankCapacity]:
     dp_inner = int(p.dp)
     ext_dp = max(1, int(p.external_dp or 1))
     util = float(case.runtime.gpu_memory_utilization)
-    rows: list[_StageRankCapacity] = []
+    rows: list[_RankCapacity] = []
+    occupied_ranks, _ = memory._state_usage()
     for ext_idx in range(ext_dp):
         for replica in range(dp_inner):
-            physical = memory.physical_usage(replica)["hbm_bytes_per_stage_rank"]
+            physical = occupied_ranks[replica]
             phys_replica = ext_idx * dp_inner + replica
             for stage in range(int(p.pp)):
                 stage_ranks = placement.stage_ranks(phys_replica, stage)
                 for rank, plan in enumerate(memory.rank_capacity_plans(
                         replica, stage, include_cache=False)):
-                    report = plan.to_dict()
-                    allocations = {
-                        str(item["name"]): wire_number(item["bytes"], "allocation_bytes_invalid")
-                        for raw in wire_array(report["allocations"], "allocations_invalid")
-                        for item in (wire_mapping(raw, "allocation_invalid"),)
-                    }
-                    in_plan = (allocations.get("selected_plan", 0.0)
-                               + allocations.get("shared_pages", 0.0)
-                               + allocations.get("grants", 0.0)
-                               + allocations.get("grant_readers", 0.0))
+                    # These are the ledger's named, top-level obligations. Keep
+                    # the physical peak authoritative even if a plan aliases storage.
+                    allocations = dict(sorted((item.name, float(item.bytes)) for item in plan.allocations))
+                    in_plan = sum(allocations[name] for name in ("selected_plan", "shared_pages", "grants", "grant_readers"))
+                    c8 = sum(item.bytes for item in plan.allocations if item.name == "c8_static_channel_scale")
                     occupied = (float(physical[stage][rank])
                                 if ext_idx == 0 and rank < len(physical[stage]) else 0.0)
                     external_held = max(0.0, occupied - in_plan)
-                    fixed_bytes = wire_number(report["peak_bytes"], "allocation_peak_invalid")
+                    fixed_bytes = wire_number(plan.resolve()["peak_bytes"], "allocation_peak_invalid")
                     die_hbm = (
                         float(placement.die_for_rank(stage_ranks[rank]).hbm_bytes)
                         if rank < len(stage_ranks) else 0.0
@@ -152,21 +276,21 @@ def _stage_rank_capacity_facts(memory: Memory) -> list[_StageRankCapacity]:
                     else:
                         cap_bytes = die_hbm * util
                         headroom = cap_bytes - fixed_bytes
-                    rows.append({
-                        "replica": phys_replica, "stage": stage, "rank": rank,
-                        "basis": str(report.get("basis", "per_rank_stage_physical_allocations")),
-                        "capacity_bytes": cap_bytes,
-                        "fixed_bytes": fixed_bytes,
-                        "external_held_bytes": round(external_held, HBM_BYTES_PRECISION_DIGITS),
-                        "supply_bytes": round(headroom - external_held, HBM_BYTES_PRECISION_DIGITS),
-                        "workspace_bytes": allocations.get("activation_workspace", 0.0),
-                        "fixed_allocations": allocations,
-                        "hbm_bytes_per_die": die_hbm,
-                    })
+                    rows.append(_RankCapacity(
+                        replica=phys_replica, stage=stage, rank=rank,
+                        basis=plan.basis,
+                        capacity_bytes=cap_bytes,
+                        fixed_bytes=fixed_bytes,
+                        external_held_bytes=round(external_held, HBM_BYTES_PRECISION_DIGITS),
+                        supply_bytes=round(headroom - external_held, HBM_BYTES_PRECISION_DIGITS),
+                        workspace_bytes=allocations["activation_workspace"],
+                        fixed_allocations=allocations, weight_bytes=allocations["weights"], c8_bytes=c8,
+                        hbm_bytes_per_die=die_hbm,
+                    ))
     return rows
 
 
-class CapacityWindow(CapacityTotals):
+class CapacityWindow(_CapacityTotalsWire):
     schema: str
     phase: str
     context_tokens: int
@@ -188,6 +312,48 @@ class CapacityWindow(CapacityTotals):
     stage_rank: list[_StageRankWindow]
 
 
+@dataclass(frozen=True, slots=True)
+class _CapacityProjection(CapacityTotals):
+    phase: str
+    context_tokens: int
+    query_tokens_per_sequence: int
+    emitted_tokens_per_sequence: float
+    output_budget: int
+    sequences: int
+    async_scheduling: bool
+    hbm_capacity_scale: float
+    window: _WindowSpan
+    fixed_bytes: float
+    external_held_bytes: float
+    weight_bytes_per_die: float
+    batch_wave_kv_bytes: float
+    wave_retiring_kv_bytes: float
+    staging_bytes: float
+    active_headroom_bytes: float
+    stages: tuple[_StageWindow, ...]
+    stage_rank: tuple[_RankWindow, ...]
+
+    def to_wire(self) -> CapacityWindow:
+        return {
+            "schema": "mindie-sim.capacity-window/1",
+            "supply_bytes": self.supply_bytes, "workspace_bytes": self.workspace_bytes,
+            "active_kv_bytes": self.active_kv_bytes, "retiring_kv_bytes": self.retiring_kv_bytes,
+            "peak_bytes": self.peak_bytes, "headroom_bytes": self.headroom_bytes, "fits": self.fits,
+            "phase": self.phase, "context_tokens": self.context_tokens,
+            "query_tokens_per_sequence": self.query_tokens_per_sequence,
+            "emitted_tokens_per_sequence": self.emitted_tokens_per_sequence,
+            "output_budget": self.output_budget, "sequences": self.sequences,
+            "async_scheduling": self.async_scheduling, "hbm_capacity_scale": self.hbm_capacity_scale,
+            "window": self.window.to_wire(), "fixed_bytes": self.fixed_bytes,
+            "external_held_bytes": self.external_held_bytes, "weight_bytes_per_die": self.weight_bytes_per_die,
+            "batch_wave_kv_bytes": self.batch_wave_kv_bytes,
+            "wave_retiring_kv_bytes": self.wave_retiring_kv_bytes, "staging_bytes": self.staging_bytes,
+            "active_headroom_bytes": self.active_headroom_bytes,
+            "stages": [stage.to_wire() for stage in self.stages],
+            "stage_rank": [row.to_wire() for row in self.stage_rank],
+        }
+
+
 def capacity_window(
     case: CaseSpec | Mapping[str, JsonTree], *, phase: str = "decode",
     context: int = DEFAULT_CONTEXT,
@@ -196,6 +362,22 @@ def capacity_window(
     emitted_tokens_per_seq: float | None = None, async_scheduling: bool | None = None,
     hbm_capacity_scale: float = 1.0, memory: Memory | None = None,
 ) -> CapacityWindow:
+    """Export the capacity and release windows for one candidate batch."""
+    return _capacity_projection(
+        case, phase=phase, context=context, tokens_per_seq=tokens_per_seq, sequences=sequences,
+        output_budget=output_budget, emitted_tokens_per_seq=emitted_tokens_per_seq,
+        async_scheduling=async_scheduling, hbm_capacity_scale=hbm_capacity_scale, memory=memory,
+    ).to_wire()
+
+
+def _capacity_projection(
+    case: CaseSpec | Mapping[str, JsonTree], *, phase: str = "decode",
+    context: int = DEFAULT_CONTEXT,
+    tokens_per_seq: int = 1, sequences: int = 1,
+    output_budget: int = DEFAULT_OUTPUT_BUDGET,
+    emitted_tokens_per_seq: float | None = None, async_scheduling: bool | None = None,
+    hbm_capacity_scale: float = 1.0, memory: Memory | None = None,
+) -> _CapacityProjection:
     """Project one candidate B onto T08's per-rank supply and the real KV windows.
 
     The returned record binds the stage context/query/emitted facts used by the
@@ -263,75 +445,74 @@ def capacity_window(
         scaled, ledger, phase, context, q_tokens, b, delayed_steps,
         active_tokens, retiring_tokens, wave_tokens,
         staggered_delayed_b, wave_delayed_b)
-    stages: list[dict[str, float]] = []
+    stages: list[_StageWindow] = []
     for stage_index in range(int(scaled.runtime.parallel.pp)):
-        stage_rows = [row for row in rows if int(row["stage"]) == stage_index]
+        stage_rows = [row for row in rows if int(row.fixed.stage) == stage_index]
         if not stage_rows:
             continue
-        active = max(float(row["active_kv_bytes"]) for row in stage_rows)
-        retiring = max(float(row["retiring_kv_bytes"]) for row in stage_rows)
-        batch_wave = max(float(row["batch_wave_kv_bytes"]) for row in stage_rows)
-        wave_retiring = max(float(row["wave_retiring_kv_bytes"]) for row in stage_rows)
-        staging = max(float(row["staging_bytes"]) for row in stage_rows)
-        peak = max(float(row["peak_kv_bytes"]) for row in stage_rows)
-        supply = min(float(row["supply_bytes"]) for row in stage_rows)
-        headroom = min(float(row["headroom_bytes"]) for row in stage_rows)
-        stages.append({
-            "stage": stage_index,
-            "supply_bytes": round(supply, HBM_BYTES_PRECISION_DIGITS),
-            "capacity_bytes": round(max(float(row["capacity_bytes"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "fixed_bytes": round(max(float(row["fixed_bytes"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "external_held_bytes": round(max(float(row["external_held_bytes"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "workspace_bytes": round(max(float(row["workspace_bytes"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "active_kv_bytes": round(active, HBM_BYTES_PRECISION_DIGITS),
-            "retiring_kv_bytes": round(retiring, HBM_BYTES_PRECISION_DIGITS),
-            "batch_wave_kv_bytes": round(batch_wave, HBM_BYTES_PRECISION_DIGITS),
-            "wave_retiring_kv_bytes": round(wave_retiring, HBM_BYTES_PRECISION_DIGITS),
-            "staging_bytes": round(staging, HBM_BYTES_PRECISION_DIGITS),
-            "peak_bytes": round(peak, HBM_BYTES_PRECISION_DIGITS),
-            "used_bytes": round(max(float(row["used_bytes"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "headroom_bytes": round(headroom, HBM_BYTES_PRECISION_DIGITS),
-            "active_headroom_bytes": round(min(float(row["active_headroom_bytes"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "hbm_bytes_per_die": round(min(float(row["hbm_bytes_per_die"]) for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
-            "hbm_utilization_ratio": round(max(float(row["hbm_utilization_ratio"]) for row in stage_rows), HBM_UTILIZATION_PRECISION_DIGITS),
-        })
-    fits = bool(rows) and all(float(row["peak_kv_bytes"]) <=
-                              float(row["supply_bytes"]) + _hbm_fit_tolerance(float(row["supply_bytes"]))
+        active = max(row.active_kv_bytes for row in stage_rows)
+        retiring = max(row.retiring_kv_bytes for row in stage_rows)
+        batch_wave = max(row.batch_wave_kv_bytes for row in stage_rows)
+        wave_retiring = max(row.wave_retiring_kv_bytes for row in stage_rows)
+        staging = max(row.staging_bytes for row in stage_rows)
+        peak = max(row.peak_kv_bytes for row in stage_rows)
+        supply = min(row.fixed.supply_bytes for row in stage_rows)
+        headroom = min(row.headroom_bytes for row in stage_rows)
+        stages.append(_StageWindow(
+            stage=stage_index,
+            supply_bytes=round(supply, HBM_BYTES_PRECISION_DIGITS),
+            capacity_bytes=round(max(row.fixed.capacity_bytes for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            fixed_bytes=round(max(row.fixed.fixed_bytes for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            external_held_bytes=round(max(row.fixed.external_held_bytes for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            workspace_bytes=round(max(row.fixed.workspace_bytes for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            active_kv_bytes=round(active, HBM_BYTES_PRECISION_DIGITS),
+            retiring_kv_bytes=round(retiring, HBM_BYTES_PRECISION_DIGITS),
+            batch_wave_kv_bytes=round(batch_wave, HBM_BYTES_PRECISION_DIGITS),
+            wave_retiring_kv_bytes=round(wave_retiring, HBM_BYTES_PRECISION_DIGITS),
+            staging_bytes=round(staging, HBM_BYTES_PRECISION_DIGITS),
+            peak_bytes=round(peak, HBM_BYTES_PRECISION_DIGITS),
+            used_bytes=round(max(row.used_bytes for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            headroom_bytes=round(headroom, HBM_BYTES_PRECISION_DIGITS),
+            active_headroom_bytes=round(min(row.active_headroom_bytes for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            hbm_bytes_per_die=round(min(row.fixed.hbm_bytes_per_die for row in stage_rows), HBM_BYTES_PRECISION_DIGITS),
+            hbm_utilization_ratio=round(max(row.hbm_utilization_ratio for row in stage_rows), HBM_UTILIZATION_PRECISION_DIGITS),
+        ))
+    fits = bool(rows) and all(row.peak_kv_bytes <=
+                              row.fixed.supply_bytes + _hbm_fit_tolerance(row.fixed.supply_bytes)
                               for row in rows)
-    return {
-        "schema": "mindie-sim.capacity-window/1",
-        "phase": phase, "context_tokens": int(context),
-        "query_tokens_per_sequence": q_tokens, "emitted_tokens_per_sequence": emit_tokens,
-        "output_budget": int(output_budget), "sequences": b,
-        "async_scheduling": bool(scaled.runtime.async_scheduling),
-        "hbm_capacity_scale": float(hbm_capacity_scale),
-        "window": {
-            "active_tokens_per_sequence": int(active_tokens),
-            "retiring_tokens_per_sequence": int(retiring_tokens),
-            "wave_tokens_per_sequence": int(wave_tokens),
-            "lookahead_tokens": int(lookahead_tokens),
-            "delayed_release_steps": int(delayed_steps),
-            "steps_per_wave": int(steps_per_wave),
-            "retiring_waves": int(retiring_waves),
-            "staggered_delayed_sequences": int(staggered_delayed_b),
-            "wave_delayed_sequences": int(wave_delayed_b),
-        },
-        "supply_bytes": round(min((float(row["supply_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "fixed_bytes": round(max((float(row["fixed_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "external_held_bytes": round(max((float(row["external_held_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "workspace_bytes": round(max((float(row["workspace_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "weight_bytes_per_die": round(max((
-            float(row["fixed_allocations"].get("weights", 0.0)) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "active_kv_bytes": round(max((float(row["active_kv_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "retiring_kv_bytes": round(max((float(row["retiring_kv_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "batch_wave_kv_bytes": round(max((float(row["batch_wave_kv_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "wave_retiring_kv_bytes": round(max((float(row["wave_retiring_kv_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "staging_bytes": round(max((float(row["staging_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "peak_bytes": round(max((float(row["peak_kv_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "headroom_bytes": round(min((float(row["headroom_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "active_headroom_bytes": round(min((float(row["active_headroom_bytes"]) for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
-        "stages": stages, "stage_rank": rows, "fits": fits,
-    }
+    return _CapacityProjection(
+        phase=phase, context_tokens=int(context),
+        query_tokens_per_sequence=q_tokens, emitted_tokens_per_sequence=emit_tokens,
+        output_budget=int(output_budget), sequences=b,
+        async_scheduling=bool(scaled.runtime.async_scheduling),
+        hbm_capacity_scale=float(hbm_capacity_scale),
+        window=_WindowSpan(
+            active_tokens_per_sequence=int(active_tokens),
+            retiring_tokens_per_sequence=int(retiring_tokens),
+            wave_tokens_per_sequence=int(wave_tokens),
+            lookahead_tokens=int(lookahead_tokens),
+            delayed_release_steps=int(delayed_steps),
+            steps_per_wave=int(steps_per_wave),
+            retiring_waves=int(retiring_waves),
+            staggered_delayed_sequences=int(staggered_delayed_b),
+            wave_delayed_sequences=int(wave_delayed_b),
+        ),
+        supply_bytes=round(min((row.fixed.supply_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        fixed_bytes=round(max((row.fixed.fixed_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        external_held_bytes=round(max((row.fixed.external_held_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        workspace_bytes=round(max((row.fixed.workspace_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        weight_bytes_per_die=round(max((
+            row.fixed.weight_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        active_kv_bytes=round(max((row.active_kv_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        retiring_kv_bytes=round(max((row.retiring_kv_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        batch_wave_kv_bytes=round(max((row.batch_wave_kv_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        wave_retiring_kv_bytes=round(max((row.wave_retiring_kv_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        staging_bytes=round(max((row.staging_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        peak_bytes=round(max((row.peak_kv_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        headroom_bytes=round(min((row.headroom_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        active_headroom_bytes=round(min((row.active_headroom_bytes for row in rows), default=0.0), HBM_BYTES_PRECISION_DIGITS),
+        stages=tuple(stages), stage_rank=tuple(rows), fits=fits,
+    )
 
 
 def _window_request_views(
@@ -401,13 +582,11 @@ def _capacity_window_rank_rows(
     scaled: CaseSpec, ledger: Memory, phase: str, context: int, q_tokens: int,
     b: int, delayed_steps: int, active_tokens: int, retiring_tokens: int,
     wave_tokens: int, staggered_delayed_b: int, wave_delayed_b: int,
-) -> list[_StageRankWindow]:
+) -> list[_RankWindow]:
     rows = _stage_rank_capacity_facts(ledger)
     dp_inner = max(1, int(scaled.runtime.parallel.dp))
     c8_by_key = {
-        (int(row["replica"]) % dp_inner, int(row["stage"]), int(row["rank"])): float(
-            row["fixed_allocations"].get("c8_static_channel_scale", 0.0)
-        )
+        (int(row.replica) % dp_inner, int(row.stage), int(row.rank)): row.c8_bytes
         for row in rows
     }
     include_staging = ledger.kvc_hbm_ratio < 1.0
@@ -471,9 +650,9 @@ def _capacity_window_rank_rows(
             ret_map, wav_map, wret_map = zero_map, act_map, zero_map
         stag_union, wave_union = None, None
 
-    windows: list[_StageRankWindow] = []
+    windows: list[_RankWindow] = []
     for row in rows:
-        key = (int(row["replica"]) % dp_inner, int(row["stage"]), int(row["rank"]))
+        key = (int(row.replica) % dp_inner, int(row.stage), int(row.rank))
         active, active_stg = act_map.get(key, (0.0, 0.0))
         retiring, _ = ret_map.get(key, (0.0, 0.0))
         batch_wave, wave_stg = wav_map.get(key, (0.0, 0.0))
@@ -490,42 +669,26 @@ def _capacity_window_rank_rows(
             peak, staging = wave_total, wave_stg
         else:
             peak, staging = stag_total, active_stg
-        used = float(row["fixed_bytes"]) + float(row["external_held_bytes"]) + peak
-        windows.append({
-            **row,
-            "active_kv_bytes": round(active, HBM_BYTES_PRECISION_DIGITS),
-            "retiring_kv_bytes": round(retiring, HBM_BYTES_PRECISION_DIGITS),
-            "batch_wave_kv_bytes": round(batch_wave, HBM_BYTES_PRECISION_DIGITS),
-            "wave_retiring_kv_bytes": round(wave_retiring, HBM_BYTES_PRECISION_DIGITS),
-            "staging_bytes": round(staging, HBM_BYTES_PRECISION_DIGITS),
-            "peak_kv_bytes": round(peak, HBM_BYTES_PRECISION_DIGITS),
-            "headroom_bytes": round(float(row["supply_bytes"]) - peak, HBM_BYTES_PRECISION_DIGITS),
-            "active_headroom_bytes": round(float(row["supply_bytes"]) - active - active_stg, HBM_BYTES_PRECISION_DIGITS),
-            "used_bytes": round(used, HBM_BYTES_PRECISION_DIGITS),
-            "hbm_utilization_ratio": round(max(0.0, min(1.0, (
-                used) / max(float(row["hbm_bytes_per_die"]), 1e-12))), HBM_UTILIZATION_PRECISION_DIGITS),
-        })
+        used = float(row.fixed_bytes) + float(row.external_held_bytes) + peak
+        windows.append(_RankWindow(
+            fixed=row,
+            active_kv_bytes=round(active, HBM_BYTES_PRECISION_DIGITS),
+            retiring_kv_bytes=round(retiring, HBM_BYTES_PRECISION_DIGITS),
+            batch_wave_kv_bytes=round(batch_wave, HBM_BYTES_PRECISION_DIGITS),
+            wave_retiring_kv_bytes=round(wave_retiring, HBM_BYTES_PRECISION_DIGITS),
+            staging_bytes=round(staging, HBM_BYTES_PRECISION_DIGITS),
+            peak_kv_bytes=round(peak, HBM_BYTES_PRECISION_DIGITS),
+            headroom_bytes=round(float(row.supply_bytes) - peak, HBM_BYTES_PRECISION_DIGITS),
+            active_headroom_bytes=round(float(row.supply_bytes) - active - active_stg, HBM_BYTES_PRECISION_DIGITS),
+            used_bytes=round(used, HBM_BYTES_PRECISION_DIGITS),
+            hbm_utilization_ratio=round(max(0.0, min(1.0, (
+                used) / max(float(row.hbm_bytes_per_die), 1e-12))), HBM_UTILIZATION_PRECISION_DIGITS),
+        ))
     return windows
 
 
 _RankBytes = tuple[float, float, float]
 _CapacityProbe = tuple[bool, tuple[_RankBytes, ...]]
-
-
-def _capacity_probe_bytes(window: CapacityWindow) -> tuple[_RankBytes, ...]:
-    """Keep peak, supply and workspace from the same rank for each bound."""
-    # Legacy aggregate windows omit per-rank rows.
-    window_fields = window.keys()
-    if "stage_rank" not in window_fields:
-        fields = ("peak_bytes", "supply_bytes", "workspace_bytes")
-        if any(field not in window_fields for field in fields):
-            return ()
-        return ((window["peak_bytes"], window["supply_bytes"], window["workspace_bytes"]),)
-    rows = window["stage_rank"]
-    fields = ("peak_kv_bytes", "supply_bytes", "workspace_bytes")
-    if any(field not in row for row in rows for field in fields):
-        return ()
-    return tuple((row["peak_kv_bytes"], row["supply_bytes"], row["workspace_bytes"]) for row in rows)
 
 
 def _vram_max_sequences_per_dp(
@@ -568,13 +731,16 @@ def _vram_max_sequences_per_dp(
         expected_ws = _workspace_tokens_for_window(scaled, phase=phase, q_tokens=q_tokens, sequences=b)
         if expected_ws not in memory_by_ws:
             memory_by_ws[expected_ws] = base_memory.with_workspace_tokens(expected_ws)
-        window = capacity_window(
+        window = _capacity_projection(
             scaled, phase=phase, context=context, tokens_per_seq=q_tokens,
             sequences=b, output_budget=output_budget,
             emitted_tokens_per_seq=emitted_tokens_per_seq,
             async_scheduling=None, memory=memory_by_ws[expected_ws],
         )
-        result = window["fits"], _capacity_probe_bytes(window)
+        result = window.fits, tuple(
+            (row.peak_kv_bytes, row.fixed.supply_bytes, row.fixed.workspace_bytes)
+            for row in window.stage_rank
+        )
         probes[b] = result
         return result
 
@@ -637,12 +803,12 @@ _Candidate = TypeVar("_Candidate", bound=Mapping[str, JsonTree])
 
 def select_jointly_feasible_candidate(records: Sequence[_Candidate]) -> _Candidate | None:
     """Return the throughput-maximizing candidate that passed both SLA and capacity."""
-    feasible = [record for record in records if record and bool(record.get("feasible"))]
+    feasible = [record for record in records if record and record["feasible"]]
     if not feasible:
         return None
 
     def _objective(record: Mapping[str, JsonTree]) -> tuple[float, int]:
-        b_value, step_value = record["b"], record.get("step_ms") or 0.0
+        b_value, step_value = record["b"], record["step_ms"]
         if not isinstance(b_value, (int, float, str)) or not isinstance(step_value, (int, float, str)):
             raise TypeError("candidate_batch_or_step_ms_invalid")
         b, step_ms = int(b_value), float(step_value)

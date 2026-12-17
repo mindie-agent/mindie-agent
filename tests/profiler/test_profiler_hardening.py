@@ -49,9 +49,6 @@ from mindie_agent.profiler.sources import sources_trace_stream as trace
 from mindie_agent.profiler.sources.assets import write_json_atomic
 from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerSchemaError
 from mindie_agent.profiler.sources.sql import run_sql
-from mindie_agent.remote.api import JobLifecycleState, JobOutputChunk
-from mindie_agent.workflows import profile_capture
-from mindie_agent.workflows.api import UnitContext, WorkUnitSpec
 
 pytestmark = pytest.mark.tier1
 
@@ -270,88 +267,6 @@ def test_cli_streaming_reducer_keeps_exact_totals_under_worker_rss_ceiling(tmp_p
     hotspot, = report["top_hotspot_kernels"]
     assert hotspot["total_ms"] == pytest.approx(240)
     assert hotspot["distribution_sample_count"] < hotspot["complete_call_count"] == count
-
-
-@pytest.mark.skipif(os.name != "posix", reason="the msprof recorder uses an executable shebang")
-@pytest.mark.parametrize("host", ["local", "a3-worker"])
-@pytest.mark.parametrize(("capture_exit", "slow_export"), [(0, False), (0, True), (3, False)])
-def test_capture_bounds_export_with_remaining_outer_budget(tmp_path, monkeypatch, host, capture_exit, slow_export):
-    evidence = tmp_path / "phases.jsonl"
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "msprof"
-    executable.write_text(f"""#!{sys.executable}
-import json
-import sys
-import time
-
-export = "--export=on" in sys.argv[1:]
-with open({str(evidence)!r}, "a", encoding="utf-8") as handle:
-    print(json.dumps(sys.argv[1:]), file=handle)
-if export:
-    time.sleep({3 if slow_export else 0})
-    raise SystemExit(7)
-time.sleep(0.3)
-raise SystemExit({capture_exit})
-""", encoding="utf-8")
-    executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
-    remote_runs = []
-    dispatches = []
-
-    def run_remote(target, command, _cwd, budget):
-        argv = tuple(shlex.split(command))
-        outcome = run_owned(ProcessSpec(argv, Deadline.from_timeout(budget, cleanup_grace_s=0.05)))
-        remote_runs.append((target, budget, outcome))
-        state = JobLifecycleState.COMPLETED if outcome.exit_code == 0 else JobLifecycleState.FAILED
-        truncated = outcome.stdout_truncated or outcome.stderr_truncated
-        drained = not truncated and not outcome.output_errors
-        return JobOutputChunk(
-            job_id=f"job-{outcome.pid}", state=state, stdout=outcome.stdout.decode(),
-            stderr=outcome.stderr.decode(), cursor=len(outcome.stdout), eof=drained, truncated=truncated,
-            exit_code=outcome.exit_code, drained_clean=drained,
-        )
-
-    plan = capture_cli.build_capture_command("msprof", output_dir=tmp_path, command=["app"],
-                                             msprof_options={"export_db": True})
-    ctx = UnitContext(
-        "capture", tmp_path, tmp_path, tmp_path, WorkUnitSpec("capture", "s2"),
-        "capture-1", 1, _pre_dispatch_cb=lambda **entry: dispatches.append(entry),
-    )
-    started = time.monotonic()
-    result = profile_capture._execute_default_capture(
-        ctx, {"mode": "msprof", "host": host, "output_dir": str(tmp_path),
-              "timeouts": {"capture_s": 0.8, "export_s": 2.0, "outer_timeout_s": 1.1,
-                           "cleanup_grace_s": 0.1}},
-        {}, plan, remote_runner=run_remote,
-    )
-    elapsed = time.monotonic() - started
-    assert evidence.exists(), result
-    argv_rows = [json.loads(line) for line in evidence.read_text().splitlines()]
-    assert argv_rows[0] == plan["argv"][1:]
-    assert result["status"] == "failed"
-    if capture_exit == 0:
-        assert argv_rows[1:] == [plan["export_argv"][1:]]
-        assert elapsed < 1.65
-        if slow_export:
-            if host == "local":
-                assert result["error_code"] == "EXPORT_TIMEOUT"
-                assert "Local export timed out" in result["message"]
-            else:
-                assert remote_runs[1][2].timed_out is True
-        else:
-            assert result["exit_code"] == 7
-            if host == "local":
-                assert result["error_code"] == "EXPORT_FAILED"
-        if host == "a3-worker":
-            assert [target for target, _budget, _outcome in remote_runs] == [host, host]
-            assert remote_runs[0][1] == pytest.approx(0.8)
-            assert 0 < remote_runs[1][1] < 0.7
-            assert result["drained_clean"] is True
-            assert result["remote_job_id"] == dispatches[-1]["remote_job_id"]
-    else:
-        assert len(argv_rows) == 1
-        assert result["exit_code"] == capture_exit
 
 
 def test_ignored_trace_values_are_streamed_with_a_refill_deadline(tmp_path):

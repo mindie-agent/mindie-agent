@@ -21,13 +21,13 @@ from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.sim.catalog.ops import _vector_logical
 from mindie_agent.sim.catalog.qwen4_exp import _lower_ple_logical
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.op_execution_contracts import OpMoeContract
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.lowering import LogicalBuilder
 from mindie_agent.sim.prediction.tensors import LogicalTensorLowering
-from mindie_agent.sim.schema.parallel import LinearShardingPlan, ParallelSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.schema.workload import RequestView
@@ -64,7 +64,7 @@ def test_tensor_lowering_keeps_caller_destination_and_rank_copy_payloads():
     input_value = tensors.result(source.op_id, (4, 8), "bf16")
     packed = tensors.contiguous(input_value.permute((1, 0)), "transpose", reason="layout_conversion")
     result = tensors.copy_into(packed, TensorValue("", DTypeCode.BF16, packed.layout), "write")
-    prepared = _rank_inputs(0, tuple(builder.nodes))
+    prepared = prepare_rank_inputs(0, tuple(builder.nodes))
     destination = builder.nodes[-2]
     assert destination.semantic_kind == "barrier" and not destination.data_deps
     assert destination.op_id not in prepared.executable_edges
@@ -80,14 +80,14 @@ def test_tensor_lowering_keeps_caller_destination_and_rank_copy_payloads():
     tensors.copy_into(input_value, allocation.narrow(0, 0, 4), "first_write")
     tensors.copy_into(input_value, allocation.narrow(0, 4, 4), "second_write")
     assert builder.nodes[-2].semantic_kind == "view"
-    first, second = tuple(_rank_inputs(0, tuple(builder.nodes)).affine.transfers.values())[-2:]
+    first, second = tuple(prepare_rank_inputs(0, tuple(builder.nodes)).affine.transfers.values())[-2:]
     assert first.destination.alloc_id == second.destination.alloc_id == "target.output"
     assert (first.destination_version, second.destination_version) == (1, 2)
     assert second.destination.offset_bits == 512
 
     published = tensors.copy_into(packed, TensorValue("", DTypeCode.BF16, packed.layout, output="caller:y"), "publish")
     writer = builder.nodes[-1]
-    prepared = _rank_inputs(0, tuple(builder.nodes))
+    prepared = prepare_rank_inputs(0, tuple(builder.nodes))
     assert writer.ports.published_call_output.value.value == "y"
     assert writer.op_id == published.producer and writer.op_id in prepared.executable_edges
     assert writer.execution.lowering.resource_work.value.mte3_bytes == copy.destination.payload_bytes
@@ -97,13 +97,22 @@ def test_tensor_lowering_keeps_caller_destination_and_rank_copy_payloads():
 
 def test_c8_decode_uses_versioned_five_dimensional_cache_views():
     case = compose_pred_case("qwen3-32b", "a3", options={
-        "admission_mode": _PROBE, "tp": 1, "layers": 1, "quant": "w8a8c8",
+        "admission_mode": _PROBE, "tp": 1, "layers": 1, "quant": "w8a8c8", "kv_cache_dtype": "int8",
     })
     _, _, _, plan = compile_pred_step(case, StepRequest("decode", context=128, admission_mode=_PROBE))
     plan.validate_executable_abis()
     kernels = tuple(kernel for _, group in plan.kernels_by_rank for kernel in group)
     scatter, = (kernel for kernel in kernels if kernel.family == "cache_store")
     assert scatter.abi_binding.aclnn_symbol == symbols.ScatterPaKvCache
+    cache = [p for p in scatter.input_ports if p.port_name in {"key_cache", "value_cache"}]
+    assert len(cache) == 2
+    assert all(p.dtype == DTypeCode.INT8 and p.storage_format == "PA_NZ" for p in cache)
+    assert all(p.logical_shape == (2, 128, 8, 128) for p in cache)
+    assert all(p.physical_shape == (2, 8, 4, 128, 32) for p in cache)
+    assert all(p.physical_bytes == 2 * 128 * 8 * 128 for p in cache)
+    assert scatter.spec.kind == "cache_commit"
+    assert scatter.spec.cache_dtype == DTypeCode.INT8
+    assert scatter.spec.row_bytes == 2 * 8 * 128
     assert not any(kernel.spec.kind == "vector_norm" and kernel.spec.affine_transfer.present
                    and kernel.spec.affine_transfer.value.consumer_op_id == scatter.occurrence_key[-1]
                    for kernel in kernels)
@@ -112,23 +121,28 @@ def test_c8_decode_uses_versioned_five_dimensional_cache_views():
 def test_local_tp_logits_wire_and_public_exit_conserve_work():
     case = compose_pred_case("qwen3-30b-a3b", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 1, "dp": 2, "ep": 2,
-        "graph_capture_mode": "none", "linear_sharding": LinearShardingPlan((("logits", 2),)),
+        "graph_capture_mode": "none", "scoped_tp_config": {"lmhead_tp": 2},
     })
-    request = StepRequest("decode", context=32, sequences=(2, 2), scope="model", admission_mode=_PROBE)
+    # The implicit decode batch is per replica. The local-TP gather doubles it.
+    request = StepRequest("decode", context=32, sequences=2, scope="model", admission_mode=_PROBE)
     invocation = resolve_pred_invocation(case, request)
     assert {(source, port, shape) for source, _, _, port, shape in invocation.logical_graph.published_outputs} == {
-        ((replica, "logits"), "logits", (2, case.model.vocab_size)) for replica in range(2)
+        ((replica, "logits_vocab_gather"), "logits", (2, case.model.vocab_size)) for replica in range(2)
     }
     _, _, _, plan = compile_pred_step(case, request)
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
-        exchange, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "logits")
+        exchange, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "logits_vocab_gather")
+        assert exchange.input_ports[0].logical_shape == (4, case.model.vocab_size // 2)
         assert exchange.output_ports[0].logical_shape == (2, case.model.vocab_size)
         assert exchange.abi_binding.aclnn_symbol == "HcclAlltoAll"
-    for ops in invocation.logical_graphs.values():
-        logits, = (op for op in ops if op.op_id == "logits")
-        assert logits.ports.output_shape.value == (2, 2, case.model.vocab_size // 2)
+    for _, ops in invocation.logical_graph.nodes_by_rank:
+        logits, = (op for op in ops if op.op_id == "logits_vocab_gather")
+        assert logits.sharding.local_tp_width == Slot.of(2)
+        assert logits.sharding.wire_bytes == Slot.of(2 * (case.model.vocab_size // 2) * 2)
+        assert logits.logical_inputs[0].shape == (4, case.model.vocab_size // 2)
+        assert logits.logical_outputs[0].shape == (2, case.model.vocab_size)
 
 
 def test_ple_transposes_prefill_and_leaves_unpinned_decode_unmodified():
@@ -143,7 +157,7 @@ def test_ple_transposes_prefill_and_leaves_unpinned_decode_unmodified():
         )
         conv = next(op for op in ops if op.op_id == exit_id)
         source = _producer("residual", (4, case.model.hidden_size), case.model.activation_dtype)
-        transfers = _rank_inputs(0, (source, *ops)).affine.transfers.values()
+        transfers = prepare_rank_inputs(0, (source, *ops)).affine.transfers.values()
         assert tuple(transfer.kind for transfer in transfers) == (("Transpose",) if phase == "prefill" else ())
         assert bool(conv.ports.affine_realizations) == (phase == "prefill")
 
@@ -416,8 +430,11 @@ def test_b4_pred_graph_capture_rewrite_and_analysis_pure_ssa():
         b.work_logical("expert_dispatch", (), (2, 16), family="alltoall"),
         role="prefill", execution=replace(gemm.execution, moe=OpMoeContract(ffn_role=Slot.of("expert_dispatch"))),
     )
-    disp_ov = replace(disp, op_id="layer0.expert_dispatch_overlap")
-    assert _is_eager_moe_dispatch_logical(disp) and not _is_eager_moe_dispatch_logical(disp_ov)
+    renamed = replace(disp, op_id="layer0.expert_dispatch_overlap")
+    assert _is_eager_moe_dispatch_logical(disp) and _is_eager_moe_dispatch_logical(renamed)
+    for node in (disp, renamed):
+        overlap = replace(node, sharding=replace(node.sharding, ep_alltoall_overlap_branch=Slot.of(True)))
+        assert not _is_eager_moe_dispatch_logical(overlap)
     cap_none = replace(gemm, capture=Slot.of(PhysicalCaptureDeclaration(graph_captured=Slot.of(True), graph_replay_scope=Slot.of("none"))))
     assert _has_mixed_none_capture(LogicalIterationWork((), IterationPlan((v0,)), 1, 2, 2, EMPTY_SLOT, "graph", "none"), (cap_none,))
     assert ResourceWorkTerms(aiv_ops=1.0).total_aiv_ops == 1.0

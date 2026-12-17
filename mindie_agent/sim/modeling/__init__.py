@@ -28,6 +28,25 @@ from .contracts import (
     ResourceBound,
     ResourceChoiceProgram,
 )
+from .formula import FormulaCubeMode, FormulaKernelEvaluation, FormulaPipe, evaluate_formula_kernel
+from .formula_math import (
+    ContractionStage,
+    FormulaKernelSpec,
+    FormulaLinkTier,
+    FormulaPrecision,
+    FormulaStage,
+    FormulaTensorSpec,
+    VectorKind,
+    VectorStage,
+    build_formula_kernel_from_math,
+)
+from .formula_scorecard import (
+    RooflineRegime,
+    RooflineScorecard,
+    RooflineTier,
+    RooflineVerdict,
+    score_measured_kernel,
+)
 from .linear_program import (
     check_bound_certificate,
     check_farkas_dual,
@@ -39,6 +58,10 @@ from .opportunity_engine import ModelingReplay, OptimizationTrial
 from .report_builder import build_modeling_report
 
 __all__ = [
+    "ContractionStage", "FormulaCubeMode", "FormulaKernelEvaluation", "FormulaKernelSpec", "FormulaLinkTier",
+    "FormulaPipe", "FormulaPrecision", "FormulaStage", "FormulaTensorSpec", "VectorKind",
+    "RooflineRegime", "RooflineScorecard", "RooflineTier", "RooflineVerdict", "VectorStage",
+    "build_formula_kernel_from_math", "evaluate_formula_kernel", "score_measured_kernel",
     "Bottleneck", "BottleneckBreakdown", "BoundSummary", "CriticalInterval", "DualSubgradientReport",
     "FusionOpportunity", "GapBreakdown", "MegaKernelFeasibilityProof", "ModelingExecution",
     "ModelingReplay", "ModelingReport", "OptimizationKind", "OptimizationTrial",

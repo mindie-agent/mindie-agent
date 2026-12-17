@@ -21,7 +21,7 @@ Covers:
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import mindie_agent.sim as sim
 import pytest
@@ -40,9 +40,11 @@ from mindie_agent.sim.frontend.common import (
     build_step_capture_intent,
     resolve_dtype_code,
 )
+from mindie_agent.sim.frontend.driver import build_logical_graph
 from mindie_agent.sim.frontend.norm_residual import (
+    AttnResState,
+    NormResidualContext,
     QuantActivationPolicy,
-    apply_norm_patches,
     build_post_norm_residual_ops,
     build_pre_norm_ops,
     emit_post_norm_residual,
@@ -53,19 +55,24 @@ from mindie_agent.sim.frontend.norm_residual import (
     resolve_norm_traits,
     resolve_quant_activation_policy,
 )
+from mindie_agent.sim.frontend.spmd import emit_spmd_post_attn
 from mindie_agent.sim.ir.bindings import BufferName, DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
 from mindie_agent.sim.ir.logical_graph import (
+    EventId,
     LogicalOpNode,
     PortFourLayerGeometry,
     StateHandleId,
+    StreamId,
+    TransactionId,
 )
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model_types import LayerPlan
+from mindie_agent.sim.schema.model_types import LayerPlan, LayerSequence
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 
@@ -82,12 +89,13 @@ def _make_layer_context(
     sku: str = "Ascend910_9362",
     layers_override: int | None = None,
     plan_override: LayerPlan | None = None,
+    sp: bool = False,
 ) -> tuple[LayerBuildContext, TensorValue, ExplainAccumulator]:
     expert = sim.ExpertOverrides(layers=layers_override) if layers_override is not None else sim.ExpertOverrides()
     spec = sim.SimulationSpec(
         model=model_name,
         hardware=sim.HardwareTarget(sku=sku, num_devices=tp),
-        parallel=sim.ParallelSpec(tp=tp),
+        parallel=sim.ParallelSpec(tp=tp, sp=True) if sp else sim.ParallelSpec(tp=tp),
         env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
         opt=sim.OptimizationSpec(quant=quant, kv_cache_dtype=kv_cache_dtype),
         workload=sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64),
@@ -96,8 +104,9 @@ def _make_layer_context(
     )
     scen = sim.resolve_scenario(spec)
     step = sim.resolve_step(scen, sim.DecodeRequest(bs=bs, ctx=ctx_len))
-    bridge = bridge_step_to_runtime(step)
-    views = bridge.request_views[0]
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    views = dict(step_request.requests_by_replica)[0]
     q_lens = tuple(v.q_len for v in views)
     ctx_lens = tuple(v.context for v in views)
     seq_lens = tuple(q + c for q, c in zip(q_lens, ctx_lens, strict=True))
@@ -110,8 +119,8 @@ def _make_layer_context(
     rctx = ReplicaBuildContext(
         scenario=scen,
         step=step,
-        bundle=bridge,
-        model=bridge.case.model,
+        runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica),
+        model=deployment.contract.model,
         replica=0,
         stage=0,
         role="decode",
@@ -133,12 +142,12 @@ def _make_layer_context(
         capture_intent=build_step_capture_intent(step),
         capture_decl=build_capture_declaration(step, tokens, -1),
     )
-    plan = plan_override if plan_override is not None else bridge.case.model.layer_plans[layer_idx]
+    plan = plan_override if plan_override is not None else deployment.contract.model.layer_plans[layer_idx]
     lctx = LayerBuildContext(replica_ctx=rctx, layer_idx=layer_idx, plan=plan, stage=0, prefix=f"s0.l{layer_idx}")
     hidden = TensorValue(
         producer="s0.embed",
         dtype=act_dt,
-        layout=TensorLayout.contiguous((tokens, bridge.case.model.hidden_size)),
+        layout=TensorLayout.contiguous((tokens, deployment.contract.model.hidden_size)),
         output="output",
         layout_kind="ND",
     )
@@ -158,6 +167,130 @@ def _find_port_geom(node: LogicalOpNode, port_name: str) -> PortFourLayerGeometr
         if entry.port == target:
             return entry
     raise AssertionError(f"missing_port_geometry:{node.op_id}:{port_name}")
+
+
+def test_gqa_consumes_attn_res_normalized_port_once() -> None:
+    """The prepared hidden_states port directly feeds QKV, including quantized projections."""
+    base, hidden, explain = _make_layer_context("qwen3-32b", layers_override=1, quant="w8a8_dynamic")
+    plan = replace(base.plan, residual_block_size=4)
+    model = replace(base.replica_ctx.model, layer_plans=LayerSequence((plan,)))
+    ctx = replace(base, plan=plan, replica_ctx=replace(base.replica_ctx, model=model))
+    state = AttnResState.start(ctx.replica_ctx, hidden)
+    prefix, prepared = state.prepare(ctx, explain)
+    nodes, output = build_gqa_attention_layer(replace(ctx, attention_input_normalized=True), prepared, explain)
+    assert prefix.op_id == "s0.l0.attention.attn_res_fwd"
+    assert prepared.output == "hidden_states"
+    assert all(n.op_id not in {prefix.op_id, "s0.l0.norm1"} for n in nodes)
+    quant = _find_node(nodes, ".qkv_quant")
+    assert quant.input_producers == ((0, prefix.op_id, "hidden_states"),)
+    assert _find_node(nodes, ".qkv").data_deps == (quant.op_id,)
+    assert output.producer == "s0.l0.attn_allreduce"
+    assert output.layout.shape == hidden.layout.shape
+
+
+def test_gqa_sandwich_norm_uses_reduce_scatter_result() -> None:
+    """A post-attention norm inherits the shard from the real SP output projection."""
+    ctx, hidden, explain = _make_layer_context("qwen3.5-27b", layer_idx=3, layers_override=4, bs=5, sp=True)
+
+    def emit_post(projected: TensorValue) -> tuple[tuple[LogicalOpNode, ...], TensorValue]:
+        return emit_spmd_post_attn(ctx, projected, layer_idx=ctx.layer_idx, prefix=ctx.prefix, explain=explain)
+
+    plan = replace(ctx.plan, has_sandwich_norm=True)
+    nodes, output = build_gqa_attention_layer(replace(ctx, plan=plan, attention_post=Slot.of(emit_post)), hidden, explain)
+    proj = _find_node(nodes, ".o_proj")
+    scatter = _find_node(nodes, ".sp_post_attn_reduce_scatter")
+    post = _find_node(nodes, ".post_attn_norm")
+    assert scatter.data_deps == (proj.op_id,)
+    assert scatter.op_id in post.data_deps
+    assert (0, scatter.op_id, scatter.logical_outputs[0].name) in post.input_producers
+    assert post.logical_inputs[0].shape == post.logical_outputs[0].shape == (2, ctx.replica_ctx.model.hidden_size)
+    assert output.producer == post.op_id and output.layout.shape == post.logical_outputs[0].shape
+    assert not any(n.op_id.endswith(".attn_allreduce") for n in nodes)
+
+
+@pytest.mark.parametrize(
+    ("model", "ep", "layer", "projection", "uses_attn_res"),
+    [
+        ("qwen3.5-27b", 1, 0, "gdn_o", False),
+        ("qwen3.5-27b", 1, 3, "o_proj", False),
+        ("deepseek-v3.2", 4, 0, "o_proj", False),
+        ("kimi-k3", 4, 0, "kda_o", True),
+        ("kimi-k3", 4, 3, "o_proj", True),
+    ],
+)
+def test_sp_attention_consumes_sharded_norm_and_reduces_projection(
+    model: str, ep: int, layer: int, projection: str, uses_attn_res: bool,
+) -> None:
+    """Check local normalization, unpadding and direct reduction on all attention paths."""
+    spec = sim.SimulationSpec(
+        model=model, hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
+        parallel=sim.ParallelSpec(tp=4, ep=ep, sp=True),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="bf16", graph_capture="eager", flashcomm1=True, enable_super_kernel=True),
+        expert=sim.ExpertOverrides(layers=4), admission_tier="counterfactual_hypothesis",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    result = build_logical_graph(sim.resolve_step(scenario, sim.DecodeRequest(bs=5, ctx=128)))
+    nodes = dict(result.nodes_by_rank)[0]
+    prefix = f"s0.l{layer}."
+    by_name = {node.op_id.removeprefix(prefix): node for node in nodes if node.op_id.startswith(prefix)}
+    assert "attn_allreduce" not in by_name
+    assert all(n.node_id != f"op:{prefix}attn_allreduce" for n in result.explain_trace.nodes)
+    if uses_attn_res:
+        assert "norm1" not in by_name
+        norm = by_name["attention.attn_res_fwd"]
+        assert norm.logical_outputs[0].name == "hidden_states"
+    else:
+        norm = by_name["norm1"]
+    hidden = scenario.model_spec.hidden_size
+    assert norm.logical_outputs[0].shape == (2, hidden)
+    gather = by_name["sp_pre_attn_allgather"]
+    assert gather.input_producers == ((0, norm.op_id, norm.logical_outputs[0].name),)
+    assert gather.logical_outputs[0].shape == (8, hidden)
+    view = by_name["sp_pre_attn_view"]
+    assert view.data_deps == (gather.op_id,)
+    assert view.logical_outputs[0].shape == (5, hidden)
+    assert any(view.op_id in node.data_deps for node in by_name.values())
+    proj = by_name[projection]
+    reduce = by_name["sp_post_attn_reduce_scatter"]
+    assert reduce.input_producers == ((0, proj.op_id, proj.logical_outputs[0].name),)
+    assert reduce.logical_outputs[0].shape == (2, hidden)
+    assert reduce.padding_plan.value.valid_extent == 5
+    expected = (norm.op_id, gather.op_id, view.op_id, proj.op_id, reduce.op_id)
+    assert tuple(n.op_id for n in nodes if n.op_id in expected) == expected
+
+
+@pytest.mark.parametrize(
+    ("sku", "quant", "index_producer"),
+    [
+        ("Ascend910_9362", "bf16", "candidate_sort_cast"),
+        ("Ascend950DT_9582", "hf_fp8_block", "candidate_sort_ids"),
+    ],
+)
+def test_dcp_candidate_consumers_bind_named_producer_outputs(sku: str, quant: str, index_producer: str) -> None:
+    """The two sort passes must preserve score and index ports across the optional cast."""
+    spec = sim.SimulationSpec(
+        model="deepseek-v3.2", hardware=sim.HardwareTarget(sku=sku, num_devices=4),
+        parallel=sim.ParallelSpec(tp=4, ep=4, dcp=2),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant=quant, mlapo=False, sfa_dcp_sharded_indexer=True),
+        expert=sim.ExpertOverrides(layers=1), admission_tier="counterfactual_hypothesis",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=2, ctx=4096))
+    nodes = dict(build_logical_graph(step).nodes_by_rank)[0]
+    by_name = {n.op_id.removeprefix("s0.l0."): n for n in nodes}
+    prepare = by_name["candidate_sort_prepare"]
+    assert prepare.logical_inputs == by_name["indexer"].logical_outputs
+    gather = by_name["candidate_gather_scores"]
+    assert gather.input_producers == (
+        (0, prepare.op_id, "values"), (1, by_name[index_producer].op_id, "indices"),
+    )
+    for name in ("candidate_sort_ids", "candidate_gather_scores", "candidate_sort_scores", "candidate_gather_ids", "candidate_pack"):
+        consumer = by_name[name]
+        for index, producer_id, port in consumer.input_producers:
+            producer = by_name[producer_id.removeprefix("s0.l0.")]
+            assert consumer.logical_inputs[index] == next(out for out in producer.logical_outputs if out.name == port)
 
 
 def test_norm_rmsnorm_and_add_rmsnorm() -> None:
@@ -216,6 +349,9 @@ def test_norm_add_rmsnorm_quant_and_standalone_quant_modes(
     assert node.semantic_kind == "add_rmsnorm_quant"
     assert node.execution.lowering.native_kind.value.value == expected_native
     assert payload.dtype == expected_dtype
+    assert payload.output == node.logical_outputs[0].name == "payload"
+    assert node.ports.primary_output.value.value == payload.output
+    assert node.ports.tensor_outputs[0].port.value == payload.output
     scale_specs = [out for out in node.logical_outputs if out.name == "activation_scales"]
     assert len(scale_specs) == 1
     assert scale_specs[0].dtype == expected_scale_dtype
@@ -228,7 +364,6 @@ def test_norm_add_rmsnorm_quant_and_standalone_quant_modes(
     assert pair.payload.dtype == expected_dtype
     assert pair.scale.dtype == expected_scale_dtype
     q_nodes = list(builder.emit_logical_nodes())
-    apply_norm_patches(q_nodes, nctx)
     assert q_nodes[0].op_id == "s0.l0.proj_quant"
     assert q_nodes[0].semantic_kind == "quantize"
 
@@ -285,7 +420,6 @@ def test_norm_qk_norm_per_head_full_hidden_and_weightless_v_norm() -> None:
     v3 = TensorValue("s0.l0.qkv", hidden_m2.dtype, TensorLayout.contiguous((2, 2, 128)), "output", "ND")
     emit_qk_norm(nctx, q3, k3, layer_idx=0, prefix="s0.l0", v_3d=v3, qkv_packed=hidden_m2)
     nodes = list(builder.emit_logical_nodes())
-    apply_norm_patches(nodes, nctx)
     assert [n.op_id for n in nodes] == [
         "s0.l0.qk_local_stats",
         "s0.l0.qk_stats_allreduce",
@@ -327,7 +461,6 @@ def test_norm_hyper_connections_hc_and_tgr_no_spurious_norm_or_fill() -> None:
     merged_hc = emit_post_norm_residual(hc_ctx, hidden, pre_hc, layer_idx=0, role="attention", prefix="s0.l0")
     assert merged_hc.layout.shape == (tokens, 4 * hdim)
     hc_nodes = list(b_hc.emit_logical_nodes())
-    apply_norm_patches(hc_nodes, hc_ctx)
     hc_ids = [n.op_id for n in hc_nodes]
     assert "s0.l0.attention.hc_project" in hc_ids
     assert "s0.l0.attention.hc_affine" in hc_ids
@@ -352,7 +485,6 @@ def test_norm_hyper_connections_hc_and_tgr_no_spurious_norm_or_fill() -> None:
     merged_tgr = emit_post_norm_residual(tgr_ctx, hidden, pre_tgr, layer_idx=0, role="attention", prefix="s0.l0")
     assert merged_tgr.layout.shape == (tokens, 4 * hdim)
     tgr_nodes = list(b_tgr.emit_logical_nodes())
-    apply_norm_patches(tgr_nodes, tgr_ctx)
     tgr_ids = [n.op_id for n in tgr_nodes]
     assert "s0.l0.attention.hc_norm" in tgr_ids
     assert "s0.l0.attention.hc_down_inject" in tgr_ids
@@ -607,7 +739,6 @@ def test_static_gamma_edges_attn_res_and_hc_final_collapse() -> None:
     r = b.matmul(hid, weight_shape=(lctx.replica_ctx.model.hidden_size, lctx.replica_ctx.model.hidden_size), transpose_b=True, name="res_src")
     emit_pre_norm(nc, a, layer_idx=3, role="ffn", prefix="s0.l3", residual=r)
     nodes = list(b.emit_logical_nodes())
-    apply_norm_patches(nodes, nc)
     shift = _find_node(tuple(nodes), ".norm2.gamma_shift")
     assert shift.execution.lowering.native_source.value == GAMMA_SOURCE
     assert _edges(tuple(nodes)) == {"s0.l3.norm2": "s0.l3.norm2.gamma_shift"}
@@ -634,7 +765,7 @@ def test_static_gamma_edges_attn_res_and_hc_final_collapse() -> None:
 
 def test_gemma4_v_norm_order_slices_minimax_m2_rope_and_qsa_gbsa_metadata() -> None:
     """Verify Gemma4 V-Norm order + 2D slice realizations, MiniMax-M2 fused RoPE, and QSA GBSA metadata."""
-    # 1. Gemma4 L0/L5 ordering: q_norm, k_norm, rope (RotaryPositionEmbedding on full-RoPE L0, _triton_rope on partial-RoPE L5), v_norm, kv_cache_store
+    # 1. Both Gemma4 paths index full-width coefficient rows, including proportional RoPE.
     for ly in (0, 5):
         lctx_g, hid_g, exp_g = _make_layer_context("gemma-4-31b", sku="Ascend950DT_9582", layer_idx=ly, layers_override=6)
         g_nodes, _ = build_gqa_attention_layer(lctx_g, hid_g, exp_g)
@@ -642,10 +773,9 @@ def test_gemma4_v_norm_order_slices_minimax_m2_rope_and_qsa_gbsa_metadata() -> N
         order = ["q_norm", "k_norm", "rope", "v_norm", "kv_cache_store"]
         assert sorted(order, key=suffixes.index) == order
         rope_node = _find_node(g_nodes, ".rope")
-        if ly == 5:
-            assert rope_node.execution.lowering.kernel.value.value == "_triton_rope"
-        else:
-            assert not rope_node.execution.lowering.kernel.present
+        assert rope_node.execution.lowering.kernel.value.value == "_triton_rope"
+        assert rope_node.execution.lowering.native_kind.value.value == "_triton_rope"
+        assert rope_node.execution.attention.rotary_dim.value == (512 if ly == 5 else 256)
         for stem, pname in ((".q_norm", "query"), (".k_norm", "key"), (".v_norm", "value")):
             reals = _find_node(g_nodes, stem).ports.affine_realizations
             assert len(reals) == 1 and reals[0].port_name == pname and reals[0].intent == "slice"
@@ -969,8 +1099,7 @@ def test_w2e_qsa_index_scores_step5_region_csa_mxfp8_qfa_and_oproj_order() -> No
     assert "ScatterNdUpdateSk" in abis_q35
     assert sim.predict(comp_q35).span_ns > 0
 
-    # 4. Gemma-4-31B sliding layers use RotaryPositionEmbedding while global partial-RoPE layers use _triton_rope,
-    #    and Q30B o_proj places activation tensor at inputs[0] before .weight.
+    # 4. All Gemma-4 layers bind Triton RoPE. o_proj takes the activation before its weight.
     spec_g4 = sim.SimulationSpec(
         model="gemma-4-31b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
         parallel=sim.ParallelSpec(tp=4),
@@ -980,8 +1109,9 @@ def test_w2e_qsa_index_scores_step5_region_csa_mxfp8_qfa_and_oproj_order() -> No
     )
     comp_g4 = sim.compile_step(sim.resolve_step(sim.resolve_scenario(spec_g4, enforce_production_admission=False), sim.DecodeRequest(bs=1, ctx=512)))
     assert comp_g4.physical_plan is not None
-    triton_cnt = sum(1 for k in comp_g4.physical_plan.kernels_by_rank[0][1] if k.abi_binding.abi_id == "_triton_rope")
-    assert triton_cnt == 1
+    ropes = [k for k in comp_g4.physical_plan.kernels_by_rank[0][1] if k.abi_binding.abi_id == "_triton_rope"]
+    assert [k.occurrence_key[-1] for k in ropes] == [f"s0.l{layer}.rope" for layer in range(6)]
+    assert all(k.abi_binding.device_kernel_expansion == ("_triton_rope",) for k in ropes)
     o_proj_k = next(k for k in comp_g4.physical_plan.kernels_by_rank[0][1] if any("l0.o_proj" in s for s in k.source_logical_ids))
     assert not o_proj_k.inputs[0].name.endswith(".weight")
 
@@ -1034,3 +1164,24 @@ def test_w2f_qwen4_index_q_view_sel_topk_minimax_m31_qkv_and_pcp_kv_gather() -> 
     kv_ags = [k for k in comp_pcp.physical_plan.kernels_by_rank[0][1] if any(s.endswith(".kv_gather") for s in k.source_logical_ids)]
     assert len(kv_ags) == 1 and kv_ags[0].abi_binding.abi_id == "hcom_allGather"
     assert sim.predict(comp_pcp).span_ns > 0
+
+
+def test_single_pass_zero_kernel_control_and_policy_norm_unit_offset() -> None:
+    """Structural control ops auto-receive launch_count=0 and unit-offset lowering follows SpNormMechanismPolicy."""
+    assert "node_patches" not in {f.name for f in fields(NormResidualContext)}
+    lctx, _hid, _exp = _make_layer_context("qwen3.8-27b", sku="Ascend950DT_9582", layer_idx=0, layers_override=2)
+    b = LogicalGraphBuilder(
+        prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=lctx.replica_ctx.request_ids, replica=0,
+    )
+    ev = b.record_event(EventId("sync_ev"), stream_id=StreamId("main"))
+    b.declare_state(StateHandleId("dummy_state"), "kv_latent")
+    sp_v = b.begin_state_transaction(TransactionId("tx_sync"), StateHandleId("dummy_state"))
+    emitted = b.emit_logical_nodes()
+    ev_node = next(n for n in emitted if n.op_id == ev.value)
+    pub_node = next(n for n in emitted if n.op_id == sp_v.value)
+    assert ev_node.execution.lowering.launch_count == Slot.of(0)
+    assert pub_node.execution.lowering.launch_count == Slot.of(0)
+
+    m3_lctx, m3_hid, m3_exp = _make_layer_context("minimax-m3", sku="Ascend950DT_9582", layer_idx=0, layers_override=2)
+    m3_nodes, _ = build_pre_norm_ops(m3_lctx, m3_hid, m3_exp, role="attention")
+    assert any(n.semantic_kind == "elementwise" and n.execution.lowering.native_source.present for n in m3_nodes)

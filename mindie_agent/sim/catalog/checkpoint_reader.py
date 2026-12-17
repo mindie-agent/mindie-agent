@@ -33,6 +33,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from functools import lru_cache
 from itertools import product
 from math import prod
@@ -47,6 +48,7 @@ from mindie_agent.core.safetensors_header import (
 from mindie_agent.core.safetensors_header import (
     read_safetensors_header as _read_safetensors_header,
 )
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.conservation import (
     SafetensorsTensorName,
     SourceObligationEntry,
@@ -71,11 +73,13 @@ from mindie_agent.sim.schema.checkpoint import (
     TensorQuantRule,
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_codec import FrozenJsonValue, freeze_json_pairs
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue, freeze_json_pairs
 from mindie_agent.sim.schema.json_wire import (
+    decode_json_object,
     is_wire_null,
     normalize_json,
     normalize_json_object,
+    parse_json,
     plain_json_object,
     wire_array,
     wire_integer,
@@ -83,11 +87,13 @@ from mindie_agent.sim.schema.json_wire import (
     wire_number,
 )
 from mindie_agent.sim.schema.model_types import (
+    MX_SCALE_GROUP_SIZE,
     QuantSpec,
     category_overrides_from_mapping,
     layer_overrides_from_mapping,
     merge_source,
 )
+from mindie_agent.sim.schema.model_types import EngramStorageMode as EngramStorageMode
 
 from .checkpoint_models import CHECKPOINT_MODELS
 
@@ -138,29 +144,237 @@ _FA_AUX_SUFFIXES = frozenset({
     "fa_v.scale", "fa_v.offset",
 })
 
-KNOWN_MODELSLIM_WEIGHT_TAGS = frozenset({
-    "FLOAT", "BF16", "FP16", "NONE",
-    "W8A8", "W8A8_DYNAMIC", "W8A8_MIX", "W8A8_MXFP8", "W8A8_FP8",
-    "W8A8_INT8", "W8A8_MXFP", "W8A8C8",
-    "W4A8_DYNAMIC", "W4A8", "W4A8_MXFP", "W4A8_MXFP4", "W4A8_MXFP4_DYNAMIC",
-    "W4A4_MXFP4", "W4A4_MXFP", "W4A4_DYNAMIC", "W4A4",
-    "FP8_DYNAMIC", "FP8", "MXFP8", "MXFP8_DYNAMIC", "MXFP4",
-    "INT8_DYNAMIC", "INT8_SYM", "INT8", "INT4",
-    "W4A16_AWQ", "W4A16_GPTQ", "W8A16_GPTQ", "W4A16_COMPRESSED",
-    "W4A8_COMPRESSED", "QUARK_FP8", "QUARK_MXFP4", "QUARK_INT8",
+class CheckpointSource(StrEnum):
+    MODELSLIM = "modelslim_description"
+    HUGGING_FACE = "hf_quantization_config"
+    NATIVE = "unquantized_native"
+    SYNTHETIC = "explicit_synthetic_preset"
+
+
+class _OverrideCategory(StrEnum):
+    """ModelSlim categories that can require an explicit same-format override."""
+
+    ROUTED_EXPERT = "routed_expert"
+    LM_HEAD = "lm_head"
+    INDEXER_WK = "indexer.wk"
+    INDEXER_WEIGHTS = "indexer.weights"
+    INDEXER_WQ = "indexer.wq"
+    INDEXER_FP8 = "indexer_fp8"
+
+
+class _ModelScope(StrEnum):
+    TARGET = "target"
+    DRAFT = "draft"
+    VISION = "vision"
+    PROJECTOR = "projector"
+
+
+class ModelSlimQuantTag(StrEnum):
+    """ModelSlim wire vocabulary, before linear-projection aliases are applied."""
+
+    FLOAT = "FLOAT"
+    BF16 = "BF16"
+    FP16 = "FP16"
+    NONE = "NONE"
+    W8A8 = "W8A8"
+    W8A8_DYNAMIC = "W8A8_DYNAMIC"
+    W8A8_MIX = "W8A8_MIX"
+    W8A8_MXFP8 = "W8A8_MXFP8"
+    W8A8_FP8 = "W8A8_FP8"
+    W8A8_INT8 = "W8A8_INT8"
+    W8A8_MXFP = "W8A8_MXFP"
+    W8A8C8 = "W8A8C8"
+    W4A8_DYNAMIC = "W4A8_DYNAMIC"
+    W4A8 = "W4A8"
+    W4A8_MXFP = "W4A8_MXFP"
+    W4A8_MXFP4 = "W4A8_MXFP4"
+    W4A8_MXFP4_DYNAMIC = "W4A8_MXFP4_DYNAMIC"
+    W4A4_MXFP4 = "W4A4_MXFP4"
+    W4A4_MXFP = "W4A4_MXFP"
+    W4A4_DYNAMIC = "W4A4_DYNAMIC"
+    W4A4 = "W4A4"
+    FP8_DYNAMIC = "FP8_DYNAMIC"
+    FP8 = "FP8"
+    MXFP8 = "MXFP8"
+    MXFP8_DYNAMIC = "MXFP8_DYNAMIC"
+    MXFP4 = "MXFP4"
+    INT8_DYNAMIC = "INT8_DYNAMIC"
+    INT8_SYM = "INT8_SYM"
+    INT8 = "INT8"
+    INT4 = "INT4"
+    W4A16_AWQ = "W4A16_AWQ"
+    W4A16_GPTQ = "W4A16_GPTQ"
+    W8A16_GPTQ = "W8A16_GPTQ"
+    W4A16_COMPRESSED = "W4A16_COMPRESSED"
+    W4A8_COMPRESSED = "W4A8_COMPRESSED"
+    QUARK_FP8 = "QUARK_FP8"
+    QUARK_MXFP4 = "QUARK_MXFP4"
+    QUARK_INT8 = "QUARK_INT8"
+    FAQUANT = "FAQuant"
+    FAKQUANT = "FAKQuant"
+    C8 = "C8"
+    QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL = "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"
+    QK_FP8_DYNAMIC = "QK_FP8_DYNAMIC"
+    QK_INT8_DYNAMIC = "QK_INT8_DYNAMIC"
+    QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
+
+    @classmethod
+    def decode(cls, raw: str) -> ModelSlimQuantTag:
+        try:
+            return cls[raw.strip().upper().replace("-", "_")]
+        except KeyError as exc:
+            raise ModelingError(f"unknown_checkpoint_quant_tag:{raw}") from exc
+
+    @classmethod
+    def cache_tag(cls, raw: str) -> ModelSlimQuantTag:
+        return cls.decode(raw) if raw else cls.NONE
+
+    @property
+    def cache_dtype(self) -> str:
+        if self in _FP8_CACHE_TAGS:
+            return DTypeCode.FP8_E4M3
+        if self in _INT8_CACHE_TAGS:
+            return DTypeCode.INT8
+        return ""
+
+    @property
+    def table_mode(self) -> Slot[EngramStorageMode]:
+        match self:
+            case ModelSlimQuantTag.INT8_SYM | ModelSlimQuantTag.INT8:
+                return Slot.of(EngramStorageMode.DEVICE_INT8_FP32)
+            case ModelSlimQuantTag.FLOAT | ModelSlimQuantTag.BF16 | ModelSlimQuantTag.FP16 | ModelSlimQuantTag.NONE:
+                return Slot.of(EngramStorageMode.DEVICE_BF16)
+        # Generic linear recipes do not describe a table scale plane.
+        return EMPTY_SLOT
+
+
+_MXFP8_CACHE_TAGS = frozenset({
+    ModelSlimQuantTag.MXFP8, ModelSlimQuantTag.MXFP8_DYNAMIC, ModelSlimQuantTag.W8A8_MXFP8,
+    ModelSlimQuantTag.QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL,
 })
-KNOWN_MODELSLIM_CACHE_TAGS = frozenset({
-    "FAQuant", "FAKQuant", "C8", "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",
-    "INT8_DYNAMIC", "FP8_DYNAMIC", "MXFP8_DYNAMIC", "INT8_SYM",
+_FP8_CACHE_TAGS = _MXFP8_CACHE_TAGS | {
+    ModelSlimQuantTag.FP8, ModelSlimQuantTag.FP8_DYNAMIC, ModelSlimQuantTag.QK_FP8_DYNAMIC,
+    ModelSlimQuantTag.W8A8_FP8, ModelSlimQuantTag.QUARK_FP8,
+}
+_INT8_CACHE_TAGS = frozenset({
+    ModelSlimQuantTag.INT8, ModelSlimQuantTag.INT8_SYM, ModelSlimQuantTag.INT8_DYNAMIC,
+    ModelSlimQuantTag.W8A8_INT8, ModelSlimQuantTag.QUARK_INT8,
+    ModelSlimQuantTag.QK_INT8_DYNAMIC, ModelSlimQuantTag.QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL,
 })
-KNOWN_MODELSLIM_TAGS_UPPER = frozenset(
-    tag.upper().replace("-", "_")
-    for tag in (KNOWN_MODELSLIM_WEIGHT_TAGS | KNOWN_MODELSLIM_CACHE_TAGS)
-)
-_SUPPORTED_HF_QUANT_METHODS = frozenset({
-    "fp8", "deepseek_v4_fp8", "mxfp8", "mxfp4", "quarot_msmodelslim_mxfp8_mxfp4",
-    "compressed-tensors", "awq", "gptq", "quark", "ascend",
+_KV_ONLY_INT8_TAGS = frozenset({ModelSlimQuantTag.C8, ModelSlimQuantTag.FAQUANT, ModelSlimQuantTag.FAKQUANT})
+_CACHE_ONLY_TAGS = frozenset({
+    ModelSlimQuantTag.FAQUANT, ModelSlimQuantTag.FAKQUANT, ModelSlimQuantTag.C8,
+    ModelSlimQuantTag.QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL, ModelSlimQuantTag.QK_FP8_DYNAMIC,
+    ModelSlimQuantTag.QK_INT8_DYNAMIC,
+    ModelSlimQuantTag.QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL,
 })
+KNOWN_MODELSLIM_WEIGHT_TAGS = frozenset(tag.value for tag in ModelSlimQuantTag if tag not in _CACHE_ONLY_TAGS)
+KNOWN_MODELSLIM_CACHE_TAGS = frozenset(tag.value for tag in _CACHE_ONLY_TAGS | {
+    ModelSlimQuantTag.INT8_DYNAMIC, ModelSlimQuantTag.FP8_DYNAMIC,
+    ModelSlimQuantTag.MXFP8_DYNAMIC, ModelSlimQuantTag.INT8_SYM,
+})
+KNOWN_MODELSLIM_TAGS_UPPER = frozenset(tag.name for tag in ModelSlimQuantTag)
+
+class _HfMethod(StrEnum):
+    FP8 = "fp8"
+    DEEPSEEK_FP8 = "deepseek_v4_fp8"
+    MXFP8 = "mxfp8"
+    MXFP4 = "mxfp4"
+    QUAROT = "quarot_msmodelslim_mxfp8_mxfp4"
+    COMPRESSED_TENSORS = "compressed-tensors"
+    AWQ = "awq"
+    GPTQ = "gptq"
+    QUARK = "quark"
+    ASCEND = "ascend"
+
+    @classmethod
+    def decode(cls, raw: str) -> _HfMethod:
+        try:
+            return cls(raw.strip().lower())
+        except ValueError as exc:
+            raise ModelingError(f"unknown_checkpoint_quant_tag:{raw or 'missing_quant_method'}") from exc
+
+
+_SUPPORTED_HF_QUANT_METHODS = frozenset(method.value for method in _HfMethod)
+
+
+class _CacheProvenance(StrEnum):
+    CHECKPOINT = "checkpoint"
+    CLI_OVERRIDE = "cli_override"
+    STACK_DEFAULT = "stack_default"
+    NATIVE = "native"
+
+
+class _FormatAlias(StrEnum):
+    NONE = "none"
+    AUTO = "auto"
+    FP8 = "fp8"
+    FP4 = "fp4"
+    E4M3 = "e4m3"
+    E4M3_FN = "e4m3fn"
+    E5M2 = "e5m2"
+    FLOAT8_E4M3 = "float8_e4m3"
+    FLOAT8_E4M3_FN = "float8_e4m3fn"
+    FLOAT8_E5M2 = "float8_e5m2"
+    FP8_E4M3_FN = "fp8_e4m3fn"
+    FP8_DYNAMIC = "fp8_dynamic"
+    C8 = "c8"
+    W8A8C8 = "w8a8c8"
+
+
+_HF_FP8_FORMATS: Mapping[str, DTypeCode] = {
+    _FormatAlias.E4M3: DTypeCode.FP8_E4M3, _FormatAlias.E4M3_FN: DTypeCode.FP8_E4M3,
+    _FormatAlias.FLOAT8_E4M3: DTypeCode.FP8_E4M3, _FormatAlias.FLOAT8_E4M3_FN: DTypeCode.FP8_E4M3,
+    _FormatAlias.E5M2: DTypeCode.FP8_E5M2, _FormatAlias.FLOAT8_E5M2: DTypeCode.FP8_E5M2,
+    DTypeCode.FP8_E4M3: DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2: DTypeCode.FP8_E5M2,
+}
+
+
+class _NumberKind(StrEnum):
+    FLOAT = "float"
+    INTEGER = "int"
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointFields:
+    """Decode optional fields of an already normalized HF or ModelSlim record."""
+
+    data: Mapping[str, JsonValue]
+
+    def value(self, key: str, *aliases: str) -> JsonValue:
+        for name in (key, *aliases):
+            if name in self.data and not is_wire_null(self.data[name]):
+                return self.data[name]
+        return JsonNull.NULL
+
+    def text(self, key: str, default: str = "", *aliases: str) -> str:
+        raw = self.value(key, *aliases)
+        if is_wire_null(raw):
+            return default
+        if not isinstance(raw, str):
+            raise ModelingError(f"checkpoint_expected_string:{key}")
+        return raw.strip() or default
+
+    def integer(self, key: str, default: int, *aliases: str) -> int:
+        raw = self.value(key, *aliases)
+        return default if is_wire_null(raw) else wire_integer(raw, f"invalid_{key}")
+
+    def flag(self, key: str, default: bool) -> bool:
+        raw = self.value(key)
+        if is_wire_null(raw):
+            return default
+        if not isinstance(raw, bool):
+            raise ModelingError(f"checkpoint_expected_boolean:{key}")
+        return raw
+
+    def section(self, key: str) -> JsonObject:
+        raw = self.value(key)
+        return {} if is_wire_null(raw) else wire_mapping(raw, f"hf_{key}_requires_mapping")
+
+    def array(self, key: str, label: str) -> Sequence[JsonValue]:
+        raw = self.value(key)
+        return () if is_wire_null(raw) else wire_array(raw, label)
+
 
 @dataclass(frozen=True, slots=True)
 class _TagSpec:
@@ -325,39 +539,40 @@ def _validate_known_tag(raw_tag: str) -> str:
     tag = str(raw_tag or "").strip()
     if not tag:
         return ""
-    upper = tag.upper().replace("-", "_")
-    if upper not in KNOWN_MODELSLIM_TAGS_UPPER:
-        raise ModelingError(f"unknown_checkpoint_quant_tag:{tag}")
+    ModelSlimQuantTag.decode(tag)
     return tag
 
 
-def normalize_quant_tag_strict(raw_tag: str) -> str:
+def normalize_quant_tag_strict(raw_tag: str) -> ModelSlimQuantTag:
     """Validate and canonicalize a quant tag; unknown non-empty tags raise."""
     cleaned = str(raw_tag or "").strip()
     if not cleaned:
-        return "FLOAT"
+        return ModelSlimQuantTag.FLOAT
     upper = cleaned.upper().replace("-", "_")
     canonical = TAG_ALIASES.get(upper)
     if canonical is not None:
-        return canonical
+        return ModelSlimQuantTag(canonical)
     if upper in TAG_SPEC_TABLE:
-        return upper
+        return ModelSlimQuantTag(upper)
     raise ModelingError(f"unknown_checkpoint_quant_tag:{cleaned}")
 
 
+_NATIVE_FLOAT_ALIASES = {
+    "bf16": DTypeCode.BF16, "bfloat16": DTypeCode.BF16,
+    "fp16": DTypeCode.FP16, "float16": DTypeCode.FP16, "half": DTypeCode.FP16,
+    "fp32": DTypeCode.FP32, "float32": DTypeCode.FP32, "float": DTypeCode.FP32,
+}
+
+
 def _extract_native_float_dtype(config: Mapping[str, JsonValue]) -> str:
-    text_cfg = config.get("text_config")
-    cfg = text_cfg if isinstance(text_cfg, Mapping) else config
-    raw = cfg.get("torch_dtype") or cfg.get("dtype") or config.get("torch_dtype") or config.get("dtype")
+    root = _CheckpointFields(config)
+    text = _CheckpointFields(root.section("text_config"))
+    raw = text.text("torch_dtype", "", "dtype") or root.text("torch_dtype", "", "dtype")
     if raw is None or is_wire_null(raw) or not str(raw).strip():
         return ""
     lower = str(raw).strip().lower().removeprefix("torch.")
-    if lower in {"bfloat16", "bf16"}:
-        return "bf16"
-    if lower in {"float16", "fp16", "half"}:
-        return "fp16"
-    if lower in {"float32", "fp32", "float"}:
-        return "fp32"
+    if lower in _NATIVE_FLOAT_ALIASES:
+        return _NATIVE_FLOAT_ALIASES[lower].value
     return lower
 
 
@@ -371,16 +586,16 @@ def _require_native_float_dtype(native: str, *, checkpoint_id: str = "") -> str:
 def _infer_scope(tensor_key: str) -> ModelScope:
     lower = tensor_key.lower()
     if lower.startswith("mtp.") or ".mtp." in lower or ".mtp_block." in lower:
-        return "draft"
-    if any(lower.startswith(pref) for pref in _VISION_PREFIXES):
-        return "vision"
+        return _ModelScope.DRAFT.value
+    if lower.startswith(_VISION_PREFIXES):
+        return _ModelScope.VISION.value
     if (
-        any(lower.startswith(pref) for pref in _PROJECTOR_PREFIXES)
+        lower.startswith(_PROJECTOR_PREFIXES)
         or ".merger." in lower
         or ".deepstack_merger_list." in lower
     ):
-        return "projector"
-    return "target"
+        return _ModelScope.PROJECTOR.value
+    return _ModelScope.TARGET.value
 
 
 def _split_tensor_suffix(raw_key: str) -> tuple[str, str, bool]:
@@ -405,7 +620,7 @@ def _extract_pattern_and_coords(module_key: str) -> tuple[str, Slot[int], Slot[i
     cur = module_key
     if em is not None:
         expert_id = Slot.of(int(em.group(2)))
-        cur = _EXPERT_INDEX_RE.sub(r"\1*\3", cur, count=1)
+        cur = cur[:em.start(2)] + "*" + cur[em.end(2):]
 
     layer_id: Slot[int] = EMPTY_SLOT
     lm = _LAYER_INDEX_RE.search(cur)
@@ -597,23 +812,23 @@ def _infer_cache_scale_dtypes(
     index_tag: str,
     aux_buffers: set[str],
 ) -> tuple[str, str, str]:
-    kv_upper = kv_tag.upper()
-    idx_upper = index_tag.upper()
+    kv = ModelSlimQuantTag.cache_tag(kv_tag)
+    idx = ModelSlimQuantTag.cache_tag(index_tag)
     kv_scale = ""
-    if "MXFP8" in kv_upper:
-        kv_scale = "fp8_e8m0"
-    elif kv_upper in {"C8", "FAQUANT", "FAKQUANT", "INT8_DYNAMIC", "FP8_DYNAMIC"}:
-        kv_scale = "fp32"
+    if kv in _MXFP8_CACHE_TAGS:
+        kv_scale = DTypeCode.FP8_E8M0
+    elif kv in _KV_ONLY_INT8_TAGS or kv in {ModelSlimQuantTag.INT8_DYNAMIC, ModelSlimQuantTag.FP8_DYNAMIC}:
+        kv_scale = DTypeCode.FP32
     kv_offset = ""
-    if any(b in aux_buffers for b in ("kv_cache_offset", "fa_k.offset", "fa_v.offset", "fa_q.offset")):
-        kv_offset = "int8" if kv_upper in {"C8", "INT8_DYNAMIC"} else "fp32"
+    if aux_buffers.intersection({"kv_cache_offset", "fa_k.offset", "fa_v.offset", "fa_q.offset"}):
+        kv_offset = DTypeCode.INT8 if kv in {ModelSlimQuantTag.C8, ModelSlimQuantTag.INT8_DYNAMIC} else DTypeCode.FP32
     idx_scale = ""
-    if "MXFP8" in idx_upper:
-        idx_scale = "fp8_e8m0"
-    elif "FP8" in idx_upper:
-        idx_scale = "fp32"
-    elif "INT8" in idx_upper:
-        idx_scale = "fp16"
+    if idx in _MXFP8_CACHE_TAGS:
+        idx_scale = DTypeCode.FP8_E8M0
+    elif idx in _FP8_CACHE_TAGS:
+        idx_scale = DTypeCode.FP32
+    elif idx in _INT8_CACHE_TAGS:
+        idx_scale = DTypeCode.FP16
     return kv_scale, idx_scale, kv_offset
 
 
@@ -626,8 +841,13 @@ def _select_dominant_kv_tag(
     top_kv: str,
     top_fa: str,
 ) -> str:
+    # FA markers name auxiliary tensors. A homogeneous packet declaration
+    # on the attention layers describes the actual cache representation.
+    if (layer_kv_tags and set(layer_kv_tags.values()) == {ModelSlimQuantTag.QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL}
+            and ModelSlimQuantTag.cache_tag(top_kv or top_fa) in {ModelSlimQuantTag.FAQUANT, ModelSlimQuantTag.FAKQUANT}):
+        return ModelSlimQuantTag.QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL.value
     if top_kv or top_fa:
-        if top_kv == "FAQuant" and top_fa:
+        if top_kv == ModelSlimQuantTag.FAQUANT and top_fa:
             return top_fa
         return top_kv or top_fa
     if layer_kv_tags:
@@ -689,7 +909,7 @@ _PatternCoordinates = set[tuple[Slot[int], Slot[int]]]
 
 def _tag_rank(entry: tuple[str, _PatternCoordinates]) -> tuple[int, bool, str]:
     tag, coords = entry
-    return -len(coords), normalize_quant_tag_strict(tag) == "FLOAT", tag
+    return -len(coords), normalize_quant_tag_strict(tag) == ModelSlimQuantTag.FLOAT, tag
 
 
 def _first_layer(entry: tuple[tuple[int, ...], list[int]]) -> int:
@@ -839,8 +1059,8 @@ def _validate_modelslim_fused_weights(groups: Mapping[str, set[str]]) -> None:
     """Reject incompatible INT8 shards before reducing per-layer tags to defaults."""
     for group, tags in sorted(groups.items()):
         normalized = {normalize_quant_tag_strict(tag) for tag in tags}
-        if (("FLOAT" in normalized and normalized & _MODELSLIM_INT8_SHARD_TAGS)
-                or ("W8A8_MIX" in normalized and len(normalized) > 1)):
+        if ((ModelSlimQuantTag.FLOAT in normalized and normalized & _MODELSLIM_INT8_SHARD_TAGS)
+                or (ModelSlimQuantTag.W8A8_MIX in normalized and len(normalized) > 1)):
             raise ModelingError(
                 f"heterogeneous_modelslim_fused_shard_quantization:{group}:{','.join(sorted(tags))}"
             )
@@ -879,8 +1099,9 @@ def _reduce_modelslim_stream(
         if key in _TOP_LEVEL_META_KEYS:
             val = raw_v.strip()
             if key == "model_quant_type":
-                meta_tags["model_quant_type"] = _validate_known_tag(val)
-                if meta_tags["model_quant_type"] == "W8A8C8":
+                model_tag = ModelSlimQuantTag.decode(val)
+                meta_tags["model_quant_type"] = model_tag.value
+                if model_tag is ModelSlimQuantTag.W8A8C8:
                     meta_tags["kv"] = meta_tags["kv"] or "C8"
             elif key in {"kv_cache_type", "kv_quant_type"}:
                 meta_tags["kv"] = _validate_known_tag(val)
@@ -890,15 +1111,16 @@ def _reduce_modelslim_stream(
                 meta_tags["idx"] = _validate_known_tag(val)
             continue
 
-        raw_tag = _validate_known_tag(raw_v.strip())
-        tag = raw_tag
-        if tag == "W8A8C8":
-            tag = "W8A8"
+        raw_tag = raw_v.strip()
+        decoded = ModelSlimQuantTag.decode(raw_tag)
+        tag = decoded.value
+        if decoded is ModelSlimQuantTag.W8A8C8:
+            tag = ModelSlimQuantTag.W8A8.value
             meta_tags["kv"] = meta_tags["kv"] or "C8"
         module_key, suffix, had_weight = _split_tensor_suffix(key)
         scope = _infer_scope(key)
         if suffix and (
-            scope == "target"
+            scope == _ModelScope.TARGET.value
             or (suffix not in _KV_AUX_SUFFIXES and suffix not in _FA_AUX_SUFFIXES)
         ):
             aux_buffers.add(suffix)
@@ -906,11 +1128,11 @@ def _reduce_modelslim_stream(
 
         if suffix in _KV_AUX_SUFFIXES or suffix in _FA_AUX_SUFFIXES:
             aux_param_coords[scope, norm_pat, suffix, raw_tag].add((layer_id, expert_id))
-            if scope == "draft":
+            if scope == _ModelScope.DRAFT.value:
                 if layer_id.present:
                     draft_kv_aux[layer_id.value] = tag
                 continue
-            if scope != "target":
+            if scope != _ModelScope.TARGET.value:
                 continue
             if layer_id.present:
                 layer_kv_aux[layer_id.value] = tag
@@ -918,11 +1140,11 @@ def _reduce_modelslim_stream(
                 meta_tags["kv"] = meta_tags["kv"] or tag
             continue
         if key.endswith(".indexer.quant_type"):
-            if scope == "draft":
+            if scope == _ModelScope.DRAFT.value:
                 if layer_id.present:
                     draft_idx_explicit[layer_id.value] = tag
                 continue
-            if scope != "target":
+            if scope != _ModelScope.TARGET.value:
                 continue
             if layer_id.present:
                 layer_idx_explicit[layer_id.value] = tag
@@ -930,11 +1152,11 @@ def _reduce_modelslim_stream(
                 meta_tags["idx"] = meta_tags["idx"] or tag
             continue
         if key.endswith(".self_attn.quant_type") or key.endswith(".attn.quant_type"):
-            if scope == "draft":
+            if scope == _ModelScope.DRAFT.value:
                 if layer_id.present:
                     draft_kv_explicit[layer_id.value] = tag
                 continue
-            if scope != "target":
+            if scope != _ModelScope.TARGET.value:
                 continue
             if layer_id.present:
                 layer_kv_explicit[layer_id.value] = tag
@@ -945,7 +1167,7 @@ def _reduce_modelslim_stream(
             aux_param_coords[scope, norm_pat, suffix, raw_tag].add((layer_id, expert_id))
             continue
 
-        if layer_id.present and scope in {"target", "draft"}:
+        if layer_id.present and scope in {_ModelScope.TARGET, _ModelScope.DRAFT}:
             parent, _, operand = module_key.rpartition(".")
             group = _MODELSLIM_FUSED_WEIGHT_GROUPS.get(operand)
             if (expert_id.present or parent.endswith(".experts")) and operand in {
@@ -1042,8 +1264,7 @@ def read_modelslim_description_mapping(
     source_revision: str = "",
 ) -> CheckpointQuantMap:
     """Parse a ModelSlim mapping, retaining auxiliary coordinates for INV-PLAN-IDENTITY."""
-    if not isinstance(desc_mapping, Mapping):
-        raise ModelingError("quant_model_description_requires_mapping")
+    desc_mapping = normalize_json_object(desc_mapping, path="quant_model_description_requires_mapping")
     expanded: list[tuple[str, JsonValue]] = []
     for k, v in desc_mapping.items():
         key = str(k)
@@ -1106,13 +1327,12 @@ def checkpoint_obligation_ledger(
 
 
 def _optional_record(value: JsonValue) -> JsonObject:
-    return value if isinstance(value, dict) else {}
+    return {} if is_wire_null(value) else wire_mapping(value, "checkpoint_expected_object")
 
 
 def _has_quant_config(config: Mapping[str, JsonValue]) -> bool:
-    text = _optional_record(config.get("text_config", JsonNull.NULL))
-    return bool(_optional_record(config.get("quantization_config", JsonNull.NULL))
-                or _optional_record(text.get("quantization_config", JsonNull.NULL)))
+    root = _CheckpointFields(config)
+    return bool(root.section("quantization_config") or _CheckpointFields(root.section("text_config")).section("quantization_config"))
 
 
 def _hf_ignored_modules(qcfg: Mapping[str, JsonValue]) -> tuple[str, ...]:
@@ -1145,20 +1365,15 @@ def _hf_scale_dtype(raw_scale: JsonValue, default: str) -> str:
         return default
     if "e8m0" in text:
         return "fp8_e8m0"
-    if text in {"float32", "fp32"}:
-        return "fp32"
-    if text in {"bfloat16", "bf16"}:
-        return "bf16"
-    if text in {"float16", "fp16"}:
-        return "fp16"
-    return text
+    return _NATIVE_FLOAT_ALIASES[text].value if text in _NATIVE_FLOAT_ALIASES else text
 
 
 def _build_hf_mxfp8_rules(
     qcfg: Mapping[str, JsonValue],
 ) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
-    block = _hf_block_tuple(qcfg.get("weight_block_size", JsonNull.NULL), (1, MXFP_GROUP_SIZE))
-    scale = _hf_scale_dtype(qcfg.get("scale_fmt", JsonNull.NULL), "fp8_e8m0")
+    fields = _CheckpointFields(qcfg)
+    block = _hf_block_tuple(fields.value("weight_block_size"), (1, MXFP_GROUP_SIZE))
+    scale = _hf_scale_dtype(fields.value("scale_fmt"), "fp8_e8m0")
     rules = (
         TensorQuantRule(
             pattern="*",
@@ -1177,12 +1392,13 @@ def _build_hf_mxfp4_rules(
     qcfg: Mapping[str, JsonValue],
     native: str,
 ) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
-    block = _hf_block_tuple(qcfg.get("weight_block_size", JsonNull.NULL), (1, MXFP_GROUP_SIZE))
-    scale = _hf_scale_dtype(qcfg.get("scale_fmt", JsonNull.NULL), "fp8_e8m0")
-    act_raw = str(qcfg.get("activation_dtype") or qcfg.get("act_dtype") or "").strip().lower()
-    if "fp8" in act_raw:
+    fields = _CheckpointFields(qcfg)
+    block = _hf_block_tuple(fields.value("weight_block_size"), (1, MXFP_GROUP_SIZE))
+    scale = _hf_scale_dtype(fields.value("scale_fmt"), "fp8_e8m0")
+    act_raw = fields.text("activation_dtype", "", "act_dtype").lower()
+    if _FormatAlias.FP8 in act_raw:
         act_dtype = "fp8_e4m3"
-    elif "fp4" in act_raw:
+    elif _FormatAlias.FP4 in act_raw:
         act_dtype = "fp4_e2m1"
     else:
         act_dtype = _hf_scale_dtype(act_raw, "") or _require_native_float_dtype(native)
@@ -1236,15 +1452,10 @@ def _build_hf_mxfp8_mxfp4_rules(
         raw_kv = qcfg["kv_cache_dtype"]
     kv_norm = "" if raw_kv is None or raw_kv is JsonNull.NULL else _normalize_hf_dtype_token(raw_kv)
     cache_rule = CacheQuantRule()
-    if kv_norm and kv_norm not in {
-        "bf16", "bfloat16", "fp16", "float16", "fp32", "float32", "auto", "none",
-    }:
-        if kv_norm in {
-            "fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2", "float8_e4m3", "float8_e4m3fn",
-            "float8_e5m2", "e4m3", "e4m3fn", "fp8_dynamic",
-        }:
+    if kv_norm and kv_norm not in _NATIVE_FLOAT_ALIASES and kv_norm not in {_FormatAlias.AUTO, _FormatAlias.NONE}:
+        if kv_norm in _HF_FP8_FORMATS or kv_norm in {_FormatAlias.FP8, _FormatAlias.FP8_E4M3_FN, _FormatAlias.FP8_DYNAMIC}:
             cache_rule = CacheQuantRule(kv_tag="FP8_DYNAMIC", kv_scale_dtype="fp8_e8m0", provenance="checkpoint")
-        elif kv_norm in {"int8", "c8", "w8a8c8"}:
+        elif kv_norm in {DTypeCode.INT8, _FormatAlias.C8, _FormatAlias.W8A8C8}:
             cache_rule = CacheQuantRule(kv_tag="C8", kv_scale_dtype="fp32", provenance="checkpoint")
         else:
             raise ModelingError(f"unknown_checkpoint_quant_tag:kv_cache_dtype:{raw_kv}")
@@ -1284,20 +1495,17 @@ def _build_hf_fp8_rules(
     qcfg: Mapping[str, JsonValue],
     base_config: Mapping[str, JsonValue],
 ) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
-    fmt = _normalize_hf_dtype_token(qcfg.get("fmt") or "e4m3")
-    if fmt in {"e4m3", "e4m3fn", "fp8_e4m3", "float8_e4m3", "float8_e4m3fn"}:
-        weight_dtype = "fp8_e4m3"
-    elif fmt in {"e5m2", "fp8_e5m2", "float8_e5m2"}:
-        weight_dtype = "fp8_e5m2"
-    else:
+    fields = _CheckpointFields(qcfg)
+    fmt = _normalize_hf_dtype_token(fields.text("fmt", "e4m3"))
+    if fmt not in _HF_FP8_FORMATS:
         raise ModelingError(f"unknown_checkpoint_quant_tag:fp8:{fmt}")
+    weight_dtype = _HF_FP8_FORMATS[fmt].value
     block = _hf_block_tuple(
-        qcfg.get("weight_block_size", JsonNull.NULL), (FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE),
+        fields.value("weight_block_size"), (FP8_DEFAULT_BLOCK_SIZE, FP8_DEFAULT_BLOCK_SIZE),
     )
-    scale = _hf_scale_dtype(qcfg.get("scale_fmt", JsonNull.NULL), "fp32")
+    scale = _hf_scale_dtype(fields.value("scale_fmt"), "fp32")
     expert_raw = _normalize_hf_dtype_token(
-        qcfg.get("expert_dtype")
-        or (base_config.get("expert_dtype") if isinstance(base_config, Mapping) else "")
+        fields.text("expert_dtype") or _CheckpointFields(base_config).text("expert_dtype")
         or ""
     )
     rules: list[TensorQuantRule] = []
@@ -1306,7 +1514,7 @@ def _build_hf_fp8_rules(
         expert_canon = _HF_EXPERT_DTYPE_ALIASES.get(expert_raw)
         if expert_canon is None:
             raise ModelingError(f"unknown_checkpoint_quant_tag:expert_dtype:{expert_raw}")
-        if expert_canon == "mxfp4":
+        if expert_canon == DTypeCode.MXFP4:
             model_qtype = "FP8_DYNAMIC+MXFP4_EXPERTS"
             rules.append(
                 TensorQuantRule(
@@ -1319,7 +1527,7 @@ def _build_hf_fp8_rules(
                     symmetric=Slot.of(True),
                 )
             )
-        elif expert_canon in {"bf16", "fp16", "fp32"}:
+        elif expert_canon in {DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32}:
             model_qtype = f"FP8_DYNAMIC+{expert_canon.upper()}_EXPERTS"
             rules.append(
                 TensorQuantRule(
@@ -1384,52 +1592,47 @@ def _build_compressed_tensors_group_rules(
     default_fmt: str,
     native: str,
 ) -> list[TensorQuantRule]:
-    g_fmt = str(group.get("format") or default_fmt).strip().lower()
-    weights = _optional_record(group.get("weights") or JsonNull.NULL)
-    acts = _optional_record(group.get("input_activations") or JsonNull.NULL)
+    fields = _CheckpointFields(group)
+    g_fmt = fields.text("format", default_fmt).lower()
+    weights = _CheckpointFields(fields.section("weights"))
+    acts = _CheckpointFields(fields.section("input_activations"))
+    w_bits = weights.integer("num_bits", INT4_BITS if "4" in g_fmt else INT8_BITS)
+    w_type = _NumberKind(weights.text("type", _NumberKind.FLOAT if "fp" in g_fmt else _NumberKind.INTEGER).lower())
+    gsize = max(1, weights.integer("group_size", MXFP_GROUP_SIZE if "mxfp" in g_fmt else AWQ_DEFAULT_GROUP_SIZE))
+    sym = weights.flag("symmetric", True)
+    a_bits = acts.integer("num_bits", INT8_BITS)
+    a_type = _NumberKind(acts.text("type", _NumberKind.FLOAT).lower())
+    int8_acts = a_type is _NumberKind.INTEGER and "num_bits" in acts.data and a_bits == INT8_BITS
 
-    w_bits = wire_integer(weights.get("num_bits") or (INT4_BITS if "4" in g_fmt else INT8_BITS), "invalid_num_bits")
-    w_type = str(weights.get("type") or ("float" if ("fp" in g_fmt or "mxfp" in g_fmt) else "int")).lower()
-    gsize = max(1, wire_integer(weights.get("group_size") or (MXFP_GROUP_SIZE if "mxfp" in g_fmt else AWQ_DEFAULT_GROUP_SIZE), "invalid_group_size"))
-    sym = bool(weights.get("symmetric", True))
-
-    if "mxfp4" in g_fmt or (w_type == "float" and w_bits == INT4_BITS):
+    if DTypeCode.MXFP4 in g_fmt or (w_type is _NumberKind.FLOAT and w_bits == INT4_BITS):
         a_dtype = (
-            "fp8_e4m3" if acts and wire_integer(acts.get("num_bits") or INT8_BITS, "invalid_num_bits") == INT8_BITS
+            "fp8_e4m3" if acts.data and a_bits == INT8_BITS
             else _require_native_float_dtype(native)
         )
         raw_tag, w_dtype, scale, grp = "W4A8_MXFP", "mxfp4", "fp8_e8m0", (1, gsize)
-    elif w_type == "float" and w_bits == INT8_BITS:
-        is_fp8_act = (
-            (
-                bool(acts)
-                and str(acts.get("type", "float")).lower() == "float"
-                and wire_integer(acts.get("num_bits") or INT8_BITS, "invalid_num_bits") == INT8_BITS
-            )
-            if weights
-            else True
-        )
+    elif w_type is _NumberKind.FLOAT and w_bits == INT8_BITS:
+        is_fp8_act = not weights.data or (bool(acts.data) and a_type is _NumberKind.FLOAT and a_bits == INT8_BITS)
         raw_tag = "FP8_DYNAMIC" if is_fp8_act else "FP8"
         w_dtype = "fp8_e4m3"
         a_dtype = "fp8_e4m3" if is_fp8_act else _require_native_float_dtype(native)
         scale = "fp8_e8m0" if "mxfp" in g_fmt else "fp32"
         grp = (1, gsize)
-    elif w_type == "int" and w_bits == INT4_BITS:
-        is_w4a8 = bool(acts) and str(acts.get("type", "")).lower() == "int" and wire_integer(acts.get("num_bits") or 0, "invalid_num_bits") == INT8_BITS
+    elif w_type is _NumberKind.INTEGER and w_bits == INT4_BITS:
+        is_w4a8 = int8_acts
         raw_tag = "W4A8_COMPRESSED" if is_w4a8 else "W4A16_COMPRESSED"
         w_dtype = "int4"
         a_dtype = "int8" if is_w4a8 else _require_native_float_dtype(native)
-        scale = _hf_scale_dtype(weights.get("scale_dtype", JsonNull.NULL), "") or _require_native_float_dtype(native)
+        scale = _hf_scale_dtype(weights.value("scale_dtype"), "") or _require_native_float_dtype(native)
         grp = (1, gsize)
-    elif w_type == "int" and w_bits == INT8_BITS:
-        is_w8a8 = bool(acts) and str(acts.get("type", "")).lower() == "int" and wire_integer(acts.get("num_bits") or 0, "invalid_num_bits") == INT8_BITS
+    elif w_type is _NumberKind.INTEGER and w_bits == INT8_BITS:
+        is_w8a8 = int8_acts
         if is_w8a8:
             raw_tag, w_dtype, a_dtype, scale, grp = "W8A8_DYNAMIC", "int8", "int8", "fp32", (1, 1)
         else:
             raw_tag = "W8A16_GPTQ"
             w_dtype = "int8"
             a_dtype = _require_native_float_dtype(native)
-            scale = _hf_scale_dtype(weights.get("scale_dtype", JsonNull.NULL), a_dtype)
+            scale = _hf_scale_dtype(weights.value("scale_dtype"), a_dtype)
             grp = (1, gsize)
     else:
         raise ModelingError(f"unknown_checkpoint_quant_tag:compressed-tensors:{w_type}:{w_bits}")
@@ -1444,7 +1647,7 @@ def _build_compressed_tensors_group_rules(
             group_size=grp,
             symmetric=Slot.of(sym),
         )
-        for pat in _normalize_compressed_tensors_targets(group.get("targets", JsonNull.NULL))
+        for pat in _normalize_compressed_tensors_targets(fields.value("targets"))
     ]
 
 
@@ -1452,15 +1655,10 @@ def _build_hf_compressed_tensors_rules(
     qcfg: Mapping[str, JsonValue],
     native: str,
 ) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
-    fmt = str(qcfg.get("format") or "").strip().lower()
-    groups = qcfg.get("config_groups")
-    group_values = (
-        [g for g in groups.values() if isinstance(g, Mapping)]
-        if isinstance(groups, Mapping) and groups
-        else [{}]
-    )
-    if not group_values:
-        group_values = [{}]
+    fields = _CheckpointFields(qcfg)
+    fmt = fields.text("format").lower()
+    groups = fields.section("config_groups")
+    group_values = [wire_mapping(group, "invalid_compressed_tensors_group") for group in groups.values()] or [{}]
     all_rules: list[TensorQuantRule] = []
     for group in group_values:
         all_rules.extend(
@@ -1474,28 +1672,29 @@ def _build_hf_compressed_tensors_rules(
     default_rule = next((r for r in ordered_rules if r.pattern == "*"), ordered_rules[0])
     mtype = default_rule.raw_tag
 
-    kv_scheme = qcfg.get("kv_cache_scheme")
+    kv_scheme = _CheckpointFields(fields.section("kv_cache_scheme"))
     cache_rule = CacheQuantRule()
-    if isinstance(kv_scheme, Mapping) and kv_scheme:
-        kv_type = str(kv_scheme.get("type") or "").lower()
-        kv_bits = wire_integer(kv_scheme.get("num_bits") or INT8_BITS, "invalid_num_bits")
-        kv_tag = "FP8_DYNAMIC" if kv_type == "float" and kv_bits == INT8_BITS else "C8"
+    if kv_scheme.data:
+        kv_type = _NumberKind(kv_scheme.text("type", _NumberKind.INTEGER).lower())
+        kv_bits = kv_scheme.integer("num_bits", INT8_BITS)
+        kv_tag = "FP8_DYNAMIC" if kv_type is _NumberKind.FLOAT and kv_bits == INT8_BITS else "C8"
         cache_rule = CacheQuantRule(kv_tag=kv_tag, kv_scale_dtype="fp32", provenance="checkpoint")
     return mtype, ordered_rules, cache_rule
 
 
 def _build_hf_awq_or_gptq_rules(
-    method: str, qcfg: Mapping[str, JsonValue], native: str,
+    method: _HfMethod, qcfg: Mapping[str, JsonValue], native: str,
 ) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
-    default_bits = AWQ_DEFAULT_BITS if method == "awq" else GPTQ_DEFAULT_BITS
-    default_group = AWQ_DEFAULT_GROUP_SIZE if method == "awq" else GPTQ_DEFAULT_GROUP_SIZE
-    bits = wire_integer(qcfg.get("bits") or qcfg.get("w_bit") or default_bits, "invalid_bits")
-    gsize = wire_integer(qcfg.get("group_size") or qcfg.get("q_group_size") or default_group, "invalid_group_size")
+    default_bits = AWQ_DEFAULT_BITS if method is _HfMethod.AWQ else GPTQ_DEFAULT_BITS
+    default_group = AWQ_DEFAULT_GROUP_SIZE if method is _HfMethod.AWQ else GPTQ_DEFAULT_GROUP_SIZE
+    fields = _CheckpointFields(qcfg)
+    bits = fields.integer("bits", default_bits, "w_bit")
+    gsize = fields.integer("group_size", default_group, "q_group_size")
     if bits not in {INT4_BITS, INT8_BITS}:
         raise ModelingError(f"unknown_checkpoint_quant_tag:{method}:bits={bits}")
     w_dtype = "int4" if bits == INT4_BITS else "int8"
     a_dtype = _require_native_float_dtype(native)
-    sym = not bool(qcfg.get("zero_point", True)) if method == "awq" else bool(qcfg.get("sym", True))
+    sym = not fields.flag("zero_point", True) if method is _HfMethod.AWQ else fields.flag("sym", True)
     raw_tag = f"W{bits}A16_{method.upper()}"
     rule = TensorQuantRule(
         pattern="*",
@@ -1512,26 +1711,25 @@ def _build_hf_awq_or_gptq_rules(
 def _build_hf_quark_rules(
     qcfg: Mapping[str, JsonValue], native: str,
 ) -> tuple[str, tuple[TensorQuantRule, ...], CacheQuantRule]:
-    gcfg = qcfg.get("global_quant_config")
-    gcfg = _optional_record(gcfg or JsonNull.NULL)
-    w_cfg = _optional_record(gcfg.get("weight") or JsonNull.NULL)
-    a_cfg = _optional_record(gcfg.get("input_tensors") or JsonNull.NULL)
-    w_raw = str(w_cfg.get("dtype") or "fp8_e4m3").strip().lower()
-    a_raw = str(a_cfg.get("dtype", JsonNull.NULL) or w_raw).strip().lower()
-    gsize = wire_integer(w_cfg.get("group_size") or (MXFP_GROUP_SIZE if "fp4" in w_raw or "mx" in w_raw else FP8_DEFAULT_BLOCK_SIZE), "invalid_group_size")
-    sym = bool(w_cfg.get("symmetric", True))
+    gcfg = _CheckpointFields(_CheckpointFields(qcfg).section("global_quant_config"))
+    w_cfg = _CheckpointFields(gcfg.section("weight"))
+    a_cfg = _CheckpointFields(gcfg.section("input_tensors"))
+    w_raw = w_cfg.text("dtype", "fp8_e4m3").lower()
+    a_raw = a_cfg.text("dtype", w_raw).lower()
+    gsize = w_cfg.integer("group_size", MXFP_GROUP_SIZE if _FormatAlias.FP4 in w_raw or "mx" in w_raw else FP8_DEFAULT_BLOCK_SIZE)
+    sym = w_cfg.flag("symmetric", True)
 
-    if "fp4" in w_raw:
+    if _FormatAlias.FP4 in w_raw:
         w_dtype, scale, tag = "mxfp4", "fp8_e8m0", "QUARK_MXFP4"
         a_dtype = (
-            "fp8_e4m3" if "fp8" in a_raw
-            else _hf_scale_dtype(a_cfg.get("dtype", JsonNull.NULL), "") or _require_native_float_dtype(native)
+            "fp8_e4m3" if _FormatAlias.FP8 in a_raw
+            else _hf_scale_dtype(a_cfg.value("dtype"), "") or _require_native_float_dtype(native)
         )
-    elif "fp8" in w_raw:
-        raw_scale = w_cfg.get("scale_type", JsonNull.NULL) or w_cfg.get("scale_dtype", JsonNull.NULL)
+    elif _FormatAlias.FP8 in w_raw:
+        raw_scale = w_cfg.value("scale_type", "scale_dtype")
         scale = _hf_scale_dtype(raw_scale, "fp8_e8m0" if ("mx" in w_raw or gsize == MXFP_GROUP_SIZE) else "fp32")
         w_dtype, a_dtype, tag = "fp8_e4m3", "fp8_e4m3", "QUARK_FP8"
-    elif "int8" in w_raw:
+    elif DTypeCode.INT8 in w_raw:
         w_dtype, a_dtype, scale, tag = "int8", "int8", "fp32", "QUARK_INT8"
     else:
         raise ModelingError(f"unknown_checkpoint_quant_tag:quark:{w_raw}")
@@ -1540,10 +1738,10 @@ def _build_hf_quark_rules(
         pattern="*", raw_tag=tag, weight_dtype=w_dtype, activation_dtype=a_dtype,
         scale_dtype=scale, group_size=(1, max(1, gsize)), symmetric=Slot.of(sym),
     )
-    kv_raw = str(qcfg.get("kv_cache_dtype") or "").strip().lower()
+    kv_raw = _CheckpointFields(qcfg).text("kv_cache_dtype").lower()
     cache_rule = CacheQuantRule()
-    if kv_raw and kv_raw not in {"bf16", "fp16", "auto", "none"}:
-        kv_tag = "FP8_DYNAMIC" if "fp8" in kv_raw else "C8"
+    if kv_raw and kv_raw not in {DTypeCode.BF16, DTypeCode.FP16, _FormatAlias.AUTO, _FormatAlias.NONE}:
+        kv_tag = "FP8_DYNAMIC" if _FormatAlias.FP8 in kv_raw else "C8"
         cache_rule = CacheQuantRule(kv_tag=kv_tag, kv_scale_dtype="fp32", provenance="checkpoint")
     return tag, (rule,), cache_rule
 
@@ -1558,19 +1756,12 @@ def read_hf_quantization_config(
     descriptor_path: str = "config.json",
 ) -> CheckpointQuantMap:
     """Parse HF ``config.json`` / ``quantization_config`` into ``CheckpointQuantMap``."""
-    text_cfg = _optional_record(config_or_qcfg.get("text_config", JsonNull.NULL))
-    top_quant = config_or_qcfg.get("quantization_config", JsonNull.NULL)
-    nested_quant = text_cfg.get("quantization_config", JsonNull.NULL)
-    for raw in (top_quant, nested_quant):
-        if not is_wire_null(raw) and not isinstance(raw, dict):
-            raise ModelingError("hf_quantization_config_requires_mapping")
+    root = _CheckpointFields(config_or_qcfg)
+    top_quant = root.section("quantization_config")
+    nested_quant = _CheckpointFields(root.section("text_config")).section("quantization_config")
     raw_q: Mapping[str, JsonValue]
-    if isinstance(top_quant, dict) and top_quant:
-        cfg_root, raw_q = config_or_qcfg, top_quant
-    elif isinstance(nested_quant, dict) and nested_quant:
-        cfg_root, raw_q = config_or_qcfg, nested_quant
-    elif "quantization_config" in config_or_qcfg:
-        cfg_root, raw_q = config_or_qcfg, _optional_record(top_quant)
+    if top_quant or nested_quant or "quantization_config" in config_or_qcfg:
+        cfg_root, raw_q = config_or_qcfg, top_quant or nested_quant
     elif "quant_method" not in config_or_qcfg and any(
         key in config_or_qcfg for key in (
             "torch_dtype", "dtype", "model_type", "architectures", "hidden_size",
@@ -1604,31 +1795,27 @@ def read_hf_quantization_config(
         )
 
     effective_qcfg = dict(raw_q)
-    if "expert_dtype" not in effective_qcfg and isinstance(cfg_root, Mapping):
-        root_text = cfg_root.get("text_config")
-        outer_expert = cfg_root.get("expert_dtype")
-        if not outer_expert and isinstance(root_text, Mapping):
-            outer_expert = root_text.get("expert_dtype")
-        if isinstance(outer_expert, str) and outer_expert.strip():
-            effective_qcfg["expert_dtype"] = outer_expert.strip()
+    if "expert_dtype" not in effective_qcfg:
+        config = _CheckpointFields(cfg_root)
+        outer_expert = config.text("expert_dtype") or _CheckpointFields(config.section("text_config")).text("expert_dtype")
+        if outer_expert:
+            effective_qcfg["expert_dtype"] = outer_expert
 
-    method = str(effective_qcfg.get("quant_method") or "").strip().lower()
-    if method not in _SUPPORTED_HF_QUANT_METHODS:
-        raise ModelingError(f"unknown_checkpoint_quant_tag:{method or 'missing_quant_method'}")
-
-    if method == "mxfp8":
+    fields = _CheckpointFields(effective_qcfg)
+    method = _HfMethod.decode(fields.text("quant_method"))
+    if method is _HfMethod.MXFP8:
         mtype, rules, cache_rule = _build_hf_mxfp8_rules(effective_qcfg)
-    elif method == "mxfp4":
+    elif method is _HfMethod.MXFP4:
         mtype, rules, cache_rule = _build_hf_mxfp4_rules(effective_qcfg, native)
-    elif method in {"fp8", "deepseek_v4_fp8"}:
+    elif method in (_HfMethod.FP8, _HfMethod.DEEPSEEK_FP8):
         mtype, rules, cache_rule = _build_hf_fp8_rules(effective_qcfg, cfg_root)
-    elif method == "quarot_msmodelslim_mxfp8_mxfp4":
+    elif method is _HfMethod.QUAROT:
         mtype, rules, cache_rule = _build_hf_mxfp8_mxfp4_rules(effective_qcfg)
-    elif method == "compressed-tensors":
+    elif method is _HfMethod.COMPRESSED_TENSORS:
         mtype, rules, cache_rule = _build_hf_compressed_tensors_rules(effective_qcfg, native)
-    elif method in {"awq", "gptq"}:
+    elif method in (_HfMethod.AWQ, _HfMethod.GPTQ):
         mtype, rules, cache_rule = _build_hf_awq_or_gptq_rules(method, effective_qcfg, native)
-    elif method == "quark":
+    elif method is _HfMethod.QUARK:
         mtype, rules, cache_rule = _build_hf_quark_rules(effective_qcfg, native)
     else:
         ascend_meta_keys = {
@@ -1650,7 +1837,7 @@ def read_hf_quantization_config(
             )
             ignored_inline = _hf_ignored_modules(effective_qcfg)
             return replace(qmap, ignored_modules=ignored_inline) if ignored_inline else qmap
-        mtype = str(effective_qcfg.get("model_quant_type", "")).strip().upper()
+        mtype = fields.text("model_quant_type").upper()
         if not mtype:
             raise ModelingError("checkpoint_quantization_unresolved:ascend_recipe_required")
         _validate_known_tag(mtype)
@@ -1669,8 +1856,8 @@ def read_hf_quantization_config(
             ),
         )
         cache_rule = _build_cache_quant_rule(
-            {}, {}, {}, str(effective_qcfg.get("kv_cache_type") or ("C8" if mtype == "W8A8C8" else "")),
-            str(effective_qcfg.get("fa_quant_type", "")), str(effective_qcfg.get("indexer_quant_type", "")), set(),
+            {}, {}, {}, fields.text("kv_cache_type", "C8" if mtype == ModelSlimQuantTag.W8A8C8 else ""),
+            fields.text("fa_quant_type"), fields.text("indexer_quant_type"), set(),
         )
 
     ignored = _hf_ignored_modules(effective_qcfg)
@@ -1747,11 +1934,11 @@ def serialize_curated_entry(
         entry["auxiliary_buffers"] = [*qmap.auxiliary_buffers]
     if qmap.auxiliary_obligations:
         entry["auxiliary_obligations"] = [item.to_dict() for item in qmap.auxiliary_obligations]
-    if qmap.source_format == "hf_quantization_config":
+    if qmap.source_format == CheckpointSource.HUGGING_FACE.value:
         entry["hf_quant_config"] = _unfreeze_json_value(qmap.hf_quant_config)
         cr = qmap.cache_rule
         if (
-            cr.scope != "target"
+            cr.scope != _ModelScope.TARGET.value
             or cr.draft_layer_scoped_kv
             or cr.draft_layer_scoped_index
             or cr.layer_scoped_kv
@@ -1802,10 +1989,10 @@ def serialize_curated_entry(
 
     cr = qmap.cache_rule
     if (
-        cr.provenance != "native" or cr.kv_tag or cr.index_tag
+        cr.provenance != _CacheProvenance.NATIVE.value or cr.kv_tag or cr.index_tag
         or cr.layer_scoped_kv or cr.layer_scoped_index
         or cr.draft_layer_scoped_kv or cr.draft_layer_scoped_index
-        or cr.scope != "target"
+        or cr.scope != _ModelScope.TARGET.value
     ):
         entry["cache_rule"] = _serialize_curated_cache_rule(cr)
     return entry
@@ -1813,7 +2000,7 @@ def serialize_curated_entry(
 
 def _serialize_curated_cache_rule(cr: CacheQuantRule) -> dict[str, JsonValue]:
     cache_obj: dict[str, JsonValue] = {"provenance": cr.provenance}
-    if cr.scope != "target":
+    if cr.scope != _ModelScope.TARGET.value:
         cache_obj["scope"] = cr.scope
     if cr.kv_tag:
         cache_obj["kv_tag"] = cr.kv_tag
@@ -1837,18 +2024,19 @@ def _serialize_curated_cache_rule(cr: CacheQuantRule) -> dict[str, JsonValue]:
 
 
 def _deserialize_curated_cache_rule(raw_cache: Mapping[str, JsonValue]) -> CacheQuantRule:
+    fields = _CheckpointFields(raw_cache)
     return CacheQuantRule(
-        kv_tag=str(raw_cache.get("kv_tag") or ""),
-        index_tag=str(raw_cache.get("index_tag") or ""),
-        kv_scale_dtype=str(raw_cache.get("kv_scale_dtype") or ""),
-        index_scale_dtype=str(raw_cache.get("index_scale_dtype") or ""),
-        kv_offset_dtype=str(raw_cache.get("kv_offset_dtype") or ""),
-        layer_scoped_kv=_decode_layer_tag_map(_optional_record(raw_cache.get("layer_scoped_kv") or {})),
-        layer_scoped_index=_decode_layer_tag_map(_optional_record(raw_cache.get("layer_scoped_index") or {})),
-        provenance=_CACHE_PROVENANCES[str(raw_cache.get("provenance") or "native")],
-        scope=_CACHE_SCOPES[str(raw_cache.get("scope") or "target")],
-        draft_layer_scoped_kv=_decode_layer_tag_map(_optional_record(raw_cache.get("draft_layer_scoped_kv") or {})),
-        draft_layer_scoped_index=_decode_layer_tag_map(_optional_record(raw_cache.get("draft_layer_scoped_index") or {})),
+        kv_tag=fields.text("kv_tag"),
+        index_tag=fields.text("index_tag"),
+        kv_scale_dtype=fields.text("kv_scale_dtype"),
+        index_scale_dtype=fields.text("index_scale_dtype"),
+        kv_offset_dtype=fields.text("kv_offset_dtype"),
+        layer_scoped_kv=_decode_layer_tag_map(fields.section("layer_scoped_kv")),
+        layer_scoped_index=_decode_layer_tag_map(fields.section("layer_scoped_index")),
+        provenance=_CACHE_PROVENANCES[fields.text("provenance", "native")],
+        scope=_CACHE_SCOPES[fields.text("scope", _ModelScope.TARGET)],
+        draft_layer_scoped_kv=_decode_layer_tag_map(fields.section("draft_layer_scoped_kv")),
+        draft_layer_scoped_index=_decode_layer_tag_map(fields.section("draft_layer_scoped_index")),
     )
 
 
@@ -1868,7 +2056,7 @@ def _decode_layer_tag_map(raw: Mapping[str, JsonValue]) -> tuple[tuple[int, str]
 
 
 def _unfreeze_json_value(value: FrozenJsonValue) -> JsonValue:
-    if isinstance(value, Mapping):
+    if isinstance(value, FrozenJsonMapping):
         return {key: _unfreeze_json_value(item) for key, item in value.items()}
     if isinstance(value, tuple):
         if value and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in value):
@@ -1905,9 +2093,10 @@ def deserialize_curated_entry(
     checkpoint_id: str, entry: Mapping[str, JsonValue],
 ) -> tuple[CheckpointQuantMap, frozenset[str]]:
     """Reconstruct an exact ``CheckpointQuantMap`` from one curated JSON entry."""
+    fields = _CheckpointFields(entry)
     source_format = _CHECKPOINT_FORMATS[str(entry["source_format"])]
     auxiliary_obligations: list[AuxiliaryParamObligation] = []
-    for item in wire_array(entry.get("auxiliary_obligations", []), "curated_auxiliary_obligations_invalid"):
+    for item in fields.array("auxiliary_obligations", "curated_auxiliary_obligations_invalid"):
         aux_row = wire_mapping(item, "curated_auxiliary_obligation_invalid")
         auxiliary_obligations.append(AuxiliaryParamObligation(
             scope=_MODEL_SCOPES[str(aux_row["scope"])],
@@ -1917,28 +2106,28 @@ def deserialize_curated_entry(
             layer_indices=decode_int_ranges(wire_array(aux_row["layer_indices"], "curated_layers_invalid")),
             expert_indices=decode_int_ranges(wire_array(aux_row["expert_indices"], "curated_experts_invalid")),
         ))
-    if source_format == "hf_quantization_config":
-        raw_q = _optional_record(entry.get("hf_quant_config", JsonNull.NULL))
-        base_cfg: JsonObject = {"torch_dtype": entry.get("native_float_dtype", "")}
+    if source_format == CheckpointSource.HUGGING_FACE.value:
+        raw_q = fields.section("hf_quant_config")
+        base_cfg: JsonObject = {"torch_dtype": fields.text("native_float_dtype")}
         qmap = read_hf_quantization_config(
             raw_q,
             checkpoint_id=checkpoint_id,
             base_config=base_cfg,
-            source_revision=str(entry.get("source_revision") or ""),
-            source_sha256=str(entry.get("source_sha256") or ""),
-            descriptor_path=str(entry.get("descriptor_path") or "config.json"),
+            source_revision=fields.text("source_revision"),
+            source_sha256=fields.text("source_sha256"),
+            descriptor_path=fields.text("descriptor_path", "config.json"),
         )
-        raw_cache_hf = entry.get("cache_rule")
-        if isinstance(raw_cache_hf, Mapping) and raw_cache_hf:
+        raw_cache_hf = fields.section("cache_rule")
+        if raw_cache_hf:
             qmap = replace(qmap, cache_rule=_deserialize_curated_cache_rule(raw_cache_hf))
         if auxiliary_obligations:
             qmap = replace(qmap, auxiliary_obligations=tuple(auxiliary_obligations))
         return qmap, frozenset()
 
-    prefixes = tuple(str(p) for p in (wire_array(entry.get("prefixes") or [], "invalid_prefixes")))
+    prefixes = tuple(str(p) for p in fields.array("prefixes", "invalid_prefixes"))
     rules: list[TensorQuantRule] = []
     non_weight: set[str] = set()
-    for group in wire_array(entry.get("rule_groups", []), "curated_rule_groups_invalid"):
+    for group in fields.array("rule_groups", "curated_rule_groups_invalid"):
         group_row = wire_array(group, "curated_rule_group_invalid")
         raw_tag, scope, layers_enc, experts_enc, w_pats = group_row[:5]
         nw_pats = group_row[5] if len(group_row) > 5 else []
@@ -1962,7 +2151,7 @@ def deserialize_curated_entry(
             rules.append(
                 TensorQuantRule(pattern=full_pat, raw_tag=validated_tag, presence=Slot.of(presence))
             )
-    for rule in wire_array(entry.get("rules", []), "curated_rules_invalid"):
+    for rule in fields.array("rules", "curated_rules_invalid"):
         row = wire_array(rule, "curated_rule_invalid")
         pattern, raw_tag, scope, layers_enc, experts_enc = row[:5]
         full_pat = _expand_pattern(str(pattern), prefixes)
@@ -1983,7 +2172,7 @@ def deserialize_curated_entry(
     rules.sort(key=_rule_scope_and_pattern)
 
     exceptions: list[LayerQuantException] = []
-    for exc in wire_array(entry.get("layer_exceptions", []), "curated_exceptions_invalid"):
+    for exc in fields.array("layer_exceptions", "curated_exceptions_invalid"):
         row = wire_array(exc, "curated_exception_invalid")
         pattern, scope, layers_enc, raw_tag = row[:4]
         experts_enc = row[4] if len(row) > 4 else []
@@ -1997,25 +2186,25 @@ def deserialize_curated_entry(
             )
         )
 
-    raw_cache = _optional_record(entry.get("cache_rule", JsonNull.NULL))
+    raw_cache = fields.section("cache_rule")
     cache_rule = _deserialize_curated_cache_rule(raw_cache)
-    origin = _ORIGINS[str(entry.get("origin") or "verified_checkpoint_descriptor")]
+    origin = _ORIGINS[fields.text("origin", "verified_checkpoint_descriptor")]
     provenance = CheckpointProvenance(
         checkpoint_id=checkpoint_id,
         source_format=source_format,
-        source_revision=str(entry.get("source_revision") or ""),
-        source_sha256=str(entry.get("source_sha256") or ""),
-        descriptor_path=str(entry.get("descriptor_path") or ""),
+        source_revision=fields.text("source_revision"),
+        source_sha256=fields.text("source_sha256"),
+        descriptor_path=fields.text("descriptor_path"),
         origin=origin,
     )
     qmap = CheckpointQuantMap(
         provenance=provenance,
         schema_version=CHECKPOINT_QUANT_MAP_SCHEMA,
-        native_float_dtype=str(entry.get("native_float_dtype") or ""),
-        model_quant_type=str(entry.get("model_quant_type") or ""),
+        native_float_dtype=fields.text("native_float_dtype"),
+        model_quant_type=fields.text("model_quant_type"),
         rules=tuple(rules),
         layer_exceptions=tuple(exceptions),
-        auxiliary_buffers=tuple(str(b) for b in (wire_array(entry.get("auxiliary_buffers") or [], "invalid_auxiliary_buffers"))),
+        auxiliary_buffers=tuple(str(b) for b in fields.array("auxiliary_buffers", "invalid_auxiliary_buffers")),
         cache_rule=cache_rule,
         auxiliary_obligations=tuple(auxiliary_obligations),
     )
@@ -2025,10 +2214,10 @@ def deserialize_curated_entry(
 def _read_curated_checkpoint_data() -> Mapping[str, JsonValue]:
     """Read the packaged checkpoint manifest once for descriptor and identity lookup."""
     data_ref = Path(__file__).resolve().parents[1] / "_data" / "checkpoints" / CURATED_DATA_FILENAME
-    declared: JsonValue = json.loads(data_ref.read_text(encoding="utf-8"))
-    raw = normalize_json_object(declared)
-    if raw.get("schema_version") != CURATED_CHECKPOINTS_SCHEMA:
-        raise ModelingError(f"curated_checkpoints_schema_invalid:{raw.get('schema_version')!r}")
+    raw = decode_json_object(data_ref.read_text(encoding="utf-8"))
+    version = _CheckpointFields(raw).text("schema_version")
+    if version != CURATED_CHECKPOINTS_SCHEMA:
+        raise ModelingError(f"curated_checkpoints_schema_invalid:{version!r}")
     return raw
 
 
@@ -2112,7 +2301,7 @@ def curated_weight_pattern_map(repo_id: str) -> Slot[dict[str, tuple[str, ...]]]
     if canonical is None:
         return EMPTY_SLOT
     qmap = by_id[canonical]
-    if qmap.source_format != "modelslim_description":
+    if qmap.source_format != CheckpointSource.MODELSLIM.value:
         return EMPTY_SLOT
     nw = non_weights.get(canonical, frozenset())
     grouped: dict[str, list[str]] = defaultdict(list)
@@ -2137,7 +2326,8 @@ def read_checkpoint_quant_map(
 
     Performs ZERO network I/O and ZERO cache writes.
     """
-    if isinstance(source, Mapping):
+    if not isinstance(source, (Path, str)):
+        source = normalize_json_object(source)
         if "quantization_config" in source or "quant_method" in source:
             return read_hf_quantization_config(
                 source, checkpoint_id=checkpoint_id or "inline://hf-config",
@@ -2170,15 +2360,12 @@ def _read_bounded_config_json(path: Path) -> dict[str, JsonValue]:
     if path.stat().st_size > MAX_CONFIG_FILE_BYTES:
         raise ModelingError(f"checkpoint_config_exceeds_limit:{path.name}")
     try:
-        declared: JsonValue = json.loads(path.read_text(encoding="utf-8"))
-        parsed = normalize_json(declared)
+        parsed = parse_json(path.read_bytes())
     except TimeoutError:
         raise
     except (OSError, ValueError) as exc:
         raise ModelingError(f"checkpoint_config_unreadable:{path.name}:{type(exc).__name__}") from exc
-    if not isinstance(parsed, dict):
-        raise ModelingError(f"checkpoint_config_requires_object:{path.name}")
-    return parsed
+    return wire_mapping(parsed, f"checkpoint_config_requires_object:{path.name}")
 
 
 _TENSOR_BIT_WIDTHS = (
@@ -2238,6 +2425,131 @@ def read_safetensors_header(path: Path | str, *, max_header_bytes: int = 64 * 10
     return header
 
 
+class _TablePlane(StrEnum):
+    WEIGHT = "weight"
+    SCALE = "scale"
+    WEIGHT_SCALE = "weight_scale"
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointFile:
+    """Invalidate cached metadata on replacement, in-place edits or shard-set changes."""
+
+    path: Path
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def identify(cls, path: Path) -> _CheckpointFile:
+        path = path.resolve()
+        stat = path.stat()
+        return cls(path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class LocalCheckpointQuant:
+    description: Slot[QuantSpec]
+    table_mode: Slot[EngramStorageMode]
+
+
+_SAFETENSORS_TABLE_DTYPES = {
+    "I8": DTypeCode.INT8, "F32": DTypeCode.FP32, "F16": DTypeCode.FP16,
+    "F8_E4M3": DTypeCode.FP8_E4M3, "F8_E8M0": DTypeCode.FP8_E8M0, "U8": DTypeCode.UINT8,
+}
+
+
+def _table_plane_dtype(tensor: TensorMeta) -> DTypeCode:
+    if tensor.dtype in _SAFETENSORS_TABLE_DTYPES:
+        return _SAFETENSORS_TABLE_DTYPES[tensor.dtype]
+    return parse_dtype_code(tensor.dtype)
+
+
+def _engram_header_mode(shards: tuple[_CheckpointFile, ...]) -> Slot[EngramStorageMode]:
+    """Pair scales by exact module name even when the two planes span different shards."""
+    weights: dict[str, TensorMeta] = {}
+    scales: dict[str, TensorMeta] = {}
+    for shard in shards:
+        for tensor in read_safetensors_header(shard.path).tensors:
+            module, _, suffix = tensor.name.rpartition(".")
+            if not _ENGRAM_TABLE.search(module) or _infer_scope(module) != _ModelScope.TARGET.value:
+                continue
+            if suffix not in _TABLE_PLANES:
+                continue
+            plane = _TablePlane(suffix)
+            target = weights if plane is _TablePlane.WEIGHT else scales
+            if module in target:
+                raise ModelingError(f"checkpoint_engram_duplicate_plane:{tensor.name}")
+            target[module] = tensor
+    if not (weights or scales):
+        return EMPTY_SLOT
+    weight_types = {_table_plane_dtype(w) for w in weights.values()}
+    if weights and not scales and weight_types <= {DTypeCode.BF16, DTypeCode.FP16}:
+        return Slot.of(EngramStorageMode.DEVICE_BF16)
+    if weights.keys() != scales.keys():
+        raise ModelingError("checkpoint_engram_incompatible_weight_scale_planes")
+    if weight_types == {DTypeCode.INT8} and all(
+        _table_plane_dtype(scale) is DTypeCode.FP32 for scale in scales.values()
+    ):
+        mode = EngramStorageMode.DEVICE_INT8_FP32
+    elif weight_types == {DTypeCode.FP8_E4M3} and all(
+        _TablePlane(scale.name.rpartition(".")[2]) is _TablePlane.WEIGHT_SCALE
+        and _table_plane_dtype(scale) in {DTypeCode.UINT8, DTypeCode.FP8_E8M0}
+        for scale in scales.values()
+    ):
+        mode = EngramStorageMode.DEVICE_MXFP8_E8M0
+    else:
+        raise ModelingError("checkpoint_engram_incompatible_weight_scale_planes")
+    for name, weight in weights.items():
+        # Both encodings store one multiplier per group along the last axis.
+        if not weight.shape or not all(weight.shape) or weight.shape[-1] % MX_SCALE_GROUP_SIZE:
+            raise ModelingError(f"checkpoint_engram_invalid_group_width:{name}:{weight.shape}")
+        expected = (*weight.shape[:-1], weight.shape[-1] // MX_SCALE_GROUP_SIZE)
+        if scales[name].shape != expected:
+            raise ModelingError(f"checkpoint_engram_scale_shape:{name}:{scales[name].shape}:expected={expected}")
+    return Slot.of(mode)
+
+
+_TABLE_PLANES = frozenset(plane.value for plane in _TablePlane)
+
+
+def _decode_local_quant(
+    descriptor: Slot[_CheckpointFile], shards: tuple[_CheckpointFile, ...], native: str, checkpoint_id: str,
+) -> LocalCheckpointQuant:
+    description: Slot[QuantSpec] = EMPTY_SLOT
+    mode = _engram_header_mode(shards)
+    if descriptor.present:
+        qmap = read_modelslim_description_file(
+            descriptor.value.path, checkpoint_id=checkpoint_id, base_config={"torch_dtype": native},
+        )
+        projected = quant_spec_from_checkpoint_map(qmap)
+        declared = _modelslim_engram_mode(qmap)
+        if declared.present:
+            if mode.present and mode.value is not declared.value:
+                raise ModelingError("checkpoint_engram_descriptor_header_mismatch")
+            mode = declared
+        if mode.present:
+            projected = mode.value.bind(projected)
+        description = Slot.of(projected)
+    return LocalCheckpointQuant(description, mode)
+
+
+_read_local_quant: Callable[[Slot[_CheckpointFile], tuple[_CheckpointFile, ...], str, str], LocalCheckpointQuant] = (
+    lru_cache(maxsize=QUANT_MAP_CACHE_MAXSIZE)(_decode_local_quant)
+)
+
+
+def read_local_checkpoint_quant(
+    root: Path, *, native: str, has_engram: bool,
+) -> LocalCheckpointQuant:
+    """Bind the descriptor and table headers once per file version, without loading weights."""
+    path = root / "quant_model_description.json"
+    descriptor = Slot.of(_CheckpointFile.identify(path)) if path.is_file() else EMPTY_SLOT
+    shards = tuple(_CheckpointFile.identify(p) for p in sorted(root.glob("*.safetensors"))) if has_engram else ()
+    return _read_local_quant(descriptor, shards, native, f"local/{root.name}")
+
+
 @dataclass(frozen=True, slots=True)
 class CheckpointManifest:
     """Validated tensor headers for one component checkpoint, in arbitrary shard order."""
@@ -2273,8 +2585,8 @@ def launch_checkpoint_inventory(
     inventory: dict[str, set[str]] = defaultdict(set)
     try:
         if indices:
-            weight_map = _read_bounded_config_json(indices[0]).get("weight_map")
-            if not isinstance(weight_map, dict) or not weight_map:
+            weight_map = _CheckpointFields(_read_bounded_config_json(indices[0])).section("weight_map")
+            if not weight_map:
                 return "checkpoint_inventory_empty_index", ""
             for name, shard in weight_map.items():
                 if (
@@ -2330,7 +2642,7 @@ def _read_local_checkpoint_path(
     chunk_size: int,
 ) -> CheckpointQuantMap:
     base_dir = local if local.is_dir() else local.parent
-    cfg = dict(base_config) if isinstance(base_config, Mapping) else {}
+    cfg = dict(base_config)
     cfg_path = local if local.is_file() and local.name == "config.json" else base_dir / "config.json"
     if not cfg and cfg_path.is_file():
         cfg = _read_bounded_config_json(cfg_path)
@@ -2351,15 +2663,7 @@ def _read_local_checkpoint_path(
             desc_path.value, checkpoint_id=cid, base_config=cfg,
             chunk_size=chunk_size,
         )
-    text_cfg = cfg.get("text_config") if isinstance(cfg, Mapping) else None
-    has_inline_qcfg = bool(
-        (isinstance(cfg.get("quantization_config"), Mapping) and cfg.get("quantization_config"))
-        or (
-            isinstance(text_cfg, Mapping)
-            and isinstance(text_cfg.get("quantization_config"), Mapping)
-            and text_cfg.get("quantization_config")
-        )
-    )
+    has_inline_qcfg = _has_quant_config(cfg)
     qcfg_path: Slot[Path] = EMPTY_SLOT
     if local.is_file() and local.name == "quantize_config.json":
         qcfg_path = Slot.of(local)
@@ -2367,14 +2671,14 @@ def _read_local_checkpoint_path(
         qcfg_path = Slot.of(base_dir / "quantize_config.json")
     if qcfg_path.present:
         raw_qcfg = _read_bounded_config_json(qcfg_path.value)
-        if isinstance(raw_qcfg, Mapping) and raw_qcfg:
+        if raw_qcfg:
             qcfg_dict = dict(raw_qcfg)
-            if not str(qcfg_dict.get("quant_method") or "").strip():
+            if not _CheckpointFields(qcfg_dict).text("quant_method"):
                 if any(k in qcfg_dict for k in ("w_bit", "q_group_size", "zero_point")):
                     qcfg_dict["quant_method"] = "awq"
                 elif any(k in qcfg_dict for k in ("bits", "group_size", "sym")):
                     qcfg_dict["quant_method"] = "gptq"
-            merged_cfg = dict(cfg) if isinstance(cfg, Mapping) else {}
+            merged_cfg = dict(cfg)
             merged_cfg["quantization_config"] = qcfg_dict
             return read_hf_quantization_config(
                 merged_cfg, checkpoint_id=cid, descriptor_path=qcfg_path.value.name,
@@ -2414,9 +2718,9 @@ def resolve_checkpoint_tensor_tag(
         if direct_raw.found:
             return Slot.of(direct_raw.value)
 
-    if qmap.source_format == "unquantized_native":
+    if qmap.source_format == CheckpointSource.NATIVE.value:
         return Slot.of("FLOAT")
-    if qmap.source_format == "hf_quantization_config":
+    if qmap.source_format == CheckpointSource.HUGGING_FACE.value:
         for rule in qmap.rules:
             if rule.pattern.startswith("re:"):
                 expr = rule.pattern[len("re:"):]
@@ -2626,27 +2930,16 @@ def _classify_attn_mlp_component(
 
 
 def _cache_dtypes_from_rule(cache_rule: CacheQuantRule) -> tuple[str, str, str]:
-    kv_u = cache_rule.kv_tag.upper()
-    idx_u = cache_rule.index_tag.upper()
-    if "MXFP8" in kv_u or "FP8" in kv_u:
-        kv_dt = "fp8_e4m3"
-    elif kv_u in {"C8", "FAQUANT", "FAKQUANT", "INT8_DYNAMIC"} or "INT8" in kv_u:
-        kv_dt = "int8"
-    else:
-        kv_dt = ""
-
-    if "MXFP8" in idx_u or "FP8" in idx_u:
-        idx_dt = "fp8_e4m3"
-    elif "INT8" in idx_u:
-        idx_dt = "int8"
-    else:
-        idx_dt = ""
+    kv = ModelSlimQuantTag.cache_tag(cache_rule.kv_tag)
+    idx = ModelSlimQuantTag.cache_tag(cache_rule.index_tag)
+    kv_dt = DTypeCode.INT8 if kv in _KV_ONLY_INT8_TAGS else kv.cache_dtype
+    idx_dt = idx.cache_dtype
 
     idx_scale = cache_rule.index_scale_dtype
     if not idx_scale:
-        if idx_dt in {"fp8", "fp8_e4m3"}:
+        if idx_dt in {_FormatAlias.FP8, DTypeCode.FP8_E4M3}:
             idx_scale = "fp8_e8m0"
-        elif idx_dt == "int8":
+        elif idx_dt == DTypeCode.INT8:
             idx_scale = "fp16"
         else:
             idx_scale = "none"
@@ -2686,7 +2979,7 @@ def _pick_dominant_tag(tags: Sequence[str], default: str) -> str:
     counts: dict[str, int] = {}
     for tag in tags:
         norm = normalize_quant_tag_strict(tag)
-        if norm != "FLOAT":
+        if norm != ModelSlimQuantTag.FLOAT:
             counts[norm] = counts.get(norm, 0) + 1
     return max((count, tag) for tag, count in counts.items())[1] if counts else default
 
@@ -2694,7 +2987,7 @@ def _pick_dominant_tag(tags: Sequence[str], default: str) -> str:
 _SKIP_OVERRIDE_CATS = frozenset({
     "norm", "router", "lm_head", "embedding", "vision", "projector",
 })
-_MXFP8_KV_PACKET_TAG = "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"
+_MXFP8_KV_PACKET_TAG = ModelSlimQuantTag.QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL
 _LOW_PRECISION_ACTIVATIONS = frozenset({"fp8_e4m3", "fp8_e5m2", "int8", "int4", "fp4_e2m1"})
 _FLOAT_DTYPE_TOKENS = frozenset({"bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
 
@@ -2707,12 +3000,12 @@ def _override_fields_for_hf_rule(rule: TensorQuantRule, native: str) -> dict[str
     )
     w_fmt = rule.weight_dtype or native
     a_fmt = rule.activation_dtype or native
-    s_fmt = rule.scale_dtype or ("fp8_e8m0" if w_fmt == "mxfp4" else "fp32")
+    s_fmt = rule.scale_dtype or (DTypeCode.FP8_E8M0 if w_fmt == DTypeCode.MXFP4 else DTypeCode.FP32)
     s_bytes = float(
-        dtype_bytes("fp8_e4m3" if s_fmt == "fp8_e8m0" else (s_fmt if s_fmt != "none" else "fp32"))
+        dtype_bytes(DTypeCode.FP8_E4M3 if s_fmt == DTypeCode.FP8_E8M0 else (s_fmt if s_fmt != _FormatAlias.NONE else DTypeCode.FP32))
     )
     act_is_low = a_fmt in _LOW_PRECISION_ACTIVATIONS
-    act_group = int(wb[1]) if (act_is_low and w_fmt in {"fp8_e4m3", "fp8_e5m2", "mxfp4"}) else 0
+    act_group = int(wb[1]) if (act_is_low and w_fmt in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2, DTypeCode.MXFP4}) else 0
     return {
         "weight_format": w_fmt,
         "activation_format": a_fmt,
@@ -2722,7 +3015,7 @@ def _override_fields_for_hf_rule(rule: TensorQuantRule, native: str) -> dict[str
         "scale_bytes": s_bytes,
         "activation_group_size": act_group,
         "activation_scale_format": s_fmt if act_is_low else "",
-        "activation_scale_pack": MXFP_SCALE_PACK if (act_is_low and s_fmt == "fp8_e8m0") else 1,
+        "activation_scale_pack": MXFP_SCALE_PACK if (act_is_low and s_fmt == DTypeCode.FP8_E8M0) else 1,
         "weight_symmetric": rule.symmetric.value_or(True),
     }
 
@@ -2751,9 +3044,9 @@ def _coalesce_dense_mlp_layer_overrides(
 ) -> None:
     """Coalesce identical ``{dense_mlp,shared_expert}.{gate,up,down}`` layer overrides onto parent."""
     for entry in native_layers.values():
-        cat_map = entry.get("category_overrides")
-        if not isinstance(cat_map, dict):
+        if "category_overrides" not in entry:
             continue
+        cat_map = wire_mapping(entry["category_overrides"], "invalid_category_overrides")
         for parent, sub_cats in _FFN_SUB_CAT_GROUPS:
             if not set(sub_cats).issubset(cat_map):
                 continue
@@ -2818,8 +3111,7 @@ def _classify_hf_target_categories(
 
 
 def _extract_expert_count_hint(base_config: Mapping[str, JsonValue]) -> int:
-    text_cfg = base_config.get("text_config")
-    for cfg in (base_config, text_cfg if isinstance(text_cfg, Mapping) else {}):
+    for cfg in (base_config, _CheckpointFields(base_config).section("text_config")):
         for key in ("n_routed_experts", "num_local_experts", "num_experts", "moe_num_experts"):
             val = cfg.get(key)
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
@@ -2867,7 +3159,7 @@ def _apply_ignored_modules_to_overrides(
     for mod in ignored_modules:
         if "mtp" in mod.lower():
             extra_exclusions.append("mtp")
-        if _infer_scope(mod) != "target":
+        if _infer_scope(mod) != _ModelScope.TARGET.value:
             continue
         lid, eid = _extract_hf_pattern_coords(mod)
         cats = _classify_hf_target_categories(
@@ -2915,7 +3207,7 @@ def _hf_layer_and_category_overrides(
         if rule.pattern in {"*", "*.experts.*"}:
             continue
         scope = _infer_scope(rule.pattern)
-        if scope != "target":
+        if scope != _ModelScope.TARGET.value:
             continue
         lid, eid = _extract_hf_pattern_coords(rule.pattern)
         cats = _classify_hf_target_categories(
@@ -2925,7 +3217,7 @@ def _hf_layer_and_category_overrides(
             continue
         is_float_rule = (
             str(rule.weight_dtype or "").strip().lower() in _FLOAT_DTYPE_TOKENS
-            or str(rule.raw_tag or "").strip().upper() == "FLOAT"
+            or rule.raw_tag.strip().upper() == ModelSlimQuantTag.FLOAT
         )
         if "lm_head" in cats and is_float_rule:
             cat_overrides.pop("lm_head", None)
@@ -2982,14 +3274,14 @@ def _quant_spec_from_hf_map(
 ) -> QuantSpec:
     default_rule = next((r for r in qmap.rules if r.pattern == "*"), None)
     expert_rule = next((r for r in qmap.rules if r.pattern == "*.experts.*"), None)
-    target_cache_rule = qmap.cache_rule if qmap.cache_rule.scope == "target" else CacheQuantRule()
+    target_cache_rule = qmap.cache_rule if qmap.cache_rule.scope == _ModelScope.TARGET.value else CacheQuantRule()
     kv_c, idx_c, idx_scale = _cache_dtypes_from_rule(target_cache_rule)
     kv_dtype = kv_override or kv_c or native
     index_dtype = index_override or idx_c or native
-    if index_dtype not in {"int8", "fp8", "fp8_e4m3"}:
+    if index_dtype not in {DTypeCode.INT8, _FormatAlias.FP8, DTypeCode.FP8_E4M3}:
         idx_scale = "none"
     elif index_dtype != idx_c or not idx_c or not target_cache_rule.index_scale_dtype:
-        idx_scale = "fp8_e8m0" if "fp8" in index_dtype else "fp16"
+        idx_scale = DTypeCode.FP8_E8M0 if index_dtype in {_FormatAlias.FP8, DTypeCode.FP8_E4M3} else DTypeCode.FP16
 
     if default_rule is not None:
         wb = (
@@ -3001,12 +3293,12 @@ def _quant_spec_from_hf_map(
         w_fmt = default_rule.weight_dtype or native
         a_fmt = default_rule.activation_dtype or native
         e_fmt = (expert_rule.weight_dtype if expert_rule is not None else w_fmt) or native
-        s_fmt = default_rule.scale_dtype or ("fp8_e8m0" if w_fmt == "mxfp4" else "fp32")
-        s_bytes = float(dtype_bytes("fp8_e4m3" if s_fmt == "fp8_e8m0" else (s_fmt if s_fmt != "none" else "fp32")))
+        s_fmt = default_rule.scale_dtype or (DTypeCode.FP8_E8M0 if w_fmt == DTypeCode.MXFP4 else DTypeCode.FP32)
+        s_bytes = float(dtype_bytes(DTypeCode.FP8_E4M3 if s_fmt == DTypeCode.FP8_E8M0 else (s_fmt if s_fmt != _FormatAlias.NONE else DTypeCode.FP32)))
         act_is_low = a_fmt in _LOW_PRECISION_ACTIVATIONS
-        act_group = int(wb[1]) if (act_is_low and w_fmt in {"fp8_e4m3", "fp8_e5m2", "mxfp4"}) else 0
+        act_group = int(wb[1]) if (act_is_low and w_fmt in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2, DTypeCode.MXFP4}) else 0
         act_scale = s_fmt if act_is_low else ""
-        act_pack = MXFP_SCALE_PACK if (act_is_low and s_fmt == "fp8_e8m0") else 1
+        act_pack = MXFP_SCALE_PACK if (act_is_low and s_fmt == DTypeCode.FP8_E8M0) else 1
         w_sym = default_rule.symmetric.value_or(True)
     else:
         wb = (0, 0)
@@ -3077,7 +3369,7 @@ def _layer_arch_sets(qmap: CheckpointQuantMap) -> tuple[frozenset[int], frozense
     mla_layers: set[int] = set()
     kda_layers: set[int] = set()
     for rule in qmap.rules:
-        if not rule.presence.present or rule.presence.value.scope != "target" or not rule.presence.value.layer_indices:
+        if not rule.presence.present or rule.presence.value.scope != _ModelScope.TARGET.value or not rule.presence.value.layer_indices:
             continue
         parts = set(str(rule.pattern).lower().split("."))
         if parts & _MLA_EXACT_COMPONENTS:
@@ -3150,7 +3442,7 @@ def _layer_quant_overrides_from_exceptions(
         full_exc_lookup = {
             (exc.scope, exc.pattern, int(lid)): exc.raw_tag
             for exc in qmap.layer_exceptions
-            if exc.scope == "target" and not exc.expert_indices
+            if exc.scope == _ModelScope.TARGET.value and not exc.expert_indices
             for lid in exc.layer_indices
         }
         seen_coords: set[tuple[str, str, int]] = set()
@@ -3158,7 +3450,7 @@ def _layer_quant_overrides_from_exceptions(
         cats_memo: dict[tuple[str, bool, bool], tuple[str, ...]] = {}
         for rule in qmap.rules:
             pres = rule.presence.value if rule.presence.present else None
-            if pres is None or pres.scope != "target" or not pres.layer_indices or rule.pattern.endswith(".quant_type"):
+            if pres is None or pres.scope != _ModelScope.TARGET.value or not pres.layer_indices or rule.pattern.endswith(".quant_type"):
                 continue
             pat = rule.pattern
             for layer_id in pres.layer_indices:
@@ -3203,7 +3495,7 @@ def _layer_quant_overrides_from_exceptions(
         return {}
 
     for exc in qmap.layer_exceptions:
-        if exc.scope != "target" or not exc.layer_indices:
+        if exc.scope != _ModelScope.TARGET.value or not exc.layer_indices:
             continue
         if not exc.expert_indices and category_defaults:
             continue
@@ -3247,7 +3539,28 @@ def _pick_category_majority_tag(tags: Sequence[str]) -> str:
         counts[norm] = counts.get(norm, 0) + 1
     if not counts:
         return "FLOAT"
-    return min((-count, tag == "FLOAT", tag) for tag, count in counts.items())[2]
+    return min((-count, tag == ModelSlimQuantTag.FLOAT, tag) for tag, count in counts.items())[2]
+
+
+_ENGRAM_TABLE = re.compile(r"(?:^|\.)(?:ngram_embedding|ple_embedding)(?:\.(?:shard_\d+|\*|\d+))?$")
+
+
+def _modelslim_engram_mode(qmap: CheckpointQuantMap) -> Slot[EngramStorageMode]:
+    """Table quantization is independent of linear and attention cache defaults."""
+    rules: tuple[TensorQuantRule | LayerQuantException, ...] = (*qmap.rules, *qmap.layer_exceptions)
+    modes: set[EngramStorageMode] = set()
+    for rule in rules:
+        table = rule.pattern.removesuffix(".quant_type")
+        if not _ENGRAM_TABLE.search(table) or _infer_scope(table) != _ModelScope.TARGET.value:
+            continue
+        tag = ModelSlimQuantTag.decode(rule.raw_tag)
+        if tag is ModelSlimQuantTag.W8A8_MXFP8:
+            modes.add(EngramStorageMode.DEVICE_MXFP8_E8M0)
+        elif table != rule.pattern and (mode := tag.table_mode).present:
+            modes.add(mode.value)
+    if len(modes) > 1:
+        raise ModelingError("checkpoint_engram_heterogeneous_storage")
+    return Slot.of(modes.pop()) if modes else EMPTY_SLOT
 
 
 def _collect_modelslim_category_tags(
@@ -3273,7 +3586,7 @@ def _collect_modelslim_category_tags(
             continue
         pat = rule.pattern
         pres = rule.presence.value if rule.presence.present else None
-        if pres is not None and pres.scope == "target" and pres.layer_indices:
+        if pres is not None and pres.scope == _ModelScope.TARGET.value and pres.layer_indices:
             for lid in pres.layer_indices:
                 eff_tag = full_exc_lookup.get((pres.scope, pat, int(lid)), rule.raw_tag)
                 l_mla = (lid in mla_layers) if per_layer_arch else has_mla
@@ -3308,7 +3621,7 @@ def _project_checkpoint_quant_spec(
 
     [Cohesive-Pipeline] Single-pass projection over checkpoint rules, layer exceptions, and cache tags.
     """
-    if qmap.source_format == "unquantized_native":
+    if qmap.source_format == CheckpointSource.NATIVE.value:
         return QuantSpec(
             name=native, weight_format=native, activation_format=native,
             expert_weight_format=native, kv_dtype=kv_dtype_override or native,
@@ -3320,7 +3633,7 @@ def _project_checkpoint_quant_spec(
                 **({"index_dtype_source": "unspecified"} if not index_dtype_override else {}),
             }),
         )
-    if qmap.source_format == "hf_quantization_config":
+    if qmap.source_format == CheckpointSource.HUGGING_FACE.value:
         return _quant_spec_from_hf_map(
             qmap, native=native, kv_override=kv_dtype_override,
             index_override=index_dtype_override, checkpoint_url=checkpoint_url,
@@ -3339,28 +3652,28 @@ def _project_checkpoint_quant_spec(
             "dense_mlp", *_DENSE_MLP_SUB_CATS, "shared_expert", *_SHARED_EXPERT_SUB_CATS, "latent_moe", "indexer_fp8",
         ) if c in cat_tags for t in cat_tags[c]
     ]
-    expert_pool = cat_tags.get("routed_expert", [])
+    expert_pool = list(cat_tags[_OverrideCategory.ROUTED_EXPERT]) if _OverrideCategory.ROUTED_EXPERT in cat_tags else []
     linear_tag = _pick_dominant_tag(linear_pool, _pick_dominant_tag(expert_pool, "FLOAT"))
     expert_tag = _pick_dominant_tag(expert_pool, linear_tag)
     lin_spec, exp_spec = TAG_SPEC_TABLE[linear_tag], TAG_SPEC_TABLE[expert_tag]
 
     exclusions = list(STANDARD_UNQUANTIZED_EXCLUSIONS)
-    if cat_tags.get("attn_res_proj") and any(
-        normalize_quant_tag_strict(t) != "FLOAT" for t in cat_tags["attn_res_proj"]
+    if "attn_res_proj" in cat_tags and any(
+        normalize_quant_tag_strict(t) != ModelSlimQuantTag.FLOAT for t in cat_tags["attn_res_proj"]
     ):
         exclusions = [e for e in exclusions if e != "attn_res_proj"]
-    if cat_tags.get("lm_head") and _pick_category_majority_tag(cat_tags["lm_head"]) != "FLOAT":
+    if "lm_head" in cat_tags and _pick_category_majority_tag(cat_tags["lm_head"]) != ModelSlimQuantTag.FLOAT:
         exclusions = [e for e in exclusions if e != "lm_head"]
     for opt in ("mtp", "gdn", "shared_expert", "dense_mlp", "ple", "ple_proj", "ple_table"):
         if (opt not in exclusions and cat_tags.get(opt)
-                and all(normalize_quant_tag_strict(t) == "FLOAT" for t in cat_tags[opt])):
+                and all(normalize_quant_tag_strict(t) == ModelSlimQuantTag.FLOAT for t in cat_tags[opt])):
             exclusions.append(opt)
     for parent, sub_cats in _FFN_SUB_CAT_GROUPS:
         all_tags = [t for c in (*sub_cats, parent) if c in cat_tags for t in cat_tags[c]]
-        if parent not in exclusions and all_tags and all(normalize_quant_tag_strict(t) == "FLOAT" for t in all_tags):
+        if parent not in exclusions and all_tags and all(normalize_quant_tag_strict(t) == ModelSlimQuantTag.FLOAT for t in all_tags):
             exclusions.append(parent)
-    attn_tags = cat_tags.get("attn.qkv", []) + cat_tags.get("attn.o", [])
-    if attn_tags and all(normalize_quant_tag_strict(t) == "FLOAT" for t in attn_tags) and "attn" not in exclusions:
+    attn_tags = [tag for key in ("attn.qkv", "attn.o") if key in cat_tags for tag in cat_tags[key]]
+    if attn_tags and all(normalize_quant_tag_strict(t) == ModelSlimQuantTag.FLOAT for t in attn_tags) and "attn" not in exclusions:
         exclusions.append("attn")
 
     overrides: dict[str, dict[str, JsonValue]] = {}
@@ -3377,7 +3690,7 @@ def _project_checkpoint_quant_spec(
             overrides[parent] = _override_fields_for_tag(parent_tag, native)
         for sub, sub_tag in sub_targets.items():
             category_defaults[sub] = sub_tag
-            if all(normalize_quant_tag_strict(t) == "FLOAT" for t in cat_tags[sub]) and sub not in exclusions:
+            if all(normalize_quant_tag_strict(t) == ModelSlimQuantTag.FLOAT for t in cat_tags[sub]) and sub not in exclusions:
                 exclusions.append(sub)
             if sub_tag != parent_tag:
                 overrides[sub] = _override_fields_for_tag(sub_tag, native)
@@ -3388,39 +3701,41 @@ def _project_checkpoint_quant_spec(
         target = _pick_category_majority_tag(tags_here)
         category_defaults[cat] = target
         needs_override = (
-            (cat == "routed_expert" and (target != linear_tag or exp_spec.weight_format in {"mxfp4", "int4"}))
-            or target != linear_tag
-            or cat in {"lm_head", "indexer.wk", "indexer.weights", "indexer.wq", "indexer_fp8"}
+            target != linear_tag
+            or (cat == _OverrideCategory.ROUTED_EXPERT and exp_spec.weight_format in {DTypeCode.MXFP4, DTypeCode.INT4})
+            or cat in {
+                _OverrideCategory.LM_HEAD, _OverrideCategory.INDEXER_WK, _OverrideCategory.INDEXER_WEIGHTS,
+                _OverrideCategory.INDEXER_WQ, _OverrideCategory.INDEXER_FP8,
+            }
         )
         if needs_override:
             overrides[cat] = _override_fields_for_tag(target, native)
 
-    target_cache_rule = qmap.cache_rule if qmap.cache_rule.scope == "target" else CacheQuantRule()
+    target_cache_rule = qmap.cache_rule if qmap.cache_rule.scope == _ModelScope.TARGET.value else CacheQuantRule()
     kv_c, idx_c, idx_scale = _cache_dtypes_from_rule(target_cache_rule)
     kv_dtype = kv_dtype_override or kv_c or native
     index_from_kv = (
-        not index_dtype_override and not idx_c and kv_dtype in {"int8", "fp8", "fp8_e4m3"}
-        and target_cache_rule.kv_tag.upper() != "C8"
+        not index_dtype_override and not idx_c and kv_dtype in {DTypeCode.INT8, _FormatAlias.FP8, DTypeCode.FP8_E4M3}
+        and ModelSlimQuantTag.cache_tag(target_cache_rule.kv_tag) is not ModelSlimQuantTag.C8
     )
     index_unspecified = (not index_dtype_override and not idx_c and not index_from_kv)
     index_dtype = index_dtype_override or idx_c or (kv_dtype if index_from_kv else native)
-    if index_dtype not in {"int8", "fp8", "fp8_e4m3"}:
+    if index_dtype not in {DTypeCode.INT8, _FormatAlias.FP8, DTypeCode.FP8_E4M3}:
         idx_scale = "none"
     elif index_dtype != idx_c or not idx_c or not target_cache_rule.index_scale_dtype:
-        idx_scale = "fp8_e8m0" if index_dtype in {"fp8", "fp8_e4m3"} else "fp16"
+        idx_scale = DTypeCode.FP8_E8M0 if index_dtype in {_FormatAlias.FP8, DTypeCode.FP8_E4M3} else DTypeCode.FP16
 
-    kv_tag_upper = target_cache_rule.kv_tag.strip().upper().replace("-", "_")
+    kv_tag = ModelSlimQuantTag.cache_tag(target_cache_rule.kv_tag)
     scoped_kv_tags = {
-        str(tag).strip().upper().replace("-", "_")
-        for _, tag in qmap.cache_rule.layer_scoped_kv
+        ModelSlimQuantTag.cache_tag(tag) for _, tag in qmap.cache_rule.layer_scoped_kv
     }
     homogeneous_mxfp8_kv = (
-        kv_tag_upper == _MXFP8_KV_PACKET_TAG
-        and kv_dtype in {"fp8", "fp8_e4m3"}
+        kv_tag is _MXFP8_KV_PACKET_TAG
+        and kv_dtype in {_FormatAlias.FP8, DTypeCode.FP8_E4M3}
         and (not scoped_kv_tags or scoped_kv_tags == {_MXFP8_KV_PACKET_TAG})
     )
     kv_cache_tag = _MXFP8_KV_PACKET_TAG if homogeneous_mxfp8_kv else ""
-    name = f"{linear_tag}+{expert_tag}" if (expert_tag != linear_tag and expert_tag != "FLOAT") else linear_tag
+    name = f"{linear_tag}+{expert_tag}" if (expert_tag != linear_tag and expert_tag != ModelSlimQuantTag.FLOAT) else linear_tag
     source_meta = {
         "quant_method": name.lower(),
         "linear_tag": linear_tag,
@@ -3442,7 +3757,7 @@ def _project_checkpoint_quant_spec(
     )
     if qmap.ignored_modules:
         ign_native = {key: _optional_record(value) for key, value
-                      in _optional_record(layer_overrides.get("native_layers", JsonNull.NULL)).items()}
+                      in _CheckpointFields(layer_overrides).section("native_layers").items()}
         ign_partial: dict[tuple[int, str], dict[int, tuple[tuple[str, FrozenJsonValue], ...]]] = defaultdict(dict)
         ign_exp_cnt: dict[tuple[int, str], int] = {}
         ign_exclusions: list[str] = []
@@ -3481,8 +3796,9 @@ def _project_checkpoint_quant_spec(
                 nl = _optional_record(layer_overrides.setdefault("native_layers", {}))
                 entry = _optional_record(nl.setdefault(str(int(lid)), {}))
                 entry["index_dtype"] = eff_l_idx
-                entry["index_scale_dtype"] = l_idx_scale if eff_l_idx in {"int8", "fp8", "fp8_e4m3"} else "none"
-    return QuantSpec(
+                entry["index_scale_dtype"] = l_idx_scale if eff_l_idx in {DTypeCode.INT8, _FormatAlias.FP8, DTypeCode.FP8_E4M3} else "none"
+    storage = _modelslim_engram_mode(qmap).value_or(EngramStorageMode.DEVICE_BF16)
+    return storage.bind(QuantSpec(
         name=name,
         weight_format=lin_spec.weight_format if lin_spec.is_quantized else native,
         activation_format=lin_spec.activation_format if lin_spec.is_quantized else native,
@@ -3511,7 +3827,7 @@ def _project_checkpoint_quant_spec(
             f"{len(qmap.layer_exceptions)} layer exceptions): "
             f"linear={linear_tag}, expert={expert_tag}, kv={kv_dtype}",
         ),
-    )
+    ))
 
 
 def _cached_checkpoint_quant_spec(
@@ -3561,6 +3877,10 @@ __all__ = (
     "CURATED_CHECKPOINTS_SCHEMA",
     "CheckpointManifest",
     "DEFAULT_STREAM_CHUNK_BYTES",
+    "EngramStorageMode",
+    "LocalCheckpointQuant",
+    "ModelSlimQuantTag",
+    "read_local_checkpoint_quant",
     "KNOWN_MODELSLIM_CACHE_TAGS",
     "KNOWN_MODELSLIM_TAGS_UPPER",
     "KNOWN_MODELSLIM_WEIGHT_TAGS",

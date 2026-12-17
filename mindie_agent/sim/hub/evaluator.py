@@ -44,11 +44,11 @@ from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import (
     ROPE_PRECOMPUTE_SYMBOL,
     SealedSuperKernelProgram,
-    _same_rank_value,
-    _superkernel_dcci_phase,
     companion_parent_id,
     seal_die_physics,
 )
+from mindie_agent.sim.hub.lowering.seal import superkernel_dcci_phase
+from mindie_agent.sim.hub.lowering.types import same_rank_value
 from mindie_agent.sim.hub.roofline import (
     US_PER_MS,
     CubeTimes,
@@ -303,7 +303,12 @@ class PeriodicLeafLowering:
     def _port_geometry(self, ports: tuple[TensorPortContract, ...]) -> tuple[TensorPortContract, ...]:
         key = id(ports)
         if key not in self._ports:
-            self._ports[key] = ports, tuple(replace(port, producer_op_id="") for port in ports)
+            self._ports[key] = ports, tuple(
+                replace(port, producer_op_id="", producer_rank=-1)
+                if port.producer_kind == "persistent_buffer"
+                else replace(port, producer_op_id="")
+                for port in ports
+            )
         return self._ports[key][1]
 
     def _geometry(self, op: PhysicalKernelOp, *, exchange: bool) -> int:
@@ -472,20 +477,27 @@ def physical_request_views(plan: PhysicalKernelPlan) -> Mapping[int, tuple[Reque
 
 
 def _op_capture_declarations(executable: _RankSource) -> dict[ReplayKey, PhysicalCaptureDeclaration]:
+    return replay_declarations(
+        ((replica, node.op_id), fr.node_capture(node)) for replica, nodes in executable for node in nodes
+    )
+
+
+def replay_declarations(
+    sources: Iterable[tuple[ReplayKey, PhysicalCaptureDeclaration]],
+) -> dict[ReplayKey, PhysicalCaptureDeclaration]:
+    """Keep only frozen fields required by physical replay."""
     rows: dict[ReplayKey, PhysicalCaptureDeclaration] = {}
     projected: dict[PhysicalCaptureDeclaration, PhysicalCaptureDeclaration] = {}
-    for replica, nodes in executable:
-        for node in nodes:
-            source = fr.node_capture(node)
-            capture = projected.get(source)
-            if capture is None:
-                capture = PhysicalCaptureDeclaration(
-                    source.layer, source.segment, source.segment_ordinal, source.epoch, source.bucket,
-                    source.mode, source.requires_mutable_task_update, source.requires_d2h_sync,
-                    source.host_sync, source.producer_scope,
-                )
-                projected[source] = capture
-            rows[replica, node.op_id] = capture
+    for key, source in sources:
+        capture = projected.get(source)
+        if capture is None:
+            capture = PhysicalCaptureDeclaration(
+                source.layer, source.segment, source.segment_ordinal, source.epoch, source.bucket,
+                source.mode, source.requires_mutable_task_update, source.requires_d2h_sync,
+                source.host_sync, source.producer_scope,
+            )
+            projected[source] = capture
+        rows[key] = capture
     return rows
 
 
@@ -514,7 +526,7 @@ def _capture_occurrences(
             capture = replace(capture, effective_capture_mode=mode)
         if mode != op.capture_mode:
             by_key[key] = replace(op, capture_mode=mode)
-        if capture is not leaf.source.lineage.capture and not _same_rank_value(capture, leaf.source.lineage.capture):
+        if capture is not leaf.source.lineage.capture and not same_rank_value(capture, leaf.source.lineage.capture):
             lowered[key] = replace(leaf, source=replace(leaf.source, lineage=replace(leaf.source.lineage, capture=capture)))
         stream_group = op.occurrence_key[0], op.occurrence_key[1], op.occurrence_key[2]
         if mode == "eager":
@@ -2390,18 +2402,28 @@ class _SubmittedIteration:
     dram_by_occurrence: Mapping[ReplayKey, DramService]
     start_ns: int
     forward_ends: Mapping[ReplayKey, Event]
-    dispatch_intervals: Sequence[DispatchInterval]
+    dispatch_intervals: Mapping[int, Sequence[DispatchInterval]]
     subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
     replay_replicas: Mapping[int, int] = field(default_factory=dict)
 
 
 def _normalized_replica_ports(ports: tuple[TensorPortContract, ...], die: int) -> tuple[TensorPortContract, ...]:
-    prefix = f"r{die}:"
     return tuple(
-        replace(port, producer_op_id="r:" + port.producer_op_id[len(prefix):])
-        if port.producer_op_id.startswith(prefix) else port
+        replace(port, producer_op_id="r:persistent_buffer", producer_rank=-1)
+        if port.producer_kind == "persistent_buffer" and port.producer_rank == die
+        else port
         for port in ports
     )
+
+
+def _normalized_capture_segment(segment: Slot[CaptureSegmentKey], die: int) -> Slot[CaptureSegmentKey]:
+    if not segment.present:
+        return segment
+    seg = segment.value
+    prefix = f"r{die}_"
+    if seg.graph_invocation_id.startswith(prefix):
+        return Slot.of(replace(seg, graph_invocation_id="r_" + seg.graph_invocation_id[len(prefix):]))
+    return segment
 
 
 _HCCL_WIRE_DELIVERIES = frozenset({"hccl_tx_bytes", "hccl_rx_bytes", "hccl_reduce_elements"})
@@ -2409,12 +2431,20 @@ _HCCL_WIRE_DELIVERIES = frozenset({"hccl_tx_bytes", "hccl_rx_bytes", "hccl_reduc
 
 def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowered: Mapping[ReplayKey, LoweredLeafProgram], declarations: Mapping[ReplayKey, PhysicalCaptureDeclaration], cuts: Mapping[ReplayKey, float], fabric_resources: Mapping[str, Resource]) -> dict[int, int]:
     """Find ranks with isomorphic schedules on mutually disjoint resources."""
-    reference = []
-    per_die_count: Counter[int] = Counter()
-    first = next(iter(by_key.values())).occurrence_key[2]
+    # Classify complete schedules by successive prefixes. A busy replica
+    # need not have the same program as the padding-only replicas.
+    prefixes: dict[tuple[int, tuple[Hashable, ...]], int] = {}
+    signals = {
+        signal.event_id: (key, index)
+        for key in by_key
+        for index, signal in enumerate(lowered[key].source.stream_overlap.signal_events)
+    }
     port_owners: dict[str, int] = {}
     port_views: dict[int, dict[str, _PortSignature]] = defaultdict(dict)
-    active_ranks = {kernel.occurrence_key[2] for kernel in by_key.values()}
+    # Start from the empty prefix in first-occurrence order. The first
+    # member of each complete class becomes its replay representative.
+    classes = {kernel.occurrence_key[2]: -1 for kernel in by_key.values()}
+    active_ranks = set(classes)
     die_to_replica: dict[int, int] = {}
     replica_to_die: dict[int, int] = {}
     for op in by_key.values():
@@ -2432,16 +2462,28 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
             return {}
         for io_ports in (op.input_ports, op.output_ports):
             for port in io_ports:
-                head, sep, _ = port.producer_op_id.partition(":")
-                if sep and head.startswith("r") and head[1:].isdecimal() and int(head[1:]) != die:
+                if port.producer_kind == "persistent_buffer" and port.producer_rank not in (-1, die):
                     return {}
         leaf = lowered[key]
         source = leaf.source
         service_die = source.occurrence_key[2]
         overlap = source.stream_overlap
-        if (stage or source.native_peer.present or source.branches
-                or overlap.signal_events or overlap.wait_events or op.capture_mode == "aclgraph_piecewise"):
+        if stage or source.native_peer.present or source.branches or op.capture_mode == "aclgraph_piecewise":
             return {}
+        if overlap.signal_events or overlap.wait_events:
+            # Keep signal stage, stream, domain, and wait kind. Only the
+            # replica-local identifier is replaced by its producer and slot.
+            if any(wait.event_id not in signals or signals[wait.event_id][0][0] != replica
+                   for wait in overlap.wait_events):
+                return {}
+            overlap = replace(
+                overlap,
+                signal_events=tuple(replace(signal, event_id=str(i)) for i, signal in enumerate(overlap.signal_events)),
+                wait_events=tuple(
+                    replace(wait, event_id=f"{producer[1]}:{index}")
+                    for wait in overlap.wait_events for producer, index in (signals[wait.event_id],)
+                ),
+            )
         if service_die != die:
             service_replica = die_to_replica.get(service_die)
             owner = lowered.get((service_replica, op_id)) if service_replica is not None else None
@@ -2515,18 +2557,14 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
             overlap, source.family, source.hbm_bus_policy, source.lineage.capture, source.floor, source.execution_kind,
             source.total_work.aic_flops, leaf.dispatch_ms, leaf.stream_event_ms,
             source.sync_edges, source.use_c11_wave_accel, source.memory_delta, stages, waves, cuts.get(key),
-            raw.layer, raw.segment, raw.requires_d2h_sync, raw.host_sync,
+            replace(raw, segment=_normalized_capture_segment(raw.segment, die)), op.abi_binding.l1_backend, source.total_work.aicpu_ms,
             _mutable_graph_task(op, raw, Slot.of(leaf)),
         )
-        ordinal = per_die_count[die]
-        if die == first:
-            reference.append(signature)
-        elif ordinal >= len(reference) or signature != reference[ordinal]:
-            return {}
-        per_die_count[die] += 1
-    if all(count == len(reference) for count in per_die_count.values()):
-        return dict.fromkeys(per_die_count, first)
-    return {}
+        prefix = classes[die], signature
+        classes[die] = prefixes.setdefault(prefix, len(prefixes))
+    templates: dict[int, int] = {}
+    replay = {die: templates.setdefault(group, die) for die, group in classes.items()}
+    return replay if len(templates) < len(classes) else {}
 
 
 _DEFAULT_SUBMISSION = SubmissionPolicy()
@@ -2680,9 +2718,10 @@ def submit_iteration_plan(
     dependencies = _typed_dependencies(kernels)
     lowered: dict[ReplayKey, LoweredLeafProgram] = {}
     fabric_resources: dict[str, Resource] = {}
+    par = replay_context.value.parallel if replay_context.present else None
     share_local = (reuse_replay and owns_engine and not external_events and not predecessor_events and not die_map.present
-                   and replay_context.present and replay_context.value.parallel.ep > 1
-                   and replay_context.value.parallel.pcp == 1 and replay_context.value.parallel.pp == 1)
+                   and par is not None and (par.ep > 1 or par.dp > 1 or par.external_dp > 1)
+                   and par.pcp == 1 and par.pp == 1)
     def bind(
         op: PhysicalKernelOp, hardware: ResolvedHardwareEnv, resources: dict[str, Resource],
     ) -> tuple[PhysicalKernelOp, LoweredLeafProgram]:
@@ -2915,12 +2954,13 @@ def submit_iteration_plan(
     shared_stars = any(count > 1 for count in stars_controllers.values())
     if share_local and not runner_io and not shared_stars and len(caps) <= 1 and len(active_dies) > 1:
         replay_dies = _replica_replay_sources(by_key, lowered, declarations, cuts, fabric_resources)
-    if isinstance(lower, PeriodicLeafLowering) and share_local and not replay_dies:
+    if isinstance(lower, PeriodicLeafLowering) and share_local:
         for key, leaf in lowered.items():
-            if leaf.source.occurrence_key[2] != ranks[key]:
+            die = ranks[key]
+            if (not replay_dies or replay_dies[die] == die) and leaf.source.occurrence_key[2] != die:
                 _, bound = lower.bind(unbound[key], hw, fabric_resources)
                 capture = leaf.source.lineage.capture
-                if not _same_rank_value(bound.source.lineage.capture, capture):
+                if not same_rank_value(bound.source.lineage.capture, capture):
                     bound = replace(bound, source=replace(
                         bound.source, lineage=replace(bound.source.lineage, capture=capture),
                     ))
@@ -2947,7 +2987,8 @@ def submit_iteration_plan(
              if not replay_dies or ranks[key] == replay_dies[ranks[key]]}
     if record_execution:
         clock.bind_execution_owners((owner, by_key[key].occurrence_key) for key, owner in names.items())
-    stream_events = {event_id: clock.future(f"{namespace}{event_id}") for event_id in producers}
+    stream_events = {event_id: clock.future(f"{namespace}{event_id}")
+                     for event_id, (producer, _) in producers.items() if producer in names}
     for event_id, release in external_events.items():
         stream_events[event_id] = (clock.submit(f"{namespace}{event_id}", release=release)
                                    if isinstance(release, (int, float)) else release)
@@ -2976,7 +3017,12 @@ def submit_iteration_plan(
     if replay_dies:
         replay_replicas = {die: key[0] for key, die in ranks.items()}
         for key, die in ranks.items():
-            completion[key] = completion[replay_replicas[replay_dies[die]], key[1]]
+            template = replay_replicas[replay_dies[die]], key[1]
+            completion[key] = completion[template]
+            if template != key:
+                for signal, original in zip(lowered[key].source.stream_overlap.signal_events,
+                                            lowered[template].source.stream_overlap.signal_events, strict=True):
+                    stream_events[signal.event_id] = stream_events[original.event_id]
     envelope = hw.dispatch_envelope.value if hw.dispatch_envelope.present else None
     cold_read_ms = _cold_read_floor(hw, primitive_table)
     # Multi-layer serial prefill shares the timing probe's residency and
@@ -3042,7 +3088,7 @@ def submit_iteration_plan(
     graph_launches: dict[CaptureGroup, Event] = {}
     host_tails: dict[int, Event] = {}
     dispatch_waits: list[tuple[Event, Event]] = []
-    dispatch_intervals: list[DispatchInterval] = []
+    dispatch_intervals: dict[int, list[DispatchInterval]] = {die: [] for die in sorted(active_dies)}
     dispatch: dict[ReplayKey, tuple[Event, Event, Event, Event]] = {}
     task_updates: dict[ReplayKey, Event] = {}
     events: dict[ReplayKey, tuple[Event, Event, LeafExecutionProgram]] = {}
@@ -3065,7 +3111,7 @@ def submit_iteration_plan(
                               execution_origin=StageRole.TRANSFER),) if dma_startup_ms else after
         copied = clock.submit(name, dict.fromkeys(names, float(size)), after=ready)
         if direction == "d2h":
-            dispatch_intervals.append(DispatchInterval("d2h", copied, Slot.of(after)))
+            dispatch_intervals[die].append(DispatchInterval("d2h", copied, Slot.of(after)))
         return copied
 
     if runner_io and schedule is not None and placement is not None:
@@ -3098,7 +3144,7 @@ def submit_iteration_plan(
         waits = tuple(stream_events[wait.event_id] for wait in leaf.source.stream_overlap.wait_events
                       if native or not wait.wait_stage)
         if waits:
-            dispatch_intervals.extend(DispatchInterval("sync", signal, Slot.of(tuple(deps))) for signal in waits)
+            dispatch_intervals[die].extend(DispatchInterval("sync", signal, Slot.of(tuple(deps))) for signal in waits)
             deps.extend(waits)
         name = names[key]
         data_ready = clock.submit(f"{name}:data_ready", after=tuple(dict.fromkeys(deps, True)))
@@ -3129,7 +3175,7 @@ def submit_iteration_plan(
                      else schedule.synchronize_full_replay)
             )
             if synchronous or piecewise_sync or host_read or pre_replay_sync:
-                dispatch_intervals.append(DispatchInterval("sync", data_ready, Slot.of(after)))
+                dispatch_intervals[die].append(DispatchInterval("sync", data_ready, Slot.of(after)))
                 after = (*after, data_ready)
             if framework:
                 dispatched = views[die].submit(f"{name}:framework_dispatch", {"framework_dispatch": framework}, after=after, owner=name)
@@ -3140,9 +3186,9 @@ def submit_iteration_plan(
             else:
                 dispatched = submitted = clock.submit(f"{name}:host_ready", after=after)
             if framework:
-                dispatch_intervals.append(DispatchInterval("host", dispatched))
+                dispatch_intervals[die].append(DispatchInterval("host", dispatched))
             if host:
-                dispatch_intervals.append(DispatchInterval("host", submitted))
+                dispatch_intervals[die].append(DispatchInterval("host", submitted))
             if framework or host or host_read:
                 host_tails[die] = submitted
             # A piecewise segment waits for its entry dependencies before
@@ -3168,7 +3214,7 @@ def submit_iteration_plan(
                 declared_pacing=declared_pacing,
             )
             if declared_pacing or interval or first:
-                dispatch_intervals.append(DispatchInterval("stars", issued))
+                dispatch_intervals[die].append(DispatchInterval("stars", issued))
             dispatch[key] = dispatched, submitted, descriptor_start, issued
             if group is not None:
                 graph_launches[group] = issued
@@ -3178,7 +3224,7 @@ def submit_iteration_plan(
                     for layer, members in updates_by_graph.get(group, {}).items():
                         submitted = views[die].submit(f"{name}:task_update:{layer}", {"host_dispatch": update_ms},
                                                       after=(submitted,))
-                        dispatch_intervals.append(DispatchInterval("host", submitted))
+                        dispatch_intervals[die].append(DispatchInterval("host", submitted))
                         task_updates.update(dict.fromkeys(members, submitted))
                         host_tails[die] = submitted
         after = (data_ready, issued)
@@ -3187,7 +3233,7 @@ def submit_iteration_plan(
         ready = clock.submit(f"{name}:ready", after=after)
         if group is not None and replay_issue_ms:
             ready = StarsDescriptorQueue.submit_replay_task(clock, die, name, ready, replay_issue_ms)
-            dispatch_intervals.append(DispatchInterval("stars", ready))
+            dispatch_intervals[die].append(DispatchInterval("stars", ready))
         _, launch_ms, _ = _l1_backend_overheads(op, hw.dispatch_envelope)
         if launch_ms:
             ready = clock.submit(f"{name}:backend_launch", after=(ready,), latency=launch_ms, execution_origin=StageRole.LAUNCH, owner=name)
@@ -3220,7 +3266,7 @@ def submit_iteration_plan(
         if dcci_ms:
             done = clock.submit(f"{names[key]}:backend_completion_sync", after=(done,), latency=dcci_ms,
                                 execution_origin=StageRole.SYNC)
-            dispatch_intervals.append(DispatchInterval("sync", done))
+            dispatch_intervals[ranks[key]].append(DispatchInterval("sync", done))
         events[key] = ready, done, source
         dram_by_occurrence[key] = service
         status = native_status[key]
@@ -3376,10 +3422,12 @@ def submit_iteration_plan(
             result_ready.append(submit_dma(
                 die, f"{names[key]}:d2h:computed_tokens", "d2h", size, (completion[key],),
             ))
+    copies = Counter(replay_dies.values())
+    replays = sum(copies[group[2]] for group in graph_launches) if replay_dies else len(graph_launches)
     return _SubmittedIteration(clock, completion, by_key, lowered, dependencies, events, dispatch, dispatch_waits,
                                stream_events, producers, cuts,
                                _capture_summary(kernels, declarations, lowered, Slot.of(envelope) if envelope is not None else Slot(),
-                                                graph_replays=len(graph_launches) * max(1, len(replay_dies)),
+                                                graph_replays=replays,
                                                 updates=sum(map(len, updates_by_graph.values()))), replay_dies,
                                tuple(result_ready), traffic, native_status, dram_by_occurrence,
                                start_ns, forward_ends, dispatch_intervals, conservation,
@@ -3395,7 +3443,8 @@ def _sync_edges(submitted: _SubmittedIteration, segments: Mapping[OccurrenceKey,
         for wait in leaf.source.stream_overlap.wait_events:
             if (producer := submitted.producers.get(wait.event_id)) is None:
                 continue
-            ready, _, _ = submitted.events[key]
+            template = (submitted.replay_replicas[submitted.replay_dies[dst.occurrence_key[2]]], key[1]) if submitted.replay_dies else key
+            ready, _, _ = submitted.events[template]
             src_key, signal = producer
             src = submitted.occurrences[src_key]
             signal_ms = event_time(submitted.stream_events[wait.event_id])
@@ -3653,21 +3702,25 @@ def build_typed_replay(
             ) for key, op in submitted.occurrences.items()),
         )
         step_observer.value(engine, primitive_table.value)
-    obs_wall = settle_obs_wall(
+    bounds = (
         submitted.start_ns,
         min(_ns(event_time(ready)) for ready, _, _ in submitted.events.values()),
         max(_ns(event_time(done)) for done in submitted.forward_ends.values()),
-        step_span_ns, submitted.dispatch_intervals,
+        step_span_ns,
     )
-    if submitted.replay_dies:
-        die_mult = len(submitted.replay_dies)
-        obs_wall = replace(
-            obs_wall,
-            host_dispatch_work_ns=obs_wall.host_dispatch_work_ns * die_mult,
-            stars_issue_service_ns=obs_wall.stars_issue_service_ns * die_mult,
-            stream_sync_service_ns=obs_wall.stream_sync_service_ns * die_mult,
-            d2h_barrier_service_ns=obs_wall.d2h_barrier_service_ns * die_mult,
-        )
+    # Exposure is the union over actual time. Service adds per replica,
+    # merging multiple waits on the same signal exactly once on each die.
+    obs_wall = settle_obs_wall(*bounds, chain.from_iterable(submitted.dispatch_intervals.values()))
+    for template, copies in Counter(submitted.replay_dies.values()).items():
+        if copies > 1:
+            local = settle_obs_wall(*bounds, submitted.dispatch_intervals[template])
+            obs_wall = replace(
+                obs_wall,
+                host_dispatch_work_ns=obs_wall.host_dispatch_work_ns + local.host_dispatch_work_ns * (copies - 1),
+                stars_issue_service_ns=obs_wall.stars_issue_service_ns + local.stars_issue_service_ns * (copies - 1),
+                stream_sync_service_ns=obs_wall.stream_sync_service_ns + local.stream_sync_service_ns * (copies - 1),
+                d2h_barrier_service_ns=obs_wall.d2h_barrier_service_ns + local.d2h_barrier_service_ns * (copies - 1),
+            )
     serviced: Mapping[str, float] = engine.serviced
     floors = dict(zip(submitted.occurrences, (receipt.l_star_us for receipt in receipts), strict=True))
     exposure, buckets = _exposed_buckets(
@@ -3971,7 +4024,7 @@ def _lower_superkernel(
     floor_ms = superkernel_dcci_floor(hw, abi.aclnn_symbol, abi.core_type, dcci_enabled=abi.dcci_enabled)
     if abi.dcci_enabled and (
         len(region.phases) < 2 or not region.dcci_writeback_bytes.present
-        or region.phases[-1] != _superkernel_dcci_phase(
+        or region.phases[-1] != superkernel_dcci_phase(
             op, region.phases[-2], region.dcci_writeback_bytes.value, floor_ms,
         )
     ):
@@ -4075,10 +4128,12 @@ def lower_physical_kernel(
     if op.spec.kind == "cache_commit":
         # The scatter's destination operands name resident allocations.
         # Only the payload and slots are fetched by the cache physics leaf.
-        rank_prefix = f"r{op.occurrence_key[2]}:"
+        rank = op.occurrence_key[2]
         destinations = frozenset(
             port.port_name for port in op.input_ports
-            if port.port_name in {"key_cache", "value_cache"} and port.producer_op_id.startswith(rank_prefix)
+            if port.port_name in {"key_cache", "value_cache"}
+            and port.producer_kind == "persistent_buffer"
+            and port.producer_rank in {-1, rank}
         )
         if destinations:
             reads = tuple((layout, port) for layout, port in zip(op.inputs, op.input_ports, strict=True)

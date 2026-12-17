@@ -136,7 +136,7 @@ def _rules_for(source: str, rel: str = "mindie_agent/sim/sample.py") -> set[str]
         ),
         (
             "SFG-007",
-            "mindie_agent/workflows/model_advisor.py",
+            "mindie_agent/workflows/calibrate_stack.py",
             "def rank():\n    try:\n        return run_sim()\n    except Exception:\n        res = analytical()\n        return res\n",
         ),
         (

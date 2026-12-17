@@ -119,7 +119,7 @@ def test_case_accepts_three_required_keys_and_propagates_draft_prepare():
     probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = services.compose_case(
         "deepseek-v3.2", "a3", tp=8, ep=8, prompt_tokens=64, output_tokens=4,
-        layers=4, mtp_proposal_tokens=1, admission_mode=probe,
+        layers=4, spec_method="mtp", mtp_proposal_tokens=1, admission_mode=probe,
     )
     with use_sim_export_services(services):
         structure = _export_structure(case, geometry)
@@ -612,7 +612,8 @@ def test_post_send_connection_refused_is_unknown():
     with socket.socket() as unopened:
         unopened.bind(("127.0.0.1", 0))
         refused_endpoint = f"http://127.0.0.1:{unopened.getsockname()[1]}"
-        refused = post_profile_action(refused_endpoint, "start_profile", execution_id="exec", timeout=1)
+    # Darwin can drop SYNs to bound, non-listening sockets. A closed port produces a real refusal.
+    refused = post_profile_action(refused_endpoint, "start_profile", execution_id="exec", timeout=1)
     assert refused["sent"] is False
     assert refused["status"] == "failed"
     assert refused["error"]["code"] == "connect_failed"

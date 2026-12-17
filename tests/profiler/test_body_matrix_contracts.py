@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.contracts.matrix import (
     matrix_contract_diagnostic,
     matrix_contract_scope,

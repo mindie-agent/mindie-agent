@@ -44,35 +44,43 @@ from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Generic, Literal, NotRequired, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
+from mindie_agent.sim.ir.bindings import domain_id_text
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, LookupResult, Slot
 from mindie_agent.sim.prediction.runtime.contracts import JsonField
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
-from mindie_agent.sim.schema.model_types import LayerPlan, ModelLoweringHints, QuantSpec
+from mindie_agent.sim.schema.json_codec import FrozenJsonValue, freeze_json_pairs
+from mindie_agent.sim.schema.model_types import (
+    LayerPlan,
+    ModelLoweringHints,
+    OverrideFields,
+    QuantSpec,
+)
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import LayerCohortPlan, LayerCohortSpec
 from mindie_agent.sim.schema.workload import RequestView
 
 from ..fusion_regions import lookup_or
-from .streams import _node_physical_key_logical, _node_primary_dtype, _node_wire_bytes
+from ..network.cost import _node_wire_bytes
+from .streams import _node_physical_key_logical, _node_primary_dtype
 
 if TYPE_CHECKING:
     from ..evaluation import EvaluationContext, ExecutionProgramSelection
     from ..graph_analysis import (
-        _ExecutionSummary,
+        _GraphEvaluation,
         _GraphResult,
-        _LayerDelta,
-        _ResourceRow,
-        _StepWindow,
-        _TimelineRow,
-        _WireValue,
+        _LayerSample,
+        _ReplayExecution,
+        _RequestWindow,
+        _ResourceCost,
+        _TimelineEvent,
     )
+    from ..network.step_metrics import StepSummary, StepTotals
     from ..program.binding import Recipe
     from ..runtime.contracts import Event
     from ..runtime.engine import Engine
@@ -104,8 +112,9 @@ NS_PER_MS = 1_000_000.0
 COHORT_MIN_BODY_LAYERS = 6
 COHORT_CROSS_LAYER_OVERLAP_EPS_MS = 1e-9
 _CROSS_DP_GROUP_AXES = frozenset({"ep", "local_tp", "cp", "dcp_dp", "dcp_a2a"})
-_NON_BODY_OP_PREFIXES = ("draft", "final.", "lm_head", "vocab", "embed", "sample", "spec_")
-_NON_BODY_FAMILIES = frozenset({"speculative_acceptance", "embedding", "lm_head", "vocab_logits"})
+_NON_BODY_FAMILIES = frozenset({
+    "speculative_acceptance", "embedding", "lm_head", "vocab_logits", "recover_ssm", "sampling",
+})
 _NON_BODY_BLOCKS = frozenset({"head", "embedding"})
 _RECOVER_SSM_CONTRACTS = frozenset({"commit_plan", "commit_intent", "state_publish"})
 _ZERO_WORK_SEMANTIC_KINDS = frozenset({
@@ -115,7 +124,6 @@ _ZERO_WORK_SEMANTIC_KINDS = frozenset({
 })
 _MAIN_COMPUTE_STREAMS = frozenset({"", "main", "compute"})
 _QUANT_LAYER_TOKEN_RE = re.compile(r"((?:layers|layer|blocks|h)[._])(\d+)([._]|$)")
-_SEQ_DRAFT_LAYER_RE = re.compile(r"^(draft(?:\d+|_prefill)\.s\d+)\.l(\d+)\.")
 ABSENT = ("absent",)
 LAYER_DELTA = "layer_delta"
 NATIVE_LAYER_DELTA = "native_layer_delta"
@@ -190,6 +198,11 @@ def _node_has_work_logical(node: LogicalOpNode) -> bool:
 
 def _pair_name(pair: tuple[str, _T]) -> str:
     return pair[0]
+
+
+def _ordered_items(values: Mapping[str, _T] | Sequence[tuple[str, _T]]) -> list[tuple[str, _T]]:
+    items = values if isinstance(values, Sequence) else values.items()
+    return sorted(items, key=_pair_name)
 
 
 def _relative(value: int, index: int) -> tuple[str] | tuple[str, int]:
@@ -304,7 +317,7 @@ def _run_cut(
     return _plan_template(plan_previous.value) != _plan_template(plan_current.value)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LayerRun:
     """One contiguous run of identical layer templates."""
 
@@ -393,15 +406,17 @@ class ExecutionStateSnapshot:
         stream_tails_ms: None | Mapping[str, float] = None,
         bank_state: Mapping[str, JsonValue] | Sequence[tuple[str, JsonValue]] = (),
         owner_queues: Mapping[str, int] | Sequence[tuple[str, int]] = (),
-        queue_credits: Mapping[str, int] | Sequence[tuple[str, int]] = (),
+        queue_credits: Mapping[str, int] | Sequence[tuple[str, int]] | None = None,
         stars_queues: None | Mapping[Hashable, Sequence[tuple[int, StarsDescriptorQueue]]] = None,
     ) -> ExecutionStateSnapshot:
         now_ns = round(engine.now * NS_PER_MS)
-        bank_items = sorted(bank_state.items() if isinstance(bank_state, Mapping) else bank_state, key=_pair_name)
-        oq_items = sorted(owner_queues.items() if isinstance(owner_queues, Mapping) else owner_queues)
-        # HostCursor does not declare credits. Callers can supply actual FIFO credits.
-        qc_source = queue_credits or tuple((key, 0) for key in engine.host_fifos)
-        qc_items = sorted(qc_source.items() if isinstance(qc_source, Mapping) else qc_source)
+        bank_items = _ordered_items(bank_state)
+        oq_items = _ordered_items(owner_queues)
+        # HostCursor does not declare credits. Preserve a caller's explicit empty snapshot.
+        qc_items = (
+            [(key, 0) for key in sorted(engine.host_fifos)]
+            if queue_credits is None else _ordered_items(queue_credits)
+        )
         stars_items: list[tuple[str, int | _StarsQueueState]] = []
         if stars_queues:
             seen_q: set[int] = set()
@@ -434,7 +449,7 @@ class ExecutionStateSnapshot:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TransitionEquivalenceProof:
     """Mechanical proof that repeating a layer transition preserves full Engine state."""
 
@@ -487,7 +502,7 @@ class CompiledCohortProgramCache(Generic[_T]):
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LayerRunProgram:
     """Sequential execution of one run's caller-prepared occurrence programs.
 
@@ -518,7 +533,7 @@ class LayerRunProgram:
         return event
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CohortOccurrenceBinding:
     """One native layer or tail occurrence bound in original execution order."""
 
@@ -575,43 +590,57 @@ def _stage_counts_for_case(case: Case) -> tuple[int, ...]:
     return tuple(base + (1 if s < rem else 0) for s in range(pp))
 
 
-def _freeze_quant_sig(val: JsonValue | FrozenJsonValue) -> _CohortValue:
-    if isinstance(val, (dict, FrozenJsonMapping)):
-        return tuple(sorted((str(k), _freeze_quant_sig(v)) for k, v in val.items()))
-    if isinstance(val, (list, tuple)):
-        return tuple(_freeze_quant_sig(v) for v in val)
-    return repr(val)
+def _override_entries(value: FrozenJsonValue) -> OverrideFields:
+    """Read the sorted pairs produced by schema.model_types.layer_overrides_from_mapping."""
+    if isinstance(value, tuple):
+        pairs: list[tuple[str, FrozenJsonValue]] = []
+        for item in value:
+            if not isinstance(item, tuple) or len(item) != 2 or not isinstance(item[0], str):
+                raise ModelingError("layer_quant_override_pairs_invalid")
+            pairs.append((item[0], item[1]))
+        return tuple(pairs)
+    if isinstance(value, (JsonNull, bool, int, float, str)):
+        raise ModelingError("layer_quant_override_table_required")
+    return tuple(sorted(value.items()))
 
 
-def _lookup_layer_override_sig(
-    overrides: JsonValue | FrozenJsonValue, layer_idx: int, native_layer_id: int,
-) -> Slot[_CohortValue]:
-    if not isinstance(overrides, (dict, FrozenJsonMapping)):
+def _freeze_quant_sig(value: FrozenJsonValue) -> _CohortValue:
+    if isinstance(value, (JsonNull, bool, int, float, str)):
+        # Keep scalar kinds distinct, including 0, False and 0.0.
+        return repr(value)
+    if isinstance(value, tuple) and not all(
+        isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in value
+    ):
+        return tuple(map(_freeze_quant_sig, value))
+    return tuple((key, _freeze_quant_sig(item)) for key, item in _override_entries(value))
+
+
+@dataclass(frozen=True, slots=True)
+class _QuantOverrides:
+    logical: Mapping[str, _CohortValue]
+    native: Mapping[str, _CohortValue]
+
+    @classmethod
+    def index(cls, quant: Slot[QuantSpec]) -> _QuantOverrides:
+        flat: dict[str, _CohortValue] = {}
+        logical: Slot[dict[str, _CohortValue]] = EMPTY_SLOT
+        native: dict[str, _CohortValue] = {}
+        if quant.present:
+            for key, value in quant.value.layer_quant_overrides:
+                if key == "layers":
+                    logical = Slot.of({k: _freeze_quant_sig(v) for k, v in _override_entries(value)})
+                elif key == "native_layers":
+                    native = {k: _freeze_quant_sig(v) for k, v in _override_entries(value)}
+                else:
+                    flat[key] = _freeze_quant_sig(value)
+        return cls(logical.value_or(flat), native)
+
+    def lookup(self, layer: int, native_layer: int) -> Slot[_CohortValue]:
+        if str(layer) in self.logical:
+            return Slot.of(self.logical[str(layer)])
+        if native_layer >= 0 and str(native_layer) in self.native:
+            return Slot.of(self.native[str(native_layer)])
         return EMPTY_SLOT
-    layers = overrides.get("layers")
-    layers_map = layers if isinstance(layers, (dict, FrozenJsonMapping)) else overrides
-    layer_value = _layer_override(layers_map, layer_idx)
-    if layer_value.present:
-        return layer_value
-    native_map = overrides.get("native_layers")
-    if isinstance(native_map, (dict, FrozenJsonMapping)) and native_layer_id >= 0:
-        return _layer_override(native_map, native_layer_id)
-    return EMPTY_SLOT
-
-
-def _layer_override(
-    overrides: Mapping[str, JsonValue | FrozenJsonValue], index: int,
-) -> Slot[_CohortValue]:
-    key = str(index)
-    value = overrides.get(key)
-    if value is not None:
-        return Slot.of(_freeze_quant_sig(value))
-    # Existing model metadata may use integer keys. Prefer the canonical
-    # string key if both spellings occur.
-    for candidate, value in overrides.items():
-        if str(candidate) == key and value is not None:
-            return Slot.of(_freeze_quant_sig(value))
-    return EMPTY_SLOT
 
 
 def _layer_quant_signature(
@@ -620,6 +649,7 @@ def _layer_quant_signature(
     *,
     native_layer_id: int,
     lowering_hints: ModelLoweringHints,
+    quant_overrides: _QuantOverrides,
 ) -> _CohortSignature:
     """Per-layer quant exclusion/override signature normalized to the layer token."""
     target = str(layer_idx)
@@ -638,11 +668,11 @@ def _layer_quant_signature(
                 norm = _QUANT_LAYER_TOKEN_RE.sub(r"\1*\3", token)
                 overrides.append((norm, (("value", repr(val)),)))
         if spec.layer_quant_overrides:
-            entry = _lookup_layer_override_sig(spec.layer_quant_overrides_dict(), layer_idx, native_layer_id)
+            entry = quant_overrides.lookup(layer_idx, native_layer_id)
             lqo_entries.extend(entry.entries)
     model_override = lowering_hints.lookup_layer_quant_override(layer_idx, native_layer_id=native_layer_id)
     if model_override.present:
-        model_sig = _freeze_quant_sig(model_override.value.to_override_dict())
+        model_sig = _freeze_quant_sig(freeze_json_pairs(model_override.value.to_override_dict()))
         if model_sig not in lqo_entries:
             lqo_entries.append(model_sig)
     if not exclusions and not overrides and not lqo_entries:
@@ -662,6 +692,7 @@ def _cohort_layer_signature(
     cand_producers: frozenset[int],
     quant: Slot[QuantSpec],
     lowering_hints: ModelLoweringHints,
+    quant_overrides: _QuantOverrides,
 ) -> _CohortSignature:
     idx, native_id = plan.index, plan.native_layer_id
     cand_src, idx_src = plan.candidate_source_layer_id, plan.index_source_layer_id
@@ -726,7 +757,9 @@ def _cohort_layer_signature(
     return (
         stage, field_sig, (kv_own >= 0, kv_own == idx), (idx_own >= 0, idx_own == idx),
         (topk_own >= 0, topk_own == idx), idx in cand_producers, cand_src >= 0, (idx_src >= 0, idx_src == idx),
-        _layer_quant_signature(quant, idx, native_layer_id=native_id, lowering_hints=lowering_hints),
+        _layer_quant_signature(
+            quant, idx, native_layer_id=native_id, lowering_hints=lowering_hints, quant_overrides=quant_overrides,
+        ),
     )
 
 
@@ -737,12 +770,14 @@ def discover_layer_cohorts(case: Case) -> LayerCohortPlan:
     stage_counts = _stage_counts_for_case(case)
     layer_stage = [s for s, cnt in enumerate(stage_counts) for _ in range(cnt)]
     cand_producers = frozenset(lp.candidate_source_layer_id for lp in plans if lp.candidate_source_layer_id >= 0)
+    quant_overrides = _QuantOverrides.index(model.quant)
     groups: OrderedDict[_CohortSignature, list[tuple[int, LayerPlan]]] = OrderedDict()
     for lp in plans:
         idx = int(lp.index)
         st = layer_stage[idx] if idx < len(layer_stage) else 0
         sig = _cohort_layer_signature(
             lp, st, cand_producers=cand_producers, quant=model.quant, lowering_hints=model.lowering_hints,
+            quant_overrides=quant_overrides,
         )
         groups.setdefault(sig, []).append((st, lp))
     cohorts: list[LayerCohortSpec] = []
@@ -788,12 +823,19 @@ def is_target_body_node_logical(node: LogicalOpNode) -> bool:
         return False
     if node.capture.present and node.capture.value.producer_scope == "draft":
         return False
-    if node.execution.recurrent.state_contract.text_or("") in _RECOVER_SSM_CONTRACTS:
+    rewrite = node.execution.rewrite
+    if rewrite.present and rewrite.value.model_scope.text_or("") == "draft":
+        return False
+    if (node.execution.recurrent.recover_ssm.value_or(False)
+            or node.execution.recurrent.state_contract.text_or("") in _RECOVER_SSM_CONTRACTS):
         return False
     if node.execution.lowering.structure_block.text_or("") in _NON_BODY_BLOCKS:
         return False
-    oid = node.op_id
-    return not (oid.startswith(_NON_BODY_OP_PREFIXES) or "recover_ssm" in oid)
+    return not (
+        node.execution.token_work.vocab_size.present or node.logical_attrs.vocab_size.present
+        or domain_id_text(node.logical_attrs.linear_role) == "lm_head"
+        or domain_id_text(node.execution.lowering.linear_role) == "lm_head"
+    )
 
 
 def is_diff_node_safe_to_price_isolated_logical(node: LogicalOpNode) -> bool:
@@ -812,14 +854,11 @@ def body_layer_key_logical(node: LogicalOpNode) -> None | _LayerKey:
     if node.layer_idx < 0 or node.semantic_kind in _NON_BODY_FAMILIES:
         return None
     if (node.execution.recurrent.state_contract.text_or("") in _RECOVER_SSM_CONTRACTS
-            or node.speculative_role == Slot.of("cache_commit")
-            or "recover_ssm" in node.op_id):
+            or node.execution.recurrent.recover_ssm.value_or(False)
+            or node.speculative_role in (Slot.of("cache_commit"), Slot.of("rejection_sample"))):
         return None
-    match = _SEQ_DRAFT_LAYER_RE.match(node.op_id)
-    if match is not None:
-        return ("draft:" + match.expand(r"\1"), int(match.expand(r"\2")))
     if (node.capture.present and node.capture.value.producer_scope == "draft"
-            and node.capture.value.draft_step.present and not node.op_id.startswith("draft")):
+            and node.capture.value.draft_step.present):
         cap = node.capture.value
         return (f"draft:m{cap.spec_module_idx.value_or(0)}.s{cap.draft_step.value}.st{node.stage}", node.layer_idx)
     return None
@@ -1095,7 +1134,7 @@ def _reduce_replica_graphs(
 
 
 def _has_cross_layer_overlap(
-    tl_by_layer: Mapping[tuple[str, int], Sequence[_TimelineRow]],
+    tl_by_layer: Mapping[tuple[str, int], Sequence[_TimelineEvent]],
     kept_layers_ordered: Sequence[tuple[str, int]],
 ) -> bool:
     prev_end_by_scope_stage: dict[tuple[str, int], float] = {}
@@ -1103,9 +1142,9 @@ def _has_cross_layer_overlap(
         rows = tl_by_layer.get(l_key, ())
         if not rows:
             continue
-        stage = int(rows[0].get("stage", 0) or 0)
-        l_start = min(float(r["ready_ms"]) for r in rows)
-        l_end = max(float(r["complete_ms"]) for r in rows)
+        stage = rows[0].op.stage
+        l_start = min(float(r.ready_ms) for r in rows)
+        l_end = max(float(r.complete_ms) for r in rows)
         ss = (l_key[0], stage)
         prev_end = prev_end_by_scope_stage.get(ss)
         if prev_end is not None and l_start + COHORT_CROSS_LAYER_OVERLAP_EPS_MS < prev_end:
@@ -1114,47 +1153,18 @@ def _has_cross_layer_overlap(
     return False
 
 
-class _DiffOpReport(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _DiffOpReport:
     duration_ms: float
     l2_touched: bool
     work: dict[str, float]
     recipes: dict[str, int]
     completed_tasks: int
     iso_rep_count: int
-    serviced: NotRequired[dict[str, float]]
-    busy_ms: NotRequired[dict[str, float]]
-    exposed_breakdown_ms: NotRequired[dict[str, float]]
-    exposed_available: NotRequired[bool]
-
-
-def _report_float(value: _WireValue) -> float:
-    if isinstance(value, (int, float, str)):
-        return float(value)
-    raise ModelingError("layer_cohort_report_number_invalid")
-
-
-def _report_int(value: _WireValue) -> int:
-    if isinstance(value, (int, float, str)):
-        return int(value)
-    raise ModelingError("layer_cohort_report_integer_invalid")
-
-
-def _execution_count(ex: _ExecutionSummary, name: str) -> int:
-    value = ex.get(name, 0)
-    if isinstance(value, (int, float, str)):
-        return int(value)
-    raise ModelingError(f"layer_cohort_execution_count_invalid:{name}")
-
-
-def _execution_numbers(
-    ex: _ExecutionSummary, name: str, convert: Callable[[_WireValue], _T],
-) -> dict[str, _T]:
-    value = ex.get(name)
-    if value is None:
-        return {}
-    if isinstance(value, Mapping):
-        return {key: convert(item) for key, item in value.items()}
-    raise ModelingError(f"layer_cohort_execution_counters_invalid:{name}")
+    serviced: dict[str, float]
+    busy_ms: dict[str, float]
+    exposed_breakdown_ms: dict[str, float]
+    exposed_available: bool
 
 
 def _price_depth_varying_entries(
@@ -1166,8 +1176,8 @@ def _price_depth_varying_entries(
     recipes: None | _ProgramSelection,
     full: bool,
 ) -> dict[_StagedPhysicalKey, _DiffOpReport]:
-    """Price each unique depth-varying articulation node via ``graph_costs`` across active replicas."""
-    from mindie_agent.sim.prediction.graph_analysis import graph_costs
+    """Measure each distinct articulation node on the active replicas."""
+    from ..graph_analysis import _evaluate_graph
 
     if not diff_nodes_by_key:
         return {}
@@ -1177,32 +1187,23 @@ def _price_depth_varying_entries(
     for pkey, node in diff_nodes_by_key.items():
         solo = replace(node, data_deps=(), control_deps=())
         solo_graphs = {r: (solo,) for r in reps}
-        rep = graph_costs(
+        rep = _evaluate_graph(
             eff_case, solo_graphs, recipes=recipes, evaluation=evaluation,
             isolated=False, fast_span_only=not full,
             timeline_replicas=((r0,) if full else None),
             layer_span_body_ids={solo.op_id: ("diff", 0)},
         )
-        ex = rep.get("execution") or {}
-        recipes_map = _execution_numbers(ex, "recipes", _report_int)
-        fp_a, fp_b = rep.get("l2_residency_fingerprints") or ("", "")
-        entry: _DiffOpReport = {
-            "duration_ms": float(rep["duration_ms"]),
-            "l2_touched": bool(fp_a and fp_b and fp_a != fp_b),
-            "work": {k: v for k, v in _execution_numbers(ex, "work", _report_float).items() if v},
-            "recipes": recipes_map,
-            "completed_tasks": _execution_count(ex, "completed_tasks"),
-            "iso_rep_count": max(1, sum(recipes_map.values())),
-        }
-        if full:
-            basis = rep.get("exposed_breakdown_basis") or {}
-            entry["serviced"] = {k: v for k, v in _execution_numbers(ex, "serviced", _report_float).items() if v}
-            entry["busy_ms"] = {k: v for k, v in _execution_numbers(ex, "resource_busy_ms", _report_float).items() if v}
-            entry["exposed_breakdown_ms"] = {
-                str(k): float(v) for k, v in (rep.get("exposed_breakdown_ms") or {}).items()
-            }
-            entry["exposed_available"] = bool(basis.get("available"))
-        reports[pkey] = entry
+        ex = rep.execution
+        fp_a, fp_b = rep.probes.value.fingerprints
+        reports[pkey] = _DiffOpReport(
+            duration_ms=rep.duration_ms, l2_touched=bool(fp_a and fp_b and fp_a != fp_b),
+            work={k: v for k, v in ex.work.items() if v}, recipes=ex.recipes,
+            completed_tasks=ex.completed_tasks, iso_rep_count=max(1, sum(ex.recipes.values())),
+            serviced={k: v for k, v in ex.serviced.items() if v} if full else {},
+            busy_ms={k: v for k, v in ex.busy_ms.items() if v} if full else {},
+            exposed_breakdown_ms=rep.exposure.value.milliseconds.value if rep.exposed_available else {},
+            exposed_available=rep.exposed_available,
+        )
     return reports
 
 
@@ -1225,27 +1226,16 @@ def _build_cohort_probe_sinks(
 
 
 def _tracked_op_matches_duration(
-    rep_tracked: Mapping[tuple[int, str], float] | None,
-    tracked_elapsed: Mapping[str, float],
-    rep_ids: Sequence[int],
-    primary_rep: int,
-    oid: str,
-    expected_ms: float,
-    eps: float,
+    observed: Mapping[tuple[int, str], float], rep_ids: Sequence[int], oid: str, expected_ms: float, eps: float,
 ) -> bool:
-    for r_i in rep_ids:
-        obs_ms = (
-            rep_tracked.get((r_i, oid)) if rep_tracked is not None
-            else (tracked_elapsed.get(oid) if r_i == primary_rep else None)
-        )
-        if obs_ms is None or abs(float(obs_ms) - expected_ms) > eps:
-            return False
-    return True
+    return bool(rep_ids) and all(
+        (replica, oid) in observed and abs(observed[replica, oid] - expected_ms) <= eps for replica in rep_ids
+    )
 
 
 def _verify_full_cohort_diff_ops(
-    red_report: _GraphResult,
-    tl_by_layer: Mapping[tuple[str, int], Sequence[_TimelineRow]],
+    red_report: _GraphEvaluation,
+    tl_by_layer: Mapping[tuple[str, int], Sequence[_TimelineEvent]],
     by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
     skip_map: Mapping[tuple[str, int], tuple[str, int]],
     layer_diffs: Mapping[tuple[str, int], Mapping[int, _DiffPair]],
@@ -1253,63 +1243,58 @@ def _verify_full_cohort_diff_ops(
 ) -> bool:
     """Verify every depth-varying op matches isolated timing on all replicas and has zero overlap."""
     eps = COHORT_CROSS_LAYER_OVERLAP_EPS_MS
-    rep_tracked = red_report.get("replica_tracked_op_elapsed_ms")
-    tracked_elapsed = red_report.get("tracked_op_elapsed_ms") or {}
-    rep_ids = sorted((red_report.get("replica_layer_bounds") or {0: {}}).keys())
-    primary_rep = rep_ids[0] if rep_ids else 0
-    need_exposed = bool((red_report.get("exposed_breakdown_basis") or {}).get("available"))
+    probe = red_report.probes.value
+    rep_ids = sorted(probe.layer_bounds)
+    need_exposed = red_report.exposed_available
     checked_rep_pos: set[tuple[tuple[str, int], int]] = set()
     for l_key, diffs in layer_diffs.items():
         rep_key = skip_map[l_key]
         rep_nodes, rep_rows = by_layer[rep_key], tl_by_layer.get(rep_key, ())
-        rows_by_id = {str(r["op_id"]): r for r in rep_rows}
+        rows_by_id = {str(r.op_id): r for r in rep_rows}
         for pos, (pid_r, pid_l) in diffs.items():
             info_r, info_l = pid_reports.get(pid_r), pid_reports.get(pid_l)
-            if info_r is None or info_l is None or info_r.get("l2_touched") or info_l.get("l2_touched"):
+            if info_r is None or info_l is None or info_r.l2_touched or info_l.l2_touched:
                 return False
-            if need_exposed and (not info_r.get("exposed_available") or not info_l.get("exposed_available")):
+            if need_exposed and (not info_r.exposed_available or not info_l.exposed_available):
                 return False
             if (rep_key, pos) in checked_rep_pos:
                 continue
             checked_rep_pos.add((rep_key, pos))
-            oid, dur_r = rep_nodes[pos].op_id, float(info_r["duration_ms"])
-            if not _tracked_op_matches_duration(rep_tracked, tracked_elapsed, rep_ids, primary_rep, oid, dur_r, eps):
+            oid, dur_r = rep_nodes[pos].op_id, float(info_r.duration_ms)
+            if not _tracked_op_matches_duration(probe.tracked, rep_ids, oid, dur_r, eps):
                 return False
             if rep_rows:
                 row_r = rows_by_id.get(oid)
-                if row_r is None or abs(float(row_r["elapsed_ms"]) - dur_r) > eps:
+                if row_r is None or abs(float(row_r.elapsed_ms) - dur_r) > eps:
                     return False
-                r_lo, r_hi = float(row_r["ready_ms"]), float(row_r["complete_ms"])
-                if any(str(other["op_id"]) != oid and float(other["ready_ms"]) + eps < r_hi and float(other["complete_ms"]) > r_lo + eps for other in rep_rows):
+                r_lo, r_hi = float(row_r.ready_ms), float(row_r.complete_ms)
+                if any(str(other.op_id) != oid and float(other.ready_ms) + eps < r_hi and float(other.complete_ms) > r_lo + eps for other in rep_rows):
                     return False
     return True
 
 
 def _emit_skipped_layer_rows(
-    lyr: int,
-    rep_rows: Sequence[_TimelineRow],
+    rep_rows: Sequence[_TimelineEvent],
     rep_nodes: Sequence[LogicalOpNode],
     lyr_nodes: Sequence[LogicalOpNode],
     diffs: Mapping[int, _DiffPair],
     pid_dur_ms: Mapping[_StagedPhysicalKey, float],
     *,
     layer_start_ms: float,
-) -> tuple[list[_TimelineRow], float]:
-    from mindie_agent.sim.prediction.native_binding import project_native_call
-
+) -> tuple[list[_TimelineEvent], float]:
     rep_pos_by_id = {node.op_id: pos for pos, node in enumerate(rep_nodes)}
-    rep_base = min(float(r["ready_ms"]) for r in rep_rows)
-    rep_span = max(float(r["complete_ms"]) for r in rep_rows) - rep_base
-    emitted: list[_TimelineRow] = []
+    rep_base = min(float(r.ready_ms) for r in rep_rows)
+    rep_span = max(float(r.complete_ms) for r in rep_rows) - rep_base
+    emitted: list[_TimelineEvent] = []
     intra_shift = 0.0
     for row in rep_rows:
-        pos = rep_pos_by_id.get(str(row["op_id"]))
+        pos = rep_pos_by_id.get(str(row.op_id))
         if pos is None or pos >= len(lyr_nodes):
             continue
         node_l = lyr_nodes[pos]
-        rep_i = int(row.get("replica", 0) or 0)
-        rel_ready = float(row["ready_ms"]) - rep_base
-        elapsed = float(row["elapsed_ms"])
+        rep_i = row.replica
+        rel_ready = float(row.ready_ms) - rep_base
+        elapsed = float(row.elapsed_ms)
         diff_pair = diffs.get(pos)
         if diff_pair is not None:
             pid_r, pid_l = diff_pair
@@ -1322,22 +1307,11 @@ def _emit_skipped_layer_rows(
         else:
             eff_ready = layer_start_ms + rel_ready + intra_shift
             eff_end = eff_ready + elapsed
-        clone = row.copy()
-        clone.update({
-            "id": f"r{rep_i}:{node_l.op_id}",
-            "op_id": node_l.op_id,
-            "layer": lyr,
-            "predecessors": [f"r{rep_i}:{d}" for d in _node_all_deps(node_l)],
-            "ready_ms": eff_ready,
-            "complete_ms": eff_end,
-            "elapsed_ms": elapsed,
-        })
-        native_call = project_native_call(node_l)
-        if native_call is not None:
-            clone["native_call"] = native_call.to_dict()
-        else:
-            clone.pop("native_call", None)
-        emitted.append(clone)
+        emitted.append(replace(
+            row, id=f"r{rep_i}:{node_l.op_id}", op=node_l,
+            predecessors=tuple(f"r{rep_i}:{d}" for d in _node_all_deps(node_l)),
+            ready_ms=eff_ready, complete_ms=eff_end, elapsed_ms=elapsed,
+        ))
     return emitted, rep_span + intra_shift
 
 
@@ -1345,7 +1319,7 @@ _REPLICA_PRED_RE = re.compile(r"^r(\d+):(.+)$")
 
 
 def _expand_single_replica_timeline(
-    rep_timeline: Sequence[_TimelineRow],
+    rep_timeline: Sequence[_TimelineEvent],
     body_key_by_op: Mapping[str, tuple[str, int]],
     by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
     skip_map: Mapping[tuple[str, int], tuple[str, int]],
@@ -1353,10 +1327,10 @@ def _expand_single_replica_timeline(
     pid_dur_ms: Mapping[_StagedPhysicalKey, float],
     orig_nodes_by_id: Mapping[str, LogicalOpNode],
     peer_reps_out: dict[tuple[int, str], tuple[int, ...]],
-) -> list[_TimelineRow]:
-    tl_by_layer: dict[tuple[str, int], list[_TimelineRow]] = {}
+) -> list[_TimelineEvent]:
+    tl_by_layer: dict[tuple[str, int], list[_TimelineEvent]] = {}
     for row in rep_timeline:
-        bkey = body_key_by_op.get(row["op_id"])
+        bkey = body_key_by_op.get(row.op_id)
         if bkey is not None:
             tl_by_layer.setdefault(bkey, []).append(row)
 
@@ -1364,18 +1338,15 @@ def _expand_single_replica_timeline(
     for l_key in sorted(skip_map):
         skipped_by_scope.setdefault(l_key[0], []).append(l_key)
     cursors: dict[str, int] = {sc: 0 for sc in skipped_by_scope}
-    expanded: list[_TimelineRow] = []
+    expanded: list[_TimelineEvent] = []
     shift_ms = 0.0
     last_end_by_scope: dict[str, float] = {}
     stream_tail: dict[tuple[int, int, str], str] = {}
 
-    def _record_row(row_item: _TimelineRow) -> None:
-        rep_i = int(row_item.get("replica", 0) or 0)
-        st_i = int(row_item.get("stage", 0) or 0)
-        stream_s = str(row_item.get("stream", "") or "main")
-        skey = (rep_i, st_i, stream_s)
-        op_id = row_item["op_id"]
-        old_preds = row_item.get("predecessors") or ()
+    def _record_row(row_item: _TimelineEvent) -> None:
+        rep_i, op_id = row_item.replica, row_item.op_id
+        skey = (rep_i, row_item.op.stage, row_item.op.stream or "main")
+        old_preds = row_item.predecessors
         peer_reps: list[int] = []
         non_rep_preds: list[str] = []
         for pred in old_preds:
@@ -1395,8 +1366,8 @@ def _expand_single_replica_timeline(
             if prev_s is not None:
                 preds.append(prev_s)
             preds.extend(non_rep_preds)
-            row_item["predecessors"] = list({pred: None for pred in preds})
-        stream_tail[skey] = str(row_item["id"])
+            row_item = replace(row_item, predecessors=tuple({pred: None for pred in preds}))
+        stream_tail[skey] = str(row_item.id)
         expanded.append(row_item)
 
     def _flush_scope(scope_name: str, upper_layer: Slot[int]) -> None:
@@ -1413,7 +1384,7 @@ def _expand_single_replica_timeline(
             rep_rows = tl_by_layer.get(rep_key, ())
             if rep_rows:
                 rows_l, span_l = _emit_skipped_layer_rows(
-                    l_key[1], rep_rows, by_layer[rep_key], by_layer[l_key],
+                    rep_rows, by_layer[rep_key], by_layer[l_key],
                     layer_diffs.get(l_key, {}), pid_dur_ms,
                     layer_start_ms=last_end_by_scope.get(scope_name, 0.0),
                 )
@@ -1426,7 +1397,7 @@ def _expand_single_replica_timeline(
 
     active_scope: Slot[str] = EMPTY_SLOT
     for row in rep_timeline:
-        bkey = body_key_by_op.get(row["op_id"])
+        bkey = body_key_by_op.get(row.op_id)
         if bkey is not None:
             if active_scope.present and active_scope.value != bkey[0]:
                 _flush_scope(active_scope.value, EMPTY_SLOT)
@@ -1435,12 +1406,8 @@ def _expand_single_replica_timeline(
         elif active_scope.present:
             _flush_scope(active_scope.value, EMPTY_SLOT)
             active_scope = EMPTY_SLOT
-        shifted = row.copy()
-        r_ms = float(row["ready_ms"]) + shift_ms
-        c_ms = float(row["complete_ms"]) + shift_ms
-        shifted["ready_ms"] = r_ms
-        shifted["complete_ms"] = c_ms
-        _record_row(shifted)
+        c_ms = row.complete_ms + shift_ms
+        _record_row(replace(row, ready_ms=row.ready_ms + shift_ms, complete_ms=c_ms))
         if bkey is not None and c_ms > last_end_by_scope.get(bkey[0], 0.0):
             last_end_by_scope[bkey[0]] = c_ms
     if active_scope.present:
@@ -1449,7 +1416,7 @@ def _expand_single_replica_timeline(
 
 
 def _expand_cohort_timeline(
-    red_timeline: Sequence[_TimelineRow],
+    red_timeline: Sequence[_TimelineEvent],
     body_key_by_op: Mapping[str, tuple[str, int]],
     by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
     skip_map: Mapping[tuple[str, int], tuple[str, int]],
@@ -1459,12 +1426,12 @@ def _expand_cohort_timeline(
     *,
     by_layer_by_rep: Mapping[int, Mapping[_LayerKey, Sequence[LogicalOpNode]]],
     orig_nodes_by_rep: Mapping[int, Mapping[str, LogicalOpNode]],
-) -> list[_TimelineRow]:
-    by_rep: dict[int, list[_TimelineRow]] = {}
+) -> list[_TimelineEvent]:
+    by_rep: dict[int, list[_TimelineEvent]] = {}
     for row in red_timeline:
-        rep_i = int(row.get("replica", 0) or 0)
+        rep_i = row.replica
         by_rep.setdefault(rep_i, []).append(row)
-    expanded: list[_TimelineRow] = []
+    expanded: list[_TimelineEvent] = []
     peer_reps_by_key: dict[tuple[int, str], tuple[int, ...]] = {}
     for rep_i, rep_rows in by_rep.items():
         rep_layers_map = lookup_or(by_layer_by_rep, rep_i, by_layer)
@@ -1476,11 +1443,11 @@ def _expand_cohort_timeline(
         ))
     if peer_reps_by_key:
         local_preds: dict[tuple[int, str], list[str]] = {
-            (int(row["replica"]), str(row["op_id"])): list(row.get("predecessors") or ())
+            (int(row.replica), str(row.op_id)): list(row.predecessors)
             for row in expanded
         }
-        for row in expanded:
-            key = (int(row["replica"]), str(row["op_id"]))
+        for index, row in enumerate(expanded):
+            key = (int(row.replica), str(row.op_id))
             peers = peer_reps_by_key.get(key)
             if not peers:
                 continue
@@ -1493,7 +1460,7 @@ def _expand_cohort_timeline(
                 elif p_rep in orig_nodes_by_rep and key[1] in orig_nodes_by_rep[p_rep]:
                     p_node = orig_nodes_by_rep[p_rep][key[1]]
                     merged.extend(f"r{p_rep}:{d}" for d in _node_all_deps(p_node))
-            row["predecessors"] = list({pred: None for pred in merged})
+            expanded[index] = replace(row, predecessors=tuple({pred: None for pred in merged}))
     return expanded
 
 
@@ -1942,38 +1909,36 @@ def _graph_has_cross_dp_collective(
 
 
 def _verify_cohort_steady_deltas(
-    red_report: _GraphResult,
+    red_report: _GraphEvaluation,
     by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
     skip_map: Mapping[tuple[str, int], tuple[str, int]],
     *,
     require_aligned: bool,
     has_cross_dp_collective: bool = False,
-) -> Slot[Mapping[Hashable, _LayerDelta]]:
+) -> Slot[Mapping[Hashable, _LayerSample]]:
     """Verify per-representative L2/STARS invariance (and alignment when needed)."""
-    rep_targets = sorted(set(skip_map.values()))
-    deltas = red_report.get("cohort_layer_deltas")
-    if deltas:
-        for rk in rep_targets:
-            d_info = deltas.get(rk)
-            if not d_info or not d_info.get("l2_steady") or not d_info.get("stars_steady", True):
-                return EMPTY_SLOT
-            if require_aligned and not d_info.get("aligned"):
-                return EMPTY_SLOT
-            if not d_info.get("aligned") and (
-                has_cross_dp_collective or _layer_has_cross_dp_collective(by_layer.get(rk, ()))
-            ):
-                return EMPTY_SLOT
-        return Slot.of(deltas)
-    fp_before, fp_after = red_report.get("l2_residency_fingerprints") or ("", "")
-    if not fp_before or fp_before != fp_after:
-        return EMPTY_SLOT
-    if require_aligned and red_report.get("resources"):
-        return EMPTY_SLOT
-    return Slot.of({})
+    deltas = red_report.probes.value.deltas
+    for key in set(skip_map.values()):
+        sample = deltas.get(key)
+        if sample is None or not sample.l2_steady or not sample.stars_steady:
+            return EMPTY_SLOT
+        if not sample.aligned and (
+            require_aligned or has_cross_dp_collective or _layer_has_cross_dp_collective(by_layer[key])
+        ):
+            return EMPTY_SLOT
+    return Slot.of(deltas)
+
+
+@dataclass(frozen=True, slots=True)
+class _ExpandedSpan:
+    duration_ms: float
+    end_ms: float
+    ends: Mapping[int, float]
+    skipped: Mapping[int, Mapping[_LayerKey, float]]
 
 
 def _verify_replica_bounds_and_expand(
-    red_report: _GraphResult,
+    red_report: _GraphEvaluation,
     rep_layers: set[tuple[str, int]],
     skip_map: Mapping[tuple[str, int], tuple[str, int]],
     probe_order: Sequence[tuple[tuple[str, int], tuple[str, int]]],
@@ -1981,22 +1946,13 @@ def _verify_replica_bounds_and_expand(
     pid_dur_ms: Mapping[_StagedPhysicalKey, float],
     *,
     has_cross_dp_collective: bool = False,
-) -> Slot[tuple[float, float, dict[int, float], dict[int, dict[_LayerKey, float]]]]:
+) -> Slot[_ExpandedSpan]:
     """Validate non-overlap across scopes/streams per replica and return expanded ends."""
-    rep_bounds_by_rep = red_report.get("replica_layer_bounds")
+    probe = red_report.probes.value
+    rep_bounds_by_rep = probe.layer_bounds
     if not rep_bounds_by_rep:
-        single = red_report.get("layer_bounds")
-        if not single:
-            return EMPTY_SLOT
-        rep_bounds_by_rep = {0: single}
-    non_body_by_rep = red_report.get("replica_non_body_bounds")
-    if non_body_by_rep is None:
-        non_body_by_rep = {0: red_report.get("non_body_bounds") or []}
-    input_ready_ms = float(red_report.get("input_ready_ms", 0.0) or 0.0)
-    default_complete = float(red_report.get("complete_ms", input_ready_ms + float(red_report["duration_ms"])))
-    rep_complete_by_rep = red_report.get("replica_complete_ms") or {
-        r: default_complete for r in rep_bounds_by_rep
-    }
+        return EMPTY_SLOT
+    non_body_by_rep = probe.non_body_bounds
     eps = COHORT_CROSS_LAYER_OVERLAP_EPS_MS
     rep_targets = set(skip_map.values())
     probe_prev = dict(probe_order)
@@ -2027,7 +1983,7 @@ def _verify_replica_bounds_and_expand(
                 rep_intervals_by_scope.setdefault(l_key[0], []).append((float(lo_ms), float(hi_ms)))
         if _overlapping_scopes_from_intervals(scope_intervals, rep_intervals_by_scope, non_body_by_rep.get(rep_i, ())):
             return EMPTY_SLOT
-        base_end = float(rep_complete_by_rep.get(rep_i, default_complete))
+        base_end = LookupResult.find(probe.complete_ms, rep_i).value_or(red_report.complete_ms)
         rep_added = 0.0
         rep_skip_durs: dict[tuple[str, int], float] = {}
         for l_key, rep_key in skip_map.items():
@@ -2050,23 +2006,7 @@ def _verify_replica_bounds_and_expand(
             and max(added_by_rep.values()) - min(added_by_rep.values()) > eps):
         return EMPTY_SLOT
     end_ms = max(expanded_ends.values())
-    return Slot.of((end_ms - input_ready_ms, end_ms, expanded_ends, skipped_dur_by_rep))
-
-
-_INTERNAL_COHORT_FIELDS: tuple[Literal[
-    "layer_bounds", "replica_layer_bounds", "non_body_bounds", "replica_non_body_bounds",
-    "replica_complete_ms", "tracked_op_elapsed_ms", "replica_tracked_op_elapsed_ms",
-    "cohort_layer_deltas", "_dedup_recorded_replicas", "_replica_step_windows",
-], ...] = (
-    "layer_bounds", "replica_layer_bounds", "non_body_bounds", "replica_non_body_bounds",
-    "replica_complete_ms", "tracked_op_elapsed_ms", "replica_tracked_op_elapsed_ms",
-    "cohort_layer_deltas", "_dedup_recorded_replicas", "_replica_step_windows",
-)
-
-
-def _strip_internal_cohort_fields(out: _GraphResult) -> None:
-    for field_name in _INTERNAL_COHORT_FIELDS:
-        out.pop(field_name, None)
+    return Slot.of(_ExpandedSpan(end_ms - red_report.input_ready_ms, end_ms, expanded_ends, skipped_dur_by_rep))
 
 
 def _shifted_replica_windows(
@@ -2075,7 +2015,7 @@ def _shifted_replica_windows(
     skip_map: Mapping[tuple[str, int], tuple[str, int]],
     skipped_dur_by_rep: Mapping[int, Mapping[tuple[str, int], float]],
     added_ms_by_rep: Mapping[int, float],
-    raw_windows: Mapping[int, _StepWindow],
+    raw_windows: Mapping[int, _RequestWindow],
     recorded_reps: Sequence[int],
 ) -> dict[int, tuple[list[float], list[float]]]:
     """Shift reduced commit and delivery timestamps by transitive ancestor skipped layers."""
@@ -2087,8 +2027,7 @@ def _shifted_replica_windows(
         win = raw_windows.get(rep_i)
         if not win:
             continue
-        commits_raw = win.get("commits") or {}
-        deliveries_raw = win.get("deliveries") or {}
+        commits_raw, deliveries_raw = win.commits, win.deliveries
         rep_nodes = graphs.get(rep_i, ())
         nodes_by_id = {node.op_id: node for node in rep_nodes}
         req_commit_nodes: dict[str, list[LogicalOpNode]] = {}
@@ -2122,170 +2061,109 @@ def _shifted_replica_windows(
     return out
 
 
-def _update_step_totals_block(
-    block: Mapping[str, _WireValue], *, added_ops: int, added_ms: float,
-    step_durations: Sequence[float], commit_times: Sequence[float], delivery_times: Sequence[float],
-) -> dict[str, _WireValue]:
-    updated: dict[str, _WireValue] = dict(block)
-    updated["operators"] = _report_int(updated.get("operators", 0)) + int(added_ops)
-    updated["device_duration_sum_ms"] = _report_float(updated["device_duration_sum_ms"]) + float(added_ms)
-    if isinstance((dur := updated.get("duration_ms")), Mapping):
-        new_dur = dict(dur)
-        steps = _report_int(updated.get("steps", 0) or 0)
-        if step_durations and steps == len(step_durations):
-            total_sum = sum(float(v) for v in step_durations)
-            new_dur.update({"sum": total_sum, "mean": total_sum / steps if steps else None,
-                            "min": min(float(v) for v in step_durations), "max": max(float(v) for v in step_durations)})
-        else:
-            new_sum = _report_float(new_dur.get("sum", 0.0) or 0.0) + float(added_ms)
-            new_dur["sum"], new_dur["mean"] = new_sum, (new_sum / steps if steps else None)
-            if steps == 1:
-                for edge in ("min", "max"):
-                    if new_dur.get(edge) is not None:
-                        new_dur[edge] = new_sum
-        updated["duration_ms"] = new_dur
-    if isinstance((win := updated.get("request_event_windows_ms")), Mapping) and (commit_times or delivery_times):
-        new_win = dict(win)
-        if commit_times:
-            new_win["first_commit"], new_win["last_commit"] = min(float(v) for v in commit_times), max(float(v) for v in commit_times)
-        if delivery_times:
-            new_win["first_delivery"], new_win["last_delivery"] = min(float(v) for v in delivery_times), max(float(v) for v in delivery_times)
-        updated["request_event_windows_ms"] = new_win
-    return updated
+@dataclass(frozen=True, slots=True)
+class _StepChange:
+    operators: int
+    added_ms: float
+    duration_ms: float
+    commits: tuple[float, ...]
+    deliveries: tuple[float, ...]
+
+
+def _update_step_totals(block: StepTotals, changes: Sequence[_StepChange]) -> StepTotals:
+    """Recompute the report from recorded replicas, excluding deduplicated peers."""
+    added_ms = sum(change.added_ms for change in changes)
+    durations = tuple(change.duration_ms for change in changes)
+    commits = tuple(t for change in changes for t in change.commits)
+    deliveries = tuple(t for change in changes for t in change.deliveries)
+    complete = bool(durations) and block.steps == len(durations)
+    duration_sum = sum(durations) if complete else block.duration_sum_ms + added_ms
+    minimum, maximum = block.duration_min_ms, block.duration_max_ms
+    if complete:
+        minimum, maximum = min(durations), max(durations)
+    elif block.steps == 1:
+        minimum = maximum = duration_sum
+    return replace(
+        block, operators=block.operators + sum(change.operators for change in changes),
+        device_duration_sum_ms=block.device_duration_sum_ms + added_ms,
+        duration_sum_ms=duration_sum, duration_min_ms=minimum, duration_max_ms=maximum,
+        first_commit_ms=min(commits) if commits else block.first_commit_ms,
+        last_commit_ms=max(commits) if commits else block.last_commit_ms,
+        first_delivery_ms=min(deliveries) if deliveries else block.first_delivery_ms,
+        last_delivery_ms=max(deliveries) if deliveries else block.last_delivery_ms,
+    )
 
 
 def _reconstruct_cohort_step_summary(
-    ex: _ExecutionSummary,
-    red_report: _GraphResult,
-    by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
-    skip_map: Mapping[tuple[str, int], tuple[str, int]],
-    expanded_ends_by_rep: Mapping[int, float],
-    *,
+    graph: _GraphEvaluation, span: _ExpandedSpan, skip_map: Mapping[_LayerKey, _LayerKey], *,
     by_layer_by_rep: Mapping[int, Mapping[_LayerKey, Sequence[LogicalOpNode]]],
-    graphs: Mapping[int, Sequence[LogicalOpNode]],
-    body_key_by_op: Mapping[str, _LayerKey],
-    skipped_dur_by_rep: Mapping[int, Mapping[_LayerKey, float]],
-) -> None:
-    """Reconstruct ``execution.step_summary`` from full-depth skipped SSA nodes and replica durations."""
-    ss = ex.get("step_summary")
-    if not isinstance(ss, Mapping):
-        return
-    all_rep_ids = sorted(int(r) for r in (red_report.get("replicas") or expanded_ends_by_rep.keys() or (0,)))
-    recorded_raw = red_report.get("_dedup_recorded_replicas")
-    rep_ids = sorted(int(r) for r in recorded_raw) if recorded_raw else all_rep_ids
-    input_ready_ms = float(red_report.get("input_ready_ms", 0.0) or 0.0)
-    default_red_end = float(red_report.get("complete_ms", input_ready_ms + red_report["duration_ms"]))
-    red_complete_by_rep = red_report.get("replica_complete_ms") or {}
-    skipped_ops_by_rep: dict[int, int] = {}
-    added_ms_by_rep: dict[int, float] = {}
-    dur_by_rep: dict[int, float] = {}
-    skipped_node_list: list[LogicalOpNode] = []
-    for rep_i in rep_ids:
-        rep_layers_map = by_layer_by_rep.get(rep_i, by_layer)
-        rep_skipped = [node for l_key in skip_map for node in rep_layers_map.get(l_key, ())]
-        skipped_ops_by_rep[rep_i] = len(rep_skipped)
-        skipped_node_list.extend(rep_skipped)
-        red_end = float(red_complete_by_rep.get(rep_i, default_red_end))
-        exp_end = float(expanded_ends_by_rep.get(rep_i, red_end))
-        added_ms_by_rep[rep_i] = exp_end - red_end
-        dur_by_rep[rep_i] = exp_end - input_ready_ms
-
-    shifted_wins = _shifted_replica_windows(
-        graphs, body_key_by_op, skip_map, skipped_dur_by_rep,
-        added_ms_by_rep, red_report.get("_replica_step_windows") or {}, rep_ids,
+    graphs: Mapping[int, Sequence[LogicalOpNode]], body_key_by_op: Mapping[str, _LayerKey],
+) -> StepSummary:
+    """Reconstruct step windows and implementation counts from full-depth SSA."""
+    steps, probe = graph.execution.steps, graph.probes.value
+    rep_ids = sorted(probe.recorded)
+    added = {r: span.ends[r] - probe.complete_ms[r] for r in rep_ids}
+    windows = _shifted_replica_windows(
+        graphs, body_key_by_op, skip_map, span.skipped, added, probe.windows, rep_ids,
     )
-    all_commits = [t for r in rep_ids for t in shifted_wins.get(r, ([], []))[0]]
-    all_deliveries = [t for r in rep_ids for t in shifted_wins.get(r, ([], []))[1]]
-    new_ss: dict[str, _WireValue] = dict(ss)
-    totals = new_ss.get("total")
-    if isinstance(totals, Mapping):
-        new_ss["total"] = _update_step_totals_block(
-            totals,
-            added_ops=sum(skipped_ops_by_rep.values()),
-            added_ms=sum(added_ms_by_rep.values()),
-            step_durations=[dur_by_rep[r] for r in rep_ids],
-            commit_times=all_commits,
-            delivery_times=all_deliveries,
+    changes: dict[int, _StepChange] = {}
+    selections = steps.selections.copy()
+    for r in rep_ids:
+        layers = by_layer_by_rep[r]
+        skipped = [node for key in skip_map for node in layers[key]]
+        commits, deliveries = LookupResult.find(windows, r).value_or(([], []))
+        changes[r] = _StepChange(
+            len(skipped), added[r], span.ends[r] - graph.input_ready_ms, tuple(commits), tuple(deliveries),
         )
-    groups_raw = new_ss.get("groups")
-    if isinstance(groups_raw, list) and groups_raw:
-        scope_by_rep = red_report.get("replay_scope_by_replica") or {}
-        new_groups = []
-        for grp in groups_raw:
-            if not isinstance(grp, Mapping):
-                new_groups.append(grp)
-                continue
-            if len(groups_raw) == 1:
-                g_reps = rep_ids
-            else:
-                g_scope = grp.get("replay_scope")
-                g_reps = [r for r in rep_ids if scope_by_rep.get(r) == g_scope] or rep_ids
-            g_commits = [t for r in g_reps for t in shifted_wins.get(r, ([], []))[0]]
-            g_deliveries = [t for r in g_reps for t in shifted_wins.get(r, ([], []))[1]]
-            new_groups.append(_update_step_totals_block(
-                grp,
-                added_ops=sum(skipped_ops_by_rep.get(r, 0) for r in g_reps),
-                added_ms=sum(added_ms_by_rep.get(r, 0.0) for r in g_reps),
-                step_durations=[dur_by_rep[r] for r in g_reps],
-                commit_times=g_commits,
-                delivery_times=g_deliveries,
-            ))
-        new_ss["groups"] = new_groups
-    sels_raw = new_ss.get("implementation_selections")
-    if isinstance(sels_raw, list) and skipped_node_list:
-        selection_fields = ("selector", "case", "implementation", "coverage", "model_scope")
-        extra_calls: dict[tuple[str | int, ...], int] = {}
-        for node in skipped_node_list:
+        for node in skipped:
             selected = node.execution.lowering.selection
             if selected.present and selected.value.pass_id and selected.value.implementation:
-                val = selected.value
-                scope = "draft" if node.role == "draft" else "target"
-                key: tuple[str | int, ...] = (
-                    val.pass_id, "native", val.implementation,
-                    node.execution.lowering.model_coverage.text_or("declared_native"), scope,
+                choice = selected.value
+                key = (
+                    choice.pass_id, "native", choice.implementation,
+                    node.execution.lowering.model_coverage.text_or("declared_native"),
+                    "draft" if node.role == "draft" else "target",
                 )
-                extra_calls[key] = extra_calls.get(key, 0) + 1
-        if extra_calls:
-            new_sels: list[_WireValue] = []
-            for item in sels_raw:
-                if isinstance(item, Mapping):
-                    values = tuple(item.get(field) for field in selection_fields)
-                    key = tuple(value for value in values if isinstance(value, (str, int)))
-                    if inc := extra_calls.get(key, 0):
-                        updated_item: dict[str, _WireValue] = dict(item)
-                        updated_item["calls"] = _report_int(item.get("calls", 0)) + inc
-                        item = updated_item
-                new_sels.append(item)
-            new_ss["implementation_selections"] = new_sels
-    ex["step_summary"] = new_ss
+                if key in selections:
+                    count, calls = selections[key]
+                    selections[key] = count, calls + 1
+    groups = steps.groups.copy()
+    for group, block in steps.groups.items():
+        scope = group[1]
+        relevant = [changes[r] for r in rep_ids if len(steps.groups) == 1 or graph.scopes[r] == scope]
+        if not relevant:
+            raise ModelingError(f"layer_cohort_step_scope_unmatched:{scope}")
+        groups[group] = _update_step_totals(block, relevant)
+    return replace(
+        steps, total=_update_step_totals(steps.total, tuple(changes.values())),
+        groups=groups, selections=selections,
+    )
 
 
 def _group_timeline_by_replica(
-    red_timeline: Sequence[_TimelineRow],
+    red_timeline: Sequence[_TimelineEvent],
     body_key_by_op: Mapping[str, _LayerKey],
-    primary_rep: int,
-) -> tuple[dict[int, dict[_LayerKey, list[_TimelineRow]]], dict[int, list[tuple[float, float]]]]:
-    tl_by_rep_layer: dict[int, dict[_LayerKey, list[_TimelineRow]]] = {}
+) -> tuple[dict[int, dict[_LayerKey, list[_TimelineEvent]]], dict[int, list[tuple[float, float]]]]:
+    tl_by_rep_layer: dict[int, dict[_LayerKey, list[_TimelineEvent]]] = {}
     non_body_by_rep: dict[int, list[tuple[float, float]]] = {}
     for row in red_timeline:
-        raw_rep = row.get("replica")
-        rep_i = int(raw_rep) if raw_rep is not None else primary_rep
-        bkey = body_key_by_op.get(row["op_id"])
+        rep_i = row.replica
+        bkey = body_key_by_op.get(row.op_id)
         if bkey is not None:
             tl_by_rep_layer.setdefault(rep_i, {}).setdefault(bkey, []).append(row)
         else:
-            non_body_by_rep.setdefault(rep_i, []).append((float(row["ready_ms"]), float(row["complete_ms"])))
+            non_body_by_rep.setdefault(rep_i, []).append((float(row.ready_ms), float(row.complete_ms)))
     return tl_by_rep_layer, non_body_by_rep
 
 
 def _timeline_rep_scope_intervals(
-    rep_tl: Mapping[_LayerKey, Sequence[_TimelineRow]],
+    rep_tl: Mapping[_LayerKey, Sequence[_TimelineEvent]],
     rep_targets: set[_LayerKey],
 ) -> tuple[dict[str, list[tuple[float, float]]], dict[str, list[tuple[float, float]]]]:
     scope_ivs: dict[str, list[tuple[float, float]]] = {}
     rep_ivs_by_scope: dict[str, list[tuple[float, float]]] = {}
     for lk, lk_rows in rep_tl.items():
-        iv = (min(float(r["ready_ms"]) for r in lk_rows), max(float(r["complete_ms"]) for r in lk_rows))
+        iv = (min(float(r.ready_ms) for r in lk_rows), max(float(r.complete_ms) for r in lk_rows))
         scope_ivs.setdefault(lk[0], []).append(iv)
         if lk in rep_targets:
             rep_ivs_by_scope.setdefault(lk[0], []).append(iv)
@@ -2304,41 +2182,19 @@ def _add_scaled_int_map(dst: dict[str, int], src: Mapping[str, int] | None, scal
             dst[k] = dst.get(k, 0) + scale * int(v)
 
 
-def _apply_work_recipe_task_deltas(
-    ex: _ExecutionSummary,
-    add_work: Mapping[str, float],
-    add_recipes: Mapping[str, int],
-    add_tasks: int,
-    *,
-    require_nonempty: bool,
-) -> None:
-    if isinstance(ex.get("work"), Mapping) and (add_work or not require_nonempty):
-        wk = _execution_numbers(ex, "work", _report_float)
-        for k, dv in add_work.items():
-            wk[k] = float(lookup_or(wk, k, 0.0)) + dv
-        ex["work"] = wk
-    if isinstance(ex.get("recipes"), Mapping) and (add_recipes or not require_nonempty):
-        rc = _execution_numbers(ex, "recipes", _report_int)
-        for k, dv in add_recipes.items():
-            rc[k] = int(lookup_or(rc, k, 0)) + dv
-        ex["recipes"] = rc
-    if "completed_tasks" in ex and (add_tasks or not require_nonempty):
-        ex["completed_tasks"] = _execution_count(ex, "completed_tasks") + add_tasks
-
-
 def _accumulate_diff_work_recipes(
     ir: _DiffOpReport, il: _DiffOpReport, active_reps: int,
     add_work: dict[str, float], add_recipes: dict[str, int],
 ) -> int:
-    r_scale = float(active_reps) / float(max(1, int(ir["iso_rep_count"] or 1)))
-    l_scale = float(active_reps) / float(max(1, int(il["iso_rep_count"] or 1)))
-    _add_scaled_float_map(add_work, il["work"], l_scale)
-    _add_scaled_float_map(add_work, ir["work"], -r_scale)
-    for k in set(ir["recipes"]) | set(il["recipes"]):
+    r_scale = float(active_reps) / ir.iso_rep_count
+    l_scale = float(active_reps) / il.iso_rep_count
+    _add_scaled_float_map(add_work, il.work, l_scale)
+    _add_scaled_float_map(add_work, ir.work, -r_scale)
+    for k in set(ir.recipes) | set(il.recipes):
         add_recipes[k] = lookup_or(add_recipes, k, 0) + int(round(
-            l_scale * int(lookup_or(il["recipes"], k, 0)) - r_scale * int(lookup_or(ir["recipes"], k, 0))
+            l_scale * int(lookup_or(il.recipes, k, 0)) - r_scale * int(lookup_or(ir.recipes, k, 0))
         ))
-    return int(round(l_scale * int(il["completed_tasks"]) - r_scale * int(ir["completed_tasks"])))
+    return int(round(l_scale * int(il.completed_tasks) - r_scale * int(ir.completed_tasks)))
 
 
 def _skip_counts_by_rep(skip_map: Mapping[_LayerKey, _LayerKey]) -> dict[_LayerKey, int]:
@@ -2348,60 +2204,84 @@ def _skip_counts_by_rep(skip_map: Mapping[_LayerKey, _LayerKey]) -> dict[_LayerK
     return counts
 
 
-def _scale_fast_cohort_execution_counters(
-    ex: _ExecutionSummary,
-    deltas: Mapping[Hashable, _LayerDelta],
-    skip_map: Mapping[tuple[str, int], tuple[str, int]],
-    layer_diffs: Mapping[tuple[str, int], Mapping[int, _DiffPair]],
-    diff_info: Mapping[_StagedPhysicalKey, _DiffOpReport],
-) -> None:
-    """Conserve ``execution.work`` and ``execution.recipes`` across skipped layers in fast mode."""
-    if not deltas:
-        return
-    add_work: dict[str, float] = {}
-    add_recipes: dict[str, int] = {}
-    add_tasks = 0
-    for rk, cnt in _skip_counts_by_rep(skip_map).items():
-        if d_info := deltas.get(rk):
-            _add_scaled_float_map(add_work, d_info.get("work"), float(cnt))
-            _add_scaled_int_map(add_recipes, d_info.get("recipes"), cnt)
-            add_tasks += cnt * int(d_info.get("completed_tasks", 0) or 0)
-    for l_key, diffs in layer_diffs.items():
-        d_info = deltas.get(skip_map[l_key])
-        active_reps = max(1, d_info["active_rep_count"]) if d_info else 1
-        for pid_r, pid_l in diffs.values():
-            ir, il = diff_info.get(pid_r), diff_info.get(pid_l)
-            if ir is not None and il is not None:
-                add_tasks += _accumulate_diff_work_recipes(ir, il, active_reps, add_work, add_recipes)
-    _apply_work_recipe_task_deltas(ex, add_work, add_recipes, add_tasks, require_nonempty=True)
+@dataclass(frozen=True, slots=True)
+class _CounterChanges:
+    work: dict[str, float]
+    recipes: dict[str, int]
+    completed_tasks: int
+    serviced: dict[str, float]
+    busy_ms: dict[str, float]
+    exposure_ms: dict[str, float]
+
+    def apply(
+        self, source: _ReplayExecution, end_ms: float, steps: StepSummary, *, full: bool,
+    ) -> _ReplayExecution:
+        work = source.work.copy()
+        recipes = source.recipes.copy()
+        _add_scaled_float_map(work, self.work, 1.0)
+        _add_scaled_int_map(recipes, self.recipes, 1)
+        # A full expansion publishes normalized floating point service counters.
+        # Fast mode leaves the reduced engine's counters untouched.
+        serviced, busy = source.serviced, source.busy_ms
+        if full:
+            serviced = {k: float(v) + LookupResult.find(self.serviced, k).value_or(0.0) for k, v in serviced.items()}
+            busy = {k: float(v) + LookupResult.find(self.busy_ms, k).value_or(0.0) for k, v in busy.items()}
+        return replace(
+            source, time_ms=end_ms, steps=steps, work=work, recipes=recipes,
+            completed_tasks=source.completed_tasks + self.completed_tasks, serviced=serviced, busy_ms=busy,
+        )
 
 
-def _finalize_cohort_execution_summary(
-    out: _GraphResult, red_report: _GraphResult, end_ms: float,
-    by_layer: Mapping[_LayerKey, Sequence[LogicalOpNode]], skip_map: Mapping[_LayerKey, _LayerKey],
-    expanded_ends_by_rep: Mapping[int, float], *,
+def _counter_changes(
+    deltas: Mapping[Hashable, _LayerSample], skip_map: Mapping[_LayerKey, _LayerKey],
+    layer_diffs: Mapping[_LayerKey, Mapping[int, _DiffPair]],
+    diff_info: Mapping[_StagedPhysicalKey, _DiffOpReport], *, full: bool,
+) -> _CounterChanges:
+    """Conserve skip multiplicity and apply the exact depth-dependent correction once."""
+    work: dict[str, float] = {}
+    recipes: dict[str, int] = {}
+    serviced: dict[str, float] = {}
+    busy: dict[str, float] = {}
+    exposed: dict[str, float] = {}
+    tasks = 0
+    for key, count in _skip_counts_by_rep(skip_map).items():
+        sample = deltas[key]
+        _add_scaled_float_map(work, sample.work, count)
+        _add_scaled_int_map(recipes, sample.recipes, count)
+        tasks += count * sample.completed_tasks
+        if full:
+            _add_scaled_float_map(serviced, sample.serviced, count)
+            _add_scaled_float_map(busy, sample.busy_ms, count)
+    for layer, diffs in layer_diffs.items():
+        active = deltas[skip_map[layer]].active_rep_count
+        for representative, actual in diffs.values():
+            before, after = diff_info[representative], diff_info[actual]
+            tasks += _accumulate_diff_work_recipes(before, after, active, work, recipes)
+            if full:
+                _add_scaled_float_map(serviced, after.serviced, 1.0)
+                _add_scaled_float_map(serviced, before.serviced, -1.0)
+                _add_scaled_float_map(busy, after.busy_ms, 1.0)
+                _add_scaled_float_map(busy, before.busy_ms, -1.0)
+                _add_scaled_float_map(exposed, after.exposed_breakdown_ms, 1.0)
+                _add_scaled_float_map(exposed, before.exposed_breakdown_ms, -1.0)
+    return _CounterChanges(work, recipes, tasks, serviced, busy, exposed)
+
+
+def _expanded_execution(
+    graph: _GraphEvaluation, span: _ExpandedSpan, changes: _CounterChanges,
+    skip_map: Mapping[_LayerKey, _LayerKey], *,
     by_layer_by_rep: Mapping[int, Mapping[_LayerKey, Sequence[LogicalOpNode]]],
     graphs: Mapping[int, Sequence[LogicalOpNode]], body_key_by_op: Mapping[str, _LayerKey],
-    skipped_dur_by_rep: Mapping[int, Mapping[_LayerKey, float]],
-    fast_scale: tuple[Mapping[Hashable, _LayerDelta], Mapping[_LayerKey, Mapping[int, _DiffPair]], Mapping[_StagedPhysicalKey, _DiffOpReport]] | None = None,
-) -> None:
-    if "execution" in out:
-        ex = out["execution"].copy()
-        ex["time_ms"] = end_ms
-        if fast_scale is not None:
-            _scale_fast_cohort_execution_counters(ex, fast_scale[0], skip_map, fast_scale[1], fast_scale[2])
-        _reconstruct_cohort_step_summary(
-            ex, red_report, by_layer, skip_map, expanded_ends_by_rep,
-            by_layer_by_rep=by_layer_by_rep, graphs=graphs,
-            body_key_by_op=body_key_by_op, skipped_dur_by_rep=skipped_dur_by_rep,
-        )
-        out["execution"] = ex
-    _strip_internal_cohort_fields(out)
+) -> _ReplayExecution:
+    steps = _reconstruct_cohort_step_summary(
+        graph, span, skip_map, by_layer_by_rep=by_layer_by_rep, graphs=graphs, body_key_by_op=body_key_by_op,
+    )
+    return changes.apply(graph.execution, span.end_ms, steps, full=graph.mode != "fast")
 
 
 def _assemble_fast_cohort_report(
     eff_case: Case,
-    red_report: _GraphResult,
+    red_report: _GraphEvaluation,
     body_key_by_op: Mapping[str, tuple[str, int]],
     by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
     rep_layers: set[tuple[str, int]],
@@ -2423,23 +2303,20 @@ def _assemble_fast_cohort_report(
     if not steady_deltas.present:
         return EMPTY_SLOT
     deltas = steady_deltas.value
-    rep_ids = sorted((red_report.get("replica_layer_bounds") or {primary_rep: {}}).keys())
+    rep_ids = sorted(red_report.probes.value.layer_bounds)
     if layer_diffs:
         pid_info = _price_depth_varying_entries(
             eff_case, diff_nodes_by_key, rep_ids or (primary_rep,),
             evaluation=evaluation, recipes=recipes, full=False,
         )
-        pid_dur_ms = {k: float(v["duration_ms"]) for k, v in pid_info.items()}
-        if any(info.get("l2_touched") for info in pid_info.values()):
+        pid_dur_ms = {k: v.duration_ms for k, v in pid_info.items()}
+        if any(info.l2_touched for info in pid_info.values()):
             return EMPTY_SLOT
-        rep_tracked = red_report.get("replica_tracked_op_elapsed_ms")
-        tracked_elapsed = red_report.get("tracked_op_elapsed_ms") or {}
-        first_rep = rep_ids[0] if rep_ids else primary_rep
         for l_key, diffs in layer_diffs.items():
             rep_nodes = by_layer[skip_map[l_key]]
             for pos, (pid_r, _pid_l) in diffs.items():
                 if not _tracked_op_matches_duration(
-                    rep_tracked, tracked_elapsed, rep_ids, first_rep,
+                    red_report.probes.value.tracked, rep_ids,
                     rep_nodes[pos].op_id, float(pid_dur_ms[pid_r]), COHORT_CROSS_LAYER_OVERLAP_EPS_MS,
                 ):
                     return EMPTY_SLOT
@@ -2451,143 +2328,42 @@ def _assemble_fast_cohort_report(
     )
     if not expanded_span.present:
         return EMPTY_SLOT
-    total_ms, end_ms, expanded_ends_by_rep, skipped_dur_by_rep = expanded_span.value
-    out = red_report.copy()
-    _finalize_cohort_execution_summary(
-        out, red_report, end_ms, by_layer, skip_map, expanded_ends_by_rep,
-        by_layer_by_rep=by_layer_by_rep, graphs=graphs, body_key_by_op=body_key_by_op,
-        skipped_dur_by_rep=skipped_dur_by_rep, fast_scale=(deltas, layer_diffs, pid_info),
+    span = expanded_span.value
+    changes = _counter_changes(deltas, skip_map, layer_diffs, pid_info, full=False)
+    execution = _expanded_execution(
+        red_report, span, changes, skip_map, by_layer_by_rep=by_layer_by_rep,
+        graphs=graphs, body_key_by_op=body_key_by_op,
     )
-    out["duration_ms"], out["complete_ms"], out["fast_span_only"] = total_ms, end_ms, True
-    return Slot.of(out)
+    return Slot.of(replace(
+        red_report, duration_ms=span.duration_ms, complete_ms=span.end_ms, execution=execution,
+    ).to_wire(include_probes=False))
 
 
-def _accumulate_diff_counter_deltas(
-    deltas: Mapping[Hashable, _LayerDelta],
-    skip_map: Mapping[tuple[str, int], tuple[str, int]],
-    layer_diffs: Mapping[tuple[str, int], Mapping[int, _DiffPair]],
-    pid_reports: Mapping[_StagedPhysicalKey, _DiffOpReport],
-    add_serviced: dict[str, float],
-    add_busy: dict[str, float],
-    add_work: dict[str, float],
-    add_recipes: dict[str, int],
-    add_exposed: dict[str, float],
-) -> tuple[bool, int]:
-    """Accumulate exact isolated diff-op counter adjustments across skipped layers."""
-    extra_tasks = 0
-    for l_key, diffs in layer_diffs.items():
-        d_info = deltas.get(skip_map[l_key])
-        if not d_info:
-            return False, 0
-        active_reps = max(1, int(d_info.get("active_rep_count", 1) or 1))
-        for pid_r, pid_l in diffs.values():
-            ir, il = pid_reports.get(pid_r), pid_reports.get(pid_l)
-            if ir is None or il is None:
-                return False, 0
-            _add_scaled_float_map(add_serviced, il.get("serviced"), 1.0)
-            _add_scaled_float_map(add_serviced, ir.get("serviced"), -1.0)
-            _add_scaled_float_map(add_busy, il.get("busy_ms"), 1.0)
-            _add_scaled_float_map(add_busy, ir.get("busy_ms"), -1.0)
-            extra_tasks += _accumulate_diff_work_recipes(ir, il, active_reps, add_work, add_recipes)
-            _add_scaled_float_map(add_exposed, il.get("exposed_breakdown_ms"), 1.0)
-            _add_scaled_float_map(add_exposed, ir.get("exposed_breakdown_ms"), -1.0)
-    return True, extra_tasks
+def _expanded_resources(
+    resources: Sequence[_ResourceCost], changes: _CounterChanges,
+) -> Slot[tuple[_ResourceCost, ...]]:
+    existing = {row.resource for row in resources}
+    if any(
+        abs(value) > COHORT_CROSS_LAYER_OVERLAP_EPS_MS and key not in existing and "stream_quota@" not in key
+        for key, value in changes.serviced.items()
+    ):
+        return EMPTY_SLOT
 
+    def bound(item: _ResourceCost) -> float:
+        return item.capacity_bound_ms
 
-def _rebuild_full_cohort_counters(
-    out: _GraphResult,
-    deltas: Mapping[Hashable, _LayerDelta],
-    skip_map: Mapping[tuple[str, int], tuple[str, int]],
-    total_ms: float,
-    end_ms: float,
-    *,
-    layer_diffs: Mapping[_LayerKey, Mapping[int, _DiffPair]],
-    pid_reports: Mapping[_StagedPhysicalKey, _DiffOpReport],
-) -> bool:
-    """Scale resources, execution counters and exposed breakdown by skipped cohort counts."""
-    skip_counts = _skip_counts_by_rep(skip_map)
-    add_serviced: dict[str, float] = {}
-    add_busy: dict[str, float] = {}
-    add_work: dict[str, float] = {}
-    add_recipes: dict[str, int] = {}
-    add_exposed: dict[str, float] = {}
-    add_tasks = 0
-    for rk, cnt in skip_counts.items():
-        if not (d_info := deltas.get(rk)):
-            return False
-        _add_scaled_float_map(add_serviced, d_info.get("serviced"), float(cnt))
-        _add_scaled_float_map(add_busy, d_info.get("busy_ms"), float(cnt))
-        _add_scaled_float_map(add_work, d_info.get("work"), float(cnt))
-        _add_scaled_int_map(add_recipes, d_info.get("recipes"), cnt)
-        add_tasks += cnt * int(d_info.get("completed_tasks", 0) or 0)
-    if layer_diffs:
-        ok_diff, extra_tasks = _accumulate_diff_counter_deltas(
-            deltas, skip_map, layer_diffs, pid_reports, add_serviced, add_busy, add_work, add_recipes, add_exposed,
-        )
-        if not ok_diff:
-            return False
-        add_tasks += extra_tasks
-    if "resources" in out:
-        existing_res = {str(row["resource"]) for row in out["resources"]}
-        if any(abs(v) > COHORT_CROSS_LAYER_OVERLAP_EPS_MS and k not in existing_res and "stream_quota@" not in k for k, v in add_serviced.items()):
-            return False
-        new_res: list[_ResourceRow] = []
-        for row in out["resources"]:
-            rname = str(row["resource"])
-            work_val, rate_val = float(row["work"]) + add_serviced.get(rname, 0.0), float(row["capacity_per_ms"])
-            new_row = row.copy()
-            new_row["work"] = work_val
-            new_row["capacity_bound_ms"] = work_val / rate_val if rate_val > 0.0 else float(row["capacity_bound_ms"])
-            new_row["busy_ms"] = float(row["busy_ms"]) + lookup_or(add_busy, rname, 0.0)
-            new_res.append(new_row)
-        def _capacity_bound(row_item: _ResourceRow) -> float:
-            return float(row_item["capacity_bound_ms"])
-
-        new_res.sort(key=_capacity_bound, reverse=True)
-        out["resources"] = new_res
-    if "execution" in out:
-        ex = out["execution"].copy()
-        ex["time_ms"] = end_ms
-        for field_name, delta_map in (("serviced", add_serviced), ("resource_busy_ms", add_busy)):
-            if isinstance(ex.get(field_name), Mapping):
-                vals = _execution_numbers(ex, field_name, _report_float)
-                for k, dv in delta_map.items():
-                    if k in vals:
-                        vals[k] = float(vals[k]) + dv
-                ex[field_name] = vals
-        _apply_work_recipe_task_deltas(ex, add_work, add_recipes, add_tasks, require_nonempty=False)
-        out["execution"] = ex
-    basis = out.get("exposed_breakdown_basis")
-    if basis is not None and basis.get("available"):
-        if any(not deltas[rk].get("exposed_available") for rk in skip_counts):
-            return False
-        eb_ms = dict(out.get("exposed_breakdown_ms") or {})
-        new_basis = dict(basis)
-        cw = dict(waits) if isinstance((waits := new_basis.get("causal_wait_ms")), Mapping) else {}
-        for rk, cnt in skip_counts.items():
-            d_info = deltas[rk]
-            _add_scaled_float_map(eb_ms, d_info.get("exposed_breakdown_ms"), float(cnt))
-            d_basis = d_info.get("exposed_breakdown_basis") or {}
-            for int_field in ("operator_intervals", "realized_edges"):
-                if int_field in new_basis and int_field in d_basis:
-                    new_basis[int_field] = _report_int(new_basis[int_field]) + cnt * _report_int(d_basis[int_field])
-            d_cw = d_basis.get("causal_wait_ms")
-            for wk_k in ("communication_rendezvous", "control_dispatch"):
-                if wk_k in cw and isinstance(d_cw, Mapping) and wk_k in d_cw:
-                    cw[wk_k] = _report_float(cw[wk_k]) + cnt * _report_float(d_cw[wk_k])
-        _add_scaled_float_map(eb_ms, add_exposed, 1.0)
-        new_basis["duration_ms"] = total_ms
-        if cw:
-            new_basis["causal_wait_ms"] = cw
-        out["exposed_breakdown_ms"] = eb_ms
-        out["exposed_breakdown_pct"] = {c: (100.0 * float(v) / total_ms if total_ms > 0.0 else 0.0) for c, v in eb_ms.items()}
-        out["exposed_breakdown_basis"] = new_basis
-    return True
+    rows = (
+        replace(
+            row, work=row.work + LookupResult.find(changes.serviced, row.resource).value_or(0.0),
+            busy_ms=row.busy_ms + LookupResult.find(changes.busy_ms, row.resource).value_or(0.0),
+        ) for row in resources
+    )
+    return Slot.of(tuple(sorted(rows, key=bound, reverse=True)))
 
 
 def _assemble_full_cohort_report(
     eff_case: Case,
-    red_report: _GraphResult,
+    red_report: _GraphEvaluation,
     body_key_by_op: Mapping[str, tuple[str, int]],
     by_layer: Mapping[tuple[str, int], Sequence[LogicalOpNode]],
     rep_layers: set[tuple[str, int]],
@@ -2610,8 +2386,8 @@ def _assemble_full_cohort_report(
     if not steady_deltas.present:
         return EMPTY_SLOT
     deltas = steady_deltas.value
-    red_timeline = red_report.get("timeline") or ()
-    tl_by_rep_layer, non_body_by_rep = _group_timeline_by_replica(red_timeline, body_key_by_op, primary_rep)
+    red_timeline = red_report.timeline
+    tl_by_rep_layer, non_body_by_rep = _group_timeline_by_replica(red_timeline, body_key_by_op)
     rep_targets = set(skip_map.values())
     ordered_rep_layers = sorted(rep_layers)
     for rep_i, rep_tl_layers in tl_by_rep_layer.items():
@@ -2627,7 +2403,7 @@ def _assemble_full_cohort_report(
     if layer_diffs:
         if not deltas:
             return EMPTY_SLOT
-        replica_ids = tuple(sorted(int(r) for r in (red_report.get("replicas") or (primary_rep,))))
+        replica_ids = tuple(sorted(red_report.replicas))
         pid_reports = _price_depth_varying_entries(
             eff_case, diff_nodes_by_key, replica_ids, evaluation=evaluation, recipes=recipes, full=True,
         )
@@ -2635,94 +2411,67 @@ def _assemble_full_cohort_report(
             red_report, tl_by_layer, by_layer, skip_map, layer_diffs, pid_reports,
         ):
             return EMPTY_SLOT
-        pid_dur_ms = {k: float(v["duration_ms"]) for k, v in pid_reports.items()}
-    if red_report.get("replica_layer_bounds"):
-        expanded_span = _verify_replica_bounds_and_expand(
-            red_report, rep_layers, skip_map, probe_order, layer_diffs, pid_dur_ms,
-            has_cross_dp_collective=has_cross_dp,
-        )
-        if not expanded_span.present:
-            return EMPTY_SLOT
-        total_ms, end_ms, expanded_ends_by_rep, skipped_dur_by_rep = expanded_span.value
-    else:
-        total_ms = float(red_report["duration_ms"])
-        skip_durs_single: dict[tuple[str, int], float] = {}
-        for l_key, rep_key in skip_map.items():
-            rows_rep = tl_by_layer.get(rep_key, ())
-            if not rows_rep:
-                return EMPTY_SLOT
-            delta = sum(
-                float(pid_dur_ms[pid_l]) - float(pid_dur_ms[pid_r])
-                for pid_r, pid_l in layer_diffs.get(l_key, {}).values()
-            )
-            layer_ms = (
-                max(float(r["complete_ms"]) for r in rows_rep)
-                - min(float(r["ready_ms"]) for r in rows_rep)
-            ) + delta
-            skip_durs_single[l_key] = layer_ms
-            total_ms += layer_ms
-        end_ms = float(red_report.get("input_ready_ms", 0.0) or 0.0) + total_ms
-        expanded_ends_by_rep = {int(r): end_ms for r in (red_report.get("replicas") or (primary_rep,))}
-        skipped_dur_by_rep = {int(r): skip_durs_single for r in expanded_ends_by_rep}
-    out = red_report.copy()
-    if deltas and not _rebuild_full_cohort_counters(
-        out, deltas, skip_map, total_ms, end_ms, layer_diffs=layer_diffs, pid_reports=pid_reports,
-    ):
-        return EMPTY_SLOT
-    _finalize_cohort_execution_summary(
-        out, red_report, end_ms, by_layer, skip_map, expanded_ends_by_rep,
-        by_layer_by_rep=by_layer_by_rep, graphs=graphs, body_key_by_op=body_key_by_op,
-        skipped_dur_by_rep=skipped_dur_by_rep,
+        pid_dur_ms = {k: v.duration_ms for k, v in pid_reports.items()}
+    expanded_span = _verify_replica_bounds_and_expand(
+        red_report, rep_layers, skip_map, probe_order, layer_diffs, pid_dur_ms,
+        has_cross_dp_collective=has_cross_dp,
     )
-    out["duration_ms"], out["complete_ms"] = total_ms, end_ms
+    if not expanded_span.present:
+        return EMPTY_SLOT
+    span = expanded_span.value
+    changes = _counter_changes(deltas, skip_map, layer_diffs, pid_reports, full=True)
+    resources = _expanded_resources(red_report.resources, changes)
+    if not resources.present:
+        return EMPTY_SLOT
+    exposure = red_report.exposure
+    if red_report.exposed_available:
+        totals = exposure.value.milliseconds.value.copy()
+        counts = exposure.value.counts.value
+        for key, count in _skip_counts_by_rep(skip_map).items():
+            delta = deltas[key].exposure
+            if not delta.present or not delta.value.available:
+                return EMPTY_SLOT
+            _add_scaled_float_map(totals, delta.value.milliseconds.value, count)
+            counts = counts.add(delta.value.counts.value, count)
+        _add_scaled_float_map(totals, changes.exposure_ms, 1.0)
+        exposure = Slot.of(exposure.value.expanded(totals, span.duration_ms, counts))
+    execution = _expanded_execution(
+        red_report, span, changes, skip_map, by_layer_by_rep=by_layer_by_rep,
+        graphs=graphs, body_key_by_op=body_key_by_op,
+    )
     orig_nodes_by_rep = {int(r): {node.op_id: node for node in r_nodes} for r, r_nodes in graphs.items()}
-    out["timeline"] = _expand_cohort_timeline(
+    timeline = _expand_cohort_timeline(
         red_timeline, body_key_by_op, by_layer, skip_map, layer_diffs, pid_dur_ms,
         orig_nodes_by_id=lookup_or(orig_nodes_by_rep, primary_rep, {}), by_layer_by_rep=by_layer_by_rep,
         orig_nodes_by_rep=orig_nodes_by_rep,
     )
-    n_reps = max(1, len(red_report.get("replicas") or (primary_rep,)))
-    skipped_non_barrier = sum(1 for l_key in skip_map for node in by_layer[l_key] if node.semantic_kind != "barrier")
-    out["operator_occurrences"] = int(red_report.get("operator_occurrences", 0)) + n_reps * skipped_non_barrier
-    return Slot.of(out)
+    skipped = sum(node.semantic_kind != "barrier" for key in skip_map for node in by_layer[key])
+    return Slot.of(replace(
+        red_report, duration_ms=span.duration_ms, complete_ms=span.end_ms, execution=execution,
+        resources=resources.value, timeline=tuple(timeline), exposure=exposure,
+        operator_occurrences=red_report.operator_occurrences + len(red_report.replicas) * skipped,
+    ).to_wire(include_probes=False))
 
 
 def _overlapping_rep_scopes(
-    red_report: _GraphResult,
-    body_key_by_op: Mapping[str, tuple[str, int]],
-    rep_layers: set[tuple[str, int]],
-    skip_map: Mapping[tuple[str, int], tuple[str, int]],
-    primary_rep: int,
+    red_report: _GraphEvaluation, rep_layers: set[_LayerKey], skip_map: Mapping[_LayerKey, _LayerKey],
 ) -> frozenset[str]:
     """Identify skipped scopes whose representative layers overlap non-body or other-scope ops."""
     rep_targets = set(skip_map.values())
     bad_scopes: set[str] = set()
-    rep_bounds_by_rep = red_report.get("replica_layer_bounds")
-    if rep_bounds_by_rep:
-        non_body_by_rep = red_report.get("replica_non_body_bounds")
-        if non_body_by_rep is None:
-            non_body_by_rep = {0: red_report.get("non_body_bounds") or []}
-        for rep_i, bounds in rep_bounds_by_rep.items():
-            scope_ivs: dict[str, list[tuple[float, float]]] = {}
-            rep_ivs_by_scope: dict[str, list[tuple[float, float]]] = {}
-            for l_key in sorted(rep_layers):
-                entry = bounds.get(l_key)
-                if entry is not None:
-                    iv = (float(entry[1]), float(entry[2]))
-                    scope_ivs.setdefault(l_key[0], []).append(iv)
-                    if l_key in rep_targets:
-                        rep_ivs_by_scope.setdefault(l_key[0], []).append(iv)
-            bad_scopes.update(_overlapping_scopes_from_intervals(
-                scope_ivs, rep_ivs_by_scope, non_body_by_rep.get(rep_i, ()),
-            ))
-        return frozenset(bad_scopes)
-    tl_by_rep_layer, non_body_tl = _group_timeline_by_replica(
-        red_report.get("timeline") or (), body_key_by_op, primary_rep,
-    )
-    for rep_i, rep_tl in tl_by_rep_layer.items():
-        scope_ivs, rep_ivs_by_scope = _timeline_rep_scope_intervals(rep_tl, rep_targets)
+    probes = red_report.probes.value
+    for rep_i, bounds in probes.layer_bounds.items():
+        scope_ivs: dict[str, list[tuple[float, float]]] = {}
+        rep_ivs_by_scope: dict[str, list[tuple[float, float]]] = {}
+        for key in sorted(rep_layers):
+            entry = bounds.get(key)
+            if entry is not None:
+                interval = (entry[1], entry[2])
+                scope_ivs.setdefault(key[0], []).append(interval)
+                if key in rep_targets:
+                    rep_ivs_by_scope.setdefault(key[0], []).append(interval)
         bad_scopes.update(_overlapping_scopes_from_intervals(
-            scope_ivs, rep_ivs_by_scope, lookup_or(non_body_tl, rep_i, ()),
+            scope_ivs, rep_ivs_by_scope, LookupResult.find(probes.non_body_bounds, rep_i).value_or([]),
         ))
     return frozenset(bad_scopes)
 
@@ -2769,7 +2518,7 @@ def _execute_native_cohort_attempt(
     reuse_preceding_warmup: bool,
     exclude_scopes: frozenset[str] = frozenset(),
 ) -> _LogicalCohortAttempt:
-    from mindie_agent.sim.prediction.graph_analysis import graph_costs
+    from ..graph_analysis import _evaluate_graph
 
     primary_rep = min(graphs)
     planned = _plan_native_cohort_reduction(
@@ -2804,7 +2553,7 @@ def _execute_native_cohort_attempt(
     reduced_arg = _wrap_logical_graph_arg(reduced_nodes_map, opts.target_graph_set)
     probe_sinks = _build_cohort_probe_sinks(by_layer, probe_order)
     track_ids = tuple(sorted({by_layer[skip_map[l_key]][pos].op_id for l_key, diffs in layer_diffs.items() for pos in diffs}))
-    red_report = graph_costs(
+    red_report = _evaluate_graph(
         eff_case, reduced_arg, recipes=opts.recipes, external_inputs=opts.external_inputs,
         include_submission=opts.include_submission, isolated=False,
         trace_limit=opts.trace_limit, compact=False, evaluation=opts.evaluation,
@@ -2830,14 +2579,14 @@ def _execute_native_cohort_attempt(
         )
     if assembled.present:
         return Slot.of((assembled.value, reduced_nodes_map, op_rep_map)), False, frozenset()
-    deltas = red_report.get("cohort_layer_deltas")
+    deltas = red_report.probes.value.deltas
     l2_warmup_miss = bool(
-        reuse_preceding_warmup and active_reused and isinstance(deltas, Mapping) and deltas
-        and any(rk in deltas and not deltas[rk].get("l2_steady") for rk in active_reused)
+        reuse_preceding_warmup and active_reused and deltas
+        and any(rk in deltas and not deltas[rk].l2_steady for rk in active_reused)
     )
     skipped_scopes = {lk[0] for lk in skip_map}
     overlap_scopes = (
-        _overlapping_rep_scopes(red_report, body_key_by_op, rep_layers, skip_map, primary_rep)
+        _overlapping_rep_scopes(red_report, rep_layers, skip_map)
         if len(skipped_scopes) > 1 else frozenset()
     )
     if overlap_scopes and not (skipped_scopes - overlap_scopes):

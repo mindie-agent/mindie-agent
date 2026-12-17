@@ -1705,16 +1705,34 @@ class Topology(_TopologyPlansMixin):
                 raise ModelingError(f"local_tp_group_unmatched:replica={replica}:stage={stage}")
             return selected
         if axis in {"cp", "dcp"}:
-            pcp_w = int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor))
-            tp_w = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
-            dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
-            dcp = pcp_w * tp_w * dp_w
-            if min(pcp_w, tp_w, dp_w) < 1 or dcp_axis_factors(dcp, pcp=p.pcp, tp=p.tp) != (pcp_w, tp_w, dp_w):
-                raise ModelingError(f"dcp_group_factors_invalid:pcp={pcp_w}:tp={tp_w}:dp={dp_w}")
-            return self._groups_for_sources("dcp", sources, dcp=dcp)
+            sub_axis = (
+                sharding.group_axis.value.value.strip().lower()
+                if sharding.group_axis.present
+                else (sharding.comm_axis.value.value.strip().lower() if sharding.comm_axis.present else "")
+            )
+            if sub_axis in {"dcp_tp", "dcp_a2a", "dcp_pcp", "dcp_dp"}:
+                axis = sub_axis
+            else:
+                pcp_w = sharding.pcp.value_or(int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor)))
+                tp_w = sharding.tp.value_or(int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather)))
+                dp_w = sharding.dp.value_or(int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width)))
+                dcp = pcp_w * tp_w * dp_w
+                if min(pcp_w, tp_w, dp_w) >= 1 and dcp_axis_factors(dcp, pcp=p.pcp, tp=p.tp) != (pcp_w, tp_w, dp_w):
+                    if pcp_w == 1 and p.tp % tp_w == 0 and p.dp % dp_w == 0:
+                        axis = "dcp_a2a" if dp_w > 1 else "dcp_tp"
+                    elif tp_w == 1 and dp_w == 1 and p.pcp % pcp_w == 0:
+                        axis = "dcp_pcp"
+                    elif pcp_w == 1 and tp_w == 1 and p.dp % dp_w == 0:
+                        axis = "dcp_dp"
+                    else:
+                        raise ModelingError(f"dcp_group_factors_invalid:pcp={pcp_w}:tp={tp_w}:dp={dp_w}")
+                else:
+                    if min(pcp_w, tp_w, dp_w) < 1:
+                        raise ModelingError(f"dcp_group_factors_invalid:pcp={pcp_w}:tp={tp_w}:dp={dp_w}")
+                    return self._groups_for_sources("dcp", sources, dcp=dcp)
         if axis in {"dcp_tp", "dcp_a2a"}:
-            tp_w = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
-            dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width)) if axis == "dcp_a2a" else 1
+            tp_w = sharding.tp.value_or(int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather)))
+            dp_w = sharding.dp.value_or(int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))) if axis == "dcp_a2a" else 1
             if dp_w <= 1:
                 return tuple(
                     sources[copy * p.tp + i:copy * p.tp + i + tp_w]

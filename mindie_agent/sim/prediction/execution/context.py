@@ -81,6 +81,8 @@ from ..program.invocation import hardware_invocation_for_roles
 from ..program.stages import KernelProgram
 from ..runtime.engine import Engine, Resource
 from ..runtime.stage import Program, Stage
+from ..values.iteration_work import iteration_resource_work
+from ..values.iteration_work import iteration_wire_bytes as _node_wire_bytes
 from .streams import (
     _DEVICE_UNITS_CACHE,
     _CollectivePlanBinding,
@@ -129,13 +131,6 @@ _DeclaredRateTable: TypeAlias = Mapping[str, float] | Mapping[str, tuple[str, fl
 _ServiceRecord: TypeAlias = tuple[_ServiceCurve, str, bool]
 _ProgramCacheEntry: TypeAlias = "tuple[Program | NativeProgram, tuple[JsonObject, ...], tuple[_ServiceRecord, ...]]"
 _SlotValue = TypeVar("_SlotValue")
-
-
-def _node_wire_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.wire_bytes.present:
-        return float(node.sharding.wire_bytes.value)
-    work = node.execution.lowering.resource_work
-    return float(work.value.hccl_bytes) if work.present else 0.0
 
 
 def _node_work_dtype(node: LogicalOpNode) -> str:
@@ -355,15 +350,15 @@ def _active_aiv_blocks_logical(
     declared = lowering.launched_blocks.value_or(0) or lowering.active_aivs.value_or(0)
     if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0:
         return max(1, min(envelope.aiv_count, declared))
-    rw = lowering.resource_work.value if lowering.resource_work.present else None
+    rw = iteration_resource_work(node)
     nw = native_work or {}
     io_bytes = max(
-        float(rw.mte2_aiv_bytes + rw.mte2_aic_bytes) if rw is not None else 0.0,
-        float(rw.mte3_bytes) if rw is not None else 0.0,
-        float(rw.hbm_read_bytes + rw.hbm_write_bytes) if rw is not None else 0.0,
+        rw.mte2_aiv_bytes + rw.mte2_aic_bytes,
+        rw.mte3_bytes,
+        rw.total_hbm_bytes,
         *(float(nw[k] or 0.0) if k in nw else 0.0 for k in ("mte2", "mte2_aiv", "mte2_aic", "mte3", "hbm")),
     )
-    vector_ops = max(float(rw.total_aiv_ops) if rw is not None else 0.0, float(nw["vector"] or 0.0) if "vector" in nw else 0.0)
+    vector_ops = max(rw.total_aiv_ops, float(nw["vector"] or 0.0) if "vector" in nw else 0.0)
     if vector_ops > 0.0:
         dtype = _node_work_dtype(node)
         if not dtype or not dtype.strip():
@@ -1228,8 +1223,7 @@ class _ContextMixin:
                     setup = routed.setup_ms
                 continue
             if resource == "cube":
-                wt = node.execution.lowering.resource_work
-                aic = tuple((str(dt), float(fl)) for dt, fl in wt.value.aic_flops) if wt.present and wt.value.aic_flops else ()
+                aic = tuple((str(dt), fl) for dt, fl in iteration_resource_work(node).aic_flops)
                 bound = context.bind(Work(matrix=dict(aic or ((_node_compute_dtype(node) or self.case.model.compute_dtype, amount),))))
             else:
                 bound = context.bind(Work(resources={resource: amount}))

@@ -87,7 +87,12 @@ from mindie_agent.contracts.calibration_custody import (
 from mindie_agent.contracts.cann_op_taxonomy import classify_cann_op
 from mindie_agent.contracts.digest import canonical_bytes
 from mindie_agent.contracts.wire import ONE_LAYER_PROBE_SUMMARY_SCHEMA
-from mindie_agent.core.io import atomic_write_bytes, atomic_write_text, sha256_file_with_size
+from mindie_agent.core.io import (
+    atomic_write_bytes,
+    atomic_write_text,
+    safe_read_bounded,
+    sha256_file_with_size,
+)
 from mindie_agent.core.json_stream import iter_records
 from mindie_agent.core.locks import FileLock
 from mindie_agent.core.observability import record_degraded
@@ -126,7 +131,6 @@ from mindie_agent.workflows.api import (
     WorkflowType,
     WorkUnitSpec,
 )
-from mindie_agent.workflows.calibration_staging import read_calibration_manifest
 from mindie_agent.workflows.kernel import CampaignKernel, compute_idempotency_key
 
 __all__ = (
@@ -141,6 +145,7 @@ __all__ = (
     "build_calibrate_stack_campaign_spec",
     "discover_calibration_bundle",
     "load_calibration_bundle",
+    "read_calibration_manifest",
     "resolve_calibrations_root",
     "resume_calibrate_stack",
     "run_calibrate_stack",
@@ -148,6 +153,57 @@ __all__ = (
 
 WORKFLOW_TYPE: WorkflowType = WorkflowType.CALIBRATE_STACK
 CALIBRATION_BUNDLE_SCHEMA: str = "mindie-calibration-bundle/1"
+_MAX_BUNDLE_BYTES: int = 50 * 1024 * 1024
+
+
+def read_calibration_manifest(
+    calibration_bundle: Path | str, *, failure: Callable[..., Exception],
+) -> tuple[dict[str, Any], Path]:
+    """Read and schema-validate a portable calibration bundle manifest with bounded I/O."""
+    raw_path = Path(calibration_bundle).expanduser()
+    manifest = raw_path
+    if raw_path.is_dir():
+        latest = raw_path / "calibration_bundle.v2.json"
+        manifest = latest if latest.is_file() else raw_path / "calibration_bundle.v1.json"
+    try:
+        if not manifest.is_file():
+            raise failure(
+                f"Calibration bundle not found: {manifest}",
+                error_code="CALIBRATION_BUNDLE_NOT_FOUND",
+                remediation="Pass an existing calibration_bundle.v1.json path or bundle directory.",
+            )
+        if not manifest.resolve().is_relative_to(manifest.parent.resolve()):
+            raise failure(f"Calibration bundle manifest escapes bundle directory: {manifest}")
+        result = safe_read_bounded(manifest, root=manifest.parent, max_bytes=_MAX_BUNDLE_BYTES)
+    except TimeoutError:
+        raise
+    except PreconditionError as exc:
+        raise failure(str(exc)) from exc
+    except OSError as exc:
+        raise failure(
+            f"Cannot read calibration bundle {manifest}: {exc}",
+            error_code="CALIBRATION_BUNDLE_UNREADABLE",
+            remediation="Verify file permissions and path for --calibration-bundle.",
+        ) from exc
+    if result.truncated:
+        raise failure(
+            f"Calibration bundle exceeds {_MAX_BUNDLE_BYTES} bytes: {manifest} ({result.total_bytes} bytes)",
+            error_code="CALIBRATION_BUNDLE_TOO_LARGE",
+        )
+    try:
+        doc = json.loads(result.data.decode("utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise failure(f"Invalid JSON in calibration bundle {manifest}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise failure(f"Calibration bundle {manifest} must contain a JSON object.")
+    schema = str(doc.get("schema") or doc.get("schema_version") or "").strip()
+    if schema not in CALIBRATION_BUNDLE_SCHEMAS:
+        raise failure(f"Unsupported calibration bundle schema {schema!r}.")
+    try:
+        assert_no_blackbox_luts(doc)
+    except ValueError as exc:
+        raise failure(str(exc), error_code="CALIBRATION_FIREWALL_BLACKBOX_REJECTED") from exc
+    return doc, manifest
 CALIBRATION_MANIFEST_SCHEMA: str = "mindie-calibration-manifest/1"
 ONE_LAYER_ALIGNMENT_SCHEMA: str = "mindie-calibrate-one-layer-alignment/1"
 CALIBRATION_PHASE_A_STAGE_IDS: tuple[str, ...] = ("env_abi", "l0_curves", "hccl_fabric")
@@ -187,7 +243,8 @@ _PHASE_B_STAGE_IDS: frozenset[str] = frozenset({"one_layer_subgraph", "sim_recon
 _DEFAULT_ONE_LAYER_ARCHETYPES: tuple[str, ...] = ("dense_gqa", "mla_moe")
 _ONE_LAYER_ARCHETYPE_CONFIGS: Mapping[str, dict[str, Any]] = {
     "dense_gqa": {
-        "model_type": "synthetic_dense_gqa",
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
         "hidden_size": 4096,
         "intermediate_size": 11008,
         "num_hidden_layers": 1,
@@ -199,7 +256,8 @@ _ONE_LAYER_ARCHETYPE_CONFIGS: Mapping[str, dict[str, Any]] = {
         "torch_dtype": "bfloat16",
     },
     "mla_moe": {
-        "model_type": "synthetic_mla_moe",
+        "model_type": "deepseek_v3",
+        "architectures": ["DeepseekV3ForCausalLM"],
         "hidden_size": 4096,
         "intermediate_size": 8192,
         "moe_intermediate_size": 2048,

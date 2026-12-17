@@ -123,17 +123,21 @@ def test_live_gdn_packed_storage_views_and_inplace_state_ref(tmp_path: Path) -> 
         assert tuple(math.prod(shape) for shape in out_shapes) == expected_out_counts[:len(out_shapes)]
 
 
-def test_live_constant_pad_nd_and_real_scalar_fill(tmp_path: Path) -> None:
-    """Verify ConstantPadNd zero padding without spurious Fill and real BOOL/INT32 Fill shapes."""
+@pytest.mark.parametrize(("dtype", "width"), (("bfloat16", 6144), ("float32", 128)))
+def test_live_constant_pad_nd_and_real_scalar_fill(tmp_path: Path, dtype: str, width: int) -> None:
+    """Capture right padding of a hidden row or FP32 logits and the two scalar fills."""
     visible_live_phy_ids()
     torch, torch_npu = require_live_npu()
     ordinal = torch.npu.current_device()
     device = torch.device("npu", ordinal)
 
-    x = torch.ones((1, 6144), dtype=torch.bfloat16, device=device)
+    element_type = torch.float32 if dtype == "float32" else torch.bfloat16
+    x = torch.ones((1, width), dtype=element_type, device=device)
     bool_buf = torch.empty((4,), dtype=torch.bool, device=device)
     int_buf = torch.empty((1, 2048), dtype=torch.int32, device=device)
 
+    zeros = torch.zeros((4, width), dtype=element_type, device=device)
+    torch.cat((x, zeros[:3]), dim=0)
     torch.nn.functional.pad(x, (0, 0, 0, 3), mode="constant", value=0.0)
     bool_buf.fill_(True)
     int_buf.fill_(7)
@@ -147,12 +151,14 @@ def test_live_constant_pad_nd_and_real_scalar_fill(tmp_path: Path) -> None:
         on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
     ) as capture:
         padded = torch.nn.functional.pad(x, (0, 0, 0, 3), mode="constant", value=0.0)
+        concatenated = torch.cat((x, zeros[:3]), dim=0)
         bool_buf.fill_(True)
         int_buf.fill_(7)
         torch.npu.synchronize()
         capture.step()
 
-    assert tuple(padded.shape) == (4, 6144)
+    assert tuple(padded.shape) == (4, width) and padded.dtype == x.dtype
+    assert concatenated.dtype == x.dtype and torch.equal(concatenated.cpu(), padded.cpu())
     assert float(padded[0].float().mean().item()) == pytest.approx(1.0, rel=1e-3)
     assert float(padded[1:].float().abs().max().item()) == 0.0
     assert bool(bool_buf.cpu().all().item())
@@ -161,7 +167,16 @@ def test_live_constant_pad_nd_and_real_scalar_fill(tmp_path: Path) -> None:
     (details,) = tmp_path.rglob("kernel_details.csv")
     kernels = read_kernel_details(details)
     pad_types = [k.kernel_type for k in kernels if "ConstantPadNd" in k.name]
+    cat, = (k for k in kernels if k.kernel_type == "ConcatD")
+    assert (1, width) in cat.input_shapes and (3, width) in cat.input_shapes
+    assert (4, width) in _parse_shapes(cat.output_shapes)
     assert "PadV3" in pad_types
+    if dtype == "float32":
+        assert "Cast" not in pad_types
+        assert any(
+            k.kernel_type == "PadV3" and (1, width) in k.input_shapes and (4, width) in _parse_shapes(k.output_shapes)
+            for k in kernels
+        )
     assert "Fill" not in pad_types
     fill_kernels = [k for k in kernels if k.kernel_type == "Fill"]
     fill_shapes = [

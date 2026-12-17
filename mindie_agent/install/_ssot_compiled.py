@@ -152,6 +152,22 @@ HOST_PROFILES: MappingProxyType[str, MappingProxyType[str, object]] = MappingPro
                 'posix_uses_xdg_config': False,
             }
         ),
+        'zcode': MappingProxyType(
+            {
+                'host_id': 'zcode',
+                'family': 'claude_wb',
+                'tier': 2,
+                'semver_range': '>=0.1.0,<10.0.0',
+                'mcp_transport': 'static_json_abs_path',
+                'hooks_count': 0,
+                'binary_names': ('zcode',),
+                'config_env_vars': ('ZCODE_HOME',),
+                'default_config_rel_posix': ('.zcode',),
+                'default_config_rel_win': ('.zcode',),
+                'win_uses_appdata': False,
+                'posix_uses_xdg_config': False,
+            }
+        ),
     }
 )
 

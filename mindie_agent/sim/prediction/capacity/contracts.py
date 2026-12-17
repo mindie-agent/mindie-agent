@@ -20,13 +20,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence, Set
-from dataclasses import dataclass, field
-from typing import TypeAlias, TypedDict, TypeGuard, TypeVar
+from dataclasses import dataclass
+from typing import TypeAlias, TypedDict, TypeVar
 
 from mindie_agent.sim.ir.bindings import HBM as HBM
 from mindie_agent.sim.ir.bindings import HOST_DRAM as HOST_DRAM
 from mindie_agent.sim.ir.bindings import SSD_NVME as SSD_NVME
 from mindie_agent.sim.ir.bindings import StoragePoolId as StoragePoolId
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease as BounceBufferLease
 
 from ..runtime.contracts import Event, LocalBoundaryToken
@@ -35,6 +36,13 @@ from ..runtime.contracts import Event, LocalBoundaryToken
 @dataclass(frozen=True, slots=True)
 class _LedgerBoundary(LocalBoundaryToken):
     """A real completed boundary token for legacy name-based grant/reader calls."""
+
+
+_T = TypeVar("_T")
+
+
+def _slot_value(slot: Slot[_T]) -> _T | None:
+    return slot.value if slot.present else None
 
 
 _HoldBindingValue: TypeAlias = str | int | Event | LocalBoundaryToken | tuple[float | tuple[float, ...], ...] | None
@@ -47,44 +55,32 @@ class _HoldBinding:
 
 
 @dataclass(frozen=True, slots=True)
-class _HoldSnapshotFields:
+class _HoldSnapshot:
+    """One consumer's registered backing range, version and binding facts."""
+
     stages: tuple[float, ...]
     host_dram: float
     version: int
-    staging: tuple[float, ...] = field(default_factory=tuple)
-    binding_fields: tuple[_HoldBinding, ...] = ()
-    #: The same backing split by physical rank.  Empty keeps the legacy
-    #: stage-level call shape; a placement-aware caller fills one row per rank.
-    rank_stages: tuple[tuple[float, ...], ...] = ()
-    rank_staging: tuple[tuple[float, ...], ...] = ()
-
-
-class _HoldSnapshot(_HoldSnapshotFields):
-    """One consumer's registered backing range, version and binding facts."""
-
-    __slots__ = ()
-
-    def __init__(
-        self,
-        stages: tuple[float, ...],
-        host_dram: float,
-        version: int,
-        staging: Sequence[float] = (),
-        binding: tuple[tuple[str, _HoldBindingValue], ...] | None = None,
-        rank_stages: tuple[tuple[float, ...], ...] = (),
-        rank_staging: tuple[tuple[float, ...], ...] = (),
-        *,
-        binding_fields: tuple[_HoldBinding, ...] = (),
-    ) -> None:
-        if binding is not None:
-            binding_fields = tuple(_HoldBinding(name, value) for name, value in binding)
-        _HoldSnapshotFields.__init__(
-            self, stages, host_dram, version, tuple(staging), binding_fields, rank_stages, rank_staging,
-        )
+    staging: tuple[float, ...]
+    rank_stages: tuple[tuple[float, ...], ...]
+    rank_staging: tuple[tuple[float, ...], ...]
+    ranges: tuple[float | tuple[float, ...], ...]
+    storage: Slot[str] = EMPTY_SLOT
+    generation: Slot[int] = EMPTY_SLOT
+    event: Slot[Event | LocalBoundaryToken] = EMPTY_SLOT
 
     @property
     def binding(self) -> tuple[tuple[str, _HoldBindingValue], ...]:
         return tuple((row.name, row.value) for row in self.binding_fields)
+
+    @property
+    def binding_fields(self) -> tuple[_HoldBinding, ...]:
+        return (
+            _HoldBinding("event", _slot_value(self.event)),
+            _HoldBinding("generation", _slot_value(self.generation)),
+            _HoldBinding("ranges", self.ranges),
+            _HoldBinding("storage", _slot_value(self.storage)),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,12 +203,8 @@ def _union_bytes(ranges: Iterable[tuple[float, float]]) -> float:
 _OwnerSpanInput: TypeAlias = Iterable[int | Iterable[int | float | str]]
 
 
-def _is_owner_mapping(raw: _OwnerSpanInput | Mapping[str, _OwnerSpanInput | None]) -> TypeGuard[Mapping[str, _OwnerSpanInput | None]]:
-    return isinstance(raw, Mapping)
-
-
 def _normalise_owner_spans(
-    raw: _OwnerSpanInput | Mapping[str, _OwnerSpanInput | None] | None, width: int,
+    raw: _OwnerSpanInput | None, width: int,
 ) -> tuple[tuple[int, int], ...] | None:
     """Normalise the T05 token-owner partition for ``width`` physical ranks.
 
@@ -221,10 +213,6 @@ def _normalise_owner_spans(
     legacy stage-level behaviour; an explicit partition is never replaced by
     a stage average.
     """
-    if raw is None:
-        return None
-    if _is_owner_mapping(raw):
-        raw = raw.get("token_spans") or raw.get("spans") or raw.get("rows")
     if raw is None:
         return None
     items = tuple(raw)

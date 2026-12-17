@@ -18,5 +18,5 @@ Inherits [root `AGENTS.md`](../AGENTS.md). Owns the 300K-line unit, integration,
 ```bash
 python3 scripts/ci/select_tests.py --base HEAD~1
 python3 -m pytest -q -m "not live_npu and not live_host and not archive_integration" <selected_paths>
-MINDIE_LIVE_NPU=1 python3 -m pytest -ra -m live_npu tests/workflows/test_profile_capture_live_npu.py tests/profiler tests/sim/test_stage_e_foundation_live_npu.py tests/scripts/test_stage_e_closure_clis_live_npu.py
+MINDIE_LIVE_NPU=1 python3 -m pytest -ra -m live_npu tests/workflows/test_calibrate_stack_live_npu.py tests/profiler tests/sim/test_stage_e_foundation_live_npu.py tests/scripts/test_stage_e_closure_clis_live_npu.py
 ```

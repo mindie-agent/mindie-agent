@@ -120,7 +120,7 @@ def _record_curl_invocation(bin_dir: Path, marker: Path) -> None:
 @pytest.mark.parametrize(
     ("selector", "expected"),
     [
-        (("--host", "all"), ["codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp"]),
+        (("--host", "all"), ["codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode"]),
         (("--host", "oc, CC", "--host=oc", "--host", "dsh,kimi"), ["oc", "cc", "dsh", "kimi"]),
         (("--host", "auto,cc", "--host", "cc"), ["codex", "cc"]),
         (("--host", "all,unknown"), None),

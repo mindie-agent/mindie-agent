@@ -90,9 +90,9 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.capacity import Memory
-from mindie_agent.sim.prediction.capacity.cache import _COMPONENT_POOL_MAP
+from mindie_agent.sim.prediction.capacity.cache import _COMPONENT_POOL_MAP, _CohortBytes
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import (
     ModelingError,
     _elem_bits_for_dtype,
@@ -322,7 +322,7 @@ def test_c8_mla_128k_mtp_component_conservation() -> None:
         expert=ExpertOverrides(layers=4),
         admission_tier="structural_probe",
     )
-    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
+    case = resolve_deployment(resolve_scenario(spec)).as_case()
     auxiliary = case.model.auxiliary.value
     draft = auxiliary.mtp.value
     recurrent = next(layer for layer in case.model.layer_plans if layer.attention == "kda")
@@ -351,10 +351,10 @@ def test_c8_mla_128k_mtp_component_conservation() -> None:
     c8_static, = memory.c8_static_channel_scale_by_stage
     separate = memory._assemble_stage_die_cache_pool(
         stage=0, b_int=batch, alloc_stage=alloc, valid_stage=valid, group_part=None,
-        group_payload_b=0, group_meta_b=0, cohort_alloc={}, cohort_valid={},
+        group_payload_b=0, group_meta_b=0, cohort_alloc=_CohortBytes(), cohort_valid=_CohortBytes(),
         hybrid_b=plain_receipt, hybrid_1=None, rank_base_per_req_b=0, c8_static_b=c8_static,
         hbm_ratio=1.0, proj_staging_b=0, pool_map=_COMPONENT_POOL_MAP,
-    )
+    ).to_wire()
     for stage, pool in ((subsumed, receipt), (separate, plain_receipt)):
         components = stage["components_batch"]
         assert stage["kv_alloc"] >= stage["kv_valid"] > 0

@@ -30,7 +30,7 @@ from mindie_agent.sim.prediction.results import (
     resolve_operator_kernel_binding,
 )
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import _resolve_providers
+from mindie_agent.sim.resolve.deployment import _resolve_providers
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.spec import HardwareTarget, RuntimeEnv, SimulationSpec, VerifyRequest

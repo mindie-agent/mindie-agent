@@ -40,4 +40,14 @@ def test_w3d_declarative_core_type_and_capture_parity() -> None:
     assert (k31["s0.l1.expert_down"][0], k31["s0.l1.router"][0], k31["s0.l0.linear_qkvbfg_a"][0]) == ("MIX", "MIX", "AIC")
     assert all(k31[oid][1] == "eager" for oid in ("embedding", "embedding.mask", "embedding_allreduce", "final_norm", "lm_head", "logits_gather"))
     d32 = _eval0(compose_case("deepseek-v3.2", "Ascend910_9362", tp=4, ep=4, layers=4, quant="w8a8", graph_capture_mode="full", mtp_proposal_tokens=1, mtp_acceptance_length=1.0, admission_mode=_PROBE))
-    assert (d32["s0.l3.expert_down"][0], d32["s0.l3.router"][0], d32["embedding"][1], d32["lm_head"][1], d32["accept"][1], d32["draft0.s0.l0.mla_prolog.native"][1]) == ("MIX", "AIC", "aclgraph_full", "eager", "eager", "aclgraph_full")
+    assert (d32["s0.l3.expert_down"][0], d32["s0.l3.router"][0], d32["embedding"][1], d32["lm_head"][1], d32["accept"][1]) == ("MIX", "AIC", "aclgraph_full", "eager", "eager")
+    # The indexed MTP draft emits a decomposed prolog. All of its launches
+    # must remain captured, just like the fused target prolog.
+    assert all(d32[f"s0.l{layer}.mla_prolog.native"] == ("MIX", "aclgraph_full") for layer in range(4))
+    for name, core in (
+        ("qkv_a_proj_act_quant", "AIV"), ("qkv_a_proj", "MIX"), ("q_norm", "AIV"),
+        ("q_b_act_quant", "AIV"), ("q_b", "MIX"), ("kv_norm", "AIV"),
+        ("rope", "AIV"), ("kv_cache_store", "AIV"), ("indexer", "MIX"),
+        ("q_absorb", "AIC"), ("attn", "MIX"),
+    ):
+        assert d32[f"draft0.s0.l0.{name}"] == (core, "aclgraph_full")

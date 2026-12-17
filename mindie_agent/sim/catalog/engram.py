@@ -50,14 +50,14 @@ from mindie_agent.sim.catalog.ops import (
 )
 from mindie_agent.sim.catalog.projection_roles import parameter_node, tag_parameter_node
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import (
     AxisName,
     OpFamilyId,
     ParameterSelectorId,
     SymbolName,
 )
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.logical_graph import CaptureIntentSpec, LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     LogicalMatrixGeometry,
@@ -206,10 +206,12 @@ def _resolve_engram_transfer_mode(engram: EngramSpec) -> str:
 def _engram_batch_hash_logical(
     *, prefix: str, stage: int, layer: int, mode: str, requests: tuple[str, ...],
     tokens: int, engram: EngramSpec, table_count: int,
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> tuple[LogicalOpNode, ...]:
     columns, per_token_steps = engram.lookups_per_token_per_table, max(1, len(requests).bit_length())
     inputs = tuple(
         vector_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.{name}", deps=(), dtype=dtype, family="elementwise", shape=shape,
             stage=stage, layer=layer, phase=mode, requests=requests,
             ports=OpPortContract(primary_output=Slot.of(PortName(name)), materialized=Slot.of(False)),
@@ -221,12 +223,14 @@ def _engram_batch_hash_logical(
         )
     )
     req_index = vector_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_request_index", deps=(inputs[0].op_id,), dtype="int32", family="elementwise",
         shape=(tokens, per_token_steps), stage=stage, layer=layer, phase=mode, requests=requests,
         ports=OpPortContract(tensor_outputs=(TensorGeometry(PortName("req_ids"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((tokens,))),)),
         execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("_engram_req_index_kernel")), launch_count=Slot.of(1))),
     )
     hash_ids = vector_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_hash_ids", deps=(*(op.op_id for op in inputs[1:]), req_index.op_id),
         dtype="int64", family="engram_query", semantic_family="engram_ngram_query_construction",
         shape=(tokens, table_count, columns), stage=stage, layer=layer, phase=mode, requests=requests,
@@ -245,6 +249,7 @@ def _lower_engram_table_logical(
     requests: tuple[str, ...], runtime: Software, response_dtype: str,
     node_ranks: Slot[int] = EMPTY_SLOT, edp_slot_tokens: Slot[int] = EMPTY_SLOT,
     lookup_ids: Slot[Sequence[int]] = EMPTY_SLOT, cache_line_bytes: int = DEFAULT_CACHE_LINE_BYTES,
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> tuple[list[LogicalOpNode], str]:
     """[Cohesive-Pipeline] Lower one Engram table into pure SSA ``LogicalOpNode``s."""
     tp, edp, local_heads = _engram_shard_dims(engram, parallel, runtime, node_ranks=node_ranks)
@@ -253,19 +258,25 @@ def _lower_engram_table_logical(
     local_lookups, columns = (slot * edp) * local_heads, engram.lookups_per_token_per_table
     shape = (tokens, columns)
     query = vector_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_query_t{table.table_id}", deps=(hash_ids,), stage=stage, layer=plan.index,
         requests=requests, dtype="int64", family="view", phase=mode, shape=shape,
-        ports=OpPortContract(materialized=Slot.of(False), tensor_outputs=(TensorGeometry(
-            PortName("hash_ids"), dtype=Slot.of(DTypeCode.INT64), shape=Slot.of(shape),
-            layout=Slot.of(TensorLayoutDeclaration(
-                shape=Slot.of(shape), storage_shape=Slot.of((tokens, table_count, columns)),
-                strides=(table_count * columns, 1), offset=table_slot * columns,
-            )),
-        ),)),
+        ports=OpPortContract(
+            alias_of=Slot.of(NodeId(hash_ids)), materialized=Slot.of(False), materialization=Slot.of("view"),
+            primary_output=Slot.of(PortName("hash_ids")),
+            tensor_outputs=(TensorGeometry(
+                PortName("hash_ids"), dtype=Slot.of(DTypeCode.INT64), shape=Slot.of(shape),
+                layout=Slot.of(TensorLayoutDeclaration(
+                    shape=Slot.of(shape), storage_shape=Slot.of((tokens, table_count, columns)),
+                    strides=(table_count * columns, 1), offset=table_slot * columns,
+                )),
+            ),),
+        ),
         execution=OpExecutionContract(lowering=OpLoweringContract(launch_count=Slot.of(0))),
     )
     edp_sharding, table_work = _edp_sharding(edp, parallel), OpTokenWorkContract(table_id=Slot.of(table.table_id))
     id_exchange = comm_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_ids_t{table.table_id}", deps=(query.op_id,), stage=stage, layer=plan.index,
         requests=requests, family="engram_ids", phase=mode, dtype="int32", shape=(slot * edp, columns),
         sharding=edp_sharding, execution=OpExecutionContract(token_work=table_work),
@@ -291,6 +302,7 @@ def _lower_engram_table_logical(
         host_work = replace(table_work, charged_lookups=Slot.of(charged_lookups), parameter_id=param_slot if skip_device_gather else EMPTY_SLOT)
         host_mem = OpMemoryContract(storage_mode=storage_slot, random_row_cache_line_bytes=Slot.of(read_bytes) if skip_device_gather else EMPTY_SLOT)
         host = vector_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.engram_host_t{table.table_id}", deps=(id_exchange.op_id,), stage=stage, layer=plan.index,
             requests=requests, family="engram_rh2d", phase=mode, dtype=response_dtype if skip_device_gather else "bf16",
             shape=(local_lookups, engram.width), quant_contract=out_fmt if skip_device_gather else OpQuantContract(),
@@ -317,6 +329,7 @@ def _lower_engram_table_logical(
             case _:
                 device_dtype = "bf16"
         gather = vector_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.engram_gather_t{table.table_id}", deps=gather_deps, stage=stage, layer=plan.index,
             requests=requests, dtype=device_dtype, family="engram_gather", phase=mode,
             semantic_family="engram_device_table_gather_dequant", shape=(local_lookups, engram.width),
@@ -331,6 +344,7 @@ def _lower_engram_table_logical(
         response_deps = (gather.op_id,)
     if edp > 1:
         edp_exchange = comm_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.engram_response_t{table.table_id}", deps=response_deps, stage=stage, layer=plan.index,
             requests=requests, family="alltoall", phase=mode, dtype=response_dtype, shape=(local_lookups, engram.width),
             sharding=edp_sharding, execution=OpExecutionContract(token_work=table_work),
@@ -339,6 +353,7 @@ def _lower_engram_table_logical(
         response_deps = (edp_exchange.op_id,)
     gather_rows = local_lookups * tp
     tp_gather = comm_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_broadcast_t{table.table_id}", deps=response_deps, stage=stage, layer=plan.index,
         requests=requests, family="allgather" if tp > 1 else "engram_broadcast", phase=mode, dtype=response_dtype,
         shape=(gather_rows, engram.width),
@@ -357,6 +372,7 @@ def _lower_engram_logical(
     edp_slot_tokens: Slot[int] = EMPTY_SLOT,
     lookup_ids_by_table: Mapping[int, Sequence[int]] | None = None,
     cache_line_bytes: int = DEFAULT_CACHE_LINE_BYTES,
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> tuple[list[LogicalOpNode], str]:
     """Emit pure SSA ``LogicalOpNode`` sequence for one Engram layer."""
     if not model.engram.present:
@@ -365,6 +381,7 @@ def _lower_engram_logical(
     from mindie_agent.sim.catalog.qwen4_exp import is_qwen4_exp_ple, lower_ple_logical
     if is_qwen4_exp_ple(model.engram):
         return lower_ple_logical(
+            capture_intent=capture_intent,
             prefix=prefix, plan=plan, stage=stage, deps=deps, model=model, parallel=parallel,
             quant=quant, mode=mode, padded_tokens=padded_tokens, views=views, runtime=Slot.of(runtime),
         )
@@ -382,7 +399,7 @@ def _lower_engram_logical(
     hash_prefix = f"{prefix.rsplit('.l', 1)[0]}.l{hash_layer}"
     hash_ids = f"{hash_prefix}.engram_hash_ids"
     if plan.index == hash_layer:
-        nodes.extend(_engram_batch_hash_logical(prefix=hash_prefix, stage=stage, layer=hash_layer, mode=mode, requests=requests, tokens=tokens, engram=engram, table_count=len(engram.tables)))
+        nodes.extend(_engram_batch_hash_logical(capture_intent=capture_intent, prefix=hash_prefix, stage=stage, layer=hash_layer, mode=mode, requests=requests, tokens=tokens, engram=engram, table_count=len(engram.tables)))
     response_lists: list[str] = []
     for table_slot, table in enumerate(engram.tables):
         if table.layer_id != plan.index:
@@ -392,6 +409,7 @@ def _lower_engram_logical(
             if lookup_ids_by_table is not None and table.table_id in lookup_ids_by_table else EMPTY_SLOT
         )
         table_nodes, response_id = _lower_engram_table_logical(
+            capture_intent=capture_intent,
             prefix=prefix, table=table, engram=engram, plan=plan, stage=stage, hash_ids=hash_ids,
             table_slot=table_slot, table_count=len(engram.tables), parallel=parallel, mode=mode,
             padded_tokens=tokens, requests=requests, runtime=runtime, response_dtype=model.activation_dtype,
@@ -403,6 +421,7 @@ def _lower_engram_logical(
     if not response_lists:
         raise ModelingError(f"catalog_engram_table_not_at_layer:{plan.index}")
     join = comm_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_response_join", deps=tuple(response_lists), stage=stage, layer=plan.index,
         requests=requests, family="barrier", phase=mode, dtype=model.activation_dtype,
         shape=(tokens, engram.columns_per_table * engram.width),
@@ -414,6 +433,7 @@ def _lower_engram_logical(
         if table.layer_id != plan.index:
             continue
         gate = gemm_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.engram_gate_t{table.table_id}", deps=(join.op_id,), stage=stage, layer=plan.index,
             requests=requests, m=tokens, n=(hc_mult + 1) * h, k=engram.columns_per_table * engram.width,
             quant=quant, category="engram_gate", phase=mode, family="gemm", semantic_family="engram_gate_projection",
@@ -429,6 +449,7 @@ def _lower_engram_logical(
             raise ModelingError(f"catalog_engram_rotation_block_invalid:{h}%{rot_block}")
         rot_m = branch_rows * (h // rot_block)
         rotate = LogicalOpNode(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.engram_rotate", semantic_kind="gemm", layer_idx=plan.index, role=logical_role(mode),
             logical_inputs=(), logical_outputs=(TensorSpec("output", (rot_m, rot_block), DTypeCode.FP32, rot_m * rot_block * FP32_BYTES),),
             data_deps=(deps,), control_deps=(), quant_role="gemm",
@@ -442,6 +463,7 @@ def _lower_engram_logical(
         nodes.append(rotate)
         apply_deps = (*apply_deps, rotate.op_id)
     apply = vector_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.engram_apply", deps=apply_deps, stage=stage, layer=plan.index, requests=requests,
         dtype=model.activation_dtype, family="engram_apply", phase=mode, semantic_family="engram_hyper_connection_gate",
         shape=(tokens, hc_mult, h), execution=OpExecutionContract(pointwise=OpPointwiseContract(hc_mult=Slot.of(hc_mult))),

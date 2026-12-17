@@ -58,6 +58,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.fusion_regions import lookup_or
 from mindie_agent.sim.prediction.graph import GraphKey, SemanticGraphCache, semantic_graph_key
 from mindie_agent.sim.prediction.program.physical_key import normalize_graph_value
+from mindie_agent.sim.prediction.values.iteration_work import iteration_wire_bytes
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.device_input import DispatchSyncSpec, StarsSpec, SubtileWaveSpec
@@ -203,13 +204,6 @@ PreparedCohort = PreparedLogicalCohort
 
 def _nodes(value: _LogicalPlan) -> _LogicalGraph:
     return tuple(value.nodes) if isinstance(value, _HasNodes) else tuple(value)
-
-
-def _node_wire_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.wire_bytes.present:
-        return float(node.sharding.wire_bytes.value)
-    work = node.execution.lowering.resource_work
-    return float(work.value.hccl_bytes) if work.present else 0.0
 
 
 @_bounded_lru_cache(maxsize=_CONTRACT_KEY_MEMO_LIMIT)
@@ -767,7 +761,7 @@ def prove_homogeneous_cohort_logical(
         if node.source_boundary:
             quotient = False
             reasons.append("source_bound_collective")
-        if _node_wire_bytes(node) > 0:
+        if iteration_wire_bytes(node) > 0:
             quotient = False
             reasons.append("shared_link_demand")
         tr = node.execution.transport

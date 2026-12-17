@@ -59,7 +59,7 @@ def _make_unified_source_tree(root: Path, *, marker: str = "v1") -> Path:
         "mindie_agent/__main__.py": "def main():\n    return 0\n",
         "mindie_agent/core/__init__.py": "CORE = True\n",
         "mindie_agent/workflows/__init__.py": "",
-        "mindie_agent/workflows/model_advisor.py": (
+        "mindie_agent/workflows/calibrate_stack.py": (
             f"import yaml, packaging\nMARKER = {marker!r}\n"
             "def main():\n    return 0\n"
         ),
@@ -288,7 +288,7 @@ def test_cold_probe_returns_false_for_dotted_entry_point_and_dependency(tmp_path
         assert process.exit_code == 0, process.stderr
         return ex.RemoteExecResult(True, 0, process.stdout.decode(), process.stderr.decode())
 
-    entry = "mindie_agent.workflows.model_ceiling"
+    entry = "mindie_agent.sim.cli.ceiling"
     probe = ex._probe_remote_package(
         "cold", "mindie-agent", sys.executable, cold_runner, entry_point=entry,
         runtime_dependencies=("mindie_agent.workflow_dependency",),
@@ -335,7 +335,7 @@ def test_p1_6_canonical_wheel_carries_requires_dist_and_build_digest(tmp_path: P
     with zipfile.ZipFile(whl_path, "r") as zf:
         names = set(zf.namelist())
         assert all(entry.date_time == zipfile.ZipInfo().date_time for entry in zf.infolist())
-        assert "mindie_agent/workflows/model_advisor.py" in names
+        assert "mindie_agent/workflows/calibrate_stack.py" in names
         assert "mindie_agent/sim/__main__.py" in names
         assert "mindie_agent/profiler/__main__.py" in names
         metadata = zf.read("mindie_agent-0.2.0.dist-info/METADATA").decode("utf-8")
@@ -383,7 +383,7 @@ def test_concurrent_cold_installs_share_one_complete_environment(tmp_path: Path,
     stamp = (Path(site) if site else directory) / ".mindie-build-digest"
     assert stamp.read_text().strip() == digest
     assert sum("Successfully installed" in out for out in outputs) == 1
-    assert list(directory.glob("**/mindie_agent/workflows/model_advisor.py"))
+    assert list(directory.glob("**/mindie_agent/workflows/calibrate_stack.py"))
 
 
 @pytest.mark.tier1
@@ -493,7 +493,7 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
         stage_cache_dir=stage_cache,
         remote_runner=_local_sh_runner,
         push_file_fn=_local_push,
-        entry_point="mindie_agent.workflows.model_advisor",
+        entry_point="mindie_agent.workflows.calibrate_stack",
     )
     assert from_cache_1 is False
     assert dig_1 == expected_digest
@@ -512,7 +512,7 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
                 r1.remote_python_bin,
                 "-I",
                 "-c",
-                "import mindie_agent.workflows.model_advisor as ma; print(ma.MARKER)",
+                "import mindie_agent.workflows.calibrate_stack as cs; print(cs.MARKER)",
             ),
             deadline=Deadline.from_timeout(10.0),
         )
@@ -533,7 +533,7 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
         remote_runner=_local_sh_runner,
         push_file_fn=_local_push,
         bypass_cache=True,
-        entry_point="mindie_agent.workflows.model_advisor",
+        entry_point="mindie_agent.workflows.calibrate_stack",
     )
     assert from_cache_2 is False
     assert r2.mode == "already_compatible"
@@ -551,7 +551,7 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
             "mindie-agent", target_host="asc-real-venv", python_bin=base_python,
             discover_python=False, source_root=repo, stage_cache_dir=stage_cache,
             remote_runner=_local_sh_runner, push_file_fn=_local_push,
-            entry_point="mindie_agent.workflows.model_advisor",
+            entry_point="mindie_agent.workflows.calibrate_stack",
         )
         assert cache_hit is False
         assert repaired.mode == "already_compatible"
@@ -565,7 +565,7 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
         "mindie-agent", target_host="asc-real-venv", python_bin=base_python,
         discover_python=False, source_root=repo, stage_cache_dir=stage_cache,
         remote_runner=_local_sh_runner, push_file_fn=_local_push,
-        entry_point="mindie_agent.workflows.model_advisor",
+        entry_point="mindie_agent.workflows.calibrate_stack",
     )
     assert cache_hit is False
     assert repaired.mode == "wheel_installed"

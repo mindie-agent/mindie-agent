@@ -23,7 +23,7 @@
   Construct immutable templates in memory without runtime I/O.
 """
 
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiAttrTemplate,
     AbiSignatureTemplate,
     AbiSlotTemplate,
@@ -153,7 +153,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         abi_id="aclnnMatmul",
         family="matrix",
         ecosystem="cann_aclnn",
-        aliases=("Matmul", "MatMul", "MatMulV2", "MatMulV3", "torch.matmul", "aclnnMatmulWeightNz"),
+        aliases=("Matmul", "MatMul", "MatMulV2", "MatMulV3", "Mm", "aclnnMm", "torch.matmul", "aclnnMatmulWeightNz"),
         inputs=_MATMUL_INPUTS,
         outputs=_MATMUL_OUTPUTS,
         attrs=(*_MATMUL_DERIVED_ATTRS, _CUBE_MATH),

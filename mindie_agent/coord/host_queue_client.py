@@ -49,6 +49,7 @@ from mindie_agent.coord.api import (
     DEFAULT_HOST_STATE_DIR,
     HOST_QUEUE_PROTOCOL_VERSION,
     LEASE_RECEIPT_SCHEMA_VERSION,
+    MAX_HEARTBEAT_TTL_S,
     SERVICE_PORT_MAX,
     SERVICE_PORT_MIN,
     STOP_DRAIN_S,
@@ -1130,10 +1131,17 @@ class HostQueueClient:
         reg = self._registry if self._registry is not None else load_machines()
         found = reg.get(host_or_record)
         if found is None:
+            empty_reg = not reg.path.exists() or not reg.machines
+            remote_hint = (
+                " If you ran this inside `remote_Bash` on a target server, run `mindie-agent lease` "
+                "on the local coordinator workstation where `~/.mindie/machines.json` lives instead."
+                if empty_reg
+                else ""
+            )
             raise HostQueueError(
                 "MACHINE_NOT_FOUND",
                 f"Unknown host alias {host_or_record!r}",
-                f"Register {host_or_record!r} in ~/.mindie/machines.json first.",
+                f"Register {host_or_record!r} in ~/.mindie/machines.json first.{remote_hint}",
                 exit_code=ExitCode.USAGE_ERROR,
             )
         return found
@@ -1493,8 +1501,8 @@ class HostQueueClient:
     ) -> LeaseReceipt:
         """Renew an active lease TTL using its epoch and monotonic fence_token."""
         rec = self._resolve_machine(host)
-        if ttl_s is not None and (not math.isfinite(ttl_s) or ttl_s <= 0):
-            raise ValueError("Heartbeat TTL must be finite and positive")
+        if ttl_s is not None and (not math.isfinite(ttl_s) or ttl_s <= 0 or ttl_s > MAX_HEARTBEAT_TTL_S):
+            raise ValueError(f"Heartbeat TTL must be finite in (0, {MAX_HEARTBEAT_TTL_S:g}] seconds")
         resp = self._rpc(
             rec,
             "heartbeat",

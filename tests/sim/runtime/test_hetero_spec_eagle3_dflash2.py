@@ -76,7 +76,11 @@ def test_dflash_block_at_seven_proposals(target: str, method: str, checkpoint: s
     built = build_logical_graph(step)
     by_id = _by_id(built.nodes_by_rank[0][1])
     assert "accept" in by_id
-    assert by_id["draft0.query_embedding"].logical_outputs[0].shape == (8, draft.hidden_size)
+    assert draft.uses_block_vocab_embedding
+    embedding = by_id["draft0.embedding"]
+    assert embedding.semantic_kind == "embedding"
+    assert embedding.logical_outputs[0].shape == (8, draft.hidden_size)
+    assert embedding.op_id in by_id["draft0.s0.l0.norm1"].data_deps
     assert by_id["draft0.proposals"].logical_outputs[0].shape == (7, draft.vocab_size)
     if variant:
         assert draft.block_scorer.present and draft.block_scorer.value.candidate_topk == 16
@@ -187,7 +191,8 @@ def test_kimi_mla_flashcomm1_passes_hidden_rows_to_sp():
     ))
     moe_step = resolve_step(moe_scenario, VerifyRequest(bs=1, ctx=4096, proposal_tokens=3, request_views=(_view("req", 3),)))
     by_id = _by_id(build_logical_graph(moe_step).nodes_by_rank[0][1])
-    assert by_id["draft0.query_embedding"].logical_outputs[0].shape == (3, moe_scenario.model_spec.hidden_size)
+    # DSpark consumes the anchor token plus three query positions on this stack.
+    assert by_id["draft0.embedding"].logical_outputs[0].shape == (4, moe_scenario.model_spec.hidden_size)
     assert "draft0.s0.l0.norm1" in by_id
     assert "draft0.proposals" in by_id
 

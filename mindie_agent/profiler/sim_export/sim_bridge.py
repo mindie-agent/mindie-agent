@@ -1411,7 +1411,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode = admission.get("stage_e_admission_mode")
     summary["stage_e_admission_mode"] = mode
     if production_flag and mode == SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value:
-        summary["predict_step_args"] = ["--admission-mode", mode]
+        summary["predict_step_args"] = ["--admission-tier", mode]
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0
 

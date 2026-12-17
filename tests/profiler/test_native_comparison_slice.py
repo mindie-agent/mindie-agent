@@ -22,6 +22,7 @@ import os
 import shutil
 import sys
 from copy import deepcopy
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -44,12 +45,11 @@ from mindie_agent.profiler.sim_export.sim_bridge import (
     predict_native_requests,
 )
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, OpFamilyId
+from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
-from mindie_agent.sim.ir.op_extended_contracts import (
-    MatrixBackingDeclaration,
-    MatrixExecutionDeclaration,
-)
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.fusion_regions import node_matrix_shape
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,34 +104,60 @@ requires_qbmm_supply = pytest.mark.skipif(
 )
 
 
-def _qbmm_abi_from_op(op: LogicalOpNode):
-    """Build the full r64 MXFP8 QBMM ABI from the selected sim operator only."""
-    matrix = op.execution.matrix.value_or(MatrixExecutionDeclaration())
-    backing = matrix.backing.value_or(MatrixBackingDeclaration())
+def _is_mla_output(op: LogicalOpNode) -> bool:
+    return op.semantic_kind == "gemm" and op.logical_attrs.linear_role == Slot.of(OpFamilyId("mla.o"))
+
+
+def _qbmm_abi_from_op(op: LogicalOpNode, kernel: PhysicalKernelOp):
+    """Qualify the r64 ABI against the matched kernel and its physical ports."""
+    matrix = kernel.spec
     quant = op.quant
-    recipe = op.execution.lowering.implementation.value_or(op.op_id.rsplit(".", 1)[-1])
-    if (op.semantic_kind != "gemm" or recipe != "output"
-            or backing.weight_representation.text_or("") != "fp8_block1x32_fp8_e8m0"
+    if (not _is_mla_output(op) or kernel.source_logical_ids != (op.op_id,)
+            or kernel.abi_binding.device_kernel_expansion != ("QuantBatchMatmulV3",)
+            or not isinstance(matrix, MatrixKernelSpec)
+            or not matrix.transpose_b or matrix.transpose_a
             or quant.activation_group_size.value_or(0) != 32
-            or quant.activation_scale_format.text_or("") != "fp8_e8m0"
-            or quant.weight_format.text_or("") != "fp8_e4m3"
-            or quant.activation_format.value_or(DTypeCode.BF16) != DTypeCode.FP8_E4M3
-            or quant.output_format.text_or("") != "bf16"):
+            or quant.activation_scale_format != Slot.of(DTypeCode.FP8_E8M0)
+            or quant.weight_scale_format != Slot.of(DTypeCode.FP8_E8M0)
+            or quant.weight_format != Slot.of(DTypeCode.FP8_E4M3)
+            or quant.input_format != Slot.of(DTypeCode.FP8_E4M3)
+            or quant.output_format != Slot.of(DTypeCode.BF16)):
         return None, "selected_operator_is_not_the_declared_mxfp8_qbmm"
-    m, n, k = (int(value) for value in node_matrix_shape(op))
+    m, n, k = node_matrix_shape(op)
+    if (m, n, k) != (matrix.m, matrix.n, matrix.k):
+        return None, "qbmm_matrix_geometry_mismatch"
     if n % 32 or k % 16:
         return None, "qbmm_weight_device_shape_not_divisible"
     pairs = ((k + 31) // 32 + 1) // 2
+    inputs = {port.port_name: port for port in kernel.input_ports}
+    if (set(inputs) != {"payload", "weight", "activation_scales"}
+            or len(kernel.input_ports) != 3 or len(kernel.output_ports) != 1):
+        return None, "qbmm_abi_slots_incomplete"
+    x, weight, scales = (inputs[name] for name in ("payload", "weight", "activation_scales"))
+    output, = kernel.output_ports
+    if (any(port.scales.kind != "e8m0_block1x32" or port.scales.group_size != 32
+            or port.scales.dtype != DTypeCode.FP8_E8M0 for port in (x, weight))
+            or x.scales.shape != (m, pairs, 2) or weight.scales.shape != (pairs, n, 2)
+            or scales.physical_shape != x.scales.shape or scales.dtype != x.scales.dtype):
+        return None, "qbmm_scale_plane_mismatch"
+    if (x.dtype != DTypeCode.FP8_E4M3 or weight.dtype != x.dtype or output.dtype != DTypeCode.BF16
+            or x.physical_shape != (m, k) or output.physical_shape != (m, n)
+            or any(port.storage_format != "ND" for port in (x, scales, output))):
+        return None, "qbmm_tensor_abi_mismatch"
+    nz = {"NZ", "FRACTAL_NZ", "FRACTAL_NZ_C0_32"}
+    if (matrix.layout_b not in nz or weight.storage_format not in nz
+            or weight.physical_shape != (n // 32, k // 16, 16, 32)):
+        return None, "qbmm_weight_nz_layout_unconfirmed"
     abi = native_abi_from_slots(
         "QuantBatchMatmulV3",
         [
-            {"shape": [m, k], "dtype": "fp8_e4m3", "layout": "ND"},
-            {"shape": [n // 32, k // 16, 16, 32], "dtype": "fp8_e4m3",
+            {"shape": list(x.physical_shape), "dtype": x.dtype.value, "layout": "ND"},
+            {"shape": list(weight.physical_shape), "dtype": weight.dtype.value,
              "layout": "FRACTAL_NZ"},
-            {"shape": [pairs, n, 2], "dtype": "fp8_e8m0", "layout": "ND"},
-            {"shape": [m, pairs, 2], "dtype": "fp8_e8m0", "layout": "ND"},
+            {"shape": list(weight.scales.shape), "dtype": weight.scales.dtype.value, "layout": "ND"},
+            {"shape": list(scales.physical_shape), "dtype": scales.dtype.value, "layout": "ND"},
         ],
-        [{"shape": [m, n], "dtype": "bf16", "layout": "ND"}],
+        [{"shape": list(output.physical_shape), "dtype": output.dtype.value, "layout": "ND"}],
     )
     if abi.get("status") != "complete":
         return None, "qbmm_abi_slots_incomplete"
@@ -141,7 +167,7 @@ def _qbmm_abi_from_op(op: LogicalOpNode):
 @lru_cache(maxsize=8)
 def _parsed_sim_case(model: str, hardware: str, quant: str):
     from mindie_agent.sim.resolve import resolve_scenario
-    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+    from mindie_agent.sim.resolve.deployment import resolve_deployment
     from mindie_agent.sim.spec import (
         ExpertOverrides,
         HardwareTarget,
@@ -161,18 +187,45 @@ def _parsed_sim_case(model: str, hardware: str, quant: str):
         admission_tier="counterfactual_hypothesis",
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case, *_ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     return scenario, case
+
+
+def _compile_mla_output(scenario, tokens: int) -> tuple[LogicalOpNode, PhysicalKernelOp]:
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.resolve import resolve_step
+    from mindie_agent.sim.spec import PrefillRequest
+
+    step = resolve_step(scenario, PrefillRequest(bs=1, prompt_len=tokens))
+    compiled = admit_and_compile_step(step, evaluate=False)
+    op, = (item for item in dict(compiled.build_result.nodes_by_rank)[0] if _is_mla_output(item))
+    kernel, = (item for item in dict(compiled.physical_plan.kernels_by_rank)[0]
+               if op.op_id in item.source_logical_ids)
+    return op, kernel
+
+
+def test_qbmm_output_identity_and_weight_layout_require_typed_evidence():
+    scenario, _ = _parsed_sim_case(CONDITIONS["model"], CONDITIONS["hardware"], CONDITIONS["quant"])
+    op, kernel = _compile_mla_output(scenario, tokens=1024)
+    # GLM-5.1 has a 6144-wide residual and 64 heads with 256 value channels.
+    assert node_matrix_shape(op) == (1024, 6144, 64 * 256)
+    assert _is_mla_output(replace(op, op_id="opaque"))
+    wrong_role = replace(op.logical_attrs, linear_role=Slot.of(OpFamilyId("mla.q_b")))
+    assert not _is_mla_output(replace(op, op_id="misleading.output", logical_attrs=wrong_role))
+
+    # Identical element counts with an ND weight cannot prove a WeightNz call.
+    ports = tuple(
+        replace(port, storage_format="ND", physical_shape=port.logical_shape)
+        if port.port_name == "weight" else port for port in kernel.input_ports
+    )
+    assert _qbmm_abi_from_op(op, replace(kernel, input_ports=ports)) == (None, "qbmm_weight_nz_layout_unconfirmed")
 
 
 @lru_cache(maxsize=16)
 def _sim_predictions_cached(canonical_json: str):
-    request_rows = json.loads(canonical_json)
-    from mindie_agent.sim.frontend import build_logical_graph
     from mindie_agent.sim.prediction.execution.operator_replay import operator_costs_logical
-    from mindie_agent.sim.resolve import resolve_step
-    from mindie_agent.sim.spec import PrefillRequest
 
+    request_rows = json.loads(canonical_json)
     predictions = []
     for request in request_rows:
         request_abi = request["abi"]
@@ -191,11 +244,8 @@ def _sim_predictions_cached(canonical_json: str):
         hardware = conditions["hardware"]
         tokens = int(request_abi["inputs"][0]["shape"][0])
         scenario, case = _parsed_sim_case(conditions["model"], hardware, conditions["quant"])
-        built = build_logical_graph(resolve_step(scenario, PrefillRequest(bs=1, prompt_len=tokens)))
-        op = next(
-            item for item in built.nodes_by_rank[0][1]
-            if item.semantic_kind == "gemm" and item.op_id.rsplit(".", 1)[-1] == "output")
-        abi, abi_gap = _qbmm_abi_from_op(op)
+        op, kernel = _compile_mla_output(scenario, tokens)
+        abi, abi_gap = _qbmm_abi_from_op(op, kernel)
         if abi is None:
             predictions.append({
                 "prediction_id": "mindie-sim:unmodeled:" + request["request_id"],
@@ -223,7 +273,7 @@ def _sim_predictions_cached(canonical_json: str):
             or (request.get("timing") or {}).get("window_id"),
             "evidence": [
                 'mindie_agent.sim.operator_costs(measured dual-load mac_service)',
-                "selected_operator=output:gemm:fp8_block1x32_fp8_e8m0",
+                "selected_operator=mla.o:gemm:fp8_block1x32_fp8_e8m0",
                 "calibration_fixture=r64_qbmm_dual_load/supply.json",
                 "same_capture_calibration_not_heldout",
                 "request_contains_no_observed_duration",

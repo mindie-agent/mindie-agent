@@ -138,22 +138,17 @@ class CxlRestoreLeaf:
 
 def _compile_fourth_arch_ordinary(case, base_case, request):
     compiled = compile_clean_compiled_step(base_case, request, evaluate=False)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     compiler = CanonicalOriginSpine(case, resource_fusion=False)
-    env = compiler.resolve_environment_from_contracts(
-        bridge.request,
-        replace(bridge.scenario_contract, hardware=case.machine),
-        bridge.quant_plan,
-        bridge.lowering_plan,
-    )
+    env = compiler.resolve_environment(built_graph.request, scenario=replace(built_graph.deployment.contract, hardware=case.machine))
     ordinary = compiler.compile_logical_program(
         compiled.verified_program,
         environment=env,
-        request=bridge.request,
-        request_views=bridge.request_views,
+        request=built_graph.request,
+        request_views=dict(built_graph.request.requests_by_replica),
         resource_fusion=False,
     )
-    return compiler, env, ordinary, bridge.request
+    return compiler, env, ordinary, built_graph.request
 
 
 def _compile_cxl_step(case, base_case, request):

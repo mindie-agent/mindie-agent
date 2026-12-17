@@ -34,7 +34,8 @@ from mindie_agent.sim.hub.abi_resolver import (
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.lowering import _abi_dtype, _declared_abi_port
+from mindie_agent.sim.hub.lowering.types import abi_dtype
+from mindie_agent.sim.hub.lowering.types import port as _declared_abi_port
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, InvocationFloorEntry
 from mindie_agent.sim.ir.domain_types import ResourceKey
@@ -207,7 +208,7 @@ def assert_single_receipt_static() -> None:
 
 def _superkernel_query(op: PhysicalKernelOp, hw, symbol: str) -> AbiQueryKey:
     def ports(items):
-        return tuple(_declared_abi_port(p.port_name, _abi_dtype(p.dtype), p.logical_shape, p.storage_format)
+        return tuple(_declared_abi_port(p.port_name, abi_dtype(p.dtype), p.logical_shape, p.storage_format)
                      for p in items)
 
     return AbiQueryKey.create(

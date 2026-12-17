@@ -23,8 +23,8 @@ from mindie_agent.sim.export.bundle import project_sealed_winner
 from mindie_agent.sim.frontend import admit_and_compile_step
 from mindie_agent.sim.model_catalog import ARCHITECTURE_PRESET_CATALOG, CATALOG
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.spec import (
     UNSET,
     DecodeRequest,
@@ -33,6 +33,7 @@ from mindie_agent.sim.spec import (
     OptimizationSpec,
     ParallelSpec,
     PrefillRequest,
+    RequestView,
     SimulationSpec,
     WorkloadSpec,
 )
@@ -79,6 +80,17 @@ class AnchorConfig:
             admission_tier="structural_probe",
         )
 
+    def global_request(self) -> PrefillRequest | DecodeRequest:
+        """Declare one global list so DP partitions requests without replicating an implicit batch."""
+        if self.phase == "prefill":
+            prompts = tuple(
+                RequestView.create(f"prompt_{i}", self.seq_len, 0, True, "prefill", prompt_tokens=self.seq_len)
+                for i in range(self.batch)
+            )
+            return PrefillRequest(bs=self.batch, prompt_len=self.seq_len, request_views=prompts)
+        queries = tuple(RequestView.create(f"query_{i}", 1, self.seq_len, True, "decode") for i in range(self.batch))
+        return DecodeRequest(bs=self.batch, ctx=self.seq_len, request_views=queries)
+
 
 ANCHORS: tuple[AnchorConfig, ...] = (
     AnchorConfig("qwen3-32b", "Ascend910_9362", phase="decode", dp=2, tp=1, batch=4),
@@ -116,12 +128,8 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 def test_catalog_receipt_laws(index: int, export: bool) -> None:
     config = ANCHORS[index]
     scenario = resolve_scenario(config.to_spec())
-    req_spec = (
-        PrefillRequest(bs=config.batch, prompt_len=config.seq_len, prefix_len=0)
-        if config.phase == "prefill"
-        else DecodeRequest(bs=config.batch, ctx=config.seq_len)
-    )
-    step = resolve_step(scenario, req_spec)
+    step = resolve_step(scenario, config.global_request())
+    step_request = resolve_step_request(step)
     compiled = admit_and_compile_step(step, evaluate=True)
     receipt = compiled.evaluated_origin.value
 
@@ -137,23 +145,15 @@ def test_catalog_receipt_laws(index: int, export: bool) -> None:
 
     # Law 4: DP rank-local batch partitioning conservation.
     if config.dp > 1:
-        bridge = bridge_step_to_runtime(step)
-        per_replica = tuple(len(bridge.request_views[r]) for r in range(config.dp))
+        per_replica = tuple(len(dict(step_request.requests_by_replica)[r]) for r in range(config.dp))
         assert len(per_replica) == config.dp
         assert sum(per_replica) == config.batch
         assert per_replica == (config.batch // config.dp,) * config.dp
 
     # Law 3: Read-only export bundle strictly conserves step span and floor.
     if export:
-        step_req = StepRequest(
-            config.phase,
-            tokens=config.seq_len if config.phase == "prefill" else 1,
-            context=0 if config.phase == "prefill" else config.seq_len,
-            sequences=config.batch,
-            scope="model",
-        )
         bundle = project_sealed_winner(
-            receipt, compiled.physical_plan, step_req, prompt_tokens=config.seq_len,
+            receipt, compiled.physical_plan, step_request, prompt_tokens=config.seq_len,
             output_tokens=16, model_name=config.model,
         )
         assert bundle.step_span_ns == receipt.summary.step_span_ns
@@ -183,10 +183,19 @@ def test_sampler_catalog_and_topology_coverage() -> None:
 def test_global_batch_declares_equal_replica_partitions(degree: int) -> None:
     config = AnchorConfig("qwen3-32b", "Ascend910_9362", batch=degree * 3, dp=degree, tp=1)
     scenario = resolve_scenario(config.to_spec())
-    step = resolve_step(scenario, DecodeRequest(bs=config.batch, ctx=config.seq_len))
-    bridge = bridge_step_to_runtime(step)
-    assert bridge.case.runtime.parallel.dp == degree
-    assert bridge.case.runtime.parallel.tp == 1
-    per_replica = tuple(len(bridge.request_views[r]) for r in range(degree))
+    request = config.global_request()
+    step = resolve_step(scenario, request)
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    assert deployment.runtime.parallel.dp == degree
+    assert deployment.runtime.parallel.tp == 1
+    per_replica = tuple(len(dict(step_request.requests_by_replica)[r]) for r in range(degree))
     assert per_replica == (3,) * degree
     assert sum(per_replica) == config.batch
+    assert not step.step_identity.implicit_replicated
+    assert sorted(v.request_id for _, views in step_request.requests_by_replica for v in views) == sorted(
+        v.request_id for v in request.request_views
+    )
+    local = resolve_step(scenario, DecodeRequest(bs=3, ctx=config.seq_len))
+    assert local.step_identity.implicit_replicated
+    assert tuple(len(views) for _, views in local.requests_by_replica) == per_replica

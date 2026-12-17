@@ -473,7 +473,7 @@ def test_hccl_probe_timeout_reaps_only_the_hung_rank(tmp_path: Path) -> None:
 
 
 _CAMPAIGN = CampaignSpec(
-    workflow_type=WorkflowType.MODEL_ADVISOR,
+    workflow_type=WorkflowType.CALIBRATE_STACK,
     campaign_id="chaos-resume",
     units=(WorkUnitSpec(unit_id="capture", stage_id="measure"),),
 )
@@ -516,7 +516,9 @@ def test_sigkill_campaign_releases_lock_and_adopts_committed_result(tmp_path: Pa
 
     crashed = kernel.inspect("chaos-resume")
     assert crashed["campaign"]["campaign_id"] == "chaos-resume"
-    assert crashed["campaign"]["state"] == "RUNNING"
+    # Inspection detects the dead local controller without mutating its in-flight attempt.
+    assert crashed["campaign"]["state"] == "PARTIAL"
+    assert crashed["campaign"]["lease_status"] == "expired"
     (stale,) = crashed["units"][0]["attempts"]
     assert stale["state"] == "RUNNING" and stale["submission_state"] == "in_flight"
     assert stale["remote_job_id"] == _JOB

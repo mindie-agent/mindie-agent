@@ -22,6 +22,7 @@ from mindie_agent.contracts.fusion import (
     MLA_PROLOG_V4_KINDS,
 )
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.schema.json_wire import is_json_tree_object as _is_dict
 from mindie_agent.sim.schema.structure_native import grouped_situ_contract, mxfp4_reference_coverage
 
 from .structure_subgraph_abi import (
@@ -29,7 +30,6 @@ from .structure_subgraph_abi import (
     _UNCOMPRESSED_RATIO,
     _fields,
     _int_value,
-    _is_dict,
     _is_draft_node,
     _is_draft_scope_op,
     _items,

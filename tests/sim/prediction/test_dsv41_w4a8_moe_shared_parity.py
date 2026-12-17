@@ -18,6 +18,7 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.backends.abi_registry import default_sku_for_arch
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, StepRequest
 from mindie_agent.sim.ir.bindings import DTypeCode, LayerQuantBinding
@@ -33,9 +34,12 @@ from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.spec import DecodeRequest
 from tests.sim.prediction._helpers import (
+    build_pred_spec,
     compile_pred_step,
     compose_pred_case,
     evaluate_pred_step,
@@ -84,11 +88,23 @@ def _compose(model: str, sku: str, *, quant: str | None = None, layers: int = _L
     return compose_pred_case(model, sku, options=opts)
 
 
-def _with_int4_shared_expert(case: Case) -> Case:
+def _compile_with_int4_shared_expert(case: Case) -> PhysicalKernelPlan:
     quant = case.model.quant.value
     overrides = tuple(item for item in quant.category_overrides if item[0] != "shared_expert")
     overrides = (*overrides, ("shared_expert", _INT4_SHARED_OVERRIDE))
-    return replace(case, model=replace(case.model, quant=Slot.of(replace(quant, category_overrides=overrides))))
+    # Apply the override at ingress so resolving the named W4A8 preset cannot
+    # replace it with the checkpoint's W8A8 shared expert.
+    spec, _ = build_pred_spec(
+        _DSV41, _A3, layers=_LAYERS, concurrency=_SINGLE, admission_mode=_PROBE,
+        quant="w4a8", tp=_TP_FOUR, dp=_SINGLE, ep=_TP_FOUR, sp=False,
+    )
+    spec = spec.with_opt(quant_spec=replace(quant, category_overrides=overrides))
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=_SINGLE, ctx=_CONTEXT_512))
+    plan = compile_logical_step(step).physical_plan
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    return plan
 
 
 def _compile_plan(
@@ -133,8 +149,11 @@ def test_d7_a3_w4a8_routed_gmm_swiglu_quant_v2_and_shared_dequant_swiglu_quant()
             assert k.abi_binding.aclnn_symbol == cann_symbols.DequantSwigluQuant
 
     # Explicit INT4 shared_expert weights must never claim DequantSwigluQuant.
-    int4_shared_case = _with_int4_shared_expert(base_case)
-    _, _, int4_shared_kernels = _compile_plan(int4_shared_case)
+    int4_plan = _compile_with_int4_shared_expert(base_case)
+    int4_shared_kernels = {k.occurrence_key[-1]: k for k in int4_plan.kernels_by_rank[0][1]}
+    for layer in range(_LAYERS):
+        shared = int4_shared_kernels[f"s0.l{layer}.shared.gate_up"]
+        assert next(p for p in shared.input_ports if p.port_name == "weight").dtype == DTypeCode.INT4
     assert len([
         k for k in int4_shared_kernels.values()
         if "GroupedMatmulSwigluQuantV2" in k.abi_binding.device_kernel_expansion
@@ -217,11 +236,13 @@ def test_a5_opaque_dsa_v41_attention_skips_rmsnorm_mx_quant_preserving_glm53() -
         op_id for op_id, k in glm_kernels.items()
         if "RmsNormDynamicMxQuant" in k.abi_binding.device_kernel_expansion
     }
-    assert {
-        "s0.l0.gate_up.quantize", "s0.l1.gate_up.quantize", "s0.l2.gate_up.quantize",
-    } <= glm_rmx
-    assert "DynamicMxQuant" in glm_kernels["s0.l3.q_b.quantize"].abi_binding.device_kernel_expansion
-    assert "GroupedMatmulSwigluQuantV2" in glm_kernels["s0.l3.expert_down.quantize"].abi_binding.device_kernel_expansion
+    for layer in range(_LAYERS_THREE):
+        gate = glm_kernels[f"s0.l{layer}.gate_up"]
+        assert gate.input_ports[0].producer_op_id in glm_rmx
+    q_b = glm_kernels["s0.l3.q_b"]
+    assert "DynamicMxQuant" in glm_kernels[q_b.input_ports[0].producer_op_id].abi_binding.device_kernel_expansion
+    down = glm_kernels["s0.l3.expert_down"]
+    assert "GroupedMatmulSwigluQuantV2" in glm_kernels[down.input_ports[0].producer_op_id].abi_binding.device_kernel_expansion
     assert not any("SwigluGroupQuant" in k.abi_binding.device_kernel_expansion for k in glm_kernels.values())
 
 

@@ -38,6 +38,7 @@ from .mechanism import Geometry, OperatorPlan
 from .program.binding import RecipeContext
 from .program.pipeline import PipelineProgram
 from .program.stages import KernelProgram, Program, Stage
+from .values.iteration_work import is_structural_iteration_node, iteration_resource_work
 
 _RecipeOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
 
@@ -56,7 +57,9 @@ class Phase:
 
 
 def _work_from_logical(node: LogicalOpNode) -> Work:
-    terms = node.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+    if is_structural_iteration_node(node):
+        return Work()
+    terms = iteration_resource_work(node)
     matrix: dict[str, float] = {}
     for dtype, amount in terms.aic_flops:
         if amount:
@@ -67,8 +70,8 @@ def _work_from_logical(node: LogicalOpNode) -> Work:
             ("hbm", terms.total_hbm_bytes), ("mte2_aic", terms.mte2_aic_bytes),
             ("mte2_aiv", terms.mte2_aiv_bytes), ("mte3", terms.mte3_bytes),
             ("vector", terms.total_aiv_ops), ("link", terms.hccl_bytes or node.sharding.wire_bytes.value_or(0.0)),
-            ("mte1", node.execution.memory.mte1_bytes.value_or(0.0) + terms.mte1_bytes),
-            ("fixpipe", node.quant.fixpipe_bytes.value_or(0.0) + terms.fixpipe_bytes),
+            ("mte1", terms.mte1_bytes or node.execution.memory.mte1_bytes.value_or(0.0)),
+            ("fixpipe", terms.fixpipe_bytes or node.quant.fixpipe_bytes.value_or(0.0)),
             ("l2", terms.l2_bytes), ("aicpu", terms.aicpu_ms),
         )
         if amount
@@ -253,6 +256,8 @@ def _work_category_total(context: RecipeContext, target: str) -> float:
 def _context_traffic(context: RecipeContext) -> tuple[float, float, float]:
     match context.op:
         case LogicalOpNode() as op:
+            if is_structural_iteration_node(op):
+                return 0.0, 0.0, 0.0
             t = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
             return (
                 t.total_hbm_bytes or _work_category_total(context, "hbm"),

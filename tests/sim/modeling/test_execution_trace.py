@@ -81,7 +81,7 @@ def test_evaluator_records_the_actual_plan() -> None:
     assert report.t_sim_ns == receipt.summary.step_span_ns
     attribution = report.attribution
     assert sum(ns for _, ns in attribution.by_resource_ns) == receipt.summary.step_span_ns
-    replay = ModelingReplay(plan, compiled.logical_graph, compiled.bridge.request.scope)
+    replay = ModelingReplay(plan, compiled.logical_graph, compiled.compiled.build_result.request.scope)
     enriched = build_modeling_report(captured, replay=Slot.of(replay))
     assert enriched.bounds == report.bounds
     assert enriched.attribution == report.attribution
@@ -120,5 +120,5 @@ def test_complete_recorded_rows(
         engine.close()
     report = build_modeling_report(execution)
     assert report.t_sim_ns == receipt.summary.step_span_ns
-    assert report.t_sim_ns == spine.evaluate(plan, compiled.bridge.request.scope).summary.step_span_ns
+    assert report.t_sim_ns == spine.evaluate(plan, compiled.compiled.build_result.request.scope).summary.step_span_ns
     assert check_bounds(execution, report.bounds)

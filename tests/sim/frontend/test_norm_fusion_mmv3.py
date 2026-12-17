@@ -190,7 +190,14 @@ def test_a5_mhc_native_hc_pre_post_and_a5_add_rmsnorm_grouped_swiglu() -> None:
         expert=sim.ExpertOverrides(layers=4),
         admission_tier="structural_probe",
     )
-    mhc_pred = sim.predict(sim.resolve_step(sim.resolve_scenario(mhc_spec), sim.DecodeRequest(bs=4, ctx=512)))
+    compiled = sim.compile_step(sim.resolve_step(sim.resolve_scenario(mhc_spec), sim.DecodeRequest(bs=4, ctx=512)))
+    assert compiled.verified_program is not None
+    rank0 = dict(compiled.verified_program.graph.nodes_by_rank)[0]
+    dense_norm = next(n for n in rank0 if n.op_id == "s0.l0.norm2")
+    assert dense_norm.semantic_kind == "rmsnorm_quant"
+    assert dense_norm.capture.value.graph_active_query_rows.value == 2
+    assert dense_norm.logical_outputs[0].shape == (2, 4096)
+    mhc_pred = sim.predict(compiled)
     mhc_counts, _ = _kernel_counts(mhc_pred)
     assert mhc_counts["HcPre"] == 8
     assert mhc_counts["HcPost"] == 8
@@ -344,8 +351,7 @@ def test_dsv32_superkernel_per_layer_fork_join_parity() -> None:
     assert sk_l3_router
 
 
-def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
-    """Norm V2b parity: A5 FP8 bias, Kimi-K3 AttnRes/latent fusion, eager norm-quant skip, MiniMax/Qwen3.8/Gemma4."""
+def test_fp8_preserves_separate_mx_quant_and_bias_norm() -> None:
     wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
 
     fp8_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
@@ -356,6 +362,10 @@ def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
     )), sim.DecodeRequest(bs=4, ctx=1024))))
     assert fp8_c["AddRmsNormDynamicMxQuant"] == 0
     assert fp8_c["AddRmsNormBias"] == 7
+
+
+def test_kimi_k3_latent_w4_quant_and_bf16_norms() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
 
     k3_w4_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="kimi-k3", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=8),
@@ -374,6 +384,10 @@ def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
     )), sim.DecodeRequest(bs=16, ctx=1024))))
     assert k3_bf_c["RmsNorm"] == 19
 
+
+def test_eager_disables_norm_quant_fusion() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
+
     eager_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
         parallel=sim.ParallelSpec(tp=2, pcp=2, dcp=2, ep=4), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
@@ -381,6 +395,10 @@ def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
         expert=sim.ExpertOverrides(layers=4), admission_tier="structural_probe",
     )), sim.DecodeRequest(bs=4, ctx=1024))))
     assert eager_c["AddRmsNormDynamicQuant"] == 0
+
+
+def test_minimax_eagle3_preserves_native_unit_norms() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
 
     mm3_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="minimax-m3", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=8),
@@ -391,6 +409,10 @@ def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
     )), sim.DecodeRequest(bs=4, ctx=1024))))
     assert mm3_c["GemmaRmsNorm"] == 7
 
+
+def test_qwen38_mrope_norm_and_gamma_shifts() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
+
     q38_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="qwen3.8-2.4t-a95b", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
         parallel=sim.ParallelSpec(tp=8, ep=8, sp=True), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="v0.34.0rc1@f76408ca"),
@@ -400,6 +422,10 @@ def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
     assert q38_c["Add"] == 57
     assert q38_c["AddRmsNorm"] == 32
     assert q38_c["RmsNorm"] == 1
+
+
+def test_gemma4_pre_expert_norms_and_unfused_geglu() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
 
     g4_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="gemma-4-26b-a4b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
@@ -413,14 +439,12 @@ def test_norm_v2b_fp8_kimik3_eager_minimax_qwen38_gemma4_parity() -> None:
     assert g4_c["Gelu"] > 0 and g4_c["TopKV2"] > 0 and g4_c["Fill"] > 0 and g4_c["ReduceSum"] > 0
 
 
-def test_w2f_ngp_superkernel_rc1_and_norm_v2b_parity() -> None:
-    """Verify A5 DSv4.1/Qwen3.8-Next NGP guards, RC1 SuperKernel PadV3->MlaPreprocess, and Norm V2b parity."""
+def test_reject_invalid_local_heads_and_recover_ssm_on_a5() -> None:
     import pytest
     from mindie_agent.sim.schema.common import ModelingError
-
     wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
 
-    # 1. NGP guards: A5 DSv4.1 TP=2/TP=4 (local_q_heads < 64) & Qwen3.8-Next explicit recover_ssm=True.
+    # NGP guards: A5 DSv4.1 TP=2/TP=4 (local_q_heads < 64) & Qwen3.8-Next explicit recover_ssm=True.
     for tp_bad in (2, 4):
         with pytest.raises(ModelingError, match="mqsmla_head_geometry_unsupported"):
             sim.resolve_scenario(sim.SimulationSpec(
@@ -436,7 +460,11 @@ def test_w2f_ngp_superkernel_rc1_and_norm_v2b_parity() -> None:
             workload=wl, admission_tier="structural_probe",
         ))
 
-    # 2. SuperKernel RC1 MoE PadV3 -> MlaPreprocess fork/join SuperKernel x2 pair.
+
+def test_superkernel_rc1_shared_padding_fork() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
+
+    # SuperKernel RC1 MoE PadV3 -> MlaPreprocess fork/join SuperKernel x2 pair.
     sk_rc1 = sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
         parallel=sim.ParallelSpec(dp=2, tp=2, ep=4, sp=True),
@@ -458,7 +486,11 @@ def test_w2f_ngp_superkernel_rc1_and_norm_v2b_parity() -> None:
     ]
     assert len(pad_forks) == 4
 
-    # 3. Norm V2b: W4A4 skips AddRmsNormDynamicQuant; Gemma4-31B splits dense sandwich norm2; Kimi-K3.1 MXFP fuses latent norm; Qwen3.6 DFlash isolates draft norms.
+
+def test_w4_and_gemma31_norm_boundaries() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
+
+    # Norm V2b: W4A4 skips AddRmsNormDynamicQuant; Gemma4-31B splits dense sandwich norm2; Kimi-K3.1 MXFP fuses latent norm; Qwen3.6 DFlash isolates draft norms.
     w4_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="qwen3-32b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
         parallel=sim.ParallelSpec(tp=4), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
@@ -477,6 +509,10 @@ def test_w2f_ngp_superkernel_rc1_and_norm_v2b_parity() -> None:
     assert g31_c["AddRmsNormBias"] == 0
     assert g31_c["Add"] == 8
 
+
+def test_kimi31_mx_quant_norm_count() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
+
     k31_c, _ = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
         parallel=sim.ParallelSpec(tp=4, ep=4), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly-main@a28bbccfd"),
@@ -484,6 +520,10 @@ def test_w2f_ngp_superkernel_rc1_and_norm_v2b_parity() -> None:
         workload=wl, expert=sim.ExpertOverrides(layers=13), admission_tier="structural_probe",
     )), sim.DecodeRequest(bs=1, ctx=512))))
     assert k31_c["RmsNormDynamicMxQuant"] == 12
+
+
+def test_qwen36_dflash_norm_counts_after_proposal_selection() -> None:
+    wl = sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64)
 
     q36_c, q36_adds = _kernel_counts(sim.predict(sim.resolve_step(sim.resolve_scenario(sim.SimulationSpec(
         model="qwen3.6-35b-a3b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),

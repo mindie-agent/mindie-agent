@@ -247,7 +247,7 @@ class AttentionSemantics:
 
 @dataclass(frozen=True, slots=True)
 class SparseIndexerSemantics:
-    indexer_kind: Literal["lightning_fp16", "quant_lightning_int8"]
+    indexer_kind: Literal["lightning_fp16", "quant_lightning_int8", "quant_lightning_mxfp4"]
     index_heads: int
     index_dim: int
     selected_topk: int
@@ -746,6 +746,11 @@ class VectorTermBinding:
         return (wire(self.result), wire(self.kind), wire(self.operation), wire(self.operands), wire(self.iteration_shape), wire(self.dtype), wire(self.result_dtype), wire(self.result_shape), wire(self.conversion), wire(self.reduction), wire(self.source_index), wire(self.destination_index), wire(self.selected))
 
 
+class _IndexedTransfer(StrEnum):
+    GATHER = "gather"
+    SCATTER = "scatter"
+
+
 @dataclass(frozen=True, slots=True)
 class VectorSemantics:
     """One launch's operations and its materialized input and output bindings."""
@@ -755,12 +760,15 @@ class VectorSemantics:
     outputs: tuple[tuple[PortName, TensorPortContract], ...]
     situ: Slot[ActivationScalarSpec] = EMPTY_SLOT
     independent_rows: int = 0
+    row_index_stream: Slot[PortName] = EMPTY_SLOT
     family_tag: Literal["vector"] = field(default="vector", init=False)
 
     def __post_init__(self) -> None:
         defined = {name.value for name, _ in self.inputs}
         if len(defined) != len(self.inputs) or self.independent_rows < 0:
             raise ModelingError("duplicate_vector_input")
+        if self.row_index_stream.present:
+            self._validate_row_index_stream()
         for term in self.terms:
             if term.result in defined or any(isinstance(arg, str) and arg not in defined for arg in term.operands):
                 raise ModelingError(f"invalid_vector_ssa_definition:{term.result}")
@@ -769,10 +777,24 @@ class VectorSemantics:
                 or len({port.port_name for _, port in self.outputs}) != len(self.outputs)):
             raise ModelingError("invalid_vector_output_binding")
 
+    def _validate_row_index_stream(self) -> None:
+        """Only indices consumed row by row can share the independent row schedule."""
+        name = self.row_index_stream.value
+        indices = tuple(port for key, port in self.inputs if key == name)
+        uses = tuple(term for term in self.terms if name.value in term.operands)
+        if (not self.independent_rows or not indices or not uses
+                or indices[0].dtype not in {DTypeCode.INT32, DTypeCode.INT64}
+                or len(indices[0].logical_shape) != 1 or indices[0].logical_shape[0] < self.independent_rows
+                or any(term.operation not in {_IndexedTransfer.GATHER.value, _IndexedTransfer.SCATTER.value}
+                       or term.operands[1] != name.value or term.operands[0] == name.value
+                       or term.iteration_shape[:1] != (self.independent_rows,) for term in uses)):
+            raise ModelingError(f"invalid_vector_row_index_stream:{name.value}")
+
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "family_tag": encode(self.family_tag), "inputs": encode(self.inputs), "terms": encode(self.terms),
             "outputs": encode(self.outputs), "situ": encode(self.situ), "independent_rows": encode(self.independent_rows),
+            "row_index_stream": encode(self.row_index_stream),
         }
 
 

@@ -1022,15 +1022,11 @@ def test_pbt_p2_5_heavy_guard_flag_contract_and_honest_swap_telemetry(tmp_path: 
         counter += 1
         domain = rng.choice(("sim", "workflow"))
         if domain == "sim":
-            cmd = rng.choice(("matrix", "sweep", "solve", "optimize", "screen"))
+            cmd = rng.choice(("matrix", "sweep", "solve", "optimize", "screen", "ceiling"))
             default_exposed: tuple[str, ...] = ("--target", "--force-local")
         else:
-            cmd = rng.choice(("model-ceiling", "model-advisor", "calibrate-stack", "profile-capture"))
-            default_exposed = (
-                ("--target", "--force-local", "--analytical-only", "--analytical-preview")
-                if cmd in ("model-ceiling", "model-advisor")
-                else ("--target", "--force-local")
-            )
+            cmd = "calibrate-stack"
+            default_exposed = ("--target", "--force-local")
         custom_flags = tuple(
             rng.sample(
                 ("--target", "--force-local", "--fast", "--analytical-only", "--json"),

@@ -22,15 +22,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import ceil, prod
 from typing import Literal
 
-from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.checkpoint_reader import bits_per_elem
-from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.catalog.qwen4_exp import lower_ple_logical
 from mindie_agent.sim.catalog.weights import is_ple_engram
 from mindie_agent.sim.hub.lowering import companion_parent_id
@@ -55,47 +52,32 @@ from mindie_agent.sim.ir.logical_graph import (
     LogicalRole,
     TensorSpec,
 )
-from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration, SequenceLengthPair
+from mindie_agent.sim.ir.op_contracts import (
+    OpPortContract,
+    PhysicalCaptureDeclaration,
+    SequenceLengthPair,
+)
 from mindie_agent.sim.ir.op_domain_contracts import (
     LogicalOpAttributes,
-    NativeCallDeclaration,
     TensorGeometry,
     TensorLayoutDeclaration,
 )
-from mindie_agent.sim.ir.op_enums import ProgramKind, StateObligationPlane, parse_graph_replay_scope
-from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, VectorTermBinding
+from mindie_agent.sim.ir.op_enums import parse_graph_replay_scope
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
-from mindie_agent.sim.resolve.runtime_bridge import RuntimeBridgeBundle
-from mindie_agent.sim.resolve.scenario import ResolvedScenario, resolve_scenario
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaNodeContractSpec
+from mindie_agent.sim.resolve.scenario import ResolvedScenario
 from mindie_agent.sim.resolve.stack_solvers import select_capture_bucket
-from mindie_agent.sim.resolve.step import ResolvedStep, resolve_step
-from mindie_agent.sim.schema.model import ModelSpec, QuantSpec
-from mindie_agent.sim.schema.model_types import LayerPlan
-from mindie_agent.sim.schema.runtime_contracts import Case
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.resolve.step import ResolvedStep
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_wire import wire_mapping
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
+from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.schema.workload import RequestView
-from mindie_agent.sim.spec.overrides import UNSET, Maybe
-from mindie_agent.sim.spec.types import (
-    AdmissionTier,
-    DecodeRequest,
-    DenoiseRequest,
-    ExpertOverrides,
-    FeatureTrackKind,
-    GraphCaptureMode,
-    HardwareTarget,
-    MoeCommModeKind,
-    OptimizationSpec,
-    PrefillRequest,
-    RuntimeEnv,
-    SimulationSpec,
-    SpeculationSpec,
-    StepWorkloadRequest,
-)
-from mindie_agent.sim.spec.types import ParallelSpec as SpecParallelSpec
-from mindie_agent.sim.spec.types import WorkloadSpec as SpecWorkloadSpec
+
+from .modes import CaptureMode, EngramStorage, ExplainStage, StepKind
 
 ExplainLayerName = Literal["spec_field", "policy_decision", "logical_op"]
 CompiledExplainStage = Literal["spec_field", "policy_decision", "logical_op", "physical_kernel"]
@@ -169,22 +151,22 @@ class CompiledExplainTrace:
         by_key = {node.key: node for node in self.nodes}
         out, seen = [], set()
         for link in self.links:
-            if link.src_stage == "logical_op" and link.src_id == op_id and link.dst_stage == "physical_kernel" and link.dst_id not in seen:
-                node = by_key.get((link.dst_stage, link.dst_id))
-                if node is not None:
+            if link.src_stage == ExplainStage.LOGICAL_OP.value and link.src_id == op_id and link.dst_stage == ExplainStage.PHYSICAL_KERNEL.value and link.dst_id not in seen:
+                key = link.dst_stage, link.dst_id
+                if key in by_key:
                     seen.add(link.dst_id)
-                    out.append(node)
+                    out.append(by_key[key])
         return tuple(out)
 
     def logical_ops_for_kernel(self, kernel_id: str) -> tuple[CompiledExplainNode, ...]:
         by_key = {node.key: node for node in self.nodes}
         out, seen = [], set()
         for link in self.links:
-            if link.dst_stage == "physical_kernel" and link.dst_id == kernel_id and link.src_stage == "logical_op" and link.src_id not in seen:
-                node = by_key.get((link.src_stage, link.src_id))
-                if node is not None:
+            if link.dst_stage == ExplainStage.PHYSICAL_KERNEL.value and link.dst_id == kernel_id and link.src_stage == ExplainStage.LOGICAL_OP.value and link.src_id not in seen:
+                key = link.src_stage, link.src_id
+                if key in by_key:
                     seen.add(link.src_id)
-                    out.append(node)
+                    out.append(by_key[key])
         return tuple(out)
 
     def forward_from_spec(self, spec_field: str) -> dict[CompiledExplainStage, tuple[CompiledExplainNode, ...]]:
@@ -200,7 +182,9 @@ class CompiledExplainTrace:
         grouped: dict[CompiledExplainStage, list[CompiledExplainNode]] = {st: [] for st in stages}
         while queue:
             cur = queue.pop(0)
-            for nxt in adj.get(cur, ()):
+            if cur not in adj:
+                continue
+            for nxt in adj[cur]:
                 if nxt not in visited and nxt in by_key:
                     visited.add(nxt)
                     grouped[nxt[0]].append(by_key[nxt])
@@ -240,7 +224,9 @@ class ReplicaBuildContext:
 
     scenario: ResolvedScenario
     step: ResolvedStep
-    bundle: RuntimeBridgeBundle
+    runtime: Software
+    machine: Hardware
+    request_views: Mapping[int, tuple[RequestView, ...]]
     model: ModelSpec
     replica: int
     stage: int
@@ -262,6 +248,7 @@ class ReplicaBuildContext:
     kv_pool_num_blocks: int
     capture_intent: CaptureIntentSpec
     capture_decl: Slot[PhysicalCaptureDeclaration]
+    static_quant_ports: frozenset[tuple[int, str]] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +260,50 @@ class LayerBuildContext:
     plan: LayerPlan
     stage: int
     prefix: str
+    pre_attn_tgr_emitted: bool = False
+    attention_input_normalized: bool = False
+    attention_post: Slot[Callable[[TensorValue], tuple[tuple[LogicalOpNode, ...], TensorValue]]] = EMPTY_SLOT
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizationFacts:
+    """Decode the optional structured catalog entry once at the frontend boundary."""
+
+    weight_offset: float = 0.0
+    multiply_before_output_cast: bool = False
+    standalone_gemma: bool = False
+    norms_per_layer: int = 0
+    layer_scalar: bool = False
+    v_norm: bool = False
+    fp32_residual: bool = False
+
+    @classmethod
+    def from_model(cls, model: ModelSpec) -> NormalizationFacts:
+        value = next((fact for key, fact in reversed(model.catalog_facts) if key == "normalization"), None)
+        # A scalar here declares the norm kind, without any options.
+        if value is None or isinstance(value, str):
+            return cls()
+        fields = wire_mapping(value, "invalid_normalization_options")
+
+        def flag(name: str) -> bool:
+            return name in fields and isinstance(fields[name], (bool, int)) and bool(fields[name])
+
+        offset, count = 0.0, 0
+        if "norm_weight_offset" in fields:
+            raw = fields["norm_weight_offset"]
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                offset = float(raw)
+        if "norms_per_layer" in fields:
+            raw = fields["norms_per_layer"]
+            if type(raw) is int:
+                count = raw
+        return cls(
+            weight_offset=offset, norms_per_layer=count,
+            multiply_before_output_cast=flag("norm_multiply_before_output_cast"),
+            standalone_gemma=flag("standalone_gemma_rmsnorm"),
+            layer_scalar=flag("layer_scalar"), v_norm=flag("v_norm"),
+            fp32_residual=flag("fp32_residual"),
+        )
 
 
 def resolve_dtype_code(raw: str, fallback: DTypeCode = DTypeCode.BF16) -> DTypeCode:
@@ -287,8 +318,9 @@ def resolve_dtype_code(raw: str, fallback: DTypeCode = DTypeCode.BF16) -> DTypeC
         "c8": "int8",
         "turboquant_4bit_nc": "int4",
     }
-    mapped = aliases.get(text)
-    return parse_dtype_code(mapped if mapped is not None else text)
+    if text in aliases:
+        text = aliases[text]
+    return parse_dtype_code(text)
 
 
 def tensor_bytes(shape: Sequence[int], dtype: DTypeCode) -> int:
@@ -305,56 +337,6 @@ def default_kv_pool_num_blocks(
     active_blocks = sum(ceil(length / block_size) for length in seq_lens if length > 0)
     max_seq_blocks = ceil(scenario.capacity.max_model_len / block_size)
     return max(active_blocks * 2, max_seq_blocks, 64)
-
-
-def patch_node_in_list(
-    nodes: list[LogicalOpNode], op_id: str, *,
-    linear_role: Slot[OpFamilyId] = EMPTY_SLOT, projection_role: Slot[OpFamilyId] = EMPTY_SLOT,
-    state_obligation_planes: tuple[StateObligationPlane, ...] = (), zero_kernel: bool = False,
-    capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT, attention_sequences: tuple[SequenceLengthPair, ...] = (),
-    kv_heads: Slot[int] = EMPTY_SLOT, page_size: Slot[int] = EMPTY_SLOT,
-    kv_lora_rank: Slot[int] = EMPTY_SLOT, rotary_dim: Slot[int] = EMPTY_SLOT,
-    program_kind: Slot[ProgramKind] = EMPTY_SLOT,
-) -> None:
-    """Apply typed IR attributes onto an already-emitted ``LogicalOpNode`` by ``op_id``."""
-    for idx in range(len(nodes) - 1, -1, -1):
-        node = nodes[idx]
-        if node.op_id != op_id:
-            continue
-        attrs, ex = node.logical_attrs, node.execution
-        low, attn = ex.lowering, ex.attention
-        if linear_role.present:
-            attrs, low = replace(attrs, linear_role=linear_role), replace(low, linear_role=linear_role)
-        if projection_role.present:
-            attrs = replace(attrs, projection_role=projection_role)
-        if state_obligation_planes:
-            attrs = replace(attrs, state_obligation_planes=state_obligation_planes)
-        if zero_kernel:
-            low = replace(low, launch_count=Slot.of(0))
-        if program_kind.present:
-            attrs, low = replace(attrs, program_kind=program_kind), replace(low, program_kind=program_kind)
-        if attention_sequences:
-            attn = replace(attn, sequences=attention_sequences)
-        if kv_heads.present:
-            attn = replace(attn, kv_heads=kv_heads)
-        if page_size.present:
-            attn = replace(attn, page_size=page_size, kv_block_size=page_size)
-        if kv_lora_rank.present:
-            attn = replace(attn, kv_lora_rank=kv_lora_rank)
-        if rotary_dim.present:
-            attn = replace(attn, rotary_dim=rotary_dim)
-        if low is not ex.lowering or attn is not ex.attention:
-            ex = replace(ex, lowering=low, attention=attn)
-        nodes[idx] = replace(node, logical_attrs=attrs, execution=ex, capture=capture if capture.present else node.capture)
-        return
-
-
-def mark_structural_control_nodes_zero_kernel(nodes: list[LogicalOpNode]) -> None:
-    """Mark structural ``event`` and ``state_publish`` nodes zero-kernel for backend contraction."""
-    for idx, node in enumerate(nodes):
-        if node.semantic_kind in {"event", "state_publish"}:
-            low = replace(node.execution.lowering, launch_count=Slot.of(0))
-            nodes[idx] = replace(node, execution=replace(node.execution, lowering=low))
 
 
 def emit_embedding_node(ctx: ReplicaBuildContext, explain: ExplainAccumulator) -> tuple[LogicalOpNode, TensorValue]:
@@ -392,29 +374,32 @@ def emit_final_norm_and_lm_head(
         port=PortName("logits"), shape=Slot.of(logits_shape), dtype=Slot.of(ctx.act_dtype),
         layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(logits_shape), storage_shape=Slot.of(logits_shape), strides=(vocab, 1), offset=0, storage_elements=Slot.of(rows * vocab))),
     )
-    emitted = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
-    for idx in range(len(emitted) - 1, -1, -1):
-        if emitted[idx].op_id == lm_out.producer:
-            node = emitted[idx]
-            out_spec = TensorSpec("logits", logits_shape, ctx.act_dtype, tensor_bytes(logits_shape, ctx.act_dtype))
-            updated_ports = replace(
-                node.ports, primary_output=Slot.of(PortName("logits")),
-                tensor_outputs=tuple(replace(p, port=PortName("logits")) if p_idx == 0 else p for p_idx, p in enumerate(node.ports.tensor_outputs)),
-            )
-            emitted[idx] = replace(
-                node, logical_outputs=(out_spec,), ports=updated_ports, is_component_exit=True,
-                logical_attrs=replace(
-                    node.logical_attrs, linear_role=Slot.of(OpFamilyId("lm_head")), projection_role=Slot.of(OpFamilyId("logits")),
-                    vocab_size=Slot.of(vocab), hidden_size=Slot.of(hidden), num_tokens=Slot.of(rows),
-                    source_views=(*node.logical_attrs.source_views, logits_view),
-                ),
-            )
-            break
+    out_spec = TensorSpec("logits", logits_shape, ctx.act_dtype, tensor_bytes(logits_shape, ctx.act_dtype))
+    builder.configure_node(
+        lm_out,
+        SsaNodeContractSpec(
+            outputs_override=(out_spec,),
+            is_component_exit=Slot.of(True),
+            ports=Slot.of(OpPortContract(
+                primary_output=Slot.of(PortName("logits")),
+                tensor_outputs=(TensorGeometry(port=PortName("logits"), shape=Slot.of(logits_shape), dtype=Slot.of(ctx.act_dtype)),),
+            )),
+            logical_attrs=Slot.of(LogicalOpAttributes(
+                linear_role=Slot.of(OpFamilyId("lm_head")),
+                projection_role=Slot.of(OpFamilyId("logits")),
+                vocab_size=Slot.of(vocab),
+                hidden_size=Slot.of(hidden),
+                num_tokens=Slot.of(rows),
+                source_views=(logits_view,),
+            )),
+        ),
+    )
+    emitted = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
     explain.add_node("op:final_norm", "logical_op", "final_norm")
     explain.add_node("op:lm_head", "logical_op", "lm_head", (("logit_rows", str(rows)), ("vocab_size", str(vocab))))
     explain.link("policy:model_structure", "op:final_norm", "emits_exit")
     explain.link("policy:model_structure", "op:lm_head", "emits_exit")
-    return tuple(emitted), TensorValue(producer="lm_head", dtype=ctx.act_dtype, layout=TensorLayout.contiguous(logits_shape), output="logits", layout_kind="ND")
+    return emitted, TensorValue(producer="lm_head", dtype=ctx.act_dtype, layout=TensorLayout.contiguous(logits_shape), output="logits", layout_kind="ND")
 
 
 def emit_layer_ple_ops(
@@ -434,26 +419,21 @@ def emit_layer_ple_ops(
     if "ple_proj" not in eff_quant.exclusions:
         eff_quant = replace(eff_quant, exclusions=(*eff_quant.exclusions, "ple_proj"))
     eff_runtime = (
-        replace(rctx.bundle.case.runtime, engram_cpu_offload=True)
-        if not rctx.bundle.case.runtime.engram_cpu_offload and engram.storage_mode == "device_bf16"
-        else rctx.bundle.case.runtime
+        replace(rctx.runtime, engram_cpu_offload=True)
+        if not rctx.runtime.engram_cpu_offload and engram.storage_mode == EngramStorage.DEVICE_BF16
+        else rctx.runtime
     )
     raw_nodes, last_id = lower_ple_logical(
         prefix=lctx.prefix, plan=lctx.plan, stage=lctx.stage, deps=hidden_in.producer,
         model=rctx.model, parallel=eff_runtime.parallel, quant=eff_quant,
         mode=rctx.role, padded_tokens=tokens, views=rctx.views,
-        runtime=Slot.of(eff_runtime),
-    )
-    cap_intent = Slot.of(rctx.capture_intent)
-    tagged = tuple(
-        replace(n, capture_intent=cap_intent if not n.capture_intent.present else n.capture_intent)
-        for n in raw_nodes
+        runtime=Slot.of(eff_runtime), capture_intent=Slot.of(rctx.capture_intent),
     )
     hc_mult = max(1, int(lctx.plan.hc_mult or 1))
     out_shape = (tokens, hc_mult * rctx.model.hidden_size)
     explain.add_node(f"op:{last_id}", "logical_op", f"L{lctx.layer_idx} PLE gate/conv")
     explain.link("policy:model_structure", f"op:{last_id}", "emits_ple")
-    return tagged, TensorValue(producer=last_id, dtype=hidden_in.dtype, layout=TensorLayout.contiguous(out_shape), output="output", layout_kind="ND")
+    return tuple(raw_nodes), TensorValue(producer=last_id, dtype=hidden_in.dtype, layout=TensorLayout.contiguous(out_shape), output="output", layout_kind="ND")
 
 
 def make_op_family(name: str) -> OpFamilyId:
@@ -462,7 +442,24 @@ def make_op_family(name: str) -> OpFamilyId:
 
 def replica_padded_tokens(step: ResolvedStep, active_tokens: int) -> int:
     """Resolve per-replica padded token count using capture bucket when ``dp > 1``."""
-    if step.scenario.parallel.dp > 1:
+    par = step.scenario.parallel
+    max_shard = par.tp * par.pcp * par.dcp
+    if par.dp > 1:
+        ident = step.step_identity
+        for valid, bucket in zip(ident.per_rank_valid_tokens, ident.per_rank_capture_buckets, strict=True):
+            if active_tokens == valid and bucket >= valid:
+                return bucket
+        for valid, bucket in zip(ident.per_rank_valid_tokens, ident.per_rank_capture_buckets, strict=True):
+            if 0 < active_tokens < valid and valid % active_tokens == 0:
+                shard = valid // active_tokens
+                if max_shard % shard == 0:
+                    return max(active_tokens, -(-bucket // shard))
+        rep_padded, _ = select_capture_bucket(step.scenario.capture, step.phase, active_tokens)
+        return max(active_tokens, rep_padded)
+    if 0 < active_tokens < step.active_tokens:
+        if step.active_tokens % active_tokens == 0 and max_shard % (step.active_tokens // active_tokens) == 0:
+            shard = step.active_tokens // active_tokens
+            return max(active_tokens, -(-step.padded_tokens // shard))
         rep_padded, _ = select_capture_bucket(step.scenario.capture, step.phase, active_tokens)
         return max(active_tokens, rep_padded)
     return max(active_tokens, step.padded_tokens)
@@ -471,7 +468,7 @@ def replica_padded_tokens(step: ResolvedStep, active_tokens: int) -> int:
 def build_capture_declaration(step: ResolvedStep, active_tokens: int, layer_idx: int) -> Slot[PhysicalCaptureDeclaration]:
     """Build typed ``PhysicalCaptureDeclaration`` from resolved capture policy."""
     mode = step.capture_mode
-    if mode in {"none", "eager", "piecewise"} or step.phase not in {"decode", "verify"}:
+    if mode in {CaptureMode.NONE, CaptureMode.EAGER, CaptureMode.PIECEWISE} or step.phase not in {StepKind.DECODE, StepKind.VERIFY}:
         return EMPTY_SLOT
     phys_rows = replica_padded_tokens(step, active_tokens)
     return Slot.of(PhysicalCaptureDeclaration(
@@ -484,13 +481,13 @@ def build_capture_declaration(step: ResolvedStep, active_tokens: int, layer_idx:
 
 def build_step_capture_intent(step: ResolvedStep) -> CaptureIntentSpec:
     mode = step.capture_mode
-    if mode in {"none", "eager"}:
+    if mode in {CaptureMode.NONE, CaptureMode.EAGER}:
         return CaptureIntentSpec(capture_mode="eager")
-    if mode == "piecewise":
+    if mode == CaptureMode.PIECEWISE.value:
         return CaptureIntentSpec(capture_mode="aclgraph_piecewise")
-    if mode == "full_and_piecewise":
+    if mode == CaptureMode.FULL_AND_PIECEWISE.value:
         return CaptureIntentSpec(capture_mode="full_and_piecewise")
-    if mode == "full":
+    if mode == CaptureMode.FULL.value:
         return CaptureIntentSpec(capture_mode="aclgraph_full")
     return CaptureIntentSpec(capture_mode="decode_only_graph_capture")
 
@@ -611,9 +608,9 @@ def plan_layer_group_folding(model: ModelSpec, pp_layer_partition: tuple[int, ..
 
 
 def _normalize_explain_id(stage: CompiledExplainStage, raw_id: str) -> str:
-    if stage == "spec_field":
+    if stage == ExplainStage.SPEC_FIELD.value:
         return raw_id.removeprefix("spec:")
-    if stage == "logical_op":
+    if stage == ExplainStage.LOGICAL_OP.value:
         return raw_id.removeprefix("op:")
     return raw_id
 
@@ -649,8 +646,10 @@ def build_compiled_explain_trace(
         _put_node(CompiledExplainNode(stage, norm_id, item.label, payload_pairs=item.payload_pairs))
 
     for edge in base_trace.links:
-        src, dst = raw_to_key.get(edge.src_id), raw_to_key.get(edge.dst_id)
-        if src is not None and dst is not None and src[0] != dst[0]:
+        if edge.src_id not in raw_to_key or edge.dst_id not in raw_to_key:
+            continue
+        src, dst = raw_to_key[edge.src_id], raw_to_key[edge.dst_id]
+        if src[0] != dst[0]:
             _put_link(src[0], src[1], dst[0], dst[1], "triggers")
 
     audit_id = "policy:capture_audit"
@@ -666,31 +665,30 @@ def build_compiled_explain_trace(
             ("eager_kernels", str(capture_audit.eager_kernel_count)),
         ),
     ))
-    if ("spec_field", "opt.graph_capture") in nodes:
+    if (ExplainStage.SPEC_FIELD.value, "opt.graph_capture") in nodes:
         _put_link("spec_field", "opt.graph_capture", "policy_decision", audit_id, "triggers")
 
     seg_by_occ = dict(physical_plan.capture_segments)
-    has_struct = ("policy_decision", "policy:model_structure") in nodes
+    has_struct = (ExplainStage.POLICY_DECISION.value, "policy:model_structure") in nodes
     for _, rank_ops in physical_plan.kernels_by_rank:
         for op in rank_ops:
             occ = op.occurrence_key
             kid = f"r{occ[0]}:s{occ[1]}:i{occ[2]}:{occ[3]}"
             sym = op.abi_binding.aclnn_symbol or op.abi_binding.implementation_id
-            seg = seg_by_occ.get(occ)
             pairs: tuple[tuple[str, str], ...] = (
                 ("family", op.family), ("capture_mode", op.capture_mode),
-                *((("capture_segment", seg.stable_id),) if seg is not None else ()),
+                *((("capture_segment", seg_by_occ[occ].stable_id),) if occ in seg_by_occ else ()),
             )
             _put_node(CompiledExplainNode("physical_kernel", kid, f"{op.family}:{sym}", sym, op.stream_id, pairs))
             sources = op.source_logical_ids or (companion_parent_id(op),)
             rel: CompiledExplainRelation = "fuses_into" if len(sources) > 1 else "expands_to"
             for src_op in sources:
-                if ("logical_op", src_op) not in nodes:
+                if (ExplainStage.LOGICAL_OP.value, src_op) not in nodes:
                     _put_node(CompiledExplainNode("logical_op", src_op, src_op))
                     if has_struct:
                         _put_link("policy_decision", "policy:model_structure", "logical_op", src_op, "triggers")
                 _put_link("logical_op", src_op, "physical_kernel", kid, rel)
-            if op.capture_mode != "eager":
+            if op.capture_mode != CaptureMode.EAGER.value:
                 _put_link("policy_decision", audit_id, "physical_kernel", kid, "lowers_to")
     return CompiledExplainTrace(tuple(nodes.values()), tuple(links))
 
@@ -753,12 +751,11 @@ def partition_rank_capture_segments(
         regions.append(CaptureRegion(sk, uniq, sm, brks))
 
     for op in kernels:
-        occ_seg = seg_by_occ.get(op.occurrence_key)
-        is_cap = op.capture_mode != "eager" and occ_seg is not None
-        if is_cap and occ_seg is not None:
+        is_cap = op.capture_mode != CaptureMode.EAGER.value and op.occurrence_key in seg_by_occ
+        if is_cap:
             cap_count += 1
-            next_mode: CoreCaptureMode = "full" if op.capture_mode == "aclgraph_full" else "piecewise"
-            next_key = occ_seg
+            next_mode: CoreCaptureMode = "full" if op.capture_mode == CaptureMode.ACLGRAPH_FULL.value else "piecewise"
+            next_key = seg_by_occ[op.occurrence_key]
         else:
             eager_count += 1
             next_mode = "eager"
@@ -774,194 +771,3 @@ def partition_rank_capture_segments(
     if cur_occs and cur_key is not None:
         _emit(cur_key, cur_mode, cur_captured, cur_occs, cur_ops)
     return segments, regions, cap_count, eager_count
-
-
-def expand_a5_clipped_swiglu(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]:
-    """Expand standalone A5 ``clipped_swiglu`` SSA nodes into the 9-kernel chain."""
-    out: list[LogicalOpNode] = []
-    for node in nodes:
-        sem = node.semantics.value if node.semantics.present else None
-        shape = node.logical_outputs[0].shape if node.logical_outputs else ()
-        if (node.semantic_kind != "swiglu" or node.source_boundary or not isinstance(sem, NormPointwiseSemantics)
-                or sem.activation.kind != "clipped_swiglu" or not sem.activation.clamp_limit.present
-                or len(shape) != 2 or min(shape) <= 0):
-            out.append(node)
-            continue
-        rows, width = shape
-        dtype, act, limit = node.logical_outputs[0].dtype, sem.activation, sem.activation.clamp_limit.value
-        b = LogicalGraphBuilder(prefix="", layer_idx=node.layer_idx, role=node.role, stage=node.stage, requests=node.requests)
-        prod_id = NodeId(node.data_deps[0]) if node.data_deps else None
-        prod_port = PortName(node.input_producers[0][2]) if node.input_producers else PortName("output")
-        if node.ports.input_bindings.present and len(node.ports.input_bindings.value) == 1:
-            prod_id, prod_port = node.ports.input_bindings.value[0].producer, node.ports.input_bindings.value[0].port
-        packed = b.input("packed", (rows, 2 * width), dtype, producer=prod_id, port=prod_port)
-        vals: dict[str, TensorValue] = {
-            "gate": b.narrow(packed, axis=1, start=0, length=width, shared_temporary=f"{node.op_id}.gate"),
-            "up": b.narrow(packed, axis=1, start=width, length=width, shared_temporary=f"{node.op_id}.up"),
-        }
-        last_v: TensorValue | None = None
-        for sym, kern, terms, term_flag in (
-            (cann_symbols.Clamp, "ClipByValueV2", (VectorTermBinding("gate_clamp", "binary", "min", ("gate", limit), shape, dtype),), False),
-            (cann_symbols.Clamp, "ClipByValueV2", (VectorTermBinding("up_clamp_lo", "binary", "max", ("up", -limit), shape, dtype), VectorTermBinding("up_clamp", "binary", "min", ("up_clamp_lo", limit), shape, dtype)), False),
-            (cann_symbols.Muls, "Muls", (VectorTermBinding("gate_muls", "binary", "mul", ("gate_clamp", act.alpha), shape, dtype),), False),
-            (cann_symbols.Sigmoid, "Sigmoid", (VectorTermBinding("gate_sigmoid", "unary", "sigmoid", ("gate_muls",), shape, dtype),), False),
-            (cann_symbols.Mul, "Mul", (VectorTermBinding("gate_mul", "binary", "mul", ("gate_clamp", "gate_sigmoid"), shape, dtype),), False),
-            (cann_symbols.Adds, "Add", (VectorTermBinding("up_add", "binary", "add", ("up_clamp", act.beta), shape, dtype),), False),
-            (cann_symbols.Mul, "Mul", (VectorTermBinding("prod_mul", "binary", "mul", ("gate_mul", "up_add"), shape, dtype),), True),
-        ):
-            res_name, internal, refs = terms[-1].result, {t.result for t in terms}, list[str]()
-            for t in terms:
-                for a in t.operands:
-                    if isinstance(a, str) and a not in internal and a not in refs:
-                        refs.append(a)
-            n_in = tuple((PortName(r), vals[r]) for r in refs)
-            out_bind = ((PortName(res_name), PortName(node.logical_outputs[0].name)),) if term_flag else ()
-            em = b.vector_ssa(terms, n_in, output_bindings=out_bind, name=node.op_id if term_flag else f"{node.op_id}.{res_name}", family=OpFamilyId("elementwise"), native_call=Slot.of(NativeCallDeclaration(abi_id=Slot.of(sym), native_kinds=(kern,))), stream=node.stream, capture=node.capture)
-            if last_v is not None and last_v.producer not in {v.producer for _, v in n_in}:
-                b.add_control_dep(em, last_v)
-            vals[res_name] = last_v = em
-        emitted = b.emit_logical_nodes(stage=node.stage, requests=node.requests, layer_idx=node.layer_idx)
-        for i, st in enumerate(emitted):
-            is_last = i == len(emitted) - 1
-            ports = replace(st.ports, control_edges=Slot.of((*node.ports.control_edges.value, *st.ports.control_edges.value_or(())))) if i == 0 and node.ports.control_edges.present else st.ports
-            out.append(replace(st, ports=ports, execution=replace(st.execution, moe=node.execution.moe) if is_last else st.execution, sharding=node.sharding))
-    return tuple(out)
-
-
-def case_request_to_resolved_step(case: Case, request: StepRequest) -> ResolvedStep:
-    """Convert a typed backend ``(Case, StepRequest)`` into a clean-sheet ``ResolvedStep``."""
-    par = case.runtime.parallel
-    dcp = par.dcp if par.dcp > 1 else par.cp
-    sku, num_devices = case.machine.sku or case.machine.name, max(1, len(case.machine.dies))
-    cat = load_model(case.model.name)
-    cat_qname = cat.quant.value.name if cat.quant.present else ""
-    qname = case.model.quant.value.name if case.model.quant.present else ""
-    quant_val = qname if qname and qname != cat_qname else UNSET
-    kv_dt = case.model.quant.value.kv_dtype if case.model.quant.present and case.model.quant.value.kv_dtype else UNSET
-    raw_cap = case.runtime.graph_capture_mode
-    cap_mode: GraphCaptureMode | None = (
-        "eager" if (case.runtime.stack_context.raw_eager or raw_cap == "none")
-        else "piecewise" if raw_cap == "piecewise"
-        else "full_and_piecewise" if raw_cap == "full_and_piecewise"
-        else "full" if raw_cap == "full" else None
-    )
-    layers_ov = case.model.layers if case.model.layers != cat.layers else UNSET
-    exp_ov = case.model.num_experts if case.model.num_experts > 0 and case.model.num_experts != cat.num_experts else UNSET
-    topk_ov = case.model.top_k if case.model.top_k > 0 and case.model.top_k != cat.top_k else UNSET
-    is_cert = (
-        all(v is UNSET for v in (layers_ov, exp_ov, topk_ov))
-        and request.admission_mode is SimulationAdmissionMode.CERTIFIED_SHIPPING
-        and case.runtime.admission.stage_e_admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING.value
-    )
-    tier: AdmissionTier = "certified_shipping" if is_cert else "structural_probe"
-    role_raw = case.runtime.stack_context.deployment_role
-    role: Literal["colocated", "pd_prefill", "pd_decode"] = (
-        "pd_prefill" if role_raw in {"prefill", "pd_prefill"}
-        else "pd_decode" if role_raw in {"decode", "pd_decode"} else "colocated"
-    )
-    views = tuple(v for _, vs in request.requests_by_replica for v in vs) if request.requests_by_replica else request.requests
-    seqs = len(views) if views else (request.sequences if isinstance(request.sequences, int) else sum(request.sequences))
-    bs = max(1, seqs)
-    req_tokens = max((v.q_len for v in views), default=max(1, request.tokens))
-    req_ctx = max((v.context for v in views), default=max(0, request.context))
-    prompt_len = max(1, req_tokens if request.phase == "prefill" else req_ctx)
-    sp_on = "sequence_parallel" in case.runtime.kernels or case.runtime.sharding_overrides.enable_flashcomm1
-    req_opts = case.runtime.spine_contract.value.requested_options if case.runtime.spine_contract.present else None
-    sh = case.runtime.sharding_overrides
-    env_decl = case.runtime.environment_declaration
-    raw_track = case.runtime.stack_context.feature_track.strip().lower()
-    track_opt: Maybe[FeatureTrackKind] = (
-        "eager" if raw_track == "eager"
-        else "shipping" if raw_track == "shipping"
-        else "proposed" if raw_track == "proposed"
-        else "target" if raw_track == "target"
-        else UNSET
-    )
-    fused_mc2_opt: Maybe[int] = (
-        req_opts.enable_fused_mc2.value
-        if (req_opts is not None and req_opts.enable_fused_mc2.present)
-        else case.runtime.resolved_moe_comm.value.enable_fused_mc2
-        if case.runtime.resolved_moe_comm.present
-        else UNSET
-    )
-    raw_comm = ((req_opts.moe_comm_mode if req_opts is not None else "") or sh.moe_comm_mode).strip().lower()
-    comm_opt: Maybe[MoeCommModeKind] = (
-        "auto" if raw_comm in {"auto", "dynamic"}
-        else "allgather" if raw_comm == "allgather"
-        else "alltoall" if raw_comm == "alltoall"
-        else "alltoallv" if raw_comm == "alltoallv"
-        else "ep_alltoall" if raw_comm == "ep_alltoall"
-        else "mc2" if raw_comm == "mc2"
-        else UNSET
-    )
-    force_eplb_opt: Maybe[bool] = (
-        req_opts.enable_force_eplb.value
-        if (req_opts is not None and req_opts.enable_force_eplb.present)
-        else True
-        if sh.force_eplb_mode not in {"", "off"}
-        else UNSET
-    )
-    shared_dp_opt: Maybe[bool] = (
-        req_opts.enable_shared_expert_dp.value
-        if (req_opts is not None and req_opts.enable_shared_expert_dp.present)
-        else True
-        if sh.enable_shared_expert_dp
-        else UNSET
-    )
-    providers_opt: Maybe[frozenset[str]] = (
-        frozenset(env_decl.installed_providers)
-        if (env_decl.installed_providers_declared or env_decl.installed_providers)
-        else UNSET
-    )
-    provider_ev_opt: Maybe[tuple[tuple[str, str], ...]] = (
-        tuple((k, str(v)) for k, v in env_decl.packages.provider_evidence)
-        if env_decl.packages.provider_evidence
-        else UNSET
-    )
-    sk_opt: Maybe[bool] = (
-        req_opts.enable_super_kernel.value
-        if (req_opts is not None and req_opts.enable_super_kernel.present)
-        else UNSET
-    )
-    sp_in = case.runtime.speculative_input
-    sp_prop = sp_in.declared_proposal_tokens.value_or(0)
-    sp_method = sp_in.spec_method.strip()
-    if (sp_method and sp_method.lower() != "none") or sp_prop > 0:
-        acc_val = (
-            sp_in.draft_accept_tokens.value
-            if sp_in.draft_accept_tokens.present
-            else case.runtime.mtp_acceptance_length.value
-            if case.runtime.mtp_acceptance_length.present
-            else UNSET
-        )
-        spec_opt = SpeculationSpec(
-            method=sp_method if (sp_method and sp_method.lower() != "none") else "mtp",
-            draft_model=sp_in.draft_model_key or sp_in.draft_model_name or UNSET,
-            proposal_tokens=sp_prop if sp_prop > 0 else UNSET,
-            acceptance_length=acc_val,
-            draft_max_model_len=sp_in.draft_max_model_len if sp_in.draft_max_model_len > 0 else UNSET,
-            draft_enforce_eager=sp_in.draft_enforce_eager.value if sp_in.draft_enforce_eager.present else UNSET,
-            recover_ssm=True if (sp_in.async_recover_ssm_commit or sp_in.recover_ssm_readiness) else UNSET,
-            allow_synthetic_gqa_draft=True if sp_in.allow_synthetic_gqa_draft else UNSET,
-        )
-    else:
-        spec_opt = SpeculationSpec()
-    spec = SimulationSpec(
-        model=case.model.name, hardware=HardwareTarget(sku=sku, num_devices=num_devices),
-        parallel=SpecParallelSpec(tp=par.tp, dp=par.dp, ep=par.ep, pp=par.pp, pcp=par.pcp, dcp=dcp, sp=True if sp_on else UNSET, shared_expert_dp=shared_dp_opt, pp_layer_partition=case.runtime.pp_layer_partition.value if case.runtime.pp_layer_partition.present else UNSET),
-        env=RuntimeEnv(stack=case.runtime.stack_impl if case.runtime.stack_impl else UNSET, installed_providers=providers_opt, provider_evidence=provider_ev_opt),
-        opt=OptimizationSpec(quant=quant_val, kv_cache_dtype=kv_dt, graph_capture=cap_mode if cap_mode is not None else UNSET, torch_compile=case.runtime.enable_torch_compile, enable_super_kernel=sk_opt, fused_mc2=fused_mc2_opt, force_eplb=force_eplb_opt, moe_comm_mode=comm_opt, multistream_shared_expert=case.runtime.multistream_overlap_shared_expert, feature_track=track_opt),
-        speculation=spec_opt,
-        workload=SpecWorkloadSpec(prompt_tokens=prompt_len, concurrency=bs, role=role, max_num_seqs=max(bs, case.runtime.max_num_seqs), max_num_batched_tokens=max(prompt_len * bs, case.runtime.max_num_batched_tokens), max_model_len=max(prompt_len + req_tokens + 64, case.runtime.max_model_len), block_size=case.runtime.kv_block_size if not case.runtime.kv_block_size_defaulted else UNSET),
-        expert=ExpertOverrides(layers=layers_ov, n_routed_experts=exp_ov, num_experts_per_tok=topk_ov),
-        admission_tier=tier,
-    )
-    scenario = resolve_scenario(spec, enforce_production_admission=is_cert)
-    prefill_len = max((v.q_len for v in views if v.phase == "prefill"), default=max(1, req_tokens))
-    prefill_ctx = max((v.context for v in views if v.phase == "prefill"), default=max(0, request.context))
-    wreq: StepWorkloadRequest = (
-        PrefillRequest(bs=bs, prompt_len=max(1, prefill_len), prefix_len=min(max(0, prefill_ctx), max(0, prefill_len - 1))) if request.phase == "prefill"
-        else DenoiseRequest(bs=bs, latent_tokens=max(1, req_tokens)) if request.phase == "denoise_step"
-        else DecodeRequest(bs=bs, ctx=max(1, req_ctx))
-    )
-    return resolve_step(scenario, wreq)

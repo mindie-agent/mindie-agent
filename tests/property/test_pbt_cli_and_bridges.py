@@ -98,10 +98,10 @@ _ACTIVE_SCHEMA_LEAVES: tuple[tuple[str, str], ...] = (
     ("profiler", "correlate"),
     ("profiler", "compare"),
     ("profiler", "sql"),
-    ("profiler", "profile"),
+    ("profiler", "inventory"),
     ("profiler", "aclgraph"),
-    ("profiler", "repro-op"),
-    ("profiler", "memory"),
+    ("profiler", "inspect-op"),
+    ("profiler", "inspect-op-abi"),
     ("profiler", "bench"),
 )
 
@@ -383,7 +383,9 @@ def test_pbt_p6_p41_receipt_honesty_across_layers(
                     "fence_token": acquired.fence_token,
                 }
                 if action == "heartbeat":
-                    receipt = client.heartbeat(machine, ttl_s=7200, **lease_key)
+                    with pytest.raises(ValueError, match="Heartbeat TTL"):
+                        client.heartbeat(machine, ttl_s=7200, **lease_key)
+                    receipt = client.heartbeat(machine, ttl_s=600, **lease_key)
                     assert receipt.expires_at > acquired.expires_at
                 else:
                     receipt = client.release(machine, quiet=True, **lease_key)
@@ -486,7 +488,7 @@ def test_pbt_rc3a_p1_13_mcp_failure_dfx_trace_honesty(tmp_path: Path) -> None:
             elif fail_kind == "workflow_handler_is_error":
                 surface = "workflow"
                 tool_name = "mindie_workflow"
-                tool_args = {"action": "start", "workflow": "model-ceiling"}
+                tool_args = {"action": "start", "workflow": "calibrate-stack", "params": {"profile": "nonexistent_profile"}}
             elif fail_kind == "campaign_not_found":
                 surface = "workflow"
                 tool_name = "mindie_workflow"
@@ -586,7 +588,6 @@ def test_pbt_g1_g2_zero_write_leaf_schema_coord_sim_profiler(
             ("sim", "compare"),
             ("profiler", "capture"),
             ("profiler", "aclgraph"),
-            ("profiler", "memory"),
             ("profiler", "bench"),
         }:
             assert subs == [], f"Leaf schema {domain} {verb} unexpectedly returned subcommands={subs}"

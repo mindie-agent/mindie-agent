@@ -18,12 +18,9 @@ from mindie_agent.sim.hub import abi_resolver
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import (
-    _abi_query,
-    _bind_triton_profile,
-    _declared_abi_port,
-    _kernel_spec,
-)
+from mindie_agent.sim.hub.lowering.abi_query import build_abi_query
+from mindie_agent.sim.hub.lowering.kernel_spec import bind_triton_profile, build_kernel_spec
+from mindie_agent.sim.hub.lowering.types import port as _declared_abi_port
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.domain_types import AxisName
@@ -91,7 +88,7 @@ _TRITON_DOMAIN_OWNER: dict[TritonKernel, str] = {
 def test_triton_candidate_lowers_and_replays(kernel):
     assert not DefaultLeafFamilyRegistry().descriptor_for_family("triton").found
     op, attrs = triton_witness(kernel)
-    bound = _bind_triton_profile(op, attrs)
+    bound = bind_triton_profile(op, attrs)
     assert isinstance(bound.spec, VectorNormKernelSpec)
     assert bound.spec.triton_program.present
     assert bound.spec.triton_program.value.grid_programs > 0
@@ -112,16 +109,16 @@ def test_triton_candidate_lowers_and_replays(kernel):
 def test_triton_leaf_derives_rope_and_rejects_invalid_geometry():
     op, attrs = triton_witness(TritonKernel.ROPE)
     hw = resolve_hardware_env("a5")
-    assert _program(op, hw) == _program(_bind_triton_profile(op, attrs), hw)
+    assert _program(op, hw) == _program(bind_triton_profile(op, attrs), hw)
     with pytest.raises(ModelingError, match="triton_geometry_tensor_required:.*cos_sin_cache"):
         _program(replace(op, inputs=op.inputs[:-1]), hw)
     def source(width):
         return replace(attrs, execution=replace(attrs.execution, attention=OpAttentionContract(rotary_dim=Slot.of(width))))
 
     with pytest.raises(ModelingError, match="triton_invalid_rotary_geometry"):
-        _bind_triton_profile(op, source(63))
-    changed = _bind_triton_profile(op, source(32))
-    assert changed.kernel_sha256 != _bind_triton_profile(op, attrs).kernel_sha256
+        bind_triton_profile(op, source(63))
+    changed = bind_triton_profile(op, source(32))
+    assert changed.kernel_sha256 != bind_triton_profile(op, attrs).kernel_sha256
 
 
 def test_triton_indexing_rejects_an_undeclared_or_invalid_block():
@@ -129,7 +126,7 @@ def test_triton_indexing_rejects_an_undeclared_or_invalid_block():
     for block_size in (EMPTY_SLOT, Slot.of(-1)):
         broken = replace(op, logical_attrs=replace(op.logical_attrs, block_size=block_size))
         with pytest.raises(ModelingError, match="triton_positive_geometry_required:.*block_size"):
-            _bind_triton_profile(broken, source)
+            bind_triton_profile(broken, source)
 
 
 def test_scatter_pa_cache_writes_one_plane_without_reading_the_resident_pool():
@@ -236,7 +233,7 @@ def test_engram_resolves_and_replays_the_broadcast_abi():
         sharding=OpShardingContract(group_axis=Slot.of(AxisName("tp")), wire_bytes=Slot.of(float(payload.payload_bytes))),
     )
     port = _declared_abi_port("payload", "bf16", shape)
-    query = _abi_query(engram_node, hw, snapshot, graph, Slot.of(group), (port,), (port,),
+    query = build_abi_query(engram_node, hw, snapshot, graph, Slot.of(group), (port,), (port,),
                        {"engram": engram_node})
     assert query.value.graph_motif == "catalog_engram_tp_broadcast"
     abi = abi_resolver.DefaultAbiCapabilityResolver().resolve_abi(
@@ -245,7 +242,7 @@ def test_engram_resolves_and_replays_the_broadcast_abi():
         quant_binding=quant, requested_layout="ND", abi_query=query,
     )
     assert (abi.implementation_id, abi.aclnn_symbol, abi.launch_path) == ("engram_broadcast", "HcclBroadcast", "hccl")
-    spec = _kernel_spec(engram_node, graph, abi, (), comm_group=Slot.of(group))
+    spec = build_kernel_spec(engram_node, graph, abi, (), comm_group=Slot.of(group))
     assert isinstance(spec, CollectiveKernelSpec) and spec.collective == "broadcast"
     op = _op("engram_broadcast", spec,
              symbol="HcclBroadcast", launch="hccl", inputs=(payload,), outputs=(payload,), group=Slot.of(group))
@@ -322,7 +319,9 @@ def test_closure_gate_checks_runtime_candidates_and_inline_literals(capsys):
     registry = DefaultLeafFamilyRegistry()
     assert registry.descriptor_for_family(PCP_SPARSE_PREFILL_LEAF.family_name).value is PCP_SPARSE_PREFILL_LEAF
     assert gate.main() == 0
-    assert "18 Triton programs" in capsys.readouterr().out
+    # DCP adds the one-token peer pack and the fused merge to the 18 original programs.
+    assert {TritonKernel.PACK_T1_PEER, TritonKernel.FUSED_MERGE} <= ATTENTION_TRITON_KERNELS
+    assert "20 Triton programs" in capsys.readouterr().out
     assert gate._ast_ids('''
 def _candidates():
     return (_Abi("inline", "other_symbol"), "return_literal"), "reason"

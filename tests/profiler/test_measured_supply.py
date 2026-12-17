@@ -44,7 +44,6 @@ import shutil
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.__main__ import main as cli_main
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.analyze.measured_supply import (
@@ -521,7 +520,10 @@ def _qbmm_supply(source_identity, *, m: int = 1):
 
 def test_issue_law_certifies_from_implementation_evidence_without_digest() -> None:
     from mindie_agent.profiler.analyze.measured_supply import deployment_source_identity
-    from mindie_agent.profiler.analyze.measured_supply_rules import ISSUE_LAWS, verified_implementation
+    from mindie_agent.profiler.analyze.measured_supply_rules import (
+        ISSUE_LAWS,
+        verified_implementation,
+    )
 
     law = ISSUE_LAWS[0]
     source = deployment_source_identity(

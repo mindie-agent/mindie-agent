@@ -29,6 +29,7 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import CONFIG_DIR, build_model_spec, load_model
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives import load_tilelang_calibration
+from mindie_agent.sim.schema.common import UnsupportedDcpError
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
 from mindie_agent.sim.schema.stack_cache_abi import resolve_checkpoint_cache_abis
 from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
@@ -118,7 +119,7 @@ def test_hardware_and_model_matrix(model: str, sku: str, arch: str, tp: int) -> 
 @pytest.mark.parametrize(("dp", "tp"), ((4, 1), (2, 2), (4, 2)))
 def test_dense_dp_replicas_have_private_kv_and_local_tp_groups(dp: int, tp: int) -> None:
     spec = build_spec(QWEN, A3, dp=dp, tp=tp, quant="bf16", graph_capture="eager", layers=1, concurrency=8)
-    built = build_clean_graph(spec, DecodeRequest(bs=8, ctx=4096))
+    built = build_clean_graph(spec, DecodeRequest(bs=8 // dp, ctx=4096))
     assert len(built.nodes_by_rank) == dp
     request_ids: set[str] = set()
     per_rank = 8 // dp
@@ -127,8 +128,11 @@ def test_dense_dp_replicas_have_private_kv_and_local_tp_groups(dp: int, tp: int)
         assert cache.logical_outputs[0].shape == (per_rank, 8 // tp, 128)
         assert len(cache.requests) == per_rank and request_ids.isdisjoint(cache.requests)
         request_ids.update(cache.requests)
+        # TP reduces the vocabulary-parallel embedding once, then the
+        # attention and FFN outputs independently in each decoder layer.
         reductions = [n for n in nodes if n.semantic_kind == "allreduce"]
-        assert len(reductions) == (0 if tp == 1 else 2), (dp, tp, [n.op_id for n in reductions])
+        assert sum(n.layer_idx < 0 for n in reductions) == int(tp > 1)
+        assert sum(n.layer_idx == 0 for n in reductions) == (0 if tp == 1 else 2), (dp, tp, [n.op_id for n in reductions])
         if tp > 1:
             attn_ar = find_op(reductions, "s0.l0.attn_allreduce")
             assert attn_ar.sharding.comm_group_size.value_or(tp) == tp
@@ -147,7 +151,11 @@ def test_dense_tp_sequence_parallel_shards_activations() -> None:
 
 
 def test_pcp_prefill_and_dcp_decode_use_distinct_collectives() -> None:
-    spec = build_spec(QWEN, A2, tp=4, pcp=2, dcp=2, quant="bf16", graph_capture="eager", layers=1)
+    # A dense GQA model accepts PCP but not DCP. Test the combined
+    # topology using sparse MLA, which does own a DCP output merge.
+    with pytest.raises(UnsupportedDcpError, match="dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp"):
+        resolve_contracts(build_spec(QWEN, A2, tp=4, pcp=2, dcp=2, layers=1))
+    spec = build_spec("deepseek-v3.2", A2, tp=4, pcp=2, dcp=2, quant="bf16", graph_capture="eager", layers=1)
     contracts = resolve_contracts(spec)
     parallel = contracts.case.runtime.parallel
     assert (parallel.pcp, parallel.dcp, parallel.cp_plan) == (2, 2, "pcp_dcp")
@@ -155,6 +163,8 @@ def test_pcp_prefill_and_dcp_decode_use_distinct_collectives() -> None:
     decode = rank_nodes(build_clean_graph(spec, DecodeRequest(bs=2, ctx=4096)).nodes_by_rank, 0)
     assert any(n.op_id == "s0.l0.attn" for n in prefill)
     assert any(n.op_id == "s0.l0.attn" for n in decode)
+    assert not any(n.semantic_kind == "attention_merge" for n in prefill)
+    assert sum(n.semantic_kind == "attention_merge" for n in decode) == 1
     with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_DCP_INVALID"):
         resolve_contracts(build_spec(QWEN, A3, tp=4, dcp=16))
 
@@ -170,8 +180,10 @@ def test_pipeline_stage_owns_layers_and_transfers_hidden_rows() -> None:
         (3, 1),
     }
     sends = [n for n in nodes if n.semantic_kind == "pp_p2p"]
-    assert len(sends) >= 1
-    assert any(n.stage == 0 and n.logical_outputs[0].shape == (2, 5120) for n in sends)
+    # Each TP peer transmits one half of the two BF16 hidden rows.
+    packet, = (n for n in sends if n.stage == 0)
+    assert packet.logical_outputs[0].shape == (2, 5120 // 2)
+    assert 2 * packet.sharding.wire_bytes.value == 2 * 5120 * 2
 
 
 def test_asymmetric_pd_conserves_kv_and_connector_service() -> None:
@@ -282,11 +294,11 @@ def test_hybrid_verify_width_replay_and_persistent_state(model: str, proposals: 
     compiled = compile_clean_step(spec, req, evaluate=True)
     assert compiled.span_ns > 0
     nodes = rank_nodes(compiled.verified_program.graph.nodes_by_rank, 0)
-    case = compiled.build_result.bridge.case
-    views = compiled.build_result.bridge.request_views[0]
+    case = compiled.build_result.deployment.as_case()
+    views = dict(compiled.build_result.request.requests_by_replica)[0]
     assert [(v.q_len, v.draft_proposal_tokens, v.draft_advanced_tokens) for v in views] == [
-        (1, proposals, accepted),
-        (1, proposals, accepted),
+        (q_len, proposals, accepted),
+        (q_len, proposals, accepted),
     ]
     scans = [n for n in nodes if n.semantic_kind == "gdn" and n.op_id.startswith("s0.")]
     assert [n.layer_idx for n in scans] == [0, 1, 2]
@@ -362,7 +374,7 @@ def test_draft_invocations_follow_method_specific_query_geometry(
         nodes = rank_nodes(built.nodes_by_rank, 0)
         draft_nodes = [n for n in nodes if n.op_id.startswith("draft")]
         assert not draft_nodes
-        assert all(v.draft_advanced_tokens == accepted for v in built.bridge.request_views[0])
+        assert all(v.draft_advanced_tokens == accepted for v in dict(built.request.requests_by_replica)[0])
         return
 
     model_spec = _external_draft_model(method)

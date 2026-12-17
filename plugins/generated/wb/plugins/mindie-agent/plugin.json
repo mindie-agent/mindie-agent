@@ -16,8 +16,7 @@
   "icon": "assets/logo.svg",
   "skills": [
     "./skills/mindie-agent",
-    "./skills/mindie-optimize",
-    "./skills/mindie-workflows"
+    "./skills/mindie-swarm"
   ],
   "mcpServers": {
     "mindie-agent": {

@@ -10,7 +10,7 @@
 flowchart LR
     subgraph CodeSSOT["1. 代码与清单唯一真值 (Code & Manifest SSOT)"]
         PY["mindie_agent/ 契约与实现<br/>(contracts/, cli/, mcp/, sim/)"]
-        YAML["plugins/ssot.yaml<br/>(8 宿主配置与 SemVer 范围)"]
+        YAML["plugins/ssot.yaml<br/>(9 宿主配置与 SemVer 范围)"]
         CORP["corpora/ 知识语料清单<br/>(corpus-manifest.json)"]
     end
 
@@ -40,7 +40,7 @@ flowchart LR
 
 | 资产层级 | 仓库路径 | 唯一权威职责（SSOT） | 严格禁止事项 |
 | --- | --- | --- | --- |
-| **代码契约与声明清单** | `mindie_agent/**/api.py`, `contracts/`, `cli/main.py`, `mcp/schemas.py`, `plugins/ssot.yaml`, `pyproject.toml` | 子命令路由、参数名、退出码、MCP 工具 JSON Schema、8 大宿主 SemVer 兼容范围、透传环境变量列表与运行时依赖上限。 | 严禁在文档中捏造源码中不存在的 CLI 标志、MCP 工具名或隐私档位。 |
+| **代码契约与声明清单** | `mindie_agent/**/api.py`, `contracts/`, `cli/main.py`, `mcp/schemas.py`, `plugins/ssot.yaml`, `pyproject.toml` | 子命令路由、参数名、退出码、MCP 工具 JSON Schema、9 大宿主 SemVer 兼容范围、透传环境变量列表与运行时依赖上限。 | 严禁在文档中捏造源码中不存在的 CLI 标志、MCP 工具名或隐私档位。 |
 | **分级 AI 行为宪章** | `AGENTS.md`, `**/AGENTS.md` | 面向研发智能体与贡献者的单包分层边界、各重型子域契约与快速验证入口。硬性预算：**根 `<= 40` 行 / `<= 800` 词；子域 `<= 60` 行 / `<= 900` 词**。 | 保持正向架构契约表述（仅对版权与许可证保留硬性严禁条款），不塞入长篇教程或冲刺草稿。 |
 | **宿主常驻与按需技能** | `plugins/templates/SKILL.md.tmpl`, `skills/*/SKILL.md` | 运行时对话中的轻量级工具路由提示。常驻 `SKILL.md` 硬性预算：**`<= 20` 行且 `<= 600` Token**。 | 严禁写入安装步骤、企业代理配置、`--ca-bundle`、`--airgap` 或 `SHA256SUMS` 等部署文本（由 `ENT004` 强制拦截）。 |
 | **公开中英双语活文档** | `README.{md,en.md}`, `CONTRIBUTING.{md,en.md}`, `corpora/README.{md,en.md}`, `docs/**/*.{md,en.md}` | 产品愿景、系统架构、端到端使用场景、企业网络部署、安全隐私保证、多平台验证手册与标准术语表。 | 严禁保留失效相对链接、本机绝对路径、私有 IP、内部主机名或未解释的内部研发代号。 |
@@ -55,7 +55,7 @@ flowchart LR
 | --- | --- | --- |
 | `mindie_agent/cli/**` 或各子包 `cli.py` | `docs/cli-and-mcp.md`, `README.md` | 核对 22 个标准子命令、短别名、关键参数与退出码（`core/outcome.py`）。 |
 | `mindie_agent/mcp/**`, `knowledge/api.py` | `docs/cli-and-mcp.md`, `docs/architecture/agent-integration.md` | 核对 11 个常驻 MCP 工具名、5 类宿主方言映射表及 `<= 6,500 B` 列表预算。 |
-| `plugins/ssot.yaml`, `mindie_agent/install/**`, `packages/mindie-host-js/**` | `docs/install-and-update.md`, `docs/architecture/agent-integration.md`, `docs/verification.md` | 核对 `mindie-plugins-ssot/2` 中 8 大宿主的传输方式、SemVer 范围、环境变量透传数及双槽位升级路径。 |
+| `plugins/ssot.yaml`, `mindie_agent/install/**`, `packages/mindie-host-js/**` | `docs/install-and-update.md`, `docs/architecture/agent-integration.md`, `docs/verification.md` | 核对 `mindie-plugins-ssot/2` 中 9 大宿主的传输方式、SemVer 范围、环境变量透传数及双槽位升级路径。 |
 | `mindie_agent/core/net.py`, `scripts/install.py`, `install.sh`, `install.ps1` | `docs/install/enterprise-network.md`, `docs/install-and-update.md` | 确保代码中所有 `doc_ref` `#anchor` 在 `docs/install/enterprise-network.md` 中均有显式 `<a id="..."></a>` 锚点（`ENT005`）。 |
 | `mindie_agent/core/{consent,redact,sqlite}.py`, `remote/command_policy.py`, `diagnostics/**`, `debugger/capsule.py` | `docs/privacy-and-security.md`, `docs/glossary.md` | 核对五档 `ConsentTier` 取值、双层脱敏规则、高危命令拦截范围与 SQLite WSL2 DrvFS 保护逻辑。 |
 | `mindie_agent/contracts/**`, `core/**`, `coord/**`, `offload/**`, `integrations/**`, `exp/**`, `workflows/**`, `profiler/**` | `docs/architecture.md`, `docs/cli-and-mcp.md`, `docs/glossary.md` | 核对包间单向无环依赖图（`check_monorepo_isolation.py`）、`AbiInvocationSpec` 规模与四级卸载语义。 |

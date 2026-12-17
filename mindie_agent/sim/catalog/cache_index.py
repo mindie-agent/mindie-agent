@@ -33,8 +33,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from mindie_agent.sim.catalog.cache_format import _layer_quant, _lookup_region_decl, _parse_format_dict
-from mindie_agent.sim.catalog.cache_sizes import exact_element_bytes
+from mindie_agent.sim.catalog.cache_format import (
+    CacheFormat,
+    _layer_quant,
+    _lookup_region_decl,
+    _parse_format_dict,
+    index_storage_format,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -152,14 +157,15 @@ def _index_dtype(quant: Slot[QuantSpec]) -> str:
 
 
 def index_element_bytes(model: ModelSpec) -> float:
-    return dtype_bytes(_index_dtype(model.quant))
+    fmt = index_storage_format(_index_dtype(model.quant), model.quant.value.index_scale_dtype, 1)
+    return dtype_bytes(fmt.dtype) / fmt.packed_elements
 
 
 def index_scale_bytes(model: ModelSpec) -> float:
-    scale = model.quant.value.index_scale_dtype if model.quant.present else ""
-    if not scale or str(scale) == "none":
+    if not model.quant.present:
         return 0.0
-    return dtype_bytes(str(scale))
+    fmt = index_storage_format(_index_dtype(model.quant), model.quant.value.index_scale_dtype, 1)
+    return dtype_bytes(fmt.scale_dtype) if fmt.group_size else 0.0
 
 
 def _resolve_layer_plan(model: ModelSpec, layer_id: int, *, scope: str) -> LayerPlan:
@@ -187,6 +193,24 @@ def _resolve_index_k_owner_plan(model: ModelSpec, plan: LayerPlan) -> LayerPlan:
         current = _resolve_layer_plan(model, owner_id, scope=current.scope)
 
 
+def index_cache_format(
+    model: ModelSpec,
+    index_dim: int,
+    *,
+    plan: Slot[LayerPlan] = EMPTY_SLOT,
+    phase: str = "",
+) -> CacheFormat:
+    """Use the producer's declared packing for consumers of shared index K."""
+    owner_plan = Slot.of(_resolve_index_k_owner_plan(model, plan.value)) if plan.present else EMPTY_SLOT
+    declaration = _lookup_region_decl(model, "index_k", plan=owner_plan, phase=phase)
+    if declaration.present:
+        return _parse_format_dict(declaration.value, "index_k")
+    quant = _layer_quant(model, owner_plan)[0] if owner_plan.present else model.quant
+    idx_dtype = _index_dtype(quant)
+    idx_scale = quant.value.index_scale_dtype.strip().lower() if quant.present else "none"
+    return index_storage_format(idx_dtype, idx_scale, int(index_dim))
+
+
 def index_row_parts(
     model: ModelSpec,
     index_dim: int,
@@ -195,16 +219,7 @@ def index_row_parts(
     phase: str = "",
 ) -> tuple[int, int, int]:
     """Exact ``(payload_bytes, scale_bytes, padding_bytes)`` per index-K row."""
-    owner_plan = Slot.of(_resolve_index_k_owner_plan(model, plan.value)) if plan.present else EMPTY_SLOT
-    declaration = _lookup_region_decl(model, "index_k", plan=owner_plan, phase=phase)
-    if declaration.present:
-        return _parse_format_dict(declaration.value, "index_k").row_parts(int(index_dim))
-    quant = _layer_quant(model, owner_plan)[0] if owner_plan.present else model.quant
-    idx_dtype = _index_dtype(quant)
-    idx_scale = quant.value.index_scale_dtype.strip().lower() if quant.present else "none"
-    payload = exact_element_bytes(int(index_dim), idx_dtype)
-    scale = exact_element_bytes(1, idx_scale) if (idx_scale and idx_scale != "none") else 0
-    return int(payload), int(scale), 0
+    return index_cache_format(model, index_dim, plan=plan, phase=phase).row_parts(int(index_dim))
 
 
 def index_row_bytes(
@@ -310,6 +325,7 @@ __all__ = [
     "candidate_valid_rows",
     "completed_rows",
     "index_element_bytes",
+    "index_cache_format",
     "index_k_block_rows",
     "index_k_capacity_rows",
     "index_k_owned_block_rows",

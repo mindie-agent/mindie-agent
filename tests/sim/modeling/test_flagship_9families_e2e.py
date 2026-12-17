@@ -55,7 +55,7 @@ def test_modeling_preserves_ordinary_step(
     if report.origin_receipt_sha256 != reference.receipt_sha256:
         # Grant observation can disable the optional native acceleration path.
         # Preserve both real identities, and compare everything except its diagnostics.
-        recorded, engine, _ = evaluate_recorded_plan(step.physical_plan, scope=step.bridge.request.scope)
+        recorded, engine, _ = evaluate_recorded_plan(step.physical_plan, scope=step.compiled.build_result.request.scope)
         engine.close()
         assert report.origin_receipt_sha256 == recorded.receipt_sha256
         assert replace(

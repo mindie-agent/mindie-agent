@@ -2793,10 +2793,19 @@ _GAMMA_PORT_NAMES = frozenset({"gamma", "weight"})
 
 
 class _LaunchPortLike(Protocol):
-    port_name: str
-    physical_shape: tuple[int, ...]
-    dtype: DTypeCode
-    storage_format: str
+    """Launch projection only reads the sealed tensor contract."""
+
+    @property
+    def port_name(self) -> str: ...
+
+    @property
+    def physical_shape(self) -> tuple[int, ...]: ...
+
+    @property
+    def dtype(self) -> DTypeCode: ...
+
+    @property
+    def storage_format(self) -> str: ...
 
 
 @runtime_checkable

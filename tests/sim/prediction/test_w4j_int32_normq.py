@@ -41,9 +41,8 @@ def _compile(
     tokens: int = 4,
     bs: int | tuple[int, ...] = 1,
 ) -> tuple[dict[str, LogicalOpNode], dict[str, PhysicalKernelOp]]:
-    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
-    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
-    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    tp, dp, ep = options.get("tp", 1), options.get("dp", 1), options.get("ep", 1)
+    assert isinstance(tp, int) and isinstance(dp, int) and isinstance(ep, int)
     sp = options.get("sp")
     layers = options.get("layers")
     quant = options.get("quant")
@@ -87,11 +86,38 @@ def test_a3_swigluoai_moe_emits_grouped_int32_and_dequant_swiglu_quant() -> None
 def test_a3_non_residual_int8_norm_quant_fuses_latent_and_v4_q_norm_only() -> None:
     _, kimi_k = _compile("kimi-k3", _A3, {"layers": 4, "quant": "w8a8", "tp": 4, "dp": 1, "ep": 4})
     kimi_rnq = [oid for oid, k in kimi_k.items() if k.abi_binding.device_kernel_expansion == ("RmsNormDynamicQuant",)]
-    assert kimi_rnq == ["s0.l1.latent_up.quantize", "s0.l2.latent_up.quantize", "s0.l3.latent_up.quantize"]
+    assert kimi_rnq == [kimi_k[f"s0.l{i}.latent_up"].input_ports[0].producer_op_id for i in (1, 2, 3)]
 
-    _, dsv4_k = _compile("deepseek-v4-flash", _A3, {"layers": 4, "quant": "w8a8", "tp": 2, "dp": 2, "ep": 4})
-    dsv4_rnq = [oid for oid, k in dsv4_k.items() if k.abi_binding.device_kernel_expansion == ("RmsNormDynamicQuant",)]
-    assert dsv4_rnq == [f"s0.l{i}.q_b.quantize" for i in range(4)]
+    # Static per-tensor W8A8 has no dynamic scale output. The dynamic
+    # fusion pass must preserve its separate AscendQuantV2 boundary.
+    options = {"layers": 4, "tp": 2, "dp": 2, "ep": 4}
+    static, kernels = _compile("deepseek-v4-flash", _A3, {**options, "quant": "w8a8"})
+    for layer in range(4):
+        qb = kernels[f"s0.l{layer}.q_b"]
+        quantizer = kernels[qb.input_ports[0].producer_op_id]
+        assert quantizer.abi_binding.device_kernel_expansion == ("AscendQuantV2",)
+        assert static[quantizer.occurrence_key[-1]].quant.activation_quant_mode.value == "static_per_tensor"
+        assert [p.dtype for p in quantizer.output_ports] == [DTypeCode.INT8]
+        assert quantizer.data_deps == (f"s0.l{layer}.q_norm",)
+    assert not any(k.abi_binding.device_kernel_expansion == ("RmsNormDynamicQuant",) for k in kernels.values())
+
+    # With dynamic per-token quantization, preserve both outputs of the
+    # shared Q-B/indexer producer. Single-consumer projections can fuse.
+    _, dynamic = _compile("deepseek-v4-flash", _A3, {**options, "quant": "w8a8_dynamic"})
+    fused = {oid for oid, k in dynamic.items() if k.abi_binding.device_kernel_expansion == ("RmsNormDynamicQuant",)}
+    assert fused == {dynamic[f"s0.l{i}.q_b"].input_ports[0].producer_op_id for i in (0, 1, 3)}
+    for layer in range(4):
+        payload, scales, _ = dynamic[f"s0.l{layer}.q_b"].input_ports
+        assert payload.dtype == DTypeCode.INT8 and payload.logical_shape == (4, 1024)
+        assert scales.dtype == DTypeCode.FP32 and scales.logical_shape == (4,)
+        assert payload.producer_op_id == scales.producer_op_id
+        if layer == 2:
+            assert dynamic["s0.l2.index_q"].input_ports[:2] == (payload, scales)
+            quantizer = dynamic[payload.producer_op_id]
+            assert quantizer.abi_binding.device_kernel_expansion == ("DynamicQuant",)
+            assert quantizer.data_deps == ("s0.l2.q_norm",)
+        else:
+            assert payload.producer_op_id in fused
 
     # Opaque dsa_v41_forward, layer-0 input norm, and A5 MXFP stay unfused.
     for model, sku, opts in (

@@ -45,7 +45,7 @@ mindie = "mindie_agent.cli:main"
 mindie-askpass = "mindie_agent.remote.auth:askpass_main"
 
 [project.entry-points."mindie_agent.sim.bootstrap"]
-builtin = "mindie_agent.sim.resolve.runtime_bridge:register_stack_hooks"
+builtin = "mindie_agent.sim.resolve.stack_hooks:register_stack_hooks"
 
 [project.urls]
 Homepage = "https://gitcode.com/Ascend/MindIE-Agent"
@@ -63,13 +63,19 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["mindie_agent", "packages/mindie-host-js", "plugins/ssot.yaml", "plugins/templates", "skills", "scripts/release/build_release.py", "pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+only-include = ["mindie_agent", "formal/FeatureDesign", "packages/mindie-host-js", "plugins/ssot.yaml", "plugins/templates", "skills", "scripts/release/build_release.py", "pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 exclude = ["**/__pycache__", "**/*.pyc", "**/*.pyo", "**/.DS_Store", "**/AGENTS.md", "**/test.mjs", "**/*.test.mjs", "**/node_modules", "/mindie_agent/knowledge/_bundled"]
 
 [tool.hatch.build.hooks.custom]
 path = "scripts/release/build_release.py"
 
 [tool.hatch.build.targets.wheel.force-include]
+"formal/FeatureDesign/Checker.lean" = "mindie_agent/feature_design/_data/Checker.lean"
+"formal/FeatureDesign/Interval.lean" = "mindie_agent/feature_design/_data/Interval.lean"
+"formal/FeatureDesign/Tails.lean" = "mindie_agent/feature_design/_data/Tails.lean"
+"formal/FeatureDesign/Selection.lean" = "mindie_agent/feature_design/_data/Selection.lean"
+"formal/FeatureDesign/Routing.lean" = "mindie_agent/feature_design/_data/Routing.lean"
+"formal/FeatureDesign/Residual.lean" = "mindie_agent/feature_design/_data/Residual.lean"
 "plugins/ssot.yaml" = "mindie_agent/install/_bundled/plugins/ssot.yaml"
 "plugins/templates/SKILL.md.tmpl" = "mindie_agent/install/_bundled/plugins/templates/SKILL.md.tmpl"
 "packages/mindie-host-js/package.json" = "mindie_agent/install/_bundled/mindie-host-js/package.json"
@@ -77,8 +83,7 @@ path = "scripts/release/build_release.py"
 "packages/mindie-host-js/win_process.mjs" = "mindie_agent/install/_bundled/mindie-host-js/win_process.mjs"
 "packages/mindie-host-js/paths.mjs" = "mindie_agent/install/_bundled/mindie-host-js/paths.mjs"
 "packages/mindie-host-js/index.d.ts" = "mindie_agent/install/_bundled/mindie-host-js/index.d.ts"
-"skills/mindie-optimize/SKILL.md" = "mindie_agent/install/_bundled/skills/mindie-optimize/SKILL.md"
-"skills/mindie-workflows/SKILL.md" = "mindie_agent/install/_bundled/skills/mindie-workflows/SKILL.md"
+"skills/mindie-swarm/SKILL.md" = "mindie_agent/install/_bundled/skills/mindie-swarm/SKILL.md"
 
 [tool.ruff]
 target-version = "py311"

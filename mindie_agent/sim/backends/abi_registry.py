@@ -962,7 +962,13 @@ def _check_matmul_shape_equations(entry: ProbedAbiEntry, query: AbiQueryKey) -> 
         if a_k <= 0 or b_k <= 0 or a_k != b_k:
             return Slot.of(f"rejected_shape_or_align:matmul_k_mismatch:a_k={a_k}!=b_k={b_k}")
 
-    allow_empty_mn = _allow_empty_matmul_mn(entry, a_port.dtype, b_port.dtype)
+    # aclnn_grouped_matmul.cpp CheckZeroShape returns an empty executor
+    # for an all-empty X list. A rank with no dispatched rows still joins EP.
+    empty_group = (
+        entry.role == "moe_grouped_matmul" and entry.abi_id == cann_symbols.GroupedMatmul
+        and a_m == 0 and b_n > 0
+    )
+    allow_empty_mn = empty_group or _allow_empty_matmul_mn(entry, a_port.dtype, b_port.dtype)
     if not allow_empty_mn and (a_m <= 0 or b_n <= 0):
         return Slot.of(f"rejected_shape_or_align:empty_tensor_unsupported:{entry.abi_id}:m={a_m},n={b_n}")
     if entry.abi_id in (_ALLGATHER_MM_IDS | _MMRS_IDS) and (a_m > _INT32_MAX or b_n > _INT32_MAX):

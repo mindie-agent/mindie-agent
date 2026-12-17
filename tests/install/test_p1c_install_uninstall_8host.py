@@ -255,7 +255,8 @@ def test_p1c_01_managed_uninstall_hosts_shims_inuse_and_purge_data(
     wb_home = tmp_path / "h_wb"
     oc_home = tmp_path / "h_oc"
     omp_home = tmp_path / "h_omp"
-    for d in (codex_home, cc_home, agy_home, dsh_home, kimi_home, wb_home, oc_home, omp_home):
+    zcode_home = tmp_path / "h_zcode"
+    for d in (codex_home, cc_home, agy_home, dsh_home, kimi_home, wb_home, oc_home, omp_home, zcode_home):
         d.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -266,6 +267,7 @@ def test_p1c_01_managed_uninstall_hosts_shims_inuse_and_purge_data(
     monkeypatch.setenv("WORKBUDDY_HOME", str(wb_home))
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(oc_home))
     monkeypatch.setenv("OMP_HOME", str(omp_home))
+    monkeypatch.setenv("ZCODE_HOME", str(zcode_home))
 
     (codex_home / "config.toml").write_text('model = "gpt-5"\n\n[mcp_servers.user_tool]\ncommand = "/bin/echo"\n', encoding="utf-8")
     (cc_home / ".claude.json").write_text(json.dumps({"mcpServers": {"user_cc": {"command": "/bin/true"}}}) + "\n", encoding="utf-8")
@@ -281,6 +283,17 @@ def test_p1c_01_managed_uninstall_hosts_shims_inuse_and_purge_data(
     )
     (oc_home / "opencode.json").write_text(
         json.dumps({"plugins": ["/opt/user-oc-plugin"], "mcp": {"user_oc": {"type": "local", "command": ["/bin/true"]}}}) + "\n",
+        encoding="utf-8",
+    )
+    (zcode_home / "cli").mkdir(parents=True, exist_ok=True)
+    (zcode_home / "cli" / "config.json").write_text(
+        json.dumps(
+            {
+                "plugins": {"enabledPlugins": {"zcode-guide@zcode-plugins-official": True}},
+                "mcp": {"servers": {"user_zcode": {"type": "stdio", "command": "/bin/true"}}},
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -416,6 +429,11 @@ raise SystemExit(f"Unexpected OMP arguments: {args!r}")
     omp_doc = json.loads(native_omp_lock.read_text(encoding="utf-8"))
     assert omp_doc["plugins"] == {"user-omp": {"path": "/opt/user-omp"}}
     assert not omp_link.is_symlink()
+
+    zcode_doc = json.loads((zcode_home / "cli" / "config.json").read_text(encoding="utf-8"))
+    assert zcode_doc["plugins"]["enabledPlugins"] == {"zcode-guide@zcode-plugins-official": True}
+    assert "user_zcode" in zcode_doc["mcp"]["servers"] and "mindie-agent" not in zcode_doc["mcp"]["servers"]
+    assert not (zcode_home / "skills" / "mindie-agent").exists()
 
     # 3. After releasing .inuse, --purge-data removes config_home & remaining data_home
     rc_purge = install_cli.run_uninstall_cli(
@@ -739,9 +757,12 @@ def test_p1c_04_offline_corpora_doctor_kb_repair_surface_and_allow_root(
     assert codex_drv.apply(plan_c, deadline=Deadline.from_timeout(15.0)).outcome is OutcomeState.SUCCEEDED
     # Break shim & delete one skill file -> run update apply --repair -> both must be repaired!
     shim_res.shim_path.unlink()
-    opt_skill = codex_home / "skills" / "mindie-optimize" / "SKILL.md"
-    if opt_skill.is_file():
-        opt_skill.unlink()
+    swarm_skill = codex_home / "skills" / "mindie-swarm" / "SKILL.md"
+    swarm_openai = codex_home / "skills" / "mindie-swarm" / "agents" / "openai.yaml"
+    assert swarm_openai.is_file(), "Codex must deploy mindie-swarm/agents/openai.yaml for manual-only policy"
+    assert "allow_implicit_invocation: false" in swarm_openai.read_text(encoding="utf-8")
+    if swarm_skill.is_file():
+        swarm_skill.unlink()
     rc_rep = install_cli.run_update(
         ["apply", "--repair", "--data-home", str(data_upd), "--json"]
     )
@@ -749,7 +770,7 @@ def test_p1c_04_offline_corpora_doctor_kb_repair_surface_and_allow_root(
     rep_out = json.loads(capsys.readouterr().out)
     assert rep_out["outcome"] == "succeeded"
     assert shim_res.shim_path.is_file(), "--repair must regenerate missing shim even on same-version"
-    assert opt_skill.is_file(), "--repair must refresh already-registered host skills idempotently"
+    assert swarm_skill.is_file(), "--repair must refresh already-registered host skills idempotently"
 
     # 4. Additive --surface all,workflow accepted & install --schema remains < 2,048 B
     assert install_cli.run_install(
@@ -784,14 +805,14 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """All 3 skills compiled & deployed to all 8 hosts, SSOT resolver parity, DSH flow YAML, OC dir, OMP Win entry."""
-    # All 8 hosts compile all 3 skills & zero drift in plugins/generated/
+    # All hosts compile both skills (mindie-agent + manual-only mindie-swarm) & zero drift in plugins/generated/
     report = plugins_gen.compile_all_plugins(check_only=True)
     assert report.ok is True, f"plugins/generated drift: {report.drifted_files} {report.extra_files}"
     for hid in ALL_HOST_IDS:
         bundle = plugins_gen.compile_host_plugin(hid)
         skill_keys = [k for k in bundle if k.endswith("/SKILL.md")]
         names = {Path(k).parent.name for k in skill_keys}
-        assert names == {"mindie-agent", "mindie-optimize", "mindie-workflows"}, (hid, names)
+        assert names == {"mindie-agent", "mindie-swarm"}, (hid, names)
 
     # 3. Unified SSOT config-dir & binary parity across detect, dry-run, apply, doctor
     # 3a. WorkBuddy detects `codebuddy` binary
@@ -841,13 +862,14 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
     # 3d. Windows config resolution agrees between install planning and host drivers.
     monkeypatch.setenv("APPDATA", str(tmp_path / "win_appdata"))
     monkeypatch.setenv("USERPROFILE", str(kimi_fresh_home))
-    for var in ("DSH_HOME", "DSH_CONFIG_DIR", "WORKBUDDY_HOME", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "OMP_HOME"):
+    for var in ("DSH_HOME", "DSH_CONFIG_DIR", "WORKBUDDY_HOME", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "OMP_HOME", "ZCODE_HOME"):
         monkeypatch.delenv(var, raising=False)
     for cls, expected in (
         (hosts.WorkBuddyHostInstaller, kimi_fresh_home / ".workbuddy"),
         (hosts.OpenCodeHostInstaller, kimi_fresh_home / ".config" / "opencode"),
         (hosts.DshHostInstaller, kimi_fresh_home / ".dsh"),
         (hosts.OmpHostInstaller, kimi_fresh_home / ".omp"),
+        (hosts.ZCodeHostInstaller, kimi_fresh_home / ".zcode"),
     ):
         drv_win = cls(platform_kind=PlatformKind.WIN32)
         assert drv_win.detect().config_dir == expected
@@ -863,7 +885,7 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
     assert "existing" in ids and "mindie-agent-skill" in ids and "mindie-agent-host" in ids
     assert "!!js" in merged
 
-    # 5. OpenCode registers plugin DIRECTORY (not index.mjs file) + native mcp + all 3 skills!
+    # 5. OpenCode registers plugin DIRECTORY (not index.mjs file) + native mcp + 2 skills!
     oc_home = tmp_path / "oc_native"
     data_home = tmp_path / "data_native"
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(oc_home))
@@ -877,11 +899,11 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
     assert str(oc_home / "plugins" / "mindie-agent") in oc_cfg["plugins"]
     assert not any(str(p).endswith("index.mjs") for p in oc_cfg["plugins"])
     assert "mindie-agent" in oc_cfg.get("mcp", {}).get("servers", {})
-    for sname in ("mindie-agent", "mindie-optimize", "mindie-workflows"):
+    for sname in ("mindie-agent", "mindie-swarm"):
         assert (oc_home / "skills" / sname / "SKILL.md").is_file()
 
-    # 6. Kimi deploys ALL 3 skills into <KIMI_CODE_HOME>/skills/*
-    kimi_home = tmp_path / "kimi_3skills"
+    # 6. Kimi deploys 2 skills into <KIMI_CODE_HOME>/skills/*
+    kimi_home = tmp_path / "kimi_2skills"
     monkeypatch.setenv("KIMI_CODE_HOME", str(kimi_home))
     kimi_drv = hosts.KimiHostInstaller()
     k_rcpt = kimi_drv.apply(
@@ -889,7 +911,7 @@ def test_p1c_05_all_3_skills_8host_activation_dsh_yaml_and_omp_win_entry(
         deadline=Deadline.from_timeout(15.0),
     )
     assert k_rcpt.outcome is OutcomeState.SUCCEEDED, k_rcpt.message
-    for sname in ("mindie-agent", "mindie-optimize", "mindie-workflows"):
+    for sname in ("mindie-agent", "mindie-swarm"):
         assert (kimi_home / "skills" / sname / "SKILL.md").is_file()
 
     # 7. OMP Windows standalone resolveStableEntry resolves interpreter from current/launcher.json without current/python.exe
@@ -1090,7 +1112,7 @@ def test_p1c_06_live_qa_pass1_regressions(
     assert r2.outcome is OutcomeState.SUCCEEDED, r2.message
     assert r2.update is not None and r2.update.slot_id == r1.update.slot_id
 
-    # RT-3 native registrations + all 3 skills verified!
+    # RT-3 native registrations + 2 skills verified!
     ctoml = tomllib.loads((codex_dir / "config.toml").read_text(encoding="utf-8"))
     assert "mindie_agent" in ctoml["mcp_servers"]
     cc_registry = json.loads((cc_dir / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
@@ -1100,7 +1122,7 @@ def test_p1c_06_live_qa_pass1_regressions(
     cjson = json.loads((cc_plugin / ".mcp.json").read_text(encoding="utf-8"))
     assert "mindie-agent" in cjson["mcpServers"]
     for hdir in (codex_dir, cc_plugin):
-        for sname in ("mindie-agent", "mindie-optimize", "mindie-workflows"):
+        for sname in ("mindie-agent", "mindie-swarm"):
             assert (hdir / "skills" / sname / "SKILL.md").is_file()
 
     removed = installer.uninstall_mindie_agent(

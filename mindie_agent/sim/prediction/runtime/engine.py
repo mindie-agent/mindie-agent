@@ -95,6 +95,12 @@ from .engine_types import (
 )
 from .execution_trace import ExecutionRecorder, ExecutionTrace, RecordedLeaf
 from .memory_physics import HbmBusSpec, MemoryAccessPattern, StageLimit
+from .periodic_clock import (
+    _add_binary64_repeated,
+    _advance_periodic_clock_exact,
+    _max_cycles_within_stop,
+    advance_counters,
+)
 from .state import (
     RuntimeState,
     _AllocationFrontier,
@@ -129,166 +135,21 @@ _MAX_PERIODIC_HISTORY_BYTES = 16 * 1024 * 1024
 _MAX_PERIODIC_LIVE_TASKS = 4096
 _MAX_PERIODIC_RUNS = 64
 _MAX_PERIODIC_LIVE_SLOTS = 128
-_BINARY64_EXACT_INT_LIMIT = 1 << 53
-_BINARY64_DYADIC_DEN_LIMIT = 1 << 500
 _TIME_ROUND_DIGITS = 12
 _ENGINE_POOL_SET_CACHE_LIMIT = 256
 
 
-def _advance_periodic_clock_single_step(now: float, dt: float, cycles: int) -> float:
-    """Exact binary64 repeated addition ``now + dt`` (with nextafter on underflow) in O(log cycles)."""
-    if dt <= 0.0 or cycles <= 0:
-        return now
-    rem = int(cycles)
-    while rem > 0:
-        if now == 0.0:
-            now = dt
-            rem -= 1
-            continue
-        _, exp = math.frexp(now)
-        next_binade = math.ldexp(1.0, exp)
-        one = now + dt
-        if one == now:
-            one = math.nextafter(now, math.inf)
-        if one >= next_binade or rem == 1:
-            now = one
-            rem -= 1
-            continue
-        two = one + dt
-        if two == one:
-            two = math.nextafter(one, math.inf)
-        d1 = one - now
-        d2 = two - one
-        if d1 <= 0.0 or d1 != d2 or two >= next_binade:
-            now = one
-            rem -= 1
-            continue
-        jump = min(rem, int((next_binade - now) // d1))
-        while jump > 1 and now + jump * d1 >= next_binade:
-            jump -= 1
-        if jump <= 1:
-            now = one
-            rem -= 1
-        else:
-            now = now + jump * d1
-            rem -= jump
-    return now
+@dataclass(frozen=True, slots=True)
+class _LiveSkipSteps:
+    """Per-service binary64 increments for one observed period."""
+
+    serviced: Mapping[str, tuple[float, ...]]
+    busy_ms: Mapping[str, tuple[float, ...]]
+    delivered: Mapping[str, tuple[float, ...]]
+    hbm_accounting: Mapping[str, tuple[float, ...]]
 
 
-def _advance_periodic_clock_exact(now: float, steps: tuple[float, ...], cycles: int) -> float:
-    """Bit-exact periodic clock advance avoiding O(cycles) loops for large skip counts."""
-    if cycles <= 0 or not steps:
-        return now
-    if all(dt >= 0.0 and math.isfinite(dt) for dt in steps) and now >= 0.0 and math.isfinite(now):
-        now_num, now_den = now.as_integer_ratio()
-        ratios = [dt.as_integer_ratio() for dt in steps]
-        max_den = max(now_den, *(den for _, den in ratios))
-        if max_den <= _BINARY64_DYADIC_DEN_LIMIT:
-            i_now = now_num * (max_den // now_den)
-            i_sum = sum(num * (max_den // den) for num, den in ratios)
-            i_end = i_now + i_sum * cycles
-            if i_end <= _BINARY64_EXACT_INT_LIMIT:
-                return i_end / max_den
-        if len(steps) == 1:
-            return _advance_periodic_clock_single_step(now, steps[0], cycles)
-    from ..engine_periodic.frontier import _advance_periodic_clock
-    return _advance_periodic_clock(now, steps, cycles)
-
-
-def _add_binary64_repeated(acc: float, step: float, cycles: int) -> float:
-    """Exact binary64 sequential addition ``for _ in range(cycles): acc += step`` in O(log cycles)."""
-    if step == 0.0 or cycles <= 0:
-        return acc
-    if not (math.isfinite(acc) and math.isfinite(step)):
-        return acc + step * cycles
-    if acc >= 0.0 and step > 0.0:
-        acc_num, acc_den = acc.as_integer_ratio()
-        step_num, step_den = step.as_integer_ratio()
-        max_den = acc_den if acc_den >= step_den else step_den
-        if max_den <= _BINARY64_DYADIC_DEN_LIMIT:
-            i_end = acc_num * (max_den // acc_den) + step_num * (max_den // step_den) * cycles
-            if i_end <= _BINARY64_EXACT_INT_LIMIT:
-                return i_end / max_den
-        rem = int(cycles)
-        while rem > 0:
-            if acc == 0.0:
-                acc = step
-                rem -= 1
-                continue
-            _, exp = math.frexp(acc)
-            next_binade = math.ldexp(1.0, exp)
-            one = acc + step
-            if one == acc:
-                return acc
-            if one >= next_binade or rem == 1:
-                acc = one
-                rem -= 1
-                continue
-            two = one + step
-            d1 = one - acc
-            d2 = two - one
-            if d1 <= 0.0 or d1 != d2 or two >= next_binade:
-                acc = one
-                rem -= 1
-                continue
-            jump = min(rem, int((next_binade - acc) // d1))
-            while jump > 1 and acc + jump * d1 >= next_binade:
-                jump -= 1
-            if jump <= 1:
-                acc = one
-                rem -= 1
-            else:
-                acc = acc + jump * d1
-                rem -= jump
-        return acc
-    for _ in range(cycles):
-        acc += step
-    return acc
-
-
-def _add_binary64_step_sequence(acc: float, steps: tuple[float, ...], cycles: int) -> float:
-    """Exact binary64 sequential addition of ``steps`` repeated ``cycles`` times."""
-    if cycles <= 0 or not steps:
-        return acc
-    if len(steps) == 1:
-        return _add_binary64_repeated(acc, steps[0], cycles)
-    if acc >= 0.0 and math.isfinite(acc) and all(v >= 0.0 and math.isfinite(v) for v in steps):
-        acc_num, acc_den = acc.as_integer_ratio()
-        ratios = [v.as_integer_ratio() for v in steps]
-        max_den = max(acc_den, *(den for _, den in ratios))
-        if max_den <= _BINARY64_DYADIC_DEN_LIMIT:
-            i_acc = acc_num * (max_den // acc_den)
-            i_sum = sum(num * (max_den // den) for num, den in ratios)
-            i_end = i_acc + i_sum * cycles
-            if i_end <= _BINARY64_EXACT_INT_LIMIT:
-                return i_end / max_den
-    for _ in range(cycles):
-        for v in steps:
-            acc += v
-    return acc
-
-
-def _max_cycles_within_stop(now: float, steps: tuple[float, ...], period: float, max_cycles: int, stop_at: float) -> int:
-    """Largest ``c in 0..max_cycles`` whose exact binary64 clock advance stays ``<= stop_at``."""
-    if max_cycles <= 0 or stop_at <= now:
-        return 0
-    if math.isinf(stop_at):
-        return max_cycles
-
-    def _clock_after(c: int) -> float:
-        return _advance_periodic_clock_exact(now, steps, c) if steps else _add_binary64_repeated(now, period, c)
-
-    if _clock_after(max_cycles) <= stop_at:
-        return max_cycles
-    lo, hi = 0, max_cycles
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _clock_after(mid) <= stop_at:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
-
+_EMPTY_SKIP_STEPS = _LiveSkipSteps({}, {}, {}, {})
 
 @runtime_checkable
 class _BoundMemory(Protocol):
@@ -481,7 +342,6 @@ class Engine(
         self._compiled_programs: dict[int, tuple[Program, Program]] = {}
         self._seen_floor_peaks: set[int] = set()
         self._next_static_id: int = 0
-        self._partial_placed_live: dict[str, int] = {}
         self._validated_placements: dict[int, tuple[Mapping[str, Sequence[int]], dict[str, tuple[int, ...]], bool]] = {}
         self._empty_task: _PreparedTask = _EMPTY_TASK
         self.memory_ledger_error: Slot[str] = EMPTY_SLOT
@@ -530,7 +390,7 @@ class Engine(
         self._deferred_wave_hooks: list[_WaveHook] = []
         self._live_skip_safe_targets: set[int] = set()
         self._live_read_step_rec: Slot[_LiveStepRecord] = EMPTY_SLOT
-        self._live_skip_step_vectors: dict[str, dict[str, tuple[float, ...]]] = {}
+        self._live_skip_step_vectors = _EMPTY_SKIP_STEPS
         self._live_read_skips_applied: int = 0
         self._live_read_skip_last_cycles: int = 0
         self._cohort_active: int = 0
@@ -1699,38 +1559,19 @@ class Engine(
             return False
         dt = next_now - start_before
         step_vecs = self._live_skip_step_vectors
-        svc_steps = step_vecs.get("serviced", {}) if step_vecs else {}
-        busy_steps = step_vecs.get("busy_ms", {}) if step_vecs else {}
-        deliv_steps = step_vecs.get("delivered", {}) if step_vecs else {}
-        hbm_steps = step_vecs.get("hbm_accounting", {}) if step_vecs else {}
-        new_serviced = {
-            r: (
-                _add_binary64_step_sequence(self.serviced[r], svc_steps[r], admitted)
-                if r in svc_steps else _add_binary64_repeated(self.serviced[r], float(amt), admitted)
-            )
-            for r, amt in dict(skip.delta.service_by_resource).items() if r in self.serviced
-        }
-        new_busy = {
-            r: (
-                _add_binary64_step_sequence(self.busy_ms[r], busy_steps[r], admitted)
-                if r in busy_steps else _add_binary64_repeated(self.busy_ms[r], float(amt), admitted)
-            )
-            for r, amt in dict(skip.delta.busy_by_resource).items() if r in self.busy_ms
-        }
-        new_delivered = {
-            k: (
-                _add_binary64_step_sequence(self.delivered.get(k, 0.0), deliv_steps[k], admitted)
-                if k in deliv_steps else _add_binary64_repeated(self.delivered.get(k, 0.0), float(amt), admitted)
-            )
-            for k, amt in dict(skip.delta.deliveries_by_counter).items()
-        }
-        new_hbm = {
-            k: (
-                _add_binary64_step_sequence(self._hbm_accounting_serviced.get(k, 0.0), hbm_steps[k], admitted)
-                if k in hbm_steps else _add_binary64_repeated(self._hbm_accounting_serviced.get(k, 0.0), float(amt), admitted)
-            )
-            for k, amt in dict(skip.delta.hbm_accounting).items()
-        }
+        delta = skip.delta
+        new_serviced = advance_counters(
+            self.serviced, delta.service_by_resource, step_vecs.serviced, admitted, installed_only=True,
+        )
+        new_busy = advance_counters(
+            self.busy_ms, delta.busy_by_resource, step_vecs.busy_ms, admitted, installed_only=True,
+        )
+        new_delivered = advance_counters(
+            self.delivered, delta.deliveries_by_counter, step_vecs.delivered, admitted, installed_only=False,
+        )
+        new_hbm = advance_counters(
+            self._hbm_accounting_serviced, delta.hbm_accounting, step_vecs.hbm_accounting, admitted, installed_only=False,
+        )
         # Atomic commit: L2 first (already validated by max_folded_read_periods), then Engine state.
         view.commit_folded_read_periods(completions, count=admitted)
         self.now = next_now
@@ -1923,16 +1764,16 @@ class Engine(
             tile_strides_by_run={run_id: p_issued},
             seq_stride=seq_stride, delta=delta, correspondence=corr,
         )
-        self._live_skip_step_vectors = {
-            "serviced": {row: tuple(values) for row, values in rec["serviced"].items()},
-            "busy_ms": {row: tuple(values) for row, values in rec["busy_ms"].items()},
-            "delivered": {row: tuple(values) for row, values in rec["delivered"].items()},
-            "hbm_accounting": {row: tuple(values) for row, values in rec["hbm_accounting"].items()},
-        }
+        self._live_skip_step_vectors = _LiveSkipSteps(
+            serviced={row: tuple(values) for row, values in rec["serviced"].items()},
+            busy_ms={row: tuple(values) for row, values in rec["busy_ms"].items()},
+            delivered={row: tuple(values) for row, values in rec["delivered"].items()},
+            hbm_accounting={row: tuple(values) for row, values in rec["hbm_accounting"].items()},
+        )
         try:
             applied = self._try_apply_live_read_skip(skip, view, shifted_comps, stop_at=horizon)
         finally:
-            self._live_skip_step_vectors = {}
+            self._live_skip_step_vectors = _EMPTY_SKIP_STEPS
         if applied:
             run.pop("_fold_prev", None)
             run["period_completions"].clear()
@@ -2020,6 +1861,34 @@ class Engine(
             allow_native=self._accel.present,
             owner_rates_out=owner_rates_out)
 
+    def _advance_periodic_epoch(self, horizon: float) -> tuple[bool, bool]:
+        """Return whether a period was skipped and whether the detector is stalled."""
+        if self._observe_live_read_fold(horizon):
+            return True, False
+        if self._periodic_epoch_still_stalled():
+            return False, True
+        skipped = self._periodic_observe(horizon)
+        if skipped.present:
+            self._apply_periodic_skip(skipped.value)
+            return True, False
+        return False, self._periodic_epoch_is_stalled
+
+    def _next_idle_time(self, now: float, horizon: float) -> float:
+        """Move to the first release, preserving the representable positive step."""
+        releases = self._releases
+        dt = horizon - now
+        if releases:
+            rel_dt = releases[0][0] - now
+            if rel_dt < dt:
+                dt = rel_dt
+        if not math.isfinite(dt):
+            names = ",".join(t.event.name for t in self._tasks.values())
+            raise ExecutionError(f"execution_stalled:{names[:_STALL_NAME_LIMIT]}")
+        next_time = now + dt
+        if dt > 0 and next_time == now:
+            next_time = math.nextafter(now, math.inf)
+        return next_time
+
     @memoized_operation
     def advance(
         self, *, until: Sequence[Event] = (), horizon: float = math.inf,
@@ -2052,10 +1921,8 @@ class Engine(
         pair_cache = self._pair_rate_cache
         _settle = self._settle
         _step_solo_fast = self._step_solo_fast
-        prev_until = self._active_until
-        prev_horizon = self._active_horizon
-        self._active_until = until_tuple
-        self._active_horizon = horizon
+        prev_until, prev_horizon = self._active_until, self._active_horizon
+        self._active_until, self._active_horizon = until_tuple, horizon
         try:
             while True:
                 if (steps & DEADLINE_POLL_MASK) == 0 and ACTIVE_DEADLINE_MONO.get().present:
@@ -2094,18 +1961,10 @@ class Engine(
                     self._settle_asymmetric_cohorts()
                 periodic_stalled = False
                 if self._periodic_runs:
-                    if self._observe_live_read_fold(horizon):
+                    advanced, periodic_stalled = self._advance_periodic_epoch(horizon)
+                    if advanced:
                         steps += 1
                         continue
-                    if self._periodic_epoch_still_stalled():
-                        periodic_stalled = True
-                    else:
-                        skipped = self._periodic_observe(horizon)
-                        if skipped.present:
-                            self._apply_periodic_skip(skipped.value)
-                            steps += 1
-                            continue
-                        periodic_stalled = self._periodic_epoch_is_stalled
                 accel = self._accel.value if self._accel.present else None
                 if (accel is not None and not self._live_read_step_rec.present
                         and (self._native_seqs or accel.pending or accel.made_progress)):
@@ -2122,17 +1981,7 @@ class Engine(
                         and (not active or (math.isinf(horizon) and not self._service_anchor.present))):
                     n_act = len(active)
                     if n_act == 0:
-                        dt = horizon - now
-                        if releases:
-                            rel_dt = releases[0][0] - now
-                            if rel_dt < dt:
-                                dt = rel_dt
-                        if not math.isfinite(dt):
-                            names = ",".join(t.event.name for t in tasks.values())
-                            raise ExecutionError(f"execution_stalled:{names[:_STALL_NAME_LIMIT]}")
-                        next_time = now + dt
-                        if dt > 0 and next_time == now:
-                            next_time = math.nextafter(now, math.inf)
+                        next_time = self._next_idle_time(now, horizon)
                         self.advance_steps += 1
                         steps += 1
                         self.now = next_time
@@ -2188,8 +2037,7 @@ class Engine(
                 steps += 1
                 self.now = next_time
         finally:
-            self._active_until = prev_until
-            self._active_horizon = prev_horizon
+            self._active_until, self._active_horizon = prev_until, prev_horizon
 
     def _step_active_pair(
         self, k0: int, t0: _Task, k1: int, t1: _Task,

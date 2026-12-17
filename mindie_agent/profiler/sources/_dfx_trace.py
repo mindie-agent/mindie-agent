@@ -25,7 +25,6 @@ from mindie_agent.core.dfx_trace import (
     write_child_error,
     write_dfx_trace_sentinel,
 )
-from mindie_agent.core.redact import redact_text_local
 
 SENTINEL = DFX_TRACE_SENTINEL
 ERROR_SCHEMA = CHILD_ERROR_SCHEMA
@@ -64,15 +63,18 @@ def phase_timer(phase: str) -> Iterator[None]:
         yield
     finally:
         record_phase(phase, (time.perf_counter() - started) * 1000.0)
+def _redact(text: str) -> str:
+    from mindie_agent.core.redact import redact_text_local
+    return redact_text_local(text)
 def record_lock_wait(lock_key: str, elapsed_ms: float) -> None:
     s = get_state()
     s["lock_wait_ms"] = round(float(s["lock_wait_ms"]) + max(0.0, float(elapsed_ms)), 3)
     base, parent = os.path.basename(t := lock_key.rstrip("/\\")), os.path.basename(os.path.dirname(t))
-    s["lock_key"] = redact_text_local(f"{parent}/{base}" if parent and base else (base or lock_key))[:64]
+    s["lock_key"] = _redact(f"{parent}/{base}" if parent and base else (base or lock_key))[:64]
 def record_degraded(code: str, detail: str = "") -> None:
     s = get_state()
     s["degraded"] = True
-    tok = format_degraded_reason_token((redact_text_local(str(code)), str(detail)))
+    tok = format_degraded_reason_token((_redact(str(code)), str(detail)))
     if tok not in s["degraded_reasons"] and len(s["degraded_reasons"]) < 32:
         s["degraded_reasons"].append(tok)
 def record_integrity(**kwargs: Any) -> None:
@@ -81,7 +83,7 @@ def record_integrity(**kwargs: Any) -> None:
         if kwargs.get(key) is not None:
             integ[key] = int(integ[key]) + int(kwargs[key])
     for item in kwargs.get("dropped_reasons") or ():
-        if (tok := redact_text_local(str(item))[:120]) and tok not in integ["dropped_reasons"] and len(integ["dropped_reasons"]) < 32:
+        if (tok := _redact(str(item))[:120]) and tok not in integ["dropped_reasons"] and len(integ["dropped_reasons"]) < 32:
             integ["dropped_reasons"].append(tok)
     for r in kwargs.get("missing_ranks") or ():
         if isinstance(r, int) and not isinstance(r, bool) and r not in integ["missing_ranks"]:
@@ -101,8 +103,8 @@ def emit_sentinel(stream: Any = None, *, command: str = "", exit_code: int = 0) 
              "missing_ranks": all_missing[:MISSING_RANKS_PREVIEW_MAX],
              "missing_ranks_total": max(len(all_missing), int(s["profiler_integrity"].get("missing_ranks_total", 0)))}
     p: dict[str, Any] = {
-        "schema": SCHEMA, "component": COMPONENT, "op_id": redact_text_local(s["op_id"] or os.environ.get("MINDIE_DFX_OP_ID", ""))[:64],
-        "command": redact_text_local(str(command))[:64], "exit_code": int(exit_code), "degraded": bool(s["degraded"]),
+        "schema": SCHEMA, "component": COMPONENT, "op_id": _redact(s["op_id"] or os.getenv("MINDIE_DFX_OP_ID", ""))[:64],
+        "command": _redact(str(command))[:64], "exit_code": int(exit_code), "degraded": bool(s["degraded"]),
         "degraded_reasons": list(s["degraded_reasons"]), "phase_timings_ms": dict(s["phase_timings_ms"]),
         "lock_wait_ms": float(s["lock_wait_ms"]), "lock_key": str(s["lock_key"]), "profiler_integrity": integ,
     }
@@ -116,7 +118,7 @@ def emit_sentinel(stream: Any = None, *, command: str = "", exit_code: int = 0) 
             integ["missing_ranks"] = integ["missing_ranks"][: len(integ["missing_ranks"]) // 2]
         if oversized():
             integ["dropped_reasons"], integ["missing_ranks"], p["degraded_reasons"] = [], [], (["trimmed"] if p["degraded"] else [])
-            p["lock_key"], p["op_id"] = str(p.get("lock_key", ""))[:48], str(p.get("op_id", ""))[:64]
+            p["lock_key"], p["op_id"] = str(p["lock_key"])[:48], str(p["op_id"])[:64]
     return write_dfx_trace_sentinel(p, stream=stream)
 
 def emit_child_error(exc: BaseException, *, exit_code: int = 1, stream: Any = None, message: str | None = None) -> str:

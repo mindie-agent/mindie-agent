@@ -20,7 +20,8 @@
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from .cache_meta_layers import (
     INDEX_INTERLEAVE,
@@ -41,6 +42,7 @@ from .cache_meta_layers import (
     config_profile,
     flatten_config,
 )
+
 
 def _minimax(c: Mapping[str, Any]) -> list[RefLayer]:
     layers = _i(c, "num_hidden_layers")
@@ -65,7 +67,6 @@ def _minimax(c: Mapping[str, Any]) -> list[RefLayer]:
     start = _i(sparse, "sparse_layers_start", layers)
     block = _i(sparse, "sparse_block_size")
     topk_blocks = _i(sparse, "sparse_topk_blocks")
-    local_blocks = _i(sparse, "sparse_local_block")
     idx_heads = _i(sparse, "sparse_num_index_heads")
     idx_dim = _i(sparse, "sparse_index_dim")
     qk_norm = bool(c.get("use_qk_norm", True))
@@ -291,9 +292,7 @@ def _index_entries(layer: RefLayer, seq: int, padded: bool, tp: int, cp: int,
     ratio = max(1, layer.compress_ratio, layer.index_kpool)
     rows = seq // ratio
     block = max(1, INDEX_INTERLEAVE // ratio)
-    if layer.index_cp_shard and cp > 1:
-        rows = _local_rows(rows, block, cp, padded)
-    elif cp <= 1:
+    if layer.index_cp_shard and cp > 1 or cp <= 1:
         rows = _local_rows(rows, block, cp, padded)
     elif padded:
         rows = _block_round(rows, block)

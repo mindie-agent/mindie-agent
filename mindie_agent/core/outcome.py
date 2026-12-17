@@ -19,12 +19,10 @@
 
 from __future__ import annotations
 
-import builtins
 import math
 import time
 from collections import deque
 from collections.abc import Collection, Iterator, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from pathlib import Path
@@ -34,7 +32,7 @@ try:
     from enum import StrEnum
 except ImportError:
 
-    class StrEnum(str, Enum):  # type: ignore[no-redef]  # noqa: UP042
+    class StrEnum(str, Enum):  # type: ignore[no-redef]
         """Python 3.8-3.10 compatibility shim for enum.StrEnum (used in remote zipapps)."""
 
         def __str__(self) -> str:
@@ -106,19 +104,25 @@ def normalize_exit_code(
     return value if value in allowed else int(ExitCode.RUNTIME_ERROR)
 
 
+try:
+    from builtins import BaseExceptionGroup as _ExceptionGroup
+except ImportError:  # Older remote zipapp interpreters have no exception groups.
+    def _group_children(error: BaseException) -> tuple[BaseException, ...]:
+        return ()
+else:
+    def _group_children(error: BaseException) -> tuple[BaseException, ...]:
+        return error.exceptions if isinstance(error, _ExceptionGroup) else ()
+
+
 def iter_causal_chain(error: BaseException) -> Iterator[BaseException]:
     """Visit causes and contexts breadth first, once per exception identity."""
-    base_exception_group: type[BaseExceptionGroup[BaseException]] | tuple[()] = ()
-    with suppress(AttributeError):  # BaseExceptionGroup is unavailable in older remote runtimes.
-        base_exception_group = cast("type[BaseExceptionGroup[BaseException]]", builtins.BaseExceptionGroup)
     pending = deque([error])
     seen = {id(error)}
     while pending:
         current = pending.popleft()
         yield current
         related: tuple[BaseException | None, ...] = (current.__cause__, current.__context__)
-        if base_exception_group and isinstance(current, base_exception_group):
-            related += current.exceptions
+        related += _group_children(current)
         for underlying in related:
             if underlying is not None and id(underlying) not in seen:
                 seen.add(id(underlying))

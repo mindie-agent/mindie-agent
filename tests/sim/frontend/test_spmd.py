@@ -66,16 +66,21 @@ from mindie_agent.sim.ir.logical_graph import (
 from mindie_agent.sim.ir.op_contracts import SequenceLengthPair
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.resolve.runtime_bridge import RuntimeBridgeBundle, bridge_step_to_runtime
-from mindie_agent.sim.resolve.step import ResolvedStep
+from mindie_agent.sim.resolve.deployment import (
+    Deployment,
+    deployment_primitives,
+    resolve_deployment,
+)
+from mindie_agent.sim.resolve.step import ResolvedStep, resolve_step_request
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 pytestmark = pytest.mark.tier0
 
 
-def _make_replica_ctx(step: ResolvedStep, replica: int = 0) -> tuple[ReplicaBuildContext, RuntimeBridgeBundle]:
-    bridge = bridge_step_to_runtime(step)
-    views = bridge.request_views[replica]
+def _make_replica_ctx(step: ResolvedStep, replica: int = 0) -> tuple[ReplicaBuildContext, Deployment]:
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    views = dict(step_request.requests_by_replica)[replica]
     q_lens = tuple(v.q_len for v in views)
     ctx_lens = tuple(v.context for v in views)
     seq_lens = tuple(q + c for q, c in zip(q_lens, ctx_lens, strict=True))
@@ -85,7 +90,7 @@ def _make_replica_ctx(step: ResolvedStep, replica: int = 0) -> tuple[ReplicaBuil
     idx_dtype = resolve_dtype_code(step.scenario.quant.indexer_kv_dtype, DTypeCode.BF16)
     role: LogicalRole = "prefill" if step.phase == "prefill" else ("verify" if step.phase == "verify" else "decode")
     rctx = ReplicaBuildContext(
-        scenario=step.scenario, step=step, bundle=bridge, model=bridge.case.model,
+        scenario=step.scenario, step=step, runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica), model=deployment.contract.model,
         replica=replica, stage=0, role=role, views=views,
         request_ids=tuple(v.request_id for v in views), active_tokens=active_tokens,
         padded_tokens=max(active_tokens, step.padded_tokens), logit_rows=max(1, len(views)),
@@ -97,7 +102,7 @@ def _make_replica_ctx(step: ResolvedStep, replica: int = 0) -> tuple[ReplicaBuil
         capture_intent=build_step_capture_intent(step),
         capture_decl=build_capture_declaration(step, active_tokens, -1),
     )
-    return rctx, bridge
+    return rctx, deployment
 
 
 def _hidden_tensor(rows: int, cols: int, dtype: DTypeCode = DTypeCode.BF16, producer: str = "embedding") -> TensorValue:
@@ -417,11 +422,21 @@ def test_pcp_kv_allgather_o_proj_weight_sharding_and_restore() -> None:
     hidden = rctx.model.hidden_size
     x_local = _hidden_tensor(8, hidden)
 
-    pre_nodes, _ = emit_spmd_pre_attn(rctx, x_local, layer_idx=0, prefix="s0.l0", plan=plan)
+    layer = LayerBuildContext(rctx, 0, rctx.model.layer_plans[0], 0, "s0.l0")
+    pre_nodes, _ = build_gqa_attention_layer(layer, _hidden_tensor(15, hidden), ExplainAccumulator())
     wt_nodes = [n for n in pre_nodes if n.op_id.endswith("pcp_o_proj_weight_allgather")]
     assert len(wt_nodes) == 1
     assert wt_nodes[0].stream == CP_WEIGHT_STREAM
     assert wt_nodes[0].sharding.enable_pcp_o_proj_weight_sharding.value is True
+    projection, = (n for n in pre_nodes if n.op_id.endswith(".o_proj"))
+    weight_view, = (
+        n for n in pre_nodes if n.semantic_kind == "view" and n.op_id in projection.data_deps
+        and n.data_deps == (wt_nodes[0].op_id,)
+    )
+    assert projection.input_producers[1][1] == weight_view.op_id
+    width = (rctx.model.num_heads // 2) * rctx.model.head_dim
+    assert wt_nodes[0].ports.tensor_inputs[0].shape.value == (hidden * width // 2,)
+    assert projection.ports.tensor_inputs[1].shape.value == (hidden, width)
 
     kv_nodes, kv_full = emit_pcp_kv_allgather(
         x_local, cp_plan=cp, layer_idx=0, prefix="s0.l0", stage=0, role=rctx.role,
@@ -520,9 +535,11 @@ def test_dcp_q_replicate_sharded_indexer_alltoall_and_lse_merge() -> None:
     assert remap_nodes[0].execution.lowering.kernel.value.value == "_remap_sort"
 
     # 3. Output pack -> alltoall -> pcp allgather -> LSE merge.
-    attn_3d = TensorValue("attn", DTypeCode.BF16, TensorLayout.contiguous((4, 32, 512)), "out", layout_kind="ND")
+    heads = 32 * cp.dcp_tp_gather
+    attn_3d = TensorValue("attn", DTypeCode.BF16, TensorLayout.contiguous((4, heads, 512)), "out", layout_kind="ND")
+    lse = TensorValue("attn", DTypeCode.FP32, TensorLayout.contiguous((4, heads)), "lse", layout_kind="ND")
     merge_nodes, merged_val = emit_dcp_output_exchange_and_lse_merge(
-        attn_3d, cp_plan=cp, local_heads=32, layer_idx=0, prefix="s0.l0", stage=0, role=rctx.role,
+        attn_3d, lse=lse, cp_plan=cp, local_heads=32, layer_idx=0, prefix="s0.l0", stage=0, role=rctx.role,
         requests=rctx.request_ids, replica=0, capture_intent=rctx.capture_intent,
     )
     kinds = [n.semantic_kind for n in merge_nodes]
@@ -547,7 +564,8 @@ def test_spmd_non_divisible_sp_and_pp_graphs_pass_independent_conservation_admis
     )
     step_sp = sim.resolve_step(sim.resolve_scenario(spec_sp), sim.DecodeRequest(bs=5, ctx=128))
     plan_sp = plan_spmd_sharding(step_sp)
-    rctx, bridge = _make_replica_ctx(step_sp)
+    rctx, deployment = _make_replica_ctx(step_sp)
+    request_sp = resolve_step_request(step_sp)
     explain = ExplainAccumulator()
 
     nodes: list[LogicalOpNode] = []
@@ -566,12 +584,10 @@ def test_spmd_non_divisible_sp_and_pp_graphs_pass_independent_conservation_admis
     nodes.extend(exit_nodes)
     _assert_no_hand_pad_or_memset(tuple(nodes))
 
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
-    par = bridge.case.runtime.parallel
-    placement = bridge.case.machine.validate_placement(par)
+    spine = CanonicalOriginSpine(deployment.as_case(), primitive_table=Slot.of(deployment_primitives(step_sp.scenario)), resource_fusion=False)
+    env = spine.resolve_environment(request_sp, scenario=deployment.contract)
+    par = deployment.runtime.parallel
+    placement = deployment.contract.hardware.validate_placement(par)
     rank_groups: list[tuple[int, ...]] = []
     seen_ranks: set[int] = set()
     for rep in range(par.external_dp * par.dp):
@@ -584,24 +600,24 @@ def test_spmd_non_divisible_sp_and_pp_graphs_pass_independent_conservation_admis
     topo = par.resolve_topology(
         sp=True, rank_table=tuple(rank_groups), pp_layer_partition=step_sp.scenario.parallel.pp_layer_partition,
     )
-    req = bridge.request
+    req = request_sp
     raw_graph = LogicalModelGraph(
-        model_id=bridge.case.model.name, checkpoint_quant=env.checkpoint_quant, parallel=topo,
+        model_id=deployment.contract.model.name, checkpoint_quant=env.checkpoint_quant, parallel=topo,
         phase="decode", role="colocated", batch_size=5, prompt_tokens=req.tokens, context_tokens=req.context,
         speculative=SpeculativeContract("none", 0, 1.0),
         nodes_by_rank=((0, tuple(nodes)),),
         lowering_binding_sha256=canonical_sha256((req, env.quant_plan_digest, env.lowering_plan_digest, env.feature_plan)),
     )
     src_boundary = StepBoundary(req.phase, req.tokens, req.context, 5, req.scope)
-    src_ctx = replace(ObligationDerivationContext.from_runtime(bridge.case.runtime), sample_prefill_logits=True)
-    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(bridge.request_views.items())))
-    ledger = derive_source_ledger(bridge.case.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary)
-    bound_graph = bind_logical_boundary(raw_graph, bridge.case.model, src_ctx, ledger_req, src_boundary)
+    src_ctx = replace(ObligationDerivationContext.from_runtime(deployment.runtime), sample_prefill_logits=True)
+    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(dict(request_sp.requests_by_replica).items())))
+    ledger = derive_source_ledger(deployment.contract.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary)
+    bound_graph = bind_logical_boundary(raw_graph, deployment.contract.model, src_ctx, ledger_req, src_boundary)
     verified = admit_logical_graph(bound_graph, ledger, materialized_boundary=True)
     assert len(verified.witness_sha256) == 64
 
     physical_plan = spine.compile_logical_program(
-        verified, environment=env, request=req, request_views=bridge.request_views, resource_fusion=False,
+        verified, environment=env, request=req, request_views=dict(request_sp.requests_by_replica), resource_fusion=False,
     )
     physical_plan.validate_executable_abis()
     assert physical_plan.verify_work_conservation().value.is_clean
@@ -618,7 +634,8 @@ def test_spmd_non_divisible_sp_and_pp_graphs_pass_independent_conservation_admis
     )
     step_pp = sim.resolve_step(sim.resolve_scenario(spec_pp), sim.DecodeRequest(bs=2, ctx=128))
     plan_pp = plan_spmd_sharding(step_pp)
-    rctx_pp, bridge_pp = _make_replica_ctx(step_pp)
+    rctx_pp, deployment_pp = _make_replica_ctx(step_pp)
+    request_pp = resolve_step_request(step_pp)
     pp_nodes: list[LogicalOpNode] = []
     emb_pp, h_pp = emit_embedding_node(rctx_pp, ExplainAccumulator())
     pp_nodes.append(emb_pp)
@@ -637,12 +654,10 @@ def test_spmd_non_divisible_sp_and_pp_graphs_pass_independent_conservation_admis
     ex_pp, _ = emit_final_norm_and_lm_head(replace(rctx_pp, stage=1), h_pp, ExplainAccumulator())
     pp_nodes.extend(ex_pp)
 
-    spine_pp = CanonicalOriginSpine(bridge_pp.case, primitive_table=Slot.of(bridge_pp.primitive_table), resource_fusion=False)
-    env_pp = spine_pp.resolve_environment_from_contracts(
-        bridge_pp.request, bridge_pp.scenario_contract, bridge_pp.quant_plan, bridge_pp.lowering_plan,
-    )
-    par_pp = bridge_pp.case.runtime.parallel
-    pl_pp = bridge_pp.case.machine.validate_placement(par_pp)
+    spine_pp = CanonicalOriginSpine(deployment_pp.as_case(), primitive_table=Slot.of(deployment_primitives(step_pp.scenario)), resource_fusion=False)
+    env_pp = spine_pp.resolve_environment(request_pp, scenario=deployment_pp.contract)
+    par_pp = deployment_pp.runtime.parallel
+    pl_pp = deployment_pp.contract.hardware.validate_placement(par_pp)
     pp_groups: list[tuple[int, ...]] = []
     seen_pp: set[int] = set()
     for rep in range(par_pp.external_dp * par_pp.dp):
@@ -653,24 +668,24 @@ def test_spmd_non_divisible_sp_and_pp_graphs_pass_independent_conservation_admis
                     seen_pp.update(grp)
                     pp_groups.append(grp)
     topo_pp = par_pp.resolve_topology(sp=False, rank_table=tuple(pp_groups), pp_layer_partition=(1, 1))
-    req_pp = bridge_pp.request
+    req_pp = request_pp
     graph_pp = LogicalModelGraph(
-        model_id=bridge_pp.case.model.name, checkpoint_quant=env_pp.checkpoint_quant, parallel=topo_pp,
+        model_id=deployment_pp.contract.model.name, checkpoint_quant=env_pp.checkpoint_quant, parallel=topo_pp,
         phase="decode", role="colocated", batch_size=2, prompt_tokens=req_pp.tokens, context_tokens=req_pp.context,
         speculative=SpeculativeContract("none", 0, 1.0),
         nodes_by_rank=((0, tuple(pp_nodes)),),
         lowering_binding_sha256=canonical_sha256((req_pp, env_pp.quant_plan_digest, env_pp.lowering_plan_digest, env_pp.feature_plan)),
     )
     bd_pp = StepBoundary(req_pp.phase, req_pp.tokens, req_pp.context, 2, req_pp.scope)
-    sc_pp = replace(ObligationDerivationContext.from_runtime(bridge_pp.case.runtime), sample_prefill_logits=True)
-    lr_pp = replace(req_pp, requests=(), requests_by_replica=tuple(sorted(bridge_pp.request_views.items())))
-    ledger_pp = derive_source_ledger(bridge_pp.case.model, env_pp.checkpoint_quant, sc_pp, lr_pp, bd_pp)
-    bound_pp = bind_logical_boundary(graph_pp, bridge_pp.case.model, sc_pp, lr_pp, bd_pp)
+    sc_pp = replace(ObligationDerivationContext.from_runtime(deployment_pp.runtime), sample_prefill_logits=True)
+    lr_pp = replace(req_pp, requests=(), requests_by_replica=tuple(sorted(dict(request_pp.requests_by_replica).items())))
+    ledger_pp = derive_source_ledger(deployment_pp.contract.model, env_pp.checkpoint_quant, sc_pp, lr_pp, bd_pp)
+    bound_pp = bind_logical_boundary(graph_pp, deployment_pp.contract.model, sc_pp, lr_pp, bd_pp)
     verified_pp = admit_logical_graph(bound_pp, ledger_pp, materialized_boundary=True)
     assert len(verified_pp.witness_sha256) == 64
     assert sum(1 for n in pp_nodes if n.semantic_kind == "pp_p2p") == 2
     plan_pp_phys = spine_pp.compile_logical_program(
-        verified_pp, environment=env_pp, request=req_pp, request_views=bridge_pp.request_views, resource_fusion=False,
+        verified_pp, environment=env_pp, request=req_pp, request_views=dict(request_pp.requests_by_replica), resource_fusion=False,
     )
     plan_pp_phys.validate_executable_abis()
     assert plan_pp_phys.verify_work_conservation().value.is_clean
@@ -755,11 +770,12 @@ def test_dcp_flashcomm1_decode_on_hybrid_kda_mla_skips_2d_query_allgather() -> N
         n for _, ns in compiled.verified_program.graph.nodes_by_rank[:1] for n in ns
         if n.op_id.endswith(".dcp_query_allgather")
     ]
-    # KDA layers L0..L2 gather nothing; the L3 MLA layer gathers [tokens, local_heads, latent] across DCP.
+    # KDA layers L0..L2 gather nothing. L3 packs 512 latent + 64 rotary
+    # channels in head-major order before the DCP gather.
     assert [n.op_id for n in gathers] == ["s0.l3.dcp_query_allgather"]
     (gather,) = gathers
-    assert [t.shape for t in gather.logical_inputs] == [(4, 12, 512)]
-    assert [t.shape for t in gather.logical_outputs] == [(4, 96, 512)]
+    assert [t.shape for t in gather.logical_inputs] == [(12, 4, 512 + 64)]
+    assert [t.shape for t in gather.logical_outputs] == [(96, 4, 512 + 64)]
     assert sim.predict(compiled).span_ns > 0
 
 
@@ -837,14 +853,14 @@ def test_w2d_eager_sp_attnres_narrow_bridge_kv_and_force_eplb_mso() -> None:
     )
     step_k = sim.resolve_step(sim.resolve_scenario(spec_k, enforce_production_admission=False), sim.DecodeRequest(bs=1, ctx=256))
     assert plan_spmd_sharding(step_k).tp_comm_mode == "flashcomm1_sp"
-    b_k = bridge_step_to_runtime(step_k)
-    assert not b_k.case.runtime.stack_context.raw_eager
-    assert "sequence_parallel" in b_k.case.runtime.kernels
+    deployment_k = resolve_deployment(step_k.scenario)
+    assert not deployment_k.runtime.stack_context.raw_eager
+    assert "sequence_parallel" in deployment_k.runtime.kernels
     comp_k = sim.compile_step(step_k)
     assert comp_k.physical_plan is not None
     assert sim.predict(comp_k).span_ns > 0
 
-    # 2. runtime_bridge propagates opt.kv_cache_dtype to model.kv_dtype and keeps unset sfa_dcp_sharded_indexer EMPTY.
+    # 2. deployment propagates opt.kv_cache_dtype to model.kv_dtype and keeps unset sfa_dcp_sharded_indexer EMPTY.
     spec_dcp = sim.SimulationSpec(
         model="kimi-k3.1",
         hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
@@ -854,9 +870,10 @@ def test_w2d_eager_sp_attnres_narrow_bridge_kv_and_force_eplb_mso() -> None:
         expert=sim.ExpertOverrides(layers=2),
         admission_tier="counterfactual_hypothesis",
     )
-    b_dcp = bridge_step_to_runtime(sim.resolve_step(sim.resolve_scenario(spec_dcp, enforce_production_admission=False), sim.DecodeRequest(bs=1, ctx=512)))
-    assert b_dcp.case.model.kv_dtype == "fp8_e4m3"
-    assert not b_dcp.case.runtime.sharding_overrides.enable_sfa_dcp_sharded_indexer.present
+    resolved_dcp = sim.resolve_step(sim.resolve_scenario(spec_dcp, enforce_production_admission=False), sim.DecodeRequest(bs=1, ctx=512))
+    deployment_dcp = resolve_deployment(resolved_dcp.scenario)
+    assert deployment_dcp.contract.model.kv_dtype == "fp8_e4m3"
+    assert not deployment_dcp.runtime.sharding_overrides.enable_sfa_dcp_sharded_indexer.present
 
     # 3. force_eplb + multistream_shared_expert keeps effective_fused_mc2=0 so MSO is not stripped.
     spec_mso = sim.SimulationSpec(
@@ -873,7 +890,7 @@ def test_w2d_eager_sp_attnres_narrow_bridge_kv_and_force_eplb_mso() -> None:
     assert scen_mso.moe_comm.multistream_shared_expert is True
     assert scen_mso.moe_comm.moe_comm_mode == "mc2"
 
-    # 4. runtime_bridge forwards opt.enable_super_kernel into stack_options requested/effective mechanisms.
+    # 4. deployment forwards opt.enable_super_kernel into stack_options requested/effective mechanisms.
     spec_sk = sim.SimulationSpec(
         model="glm-5.2",
         hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -883,9 +900,10 @@ def test_w2d_eager_sp_attnres_narrow_bridge_kv_and_force_eplb_mso() -> None:
         expert=sim.ExpertOverrides(layers=2),
         admission_tier="counterfactual_hypothesis",
     )
-    b_sk = bridge_step_to_runtime(sim.resolve_step(sim.resolve_scenario(spec_sk, enforce_production_admission=False), sim.DecodeRequest(bs=2, ctx=256)))
-    assert ("enable_super_kernel", True) in b_sk.scenario_contract.stack_options.requested_mechanisms
-    assert ("enable_super_kernel", True) in b_sk.scenario_contract.stack_options.effective_mechanisms
+    resolved_sk = sim.resolve_step(sim.resolve_scenario(spec_sk, enforce_production_admission=False), sim.DecodeRequest(bs=2, ctx=256))
+    deployment_sk = resolve_deployment(resolved_sk.scenario)
+    assert ("enable_super_kernel", True) in deployment_sk.contract.stack_options.requested_mechanisms
+    assert ("enable_super_kernel", True) in deployment_sk.contract.stack_options.effective_mechanisms
 
 
 def test_w2e_sp_entry_local_view_deferred_sp_moe_only_sp_and_scoped_aliases() -> None:

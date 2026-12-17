@@ -507,6 +507,49 @@ vllm serve /models/Qwen3.6-35B-A3B \\
     assert direct_scen.quant.quant_method != "ascend"
     assert any(n.rule_id == "RESOLVE_ASCEND_QUANT_BACKEND_DEFAULT" for n in direct_scen.receipt.normalizations)
 
+    # Local checkpoint with quant_model_description.json (and no inline native dtype) resolves quant="auto"/"ascend".
+    auto_dir = tmp_path / "Qwen3-auto"
+    auto_dir.mkdir()
+    (auto_dir / "config.json").write_text(
+        json.dumps({
+            "model_type": "qwen3",
+            "architectures": ["Qwen3ForCausalLM"],
+            "torch_dtype": "bfloat16",
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 32768,
+            "max_position_embeddings": 4096,
+            "tie_word_embeddings": True,
+        }),
+        encoding="utf-8",
+    )
+    (auto_dir / "quant_model_description.json").write_text(
+        json.dumps({
+            "model_quant_type": "W8A8_DYNAMIC",
+            "model.layers.0.self_attn.q_proj.weight": "W8A8_DYNAMIC",
+        }),
+        encoding="utf-8",
+    )
+    for req_q in ("auto", "ascend"):
+        auto_scen = resolve_scenario(
+            sim.SimulationSpec(
+                model=str(auto_dir),
+                hardware=HardwareTarget(sku="Ascend910_9362", num_devices=2),
+                parallel=sim.ParallelSpec(tp=2),
+                opt=sim.OptimizationSpec(quant=req_q),
+                admission_tier="structural_probe",
+            )
+        )
+        # Stack projection groups dynamic INT8 under w8a8. The original
+        # ModelSlim tag remains on the checkpoint even for explicit ascend.
+        assert auto_scen.quant.quant_method == "w8a8"
+        assert auto_scen.model_spec.quant.present and auto_scen.model_spec.quant.value.name == "W8A8_DYNAMIC"
+        assert any(n.rule_id == "RESOLVE_ASCEND_QUANT_DESCRIPTION" for n in auto_scen.receipt.normalizations)
+
 
 def test_launch_spec_method_aliases_record_normalizations() -> None:
     for alias in ("qwen3_5_mtp", "deepseek_mtp"):

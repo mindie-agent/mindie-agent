@@ -892,3 +892,33 @@ raise SystemExit(campaign_runner.main(sys.argv[1:]))
         {}, plan_case_count=0, rank=0, world_size=1, runtime=None
     )[-1] is True
 
+
+def test_parse_lease_receipt_unwraps_cli_json_and_mindie_result_envelopes(tmp_path: Path) -> None:
+    """`lease acquire --json > lease.json` envelopes must load directly in `profiler --lease-file`."""
+    raw = _make_receipt()
+    cli_env = {"ok": True, "command": "lease acquire", "receipt": raw}
+    parsed_cli = lease_receipt.parse_lease_receipt(cli_env)
+    assert parsed_cli["lease_id"] == raw["lease_id"]
+    assert parsed_cli["allowed_phy_ids"] == [2, 3]
+
+    lease_file = tmp_path / "lease_acquire_cli.json"
+    lease_file.write_text(json.dumps(cli_env), encoding="utf-8")
+    loaded = lease_receipt.load_lease_file(lease_file)
+    assert loaded["lease_id"] == raw["lease_id"]
+
+    result_env = {
+        "schema": "mindie.result/1",
+        "outcome": "succeeded",
+        "is_error": False,
+        "payload": cli_env,
+    }
+    assert lease_receipt.parse_lease_receipt(result_env)["lease_id"] == raw["lease_id"]
+
+    with pytest.raises(lease_receipt.LeaseReceiptError, match="lease acquire failed"):
+        lease_receipt.parse_lease_receipt({"ok": False, "error_code": "NO_FREE_NPU", "receipt": raw})
+    with pytest.raises(lease_receipt.LeaseReceiptError, match="wrapped lease command failed"):
+        lease_receipt.parse_lease_receipt(
+            {"schema": "mindie.result/1", "outcome": "failed", "is_error": True, "payload": cli_env}
+        )
+
+

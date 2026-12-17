@@ -30,6 +30,7 @@ from mindie_agent.sim.ir.leaf_linkage import (
 )
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, LeafStageSpec
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.op_enums import KernelFamily
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import (
@@ -44,7 +45,7 @@ from tests.profiler.live_npu_bench_support import require_live_npu
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
 _CONTEXTS = (4096, 32768, 131072)
-_FAMILY = "sparse_indexer"
+_FAMILY: KernelFamily = "sparse_indexer"
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +74,7 @@ def _op(
         implementation, implementation, True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT,
     )
     items = spec.query_tokens * spec.topk_items
-    outputs = (_port("sparse_indices", "int32", items),)
+    outputs: tuple[TensorPortContract, ...] = (_port("sparse_indices", "int32", items),)
     if score_dtype:
         outputs += (_port("candidate_scores", score_dtype, items),)
     pages = (spec.scanned_rows + spec.page_size - 1) // spec.page_size
@@ -302,7 +303,10 @@ def test_a5_preserves_native_and_quant_prefill_schedules() -> None:
     )
     assert {p.pipe: p.units for p in native.stages[0].placement}["aic"] == (0,)
     assert {p.pipe: p.units for p in quant.stages[0].placement}["aic"] == tuple(range(32))
-    assert quant.total_work.aic_flops == (("int8", 2 * spec.scanned_rows * spec.index_heads * spec.index_dim),)
+    # QLIV2 pads the lone S1 query to 2*G at the L1/L0 boundary.
+    useful = 2 * spec.scanned_rows * spec.index_heads * spec.index_dim
+    assert quant.total_work.aic_flops == ((DTypeCode.INT8, 2 * useful),)
+    assert quant.useful_flops.value == ((DTypeCode.INT8, useful),)
 
 
 @pytest.mark.live_npu

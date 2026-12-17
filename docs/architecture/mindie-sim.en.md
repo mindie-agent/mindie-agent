@@ -19,7 +19,7 @@ Stage E admission exposes three explicit `AdmissionTier` levels: `certified_ship
 
 ### 1.1 Single-Graph Sovereign Compilation Chain & `DAG-FE-WALL` Isolation Firewall
 
-All 7 canonical CLI subcommands (`explain`, `predict`, `compare`, `reconcile`, `sweep`, `catalog`, `calibrate`) and the high-level Python SDK flow through one unidirectional, immutable **single-graph sovereign compilation chain**:
+The model and platform commands (`explain`, `predict`, `compare`, `reconcile`, `sweep`, `catalog`, `calibrate`, `ceiling`) and the high-level Python SDK flow through one unidirectional, immutable **single-graph sovereign compilation chain**:
 
 ```mermaid
 flowchart LR
@@ -77,13 +77,14 @@ Distributed communication spans all four physical Ascend interconnect tiers—in
 
 Legacy imperative stack shells and composition wrappers have been physically removed and replaced by two declarative pure-function layers:
 - **`sim/spec/` (L0 Intent Layer)**: `SimulationSpec` organizes user intent into six orthogonal groups (`HardwareTarget`, `ParallelSpec`, `RuntimeEnv`, `OptimizationSpec`, `SpeculationSpec`, `WorkloadSpec`) plus explicit `ExpertOverrides` and the three-state `UNSET` sentinel. `spec/launch.py:from_launch()` is the sole 6-in-1 zero-execution static launch importer (supporting `vllm serve` / `vllm-ascend`, `sglang`, `mindie-service`, `serve.sh`, argv sequences, JSON/YAML manifests, and Profiler `capture_meta`), producing `(SimulationSpec, CompositionReceipt)` while explicitly classifying every unconsumed flag (never silently dropping arguments) and raising structured `SimDiagnosticError` with canonical field guidance for unknown keys, retired aliases, or invalid values.
-- **`sim/resolve/` (L2 Static/Dynamic Resolver)**: Driven by the four declarative stack profile files in `_data/stacks/{vllm_ascend,diffusion_native,ideal_target,raw_eager}.json` and the `resolve/stack_rules*.py` rule matrices, `resolve_scenario()` freezes a static `ResolvedScenario` and computes the Stage-1 per-die `ResidentMemoryReceipt` via `compute_resident_memory()`. `resolve_step()` binds dynamic step workloads (`DecodeRequest`, `PrefillRequest`, `VerifyRequest`, `DenoiseRequest`) into a `ResolvedStep`, bridged to physical backends via `resolve/runtime_bridge.py`.
+- **`sim/resolve/` (L2 static and dynamic resolution)** uses the declarative profiles in `_data/stacks/*.json` and the `stack_rules*.py` matrices. `resolve_scenario()` freezes a `ResolvedScenario` and `compute_resident_memory()` produces the Stage 1 per-die `ResidentMemoryReceipt`. `resolve_deployment()` binds the software, weight layouts and cache ABIs once per scenario. `resolve_step()` and `resolve_step_request()` bind ordered requests, DP placement, capture geometry and state versions for each step. The source tree and installed package share the `stack_hooks.py` entry point.
 
 ### 3.3 Micro-Capsule Frontend (`sim/frontend/`) & Single-SSA Physical Lowering Core
 
-`mindie_agent/sim/frontend/` comprises 15 focused mechanism micro-capsules and driver modules (`attn_gqa.py`, `attn_linear.py`, `attn_mla.py`, `attn_mla_indexer.py`, `ffn_moe.py`, `ffn_moe_comm.py`, `norm_residual.py`, `speculation.py`, `spmd.py`, `spmd_cp.py`, `diffusion.py`, `step_boundary.py`, `common.py`, `driver.py`, `__init__.py`), enforcing zero model-name branching (`AG014`) and the `DAG-FE-WALL` isolation boundary:
+`mindie_agent/sim/frontend/` comprises 21 focused mechanism micro-capsules and driver modules (`attn_gqa.py`, `attn_linear.py`, `attn_mla.py`, `attn_mla_cache.py`, `attn_mla_indexer.py`, `ffn_moe.py`, `ffn_moe_comm.py`, `ffn_quant.py`, `norm_residual.py`, `quantization.py`, `speculation.py`, `speculation_cache.py`, `speculation_verify.py`, `spmd.py`, `spmd_cp.py`, `diffusion.py`, `step_boundary.py`, `common.py`, `modes.py`, `driver.py`, `__init__.py`), enforcing zero model-name branching (`AG014`) and the `DAG-FE-WALL` isolation boundary:
+- **Draft state and row counts** follow typed predicates on `DraftSpec`, `LayerPlan`, and `SpmdPlan`. `speculation_verify.py` resolves verification policy. For shared compressed KV, `speculation_cache.py` projects the context once, then normalizes, optionally rotates, and stores each layer’s slice. A control edge orders the embedding entry after the last store. DSpark layers using FlashComm1 sequence parallelism gather rows before attention and reduce-scatter after the output projection. The FFN and shared experts process local rows. The draft publishes its output after gathering and removing padding.
 - **Single-Graph Assembly & Post-Lowering Capture Audit**: `frontend/driver.py` assembles pure-SSA `LogicalModelGraph` (`LogicalOpNode` unified on `DTypeCode`, zero bare `Slot.of("<dtype>")`) across `prefill`, `decode`, `verify`, and `denoise` phases and multi-replica DP, emitting a detached 4-stage explain trace alongside `PostLoweringCaptureAudit` after ABI/lowering compilation.
-- **Physical Lowering & 22 Governed Operator Families**: After independent admission via `catalog/obligation_deriver.py` + `ir/conservation.py`, `ir/affine_legalize.py` and `ir/graph_rewriter.py` legalize affine views and rewrite SSA def-use graphs. `hub/abi/` (9 table-driven modules, soft ceiling `<= 12`, zero sibling private imports, driven by `_data/abi/abi_schema_manifest.json` and generational `cann_abi_matrix_{a2,a3,a5}.json`) resolves CANN ABIs; `hub/lowering/` (15 pure-SSA modules, soft ceiling `<= 16`, zero sibling private imports, including `contraction_operands.py` and `ssa_ops.py`) produces `PhysicalKernelPlan`; `hub/leaf_registry.py` binds plans to 22 operator families (65 modules, including `triton` and `templates/`) under `prediction/operators/`; and `hub/evaluator.py` submits `LeafExecutionProgram` to the discrete-event `Engine`. Permanent zero-tolerance ratchets `AG026` and `AG027` lock the single-SSA closure and closed typing against regression.
+- **Physical Lowering & 22 Governed Operator Families**: After independent admission via `catalog/obligation_deriver.py` + `ir/conservation.py`, `ir/affine_legalize.py` and `ir/graph_rewriter.py` legalize affine views and rewrite SSA def-use graphs. `hub/abi/` (9 table-driven modules, soft ceiling `<= 12`, zero sibling private imports, driven by `_data/abi/abi_schema_manifest.json` and generational `cann_abi_matrix_{a2,a3,a5}.json`) resolves CANN ABIs; `hub/lowering/` (15 pure-SSA modules, soft ceiling `<= 16`, zero sibling private imports, including `contraction_operands.py` and `ssa_ops.py`) produces `PhysicalKernelPlan`; `hub/leaf_registry.py` binds plans to 22 operator families (66 modules, including `triton` and `templates/`) under `prediction/operators/`; and `hub/evaluator.py` submits `LeafExecutionProgram` to the discrete-event `Engine`. Permanent zero-tolerance ratchets `AG026` and `AG027` lock the single-SSA closure and closed typing against regression. For grouped matrix multiplication, `prediction/operators/grouped_moe/panels.py` computes tiles, data transfers and scale traffic per expert and Cube core. `grouped_moe/leaf.py` handles descriptors, unpacking and output stores.
 
 ---
 
@@ -105,7 +106,7 @@ For large topology sweeps, multi-turn request cohorts, and counterfactual batche
 
 To prevent large topology sweeps from exhausting memory, thrashing swap, or stranding orphan worker processes on developer laptops (such as 16 GiB hosts or unaccelerated environments), simulator execution enforces three host-safety layers:
 
-1. **Pre-Flight ETA Admission (`runtime_advisor.py`)**: Before dispatching multi-candidate grids (`mindie sim sweep` and `mindie workflow model-ceiling`), stdlib probes inspect cgroup v1/v2 CPU quotas, available RAM, swap / Windows commit-charge pressure (`ok` / `elevated` / `critical`), and verified C11 step readiness (`c11_active`). If estimated local ETA exceeds `120 s` on an unaccelerated or constrained host (or pressure reaches `critical` with `candidate_count > 1`), execution halts upfront with exit code `3`, `status: "local_compute_insufficient"`, `decision: "offload_recommended"`, and concrete remedies (remote offload, narrowing the grid, or explicit `--allow-slow-local` / `--budget-s <seconds>` / `MINDIE_SIM_BUDGET_S`).
+1. **Pre-Flight ETA Admission (`runtime_advisor.py`)**: Before dispatching multi-candidate grids (`mindie sim sweep` and `mindie sim ceiling`), stdlib probes inspect cgroup v1/v2 CPU quotas, available RAM, swap / Windows commit-charge pressure (`ok` / `elevated` / `critical`), and verified C11 step readiness (`c11_active`). If estimated local ETA exceeds `120 s` on an unaccelerated or constrained host (or pressure reaches `critical` with `candidate_count > 1`), execution halts upfront with exit code `3`, `status: "local_compute_insufficient"`, `decision: "offload_recommended"`, and concrete remedies (remote offload, narrowing the grid, or explicit `--allow-slow-local` / `--budget-s <seconds>` / `MINDIE_SIM_BUDGET_S`).
 2. **`BoundedMapPool` v2 Bounded Memory & Cross-OS `<= 2 s` Zero-Orphan Cleanup (`sweep/mapreduce.py`)**: Each workflow runs strictly one flat worker pool (zero nested pools), bounding workers by `min(cpu, ram_budget_workers, tasks, 32)`—capping small-RAM hosts (`<= 16 GiB`) at `<= 2` workers with `max_tasks_per_child` recycling (`16` on `<= 32 GiB` hosts, `32` on larger hosts) and throttling under `>= 80%` / `4 GiB` swap saturation. OS-native parent-death watchdogs—**macOS `kqueue` (`KQ_FILTER_PROC` / `NOTE_EXIT`)**, **Windows nested Win32 Job Objects (`KILL_ON_JOB_CLOSE`) + `OpenProcess`/`WaitForSingleObject`**, and **Linux `PR_SET_PDEATHSIG(SIGKILL)` + `pidfd_open` (with raw `SYS_pidfd_open=434` fallback)**—guarantee deterministic **`<= 2 s` child cleanup with `0` orphan processes** upon `SIGINT`/`SIGTERM` or parent exit.
 3. **`stderr`-Only Progress Heartbeats (`mindie-sim-heartbeat/1`)**: Structured progress frames (`stage`, `completed`, `total`, `elapsed_s`, `eta_s`, `active_workers`, `rss_mb`, `c11_active`) emit strictly to `stderr` (suppressible via `MINDIE_DFX_HEARTBEAT=0`), guaranteeing **`0` stdout contamination** under `--json` / `--stdout-only`, and bridge cleanly into MCP `notifications/progress` when `_meta.progressToken` is supplied.
 
@@ -121,15 +122,27 @@ Although `mindie_agent.sim` and `mindie_agent.profiler` never import each other 
    - **Five-Bucket Exposed Share Parity (`FiveBucketShareParity`)**: Audits percentage-point alignment across `cube`, `vector`, `hbm`, `comm`, and `host` exposed wall-clock buckets simultaneously;
    - **Signed Counterfactual Delta & Topology Rank Grading (`CounterfactualDeltaVerdict` / `TopologyRankVerdict`)**: Confirms that intervention deltas and candidate parallel placements align in direction and ranking with live hardware measurements.
 
+Profiler loads the export services on demand through `integrations/profiler_adapter.py`. `sim.agent.read_profiler_case` reads the declared SKU, parallel placement and speculative decoding settings. `resolve_profiler_step` checks admission before compilation. The deployment capacity check uses the request with the largest combined input and output length. Step replay retains each request's context and replica assignment. Replay a structural probe with `mindie sim predict --step --from-script case.json --admission-tier structural_probe`. Diagnostic cases cannot be used for production predictions.
+
+`sim.agent.project_profile_structure` seals the graph identity with the digest function supplied by Profiler. With `expand_calls=False` it exports only the logical graph. Only graphs with expanded kernel calls carry an execution digest and support timing comparisons. `compare_profile_cohorts` checks the graph digest and step geometry before matching the physical plan and receipt by full occurrence key. A cohort with unequal execution costs reports a prediction failure.
+
+Holdout evaluation reuses the admitted physical plan and changes only the primitive table binding. Each kernel must retain its replica, pipeline stage, device, operator identity and family across the two evaluations. Fitting and holdout data must come from separate measurement sources.
+
 ---
 
 ## 6. Counterfactual Exploration (`ModelingComparison`), Detached Causal Explain Map & Dual Bounds
 
 ### 6.1 Controlled Counterfactual Exploration (`ModelingComparison` & `sim/agent/`)
 
-`mindie_agent/sim/ir/comparison.py`, `modeling/comparison.py`, and `agent/{compare,intervene,evaluator,analysis,api,expert}.py` power agent-first counterfactual exploration:
+`mindie_agent/sim/ir/comparison.py`, `modeling/comparison.py`, and `agent/{compare,intervene,evaluator,analysis,api,expert,efficiency}.py` power agent-first counterfactual exploration:
 - **Single-Engine Controlled Replay (`ModelingComparison`)**: Evaluates single-factor interventions (`--arm name:field=val`) and combined interventions (`--combine combo:arm1+arm2`) against a baseline `SimulationSpec` through the full compilation chain on the exact same `Engine` and workload, capturing `IncrementalMatrixEntry`, `IncrementalGainBreakdown`, `PruningAuditEntry`, and `MinimalNpuExperiment` recommendations without additive speedup extrapolation.
 - **Explicit Deployment Role Contracts (`schema/scenario_contracts.py` & `WorkloadSpec.role`)**: Binds explicit serving roles (`colocated`, `prefill`, `decode`, `pd_prefill`, `pd_decode`, `pd_disaggregated`) with fail-closed validation of `ttft_slo_ms` and `tpot_slo_ms`, modeling cross-pool `PDConnector` KV transfer, cache reservation, and backpressure under `pd_disaggregated`.
+
+The solver reads each overlay through the public `sim.calibration` package. `load_calibration_bundle` checks the manifest, `load_bound_primitives` verifies the bound table and `calibrated_solver_hardware` applies the declared hardware changes. For the selected step, `sim.agent.project_efficiency` reads the evaluated receipt. An explicit change to the step geometry goes through `sim.agent.evaluate_efficiency` with the bound model and hardware.
+
+`sim.agent.inspect_checkpoint` accepts a resolved `ModelSpec`, a directory, a model identifier or an inline configuration. The model advisor reads parameter counts and resident bytes from this checkpoint. Efficiency analysis preserves hardware and runtime settings from a bound scenario. A standalone model object requires an explicit SKU.
+
+Before emitting P/D launch scripts, the integration layer checks the winning configuration, pool bindings and feasibility receipt. It independently parses the scripts with `from_launch` and verifies parallel axes, roles and runtime settings. Scripts with a checkpoint placeholder or an external proxy dependency carry `template` status. Supply the required path, proxy executable and endpoints before deployment.
 
 ### 6.2 Detached Bidirectional `CausalExplainMap` & Resource Dual Bounds
 
@@ -138,7 +151,7 @@ Although `mindie_agent.sim` and `mindie_agent.profiler` never import each other 
 
 ---
 
-## 7. Zero-Math Read-Only Export Pipeline, 7 Canonical CLI Subcommands & Python SDK
+## 7. Zero-Math Read-Only Export Pipeline, 9 Canonical CLI Subcommands & Python SDK
 
 `mindie_agent/sim/export/` is governed by a strict **Zero-Export-Math invariant** (`AG018`, statically banning secondary physics re-derivation or hidden re-runs), projecting sealed receipts into human- and agent-ready deliverables:
 
@@ -148,9 +161,13 @@ Although `mindie_agent.sim` and `mindie_agent.profiler` never import each other 
 | **Zero-CDN Interactive Workbench (`.html`)** | Engineering Design Reviews | Self-contained offline HTML report with 7 interactive visual panels (Exposed Latency, Ceiling Waterfall, Ascend Log-Log Roofline, Per-Die HBM Wall, Multi-Stream Schedule, SLA Concurrency Ramp, and Per-Op Trajectory) and zero external CDN requests |
 | **2-Tier Causal Timeline (`trace_view.json`)** | Kernel & Scheduling Engineers | `msprof` / Perfetto-compatible two-tier timeline (`< 25 MB` cap): **Tier-A** covers host/CANN dispatch, Ascend Hardware, HCCL/SDMA/AICPU services, and hardware counters; **Tier-B** renders intra-kernel DaVinci pipe lanes (`AICube`, `AIVec`, `MTE1–3`, `Fixpipe`, `Scalar`) |
 | **AI-Agent Decision Brief (`agent_brief.json`)** | **AI Coding Agents** | Token-compact structured JSON digest (`< 8 KB`); MCP replies exceeding `8,192 B` spill atomically into `.runs/<run_id>/` behind SHA-256 verified `4,096 B` `read_artifact` chunks |
-| **7 Canonical CLI Subcommands & Uniform I/O (`sim/cli/`)** | Developers & Automation | Unified `--from-script` (sole zero-execution `from_launch()`), `--format text\|md\|json`, atomic `--out`, `--json` (`mindie.result/1`), zero-spill `--stdout-only`, and `--schema` (`mindie-cli-schema/1`); unknown fields and retired aliases raise structured `SimDiagnosticError` (exit code `2`) |
+| **9 Canonical CLI Subcommands & Uniform I/O (`sim/cli/`)** | Developers & Automation | Scenario commands accept `--from-script` via `from_launch()`. All commands share `--format text\|md\|json`, atomic `--out`, `--json` (`mindie.result/1`), zero-spill `--stdout-only`, and `--schema` (`mindie-cli-schema/1`); unknown fields and retired aliases raise structured `SimDiagnosticError` (exit code `2`) |
 
-### 7 Canonical CLI Subcommands & Python SDK Entrypoints
+Detached replay uses a `PhysicalKernelPlan`, the original `StepRequest` and an `EvaluatedOriginReceipt`. `project_sealed_winner` checks the plan, deployment and workload digests along with request scope, admission mode, geometry and explicit replica assignments. It joins ports, ABI evidence and durations by the full `occurrence_key`. Duplicate, missing or cross-plan evidence raises an error. Reading the report requires no reconstruction of a `Case` or further evaluation.
+
+The installed wheel exposes `builtin` in the `mindie_agent.sim.bootstrap` entry point group. The installation gate loads and calls `register_stack_hooks` in isolation, then verifies the returned `StackHooks`, default stack and hardware backend.
+
+### 9 Canonical CLI Subcommands & Python SDK Entrypoints
 
 ```bash
 # 1. Bidirectional causal attribution and ordered trace first-divergence diff
@@ -175,15 +192,46 @@ mindie sim sweep --model qwen3-32b --hardware a3 --num-devices 8 --tp-grid 2,4,8
 mindie sim catalog --hardware
 mindie sim catalog qwen3-32b --format json
 mindie sim calibrate --sku Ascend910_9362
+
+# 7. Stateless multi-SKU / colocated-vs-PD Pareto ceiling solver, 4D efficiency, and < 8 KB agent_brief
+mindie sim ceiling --model qwen3-32b --skus Ascend910B4,Ascend910_9392 --devices-grid 4,8 \
+  --deployment-mode compare_colocated_vs_pd --format json --stdout-only
 ```
 
 Programmatic callers import clean-sheet typed entrypoints directly from `mindie_agent.sim`: `SimulationSpec`, `from_launch`, `UNSET`, `resolve_scenario`, `resolve_step`, `compute_resident_memory`, `compile_step`, `predict`, `analyze`, `compare`, `explain`, `reconcile`, `sweep`, `intervene`, `expert`, `CausalExplainMap`, `SimDiagnosticError`, and `CanonicalOriginSpine`.
+
+### Scoring a single kernel from mathematics
+
+`formula-score` needs a hardware SKU and a formula. It runs on the CPU without a checkpoint, trace or NPU. Pass a UTF-8 file on the execution host or an inline JSON object. This example describes a BF16 matrix product and compares it with a sample time of 330 µs.
+
+```bash
+mindie sim formula-score --hardware Ascend950DT_9582 --measured-us 330 --format json \
+  --formula-json '{"name":"projection","inputs":[{"name":"x","shape":[4096,4096],"dtype":"bf16"}],"weights":[{"name":"w","shape":[4096,4096],"dtype":"bf16"}],"outputs":[{"name":"y","shape":[4096,4096],"dtype":"bf16"}],"stages":[{"inputs":["x","w"],"einsum":"mk,nk->mn","output":"y","tile_m":128,"tile_n":128}]}'
+```
+
+Python callers can import `FormulaTensorSpec`, `ContractionStage`, `VectorStage`, `FormulaKernelSpec`, `evaluate_formula_kernel` and `score_measured_kernel` from `mindie_agent.sim.api`. Both `FormulaKernelSpec.from_math` and `build_formula_kernel_from_math` build the same immutable ledger. Use an ordered list of stages with one producer per tensor. The alternative explicit form accepts `equations`, `matrix_flops` pairs such as `[["bf16",137438953472]]`, `vector_ops_fp32` and `fixpipe_bytes`. A document that mixes hand-supplied arithmetic counts with stages is rejected.
+
+- `modeling/formula_math.py` derives twice the product of free and reduction extents for a binary contraction. `precision` selects the Cube mode and the destination dtype defines FIX writeback. `mk,enk->mn` selects one expert per packed row. `emk,enk->emn` allows padding. Use `expert_token_distribution` for valid rows or `active_groups` for equal work. The maximum active expert load divided by its mean supplies the skew estimate. Each row pays its own packed tail and MX scale for every group of 32.
+- Vector stages count scalar operations, including comparisons and one operation per transcendental. The counts describe the declared algorithm. For example, top-k defaults to repeated selection. Set `topk_method` to `tournament` for a padded binary tree with winner-path updates. A weighted sum uses one multiply per element and one fewer addition per row. For `elementwise`, specify `ops_per_element` when more than one operation is required.
+- Internal values in `intermediates` stay on chip under the default `sram_verified=true` tiling assumption. Supply `sram_working_set_bytes` for a known tile, or set `sram_verified=false` to use peak live intermediate bytes. Explicit limits constrain the participating UB and L1 budget. Overflow charges one HBM store and one load per spilled value and records a diagnostic. Set `spill_on_sram_overflow=false` to reject overflow.
+- `modeling/formula_supply.py` resolves the die's nominal peaks and the bundled primitive table. A bare Python `Device` keeps its declared physical bus unless a table is supplied explicitly. `modeling/formula.py` takes the maximum physical service time over Cube, FIX, vector, directional HBM, optional MTE2/MTE3, L2 and link work. Shared Cube modes serialize. `l_star_us` equals `resource_limit_us`. Only `projected_us` includes calibrated service, P01 cold transfers, integer tile waves, skew, the launch floor and P13 barriers. It estimates execution under the declared workload and may overstate an on-chip transfer when only an aggregate FIX calibration is available.
+- `modeling/formula_scorecard.py` reports arithmetic intensity, the Cube-to-HBM ridge, per-pipe floors, achieved rates and the ratio of measured time to the physical bound. Vector operations count toward total work. MFU counts Cube FLOPs against the dominant precision peak and is zero for a pure vector kernel. MBU uses the read/write mix of compulsory bytes. Unmeasured metrics serialize as `null`. A headroom ratio describes an upper bound on potential speedup.
+
+The wire vocabulary in `schema/roofline.py` and the CLI share two tiers. A physical bound above 102% of measured time fails first. Below 15 µs of physical work, measurements up to 1.5 times the projection pass, up to 2 times warn and larger ratios fail. For larger kernels the following fractions apply.
+
+| Dominant resource | Metric | `deepseek_strict` | `standard` | Warning interval below target |
+| --- | --- | --- | --- | --- |
+| Cube | MFU | 0.90 | 0.85 | 0.05 |
+| HBM | MBU | 0.55 | 0.50 | 0.07 |
+| FIX, vector, link, explicit copy or L2 | Physical bound / measured time | 0.70 | 0.60 | None |
+
+Both `fail_below_bar` and `fail_physics_inversion` return exit code 3 with the scorecard intact. `pass`, `warn_headroom` and `unmeasured` return 0.
 
 ---
 
 ## 8. Machine-Checked Architecture Ownership Manifest (`AG015-A`)
 
-`AG015-A` in `scripts/ci/sim/check_arch_governance.py` assigns every governed simulator file (`.py`, `.c`, `.h`, or `.json` — 726 files total: 645 `.py`, 1 `.c`, 7 `.h`, and 73 `_data/*.json`) to exactly one subsystem. The 17 subsystem IDs and their `allowed_edges` must match the solid nodes and arrows in the canonical Mermaid diagram immediately below. Each arrow points from importer to dependency, and every runtime cross-subsystem import requires an allowed edge. Both language versions share the exact byte-for-byte manifest JSON and dependency graph.
+`AG015-A` in `scripts/ci/sim/check_arch_governance.py` assigns every governed simulator file (`.py`, `.c`, `.h`, or `.json`) to exactly one subsystem. The 17 subsystem IDs and their `allowed_edges` must match the solid nodes and arrows in the canonical Mermaid diagram immediately below. Each arrow points from importer to dependency, and every runtime cross-subsystem import requires an allowed edge. Both language versions share the exact byte-for-byte manifest JSON and dependency graph.
 
 The Sim pre-gate (`scripts/ci/check_sim_hub_dag.py --phase all --strict-leaf-purity`) enforces the full module import DAG, strict L3 leaf purity, `DAG-FE-WALL` (banning backend imports of `sim/frontend/`), and `SIM-PURITY-01` (banning `catalog/obligation_deriver.py` from importing `sim/frontend/`), requiring zero cyclic strongly connected components (SCCs) across the Hub and leaf groups.
 
@@ -272,7 +320,7 @@ The Sim pre-gate (`scripts/ci/check_sim_hub_dag.py --phase all --strict-leaf-pur
     {
       "id": "L2_RESOLVE",
       "layer": "L2",
-      "interface": "resolve/{scenario,step,memory,stack_rules,stack_solvers,runtime_bridge}.py lower SimulationSpec into static ResolvedScenario, Stage-1 ResidentMemoryReceipt, and dynamic ResolvedStep using declarative _data/stacks/*.json profiles.",
+      "interface": "resolve/{scenario,step,memory,stack_rules,stack_solvers,quantization,deployment,stack_hooks}.py lower SimulationSpec into static ResolvedScenario, Stage-1 ResidentMemoryReceipt, and dynamic ResolvedStep using declarative _data/stacks/*.json profiles.",
       "selectors": [
         "mindie_agent/sim/resolve/**",
         "mindie_agent/sim/_data/stacks/*.json"
@@ -545,7 +593,7 @@ The Sim pre-gate (`scripts/ci/check_sim_hub_dag.py --phase all --strict-leaf-pur
     {
       "id": "L5B_MODELING_SOLVE_EXPORT_CLI",
       "layer": "L5b",
-      "interface": "Counterfactual ModelingComparison, Agent API (agent/**), canonical 7-subcommand CLI (cli/**), sweeps, modeling bounds, and zero-math read-only export/**.",
+      "interface": "Counterfactual ModelingComparison, Agent API (agent/**), canonical 9-subcommand CLI (cli/**), sweeps, modeling bounds, and zero-math read-only export/**.",
       "selectors": [
         "mindie_agent/sim/modeling/**",
         "mindie_agent/sim/sweep/**",
@@ -629,17 +677,17 @@ flowchart TD
     L1_WORKLOAD["L1_WORKLOAD (L1)<br/>workload/**, _data/workloads/*.json<br/>Session workload profiles and bounded token-count ingress"]
     L1_HW_PRIM_ABI["L1_HW_PRIM_ABI (L1)<br/>backends/**, primitives/**, hardware_derivation.py, custom_hardware.py, _data/{abi,primitives,profiles}/*.json<br/>Ascend + Neutral Primitives ONLY (AG015-C), Single PrimitiveTable SSOT (AG019)"]
     L1_CATALOG["L1_CATALOG (L1)<br/>catalog/** (incl. obligation_deriver.py under SIM-PURITY-01), model_catalog.py, feature_mechanisms.py, _data/{model_configs,checkpoints}/*.json"]
-    L2_RESOLVE["L2_RESOLVE (L2)<br/>resolve/** (scenario, step, memory, stack_rules*, stack_solvers, runtime_bridge), _data/stacks/*.json<br/>Static ResolvedScenario, Stage-1 ResidentMemoryReceipt, dynamic ResolvedStep"]
+    L2_RESOLVE["L2_RESOLVE (L2)<br/>resolve/** (scenario, step, memory, stack_rules*, stack_solvers, quantization, deployment, stack_hooks), _data/stacks/*.json<br/>Static ResolvedScenario, Stage-1 ResidentMemoryReceipt, dynamic ResolvedStep"]
     L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)<br/>hub/abi/** (9 table-driven modules, zero sibling private imports), hub/{abi_resolver,feature_resolver,hardware_env,quant_resolver}.py"]
     L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)<br/>prediction/{runtime,engine_periodic}/**, engine.py, graph.py, network/{exposed_*,metrics,resource_attribution,step_metrics,unmodeled_gate}.py<br/>Discrete-event Engine (Python + C11 ABI v2), directional L2 residency"]
     L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)<br/>prediction/{program,scheduling,values,ssa}/**, ssa_builder.py, binding_provenance.py, structure_types.py, structure_groups.py, fusion_regions.py"]
     L2_COLLECTIVES["L2_COLLECTIVES (L2)<br/>prediction/collectives/** (incl. directed_obligations.py, port_geometry.py, reshard_projection.py, moe_transport.py), sharding/{local_tp,ports_geometry,ports_projection,routing,sequence_parallel}.py, communication.py, topology.py"]
     L2_CAPACITY_OFFLOAD["L2_CAPACITY_OFFLOAD (L2)<br/>prediction/{capacity,cache_path,cache_execution,offload}/**, cache_representation.py, memory_traffic.py, prefix_reads.py, memory_accounting.py"]
-    L3_OPERATORS_SHARDING["L3_OPERATORS_SHARDING (L3)<br/>prediction/operators/** (22 families, 65 modules), prediction/execution/** (incl. leaf_replay.py, matrix_replay.py), scheduler/**, fusion/**, disaggregated/**, pd_connector/**, semantic_regions.py"]
+    L3_OPERATORS_SHARDING["L3_OPERATORS_SHARDING (L3)<br/>prediction/operators/** (22 families, 66 modules), prediction/execution/** (incl. leaf_replay.py, matrix_replay.py), scheduler/**, fusion/**, disaggregated/**, pd_connector/**, semantic_regions.py"]
     L4_HUB_SPINE["L4_HUB_SPINE (L4)<br/>hub/lowering/** (15 pure-SSA modules incl. contraction_operands.py & ssa_ops.py), hub/{evaluator,graph_rewrite,leaf_registry,roofline,spine}.py"]
-    L5A_FRONTEND["L5A_FRONTEND (L5a — DAG-FE-WALL)<br/>frontend/** (15 mechanism micro-capsule & driver modules; zero incoming edges from L0..L4)<br/>Pure-SSA LogicalModelGraph + 4 orthogonal tensor geometries"]
+    L5A_FRONTEND["L5A_FRONTEND (L5a — DAG-FE-WALL)<br/>frontend/** (21 mechanism micro-capsule & driver modules; zero incoming edges from L0..L4)<br/>Pure-SSA LogicalModelGraph + 4 orthogonal tensor geometries"]
     L5B_EXPLAIN["L5B_EXPLAIN (L5b — Detached Explain Side-Table)<br/>explain/** (CausalExplainMap, --against-trace diff_trace.py, render.py)<br/>Imports L0_SCHEMA only; zero IR hash perturbation"]
-    L5B_MODELING_SOLVE_EXPORT_CLI["L5B_MODELING_SOLVE_EXPORT_CLI (L5b)<br/>agent/**, cli/** (7 canonical commands), modeling/** (ModelingComparison & dual bounds), export/** (read-only AG018), sweep/**, solve.py, reporting.py, runtime_advisor.py, sku_comparison.py, onboarding/**"]
+    L5B_MODELING_SOLVE_EXPORT_CLI["L5B_MODELING_SOLVE_EXPORT_CLI (L5b)<br/>agent/**, cli/** (9 canonical commands), modeling/** (ModelingComparison & dual bounds), export/** (read-only AG018), sweep/**, solve.py, reporting.py, runtime_advisor.py, sku_comparison.py, onboarding/**"]
     L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)<br/>observations/**, structure/**, calibration/**, reconciliation/**, prediction/structure_{graph,inputs,physical,scan,subgraph_abi,subgraphs}.py, cohort_accuracy.py, study.py"]
 
     subgraph RETIRED["Retired Pre-Rewrite Shells (Excluded from AG015-A Runtime Graph)"]
@@ -760,5 +808,5 @@ flowchart TD
 ## Further Reading
 
 - [MindIE-Agent System Architecture](../architecture.en.md): Single-package acyclic layering, daemonless cluster coordination, and lazy cross-engine adapters.
-- [AI-Agent Integration Architecture (AI-Agent-as-a-User)](./agent-integration.en.md): 8-host SSOT integration and compact `agent_brief.json` consumption workflows.
+- [AI-Agent Integration Architecture (AI-Agent-as-a-User)](./agent-integration.en.md): 9-host SSOT integration and compact `agent_brief.json` consumption workflows.
 - [CLI, MCP Gateway & Knowledge Reference](../cli-and-mcp.en.md) · [Multi-Platform & Live Cluster Verification](../verification.en.md) · [Documentation Anti-Drift Governance](../doc-governance.en.md)

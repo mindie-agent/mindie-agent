@@ -22,6 +22,7 @@ from time import perf_counter
 from typing import Literal
 
 import pytest
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 
 PERF_ROOT = Path(__file__).resolve().parent
 ROOT = PERF_ROOT.parents[1]
@@ -97,10 +98,9 @@ class Workload:
 
     def compose(self, **overrides):
         from mindie_agent.sim.resolve import resolve_scenario
-        from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
 
         scenario = resolve_scenario(self.to_spec(**overrides))
-        case, _, _, _ = bridge_scenario_to_contracts(scenario)
+        case = resolve_deployment(scenario).as_case()
         return case
 
     def evaluate_step(
@@ -115,7 +115,7 @@ class Workload:
         from mindie_agent.sim.export.bundle import project_sealed_winner
         from mindie_agent.sim.frontend import admit_and_compile_step
         from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-        from mindie_agent.sim.schema.step import StepRequest
+        from mindie_agent.sim.resolve.step import resolve_step_request
         from mindie_agent.sim.spec import DecodeRequest, PrefillRequest
 
         ctx = self.seq_len if context is None else context
@@ -128,9 +128,9 @@ class Workload:
         )
         step = resolve_step(scenario, req_spec)
         compiled = admit_and_compile_step(step, evaluate=True)
-        case = compiled.build_result.bridge.case
+        case = compiled.build_result.deployment.as_case()
         receipt = compiled.evaluated_origin.value
-        step_req = StepRequest(phase, tokens=tokens, context=ctx, sequences=bs, scope="model")
+        step_req = resolve_step_request(step)
         bundle = project_sealed_winner(
             receipt,
             compiled.physical_plan,
@@ -250,13 +250,6 @@ class PerformanceCase:
 
 
 _CASE = pytest.StashKey[PerformanceCase]()
-
-
-def pytest_addoption(parser):
-    group = parser.getgroup("perf-regression")
-    group.addoption("--perf-events", type=Path, help="Write structured per-test performance events.")
-    group.addoption("--strict-cli-budget", action="store_true", default=True,
-                    help="Enforce the 150 ms CLI gates (always enabled).")
 
 
 def _level(item) -> str:

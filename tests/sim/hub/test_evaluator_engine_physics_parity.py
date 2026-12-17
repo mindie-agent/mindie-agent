@@ -11,15 +11,19 @@
 """Exercise Track A against the physical Engine frontier and its settled ledgers."""
 
 from dataclasses import replace
+from enum import StrEnum
+from typing import Literal, cast
 
 import pytest
-from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.evaluator import (
     _cohort_engine,
     _cold_read_floor,
+    _SubmittedIteration,
     _typed_engine,
     build_typed_replay,
+    evaluate_physical_plan,
     submit_iteration_plan,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -49,7 +53,8 @@ from mindie_agent.sim.ir.leaf_program import (
     WavePhaseSpec,
 )
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
-from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.op_enums import AccessDirection
+from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.program.pipeline import (
@@ -60,7 +65,8 @@ from mindie_agent.sim.prediction.program.pipeline import (
 from mindie_agent.sim.prediction.program.stages import Stage
 from mindie_agent.sim.prediction.runtime.accel_build import discover_compiler
 from mindie_agent.sim.prediction.runtime.engine import Engine
-from mindie_agent.sim.prediction.runtime.engine_types import Resource
+from mindie_agent.sim.prediction.runtime.engine_types import Event, Resource
+from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
 from mindie_agent.sim.prediction.runtime.leaf_lowering import (
     LoweredLeafProgram,
     lower_leaf_program,
@@ -68,15 +74,23 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
 )
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_wire import strict_wire_integer, wire_mapping
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import (
     CANONICAL_STAGE_IDS,
     CanonicalStepStage,
     EngineStepReceipt,
+    StageId,
     StageReceipt,
     StepRequest,
 )
+from mindie_agent.sim.spec import DecodeRequest, PrefillRequest
+from tests.sim._support.clean_step import build_clean_spec
+from tests.sim._support.kernel_invocation import seal_kernel_probe
 from tests.sim.hub._fixtures import compile_hub_step as compile_origin_step
 from tests.sim.hub._fixtures import compose_hub_case, evaluate_hub_step
 from tests.sim.hub._fixtures import compose_hub_case as compose_case
@@ -84,15 +98,29 @@ from tests.sim.hub._fixtures import compose_hub_case as compose_case
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
-def _op(name, stream=0, die=0, **fields):
+class _ResourceTag(StrEnum):
+    STAGE_LIMIT = "@stage_limit:"
+
+
+def _settled(event: Event) -> float:
+    assert event.time is not None
+    return event.time
+
+
+def _op(
+    name: str, stream: int = 0, die: int = 0, *, data_deps: tuple[str, ...] = (),
+    input_ports: tuple[TensorPortContract, ...] = (), output_ports: tuple[TensorPortContract, ...] = (),
+) -> PhysicalKernelOp:
     abi = ResolvedAbiCapability("gemm", "aclnnMm", True, EMPTY_SLOT, "aclnn", "caller", EMPTY_SLOT)
-    return replace(PhysicalKernelOp(
+    return PhysicalKernelOp(
         (die, 0, die, name), (name,), "matrix", abi, (), (), MatrixKernelSpec(),
-        0, EMPTY_SLOT, stream, "eager", (), (),
-    ), **fields)
+        0, EMPTY_SLOT, stream, "eager", data_deps, (), input_ports=input_ports, output_ports=output_ports,
+    )
 
 
-def _plan(hw, ops, *, machine=None):
+def _plan(
+    hw: ResolvedHardwareEnv, ops: tuple[PhysicalKernelOp, ...], *, machine: Hardware | None = None,
+) -> PhysicalKernelPlan:
     dies = sorted({op.occurrence_key[2] for op in ops})
     plan = PhysicalKernelPlan("logical", hw, "test", "rewrite", tuple(
         (die, tuple(op for op in ops if op.occurrence_key[2] == die)) for die in dies
@@ -100,7 +128,10 @@ def _plan(hw, ops, *, machine=None):
     return seal_kernel_probe(plan, machine=machine)
 
 
-def _source(op, stages, *, wave=EMPTY_SLOT, accelerate=False):
+def _source(
+    op: PhysicalKernelOp, stages: tuple[LeafStageSpec, ...], *, wave: Slot[TileWaveSpec] = EMPTY_SLOT,
+    accelerate: bool = False,
+) -> LeafExecutionProgram:
     lineage = CaptureAndCalibrationLineage(
         op.occurrence_key, op.source_logical_ids, op.family, "gemm", "aclnnMm", "AIV",
         CaptureEligibility(True, op.capture_mode, "device_kernel"), TheoreticalLowerBound(0, 0, 0),
@@ -112,28 +143,28 @@ def _source(op, stages, *, wave=EMPTY_SLOT, accelerate=False):
     )
 
 
-def _case():
+def _case() -> Case:
     return parse_case(compose_case(
         "qwen3-32b", "A5", tp=2, num_devices=2, layers=1,
         admission_mode=_PROBE,
     ))
 
 
-def _hardware():
+def _hardware() -> ResolvedHardwareEnv:
     hw = resolve_hardware_env("Ascend910_9382")
     return replace(hw, rate_overlay=EMPTY_SLOT,
                    primitive_binding=replace(hw.primitive_binding, dispatch_envelope=EMPTY_SLOT))
 
 
-def _port(name, size, *, producer=""):
+def _port(name: str, size: int, *, producer: str = "") -> TensorPortContract:
     return TensorPortContract(
         name, "ND", DTypeCode.UINT8, (size,), (size,), size, size,
         producer_op_id=producer, producer_port_name="output" if producer else "",
     )
 
 
-def _access(direction, size, *, die=0):
-    pipe = "mte2_aiv" if direction == "read" else "mte3"
+def _access(direction: Literal["read", "write"], size: int, *, die: int = 0) -> LeafStageSpec:
+    pipe: Literal["mte2_aiv", "mte3"] = "mte2_aiv" if direction == AccessDirection.READ.value else "mte3"
     return LeafStageSpec("transfer", hbm_accesses=(
         DirectionalHbmAccess(die, direction, size, size, 0, size, 32, size, pipe),
     ), placement=(PipePlacement(pipe, (0,)),), stage_role=StageRole.TRANSFER)
@@ -159,7 +190,7 @@ def test_finite_pipeline_catalog_matches_direct_service() -> None:
     assert not direct_engine.occurrence_metrics
 
 
-def test_dirty_eviction_settles_writeback_and_consumer_waits(monkeypatch):
+def test_dirty_eviction_settles_writeback_and_consumer_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     size = 512
@@ -172,7 +203,7 @@ def test_dirty_eviction_settles_writeback_and_consumer_waits(monkeypatch):
     reader = _op("reader", 2, data_deps=("producer",), input_ports=(_port("input", size, producer="producer"),))
     ops = producer, pressure, timer, reader
 
-    def lower(op, hardware):
+    def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         name = op.occurrence_key[-1]
         stage = (LeafStageSpec("delay", latency_ms=0.002) if name == "timer"
                  else _access("write" if name == "producer" else "read", size))
@@ -185,8 +216,8 @@ def test_dirty_eviction_settles_writeback_and_consumer_waits(monkeypatch):
     assert engine.admission_memory_view.value.memory_access_for(0).value.l2_sector_bytes == arch.l2_sector_bytes
     assert engine.delivered["hbm_write@d0"] == size
     assert engine.delivered["hbm_read@d0"] == 2 * size
-    assert submitted.events[(0, "reader")][0].time < submitted.completion[(0, "pressure")].time
-    assert submitted.completion[(0, "reader")].time > submitted.completion[(0, "pressure")].time
+    assert _settled(submitted.events[(0, "reader")][0]) < _settled(submitted.completion[(0, "pressure")])
+    assert _settled(submitted.completion[(0, "reader")]) > _settled(submitted.completion[(0, "pressure")])
 
     produced, evicted, _, consumed = build_typed_replay(plan, ops, lower).kernels
     assert (produced.hbm_write_bytes, produced.l2_hit_bytes, produced.l2_miss_bytes.value) == (0, size, 0)
@@ -195,19 +226,19 @@ def test_dirty_eviction_settles_writeback_and_consumer_waits(monkeypatch):
     assert all(row.duration_us >= row.l_star_us for row in (produced, evicted, consumed))
 
 
-def test_shared_live_view_charges_rtt_only_on_cold_read(monkeypatch):
+def test_shared_live_view_charges_rtt_only_on_cold_read(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     size = 1024
     port = _port("input", size, producer="external")
     ops = tuple(_op(name, input_ports=(port,)) for name in ("cold", "warm"))
 
-    def lower(op, hardware):
+    def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         leaf = lower_leaf_program(_source(op, (_access("read", size),)), hardware)
         return replace(leaf, buses=tuple(replace(bus, cold_read_rtt_ms=0.004) for bus in leaf.buses))
 
     engine, _, _ = _cohort_engine(hw, {(0, "cold"): lower(ops[0], hw)}, {(0, "cold"): 0}, {})
-    view = EMPTY_SLOT
+    view: Slot[AdmissionMemoryView] = EMPTY_SLOT
     for op in ops:
         iteration = submit_iteration_plan(
             _plan(hw, (op,)), (op,), lower, engine=Slot.of(engine), die_map=Slot.of({0: 0}),
@@ -217,16 +248,16 @@ def test_shared_live_view_charges_rtt_only_on_cold_read(monkeypatch):
         ready, done, source = iteration.events[0, op.occurrence_key[-1]]
         if op is ops[0]:
             view = engine.admission_memory_view
-            assert done.time - ready.time > 0.004
+            assert _settled(done) - _settled(ready) > 0.004
             assert transferred.settle(source)[1].read_bytes == size
         else:
             assert engine.admission_memory_view.value is view.value
-            assert done.time - ready.time < 0.004
+            assert _settled(done) - _settled(ready) < 0.004
             assert transferred.settle(source)[1].l2_hit_bytes == size
     assert engine.delivered["hbm_read@d0"] == size
 
 
-def test_disjoint_replica_replay_projects_settled_traffic(monkeypatch):
+def test_disjoint_replica_replay_projects_settled_traffic(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     machine = _case().machine
@@ -235,7 +266,7 @@ def test_disjoint_replica_replay_projects_settled_traffic(monkeypatch):
     ops = tuple(_op(name, die=die, input_ports=(port,))
                 for die in range(2) for name in ("cold", "warm"))
 
-    def lower(op, hardware):
+    def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         stage = _access("read", size, die=op.occurrence_key[2])
         return lower_leaf_program(_source(op, (stage,)), hardware)
 
@@ -255,15 +286,15 @@ def test_disjoint_replica_replay_projects_settled_traffic(monkeypatch):
     ]
 
 
-def test_live_transfer_keeps_hbm_cap_and_copy_placement(monkeypatch):
+def test_live_transfer_keeps_hbm_cap_and_copy_placement(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     size = 4096
     rate = 1e6
-    pipe = "mte2_aiv"
+    pipe: Literal["mte2_aiv"] = "mte2_aiv"
     op = _op("read", input_ports=(_port("weight", size),))
 
-    def lower(kernel, hardware):
+    def lower(kernel: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         flops = int(hardware.native_cube_peak_tflops("bf16") * 1e6)
         stage = replace(_access("read", size), work=ResourceWorkTerms(aic_flops=(("bf16", flops),)),
                         caps=(PipeCapTerm("hbm_r", rate),),
@@ -274,7 +305,7 @@ def test_live_transfer_keeps_hbm_cap_and_copy_placement(monkeypatch):
     submitted = submit_iteration_plan(plan, (op,), lower)
     submitted.engine.advance()
     ready, done, source = submitted.events[(0, "read")]
-    assert done.time - ready.time == pytest.approx(size / rate)
+    assert _settled(done) - _settled(ready) == pytest.approx(size / rate)
     assert submitted.engine.serviced[f"die:0:{pipe}"] == pytest.approx(size)
     assert submitted.traffic[(0, "read")].settle(source)[1].read_bytes == size
     kernel, = build_typed_replay(plan, (op,), lower).kernels
@@ -283,7 +314,7 @@ def test_live_transfer_keeps_hbm_cap_and_copy_placement(monkeypatch):
 
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("pipe", ["hbm_r", "mte2_aiv"])
-def test_stage_cap_is_shared_only_by_delivered_sibling_work(pipe: str, warm: bool) -> None:
+def test_stage_cap_is_shared_only_by_delivered_sibling_work(pipe: Literal["hbm_r", "mte2_aiv"], warm: bool) -> None:
     hw = _hardware()
     rate = 1e6
     small, large = 4096, 12288
@@ -312,12 +343,12 @@ def test_stage_cap_is_shared_only_by_delivered_sibling_work(pipe: str, warm: boo
     mte = engine.resources["die:0:mte2_aiv"]
     hit_ms = small / min(mte.rate / mte.units, engine.resources["die:0:l2"].rate)
     slack = hit_ms if pipe == "hbm_r" and warm else 0.0
-    assert floor_ms - 1e-12 <= done.time - ready.time <= floor_ms + slack + 1e-12
+    assert floor_ms - 1e-12 <= _settled(done) - _settled(ready) <= floor_ms + slack + 1e-12
     assert engine.delivered["hbm_read@d0"] == small + large
     assert engine.serviced["die:0:mte2_aiv"] == pytest.approx(large + small * (1 + int(warm)))
     summary = engine.summary()
     for key in ("resource_busy_ms", "serviced"):
-        assert all("@stage_limit:" not in name for name in summary[key])
+        assert all(_ResourceTag.STAGE_LIMIT not in name for name in wire_mapping(summary[key], key))
 
 
 def test_overlapping_stages_lease_distinct_limits_until_join() -> None:
@@ -345,10 +376,22 @@ def test_overlapping_stages_lease_distinct_limits_until_join() -> None:
     engine.advance()
 
 
+def _qwen_body(request: PrefillRequest | DecodeRequest) -> EvaluatedOriginReceipt:
+    # The A3 timing cells were collected with the old A3 alias (910_9392).
+    # Keep that SKU and the StepRequest body boundary explicit.
+    spec = build_clean_spec(
+        "qwen3-8b", "Ascend910_9392", admission_mode=_PROBE, tp=2, layers=1,
+        graph_capture="full_decode_only",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, request)
+    plan = compile_logical_step(step, scope="body").physical_plan
+    return evaluate_physical_plan(plan, scope="body")
+
+
 def test_capped_matrix_store_reaches_same_die_consumer() -> None:
-    case = compose_hub_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
-    result = evaluate_hub_step(case, StepRequest("prefill", tokens=512, context=0, sequences=1, admission_mode=_PROBE))
-    rows = {row.occurrence_key[-1]: row for row in result.evaluated_origin.kernels if row.occurrence_key[2] == 0}
+    origin = _qwen_body(PrefillRequest(bs=1, prompt_len=512))
+    rows = {row.occurrence_key[-1]: row for row in origin.kernels if row.occurrence_key[2] == 0}
     producer = rows["s0.l0.gate_up"]
     consumer = rows["s0.l0.swiglu"]
     assert producer.hbm_write_bytes == consumer.hbm_read_bytes == 0
@@ -389,8 +432,7 @@ def _assert_exposure_and_native_rollup(origin: EvaluatedOriginReceipt) -> None:
 
 
 def test_streamed_swiglu_pays_one_cold_read_rtt() -> None:
-    case = compose_hub_case("qwen3-8b", "A3", options={"admission_mode": _PROBE, "tp": 2, "layers": 1})
-    origin = evaluate_hub_step(case, StepRequest("prefill", tokens=8192, context=0, sequences=1, admission_mode=_PROBE)).evaluated_origin
+    origin = _qwen_body(PrefillRequest(bs=1, prompt_len=8192))
     swiglu = next(row for row in origin.kernels if row.occurrence_key[2:] == (0, "s0.l0.swiglu"))
     assert swiglu.hbm_read_bytes > 0
     assert 210 <= swiglu.duration_us <= 220
@@ -429,10 +471,10 @@ def test_a5_decode_live_store_preserves_read_floor_and_fixpipe_bytes() -> None:
         primitive_table=table, runner_step=True,
     )
     submitted.engine.advance()
-    key = (0, "s0.l0.output")
+    key = (0, "s0.l0.o_proj")
     ready, done, source = submitted.events[key]
     assert ready.time is not None and done.time is not None
-    duration_ms = done.time - ready.time
+    duration_ms = _settled(done) - _settled(ready)
     assert duration_ms * 1000 >= 2.016
     assert duration_ms >= _cold_read_floor(hw, table) - 1e-12
     traffic = submitted.traffic[key]
@@ -446,7 +488,7 @@ def test_a5_decode_live_store_preserves_read_floor_and_fixpipe_bytes() -> None:
     assert service.read_bytes == activation + weight
     assert service.l2_hit_bytes == (hw.microarch.value.aic_count - 1) * activation
     assert source.total_work.mte2_aic_bytes == service.read_bytes + service.l2_hit_bytes
-    # Under moe_flashcomm1_only, s0.l0.output feeds HcclAllreduce (unmanaged reader); s0.l0.expert_up live-stores to L2.
+    # Under moe_flashcomm1_only, s0.l0.o_proj feeds HcclAllreduce (unmanaged reader); s0.l0.expert_up live-stores to L2.
     live_key = (0, "s0.l0.expert_up")
     live_ready, live_done, live_source = submitted.events[live_key]
     assert live_ready.time is not None and live_done.time is not None
@@ -516,11 +558,7 @@ def test_sub_burst_read_retains_rounded_hbm_service() -> None:
 
 
 def test_aclgraph_replay_keeps_scoped_stars_pacing_out_of_host_submit() -> None:
-    case = compose_hub_case("qwen3-8b", "A3", options={
-        "admission_mode": _PROBE,
-        "tp": 2, "layers": 1, "graph_capture_mode": "decode_only_graph_capture",
-    })
-    origin = evaluate_hub_step(case, StepRequest("decode", tokens=1, context=512, sequences=1, admission_mode=_PROBE)).evaluated_origin
+    origin = _qwen_body(DecodeRequest(bs=1, ctx=512))
     norm = next(row for row in origin.kernels if row.occurrence_key[2:] == (0, "s0.l0.norm1"))
     assert norm.capture_lineage.value.capture.effective_capture_mode == "aclgraph_full"
     assert norm.host_submit_ns == 1153
@@ -549,7 +587,7 @@ def test_overlapping_kernel_intervals_share_exposure() -> None:
     assert replay.step_span_ns == 3000
 
 
-def test_store_with_unmanaged_reader_retains_hbm_write(monkeypatch):
+def test_store_with_unmanaged_reader_retains_hbm_write(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     size = 4096
@@ -558,7 +596,7 @@ def test_store_with_unmanaged_reader_retains_hbm_write(monkeypatch):
     reader = _op("reader", 1, data_deps=("producer",), input_ports=(port,))
     unmatched = _op("unmatched", 2, data_deps=("producer",), input_ports=(port,))
 
-    def lower(op, hardware):
+    def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         name = op.occurrence_key[-1]
         stage = _access("write" if name == "producer" else "read", size * 2 if name == "unmatched" else size)
         return lower_leaf_program(_source(op, (stage,)), hardware)
@@ -568,7 +606,7 @@ def test_store_with_unmanaged_reader_retains_hbm_write(monkeypatch):
     assert produced.hbm_write_bytes == size
 
 
-def test_modes_scale_caps_and_contend_on_the_same_units(monkeypatch):
+def test_modes_scale_caps_and_contend_on_the_same_units(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     arch = replace(hw.microarch.value, service_mode_rate_entries=(
@@ -581,8 +619,8 @@ def test_modes_scale_caps_and_contend_on_the_same_units(monkeypatch):
     nominal = arch.chip_pipe_rate("mte1")
     amount = 8192
 
-    def lower(op, hardware):
-        mode = "mte1_l0a" if op.stream_id == 0 else "mte1_l0b"
+    def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
+        mode: Literal["mte1_l0a", "mte1_l0b"] = "mte1_l0a" if op.stream_id == 0 else "mte1_l0b"
         work = ResourceWorkTerms(extended=(PipeWorkTerm(mode, amount, "bytes"),))
         stage = LeafStageSpec("copy", work, placement=(PipePlacement(mode, (0,)),),
                               caps=(PipeCapTerm(mode, 8e6),))
@@ -599,7 +637,9 @@ def test_modes_scale_caps_and_contend_on_the_same_units(monkeypatch):
 
 
 @pytest.mark.parametrize("lanes, first_issues", [(1, (0.005, 0.007)), (2, (0.005, 0.005))])
-def test_stars_shares_package_lanes_and_credits(monkeypatch, lanes, first_issues):
+def test_stars_shares_package_lanes_and_credits(
+    monkeypatch: pytest.MonkeyPatch, lanes: int, first_issues: tuple[float, float],
+) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = _hardware()
     case = _case()
@@ -611,13 +651,13 @@ def test_stars_shares_package_lanes_and_credits(monkeypatch, lanes, first_issues
                    runtime=replace(case.runtime, submission={"device_only": True}))
     ops = tuple(_op(f"{die}-{stream}", stream, die) for stream in range(2) for die in range(2))
 
-    def lower(op, hardware):
+    def lower(op: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         return lower_leaf_program(_source(op, (LeafStageSpec("kernel", latency_ms=0.01),)), hardware)
 
     submitted = submit_iteration_plan(_plan(hw, ops, machine=case.machine), ops, lower)
     engine = submitted.engine
     engine.advance()
-    issues = [submitted.dispatch[(op.occurrence_key[0], op.occurrence_key[-1])][-1].time for op in ops]
+    issues = [_settled(submitted.dispatch[(op.occurrence_key[0], op.occurrence_key[-1])][-1]) for op in ops]
     assert tuple(issues[:2]) == pytest.approx(first_issues)
     assert min(issues[2:]) >= min(first_issues) + 0.01
     assert engine.peak_allocated["stars:n0:pkg0:credits"] == 2
@@ -625,7 +665,7 @@ def test_stars_shares_package_lanes_and_credits(monkeypatch, lanes, first_issues
     assert "die:0:stars_sq" not in engine.resources
 
 
-def test_stars_placeholder_uses_net_calibrated_dispatch(monkeypatch):
+def test_stars_placeholder_uses_net_calibrated_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     hw = resolve_hardware_env("Ascend910_9382")
     dispatch = replace(hw.dispatch_envelope.value, issue_interval_ms=0.006, min_kernel_floor_ms=0.004,
@@ -635,13 +675,13 @@ def test_stars_placeholder_uses_net_calibrated_dispatch(monkeypatch):
     case = replace(case, runtime=replace(case.runtime, submission={"device_only": True}))
     op = _op("kernel")
 
-    def lower(kernel, hardware):
+    def lower(kernel: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
         return lower_leaf_program(_source(kernel, (LeafStageSpec("kernel", latency_ms=0.02),)), hardware)
 
     submitted = submit_iteration_plan(_plan(hw, (op,), machine=case.machine), (op,), lower)
     submitted.engine.advance()
     _, _, credit, issued = submitted.dispatch[(0, "kernel")]
-    assert issued.time - credit.time == pytest.approx(0.004)
+    assert _settled(issued) - _settled(credit) == pytest.approx(0.004)
     assert submitted.engine.pools["stars:die0:credits"] == 3
 
 
@@ -680,26 +720,34 @@ def test_settled_grouped_gemm_preserves_hbm_bound_at_observed_clock() -> None:
     assert ports["weight"].logical_shape == (9, 1536, 2048)
     arch = hw.microarch.value
     assert arch.aic_count == 32
-    groups, active, n, k, tile_n, panels = 16, 9, 1536, 2048, 256, 16
+    groups, active, n, k, tile_n = 16, 9, 1536, 2048, 256
+    # Two expert banks share the same K coordinates. Each bank is
+    # partitioned into 256-wide L1 panels with its own accumulator.
+    panels = k // 256
     assert expert_up.hbm_read_bytes == (active * n + op.spec.m) * k * 2
     group_us = groups * 8 * 1e6 / hw.pipe_rate_contract("mte2_aic").value.replay_rate
     offsets_us = (2 * groups + 3 * active + 2 * 3) * 1e6 / arch.clock_hz
     # Each N-strip reloads its routed activations from L2 while weights miss to HBM.
-    # At the 304.3 MHz observed AICore clock, the chip-wide AIC MTE2 ceiling
-    # (warm_aic_mte2_bw) bounds panel loads rather than the per-core cold-HBM latency.
+    # Global bandwidth and the busiest DMA owner bound the same service.
+    # Idle AICs cannot donate their local port to the owner with two strips.
     total_mte2_bytes = (active * n + (n // tile_n) * op.spec.m) * k * 2
-    warm_mte2_rate = min(arch.chip_pipe_rate("mte2_aic"), hw.warm_aic_mte2_bw(arch.aic_count).value)
-    cold_mte2_rate = hw.cold_aic_hbm_bw(arch.aic_count).value
-    cold_frac = expert_up.hbm_read_bytes / total_mte2_bytes
-    owner_rate = (1.0 / (cold_frac / cold_mte2_rate + (1.0 - cold_frac) / warm_mte2_rate)) / arch.aic_count
-    owner_loads_us = (2 * tile_n + 3) * k * 2 * 1e6 / owner_rate
-    chip_loads_us = total_mte2_bytes * 1e6 / warm_mte2_rate
-    assert chip_loads_us > owner_loads_us
-    loads_us = max(owner_loads_us, chip_loads_us)
-    # Ping-pong hides all but the last LoadData and Cube phases. Each
-    # activation strip occupies a full 16-row fractal in L0.
-    total_l0 = active * (n + (n // tile_n) * 16) * k * 2
-    feed_us = total_l0 * 1e6 / (panels * hw.pipe_rate_contract("mte1").value.replay_rate)
+    warm_rate = min(arch.chip_pipe_rate("mte2_aic"), hw.warm_aic_mte2_bw(arch.aic_count).value)
+    cold_rate = hw.cold_aic_hbm_bw(arch.aic_count).value
+    cold_bytes = expert_up.hbm_read_bytes
+    chip_loads_us = max(
+        total_mte2_bytes / warm_rate,
+        cold_bytes / cold_rate + (total_mte2_bytes - cold_bytes) / warm_rate,
+    ) * 1e6
+    warm_owner = warm_rate / arch.aic_count
+    cold_owner = min(warm_owner, hw.cold_aic_hbm_bw(1).value)
+    cold_frac = cold_bytes / total_mte2_bytes
+    owner_bytes = (2 * tile_n + 3) * k * 2
+    loads_us = owner_bytes * (cold_frac / cold_owner + (1 - cold_frac) / warm_owner) * 1e6
+    assert loads_us > chip_loads_us
+    # The final panel drains two independently padded 16-row fractals.
+    # The shared LoadData port is tighter than either directional port.
+    owner_l0_bytes = 2 * (tile_n + 16) * k * 2
+    feed_us = owner_l0_bytes * arch.aic_count * 1e6 / (panels * hw.pipe_rate_contract("mte1").value.replay_rate)
     cube_rate = dict(hw.rate_overlay.value.compute_peaks)["bf16"]
     cube_us = 2 * 2 * 16 * tile_n * k * arch.aic_count * 1e6 / (panels * cube_rate)
     assert loads_us / panels > feed_us + cube_us
@@ -710,7 +758,7 @@ def test_settled_grouped_gemm_preserves_hbm_bound_at_observed_clock() -> None:
 
 
 @pytest.mark.skipif(not discover_compiler()[0].present, reason="C11 Engine parity requires a native compiler")
-def test_periodic_wave_uses_c11_and_matches_python_counters(monkeypatch):
+def test_periodic_wave_uses_c11_and_matches_python_counters(monkeypatch: pytest.MonkeyPatch) -> None:
     hw = _hardware()
     op = _op("wave")
     plan = _plan(hw, (op,))
@@ -721,10 +769,12 @@ def test_periodic_wave_uses_c11_and_matches_python_counters(monkeypatch):
     phase = WavePhaseSpec("regular", stages, (SyncEdge("load", "math"),), repeat_count=5)
     wave = TileWaveSpec(0, (0,), (phase,), wave_repeats=3)
 
-    def replay(backend, *, allocation=False, floor_ms=0.0, trace=False):
+    def replay(
+        backend: str, *, allocation: bool = False, floor_ms: float = 0.0, trace: bool = False,
+    ) -> tuple[_SubmittedIteration, EvaluatedKernelReceipt]:
         monkeypatch.setenv("MINDIE_SIM_ACCEL", backend)
 
-        def lower(kernel, hardware):
+        def lower(kernel: PhysicalKernelOp, hardware: ResolvedHardwareEnv) -> LoweredLeafProgram:
             recipe = wave
             if allocation:
                 buffered = replace(stages[0], allocations=(BufferAllocation("tile", "l1", 64),))
@@ -754,8 +804,8 @@ def test_periodic_wave_uses_c11_and_matches_python_counters(monkeypatch):
     assert native.engine.busy_ms == python.engine.busy_ms
     assert native.engine.serviced == python.engine.serviced
     assert native.engine.delivered == python.engine.delivered == {"loaded": 15 * 8192}
-    assert native.engine.accel_status()["native_steps"] > 0
-    assert native.engine.accel_status()["native_wave_steps"] > 0
+    assert strict_wire_integer(native.engine.accel_status()["native_steps"], "native_steps") > 0
+    assert strict_wire_integer(native.engine.accel_status()["native_wave_steps"], "native_wave_steps") > 0
     with_floor, floor_receipt = replay("c", floor_ms=0.001)
     python_floor, python_floor_receipt = replay("python", floor_ms=0.001)
     assert with_floor.native[(0, "wave")].wave_used
@@ -769,14 +819,14 @@ def test_periodic_wave_uses_c11_and_matches_python_counters(monkeypatch):
     assert not buffered.native[(0, "wave")].wave_used
     assert buffered.native[(0, "wave")].wave_reason == "wave_plan_ineligible"
     assert buffered.engine.peak_allocated["die:0:l1"] == 64
-    assert buffered_receipt.native_accel_used == (buffered.engine.accel_status()["native_steps"] > 0)
+    assert buffered_receipt.native_accel_used == (strict_wire_integer(buffered.engine.accel_status()["native_steps"], "native_steps") > 0)
 
 
-def test_stage_role_and_canonical_step_stage_enum_contracts(monkeypatch):
+def test_stage_role_and_canonical_step_stage_enum_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
     normalized = LeafStageSpec("opaque_stage", stage_role="launch")
     assert normalized.stage_role is StageRole.LAUNCH
-    assert normalized.stage_role == "launch"
+    assert str(normalized.stage_role) == StageRole.LAUNCH.value
     with pytest.raises(ValueError):
         LeafStageSpec("opaque_stage", stage_role="not_a_real_stage_role")
 
@@ -795,7 +845,7 @@ def test_stage_role_and_canonical_step_stage_enum_contracts(monkeypatch):
     assert receipt.stage_for("before_merged").value is base
     assert receipt.stage_for(CanonicalStepStage.STAGE3_TARGET_AFTER).value is target
     with pytest.raises(ModelingError, match="stage_receipt_stage_id_invalid"):
-        StageReceipt("invalid_stage", "shipping", 0, 100, 100, 50, True, "exec_a", "plan_a", 100, primitive_table_digest="pt_digest")
+        StageReceipt(cast(StageId, "invalid_stage"), "shipping", 0, 100, 100, 50, True, "exec_a", "plan_a", 100, primitive_table_digest="pt_digest")
 
     hw = _hardware()
     size = 512

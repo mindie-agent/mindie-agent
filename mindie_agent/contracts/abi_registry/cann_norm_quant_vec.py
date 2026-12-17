@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiAttrTemplate,
     AbiSignatureTemplate,
     AbiSlotTemplate,
@@ -760,20 +760,6 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         aliases=("Silu",),
         inputs=(_slot("input", "self", "self"),),
         outputs=(_slot("output", "out", "out"),),
-    ),
-    AbiSignatureTemplate(
-        abi_id="aclnnReshapeAndCache",
-        family="cache_store",
-        ecosystem="cann_aclnn",
-        aliases=("_npu_reshape_and_cache",),
-        inputs=(
-            _slot("input", "key", "key"),
-            _slot("input", "value", "value"),
-            _slot("input", "key_cache", "key_cache", "kv_cache"),
-            _slot("input", "value_cache", "value_cache", "kv_cache"),
-            _slot("input", "slot_indices", "slot_indices", "index"),
-        ),
-        notes="Trace identity uses the vllm-ascend _npu_reshape_and_cache projection (vllm-ascend:vllm_ascend/device/device_op.py#L2206). The native ACLNN declaration was unavailable.",
     ),
     # ops-nn:norm/layer_norm_v4/op_host/op_api/aclnn_layer_norm.h#L25
     AbiSignatureTemplate(

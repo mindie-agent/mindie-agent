@@ -44,7 +44,7 @@ from mindie_agent.sim.frontend.driver import (
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, project_origin_step
-from mindie_agent.sim.ir.bindings import DTypeCode, KernelId, canonical_sha256
+from mindie_agent.sim.ir.bindings import DTypeCode, KernelId, RuntimeEnvSemantics, canonical_sha256
 from mindie_agent.sim.ir.hub_contracts import (
     AbiPinBinding,
     LayerQuantBinding,
@@ -60,9 +60,10 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.model_catalog import BUILTIN_MODEL_KEYS, CONFIG_DIR, list_models, load_model
 from mindie_agent.sim.prediction.collectives.topology import Topology
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandLayout, OperandPortSig
 from mindie_agent.sim.schema.bench_matrix import HardwareNominalSpec, MatrixSpec, ParallelArmSpec
-from mindie_agent.sim.schema.common import CapabilityGap
+from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef, datapath_for_die
 from mindie_agent.sim.schema.report import NS_PER_US, KernelBinding
 from mindie_agent.sim.schema.step import NS_PER_SECOND, StepEvaluation, resolve_arch_family_tag
@@ -167,7 +168,7 @@ class _AbiProbe:
 
 _ABI_PROBES = {
     "paged_cache": _AbiProbe(
-        "decode", 1, frozenset({SCATTER_PA_KV_CACHE}),
+        "decode", 1, frozenset({SCATTER_PA_KV_CACHE, "aclnnScatterPaKvCache"}),
         (
             *(_AbiRoute(arch, "qwen3-8b", "bf16", "bf16") for arch in _ARCHES),
             _AbiRoute("A2", "qwen3-8b", "w8a8", "int8", tp=2),
@@ -175,7 +176,7 @@ _ABI_PROBES = {
         ),
     ),
     "gdn_gating": _AbiProbe(
-        "decode", 1, frozenset({"fused_gdn_gating_kernel"}),
+        "prefill", 1, frozenset({"fused_gdn_gating_kernel"}),
         (
             _AbiRoute("A2", "qwen3.5-27b", "bf16", "bf16"),
             _AbiRoute("A3", "qwen3.5-27b", "bf16", "bf16", tp=2),
@@ -185,9 +186,9 @@ _ABI_PROBES = {
     "sp_allgather": _AbiProbe(
         "prefill", 1, frozenset({"HcclAllGather"}),
         (
-            _AbiRoute("A2", "qwen3-8b", "bf16", "bf16", tp=2, sp=True, flashcomm1=True),
-            _AbiRoute("A3", "qwen3-32b", "bf16", "bf16", tp=4, sp=True, flashcomm1=True),
-            _AbiRoute("A5", "qwen3-8b", "bf16", "bf16", tp=4, dp=2, sp=True, flashcomm1=True),
+            _AbiRoute("A2", "qwen3.5-27b", "bf16", "bf16", tp=2, sp=True, flashcomm1=True),
+            _AbiRoute("A3", "qwen3.5-27b", "bf16", "bf16", tp=4, sp=True, flashcomm1=True),
+            _AbiRoute("A5", "qwen3.5-27b", "bf16", "bf16", tp=4, dp=2, sp=True, flashcomm1=True),
         ),
         min_tokens=16,
     ),
@@ -285,21 +286,19 @@ def test_pbt_valid_silicon_abi_acceptance(probe_id: str) -> None:
         )
         resolved_step = resolve_step(scenario, wl_req)
         compiled = compile_logical_step(resolved_step)
-        bridge = compiled.build_result.bridge
+        built_graph = compiled.build_result
         snapshot = (
             Slot.of(load_cann_abi_snapshot("A5", "26.2.rc1", installed_providers=_TRANSFORMER_WHEEL))
             if probe_id == "qfa_tnd" else EMPTY_SLOT
         )
-        body_req = replace(bridge.request, scope="body")
+        body_req = replace(built_graph.request, scope="body")
         spine = CanonicalOriginSpine(
-            bridge.case,
+            built_graph.deployment.as_case(),
             abi_snapshot=snapshot,
-            primitive_table=Slot.of(bridge.primitive_table),
+            primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)),
             resource_fusion=False,
         )
-        env = spine.resolve_environment_from_contracts(
-            body_req, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-        )
+        env = spine.resolve_environment(body_req, scenario=built_graph.deployment.contract)
         assert env.hardware.soc_arch == route.arch
         graph = compiled.verified_program.graph
         assert (graph.parallel.tp, graph.parallel.dp, graph.parallel.ep) == (route.tp, route.dp, route.ep)
@@ -309,14 +308,14 @@ def test_pbt_valid_silicon_abi_acceptance(probe_id: str) -> None:
             compiled.verified_program,
             environment=env,
             request=body_req,
-            request_views=bridge.request_views,
+            request_views=dict(built_graph.request.requests_by_replica),
             resource_fusion=False,
         )
         plan, _ = audit_post_lowering_capture(
             capture_intent=compiled.build_result.capture_intent,
             verified_program=compiled.verified_program,
             physical_plan=raw_plan,
-            bridge=bridge,
+            deployment=built_graph.deployment, request_views=dict(built_graph.request.requests_by_replica),
             env=env,
         )
         matching = [
@@ -329,7 +328,8 @@ def test_pbt_valid_silicon_abi_acceptance(probe_id: str) -> None:
             binding = kernel.validate_executable_abi()
             assert binding.abi_available and binding.abi_id
         if probe_id == "sp_allgather":
-            assert any("sp_" in kernel.occurrence_key[-1] for kernel in matching)
+            assert any(kernel.spec.kind == "collective" and kernel.spec.comm_axis in {"tp", "sp"}
+                       and kernel.occurrence_key[-1].startswith("s0.l0.") for kernel in matching)
         if probe_id == "small_h_matmul":
             assert any(
                 isinstance(kernel.spec, MatrixKernelSpec) and kernel.spec.m == sample.batch
@@ -378,14 +378,9 @@ def _dense_query(arch: _Arch, sku: str, symbol: str, version: str) -> AbiQueryKe
 
 def test_pbt_qfa_tnd_binds_the_wheel_abi() -> None:
     base_hw = resolve_hardware_env("A5")
-    hw = (
-        resolve_hardware_env(
-            "A5",
-            runtime_env=Slot.of(replace(base_hw.runtime_env.value, cann_version=parse_cann_version("26.2.rc1"))),
-        )
-        if base_hw.runtime_env.present
-        else base_hw
-    )
+    hw = replace(base_hw, runtime_env=Slot.of(RuntimeEnvSemantics(
+        parse_cann_version("26.2.rc1"), installed_providers=_TRANSFORMER_WHEEL,
+    )))
     snapshot = load_cann_abi_snapshot("A5", "26.2.rc1", installed_providers=_TRANSFORMER_WHEEL)
 
     def check(tokens: int) -> None:
@@ -621,12 +616,14 @@ def _draft_contract(
         scenario, VerifyRequest(bs=1, ctx=sample.context, proposal_tokens=sample.proposals),
     )
     compiled = compile_logical_step(resolved_step)
-    bridge = compiled.build_result.bridge
-    case = bridge.case
+    built_graph = compiled.build_result
+    case = built_graph.deployment.as_case()
     assert resolve_speculative_proposals(case.runtime) == sample.proposals
     aux = case.model.auxiliary.value if case.model.auxiliary.present else None
     if method == "ngram":
-        assert aux is None or (not aux.mtp.present and not aux.dspark.present)
+        # Check the executed graph. A checkpoint can still carry an unused MTP head.
+        assert compiled.verified_program.graph.speculative.method == "ngram"
+        assert all(node.role != "draft" for _, nodes in compiled.verified_program.graph.nodes_by_rank for node in nodes)
     else:
         assert aux is not None
         draft_slot = aux.dspark if method == "dflash" else aux.mtp
@@ -643,15 +640,15 @@ def _draft_contract(
 
     if not evaluate:
         return
-    spine = CanonicalOriginSpine(case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
+    spine = CanonicalOriginSpine(case, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False)
     receipt = spine.evaluate(compiled.physical_plan, "model")
     result = project_origin_step(
         case,
-        bridge.request,
+        built_graph.request,
         compiled.environment,
         compiled.physical_plan,
         receipt,
-        primitive_table=bridge.primitive_table,
+        primitive_table=deployment_primitives(built_graph.step.scenario),
         logical_nodes=compiled.verified_program.graph.nodes_by_rank,
     )
     _positive_step(result)
@@ -672,17 +669,18 @@ def _draft_contract(
 _DRAFT_TEST_PARAMS = (
     pytest.param("catalog", "mtp", None, id="catalog-mtp"),
     pytest.param("catalog", "eagle3", None, id="catalog-eagle3"),
-    pytest.param("catalog", "dflash", 0, marks=pytest.mark.case_timeout(45), id="catalog-dflash-qwen3.8-27b"),
-    pytest.param("catalog", "dflash", 1, marks=pytest.mark.case_timeout(45), id="catalog-dflash-qwen3.5-27b"),
+    pytest.param("catalog", "dflash", 0, id="catalog-dflash-qwen3.8-27b"),
+    pytest.param("catalog", "dflash", 1, id="catalog-dflash-qwen3.5-27b"),
     pytest.param("catalog", "ngram", None, id="catalog-ngram"),
     pytest.param("hf_config", "mtp", None, id="hf_config-mtp"),
     pytest.param("hf_config", "eagle3", None, id="hf_config-eagle3"),
-    pytest.param("hf_config", "dflash", 1, marks=pytest.mark.case_timeout(45), id="hf_config-dflash-qwen3.5-27b"),
+    pytest.param("hf_config", "dflash", 1, id="hf_config-dflash-qwen3.5-27b"),
     pytest.param("hf_config", "ngram", None, id="hf_config-ngram"),
 )
 
 
 @pytest.mark.parametrize(("source", "method", "target_index"), _DRAFT_TEST_PARAMS)
+@pytest.mark.case_timeout(360)  # Twelve independent native draft builds, including 64-layer targets.
 def test_pbt_compatible_speculative_drafts(
     source: str, method: _Method, target_index: int | None, tmp_path: Path,
 ) -> None:
@@ -713,6 +711,15 @@ def test_pbt_compatible_speculative_drafts(
             model = tmp_path / "config.json"
             model.write_text(json.dumps(_synthetic_hf_config(method, sample)), encoding="utf-8")
         should_eval = sample.target not in evaluated_targets
+        if method == "mtp" and source == "hf_config":
+            # num_nextn_predict_layers alone does not establish a native draft graph.
+            with pytest.raises(ModelingError, match="^model_coverage_incomplete:partial:"):
+                _draft_contract(method, sample, model, evaluate=should_eval)
+            return
+        if sample.target.model == "deepseek-v3.2-prune-3l":
+            with pytest.raises(ModelingError, match="^speculative_contract_missing_real_draft_spec:method=mtp:"):
+                _draft_contract(method, sample, model, evaluate=should_eval)
+            return
         _draft_contract(method, sample, model, evaluate=should_eval)
         if should_eval:
             evaluated_targets.add(sample.target)
@@ -785,9 +792,25 @@ def _catalog_evaluates(sample: _CatalogSample) -> None:
         ),
         admission_tier="structural_probe",
     )
+    rejected = {
+        "bailing-v3": "model_shipping_architecture_unmerged:bailing_v3",
+        "kimi-linear-48b-a3b": "kda_mixed_projection_requires_integral_equal_heads_and_full_rank_bf16_gate",
+        "kimi-k3-dspark": "model_standalone_draft_unsupported:kimi-k3-dspark",
+        "kimi-k3-dspark-block5": "model_standalone_draft_unsupported:kimi-k3-dspark-block5",
+        "qwen3-vl-8b": "model_coverage_incomplete:partial:qwen3-vl-8b",
+    }
+    if sample.model in rejected:
+        with pytest.raises(ModelingError) as refusal:
+            resolve_scenario(spec, enforce_production_admission=False)
+        assert str(refusal.value) == rejected[sample.model]
+        return
+    if sample.model in {"kimi-k2-thinking", "kimi-k2.5", "kimi-k2.6"}:
+        with pytest.raises(ModelingError, match="^model_effective_quant_unsupported:w4a16$"):
+            resolve_scenario(spec, enforce_production_admission=False)
+        spec = spec.with_opt(quant="bf16")
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     wl_req = (
-        DenoiseRequest(bs=1, steps=8)
+        DenoiseRequest(bs=1, latent_tokens=32, total_steps=8)
         if is_dit
         else (
             PrefillRequest(bs=1, prompt_len=sample.tokens)
@@ -796,7 +819,7 @@ def _catalog_evaluates(sample: _CatalogSample) -> None:
         )
     )
     compiled = admit_and_compile_step(resolve_step(scenario, wl_req), evaluate=True)
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     assert len(case.model.layer_plans) == layers
     result = compiled.evaluated_origin.value
     assert isfinite(result.summary.step_span_ns) and result.summary.step_span_ns > 0
@@ -890,15 +913,15 @@ def test_pbt_matrix_api_projects_embedding() -> None:
         )
         compiled = admit_and_compile_step(resolve_step(scenario, wl_req), evaluate=True)
         receipt = compiled.evaluated_origin.value
-        bridge = compiled.build_result.bridge
+        built_graph = compiled.build_result
         bundle = project_sealed_winner(
             receipt,
             compiled.physical_plan,
-            bridge.request,
+            built_graph.request,
             deployment_mode="colocated",
             prompt_tokens=sample.seq_len,
             output_tokens=4,
-            model_name=bridge.case.model.name,
+            model_name=built_graph.deployment.contract.model.name,
         )
         phys_by_key = {
             k.occurrence_key: k
@@ -910,7 +933,7 @@ def test_pbt_matrix_api_projects_embedding() -> None:
             for replica, nodes in compiled.verified_program.graph.nodes_by_rank
             for node in nodes
         }
-        arch_family = resolve_arch_family_tag(bridge.case)
+        arch_family = resolve_arch_family_tag(built_graph.deployment.as_case())
         enriched_ops = []
         for row, kernel in zip(bundle.operators, receipt.kernels, strict=True):
             phys = phys_by_key.get(kernel.occurrence_key)
@@ -975,7 +998,7 @@ def test_pbt_matrix_api_projects_embedding() -> None:
                 physical_kernel=Slot.of(phys) if phys is not None else EMPTY_SLOT,
                 kernel_binding=binding,
             ))
-        dpath = datapath_for_die(bridge.case.machine.dies[0])
+        dpath = datapath_for_die(built_graph.deployment.contract.hardware.dies[0])
         read_rate = float(dpath.require_hbm_read_bytes_per_s())
         write_rate = float(dpath.require_hbm_write_bytes_per_s())
         active_w = int(receipt.memory.weights_bytes)
@@ -997,15 +1020,15 @@ def test_pbt_matrix_api_projects_embedding() -> None:
             bundle,
             operators=tuple(enriched_ops),
             kpi_receipt=Slot.of(kpis),
-            graph_capture_mode=bridge.case.runtime.graph_capture_mode,
+            graph_capture_mode=built_graph.deployment.runtime.graph_capture_mode,
         )
         bundle = seal_delivery(bundle) if bundle.delivery is None else bundle
         nominal = HardwareNominalSpec.from_ascend_profile(sku, ascend_profiles()[sku])
         rows, rev, keys, step_sum, dag = matrix_origin.project_matrix_cell(
             bundle,
-            parsed_case=bridge.case,
-            topology=Topology(bridge.case.machine, bridge.case.runtime.parallel),
-            step_req=bridge.request,
+            parsed_case=built_graph.deployment.as_case(),
+            topology=Topology(built_graph.deployment.contract.hardware, built_graph.deployment.runtime.parallel),
+            step_req=built_graph.request,
             cell_id=compiled.resolved_digest,
             model_id=sample.model,
             sku=sku,

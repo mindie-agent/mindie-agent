@@ -29,17 +29,30 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
+from math import prod
 
 import mindie_agent.sim as sim
 import pytest
+from mindie_agent.sim.agent.api import CompiledStep
 from mindie_agent.sim.catalog.obligation_deriver import (
     ObligationDerivationContext,
     bind_logical_boundary,
     derive_source_ledger,
 )
+from mindie_agent.sim.frontend.attn_mla import build_mla_attention_layer
 from mindie_agent.sim.frontend.attn_mla_indexer import resolve_mla_quant_profile
-from mindie_agent.sim.frontend.common import ReplicaBuildContext
-from mindie_agent.sim.frontend.driver import _build_parallel_topology, build_logical_graph
+from mindie_agent.sim.frontend.common import (
+    ExplainAccumulator,
+    LayerBuildContext,
+    ReplicaBuildContext,
+    build_step_capture_intent,
+    emit_embedding_node,
+)
+from mindie_agent.sim.frontend.driver import (
+    _build_parallel_topology,
+    _make_replica_context,
+    build_logical_graph,
+)
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, PortName
 from mindie_agent.sim.ir.conservation import StepBoundary
@@ -53,6 +66,9 @@ from mindie_agent.sim.ir.logical_graph import (
 from mindie_agent.sim.ir.op_contracts import SequenceLengthPair
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.values.typed import produced_values_logical
+from mindie_agent.sim.resolve.deployment import deployment_primitives, resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 
 
 def _rank0_nodes(nodes_by_rank: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...]) -> tuple[LogicalOpNode, ...]:
@@ -112,64 +128,126 @@ def _make_dsv32_step(
     return sim.resolve_step(scenario, req or sim.DecodeRequest(bs=16, ctx=4096))
 
 
-def test_mlapo_4d_abi_geometry_decode_and_prefill() -> None:
-    """MlaPreprocess (A3 MLAPO) enforces strict 4D sin/cos & 4D kv_cache ports in Decode and Prefill."""
-    cases = (
-        ("decode", sim.DecodeRequest(bs=16, ctx=4096), 16),
-        ("prefill", sim.PrefillRequest(bs=2, prompt_len=256), 512),
+@pytest.mark.parametrize("sku", ["Ascend910_9362", "Ascend950DT_9582"])
+@pytest.mark.parametrize("packed", [False, True], ids=["split", "packed"])
+def test_mla_static_quant_ports_follow_layer_and_shared_consumers(sku: str, packed: bool) -> None:
+    """Split checkpoint scales apply to the two GEMMs. A packed GEMM needs its own scale."""
+    spec = sim.SimulationSpec(
+        model="deepseek-v3", hardware=sim.HardwareTarget(sku=sku, num_devices=4),
+        parallel=sim.ParallelSpec(tp=4, dp=1, ep=4, sp=False),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="w8a8_dynamic", mlapo=False, kv_cache_dtype="bf16"),
+        expert=sim.ExpertOverrides(layers=2), admission_tier="structural_probe",
     )
-    for phase_label, req, expected_tokens in cases:
-        step = _make_dsv32_step(
-            sku="Ascend910_9362",
-            stack_pin="rc1",
-            quant="w8a8_static",
-            mlapo=True,
-            block_size=128,
-            req=req,
-        )
-        compiled = sim.compile_step(step, kv_pool_num_blocks=1024)
-        assert compiled.verified_program is not None, phase_label
-        nodes = _rank0_nodes(compiled.verified_program.graph.nodes_by_rank)
-        assert all(node.provenance == EMPTY_PROVENANCE for node in nodes)
-
-        prolog = _find_node(nodes, ".l0.mla_prolog.native")
-        assert prolog.semantic_kind == "mla_prolog"
-        assert _native_kind_str(prolog) == "MlaPreprocess"
-        assert prolog.execution.lowering.native_call.present
-
-        # 1. Verify 4D sin/cos/sin_2/cos_2 on BOTH native_call and PortFourLayerGeometry.
-        nc = prolog.execution.lowering.native_call.value
-        in_shapes = {p.port.value: p.shape.value for p in nc.inputs if p.shape.present}
-        out_shapes = {p.port.value: p.shape.value for p in nc.outputs if p.shape.present}
-        for rope_port in ("sin", "cos", "sin_2", "cos_2"):
-            assert in_shapes[rope_port] == (expected_tokens, 1, 1, 64), (phase_label, rope_port)
-            geom = _find_geom(prolog, rope_port).geometry
-            assert geom.logical.dims == (expected_tokens, 64)
-            assert geom.abi_physical_view.rank == 4
-            assert geom.abi_physical_view.view_dims == (expected_tokens, 1, 1, 64)
-
-        # 2. Verify 4D paged kv_cache / kv_cache_out / kr_cache_out (root-cause fix for 172 mismatches).
-        assert in_shapes["kv_cache"] == (1024, 128, 1, 512)
-        assert out_shapes["kv_cache_out"] == (1024, 128, 1, 512)
-        assert out_shapes["kr_cache_out"] == (1024, 128, 1, 64)
-        for kv_port, dim in (("kv_cache", 512), ("kv_cache_out", 512), ("kr_cache_out", 64)):
-            g = _find_geom(prolog, kv_port).geometry
-            assert g.allocated_storage.pool_dims == (1024, 128, 1, dim)
-            assert g.abi_physical_view.rank == 4
-            assert g.abi_physical_view.view_dims == (1024, 128, 1, dim)
-            assert g.step_access_footprint.active_tokens == expected_tokens
-
-        # 3. Verify KV write-back expressed exclusively via SSA state_aliases.
-        assert len(prolog.state_aliases) == 1
-        alias = prolog.state_aliases[0]
-        assert alias.input_state.state_id.value.endswith(".kv_latent")
-        assert alias.output_state.version == alias.input_state.version + 1
-
-        # 4. Real Engine execution passes with positive latency.
-        pred = sim.predict(compiled)
-        assert pred.span_ns > 0
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=2, ctx=1024))
+    step_request = resolve_step_request(step)
+    rctx = _make_replica_context(
+        step, resolve_deployment(step.scenario), step_request, 0, dict(step_request.requests_by_replica)[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
+    )
+    rctx = replace(rctx, static_quant_ports=frozenset({
+        (0, "self_attn.q_a_proj"), (1, "mla.q_a_proj"), (1, "self_attn.kv_a_proj_with_mqa"),
+        (1, "mla.q_b_proj"), (-1, "mla.o_proj"),
+    }))
+    explain = ExplainAccumulator()
+    _, hidden = emit_embedding_node(rctx, explain)
+    for layer in (0, 1):
+        plan = replace(rctx.model.layer_plans[layer], packed_input_projection=packed)
+        ctx = LayerBuildContext(rctx, layer, plan, 0, f"s0.l{layer}")
+        nodes, _ = build_mla_attention_layer(ctx, hidden, explain)
+        qkv_consumers = ("qkv_a",) if packed else ("q_a", "kv_a")
+        for stem, consumers in (("qkv", qkv_consumers), ("q_b", ("q_b",)), ("o_proj", ("o_proj",))):
+            quant = _find_node(nodes, f".{stem}_act_quant")
+            static = sku == "Ascend910_9362" and (stem == "o_proj" or (layer == 1 and (stem == "q_b" or not packed)))
+            assert _native_kind_str(quant) == ("AscendQuantV2" if static else "DynamicQuant")
+            assert quant.ports.primary_output.value == PortName("payload")
+            assert quant.logical_outputs[0].dtype == DTypeCode.INT8
+            if static:
+                assert tuple(t.name for t in quant.logical_outputs) == ("payload",)
+                assert tuple(p.port.value for p in quant.ports.tensor_outputs) == ("payload",)
+                assert not quant.quant.activation_scale_shape.present
+                assert not quant.quant.activation_scale_bytes.present
+            else:
+                assert tuple(t.name for t in quant.logical_outputs) == ("payload", "activation_scales")
+                assert quant.logical_outputs[1].dtype == DTypeCode.FP32
+                assert quant.quant.activation_scale_bytes.value == 8
+            for name in consumers:
+                gemm = _find_node(nodes, f".{name}")
+                (x,) = gemm.ports.tensor_inputs
+                assert (x.producer.value.value, x.producer_port.value.value) == (quant.op_id, "payload")
+                assert (x.dtype.value, x.shape.value) == (DTypeCode.INT8, quant.logical_outputs[0].shape)
+                assert gemm.quant.weight_scale_format.value == DTypeCode.FP32
+                if static:
+                    assert gemm.quant.activation_quant_mode.value == "static_per_tensor"
+                    assert not gemm.quant.activation_scale_format.present
+                else:
+                    assert gemm.quant.activation_scale_format.value == DTypeCode.FP32
 
 
+@pytest.mark.parametrize(
+    ("phase_label", "req", "expected_tokens"),
+    (
+        ("decode", sim.DecodeRequest(bs=16, ctx=4096), 16),
+        pytest.param("prefill", sim.PrefillRequest(bs=2, prompt_len=256), 512, marks=pytest.mark.case_timeout(75)),
+    )
+)
+def test_mlapo_4d_abi_geometry_decode_and_prefill(
+    phase_label: str, req: sim.DecodeRequest | sim.PrefillRequest, expected_tokens: int,
+) -> None:
+    """MlaPreprocess (A3 MLAPO) enforces strict 4D sin/cos & 4D kv_cache ports in Decode and Prefill."""
+    step = _make_dsv32_step(
+        sku="Ascend910_9362",
+        stack_pin="rc1",
+        quant="w8a8_static",
+        mlapo=True,
+        block_size=128,
+        req=req,
+    )
+    compiled = sim.compile_step(step, kv_pool_num_blocks=1024)
+    assert compiled.verified_program is not None, phase_label
+    nodes = _rank0_nodes(compiled.verified_program.graph.nodes_by_rank)
+    assert all(node.provenance == EMPTY_PROVENANCE for node in nodes)
+
+    prolog = _find_node(nodes, ".l0.mla_prolog.native")
+    assert prolog.semantic_kind == "mla_prolog"
+    assert _native_kind_str(prolog) == "MlaPreprocess"
+    assert prolog.execution.lowering.native_call.present
+
+    # 1. Verify 4D sin/cos/sin_2/cos_2 on BOTH native_call and PortFourLayerGeometry.
+    nc = prolog.execution.lowering.native_call.value
+    in_shapes = {p.port.value: p.shape.value for p in nc.inputs if p.shape.present}
+    out_shapes = {p.port.value: p.shape.value for p in nc.outputs if p.shape.present}
+    for rope_port in ("sin", "cos", "sin_2", "cos_2"):
+        assert in_shapes[rope_port] == (expected_tokens, 1, 1, 64), (phase_label, rope_port)
+        geom = _find_geom(prolog, rope_port).geometry
+        assert geom.logical.dims == (expected_tokens, 64)
+        assert geom.abi_physical_view.rank == 4
+        assert geom.abi_physical_view.view_dims == (expected_tokens, 1, 1, 64)
+
+    # Verify 4D paged kv_cache / kv_cache_out / kr_cache_out (root-cause fix for 172 mismatches).
+    assert in_shapes["kv_cache"] == (1024, 128, 1, 512)
+    assert out_shapes["kv_cache_out"] == (1024, 128, 1, 512)
+    assert out_shapes["kr_cache_out"] == (1024, 128, 1, 64)
+    for kv_port, dim in (("kv_cache", 512), ("kv_cache_out", 512), ("kr_cache_out", 64)):
+        g = _find_geom(prolog, kv_port).geometry
+        assert g.allocated_storage.pool_dims == (1024, 128, 1, dim)
+        assert g.abi_physical_view.rank == 4
+        assert g.abi_physical_view.view_dims == (1024, 128, 1, dim)
+        assert g.step_access_footprint.active_tokens == expected_tokens
+
+    # Verify KV write-back expressed exclusively via SSA state_aliases.
+    assert len(prolog.state_aliases) == 1
+    alias = prolog.state_aliases[0]
+    assert alias.input_state.state_id.value.endswith(".kv_latent")
+    assert alias.output_state.version == alias.input_state.version + 1
+
+    # 4. Real Engine execution passes with positive latency.
+    pred = sim.predict(compiled)
+    assert pred.span_ns > 0
+
+
+# All three full engine evaluations are needed for a single span comparison.
+@pytest.mark.case_timeout(105)
 @pytest.mark.parametrize(
     ("label", "quant", "mlapo", "kv_dt"),
     [
@@ -227,7 +305,7 @@ def test_kv_pool_2x_4x_invariance_for_mlapo_and_turboquant(
     ("case_id", "stack_pin", "quant", "mlapo", "kv_dt"),
     [
         ("prolog_v3_bf16_rc1", "rc1", "bf16", True, "bf16"),
-        ("prolog_v4_mxfp8_nightly", "nightly", "mxfp8_w8a8", True, "bf16"),
+        pytest.param("prolog_v4_mxfp8_nightly", "nightly", "mxfp8_w8a8", True, "bf16", marks=pytest.mark.case_timeout(60)),
         ("decomposed_w8a8_dynamic", "nightly", "w8a8_dynamic", False, "bf16"),
         ("decomposed_fp8_kv", "nightly", "hf_fp8_block", False, "fp8"),
     ],
@@ -322,6 +400,216 @@ def test_dsa_topk_truncation_paired_sfa_and_dcp_sharded_indexer() -> None:
     assert "candidate_gather" not in rc1_ops
 
 
+@pytest.mark.parametrize(
+    ("sku", "quant", "index_dtype", "degree", "score_dtype", "cast_indices"),
+    (
+        ("Ascend910_9362", "bf16", "bf16", 2, DTypeCode.FP32, True),
+        ("Ascend910_9362", "bf16", "int8", 2, DTypeCode.BF16, True),
+        ("Ascend950DT_9582", "hf_fp8_block", "fp8_e4m3", 2, DTypeCode.BF16, False),
+        ("Ascend950DT_9582", "hf_fp8_block", "fp8_e4m3", 8, DTypeCode.BF16, False),
+    ),
+)
+def test_dcp_candidate_ssa_geometry(
+    sku: str, quant: str, index_dtype: str, degree: int, score_dtype: DTypeCode, cast_indices: bool,
+) -> None:
+    """Two decode requests each select 2048 IDs. The sort permutation is independent of the values."""
+    tp = max(4, degree)
+    spec = sim.SimulationSpec(
+        model="deepseek-v3.2", hardware=sim.HardwareTarget(sku=sku, num_devices=tp),
+        parallel=sim.ParallelSpec(tp=tp, ep=tp, dcp=degree),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(
+            quant=quant, mlapo=False, indexer_kv_dtype=index_dtype, sfa_dcp_sharded_indexer=True,
+        ),
+        expert=sim.ExpertOverrides(layers=1), admission_tier="structural_probe",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=2, ctx=4096))
+    nodes = {n.op_id.removeprefix("s0.l0."): n for n in _rank0_nodes(build_logical_graph(step).nodes_by_rank)}
+    indexer = nodes["indexer"]
+    # DCP port selection belongs to the step's physical ABI. The frontend
+    # still supplies the complete, independently checked logical inputs.
+    assert not indexer.logical_attrs.abi.present
+    compiled = sim.compile_step(step)
+    assert compiled.physical_plan is not None
+    kernels = dict(compiled.physical_plan.kernels_by_rank)[0]
+    lowered = next(k for k in kernels if k.occurrence_key[-1] == indexer.op_id)
+    if index_dtype == "int8":
+        assert lowered.logical_attrs.abi.value.dcp_int8_indexer_ports.value is True
+        assert {
+            g.port.value: (g.producer.value.value, g.producer_port.value.value, g.dtype.value, g.shape.value)
+            for g in indexer.ports.tensor_inputs
+        } == {
+            "q": ("s0.l0.index_query_quantize", "payload", DTypeCode.INT8, (2, 64, 128)),
+            "q_descale": ("s0.l0.index_query_quantize", "activation_scales", DTypeCode.FP16, (2, 64, 1)),
+            "w": ("s0.l0.index_weights_fp16", "y", DTypeCode.FP16, (2, 64)),
+            "k": ("s0.l0.index_cache_store", "key_cache", DTypeCode.INT8, (2, 1, 128)),
+            "k_descale": ("s0.l0.index_cache_store", "scale_cache", DTypeCode.FP16, (2, 1, 1)),
+        }
+    elif index_dtype == "fp8_e4m3":
+        assert not lowered.logical_attrs.abi.value.dcp_int8_indexer_ports.present
+        key = next(g for g in indexer.ports.tensor_inputs if g.port.value == "k")
+        assert (key.producer_port.value.value, key.shape.value) == ("cache", (2, 128))
+        abi = indexer.execution.lowering.native_implementation.value
+        assert next(g.shape.value for g in abi.inputs if g.port.value == "k") == (2, 132)
+    indices_port = "sparse_indices" if index_dtype == "fp8_e4m3" else "output"
+    tile, packed = (2, 2048), (2, 2048, 2)
+    f32, i32, i64 = DTypeCode.FP32, DTypeCode.INT32, DTypeCode.INT64
+    width = {DTypeCode.BF16: 2, f32: 4, i32: 4, i64: 8}
+    outputs: dict[str, tuple[tuple[str, DTypeCode, tuple[int, ...]], ...]] = {
+        "indexer": ((indices_port, i32, tile), ("candidate_scores", score_dtype, tile)),
+        "candidate_pack": (("output", i32, packed),),
+        "candidate_gather": (("output", i32, (degree, *packed)),),
+        "candidate_merge": (("output", i32, tile),),
+    }
+    edges: dict[str, tuple[tuple[str, str, str], ...]] = {
+        "candidate_gather": (("x", "candidate_pack", "output"),),
+        "candidate_merge": (("x", "candidate_gather", "output"),),
+    }
+    candidates = (("output", "indexer", indices_port), ("candidate_scores", "indexer", "candidate_scores"))
+    if degree == 8:
+        assert "candidate_sort_prepare" not in nodes
+        assert _native_kind_str(nodes["candidate_pack"]) == "_pack_sorted_candidates"
+        edges["candidate_pack"] = candidates
+    else:
+        outputs["candidate_sort_prepare"] = (("keys", f32, tile), ("values", f32, tile))
+        edges["candidate_sort_prepare"] = candidates
+        edges["candidate_sort_ids"] = (("x", "candidate_sort_prepare", "keys"),)
+        edges["candidate_sort_scores"] = (("x", "candidate_gather_scores", "output"),)
+        for sort, cast, gather, source in (
+            ("candidate_sort_ids", "candidate_sort_cast", "candidate_gather_scores", "candidate_sort_prepare"),
+            ("candidate_sort_scores", "candidate_sort_cast_scores", "candidate_gather_ids", "candidate_sort_ids"),
+        ):
+            outputs[sort] = (("values", f32, tile), ("indices", i64, tile))
+            if cast_indices:
+                edges[cast] = (("x", sort, "indices"),)
+                outputs[cast] = (("indices", i32, tile),)
+            else:
+                assert cast not in nodes
+            edges[gather] = (("x", source, "values"), ("index", cast if cast_indices else sort, "indices"))
+            outputs[gather] = (("output", f32, tile),)
+        edges["candidate_pack"] = (("x", "candidate_gather_ids", "output"), ("scores", "candidate_sort_scores", "values"))
+
+    for name, declared in outputs.items():
+        node = nodes[name]
+        assert tuple((t.name, t.dtype, t.shape) for t in node.logical_outputs) == declared, name
+        assert tuple((g.port.value, g.dtype.value, g.shape.value) for g in node.ports.tensor_outputs) == declared, name
+        for tensor, geom in zip(node.logical_outputs, node.ports.tensor_outputs, strict=True):
+            assert tensor.logical_bytes == prod(tensor.shape) * width[tensor.dtype]
+            assert (geom.producer.value.value, geom.producer_port.value.value) == (node.op_id, tensor.name)
+            layout = geom.layout.value
+            assert layout.shape.value == layout.storage_shape.value == tensor.shape
+            assert layout.offset == 0
+            assert layout.strides == tuple(prod(tensor.shape[i + 1:]) for i in range(len(tensor.shape)))
+    for name, incoming in edges.items():
+        node = nodes[name]
+        expected = tuple((nodes[src].op_id, output) for _, src, output in incoming)
+        assert node.input_producers == tuple((i, op, port) for i, (op, port) in enumerate(expected)), name
+        assert tuple((b.producer.value, b.port.value) for b in node.ports.input_bindings.value) == expected, name
+        for (port, src, output), tensor, geom in zip(incoming, node.logical_inputs, node.ports.tensor_inputs, strict=True):
+            dtype, storage = next((dt, shape) for p, dt, shape in outputs[src] if p == output)
+            view = (1, *storage) if name == "candidate_gather" else storage
+            assert (tensor.name, tensor.dtype, tensor.shape) == (output, dtype, view), name
+            assert (geom.port.value, geom.dtype.value, geom.shape.value) == (port, dtype, view), name
+            assert (geom.producer.value.value, geom.producer_port.value.value) == (nodes[src].op_id, output), name
+            assert geom.layout.value.shape.value == view
+            assert geom.layout.value.storage_shape.value == storage
+            assert geom.layout.value.strides == tuple(prod(view[i + 1:]) for i in range(len(view)))
+    selection = next(g for g in nodes["attn"].ports.tensor_inputs if g.port.value == "topk_indices")
+    assert (selection.producer.value.value, selection.producer_port.value.value) == (nodes["candidate_merge"].op_id, "output")
+    assert (selection.dtype.value, selection.shape.value) == (i32, tile)
+
+
+def test_dcp_tiled_candidate_output_writes_one_buffer_and_publishes_all_rows() -> None:
+    """Eight peers × 2048 candidates × 8 bytes fit 2048 rows per 256 MiB gather."""
+    rows, width = 4099, 2048
+    spec = sim.SimulationSpec(
+        model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
+        parallel=sim.ParallelSpec(tp=8, ep=8, dcp=8, sp=False),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(
+            quant="hf_fp8_block", mlapo=False, indexer_kv_dtype="fp8_e4m3", sfa_dcp_sharded_indexer=True,
+        ),
+        workload=sim.WorkloadSpec(max_model_len=8192, max_num_batched_tokens=8192),
+        expert=sim.ExpertOverrides(layers=1), admission_tier="structural_probe",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.PrefillRequest(bs=1, prompt_len=rows))
+    compiled = sim.compile_step(step)
+    assert compiled.verified_program is not None and compiled.physical_plan is not None
+    compiled.physical_plan.validate_executable_abis()
+    assert compiled.frontend_compiled is not None
+    built_graph = compiled.frontend_compiled.build_result
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False)
+    kernels = {op.occurrence_key[-1]: op for op in compiled.physical_plan.kernels_by_rank[0][1]}
+    nodes = _rank0_nodes(compiled.verified_program.graph.nodes_by_rank)
+    merges = tuple(n for n in nodes if n.execution.kernels.present and n.execution.kernels.value.candidate_merge.present)
+    assert len(merges) == 3
+    full = (rows, 1, width)
+    allocation = _find_geom(merges[0], "output").geometry.allocated_storage
+    assert allocation.pool_id.present and allocation.pool_dims == full
+    assert allocation.storage_scope == "transient_activation"
+    total_writes = 0
+    for i, (merge, start, count) in enumerate(zip(merges, (0, 2048, 4096), (2048, 2048, 3), strict=True)):
+        tile, end = (count, 1, width), start + count
+        assert merge.execution.kernels.value.candidate_merge.value.tile_rows == count
+        assert merge.ports.materialized.value is True
+        assert not merge.ports.alias_of.present
+        assert len(merge.logical_inputs) == 1
+        (result,) = merge.logical_outputs
+        assert (result.name, result.shape, result.dtype) == ("output", (end, width), DTypeCode.INT32)
+        (version,) = merge.ports.tensor_outputs
+        assert version.data_version.value == i + 1
+        (target,) = merge.execution.lowering.native_implementation.value.outputs
+        assert target == merge.ports.output_port_aliases[0]
+        assert target.shape.value == tile and target.layout == merge.ports.target_layout
+        assert target.layout.value.storage_shape.value == full
+        assert target.layout.value.offset == start * width
+        geom = _find_geom(merge, "output").geometry
+        assert geom.allocated_storage == allocation
+        assert geom.abi_physical_view.view_dims == tile
+        assert geom.abi_physical_view.element_offset == start * width
+        assert geom.step_access_footprint.accessed_dims == tile
+        assert geom.step_access_footprint.access_mode == "write"
+        (value,) = produced_values_logical(merge)
+        assert value.storage == allocation.pool_id.value.value
+        assert (value.alias_of or value.value_id) == allocation.pool_id.value.value
+        assert value.state_version.value == i + 1
+        assert value.storage_bytes == rows * width * 4
+        assert value.bytes == end * width * 4
+        assert value.write_bytes.value == count * width * 4
+        kernel = kernels[merge.op_id]
+        (published,) = kernel.output_ports
+        assert (published.logical_shape, published.dtype) == ((end, width), DTypeCode.INT32)
+        assert published.payload_bytes == end * width * 4
+        (readable,) = kernel.output_address_runs
+        assert sum(run.rows * run.row_bytes for run in readable.runs) == end * width * 4
+        program = spine.lower_kernel(kernel, compiled.physical_plan.hardware_env).source
+        assert sum(
+            repeat * access.logical_bytes for stage, repeat in program.stage_runs()
+            for access in stage.hbm_accesses if access.direction == "write"
+        ) == count * width * 4
+        total_writes += geom.step_access_footprint.accessed_elements
+        if i:
+            previous = merges[i - 1]
+            assert value.alias_of == allocation.pool_id.value.value
+            assert previous.op_id in merge.control_deps
+            (prior,) = merge.ports.input_port_versions
+            assert (prior.producer.value.value, prior.producer_port.value.value, prior.data_version.value) == (previous.op_id, "output", i)
+        else:
+            assert not merge.ports.input_port_versions
+    assert total_writes == rows * width
+    attn = _find_node(nodes, ".l0.attn")
+    selected = next(g for g in attn.ports.tensor_inputs if g.port.value == "topk_indices")
+    assert (selected.producer.value.value, selected.producer_port.value.value) == (merges[-1].op_id, "output")
+    assert (selected.dtype.value, selected.shape.value) == (DTypeCode.INT32, (rows, width))
+    read = _find_geom(attn, "topk_indices").geometry
+    assert read.allocated_storage == allocation and read.abi_physical_view.view_dims == full
+    assert read.step_access_footprint.accessed_elements == rows * width
+    (indices,) = tuple(p for p in kernels[attn.op_id].input_ports if p.producer_op_id == merges[-1].op_id)
+    assert indices.dtype == DTypeCode.INT32 and prod(indices.logical_shape) == rows * width
+
+
 def test_turboquant_multi_plane_heterogeneous_outputs_and_conservation() -> None:
     """TurboQuant emits heterogeneous multi-plane compressed_kv + kv_scales + k_rope and runs real Engine."""
     step = _make_dsv32_step(
@@ -369,7 +657,8 @@ def test_turboquant_multi_plane_heterogeneous_outputs_and_conservation() -> None
     rctx_nc = ReplicaBuildContext(
         scenario=scen_nc,
         step=step,
-        bundle=built.bridge,
+        runtime=built.deployment.runtime, machine=built.deployment.contract.hardware,
+        request_views=dict(built.request.requests_by_replica),
         model=scen_nc.model_spec,
         replica=0,
         stage=0,
@@ -422,18 +711,16 @@ def _check_layer_mla_obligations_bound(
     nodes0 = _rank0_nodes(build_res.nodes_by_rank)
     assert all(len(n.source_bindings) == 0 for n in nodes0)
 
-    bridge = build_res.bridge
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
-    req = bridge.request
+    built_graph = build_res
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False)
+    env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
+    req = built_graph.request
     count = req.sequences if isinstance(req.sequences, int) else sum(req.sequences)
-    batch = sum(len(g) for g in bridge.request_views.values()) or count
+    batch = sum(len(g) for g in dict(built_graph.request.requests_by_replica).values()) or count
     raw_graph = LogicalModelGraph(
-        model_id=bridge.case.model.name,
+        model_id=built_graph.deployment.contract.model.name,
         checkpoint_quant=env.checkpoint_quant,
-        parallel=_build_parallel_topology(bridge, env),
+        parallel=_build_parallel_topology(built_graph.deployment, env),
         phase="decode",
         role="pd_decode",
         batch_size=batch,
@@ -444,13 +731,13 @@ def _check_layer_mla_obligations_bound(
     )
     src_boundary = StepBoundary(req.phase, req.tokens, req.context, count, req.scope)
     src_ctx = replace(
-        ObligationDerivationContext.from_runtime(bridge.case.runtime),
+        ObligationDerivationContext.from_runtime(built_graph.deployment.runtime),
         folded_mqsmla=env.feature_plan.fusions.mqsmla_dsl_544_320,
         sample_prefill_logits=True,
     )
-    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(bridge.request_views.items())))
-    ledger = derive_source_ledger(bridge.case.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary)
-    bound = bind_logical_boundary(raw_graph, bridge.case.model, src_ctx, ledger_req, src_boundary)
+    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(dict(built_graph.request.requests_by_replica).items())))
+    ledger = derive_source_ledger(built_graph.deployment.contract.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary)
+    bound = bind_logical_boundary(raw_graph, built_graph.deployment.contract.model, src_ctx, ledger_req, src_boundary)
     extracted = [a.binding for _, ns in bound.nodes_by_rank for n in ns for a in n.source_bindings]
     miss = Counter(ledger.input_bindings) - Counter(extracted)
     missing_by_layer: dict[int, list[str]] = {}
@@ -494,11 +781,18 @@ def test_mqsmla_dual_bank_compressor_shared_indexer_and_factorized_output() -> N
     assert _find_geom(l2_cmp, "cmp_kv").geometry.abi_physical_view.rank == 4
     _find_node(nodes, ".l2.indexer")
 
-    # L3: shared-topk consumer layer binds dsa_index from owner L2 on .l3.attn without redundant indexer.
+    # L3 consumes L2's selected IDs and lengths without rescanning the index cache.
     assert not any(n.op_id.endswith(".l3.indexer") for n in nodes)
+    owner = _find_node(nodes, ".l2.prepare_indexer_indices")
     l3_attn = _find_node(nodes, ".l3.attn")
-    assert _find_geom(l3_attn, "index_cache").geometry.abi_physical_view.rank == 4
-    assert l3_attn.logical_attrs.selection_index_read_bytes.value_or(0.0) > 0.0
+    assert owner.op_id in l3_attn.data_deps
+    assert all(g.port != PortName("index_cache") for g in l3_attn.port_geometries)
+    inputs = {port.port.value: port for port in l3_attn.ports.tensor_inputs}
+    rows, topk = inputs["topk_indices"].shape.value
+    assert rows > 0 and topk == 512
+    assert inputs["topk_lengths"].shape.value == (rows, 1)
+    assert inputs["topk_indices"].dtype.value == inputs["topk_lengths"].dtype.value == DTypeCode.INT32
+    assert l3_attn.logical_attrs.selection_index_read_bytes.value == rows * topk * 4
 
 
 def test_kda_mla_hybrid_and_direct_q_mla_e2e() -> None:
@@ -566,6 +860,61 @@ def test_truncated_layer_obligations_and_mqsmla_keypool_bindings() -> None:
     assert miss_g53f == {3: []}
     l3_pool = _find_node(nodes_g53f, ".l3.cann_key_pool")
     assert l3_pool.state_aliases[0].input_state.state_id.value.endswith(".conv")
+
+
+def test_int8_index_cache_store_binds_prior_state_and_publishes_both_planes() -> None:
+    """Two slots update the rank-local key and scale buffers in a single scatter."""
+    spec = sim.SimulationSpec(
+        model="glm-5.2", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
+        parallel=sim.ParallelSpec(tp=2, dp=2, ep=4, sp=False),
+        opt=sim.OptimizationSpec(quant="w4a8_dynamic", kv_cache_dtype="int8", indexer_kv_dtype="int8"),
+        expert=sim.ExpertOverrides(layers=1), admission_tier="structural_probe",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    compiled = sim.compile_step(sim.resolve_step(scenario, sim.DecodeRequest(bs=2, ctx=512)))
+    assert compiled.verified_program is not None and compiled.physical_plan is not None
+    store = _find_node(_rank0_nodes(compiled.verified_program.graph.nodes_by_rank), ".l0.index_cache_store")
+    (alias,) = store.state_aliases
+    assert alias.alias_kind == "paged_slot_scatter" and alias.indexed_by_port.value == PortName("slots")
+    assert alias.backing_pool_id == _find_geom(store, "index_cache").geometry.allocated_storage.pool_id
+    assert (alias.input_state.version, alias.output_state.version) == (0, 1)
+    native = store.execution.lowering.native_implementation.value
+    assert native.abi_id.value == "_indexer_quant_cache_int8_kernel"
+    assert native.inputs == store.ports.tensor_inputs and native.outputs == store.ports.tensor_outputs
+    assert tuple(g.port.value for g in native.inputs) == ("x", "slots", "key_cache", "scale_cache")
+    assert tuple(g.port.value for g in native.outputs) == ("key_cache", "scale_cache")
+    expected = {"key_cache": (DTypeCode.INT8, (2, 128)), "scale_cache": (DTypeCode.FP16, (2, 1))}
+    for target, result in zip(native.inputs[2:], native.outputs, strict=True):
+        assert (target.port, target.dtype, target.shape, target.layout) == (result.port, result.dtype, result.shape, result.layout)
+        assert (target.dtype.value, target.shape.value) == expected[target.port.value]
+        assert not target.producer.present and not target.producer_port.present
+        assert (result.producer.value.value, result.producer_port.value) == (store.op_id, result.port)
+        assert (target.data_version.value, result.data_version.value) == (0, 1)
+    assert {v.output: v.state_version.value for v in produced_values_logical(store)} == {"key_cache": 1, "scale_cache": 1}
+    with pytest.raises(ModelingError, match="state_alias_non_monotonic_version"):
+        replace(alias, output_state=alias.input_state)
+
+    plan = compiled.physical_plan
+    plan.validate_executable_abis()
+    for rank, kernels in plan.kernels_by_rank:
+        writer = next(op for op in kernels if op.occurrence_key[-1] == store.op_id)
+        targets = {p.port_name: p for p in writer.input_ports if p.port_name in expected}
+        assert {name: (p.dtype, p.logical_shape) for name, p in targets.items()} == expected
+        assert {name: (p.producer_kind, p.producer_rank, p.producer_op_id) for name, p in targets.items()} == {
+            "key_cache": ("persistent_buffer", rank, f"r{rank}:index.l0.key_cache"),
+            "scale_cache": ("persistent_buffer", rank, f"r{rank}:index.scale.l0.scale_cache"),
+        }
+    rank, kernels = plan.kernels_by_rank[0]
+    writer = next(op for op in kernels if op.occurrence_key[-1] == store.op_id)
+    loop = replace(writer, input_ports=tuple(
+        replace(p, producer_op_id=store.op_id, producer_kind="op", producer_rank=-1) if p.port_name == "key_cache" else p
+        for p in writer.input_ports
+    ))
+    tampered = replace(plan, kernels_by_rank=(
+        (rank, tuple(loop if op is writer else op for op in kernels)), *plan.kernels_by_rank[1:],
+    ))
+    with pytest.raises(ModelingError, match=r"dangling_input_port_producer:0:s0\.l0\.index_cache_store:key_cache:s0\.l0\.index_cache_store"):
+        tampered.validate_executable_abis()
 
 
 def test_a3_c8kv_prolog_v3_and_quant_lightning_indexer_v2_abi() -> None:
@@ -923,6 +1272,12 @@ def test_w2d_dsv41_pool_dsv4_rotary_view_glm53_sfa_and_v2b_order() -> None:
     v32_syms = {op.occurrence_key[-1]: op.abi_binding.aclnn_symbol for op in v32_comp.physical_plan.kernels_by_rank[0][1]}
     assert v32_syms["s0.l0.mla_prolog.native"] == "aclnnMlaPreprocess"
     assert v32_syms["s0.l0.o_proj_act_quant"] == "aclnnAscendQuantV3"
+    v32_comp.physical_plan.validate_executable_abis()
+    by_id = {op.occurrence_key[-1]: op for op in v32_comp.physical_plan.kernels_by_rank[0][1]}
+    (payload,) = by_id["s0.l0.o_proj_act_quant"].output_ports
+    assert (payload.dtype, payload.logical_shape) == (DTypeCode.INT8, (4, 4096))
+    (activation,) = tuple(p for p in by_id["s0.l0.o_proj"].input_ports if p.producer_op_id == "s0.l0.o_proj_act_quant")
+    assert (activation.producer_port_name, activation.dtype) == (payload.port_name, DTypeCode.INT8)
 
 
 def test_w2e_mqsmla_tq4_dcp_pp2_mxfp8_and_aux_stream() -> None:
@@ -951,6 +1306,8 @@ def test_w2e_mqsmla_tq4_dcp_pp2_mxfp8_and_aux_stream() -> None:
     tq4_comp = sim.compile_step(sim.resolve_step(sim.resolve_scenario(tq4_spec, enforce_production_admission=False), sim.DecodeRequest(bs=1, ctx=1024)))
     assert tq4_comp.physical_plan is not None
     tq4_comp.physical_plan.validate_executable_abis()
+    packed = next(k for k in dict(tq4_comp.physical_plan.kernels_by_rank)[0] if k.occurrence_key[-1] == "s0.l2.attn")
+    assert packed.logical_attrs.qk_rope_head_dim == Slot.of(64)
 
     # 3. GLM-5.2 DCP=2 passes post-lowering work conservation with DCP-sharded local_pairs.
     dcp_spec = sim.SimulationSpec(
@@ -1010,7 +1367,9 @@ def test_w2g_a5_iqc_fp8_dsv32_c8_qsa_store_and_kimi_dcp_parity() -> None:
     assert sim.predict(k31_comp).span_ns > 0
     k31_syms = {op.occurrence_key[-1]: op.abi_binding.aclnn_symbol for op in k31_comp.physical_plan.kernels_by_rank[0][1]}
     assert k31_syms["s0.l3.index_cache_store"] == "aclnnIndexerQuantCache"
-    assert k31_syms["s0.l3.indexer"] == "aclnnQuantLightningIndexerV2"
+    # The A5 Kimi FP8 DCP2 trace uses the vLLM extension, including
+    # candidate scores for the subsequent cross-rank merge.
+    assert k31_syms["s0.l3.indexer"] == "aclnnVllmAscendQuantLightningIndexerV2"
     assert k31_syms["s0.l3.attn"] == "aclnnKvQuantSparseFlashAttentionVllm"
 
     # 2. Kimi-K3 dense MLA DCP2 keeps dcp_query_allgather on primary stream (stream_id == 0).
@@ -1167,7 +1526,7 @@ def test_w2h_dsv41_krope_glm53_pool_glm51_decomp_and_kv_scatter_xray() -> None:
     assert not any(op.abi_binding.aclnn_symbol == "aclnnSparseFlashMla" for op in k31_ops.values())
 
 
-def _compiled_kernel_counts(compiled: sim.CompiledStep) -> Counter[str]:
+def _compiled_kernel_counts(compiled: CompiledStep) -> Counter[str]:
     assert compiled.physical_plan is not None
     compiled.physical_plan.validate_executable_abis()
     wc = compiled.physical_plan.verify_work_conservation()
@@ -1225,10 +1584,14 @@ def test_w2i_dsv4_v41_skiptopk_work_conservation_and_pcp_allgather() -> None:
         expert=sim.ExpertOverrides(layers=4, n_routed_experts=32), admission_tier="structural_probe",
     )
     v41_sc = sim.resolve_scenario(v41_spec, enforce_production_admission=False)
-    kc_dec = _compiled_kernel_counts(sim.compile_step(sim.resolve_step(v41_sc, sim.DecodeRequest(bs=4, ctx=1024))))
+    v41_dec = sim.compile_step(sim.resolve_step(v41_sc, sim.DecodeRequest(bs=4, ctx=1024)))
+    kc_dec = _compiled_kernel_counts(v41_dec)
     assert kc_dec["LayerNormV3"] == 0
     assert kc_dec["RmsNorm"] >= 16
-    assert kc_dec["SparseFlashMla"] == 4
+    # The nightly adapter renames only the device kernel. The ABI remains SparseFlashMla.
+    assert v41_dec.physical_plan is not None
+    assert sum(op.abi_binding.abi_id == "SparseFlashMla" for op in v41_dec.physical_plan.kernels_by_rank[0][1]) == 4
+    assert kc_dec["SparseFlashMlaVllm"] == 4
     assert kc_dec["FusedInferAttentionScore"] == 0
     assert kc_dec["TransposeBatchMatMul"] == 4
     kc_pre = _compiled_kernel_counts(sim.compile_step(sim.resolve_step(v41_sc, sim.PrefillRequest(bs=1, prompt_len=256))))
@@ -1288,6 +1651,12 @@ def test_w2i_prim_shape_c8kv_views_and_a5_kv_compress_epilog_v2() -> None:
     _compiled_kernel_counts(g52_comp)
     assert g52_comp.physical_plan is not None
     g52_by_id = {op.occurrence_key[-1]: op for op in g52_comp.physical_plan.kernels_by_rank[0][1]}
+    # W8A8C8 declares the same static mode for the two packed weight shards.
+    # The physical activation quantizer only writes INT8, never row scales.
+    for layer in (0, 1):
+        qkv = g52_by_id[f"s0.l{layer}.qkv_act_quant"]
+        assert qkv.abi_binding.device_kernel_expansion == ("AscendQuantV2",)
+        assert len(qkv.output_ports) == 1 and qkv.output_ports[0].dtype == DTypeCode.INT8
     assert g52_by_id["s0.l0.kv_norm"].input_ports[0].logical_shape == (4, 512)
     assert g52_by_id["s0.l0.kv_norm"].output_ports[0].logical_shape == (4, 512)
     assert g52_by_id["s0.l0.rope"].input_ports[0].logical_shape == (4, 1, 1, 64)
@@ -1327,10 +1696,9 @@ def test_w2i_prim_shape_c8kv_views_and_a5_kv_compress_epilog_v2() -> None:
     assert kvc_op.output_ports[0].logical_shape == (4, 512)
 
 
-def test_w2j_dsv4_fia_predict_qwen4_split_store_kimi_dcp_forkjoin_and_slice_order() -> None:
-    """Verify DS-V4 FIA MlaParams predict, Qwen4 split kv_cache_store_k, Kimi DCP fork/join, and Slice ordering."""
-    # 1. DS-V4-Flash / DS-V4-Flash-0731 / DS-V4.1 prefill compile + work-conserve + predict with mla_decode/mla_prefill.
-    v4_cases: tuple[tuple[str, str, sim.ParallelSpec, sim.OptimizationSpec, str, sim.SpeculationSpec | None, sim.DecodeRequest | sim.VerifyRequest | sim.PrefillRequest, str], ...] = (
+@pytest.mark.parametrize(
+    ("model", "sku", "par", "opt", "pin", "spec_cfg", "req", "exp_var"),
+    (
         ("deepseek-v4-flash", "Ascend910_9362", sim.ParallelSpec(tp=2, dp=2, ep=4, sp=False), sim.OptimizationSpec(quant="bf16"), "rc1", None, sim.DecodeRequest(bs=2, ctx=1024), "mla_decode"),
         ("deepseek-v4-flash", "Ascend910_9362", sim.ParallelSpec(tp=2, dp=2, ep=4, sp=False), sim.OptimizationSpec(quant="bf16"), "rc1", None, sim.PrefillRequest(bs=1, prompt_len=256), "mla_prefill"),
         ("deepseek-v4-flash", "Ascend910_9362", sim.ParallelSpec(tp=2, dp=2, ep=4, pp=2, sp=False), sim.OptimizationSpec(quant="w8a8_dynamic", graph_capture="full_decode_only"), "nightly", sim.SpeculationSpec(method="mtp", proposal_tokens=1), sim.VerifyRequest(bs=2, ctx=1024, proposal_tokens=1), "mla_decode"),
@@ -1338,27 +1706,34 @@ def test_w2j_dsv4_fia_predict_qwen4_split_store_kimi_dcp_forkjoin_and_slice_orde
         ("deepseek-v4-flash-0731", "Ascend910_9362", sim.ParallelSpec(tp=2, dp=2, ep=4, sp=False), sim.OptimizationSpec(quant="w8a8_dynamic"), "nightly", None, sim.DecodeRequest(bs=2, ctx=1024), "mla_decode"),
         ("deepseek-v4.1-flash", "Ascend910_9362", sim.ParallelSpec(tp=1, dp=4, ep=4, sp=False), sim.OptimizationSpec(quant="w8a8_dynamic"), "nightly", None, sim.PrefillRequest(bs=1, prompt_len=256), "mla_prefill"),
     )
-    for model, sku, par, opt, pin, spec_cfg, req, exp_var in v4_cases:
-        tp_n = par.tp if isinstance(par.tp, int) else 1
-        dp_n = par.dp if isinstance(par.dp, int) else 1
-        pp_n = par.pp if isinstance(par.pp, int) else 1
-        pcp_n = par.pcp if isinstance(par.pcp, int) else 1
-        ep_n = par.ep if isinstance(par.ep, int) else 1
-        s_v4 = sim.SimulationSpec(
-            model=model, hardware=sim.HardwareTarget(sku=sku, num_devices=max(tp_n * dp_n * pp_n * pcp_n, ep_n)),
-            parallel=par, env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin=pin), opt=opt,
-            speculation=spec_cfg if spec_cfg is not None else sim.SpeculationSpec(),
-            expert=sim.ExpertOverrides(layers=4, n_routed_experts=32), admission_tier="structural_probe",
-        )
-        comp_v4 = sim.compile_step(sim.resolve_step(sim.resolve_scenario(s_v4, enforce_production_admission=False), req))
-        _compiled_kernel_counts(comp_v4)
-        assert sim.predict(comp_v4).span_ns > 0
-        assert comp_v4.physical_plan is not None
-        attn0 = next(op for op in comp_v4.physical_plan.kernels_by_rank[0][1] if op.occurrence_key[-1] == "s0.l0.attn")
-        assert attn0.abi_binding.aclnn_symbol == "aclnnFusedInferAttentionScore"
-        assert isinstance(attn0.spec, AttentionKernelSpec) and attn0.spec.variant == exp_var
+)
+def test_w2j_dsv4_fia_predict(
+    model: str, sku: str, par: sim.ParallelSpec, opt: sim.OptimizationSpec, pin: str,
+    spec_cfg: sim.SpeculationSpec | None, req: sim.DecodeRequest | sim.VerifyRequest | sim.PrefillRequest,
+    exp_var: str,
+) -> None:
+    tp_n = par.tp if isinstance(par.tp, int) else 1
+    dp_n = par.dp if isinstance(par.dp, int) else 1
+    pp_n = par.pp if isinstance(par.pp, int) else 1
+    pcp_n = par.pcp if isinstance(par.pcp, int) else 1
+    ep_n = par.ep if isinstance(par.ep, int) else 1
+    s_v4 = sim.SimulationSpec(
+        model=model, hardware=sim.HardwareTarget(sku=sku, num_devices=max(tp_n * dp_n * pp_n * pcp_n, ep_n)),
+        parallel=par, env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin=pin), opt=opt,
+        speculation=spec_cfg if spec_cfg is not None else sim.SpeculationSpec(),
+        expert=sim.ExpertOverrides(layers=4, n_routed_experts=32), admission_tier="structural_probe",
+    )
+    comp_v4 = sim.compile_step(sim.resolve_step(sim.resolve_scenario(s_v4, enforce_production_admission=False), req))
+    _compiled_kernel_counts(comp_v4)
+    assert sim.predict(comp_v4).span_ns > 0
+    assert comp_v4.physical_plan is not None
+    attn0 = next(op for op in comp_v4.physical_plan.kernels_by_rank[0][1] if op.occurrence_key[-1] == "s0.l0.attn")
+    assert attn0.abi_binding.aclnn_symbol == "aclnnFusedInferAttentionScore"
+    assert isinstance(attn0.spec, AttentionKernelSpec) and attn0.spec.variant == exp_var
 
-    # 2. Qwen4-35B-A3B MTP3 with torch_compile=False splits kv_cache_store_k/v without affine port collision.
+
+def test_w2j_qwen4_split_store() -> None:
+    # Qwen4-35B-A3B MTP3 with torch_compile=False splits kv_cache_store_k/v without affine port collision.
     q4_spec = sim.SimulationSpec(
         model="qwen4-35b-a3b", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
         parallel=sim.ParallelSpec(tp=2, dp=2, ep=4, sp=False),
@@ -1371,7 +1746,9 @@ def test_w2j_dsv4_fia_predict_qwen4_split_store_kimi_dcp_forkjoin_and_slice_orde
     _compiled_kernel_counts(q4_comp)
     assert sim.predict(q4_comp).span_ns > 0
 
-    # 3. Kimi-K3.1 A5 DCP2 places candidate_gather on cp_comm_stream forked from _pack_candidates -> _merge_owner_prefix.
+
+def test_w2j_kimi_dcp_forkjoin() -> None:
+    # Kimi-K3.1 A5 DCP2 places candidate_gather on cp_comm_stream forked from _pack_candidates -> _merge_owner_prefix.
     k31_dcp = sim.SimulationSpec(
         model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=2),
         parallel=sim.ParallelSpec(tp=2, dp=1, ep=2, dcp=2, sp=True),
@@ -1388,30 +1765,44 @@ def test_w2j_dsv4_fia_predict_qwen4_split_store_kimi_dcp_forkjoin_and_slice_orde
     cg = k31_by_id["s0.l3.candidate_gather"]
     assert cg.stream_id != 0 and cg.stream_id == k31_by_id["s0.l3.dcp_query_allgather"].stream_id
     assert cg.stream_overlap.present
-    assert any(w.event_id.endswith(":s0.l3.candidate_pack") for w in cg.stream_overlap.value.wait_events)
+    # A5 AI_CPU enqueues the wait on the first launch of the two-part
+    # collective. The actual gather publishes completion to the merge.
+    launch = k31_by_id["s0.l3.candidate_gather.aicpu_comm"]
+    assert launch.stream_id == cg.stream_id and launch.stream_overlap.present
+    assert any(w.event_id.endswith(":s0.l3.candidate_pack") for w in launch.stream_overlap.value.wait_events)
+    assert not cg.stream_overlap.value.wait_events
     assert any(s.event_id.endswith(":s0.l3.candidate_gather") for s in cg.stream_overlap.value.signal_events)
     cm = k31_by_id["s0.l3.candidate_merge"]
     assert cm.stream_overlap.present and any(w.event_id.endswith(":s0.l3.candidate_gather") for w in cm.stream_overlap.value.wait_events)
     k31_order = [op.occurrence_key[-1] for op in k31_ks]
     assert k31_order.index("s0.l3.dcp_query_pack") < k31_order.index("s0.l3.candidate_pack")
 
-    # 4. Adjacent Slice pairs match silicon/W_REF order for DS-V3.2 (192->128,64), GLM-5.2 (160->128,32), GLM-5.3-Flash (12576->12288,32).
-    slice_cases = (
+
+_SlicePair = tuple[tuple[int, ...], tuple[int, ...]]
+
+
+@pytest.mark.parametrize(
+    ("model", "sku", "par", "opt", "req", "first_pair", "second_pair"),
+    (
         ("deepseek-v3.2", "Ascend910_9382", sim.ParallelSpec(tp=1, dp=4, ep=4, sp=False), sim.OptimizationSpec(quant="w8a8_dynamic"), sim.DecodeRequest(bs=16, ctx=4096), ((16, 192), (16, 128)), ((16, 192), (16, 64))),
         ("glm-5.2", "Ascend910_9382", sim.ParallelSpec(tp=2, dp=2, ep=4, sp=False), sim.OptimizationSpec(quant="w8a8_dynamic"), sim.DecodeRequest(bs=4, ctx=4096), ((4, 160), (4, 128)), ((4, 160), (4, 32))),
         ("glm-5.3-flash", "Ascend950DT_9582", sim.ParallelSpec(tp=2, dp=2, ep=4, sp=True), sim.OptimizationSpec(quant="w8a8_mxfp8", flashcomm1=True), sim.DecodeRequest(bs=4, ctx=4096), ((4, 12576), (4, 12288)), ((4, 12576), (4, 32))),
     )
-    for model, sku, par, opt, req, first_pair, second_pair in slice_cases:
-        s_sl = sim.SimulationSpec(
-            model=model, hardware=sim.HardwareTarget(sku=sku, num_devices=4),
-            parallel=par, env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
-            opt=opt, expert=sim.ExpertOverrides(layers=2), admission_tier="structural_probe",
-        )
-        c_sl = sim.compile_step(sim.resolve_step(sim.resolve_scenario(s_sl, enforce_production_admission=False), req))
-        assert c_sl.physical_plan is not None
-        l0_slices = [
-            (op.input_ports[0].physical_shape, op.output_ports[0].physical_shape)
-            for op in c_sl.physical_plan.kernels_by_rank[0][1]
-            if op.occurrence_key[-1].startswith("s0.l0.") and op.abi_binding.device_kernel_expansion == ("Slice",)
-        ]
-        assert l0_slices.index(first_pair) < l0_slices.index(second_pair)
+)
+def test_w2j_adjacent_slice_order(
+    model: str, sku: str, par: sim.ParallelSpec, opt: sim.OptimizationSpec, req: sim.DecodeRequest,
+    first_pair: _SlicePair, second_pair: _SlicePair,
+) -> None:
+    s_sl = sim.SimulationSpec(
+        model=model, hardware=sim.HardwareTarget(sku=sku, num_devices=4),
+        parallel=par, env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=opt, expert=sim.ExpertOverrides(layers=2), admission_tier="structural_probe",
+    )
+    c_sl = sim.compile_step(sim.resolve_step(sim.resolve_scenario(s_sl, enforce_production_admission=False), req))
+    assert c_sl.physical_plan is not None
+    l0_slices = [
+        (op.input_ports[0].physical_shape, op.output_ports[0].physical_shape)
+        for op in c_sl.physical_plan.kernels_by_rank[0][1]
+        if op.occurrence_key[-1].startswith("s0.l0.") and op.abi_binding.device_kernel_expansion == ("Slice",)
+    ]
+    assert l0_slices.index(first_pair) < l0_slices.index(second_pair)

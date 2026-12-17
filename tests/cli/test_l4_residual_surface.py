@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from pathlib import Path
 from statistics import median
 
 import pytest
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
+from tests.gates.isolated_python import cold_commands
 
 
 @pytest.fixture
@@ -28,12 +28,13 @@ def cli(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("PYTHONPATH", str(root))
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("MINDIE_DFX_HEARTBEAT", "0")
 
-    def run(*args):
+    def run(*args, timeout_s: float = 30.0):
         return run_owned(
             ProcessSpec(
                 (sys.executable, "-m", "mindie_agent", *args),
-                Deadline.from_timeout(30),
+                Deadline.from_timeout(timeout_s),
                 cwd=tmp_path,
             )
         )
@@ -50,24 +51,25 @@ def cli(tmp_path, monkeypatch):
         ("profiler", "--help"),
     ],
 )
-def test_cold_help(cli, argv):
+def test_cold_help(cli, argv, tmp_path):
     durations = []
-    for _ in range(10):
-        started = time.perf_counter()
-        result = cli(*argv)
-        durations.append((time.perf_counter() - started) * 1000)
-        assert result.exit_code == 0 and result.stdout and not result.stderr
+    commands = ((sys.executable, "-m", "mindie_agent", *argv),) * 10
+    for sample in cold_commands(commands, timeout_s=3.0, cwd=tmp_path):
+        assert sample.exit_code == 0, sample.stderr
+        durations.append(sample.elapsed_ms)
+        assert sample.stdout and not sample.stderr
     print(f"{' '.join(argv)} cold median: {median(durations):.1f} ms")
     assert median(durations) < 150, durations
 
 
-@pytest.mark.parametrize("command", ["explain", "predict", "compare", "reconcile", "sweep", "catalog", "calibrate"])
-def test_sim_rejects_flags_before_preflight(cli, command):
-    result = cli("sim", command, "--nonexistent-flag-xyz", "--json")
-    assert result.exit_code == 2
-    assert result.stderr == b""
-    assert json.loads(result.stdout)["error_code"] == "INVALID_ARGUMENTS"
-    assert result.elapsed_ms < 200
+@pytest.mark.parametrize("command", ["explain", "predict", "compare", "reconcile", "sweep", "catalog", "calibrate", "ceiling", "formula-score"])
+def test_sim_rejects_flags_before_preflight(cli, command, tmp_path):
+    argv = (sys.executable, "-m", "mindie_agent", "sim", command, "--nonexistent-flag-xyz", "--json")
+    (sample,) = cold_commands((argv,), timeout_s=3.0, cwd=tmp_path)
+    assert sample.exit_code == 2, sample.stderr
+    assert sample.stderr == ""
+    assert json.loads(sample.stdout)["error_code"] == "INVALID_ARGUMENTS"
+    assert sample.elapsed_ms < 200
 
 
 @pytest.mark.parametrize("command", ["version", "doctor"])
@@ -101,38 +103,48 @@ def test_fabric_dry_run_skips_leases(cli, placement):
     assert json.loads(result.stdout)["payload"]["lease_check_skipped"] is True
 
 
-def test_catalog_model_advisor(cli):
+@pytest.mark.case_timeout(100)  # Complete both search and winner replay on a loaded ARM worker.
+def test_catalog_sim_ceiling(cli):
     result = cli(
-        "workflow",
-        "model-advisor",
+        "sim",
+        "ceiling",
         "--model",
         "qwen3-32b",
-        "--sku",
+        "--skus",
         "Ascend910B4",
-        "--analytical-only",
+        "--devices-grid",
+        "1",
+        "--contexts",
+        "128:16",
+        "--layers",
+        "1",
         "--json",
+        timeout_s=90.0,
     )
     assert result.exit_code == 0, result.stdout
     assert not result.stderr
     payload = json.loads(result.stdout)["payload"]
-    assert payload["counts"]["succeeded"] == payload["counts"]["total"] == 3
+    assert payload["schema"] == "mindie-sim.ceiling/2"
+    assert payload["pareto_frontier"]
+    assert "efficiency_4d" in payload["points"][0]
     assert "calibration_overlay" in payload
 
 
 def test_unknown_model_gets_catalog_hint(cli):
     result = cli(
-        "workflow",
-        "model-advisor",
+        "sim",
+        "ceiling",
         "--model",
         "qwen3-32bx",
-        "--sku",
+        "--skus",
         "Ascend910B4",
-        "--analytical-only",
+        "--devices-grid",
+        "1",
         "--json",
     )
     error = json.loads(result.stdout)
     assert result.exit_code == 2 and not result.stderr
-    assert error["error_code"] == "MODEL_NOT_FOUND"
+    assert error["error_code"] == "INVALID_ARGUMENTS"
     assert "qwen3-32b" in error["message"]
 
 

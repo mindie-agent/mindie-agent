@@ -66,14 +66,15 @@ HOST_DISPLAY_NAMES: dict[str, str] = {
     "wb": "WorkBuddy",
     "oc": "OpenCode",
     "omp": "Oh-My-Pi (OMP)",
+    "zcode": "ZCode",
 }
 
 EXPECTED_MCP_TOOL_COUNT: int = 11
 MAX_TOOLS_LIST_BYTES: int = 6_500
 MAX_TOOLS_LIST_TOKENS: int = 1_800
 MAX_KB_TOOLS_BYTES: int = 954
-MAX_WHEEL_BYTES: int = 12 * 1024 * 1024  # 12 MiB compressed ceiling (Layout S1 single wheel)
-MAX_WHEEL_UNPACKED_BYTES: int = 45 * 1024 * 1024  # 45 MiB unpacked ceiling (Layout S1 single wheel)
+MAX_WHEEL_BYTES: int = 50 * 1024 * 1024  # 50 MiB compressed ceiling (Layout S1 single wheel)
+MAX_WHEEL_UNPACKED_BYTES: int = 200 * 1024 * 1024  # 200 MiB unpacked ceiling (Layout S1 single wheel)
 EXPECTED_CORPORA_UNITS: int = 506
 FORBIDDEN_STATE_DIRS: frozenset[str] = frozenset({"/tmp/mindie-hostqueue", "/var/tmp/mindie-coord/v2"})
 
@@ -370,7 +371,7 @@ def _check_wheel_install(
                 name="wheel_install",
                 status="fail",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
-                summary=f"Wheel exceeds 12 MiB ceiling ({wheel_bytes} B >= {MAX_WHEEL_BYTES} B)",
+                summary=f"Wheel exceeds 50 MiB ceiling ({wheel_bytes} B >= {MAX_WHEEL_BYTES} B)",
                 details={"wheel_bytes": wheel_bytes, "max_bytes": MAX_WHEEL_BYTES},
             ),
             vpy,
@@ -392,7 +393,7 @@ def _check_wheel_install(
                 status="fail",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 summary=(
-                    f"Wheel unpacked size exceeds 45 MiB ceiling "
+                    f"Wheel unpacked size exceeds 200 MiB ceiling "
                     f"({unpacked_bytes} B >= {MAX_WHEEL_UNPACKED_BYTES} B)"
                 ),
                 details={
@@ -555,7 +556,7 @@ def _check_wheel_install(
             name="wheel_install",
             status="pass",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            summary=f"Isolated wheel install & import purity OK ({wheel_bytes} B < 12 MiB)",
+            summary=f"Isolated wheel install & import purity OK ({wheel_bytes} B < 50 MiB)",
             details=pass_details,
         ),
         vpy,

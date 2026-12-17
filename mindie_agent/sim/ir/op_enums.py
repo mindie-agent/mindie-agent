@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal, TypeAlias, TypeGuard, TypeVar, get_args
 
+from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
 from mindie_agent.contracts.ir.types import DeploymentRole, Phase
 
 from .bindings import DTypeCode, ModelingError, parse_dtype_code
@@ -29,12 +31,385 @@ def _parse(raw: str, tokens: tuple[_Token, ...], domain: str) -> _Token:
             return token
     raise ModelingError(f"invalid_{domain}:{raw!r}")
 
+
+class DeviceArch(StrEnum):
+    """Compute families with distinct physical execution paths in the leaf programs."""
+
+    A2 = "A2"
+    A3 = "A3"
+    A5 = "A5"
+
+
+class OperandName(StrEnum):
+    A = "a"
+    B = "b"
+    BETA = "beta"
+    G = "g"
+    BIAS = "bias"
+    ACTUAL_SEQ_LENGTHS = "actual_seq_lengths"
+    BLOCK_TABLE = "block_table"
+    C_KV_SCALE = "c_kv_scale"
+    CHECKPOINT_STATE = "checkpoint_state"
+    CMP_TOPK_LENGTH = "cmp_topk_length"
+    COMPACT_INDICES = "compact_indices"
+    CU_SEQLENS = "cu_seqlens"
+    CU_SEQLENS_Q = "cu_seqlens_q"
+    DYNAMIC_SCALES = "dynamic_scales"
+    EXPANDED_SCALE = "expanded_scale"
+    EXPERT_TOKEN_NUMS = "expert_token_nums"
+    GROUP_LIST_CAMEL = "groupList"
+    GROUP_LIST = "group_list"
+    GROUP_INDEX = "group_index"
+    H0 = "h0"
+    HT = "ht"
+    HIDDEN_STATES = "hidden_states"
+    K_SCALE = "k_scale"
+    KEY_ANTIQUANT_SCALE = "key_antiquant_scale"
+    KEY_SCALE = "key_scale"
+    KV_CACHE = "kv_cache"
+    KV_LATENT = "kv_latent"
+    KV_SCALE = "kv_scale"
+    LATENT_CACHE = "latent_cache"
+    METADATA = "metadata"
+    NUM_ACCEPTED_TOKENS = "num_accepted_tokens"
+    ORI_TOPK_LENGTH = "ori_topk_length"
+    PAGE_TABLE = "page_table"
+    Q_SCALE = "q_scale"
+    QSA_INDICES = "qsa_indices"
+    QUERY_SCALE = "query_scale"
+    QUERY_START_LOC = "query_start_loc"
+    SCALE_CACHE = "scale_cache"
+    SCORES = "scores"
+    SEQ_USED = "seq_used"
+    SEQUSED = "seqused"
+    SEQUSED_CMP_KV = "seqused_cmp_kv"
+    SEQUSED_KV = "seqused_kv"
+    SEQUSED_ORI_KV = "seqused_ori_kv"
+    SINKS = "sinks"
+    SPARSE_BLOCK_COUNT = "sparse_block_count"
+    SSM_STATE_INDICES = "ssm_state_indices"
+    START_POS = "start_pos"
+    STATE_BLOCK_TABLE = "state_block_table"
+    STATE_REF = "state_ref"
+    TOPK_LENGTH = "topk_length"
+    V_DESCALE = "v_descale"
+    V_SCALE = "v_scale"
+    VALUE_ANTIQUANT_SCALE = "value_antiquant_scale"
+    VALUE_SCALE = "value_scale"
+    X2 = "x2"
+    KV_B_CURRENT = "kv_b_current"
+    CACHE = "cache"
+    SLOT_INDICES = "slot_indices"
+    SLOTS = "slots"
+    GAMMA = "gamma"
+    RESIDUAL = "residual"
+    WEIGHT_ASSIST = "weight_assist"
+    WEIGHT_ASSIST_MATRIX = "weight_assist_matrix"
+    QUERY_NOPE = "query_nope"
+    Q_NOPE = "q_nope"
+    QUERY_ROPE = "query_rope"
+    Q_ROPE = "q_rope"
+    Q_PE = "q_pe"
+    LEARNABLE_SINK = "learnable_sink"
+    LEARNABLE_SINK_INPUT = "learnable_sink_input"
+    PSE_SHIFT = "pse_shift"
+    PSE_SHIFT_CAMEL = "pseShift"
+    KEY_ROPE = "key_rope"
+    ATTENTION_MASK = "attention_mask"
+    ATTEN_MASK = "atten_mask"
+
+
+class TransferPipe(StrEnum):
+    AIC = "aic"
+    AIV = "aiv"
+    FIXPIPE = "fixpipe"
+    MTE1 = "mte1"
+    MTE2_AIC = "mte2_aic"
+    MTE2_AIV = "mte2_aiv"
+    MTE3_UB_L1 = "mte3_ub_l1"
+    MTE3 = "mte3"
+    PIPE_S_ISSUE = "pipe_s_issue"
+    PIPE_V_ISSUE = "pipe_v_issue"
+    HBM_R = "hbm_r"
+    HBM_W = "hbm_w"
+    L2 = "l2"
+    MTE2_AIV_DRAM = "mte2_aiv_dram"
+    MTE2_AIC_DRAM = "mte2_aic_dram"
+    UB_WRITE_BYTES = "ub_write_bytes"
+
+
+class AccessDirection(StrEnum):
+    READ = "read"
+    WRITE = "write"
+
+
+class PhysicalLayout(StrEnum):
+    ND = "ND"
+    FRACTAL_NZ_C0_32 = "FRACTAL_NZ_C0_32"
+    C8_MXFP = "C8_MXFP"
+    N2TGD = "N2TGD"
+    BNSD = "BNSD"
+    PACKED_LATENT = "PACKED_LATENT"
+    TURBOQUANT_SFA = "TURBOQUANT_SFA"
+    TURBOQUANT_V4 = "TURBOQUANT_V4"
+    TND = "TND"
+    NTD = "NTD"
+    PA_BSND = "PA_BSND"
+    PA_BBND = "PA_BBND"
+    BSND = "BSND"
+    BSH = "BSH"
+    PA_BNBD = "PA_BNBD"
+    PA_NZ = "PA_NZ"
+
+
+class WeightFormat(StrEnum):
+    W4A8 = "w4a8"
+    W4A16 = "w4a16"
+    W8A8 = "w8a8"
+
+
+class DTypeAlias(StrEnum):
+    FLOAT32 = "float32"
+    FLOAT16 = "float16"
+    BFLOAT16 = "bfloat16"
+    FLOAT8_E4M3FN = "float8_e4m3fn"
+    FLOAT8_E5M2 = "float8_e5m2"
+    FP8 = "fp8"
+    FP8_E4M3FN = "fp8_e4m3fn"
+    INT16 = "int16"
+    FLOAT4_E2M1 = "float4_e2m1"
+    FP4_E2M1FN = "fp4_e2m1fn"
+
+
+class ExpertGroupEncoding(StrEnum):
+    COUNT = "count"
+    CUMSUM = "cumsum"
+    KEY_VALUE = "key_value"
+    NONE = "none"
+
+
+class ScalePacking(StrEnum):
+    SCALE_OFFSET = "scale_offset"
+    COMPACT = "compact"
+    PACK1 = "pack1"
+    NONE = "none"
+
+
+class Int4Expansion(StrEnum):
+    NONE = "none"
+    S4S4 = "s4s4"
+    S8S4 = "s8s4"
+
+
+class QuantizedAttention(StrEnum):
+    MXFP8_QFA = "mxfp8_qfa"
+    TURBOQUANT_V4 = "turboquant_v4"
+    TURBOQUANT_SFA = "turboquant_sfa"
+
+
+class AttentionStage(StrEnum):
+    QK = "qk"
+    KEY_LOAD = "key_load"
+    SCORE_FIXPIPE = "score_fixpipe"
+    PV = "pv"
+    VALUE_LOAD = "value_load"
+    ONLINE_SOFTMAX = "online_softmax"
+    PROBABILITY_MX_QUANT = "probability_mx_quant"
+    PROBABILITY_TO_L1 = "probability_to_l1"
+    ATTENTION_MX_ANTIQUANT = "attention_mx_antiquant"
+    ATTENTION_MX_LOAD = "attention_mx_load"
+    ATTENTION_PROBABILITY_PUBLISH = "attention_probability_publish"
+    ATTENTION_PV = "attention_pv"
+    ATTENTION_QK = "attention_qk"
+    ATTENTION_SCORE_PUBLISH = "attention_score_publish"
+    ATTENTION_SOFTMAX = "attention_softmax"
+
+
+class IndexStage(StrEnum):
+    SCAN_SCORE_TILES = "scan_score_tiles"
+    LOAD_SCORES = "load_scores"
+
+
+class NativeImplementation(StrEnum):
+    PROBABILISTIC_REJECTION = "_probabilistic_rejection_kernel"
+    PAGED_MLA_QFA = "paged_mla_qfa"
+    QFA_MXFP8_N2TGD = "qfa_mxfp8_n2tgd"
+    QFA_MXFP8_TND = "qfa_mxfp8_tnd"
+    GQA_INT8_NZ_GATHER_BF16_FIA = "gqa_int8_nz_gather_bf16_fia"
+    CHUNK_FWD_KERNEL_O = "chunk_fwd_kernel_o"
+    CHUNK_GATED_DELTA_RULE_FWD_KERNEL_H_BLOCKDIM64 = "chunk_gated_delta_rule_fwd_kernel_h_blockdim64"
+    GDN_RECURRENT_OUTPUT = "gdn_recurrent_output"
+    SCATTER_ND_UPDATE_SK = "ScatterNdUpdateSk"
+    SCATTER_PA_CACHE = "ScatterPaCache"
+    FLASH_ATTENTION_GATE = "_flash_attention_gate_kernel"
+    PRECOMPUTE_ROPE_COS_SIN_KERNEL = "precompute_rope_cos_sin_kernel"
+    MULS_ADD_KERNEL = "muls_add_kernel"
+    GBSA_METADATA = "gbsa_metadata"
+    TRANSPOSE_BATCH_MATMUL = "torch_npu.npu_transpose_batchmatmul"
+    CATLASS_GROUPED_GEMM_BF16 = "catlass_grouped_gemm_bf16"
+    SPARSE_FLASH_MLA = "sparse_flash_mla"
+    CANN_MIXED_QUANT_SPARSE_FLASH_MLA = "cann_mixed_quant_sparse_flash_mla"
+    PAGED_MLA_ATTENTION = "paged_mla_attention"
+
+
+class TilingTag(StrEnum):
+    ALIGNED = "aligned"
+    UNALIGNED = "unaligned"
+    ASW = "asw"
+    MSD_VECTOR_DEQUANT = "msd_vector_dequant"
+    MSDCOMPUTENEW = "msdcomputenew"
+    TENSOR_API = "tensor_api"
+    TENSORAPI = "tensorapi"
+
+
+class LeafVariant(StrEnum):
+    RECOVER_SSM_VERIFY = "recover_ssm_verify"
+    DSA_SPARSE_MLA = "dsa_sparse_mla"
+    POINTWISE_ALU = "pointwise_alu"
+
+
+class IndexWrite(StrEnum):
+    QUANTIZE = "quantize"
+    MXFP4_QUANTIZE = "mxfp4_quantize"
+
+
+class AlignmentRule(StrEnum):
+    MRV2_ALIGNED = "mrv2_aligned"
+
+
+class ComputeKind(StrEnum):
+    RECURRENT = "recurrent"
+    VECTOR = "vector"
+
+
+class ExecutorMode(StrEnum):
+    AI_CPU = "AI_CPU"
+    SDMA = "SDMA"
+    HOST = "HOST"
+    HOST_TS = "HOST_TS"
+    AIV = "AIV"
+    CCU_SCHED = "CCU_SCHED"
+
+
+class CommunicationEngine(StrEnum):
+    AICPU_SDMA = "aicpu_sdma"
+    CCU_MS = "ccu_ms"
+    CCU_SCHED = "ccu_sched"
+    AIV = "aiv"
+
+
+class CollectiveAlgorithm(StrEnum):
+    RECURSIVE_DOUBLING = "recursive_doubling"
+    HD = "hd"
+    RING = "ring"
+    DIRECT = "direct"
+    DOUBLE_RING = "double_ring"
+    FULLMESH = "fullmesh"
+    AUTO = "auto"
+    NONE = "none"
+
+
+class FabricScope(StrEnum):
+    NODE = "node"
+    INFER = "infer"
+    PACKAGE = "package"
+
+
+class SamplingPolicy(StrEnum):
+    TARGET_GREEDY = "target_greedy"
+
+
+class StepRole(StrEnum):
+    TARGET_VERIFY = "target_verify"
+
+
+class VectorTermKind(StrEnum):
+    REDUCE = "reduce"
+
+
+class VectorOperator(StrEnum):
+    MAX = "max"
+
+
+class LaunchInterface(StrEnum):
+    CANN = CANN_CALL_NAMESPACE
+    HCCL = "hccl"
+
+
+class BindingOrigin(StrEnum):
+    CALLER = "caller"
+
+
+class PrimitiveMode(StrEnum):
+    DISABLED = "disabled"
+
+
+class BusPolicy(StrEnum):
+    LEGACY_SCALAR = "legacy_scalar"
+
+
+class QueuePolicy(StrEnum):
+    FIFO = "fifo"
+
+
+class OperandTag(StrEnum):
+    SCALE = "scale"
+
+
+class FabricTransport(StrEnum):
+    SIO = "SIO"
+    HCCS = "HCCS"
+    UB = "UB"
+
+
+class StateDirection(StrEnum):
+    HOST_TO_HBM = "host_to_hbm"
+    HBM_TO_HOST = "hbm_to_host"
+
+
+class FabricProtocol(StrEnum):
+    HCCS_DIRECT_K8_MESH = "HCCS_DIRECT_K8_MESH"
+    HCCS_SW = "HCCS_SW"
+
+
+class CollectiveKindCode(StrEnum):
+    ALLGATHER = "allgather"
+    ALLREDUCE = "allreduce"
+
+
+class FabricSharing(StrEnum):
+    PER_PAIR = "per_pair"
+
+
+class ReductionOpCode(StrEnum):
+    PROD = "prod"
+
+
+class RateStatus(StrEnum):
+    PRESENT = "present"
+
+
+class ActivationOp(StrEnum):
+    CLIPPED_SWIGLU = "clipped_swiglu"
+    NONE = "none"
+    SWIGLU = "swiglu"
+    SITU = "situ"
+
+
+class ScaleRounding(StrEnum):
+    CEIL = "ceil"
+
+
+class TileFeature(StrEnum):
+    PAIRED_MIX = "paired_mix"
+
+
 AbiRole = Literal["input", "output", "weight", "operand", "parameter", "cache", "state", "scale", "bias", "producer", "consumer", "launch", "compute", "q", "k", "v", "query", "key", "value", "scratch", "workspace"]
 ActivationFusionMode = Literal["declared_onchip_handoff", "unfused_situ_eager_chain", "unfused_clipped_swiglu_eager_chain", "fused_clipped_swiglu", "fused_swiglu"]
 ActivationKind = Literal["none", "gelu", "gelu_new", "gelu_tanh", "gelu_pytorch_tanh", "quick_gelu", "silu", "situ", "swiglu", "clipped_swiglu", "geglu", "relu", "relu2", "sigmoid", "tanh", "squared_relu", "silu_and_mul", "swish", "swish_glu", "identity", "swiglu_clamped", "swigluoai", "swiglustep"]
 AttentionKind = Literal["mha", "gqa", "mqa", "mla", "dsa", "gdn", "kda", "linear", "full", "sliding_window", "sparse", "indexed", "latent", "diffusion", "vision"]
 AttentionViewKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "paged_gqa", "dense_gqa", "latent_mla", "transpose_batchmatmul", "paged_mla", "indexed_attention", "sparse_mla", "prefill_mla", "dense_gqa_tensor_views", "paged_gqa_tensor_views", "indexed_latent", "input", "output", "query", "shared_kv", "indices"]
-BarrierRole = Literal["kv_cache_ready", "input_ready", "shared_cache_dependency", "sequence_parallel_view", "draft_ready"]
+BarrierRole = Literal["kv_cache_ready", "input_ready", "shared_cache_dependency", "sequence_parallel_view", "draft_ready", "replica_complete"]
 CacheBasis = Literal["hadamard", "identity", "none", "quarot"]
 CacheKind = Literal["none", "gqa", "mla", "latent", "index_pool_tail", "indexer", "swa", "recurrent", "engram", "index_scale_store", "index_store", "cache"]
 CacheStoreKind = Literal["gqa_kv", "gqa_key", "gqa_value", "keypool_dual", "qsa_index_dual", "region_summary_dual", "dsa_index_carry"]
@@ -163,7 +538,7 @@ ModelCoverage = Literal["full", "body", "partial", "none", "complete", "text_bac
 ModelScope = Literal["target", "draft", "body", "vision", "projector", "diffusion", "head", "embedding", "full", "text_backbone", "full_checkpoint"]
 MoeCommMode = Literal["auto", "allgather", "alltoall", "alltoallv", "mc2", "dynamic", "ep_alltoall", "tp_join_reduce", "local_expert_reduce"]
 MoeExpectedPairing = Literal["paired", "unpaired", "dispatch_combine", "source", "forward", "transpose", "conditional_uniform_destination"]
-MoeRoutingBasis = Literal["probability_moments", "source_force_eplb_masked_integer_counts", "actual_zero", "explicit_token_routing_integer", "uniform_peer_payload", "local_expert_count_allgather", "group_mean", "rank_local", "source_integer_counts", "actual_counts", "expected_counts", "peer_assignment_matrix", "uniform", "source_force_eplb", "exact", "forced_balanced_integer_counts"]
+MoeRoutingBasis = Literal["probability_moments", "source_force_eplb_masked_integer_counts", "source_cursor_and_active_mask_exact_integer_matrix", "continuous_balanced_integer_counts", "continuous_cursor_exact_integer_matrix", "grouped_balanced_integer_counts", "grouped_token_destination_exact_matrix", "actual_zero", "explicit_token_routing_integer", "uniform_peer_payload", "local_expert_count_allgather", "group_mean", "rank_local", "source_integer_counts", "actual_counts", "expected_counts", "peer_assignment_matrix", "uniform", "source_force_eplb", "exact", "forced_balanced_integer_counts"]
 MoeTransportKind = Literal[
     "arch22_mc2_v2", "arch22_v2_per_token_int8",
     "arch35_fullmesh", "arch35_fullmesh_none", "arch35_fullmesh_mx", "arch35_fullmesh_mx32",
@@ -205,7 +580,7 @@ ProducerBasis = Literal["declared", "source", "caller", "catalog", "runtime", "i
 ProgramKind = Literal["dense_latent_attention_generic", "indexed_attention", "latent_attention", "paired_latent_attention", "matmul", "recurrent_vector", "attention", "vector", "collective", "memfabric", "embedding", "pointwise", "region"]
 ProjectionSchedule = Literal["quant_parallel_bfg_then_qkv_parallel_beta", "serial", "parallel", "fused"]
 QuantMode = Literal["none", "static", "dynamic", "dynamic_per_token", "static_per_tensor", "dynamic_mx32", "pd_mixed", "pdmix_prefill_dynamic", "pdmix_decode_static"]
-QuantScope = Literal["target", "draft", "none", "absorbed_dispatch_expert_input", "moe_dispatch_expert_input", "moe_received_expert_input", "moe_transport_expert_input"]
+QuantScope = Literal["target", "draft", "none", "dense", "absorbed_dispatch_expert_input", "moe_dispatch_expert_input", "moe_received_expert_input", "moe_transport_expert_input"]
 RecurrentKind = Literal["gdn", "kda", "mamba", "ssm"]
 RecurrentOperation = Literal["verify_compact_record", "scatter_publish", "gather", "scatter", "prepare", "commit", "publish", "load", "store", "restore", "snapshot", "scan", "update", "decode", "gather_read"]
 RecurrentStateContract = Literal["commit", "commit_boundary", "commit_intent", "commit_plan", "compact_record", "conv_compact", "conv_history_slots_history_channels", "state_publish", "inplace_per_query_checkpoint"]
@@ -227,7 +602,7 @@ SpeculativeMethod = Literal["none", "ngram", "ngram_gpu", "ngram_host", "eagle",
 StateObligationPlane: TypeAlias = Literal[
     "kv_k", "kv_v", "kv_latent", "dsa_index", "local_window_kv", "ssm", "conv", "offload_tier",
 ]
-StorageMode = Literal["device_bf16", "device_int8", "host_bf16", "host_int8", "host_uva", "host_pinned", "host", "device", "dense", "packed", "sparse", "paged", "none"]
+StorageMode = Literal["device_bf16", "device_int8", "device_mxfp8", "host_bf16", "host_int8", "host_uva", "host_pinned", "host", "device", "dense", "packed", "sparse", "paged", "none"]
 StructureBlock = Literal["attention", "ffn", "embedding", "head", "vision", "diffusion", "norm", "recurrent", "linear", "moe", "body", "residual"]
 StructureKind = Literal["dense_paged_latent", "mixed_quant_shared_kv", "situ", "attn_res_prefix", "compressed_attention", "dsa", "gdn", "kda", "mhc", "mla", "moe", "norm_gate", "pooled_indexer", "qkv_preprocess"]
 StructureRole = Literal["body", "residual", "attn_res_prefix_point", "kda_recurrent", "gdn_recurrent", "mla_prolog", "situ_quant", "attention", "ffn", "norm", "query", "key", "value", "output", "embedding", "compressor", "gated_rmsnorm", "gdn_chunk", "grouped_gate_up_act", "grouped_gate_up_activation_quant", "grouped_gate_up_situ_quant", "hc_post", "hc_pre", "kda_chunk", "key_pool", "lightning_indexer", "pool_key_indexer", "qkv_norm_rope", "quant_lightning_indexer", "router_selection"]

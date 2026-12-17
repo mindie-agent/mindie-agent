@@ -429,7 +429,6 @@ class _PreparedTaskFields:
     latency_from_first_service: bool = False
     hbm_bus_epoch: int = 0
     hbm_accounting: tuple[HbmAccountingEntry, ...] = ()
-    partial_placed_resources: frozenset[str] = _EMPTY_FROZENSET
     static_stable: bool = False
     explicit_units: int = 0
     effective_units: int = 0
@@ -480,7 +479,6 @@ class _PreparedTask(_PreparedTaskFields):
         latency_from_first_service: bool = False,
         hbm_bus_epoch: int = 0,
         hbm_accounting: tuple[HbmAccountingEntry, ...] = (),
-        partial_placed_resources: frozenset[str] = _EMPTY_FROZENSET,
         static_stable: bool = False,
         explicit_units: int = 0,
         effective_units: int = 0,
@@ -515,7 +513,7 @@ class _PreparedTask(_PreparedTaskFields):
             cohort_size, acquire_assigns, free_units, acquire_pools, static_id, fits_empty_pools, coupled_demand,
             coupled_cap_limit, coupled_rates, demand_keys, solo_rates, coupled_terms, uncoupled_res_info,
             pool_masks, cohort_widened, cohort_placements, latency_from_first_service, hbm_bus_epoch,
-            hbm_accounting, partial_placed_resources, static_stable, explicit_units, effective_units,
+            hbm_accounting, static_stable, explicit_units, effective_units,
         )
 
     @property
@@ -738,24 +736,24 @@ class _ProjectedTask:
         "cohort_members", "latency_from_first_service", "prepared",
     )
 
-    def __init__(self, task: _Task, comp_res: Set[str]) -> None:
-        self.remaining = {
+    def __init__(self, task: _ArbiterTask, comp_res: Set[str]) -> None:
+        self.remaining: dict[str, float] = {
             r: amt for r, amt in task.remaining.items()
             if amt > 0.0 and r in comp_res
         }
         caps = task.caps
-        self.caps = {r: caps[r] for r in self.remaining if r in caps} if caps else {}
+        self.caps: dict[str, float] = {r: caps[r] for r in self.remaining if r in caps} if caps else {}
         pl = task.placement
-        self.placement = {r: pl[r] for r in self.remaining if r in pl} if pl else {}
-        self.priority = task.priority
-        self.event = task.event
-        self.fifo_order = task.fifo_order
-        self.service = task.service
+        self.placement: dict[str, tuple[int, ...]] = {r: pl[r] for r in self.remaining if r in pl} if pl else {}
+        self.priority: int = task.priority
+        self.event: Event = task.event
+        self.fifo_order: Slot[tuple[int, int]] = task.fifo_order
+        self.service: dict[str, float] = task.service
         self.coupled = False
-        self.cohort_size = task.cohort_size
-        self.cohort_widened = task.cohort_widened
-        self.cohort_members = task.cohort_members
-        self.latency_from_first_service = task.latency_from_first_service
+        self.cohort_size: int = task.cohort_size
+        self.cohort_widened: Sequence[str] = task.cohort_widened
+        self.cohort_members: tuple[tuple[str, tuple[tuple[int, ...], ...]], ...] = task.cohort_members
+        self.latency_from_first_service: bool = task.latency_from_first_service
         self.prepared = EMPTY_SLOT
 
 

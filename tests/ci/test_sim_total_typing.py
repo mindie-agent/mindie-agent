@@ -364,7 +364,7 @@ def test_tt04_bag_rejects_assigned_parallel_tuple_indices(tree: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("directory", ["ir", "hub", "rewrite", "optimization", "prediction"])
+@pytest.mark.parametrize("directory", ["ir", "hub", "hub/lowering", "modeling", "prediction"])
 @pytest.mark.parametrize(("module", "function"), [("json", "loads"), ("yaml", "safe_load"), ("ast", "literal_eval")])
 def test_tt04_domain_rejects_deserializers(tree: Path, directory: str, module: str, function: str) -> None:
     write(tree, f"{gate.SIM_PATH}/{directory}/deserialize.py", f"""
@@ -1656,17 +1656,25 @@ def test_pre_gate_runs_protected_checker_for_gate_changes(repo: Path, capsys: py
 
 
 def run_live_gate(*args: str, expected_exit: int | None = 0) -> dict:
-    code, out, err = gate.managed(
-        ROOT, sys.executable, str(ROOT / "scripts/ci/check_sim_total_typing.py"), "--repo", str(ROOT),
-        "--json", *args,
-    )
+    from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
+
+    # The gate's internal runner bounds individual git/mypy calls at 120 s.
+    # This outer process also scans the full tree before it starts mypy.
+    result = run_owned(ProcessSpec(
+        (sys.executable, str(ROOT / "scripts/ci/check_sim_total_typing.py"), "--repo", str(ROOT), "--json", *args),
+        cwd=ROOT, deadline=Deadline.from_timeout(360),
+    ))
+    assert not result.timed_out and not result.cancelled
+    assert not result.stdout_truncated and not result.stderr_truncated
+    code, out, err = result.exit_code, result.stdout, result.stderr
     assert code in (0, 1) and (expected_exit is None or code == expected_exit), (out.decode(), err.decode())
     result = json.loads(out)
     assert result["status"] == ("PASS" if code == 0 else "FAIL")
     return result
 
 
-@pytest.mark.case_timeout(120)
+# A complete 495k-line semantic scan takes about 185 s on the ARM CPU runner.
+@pytest.mark.case_timeout(720)
 def test_live_repo_baseline() -> None:
     # Slice 5r0-s3 adds the gate while 5r0-s1 repairs the pinned IR and schema.
     diff, _, _ = gate.managed(ROOT, "git", "diff", "--quiet", "05b138f48c5ffdb6109fe5fac57dbe6efae8a194", "--",
@@ -1716,7 +1724,8 @@ def test_live_repo_baseline() -> None:
         }
 
 
-@pytest.mark.case_timeout(60)
+# Generate both inventories independently under xdist.
+@pytest.mark.case_timeout(600)
 def test_live_repo_baseline_is_deterministic(tmp_path: Path) -> None:
     first, second = tmp_path / "first.json", tmp_path / "second.json"
     run_live_gate("--generate-baseline", str(first))

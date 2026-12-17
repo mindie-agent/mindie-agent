@@ -8,13 +8,13 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Pure SSA LogicalOpNode contract assembly.
+"""Primitive SSA contract inference.
 
 [Role] Derive all strongly-typed ``ir/`` sub-contracts (``ports``, ``quant``,
   ``sharding``, ``execution``, ``capture``, ``stage``, ``requests``, ``stream``,
-  ``source_boundary``) directly onto native ``LogicalOpNode`` records emitted by
+  ``source_boundary``) for the unpublished operation arguments supplied by
   ``LogicalGraphBuilder``.
-[Invariants] ``_build_logical_node`` emits pure SSA records with zero parallel
+[Invariants] ``_primitive_spec`` returns typed construction parameters with zero parallel
   legacy shapes or precomputed scalar budgets, ignores ``recipe``, and emits
   zero deprecated ``ports.input_shape``/``ports.output_shape`` slots.
 [Timeouts & Locks] Pure O(nodes) construction; no I/O or locks.
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from itertools import accumulate
 
 from mindie_agent.sim.ir import (
     leaf_specs,
@@ -37,9 +38,9 @@ from mindie_agent.sim.ir import (
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.logical_graph import (
-    LogicalOpNode,
     LogicalRole,
     SourceBoundaryKind,
+    TensorSpec,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.ssa.infer import _expand_sharded_shape
@@ -65,11 +66,12 @@ from mindie_agent.sim.prediction.ssa.params import (
     RotaryParams,
     SparseIndexerParams,
     SsaBridgePhase,
+    SsaOpSpec,
     StateTransactionParams,
     SyncBarrierParams,
     VectorSsaParams,
-    _EmittedRecord,
     _logical_bytes,
+    _PrimitiveCall,
 )
 from mindie_agent.sim.schema.tensors import TensorValue
 
@@ -206,10 +208,10 @@ def _lowering_from_native_call(
 
 
 def _matmul_contracts(
-    record: _EmittedRecord, mm: MatmulParams,
+    record: _PrimitiveCall, mm: MatmulParams,
 ) -> tuple[op_contracts.OpQuantContract, op_execution_contracts.OpExecutionContract]:
     in_dtype = record.inputs[0][1].dtype
-    out_dtype = record.node.logical_outputs[0].dtype
+    out_dtype = record.spec.logical_outputs[0].dtype
     w_dtype = mm.weight_dtype.value_or(in_dtype)
     compute_dt = mm.compute_dtype.value_or(in_dtype)
     quant = op_contracts.OpQuantContract(
@@ -227,12 +229,12 @@ def _matmul_contracts(
 
 
 def _grouped_matmul_contracts(
-    record: _EmittedRecord, gm: GroupedMatmulParams, shape: tuple[int, ...],
+    record: _PrimitiveCall, gm: GroupedMatmulParams, shape: tuple[int, ...],
 ) -> tuple[
     op_contracts.OpQuantContract, op_execution_contracts.OpExecutionContract,
     tuple[op_domain_contracts.TensorGeometry, ...],
 ]:
-    in_val, out_dtype = record.inputs[0][1], record.node.logical_outputs[0].dtype
+    in_val, out_dtype = record.inputs[0][1], record.spec.logical_outputs[0].dtype
     in_dtype, w_dtype = in_val.dtype, gm.weight_dtype.value_or(in_val.dtype)
     compute_dt = gm.compute_dtype.value_or(in_dtype)
     m_dim = math.prod(in_val.layout.shape[:-1]) if len(in_val.layout.shape) > 1 else 1
@@ -252,9 +254,13 @@ def _grouped_matmul_contracts(
         matrix_epilogue=gm.epilogue,
     )
     allocated = gm.capacity_rows.value_or(m_dim)
+    group_list = (
+        tuple(accumulate(gm.group_rows)) if gm.group_list_encoding == "cumsum"
+        else gm.group_rows if gm.group_list_encoding == "count" else ()
+    )
     grouped_params = leaf_specs.GroupedMatrixParams(
-        group_rows=gm.group_rows, group_list=gm.group_rows if gm.group_list_encoding == "count" else (),
-        group_list_type=gm.group_list_encoding if gm.group_rows else "none", allocated_rows=allocated,
+        group_rows=gm.group_rows, group_list=group_list,
+        group_list_type=gm.group_list_encoding, allocated_rows=allocated,
     )
     execution = op_execution_contracts.OpExecutionContract(
         lowering=op_execution_contracts.OpLoweringContract(
@@ -267,7 +273,7 @@ def _grouped_matmul_contracts(
             matrix_capacity_rows=gm.capacity_rows,
             matrix_input_capacity_shape=Slot.of((gm.capacity_rows.value, k_dim)) if gm.capacity_rows.present else EMPTY_SLOT,
             matrix_output_capacity_shape=Slot.of((gm.capacity_rows.value, n_dim)) if gm.capacity_rows.present else EMPTY_SLOT,
-            group_list_values=Slot.of(gm.group_rows) if gm.group_rows else EMPTY_SLOT,
+            group_list_values=Slot.of(group_list) if group_list else EMPTY_SLOT,
             grouped=Slot.of(grouped_params), mx_quant=gm.mx_quant,
         )),
     )
@@ -282,7 +288,7 @@ def _grouped_matmul_contracts(
 
 
 def _attention_contracts(
-    record: _EmittedRecord, attn: AttentionParams, shape: tuple[int, ...],
+    record: _PrimitiveCall, attn: AttentionParams, shape: tuple[int, ...],
     tensor_inputs: tuple[op_domain_contracts.TensorGeometry, ...],
 ) -> tuple[
     op_contracts.OpQuantContract, op_execution_contracts.OpExecutionContract,
@@ -365,27 +371,41 @@ def _vector_contracts(
     return quant, execution
 
 
-def _build_logical_node(
-    record: _EmittedRecord,
+def quant_output_contract(
+    in_dtype: DTypeCode, width: int, scale_spec: TensorSpec, dq: DynamicQuantParams,
+) -> op_contracts.OpQuantContract:
+    """Share scale geometry across a quantizer and a quantized epilogue."""
+    return op_contracts.OpQuantContract(
+        input_format=Slot.of(op_enums.parse_numeric_format(in_dtype.value)),
+        output_format=Slot.of(op_enums.parse_numeric_format(dq.payload_dtype.value)),
+        activation_group_size=Slot.of(width if dq.group == 0 else dq.group),
+        activation_scale_shape=Slot.of(scale_spec.shape),
+        activation_scale_format=Slot.of(op_enums.parse_scale_format(dq.scale_dtype.value)),
+        activation_scale_bytes=Slot.of(float(scale_spec.logical_bytes)),
+    )
+
+
+def _primitive_spec(
+    record: _PrimitiveCall,
     *,
-    stage: int,
     requests: tuple[str, ...],
     role: LogicalRole,
-    layer_idx: int | None = None,
     stream: str = "",
-) -> LogicalOpNode:
-    """Assemble one complete, strongly-typed SSA ``LogicalOpNode`` directly from ``record``."""
-    node = record.node
+) -> SsaOpSpec:
+    """Infer the primitive contracts before applying the stack declarations."""
+    node = record.spec
     primary_out = node.logical_outputs[0] if node.logical_outputs else None
     primary_val = record.outputs[0] if record.outputs else None
     shape = primary_out.shape if primary_out is not None else ()
     storage_shape = (
         primary_val.layout.storage_shape if primary_val.layout.storage_shape else shape
     ) if primary_val is not None else ()
-    input_bindings = tuple(dict.fromkeys((
+    # Ports are positional. Separate affine views of one output (e.g.
+    # gathered latent Q and RoPE) must retain both operand positions.
+    input_bindings = tuple(
         op_contracts.PortBindingRecord(NodeId(v.producer), PortName(str(v.output)))
         for _, v in record.inputs if v.producer
-    ), True))
+    )
     control_edges = tuple(op_contracts.ControlEdgeRecord(NodeId(dep)) for dep in node.control_deps)
     tensor_inputs = tuple(_tensor_geometry(p, v) for p, v in record.inputs)
     tensor_outputs = tuple(_tensor_geometry(PortName(str(v.output)), v) for v in record.outputs)
@@ -413,14 +433,7 @@ def _build_logical_node(
             case DynamicQuantParams() as dq:
                 in_dtype, scale_spec = record.inputs[0][1].dtype, node.logical_outputs[1]
                 tensor_outputs, primary_port = (), Slot.of(_PAYLOAD_PORT)
-                quant = op_contracts.OpQuantContract(
-                    input_format=Slot.of(op_enums.parse_numeric_format(in_dtype.value)),
-                    output_format=Slot.of(op_enums.parse_numeric_format(dq.payload_dtype.value)),
-                    activation_group_size=Slot.of(shape[-1] if dq.group == 0 else dq.group),
-                    activation_scale_shape=Slot.of(scale_spec.shape),
-                    activation_scale_format=Slot.of(op_enums.parse_scale_format(dq.scale_dtype.value)),
-                    activation_scale_bytes=Slot.of(float(scale_spec.logical_bytes)),
-                )
+                quant = quant_output_contract(in_dtype, shape[-1], scale_spec, dq)
                 execution = op_execution_contracts.OpExecutionContract(
                     lowering=op_execution_contracts.OpLoweringContract(
                         native_kind=Slot.of(SymbolName("DynamicMxQuant" if dq.mx_block else "DynamicQuant")),
@@ -540,9 +553,17 @@ def _build_logical_node(
                         assembled_shape=Slot.of(_expand_sharded_shape(shape, nv.sharding_spec)),
                     )
                 execution = op_execution_contracts.OpExecutionContract(lowering=_lowering_from_native_call(nv.native_call))
-            case RotaryParams():
+            case RotaryParams() as rotary:
                 if primary_out is not None:
                     quant = op_contracts.OpQuantContract(output_dtype=Slot.of(primary_out.dtype))
+                if node.semantics.present and isinstance(node.semantics.value, op_semantics.RotaryPositionalSemantics):
+                    head, width = Slot.of(shape[-1]), Slot.of(rotary.rope_dim)
+                    logical_attrs = replace(logical_attrs, head_dim=head, qk_rope_head_dim=width)
+                    kernel = Slot.of(SymbolName("_triton_rope"))
+                    execution = op_execution_contracts.OpExecutionContract(
+                        lowering=op_execution_contracts.OpLoweringContract(native_kind=kernel),
+                        attention=op_execution_contracts.OpAttentionContract(head_dim=head, rotary_dim=width),
+                    )
             case FillParams() as fl:
                 quant = op_contracts.OpQuantContract(output_dtype=Slot.of(fl.dtype))
             case SyncBarrierParams() as sb:
@@ -567,13 +588,8 @@ def _build_logical_node(
         published_call_output=Slot.of(PortName(node.published_call_output_port.value)) if node.published_call_output_port.present else EMPTY_SLOT,
         materialized=Slot.of(False) if node.semantic_kind == "view" else EMPTY_SLOT,
     )
-    eff_layer = node.layer_idx if layer_idx is None else layer_idx
-    eff_stream = record.stream if record.stream else (event_stream if event_stream else stream)
     return replace(
-        node, layer_idx=eff_layer, role=role, logical_attrs=logical_attrs, ports=ports,
-        quant=quant, sharding=sharding, execution=execution, capture=record.capture,
-        stage=stage, requests=requests, stream=eff_stream, source_boundary=source_boundary,
-        port_geometries=record.port_geometries, state_aliases=record.state_aliases,
-        state_transactions=record.state_transactions, cross_stream_events=record.cross_stream_events,
-        padding_plan=record.padding_plan, capture_intent=record.capture_intent,
+        node, role=role, requests=requests, stream=node.stream or event_stream or stream,
+        logical_attrs=logical_attrs, ports=ports, quant=quant, sharding=sharding,
+        execution=execution, source_boundary=source_boundary,
     )

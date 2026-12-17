@@ -10,7 +10,6 @@
 
 import hashlib
 import json
-from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 
@@ -20,16 +19,15 @@ from mindie_agent.integrations.sim_adapter import load_sim_calibration_bundle
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.primitives.loader import load_primitives, verify_calibration_bundle
 from mindie_agent.workflows import calibrate_stack
-from mindie_agent.workflows.api import CampaignState, FailureClass, UnitState, WorkflowRunOptions
+from mindie_agent.workflows.api import FailureClass, UnitState, WorkflowRunOptions
 from mindie_agent.workflows.calibrate_stack import (
     CalibrationBundleIntegrityError,
     load_calibration_bundle,
+    read_calibration_manifest,
     run_calibrate_stack,
 )
-from mindie_agent.workflows.calibration_staging import read_calibration_manifest
 from mindie_agent.workflows.cli import main
 from mindie_agent.workflows.kernel import inspect_campaign
-from mindie_agent.workflows.profile_capture import resume_profile_capture, run_profile_capture
 
 
 def _write_fit_capture(path: Path, index: int) -> str:
@@ -140,55 +138,22 @@ def test_structured_holdout_custody_rejects_nested_blackbox(tmp_path: Path, proh
     assert not output.exists()
 
 
-@pytest.mark.tier0
-def test_capture_permanent_preflight_error_and_readonly_preview(tmp_path: Path) -> None:
-    options = WorkflowRunOptions(state_dir=tmp_path / "campaigns", campaign_id="missing")
-    summary = run_profile_capture({
-        "mode": "framework_torch_npu", "command": [str(tmp_path / "missing-executable")],
-    }, options=options)
-    assert summary.state is CampaignState.FAILED
-    assert summary.error_code == "CAPTURE_EXECUTABLE_NOT_FOUND"
-    assert summary.error_stage == "S0_PREFLIGHT_ENV"
-    assert summary.evidence_count == 0
-    preview = resume_profile_capture("missing", options=replace(options, dry_run=True))
-    assert preview.counts["would_execute"] == 0
-    assert preview.preflight["submission"] == "not_sent"
-
-
 @pytest.mark.tier1
-def test_capture_cached_forecast_matches_execution(tmp_path: Path) -> None:
-    options = WorkflowRunOptions(state_dir=tmp_path / "campaigns", campaign_id="capture")
-    calls: list[str] = []
-    spec = {
-        "mode": "framework_torch_npu", "command": ["python3", "-V"],
-        "shapes": [{"batch": 1, "seq": seq} for seq in range(64, 99)],
-    }
-
-    def capture(ctx, _cell, _plan):
-        calls.append(ctx.unit_spec.unit_id)
-        trace = ctx.work_dir / "trace"
-        trace.mkdir()
-        (trace / "kernel_details.csv").write_text("Name,Duration(us)\nMatMul,10\n", encoding="utf-8")
-        return {"status": "succeeded", "trace_dir": str(trace)}
-
-    def analyze(_ctx, _entry, _spec):
-        return {"ok": True, "decomposition": {"step_ms": 0.01}}
-
-    first = run_profile_capture(spec, options=options, capture_runner=capture, analyze_runner=analyze)
-    assert first.exit_code is ExitCode.OK
-    assert first.evidence_count == 35
-    assert len(calls) == 35
-    preview = resume_profile_capture("capture", options=replace(options, dry_run=True), capture_runner=capture)
-    assert preview.counts["would_execute"] == 0
-    assert preview.counts["would_skip_cache"] == 39
-    second = resume_profile_capture("capture", options=options, capture_runner=capture, analyze_runner=analyze)
-    assert second.counts == first.counts
-    assert len(calls) == 35
-
-
-@pytest.mark.tier1
-@pytest.mark.parametrize("elapsed", [None, 10.0])
-def test_holdout_matches_device_elapsed_only(tmp_path: Path, elapsed: float | None) -> None:
+@pytest.mark.parametrize(
+    ("elapsed", "placement", "matched"),
+    [
+        (None, {"rank_id": 0}, False),
+        (10.0, {"rank_id": 0}, True),
+        (10.0, {"rank_id": "0", "replica_id": "0"}, True),
+        (10.0, {"rank_id": False}, False),
+        (10.0, {"rank_id": 0, "dp": 2}, False),
+        (10.0, {"rank_id": 0, "replica_id": 1}, False),
+    ],
+    ids=("None", "10.0", "explicit-replica", "bool-rank", "ambiguous-dp", "other-replica"),
+)
+def test_holdout_matches_device_elapsed_only(
+    tmp_path: Path, elapsed: float | None, placement: dict[str, int | str], matched: bool,
+) -> None:
     captures = [tmp_path / f"capture{index}.json" for index in (1, 2)]
     for index, path in enumerate(captures, 1):
         _write_fit_capture(path, index)
@@ -202,7 +167,7 @@ def test_holdout_matches_device_elapsed_only(tmp_path: Path, elapsed: float | No
     observations.write_text(json.dumps({"cases": [{
         "model": model, "phase": "prefill", "scope": "model", "batch_size": 1,
         "input_len": 128, "output_len": 4, "elapsed_span_ms": elapsed,
-        "busy_union_ms": 3.0, "rank_id": 0, "step": 4,
+        "busy_union_ms": 3.0, "step": 4, **placement,
         "measurement_basis": "device_elapsed", "window": {"start_ns": 0, "end_ns": 10_000_000},
     }]}), encoding="utf-8")
     output = tmp_path / "output"
@@ -211,10 +176,11 @@ def test_holdout_matches_device_elapsed_only(tmp_path: Path, elapsed: float | No
         model_spec_or_id=model, out_dir=output,
         options=WorkflowRunOptions(state_dir=tmp_path / "campaigns", campaign_id="holdout"),
     )
-    if elapsed is None:
+    if not matched:
         assert summary.error_code == "ZERO_MATCHED_SIM_COMPARISONS"
         assert not output.exists()
         return
+    assert elapsed is not None
     assert summary.exit_code is ExitCode.OK, summary.message
     bundle, manifest_file = read_calibration_manifest(output, failure=ValueError)
     load_sim_calibration_bundle(manifest_file, target_sku="Ascend950DT_9582")
@@ -222,5 +188,7 @@ def test_holdout_matches_device_elapsed_only(tmp_path: Path, elapsed: float | No
     assert bundle["holdout_capture_hashes"] == [hashlib.sha256(observations.read_bytes()).hexdigest()]
     paired, = bundle["sim_alignment"]["holdout_comparisons"]
     assert paired["measured_device_elapsed_ms"] == elapsed
-    assert "P01_datacopy.hbm_read_bytes_per_s" in paired["applied_metrics"]
+    assert paired["changed_kernel_families"]
+    assert paired["applied_metrics"] == {"P01_datacopy.hbm_read_bytes_per_s": pytest.approx(1.015e12)}
+    assert paired["baseline_receipt_sha256"] != paired["calibrated_receipt_sha256"]
     assert paired["baseline_signed_residual_ms"] == pytest.approx(paired["baseline_device_elapsed_ms"] - elapsed)

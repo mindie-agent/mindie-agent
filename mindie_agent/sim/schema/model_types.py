@@ -40,11 +40,12 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Literal, TypedDict, TypeVar, overload
 
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, DTypeCode
 from mindie_agent.sim.ir.feature_plan import (
     CacheAllocatorKind,
     DcpOutputMergeKind,
@@ -81,6 +82,60 @@ Q_OUTPUT_GATE_KINDS = frozenset({"none", "elementwise", "headwise"})
 Q_GATE_PROJECTIONS = frozenset({"packed_q", "separate"})
 HC_FINAL_COLLAPSE_MODES = frozenset({"learned", "mean", "none"})
 GDN_LAYOUTS = frozenset({"standard", "interleaved"})
+
+
+class LayerAttention(StrEnum):
+    PROJECTION_ONLY = "projection_only"
+    MHA = "mha"
+    GQA = "gqa"
+    MQA = "mqa"
+    MLA = "mla"
+    DSA = "dsa"
+    SWA = "swa"
+    CSA = "csa"
+    CSA2 = "csa2"
+    HCA = "hca"
+    GDN = "gdn"
+    KDA = "kda"
+    MAMBA = "mamba"
+
+
+class LayerFfn(StrEnum):
+    NONE = "none"
+    DENSE = "dense"
+    DENSE_SPLIT = "dense_split"
+    MOE = "moe"
+
+
+class FfnActivation(StrEnum):
+    GEGLU = "geglu"
+    GELU = "gelu"
+    GELU_PYTORCH_TANH = "gelu_pytorch_tanh"
+    GELU_TANH = "gelu_tanh"
+    QUICK_GELU = "quick_gelu"
+    SILU = "silu"
+    SITU = "situ"
+    SWIGLU = "swiglu"
+    SWIGLUOAI = "swigluoai"
+    SWIGLU_CLAMPED = "swiglu_clamped"
+
+
+class RouterMode(StrEnum):
+    HASH = "hash"
+    SIGMOID = "sigmoid"
+    SQRTSOFTPLUS = "sqrtsoftplus"
+    SOFTMAX = "softmax"
+
+
+class LayerCacheKind(StrEnum):
+    DENSE = "dense"
+    WINDOW_COMPRESSED = "window_compressed"
+
+
+class MlaVariant(StrEnum):
+    NONE = "none"
+    LATENT_MLA = "latent_mla"
+    LATENT_MQA = "latent_mqa"
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +566,36 @@ class LayerPlan(_LayerPlanFields):
     @property
     def indexer_executes(self) -> bool:
         return bool(self.indexer)
+
+    @property
+    def uses_mla(self) -> bool:
+        return self.attention == LayerAttention.MLA
+
+    @property
+    def uses_moe(self) -> bool:
+        return self.ffn == LayerFfn.MOE or self.num_experts > 0
+
+    @property
+    def activation_kind(self) -> FfnActivation:
+        return FfnActivation(self.ffn_activation.strip().lower())
+
+    @property
+    def uses_gelu(self) -> bool:
+        return self.activation_kind in {
+            FfnActivation.GEGLU, FfnActivation.GELU, FfnActivation.GELU_TANH, FfnActivation.GELU_PYTORCH_TANH,
+        }
+
+    @property
+    def router_kind(self) -> RouterMode:
+        return RouterMode(self.router_mode.strip().lower())
+
+    @property
+    def uses_window_compressed_cache(self) -> bool:
+        return self.cache_kind == LayerCacheKind.WINDOW_COMPRESSED
+
+    @property
+    def uses_latent_mqa(self) -> bool:
+        return self.mla_variant == MlaVariant.LATENT_MQA
 
     @property
     def mla_do_rope(self) -> bool:
@@ -1044,6 +1129,40 @@ class DFlashScorer:
         }
 
 
+class DraftKind(StrEnum):
+    MTP = "mtp"
+    EAGLE = "eagle"
+    EAGLE3 = "eagle3"
+    DFLASH = "dflash"
+    DSPARK = "dspark"
+    MTP_DSPARK = "mtp_dspark"
+    STANDALONE = "standalone_draft"
+
+
+class DraftExecutionMode(StrEnum):
+    STACK = "stack"
+    SEQUENTIAL_MTP = "sequential_mtp"
+    CYCLIC_NEXTN = "cyclic_nextn"
+    MULTI_MODULE_MTP = "multi_module_mtp"
+    BLOCK_DSPARK = "block_dspark"
+    EAGLE3_SERIAL = "eagle3_serial"
+
+
+class DraftInputMode(StrEnum):
+    CONCAT = "concat"
+    PROJECTED_CONCAT = "projected_concat"
+    DUAL_NORMALIZED = "dual_normalized"
+    NORMALIZED_CONCAT = "normalized_concat"
+
+
+class ContextProjectionMode(StrEnum):
+    NONE = "none"
+    FUSED_KV_BANK = "fused_kv_bank"
+    PER_LAYER_QKV = "per_layer_qkv"
+    MLA_PROLOG = "mla_prolog"
+    SHARED_COMPRESSED_KV = "shared_compressed_kv"
+
+
 @dataclass(frozen=True, slots=True)
 class _DraftSpecFields:
     kind: str
@@ -1326,6 +1445,37 @@ class DraftSpec(_DraftSpecFields):
         return not (self.noncausal_query_block or self.sliding_window_non_causal)
 
     @property
+    def uses_parallel_block(self) -> bool:
+        return (
+            self.kind in {DraftKind.DFLASH, DraftKind.DSPARK, DraftKind.MTP_DSPARK}
+            or self.noncausal_query_block or self.execution_mode == DraftExecutionMode.BLOCK_DSPARK
+        )
+
+    @property
+    def uses_shared_compressed_context_kv(self) -> bool:
+        return self.context_projection_mode == ContextProjectionMode.SHARED_COMPRESSED_KV
+
+    @property
+    def uses_fused_context_kv(self) -> bool:
+        return self.context_projection_mode == ContextProjectionMode.FUSED_KV_BANK
+
+    @property
+    def uses_mla_context_prolog(self) -> bool:
+        return self.context_projection_mode == ContextProjectionMode.MLA_PROLOG
+
+    @property
+    def uses_block_vocab_embedding(self) -> bool:
+        return self.kind == DraftKind.DFLASH or self.uses_shared_compressed_context_kv
+
+    @property
+    def supports_block_sequence_parallel(self) -> bool:
+        """Shard DSpark queries except for dense MLA and replicated dense KV banks."""
+        return self.kind in {DraftKind.DSPARK, DraftKind.MTP_DSPARK} and self.uses_parallel_block and any(
+            layer.uses_moe or (not layer.uses_mla and not (self.independent_context and self.uses_fused_context_kv))
+            for layer in self.layer_plans
+        )
+
+    @property
     def enable_confidence_head(self) -> bool:
         return self.confidence_enabled
 
@@ -1596,6 +1746,53 @@ def _norm_formats(raw: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ..
             raise ModelingError("quant_norm_format_unsupported:" + fmt)
         parsed.append((role, canonical))
     return tuple(sorted(parsed))
+
+
+class EngramStorageMode(StrEnum):
+    """Independent physical table representation, including the scale plane."""
+
+    DEVICE_BF16 = "device_bf16"
+    DEVICE_INT8_FP32 = "device_int8_fp32"
+    DEVICE_MXFP8_E8M0 = "device_mxfp8_e8m0"
+    HOST_FP8_E8M0 = "host_fp8_e8m0"
+    SOURCE_FP8_E8M0 = "source_fp8_e8m0"
+
+    @property
+    def device_int8(self) -> bool:
+        return self is EngramStorageMode.DEVICE_INT8_FP32
+
+    @property
+    def device_quantized(self) -> bool:
+        return self in {self.DEVICE_INT8_FP32, self.DEVICE_MXFP8_E8M0}
+
+    @property
+    def payload_dtype(self) -> DTypeCode:
+        if self is self.DEVICE_BF16:
+            return DTypeCode.BF16
+        return DTypeCode.INT8 if self.device_int8 else DTypeCode.FP8_E4M3
+
+    @property
+    def scale_bytes(self) -> int:
+        if self is self.DEVICE_BF16:
+            return 0
+        return _FP32_ELEMENT_BYTES if self.device_int8 else 1
+
+    def row_bytes(self, width: int, *, scales: bool = True) -> int:
+        payload = width * (2 if self is self.DEVICE_BF16 else 1)
+        return payload + (_ceil_div(width, MX_SCALE_GROUP_SIZE) * self.scale_bytes if scales else 0)
+
+    def bind(self, quant: QuantSpec) -> QuantSpec:
+        exclusions = quant.exclusions
+        if self.device_quantized:
+            exclusions = tuple(key for key in exclusions if key not in _TABLE_EXCLUSIONS)
+        return replace(quant, engram_table_mode=self, exclusions=exclusions)
+
+
+class _TableCategory(StrEnum):
+    ENGRAM = "engram_table"
+
+
+_TABLE_EXCLUSIONS = frozenset({"ple", "ple_table", _TableCategory.ENGRAM})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1986,9 +2183,9 @@ class QuantSpec(_QuantSpecFields):
                 rows, cols, category, source=source, include_scales=False, expert_id=expert_id,
             )
         fmt = self.source_format_for(category) if source else self.format_for(category)
-        if str(category) == "engram_table":
-            mode = "host_fp8_e8m0" if source else self.engram_table_mode
-            return float(rows * cols * (2 if mode == "device_bf16" else 1))
+        if category == _TableCategory.ENGRAM:
+            mode = EngramStorageMode.SOURCE_FP8_E8M0 if source else EngramStorageMode(self.engram_table_mode)
+            return float(rows * mode.row_bytes(cols, scales=False))
         if fmt in {"bf16", "bfloat16", "fp16", "float16"}:
             return float(rows * cols * 2)
         if fmt in {"fp32", "float32"}:
@@ -2017,15 +2214,9 @@ class QuantSpec(_QuantSpecFields):
         scale_bytes = self.scale_bytes if source else self.execution_weight_scale_bytes()
         metadata_columns = (1 if self.int8_weight_metadata == "scale_only" else 2) if source else (
             1 if self.execution_int8_weight_metadata() == "scale_only" else 2)
-        if str(category) == "engram_table":
-            mode = "host_fp8_e8m0" if source else self.engram_table_mode
-            if mode == "device_bf16":
-                return float(rows * cols * 2)
-            if mode == "device_int8_fp32":
-                return float(rows * cols + rows * _ceil_div(cols, MX_SCALE_GROUP_SIZE) * _FP32_ELEMENT_BYTES)
-            if mode in {"host_fp8_e8m0", "source_fp8_e8m0"}:
-                return float(rows * cols + rows * _ceil_div(cols, MX_SCALE_GROUP_SIZE))
-            raise ModelingError(f"catalog_engram_table_mode_unsupported:{mode}")
+        if category == _TableCategory.ENGRAM:
+            mode = EngramStorageMode.SOURCE_FP8_E8M0 if source else EngramStorageMode(self.engram_table_mode)
+            return float(rows * mode.row_bytes(cols))
         if fmt in {"bf16", "bfloat16", "fp16", "float16"}:
             return float(rows * cols * 2)
         if fmt in {"fp32", "float32"}:
@@ -2085,9 +2276,7 @@ class QuantSpec(_QuantSpecFields):
 
     @property
     def engram_table_format(self) -> str:
-        if self.engram_table_mode == "device_bf16":
-            return "bf16"
-        return "int8" if self.engram_table_mode == "device_int8_fp32" else "fp8_e4m3"
+        return EngramStorageMode(self.engram_table_mode).payload_dtype.value
 
     def logical_parameters(self, rows: int, cols: int) -> int:
         return int(rows) * int(cols)
@@ -2429,27 +2618,12 @@ class EngramSpec:
 
     @property
     def row_bytes(self) -> float:
-        width = int(self.width)
-        if self.storage_mode == "device_bf16":
-            return float(width * 2)
-        if self.storage_mode == "device_int8_fp32":
-            return float(width + _ceil_div(width, MX_SCALE_GROUP_SIZE) * _FP32_ELEMENT_BYTES)
-        if self.storage_mode == "host_fp8_e8m0":
-            return float(width + _ceil_div(width, MX_SCALE_GROUP_SIZE))
-        raise ModelingError(f"catalog_engram_storage_mode_unsupported:{self.storage_mode}")
+        return float(EngramStorageMode(self.storage_mode).row_bytes(self.width))
 
     def table_storage_bytes(self, *, source: bool = False, node_rows: Slot[int] = EMPTY_SLOT) -> float:
-        total = 0.0
-        nodes = node_rows
-        for table in self.tables:
-            rows = math.ceil(table.rows / nodes.value) if nodes.present and nodes.value > 1 else table.rows
-            if source or self.storage_mode not in {"device_bf16", "device_int8_fp32"}:
-                total += rows * (table.width + _ceil_div(table.width, MX_SCALE_GROUP_SIZE))
-            elif self.storage_mode == "device_bf16":
-                total += rows * table.width * 2
-            else:
-                total += rows * (table.width + _ceil_div(table.width, MX_SCALE_GROUP_SIZE) * _FP32_ELEMENT_BYTES)
-        return float(total)
+        mode = EngramStorageMode.SOURCE_FP8_E8M0 if source else EngramStorageMode(self.storage_mode)
+        nodes = max(1, node_rows.value_or(1))
+        return float(sum(_ceil_div(table.rows, nodes) * mode.row_bytes(table.width) for table in self.tables))
 
     def to_dict(self) -> JsonObject:
         return {

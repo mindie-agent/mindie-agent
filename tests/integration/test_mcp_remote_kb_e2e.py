@@ -61,6 +61,7 @@ HOST_REMOTE_TOOLS = {
     "oc": ("remote_read", "path", "remote_bash"),
     "omp": ("remote_read", "path", "remote_bash"),
     "wb": ("remote_Read", "file_path", "remote_Bash"),
+    "zcode": ("remote_Read", "file_path", "remote_Bash"),
 }
 
 pytestmark = pytest.mark.usefixtures("isolated_mcp_environment")

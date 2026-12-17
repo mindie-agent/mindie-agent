@@ -30,7 +30,7 @@ from mindie_agent.sim.hub import abi_resolver
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import _bind_triton_profile
+from mindie_agent.sim.hub.lowering.kernel_spec import bind_triton_profile
 from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
 from mindie_agent.sim.ir.hub_contracts import LayerQuantBinding, StackBindingPolicy
 from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
@@ -198,8 +198,13 @@ def _profile_operands(kernel: TritonKernel) -> tuple[
             return (replace(req, name="expanded_idx_mapping"),), (t("prompt_bin_mask", (17,), "int32"),), tile
         case TritonKernel.BINCOUNT:
             return (replace(ids, name="all_token_ids"),), (t("output_bin_counts", (64,), "int32"),), tile
-        case TritonKernel.PACK_T1_PEER:
-            return (t("output_words", (3, 64)),), (t("send", (3, 132), "uint8"),), empty
+        case TritonKernel.PACK_T1_PEER | TritonKernel.PACK_TOKEN_PEER | TritonKernel.PACK_TOKEN_PEER_TILED:
+            tokens = 1 if kernel == TritonKernel.PACK_T1_PEER else 4
+            heads = 128 if kernel == TritonKernel.PACK_TOKEN_PEER_TILED else 32
+            return (
+                (t("output_words", (tokens * heads * 2, 256), "int32"), t("lse", (tokens, heads * 2, 1), "fp32")),
+                (t("send", (2, tokens * heads * 257), "int32"),), empty,
+            )
     raise AssertionError(f"missing Triton witness: {kernel}")
 
 
@@ -270,7 +275,7 @@ def check_closure(registry: DefaultLeafFamilyRegistry) -> tuple[str, ...]:
     for implementation in sorted(kernel.value for kernel in TritonKernel):
         try:
             op, attrs = triton_witness(TritonKernel(implementation))
-            op = leaf_occurrence(_bind_triton_profile(op, attrs), registry)
+            op = leaf_occurrence(bind_triton_profile(op, attrs), registry)
             descriptor = registry.lookup(op)
             expected_family = expected_family_by_impl[implementation]
             if descriptor.family_name != expected_family:

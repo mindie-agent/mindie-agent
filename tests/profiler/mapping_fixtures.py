@@ -30,10 +30,9 @@ from collections import Counter, UserDict
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from native_abi_fixtures import paged_row
-
 from mindie_agent.profiler.abi import token_budget
 from mindie_agent.profiler.sources import values as repro_values
+from native_abi_fixtures import paged_row
 
 CARRIERS = ("dict", "userdict", "proxy", "readonly")
 

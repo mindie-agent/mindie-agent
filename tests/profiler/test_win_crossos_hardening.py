@@ -342,9 +342,13 @@ print(json.dumps({
         assert outcome["events"] == events
     assert with_metadata["report"]["mindie_sim_bridge"]["version"] == "0.2.0"
     assert with_metadata["report"]["mindie_sim_bridge"]["version_source"] == "mindie-agent distribution metadata"
-    assert without_metadata["report"]["mindie_sim_bridge"]["version_source"] == "version.py AST"
-    version_path = _REPO_ROOT / "mindie_agent" / "sim" / "public" / "version.py"
-    version = ast.literal_eval(ast.parse(version_path.read_text(encoding="utf-8")).body[-1].value)
+    assert without_metadata["report"]["mindie_sim_bridge"]["version_source"] == "__init__.py AST"
+    version_path = _REPO_ROOT / "mindie_agent" / "sim" / "__init__.py"
+    version, = (
+        ast.literal_eval(node.value) for node in ast.parse(version_path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+    )
     assert without_metadata["report"]["mindie_sim_bridge"]["version"] == version
 
 

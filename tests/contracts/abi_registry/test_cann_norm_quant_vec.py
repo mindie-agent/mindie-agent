@@ -70,7 +70,6 @@ _OTHER_OPS = {
     "LayerNorm",
     "Muls",
     "Repeat",
-    "ReshapeAndCache",
     "RmsNorm",
     "Round",
     "ScatterPaKvCache",
@@ -81,6 +80,7 @@ _OTHER_OPS = {
 
 def test_namespace() -> None:
     assert len(TEMPLATES) == len(_BY_ID)
+    assert "aclnnScatterPaKvCache" in _BY_ID
     assert set(_BY_ID) == {f"aclnn{name}" for name in _MATRIX_OPS | _OTHER_OPS}
     for template in TEMPLATES:
         assert template.ecosystem == "cann_aclnn"

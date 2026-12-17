@@ -22,15 +22,19 @@ from _support.clean_step import build_clean_spec, compile_clean_step, compose_cl
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.sim.frontend.driver import compile_logical_step
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec, mx_quant_terms
+from mindie_agent.sim.ir.leaf_specs import (
+    CollectiveKernelSpec,
+    MatrixKernelSpec,
+    VectorNormKernelSpec,
+    mx_quant_terms,
+)
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.spec import VerifyRequest
+from mindie_agent.sim.spec import DecodeRequest, VerifyRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 
 
@@ -130,7 +134,53 @@ def test_tp_capture_bucket_matches_both_collective_launch_ports(
         for k in reductions:
             assert k.input_ports[0].physical_shape == k.output_ports[0].physical_shape
             assert k.input_ports[0].physical_shape[0] == bucket
+            assert isinstance(k.spec, CollectiveKernelSpec)
+            assert k.spec.payload_bytes == k.input_ports[0].physical_bytes == k.output_ports[0].physical_bytes
         assert by_id["s0.l0.attn_allreduce"].input_ports[0].logical_shape[0] == active
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("tp", [1, 2])
+def test_draft_projection_storage_tracks_capture_while_each_round_keeps_its_query_rows(tp: int) -> None:
+    case = compose_clean_case("qwen3-8b", _A5, options={
+        "admission_mode": _PROBE, "layers": 4, "tp": tp, "quant": "bf16",
+        "spec_method": "eagle3", "mtp_proposal_tokens": 2, "mtp_acceptance_length": 1.0,
+        "graph_capture_mode": "decode_only_graph_capture",
+        "concurrency": 3, "prompt_tokens": 512, "output_tokens": 16,
+    })
+    request = StepRequest("decode", 3, 512, 3, admission_mode=_PROBE, scope="model")
+    spine, _, graph, plan = compile_clean_step(case, request)
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    assert spine.evaluate(plan).subgraph_conservation.value.is_clean
+    for rank, kernels in plan.kernels_by_rank:
+        draft = {n.op_id: n for n in dict(graph.nodes_by_rank)[rank] if n.role == "draft" and n.layer_idx == 0}
+        projections: list[int] = []
+        reductions: list[int] = []
+        for op in kernels:
+            node = draft.get(op.occurrence_key[-1])
+            if node is None:
+                continue
+            # Only the initial verification round uses the padded three-position
+            # capture. The following draft call launches one row per request.
+            storage = 12 if node.op_id.startswith("draft0.") else 3
+            if isinstance(op.spec, MatrixKernelSpec):
+                x, = (port for port in op.input_ports if port.port_name != "weight")
+                assert x.logical_shape == (op.spec.m, op.spec.k)
+                assert x.physical_shape == (storage, op.spec.k)
+                assert x.physical_bytes == storage * op.spec.k * 2
+                assert op.output_ports[0].logical_shape == (op.spec.m, op.spec.n)
+                assert op.output_ports[0].physical_shape == (storage, op.spec.n)
+                projections.append(op.spec.m)
+            elif isinstance(op.spec, CollectiveKernelSpec):
+                x, = op.input_ports
+                assert x.physical_shape == op.output_ports[0].physical_shape == (storage, 4096)
+                assert x.physical_bytes == op.spec.payload_bytes == storage * 4096 * 2
+                reductions.append(x.logical_shape[0])
+        # Four projections per round. The initial verification covers all
+        # three positions, then each request contributes one query.
+        assert projections == [9] * 4 + [3] * 4
+        assert reductions == ([9, 9, 3, 3] if tp == 2 else [])
 
 
 @pytest.mark.tier0
@@ -251,7 +301,17 @@ def test_partial_rotary_views_restore_tokens_after_flat_gemma_rmsnorm() -> None:
         by_id = {k.occurrence_key[-1]: k for k in kernels}
         rope = by_id["s0.l0.rope"]
         query, key, coefficients, positions = rope.input_ports
-        assert by_id[query.producer_op_id].output_ports[0].physical_shape == (256, 128)
+        # GemmaRmsNorm reduces the last axis. Its leaf flattens the
+        # leading axes for work, while the buffer retains the head view.
+        for operand, heads in ((query, 16), (key, 1)):
+            norm = by_id[operand.producer_op_id]
+            assert norm.abi_binding.aclnn_symbol == "aclnnGemmaRmsNorm"
+            assert isinstance(norm.spec, VectorNormKernelSpec)
+            assert (norm.spec.rows, norm.spec.width) == (16 * heads, 128)
+            source, = (p for p in norm.output_ports if p.port_name == operand.producer_port_name)
+            assert source.physical_shape == operand.physical_shape == (16, heads, 128)
+            assert source.physical_bytes == operand.physical_bytes == 16 * heads * 128 * 2
+            assert source.dtype == operand.dtype == DTypeCode.BF16
         assert query.logical_shape == (16, 16, 128)
         assert key.logical_shape == (16, 1, 128)
         assert coefficients.logical_shape == (16, 64)
@@ -262,15 +322,14 @@ def test_partial_rotary_views_restore_tokens_after_flat_gemma_rmsnorm() -> None:
 
 @pytest.mark.tier0
 def test_body_entry_shard_preserves_external_backing_and_rejects_missing_supply() -> None:
-    case = compose_clean_case("qwen3.6-35b-a3b", "Ascend910_9362", options={
+    spec = build_clean_spec("qwen3.6-35b-a3b", "Ascend910_9362", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 4, "ep": 4, "stack_version": _NIGHTLY.value,
         "quant": "w8a8", "graph_capture_mode": "full_decode_only", "concurrency": 8,
         "prompt_tokens": 4096, "output_tokens": 8, "enable_flashcomm1": True, "sp": True,
     })
-    spine = CanonicalOriginSpine(case)
-    request = StepRequest("decode", 1, 4096, 8, scope="body", admission_mode=_PROBE)
-    invocation = spine.resolve_invocation(request)
-    plan = spine.compile_physical_plan(invocation.program, invocation)
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=8, ctx=4096))
+    plan = compile_logical_step(step, scope="body").physical_plan
     assert plan.verify_work_conservation().value.is_clean
     shard = next(w for w in plan.structural_aliases if w.occurrence == (0, 0, 0, "sp_shard"))
     assert shard.producer == (0, 0, 0, "analysis_input")

@@ -11,6 +11,8 @@
 """Zero-mock tests for L5 frontend step_boundary, driver assembly, and post-lowering capture audit."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import mindie_agent.sim as sim
 import pytest
 from mindie_agent.sim.frontend import (
@@ -41,7 +43,8 @@ from mindie_agent.sim.frontend.common import (
     build_capture_declaration,
     build_step_capture_intent,
 )
-from mindie_agent.sim.ir.bindings import BufferName, DTypeCode, PortName, canonical_sha256
+from mindie_agent.sim.frontend.norm_residual import AttnResState
+from mindie_agent.sim.ir.bindings import BufferName, DTypeCode, NodeId, PortName, canonical_sha256
 from mindie_agent.sim.ir.conservation import verify_state_and_event_invariants
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.logical_graph import (
@@ -57,16 +60,22 @@ from mindie_agent.sim.ir.logical_graph import (
 )
 from mindie_agent.sim.ir.op_contracts import SequenceLengthPair
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.model_types import LayerSequence
+from mindie_agent.sim.schema.tensors import TensorValue
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 
 def _make_replica_ctx(step: sim.ResolvedStep) -> ReplicaBuildContext:
-    bridge = bridge_step_to_runtime(step)
-    views = bridge.request_views[0]
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    views = dict(step_request.requests_by_replica)[0]
     q_lens = tuple(v.q_len for v in views)
     ctx_lens = tuple(v.context for v in views)
     seq_lens = tuple(q + c for q, c in zip(q_lens, ctx_lens, strict=True))
@@ -74,8 +83,8 @@ def _make_replica_ctx(step: sim.ResolvedStep) -> ReplicaBuildContext:
     return ReplicaBuildContext(
         scenario=step.scenario,
         step=step,
-        bundle=bridge,
-        model=bridge.case.model,
+        runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica),
+        model=deployment.contract.model,
         replica=0,
         stage=0,
         role="prefill" if step.phase == "prefill" else "decode",
@@ -193,6 +202,123 @@ def test_step_boundary_data_producers_ssa_edges_and_triton_abi() -> None:
     verify_step_boundary_ownership(all_nodes)
     assert all(n.provenance == EMPTY_PROVENANCE for n in all_nodes)
     assert all(n.source_bindings == () for n in all_nodes)
+
+
+def _assert_exit_inputs(node: LogicalOpNode, *sources: tuple[str, str]) -> None:
+    assert node.data_deps == tuple(producer for producer, _ in sources)
+    assert node.input_producers == tuple((idx, producer, port) for idx, (producer, port) in enumerate(sources))
+    assert tuple((b.producer.value, b.port.value) for b in node.ports.input_bindings.value) == sources
+    assert tuple((g.producer.value.value, g.producer_port.value.value) for g in node.ports.tensor_inputs) == sources
+    assert tuple((g.shape.value, g.dtype.value) for g in node.ports.tensor_inputs) == tuple(
+        (spec.shape, spec.dtype) for spec in node.logical_inputs
+    )
+
+
+def _hc_exit_input(lowrank: int) -> tuple[ReplicaBuildContext, TensorValue]:
+    step = sim.resolve_step(sim.resolve_scenario(_qwen_spec(layers=1, tp=1)), sim.DecodeRequest(bs=4, ctx=128))
+    ctx = _make_replica_ctx(step)
+    layer = replace(ctx.model.layer_plans[0], hyper_connections=True, hc_mult=4, hc_lowrank=lowrank)
+    ctx = replace(ctx, model=replace(ctx.model, layer_plans=LayerSequence.from_layers((layer,))))
+    streams = LogicalGraphBuilder().input(
+        "hidden", (ctx.active_tokens, layer.hc_mult * ctx.model.hidden_size), ctx.act_dtype,
+        producer=NodeId("s0.l0.ffn.hc_post"), port=PortName("streams"),
+    )
+    return ctx, streams
+
+
+def test_tgr_exit_emits_ordered_silu_group_and_real_logits_edge() -> None:
+    ctx, streams = _hc_exit_input(lowrank=64)
+    explain = ExplainAccumulator()
+    out = emit_logits_and_sampling_exit(ctx, streams, explain)
+    ids = tuple(f"final.hc_head_{stem}" for stem in ("norm", "down", "silu", "up", "mix"))
+    assert tuple(n.op_id for n in out.nodes) == (*ids, "lm_head")
+    norm, down, silu, up, mix, lm = out.nodes
+    (group,) = norm.execution.lowering.structure_subgraphs
+    assert (group.key, group.role.value, group.block.value) == ("final.hc_pre", "hc_pre", "head")
+    assert tuple(m.value for m in group.member_ids) == ids
+    assert ctx.capture_decl.present
+    for node in out.nodes[:-1]:
+        assert node.execution.lowering.structure_subgraphs == (group,)
+        assert node.capture == ctx.capture_decl
+    assert isinstance(norm.semantics.value, NormPointwiseSemantics)
+    assert norm.semantics.value.gamma_offset == norm.execution.pointwise.norm_weight_offset.value == 1.0
+    assert norm.execution.pointwise.norm_eps.value == ctx.model.norm_eps
+    assert norm.execution.pointwise.reduction_width.value == ctx.model.hidden_size
+    assert norm.execution.pointwise.hc_mult.value == mix.execution.pointwise.hc_mult.value == 4
+    assert tuple(n.execution.pointwise.hc_role.value for n in (down, silu, up, mix)) == (
+        "lowrank_head_down", "lowrank_silu", "lowrank_head_up", "gate_mix",
+    )
+    assert silu.semantic_kind == "activation"
+    assert down.logical_outputs[0].shape == silu.logical_outputs[0].shape == (ctx.active_tokens, 64)
+    assert up.logical_outputs[0].shape == norm.logical_outputs[0].shape == streams.layout.shape
+    assert mix.logical_outputs[0].shape == (ctx.active_tokens, ctx.model.hidden_size)
+    _assert_exit_inputs(norm, (streams.producer, "streams"))
+    for source, consumer in ((norm, down), (down, silu), (silu, up), (mix, lm)):
+        _assert_exit_inputs(consumer, (source.op_id, source.logical_outputs[0].name))
+    _assert_exit_inputs(mix, (norm.op_id, "output"), (up.op_id, "output"))
+    assert {n.node_id for n in explain.freeze().nodes} == {f"op:{mix.op_id}", "op:lm_head"}
+
+
+def test_learned_mhc_exit_emits_fp32_weights_before_residual() -> None:
+    ctx, streams = _hc_exit_input(lowrank=0)
+    out = emit_logits_and_sampling_exit(ctx, streams, ExplainAccumulator())
+    assert tuple(n.op_id for n in out.nodes) == (
+        "hc_head_proj", "hc_head_sigmoid", "hc_head_mix", "final_norm", "lm_head",
+    )
+    proj, sigmoid, mix, norm, _ = out.nodes
+    assert proj.quant.weight_dtype.value == proj.quant.compute_dtype.value == DTypeCode.FP32
+    assert proj.execution.pointwise.hc_mult.value == mix.execution.pointwise.hc_mult.value == 4
+    assert sigmoid.execution.pointwise.hc_role.value == "final_collapse_sigmoid"
+    assert mix.execution.pointwise.hc_role.value == "final_collapse_mix"
+    assert tuple(g.port.value for g in mix.ports.tensor_inputs) == ("weights", "x")
+    assert tuple(s.dtype for s in mix.logical_inputs) == (DTypeCode.FP32, ctx.act_dtype)
+    assert tuple(s.shape for s in mix.logical_inputs) == ((ctx.active_tokens, 4), streams.layout.shape)
+    assert mix.logical_outputs[0].dtype == ctx.act_dtype
+    _assert_exit_inputs(mix, (sigmoid.op_id, sigmoid.logical_outputs[0].name), (streams.producer, "streams"))
+    _assert_exit_inputs(norm, (mix.op_id, "output"))
+
+
+def test_attn_res_exit_consumes_native_hidden_states_once() -> None:
+    step = sim.resolve_step(sim.resolve_scenario(_qwen_spec(layers=1, tp=1)), sim.DecodeRequest(bs=2, ctx=128))
+    ctx = _make_replica_ctx(step)
+    layer = replace(ctx.model.layer_plans[0], residual_block_size=2)
+    ctx = replace(ctx, model=replace(ctx.model, layer_plans=LayerSequence.from_layers((layer,))))
+    explain = ExplainAccumulator()
+    _, hidden = emit_step_embedding(ctx, explain)
+    final, native_hidden = AttnResState.start(ctx, hidden).final(ctx, explain)
+    assert final.semantic_kind == "attn_res_prefix"
+    assert native_hidden.output == "hidden_states"
+    out = emit_logits_and_sampling_exit(ctx, native_hidden, explain)
+    assert tuple(n.op_id for n in (final, *out.nodes)) == ("final.attn_res_fwd", "final_norm", "lm_head")
+    _assert_exit_inputs(out.nodes[0], (final.op_id, "hidden_states"))
+
+
+def test_engram_hash_table_views_preserve_offsets_strides_and_capture() -> None:
+    spec = sim.SimulationSpec(
+        model="deepseek-v4.1-flash", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=1),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="w8a8", graph_capture="full"),
+        expert=sim.ExpertOverrides(layers=16), admission_tier="structural_probe",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    graph = build_logical_graph(sim.resolve_step(scenario, sim.DecodeRequest(bs=3, ctx=512)), scope="body")
+    nodes = graph.nodes_by_rank[0][1]
+    (grid,) = (n for n in nodes if n.semantic_kind == "engram_query")
+    rows, tables, columns = grid.logical_outputs[0].shape
+    aliases = [n for n in nodes if n.ports.alias_of == Slot.of(NodeId(grid.op_id))]
+    assert tables == len(aliases) == 2
+    assert rows >= 3 and grid.capture_intent == Slot.of(graph.capture_intent)
+    for index, node in enumerate(aliases):
+        assert node.capture_intent == grid.capture_intent
+        assert node.data_deps == (grid.op_id,) and node.semantic_kind == "view"
+        assert not node.ports.materialized.value and node.execution.lowering.launch_count.value == 0
+        (table,) = node.ports.tensor_outputs
+        assert table.shape.value == (rows, columns)
+        layout = table.layout.value
+        assert layout.storage_shape.value == (rows, tables, columns)
+        assert layout.strides == (tables * columns, 1)
+        assert layout.offset == index * columns
+        assert any(n.semantic_kind == "engram_ids" and n.data_deps == (node.op_id,) for n in nodes)
 
 
 def test_step_boundary_state_effects_sync_events_and_no_abi_companion_duplication() -> None:
@@ -453,8 +579,8 @@ def test_glm52_lmh2_mtp1_logits_vocab_and_tp_gather_abi_clean() -> None:
     assert "logits_vocab_gather" in r0_nodes and "logits_gather" in r0_nodes
     vg_val = produced_values_logical(r0_nodes["logits_vocab_gather"])[0]
     lg_val = produced_values_logical(r0_nodes["logits_gather"])[0]
-    assert list(vg_val["logical_shape"]) == [8, 77440]
-    assert list(lg_val["logical_shape"]) == [8, 154880]
+    assert vg_val.logical_shape == (8, 77440)
+    assert lg_val.logical_shape == (8, 154880)
 
     # Prefill with fg=2 must materialize select_hidden before logits_hidden_gather so ABI shapes match.
     pre_step = sim.resolve_step(scen, sim.PrefillRequest(bs=2, prompt_len=256))

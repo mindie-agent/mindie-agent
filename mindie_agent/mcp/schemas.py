@@ -78,7 +78,7 @@ _OPT: Mapping[str, Any] = MappingProxyType({})
 _LIST_REMOTE = "Known target or configured default only. Else use local tools."
 _FIND_REMOTE = "No target/default? Use local tools."
 _TARGET_WITH_FORMAT: Mapping[str, Any] = MappingProxyType(
-    {"type": "string", "description": "<registered-alias> or [user@]host:port[/container][:cwd]"}
+    {"type": "string", "description": "<registered-alias>[-host|/ctr] or [user@]host:port[/ctr][:cwd]"}
 )
 _EDITS_ITEM_SCHEMA: Mapping[str, Any] = MappingProxyType(
     {
@@ -139,10 +139,10 @@ _WRITE_MODES: tuple[str, ...] = ("overwrite", "create_only", "append")
 _WRITE_DESCRIPTION = "Overwrite by default; creates parents."
 _PATCH_DESCRIPTION = "Apply patch per file. On timeout, inspect changed_paths before retrying."
 _JOB_CONTROL_PROPS = {
-    "cursor": _OPT, "stderr_cursor": _OPT, "eof": _B, "tail_lines": _OPT, "grace_ms": _OPT, "confirm": _B,
+    "cursor": _OPT, "stderr_cursor": _OPT, "eof": _OPT, "tail_lines": _OPT, "grace_ms": _OPT, "confirm": _B,
 }
-_JOB_ACTIONS: tuple[str, ...] = ("status", "output", "stdin", "stop", "list")
-_TASK_ACTIONS: tuple[str, ...] = ("output", "status", "stdin", "stop", "list")
+_JOB_ACTIONS: tuple[str, ...] = ("status", "output", "wait", "stdin", "stop", "list")
+_TASK_ACTIONS: tuple[str, ...] = ("output", "wait", "status", "stdin", "stop", "list")
 
 
 def _enum(values: Sequence[str], desc: str | None = None) -> dict[str, Any]:
@@ -290,7 +290,7 @@ def _canonical_remote_schemas(dialect: DialectVariant) -> tuple[dict[str, Any], 
         ),
         _tool(
             "remote_bash",
-            "Run cmd (yield_ms backgrounds; 0=now).",
+            "Run cmd (bg: no wake; use wait).",
             bash_props,
             ("command",),
         ),
@@ -389,7 +389,7 @@ def _claude_wb_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Bash",
-            "Run cmd (timeout ms backgrounds).",
+            "Run cmd (bg: no wake; use wait).",
             {
                 "interactive": _B,
                 "command": _S,
@@ -495,7 +495,7 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_run_command",
-            "Run remote command.",
+            "Run cmd (bg: no wake; use wait).",
             {
                 "interactive": _B,
                 "CommandLine": _S,
@@ -511,7 +511,7 @@ def _agy_remote_schemas() -> tuple[dict[str, Any], ...]:
             "remote_manage_task",
             "Control tasks.",
             {
-                "Action": _enum(("list", "status", "output", "send_input", "kill")),
+                "Action": _enum(("list", "status", "output", "wait", "send_input", "kill")),
                 "target": _OPT,
                 "TaskId": _OPT,
                 "Input": _OPT,
@@ -601,7 +601,7 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_exec_command",
-            "Run cmd (yield_time_ms backgrounds).",
+            "Run cmd (bg: no wake; use wait).",
             {
                 "interactive": _B,
                 "cmd": _S,
@@ -617,11 +617,11 @@ def _codex_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_write_stdin",
-            "Poll/stdin/stop jobs.",
+            "Wait/poll/stdin/stop jobs.",
             {
                 "session_id": _OPT,
                 "target": _OPT,
-                "action": _enum(("stdin", "output", "status", "stop", "list")),
+                "action": _enum(("stdin", "output", "wait", "status", "stop", "list")),
                 "chars": _OPT,
                 **_JOB_CONTROL_PROPS,
                 "yield_time_ms": _OPT,
@@ -709,7 +709,7 @@ def _kimi_remote_schemas() -> tuple[dict[str, Any], ...]:
         ),
         _tool(
             "remote_Bash",
-            "Run cmd (timeout s).",
+            "Run cmd (bg: no wake; use wait).",
             {
                 "interactive": _B,
                 "command": _S,
@@ -755,7 +755,7 @@ def _build_kb_tool_schemas() -> tuple[dict[str, Any], ...]:
 
 
 _WORKFLOW_ACTIONS: tuple[str, ...] = ("start", "status", "list", "resume", "inspect", "reconcile", "abort")
-_WORKFLOW_NAMES: tuple[str, ...] = ("profile-capture", "calibrate-stack", "model-ceiling", "model-advisor", "sim")
+_WORKFLOW_NAMES: tuple[str, ...] = ("calibrate-stack", "sim")
 
 
 def _workflow_tool_schema() -> dict[str, Any]:
@@ -817,7 +817,7 @@ _FAMILY_TOOL_SPECS: Mapping[AdapterFamily, tuple[tuple[str, str, bool, frozenset
                 ("remote_grep", "grep", True, frozenset(), "action", False),
                 ("remote_ls", "ls", True, frozenset(), "action", False),
                 ("remote_bash", "bash", False, frozenset(), "action", False),
-                ("remote_job", "job", False, frozenset({"status", "output", "list"}), "action", False),
+                ("remote_job", "job", False, frozenset({"status", "output", "wait", "list"}), "action", False),
             ),
             "claude_wb": (
                 ("remote_Read", "read", True, frozenset(), "action", False),
@@ -828,7 +828,7 @@ _FAMILY_TOOL_SPECS: Mapping[AdapterFamily, tuple[tuple[str, str, bool, frozenset
                 ("remote_Grep", "grep", True, frozenset(), "action", False),
                 ("remote_Ls", "ls", True, frozenset(), "action", False),
                 ("remote_Bash", "bash", False, frozenset(), "action", False),
-                ("remote_Task", "job", False, frozenset({"status", "output", "list"}), "action", False),
+                ("remote_Task", "job", False, frozenset({"status", "output", "wait", "list"}), "action", False),
             ),
             "agy": (
                 ("remote_read_file", "read", True, frozenset(), "action", False),
@@ -839,7 +839,7 @@ _FAMILY_TOOL_SPECS: Mapping[AdapterFamily, tuple[tuple[str, str, bool, frozenset
                 ("remote_grep_search", "grep", True, frozenset(), "action", False),
                 ("remote_list_dir", "ls", True, frozenset(), "action", False),
                 ("remote_run_command", "bash", False, frozenset(), "action", False),
-                ("remote_manage_task", "job", False, frozenset({"status", "output", "list"}), "Action", False),
+                ("remote_manage_task", "job", False, frozenset({"status", "output", "wait", "list"}), "Action", False),
             ),
             "codex": (
                 ("remote_read", "read", True, frozenset(), "action", False),
@@ -854,7 +854,7 @@ _FAMILY_TOOL_SPECS: Mapping[AdapterFamily, tuple[tuple[str, str, bool, frozenset
                     "remote_write_stdin",
                     "job",
                     False,
-                    frozenset({"status", "output", "list"}),
+                    frozenset({"status", "output", "wait", "list"}),
                     "action",
                     True,
                 ),
@@ -868,7 +868,7 @@ _FAMILY_TOOL_SPECS: Mapping[AdapterFamily, tuple[tuple[str, str, bool, frozenset
                 ("remote_Grep", "grep", True, frozenset(), "action", False),
                 ("remote_Ls", "ls", True, frozenset(), "action", False),
                 ("remote_Bash", "bash", False, frozenset(), "action", False),
-                ("remote_Task", "job", False, frozenset({"status", "output", "list"}), "action", False),
+                ("remote_Task", "job", False, frozenset({"status", "output", "wait", "list"}), "action", False),
             ),
         }
     )
@@ -978,11 +978,13 @@ def compute_watchdog_budget_s(
             if dialect == "opencode" or family in ("oc", "opencode"):
                 cap_s = max(1.0, float(raw_t) / 1000.0)
             else:
-                is_ms_family = family in ("claude_wb", "cc", "wb")
+                is_ms_family = family in ("claude_wb", "cc", "wb", "zcode")
                 wait_s = max(wait_s, float(raw_t) / 1000.0 if is_ms_family else float(raw_t))
         raw_tm = args.get("timeout_ms")
         if isinstance(raw_tm, (int, float)) and not isinstance(raw_tm, bool) and raw_tm > 0:
             cap_s = max(1.0, float(raw_tm) / 1000.0)
+        if meta.canonical_op == "job" and args.get(meta.action_param) == "wait" and wait_s == 0.0:
+            wait_s = float(meta.max_timeout_s)
 
     inner_s = min(max(float(meta.default_timeout_s), wait_s), float(meta.max_timeout_s))
     if cap_s is not None:

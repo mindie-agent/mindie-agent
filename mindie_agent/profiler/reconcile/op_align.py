@@ -429,6 +429,10 @@ def _paged_kv_geometry(
 def _explicit_kv_matches(
     raw: tuple[int, ...], fmt: str, layout: ExpectedTensorLayout, spec: ExpectedAttentionGeometry,
 ) -> bool:
+    if not spec.paged_kv:
+        # Contiguous K/V rows are part of the invocation geometry. Only
+        # paged pools can vary their capacity independently of that work.
+        return _shape_matches(raw, fmt, layout)
     if raw in (layout.logical_shape, layout.physical_shape):
         return True
     if len(raw) == _PAGED_KV_NZ_RANK:

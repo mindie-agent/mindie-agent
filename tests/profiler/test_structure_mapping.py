@@ -14,7 +14,6 @@ from dataclasses import replace
 from hashlib import sha256
 
 import pytest
-
 from mindie_agent.contracts.vocabulary import mismatch_diagnostic
 from mindie_agent.profiler.analyze.accounting import account_window
 from mindie_agent.profiler.analyze.structure_mapping import StructureMapper, map_structure

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from math import ceil
 from typing import Literal
 
@@ -66,7 +67,7 @@ from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, _normalize_dtype
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.model_types import MX_SCALE_GROUP_SIZE, EngramStorageMode, QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
 _DEFAULT_PARALLEL = ParallelSpec()
@@ -115,18 +116,22 @@ def _checkpoint_quant(
     return Slot()
 
 
+class _WeightRole(StrEnum):
+    ENGRAM = "engram_table"
+
+
 def _post_load_weight(
     category: str, source: QuantSpec, quant: QuantSpec, family: str,
 ) -> PostLoadWeightABI:
     resident = parse_weight_format(quant.format_for(category))
     layout = PostLoadWeightABI(category, parse_weight_format(source.source_format_for(category)), resident, "ND")
     spec = quant.for_category(category)
-    if category == "engram_table":
-        mode = spec.engram_table_mode
+    if category == _WeightRole.ENGRAM:
+        mode = EngramStorageMode(spec.engram_table_mode)
         return replace(
-            layout, host_offloaded=mode == "host_fp8_e8m0",
-            scale_group_size=0 if mode == "device_bf16" else 32,
-            scale_elem_bytes={"device_bf16": 0, "device_int8_fp32": 4}.get(mode, 1),
+            layout, host_offloaded=mode is EngramStorageMode.HOST_FP8_E8M0,
+            scale_group_size=MX_SCALE_GROUP_SIZE if mode.scale_bytes else 0,
+            scale_elem_bytes=mode.scale_bytes,
         )
     mx8 = resident in {"fp8", "fp8_e4m3", "mxfp8"} and spec.execution_weight_scale_format() in {
         "e8m0", "fp8_e8m0", "ue8m0",
@@ -303,11 +308,13 @@ def _cache_abi(
         if model.engram.present and offload.engram_cpu_offload:
             residency = "host_pinned" if offload.engram_transfer_mode == "pinned_staging" else "host_uva"
     main_kv_code = DTypeCode.INT4 if turbo else parse_dtype_code(producer_dtype)
-    handoff_slot = Slot.of(parse_dtype_code(kv)) if producer else Slot[DTypeCode]()
-    index_code_slot = Slot.of(parse_dtype_code(index)) if index is not None else Slot[DTypeCode]()
+    handoff_slot: Slot[DTypeCode] = Slot.of(parse_dtype_code(kv)) if producer else Slot()
+    index_code_slot: Slot[DTypeCode] = Slot.of(parse_dtype_code(index)) if index is not None else Slot()
     index_scale_slot: Slot[DTypeCode] = Slot()
     if index_code_slot.present:
-        if index_code_slot.value in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2}:
+        if index_code_slot.value in {DTypeCode.MXFP4, DTypeCode.MXFP8}:
+            index_scale_slot = Slot.of(DTypeCode.FP8_E8M0)
+        elif index_code_slot.value in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2}:
             index_scale_slot = Slot.of(DTypeCode.FP32)
         elif index_code_slot.value == DTypeCode.INT8:
             index_scale_slot = Slot.of(DTypeCode.FP16)
@@ -350,8 +357,8 @@ def _quant_inputs(
     if not checkpoint_id.present and "/" in identity:
         checkpoint_id = Slot.of(identity)
     curated = _checkpoint_quant(canonical, family, checkpoint_id)
-    curated_id = Slot.of(curated.value.checkpoint_id) if curated.present else Slot[str]()
-    source = Slot.of(curated.value.quant) if curated.present else Slot[QuantSpec]()
+    curated_id: Slot[str] = Slot.of(curated.value.checkpoint_id) if curated.present else Slot()
+    source: Slot[QuantSpec] = Slot.of(curated.value.quant) if curated.present else Slot()
     if not source.present and hf_config.present:
         config = hf_config.value
         if checkpoint_id.present:
@@ -528,6 +535,6 @@ def resolve_checkpoint_quant(
         fa_quant_layer_indices=fa_quant_layer_indices,
     )
     post_load = weights.post_load_weight_abi
-    if post_load.present and post_load.value.role == "engram_table" and feature_plan.present:
+    if post_load.present and post_load.value.role == _WeightRole.ENGRAM and feature_plan.present:
         post_load = Slot.of(replace(post_load.value, host_offloaded=cache.engram_residency in {"host_uva", "host_pinned"}))
     return ResolvedCheckpointQuant(weights.model_id, weights.curated_checkpoint_id, weights.layer_bindings, cache, post_load)

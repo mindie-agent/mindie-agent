@@ -43,7 +43,7 @@ from typing import (
 
 from mindie_agent.sim.coverage import model_coverage
 from mindie_agent.sim.ir import op_domain_contracts as _od
-from mindie_agent.sim.ir.bindings import is_empty_canonical_default
+from mindie_agent.sim.ir.bindings import domain_id_text, is_empty_canonical_default
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
@@ -52,22 +52,39 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     TransportExecutionDeclaration,
 )
 from mindie_agent.sim.ir.physical_plan import PhysicalCaptureDeclaration
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
-from mindie_agent.sim.prediction.fusion_regions import lookup_or, node_primary_dtype
+from mindie_agent.sim.ir.total_values import (
+    EMPTY_SLOT,
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    LookupResult,
+    Slot,
+)
+from mindie_agent.sim.prediction.fusion_regions import (
+    lookup_or,
+    node_primary_dtype,
+)
+from mindie_agent.sim.prediction.values.iteration_work import (
+    is_structural_iteration_node,
+    iteration_resource_work,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.json_wire import (
+    PlainJsonValue,
     decode_json_object,
+    normalize_json,
     parse_json,
     plain_json_value,
     project_json,
+    wire_mapping,
 )
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 from mindie_agent.sim.schema.runtime_contracts import Case, RuntimeExecutionOverrides
 from mindie_agent.sim.schema.workload import IterationPlan, RecoverSsmBoundary, RequestView
 
-from .execution.cohort import CollectiveParticipant, DedupCohort
+from .execution.cohort import CollectiveParticipant, DedupCohort, _replica_mapping
 from .execution.cohort_traffic import (
     bind_cohort_traffic_logical,
     collective_participant_replicas_logical,
@@ -77,9 +94,6 @@ from .execution.dispatch import (
 )
 from .execution.dispatch import (
     _MemoryBindingInput as _MemoryBindingInput,
-)
-from .execution.dispatch import (
-    _MemoryBindingRows as _MemoryBindingRows,
 )
 from .execution.dispatch import (
     _StateAccessRow,
@@ -100,15 +114,21 @@ from .execution.streams import (
     mark_no_rev_collective_logical,
 )
 from .implementation_selection import op_capture_segment
-from .native_binding import NativeCallBinding, project_native_call
+from .native_binding import project_native_call
 from .network.resource_attribution import realized_clock_dag
 from .network.step_metrics import StepSummary
 from .runtime.engine import Allocation, Engine, Event, Resource
-from .runtime.engine_types import TaskSubmissionFields
+from .runtime.engine_types import (
+    TaskSubmissionFields,
+    _AllocationBinding,
+    _MemoryBindingField,
+    _project_memory_value,
+    _snapshot_memory_value,
+)
 from .runtime.exposed_clocks import (
     CLOCK_GAP_ABS_FLOOR_MS,
     CLOCK_GAP_LIMIT_FRACTION,
-    ExposedClocks,
+    ExposedBreakdown,
     advance_clocks,
     communication_clocks,
     control_clocks,
@@ -160,24 +180,28 @@ if TYPE_CHECKING:
     )
     from .execution.cohort_native import _NativeGroupSummary
     from .execution.context import StageProfile
-    from .execution.operator_replay import _CohortCostReport
+    from .execution.operator_replay import _CohortCostReport, _CohortCostSummary
     from .execution.streams import _LedgerBoundCost, _MetadataValue
     from .native_binding import _NativeValue
     from .network.cost import CostLedger, CostModel
     from .offload import StateAccess
     from .program.binding import Recipe, RecipeContext
     from .program.primitives import PrimitiveStore
-    from .results import _TransportRecord, _TransportValue
-    from .runtime.engine_types import _MemoryBindings
+    from .results import _OperatorCostRow, _TransportRecord, _TransportValue
+    from .runtime.engine_types import _MemoryBindings, _MemoryField
     from .runtime.exposed_observer import ExposedObserver
     from .runtime.state import _AllocationTraceRecord, _TaskTraceRecord
     from .structure_types import LogicalIterationWork, _DenoisingCost
+
+    class _RebindRecord(DataclassInstance, Protocol):
+        """State supplied by frozen slotted and non-slotted dataclasses on Python 3.11+."""
+
+        def __getstate__(self) -> list[_RebindValue] | Mapping[str, _RebindValue]: ...
 
 
 _StageKey: TypeAlias = tuple[int, int]
 _GraphInput: TypeAlias = Sequence[LogicalOpNode] | Mapping[int, Sequence[LogicalOpNode]]
 _LogicalGraphs: TypeAlias = dict[int, tuple[LogicalOpNode, ...]]
-_ReplicaGroups: TypeAlias = dict[int, tuple[int, ...]]
 _ParticipantCache: TypeAlias = dict[tuple[int, int, OpShardingContract], tuple[int, ...]]
 _LogicalObserver: TypeAlias = Callable[[LogicalOpNode, int, str, Event, Event], None]
 _LayerEvents: TypeAlias = dict[int, dict[Hashable, list[tuple[int, Event, Event]]]]
@@ -197,34 +221,48 @@ class _AccelStatus(TypedDict):
     enabled: bool
 
 
-class _ServiceTotals(TypedDict):
-    duration_ms: float
-    declared_service: dict[str, float]
-    serviced: dict[str, float]
-    remaining_buffers: dict[str, float]
-    service_before_input: dict[str, float]
-    live_tasks: int
+@dataclass(frozen=True, slots=True)
+class _IsolatedRow:
+    """Identity needed by the graph, with its original replay receipt for export."""
 
-
-class _IsolatedOperator(TypedDict):
     op_id: str
     family: str
     stage: int
     layer: int
-    stream: NotRequired[str]
-
-
-class _IsolatedRow(_ServiceTotals):
-    operator: _IsolatedOperator
+    stream: str
+    replica: Slot[int]
     physical_id: str
     occurrences: int
     total_ms: float
-    warm_duration_ms: NotRequired[float]
-    cohort_id: NotRequired[str]
-    replica: NotRequired[int]
+    receipt: _OperatorCostRow
+
+    @classmethod
+    def from_receipt(cls, row: _OperatorCostRow) -> _IsolatedRow:
+        payload = row["operator"]
+        op_id, family = payload["op_id"], payload["family"]
+        stage, layer = payload["stage"], payload["layer"]
+        stream = "main"
+        if "stream" in payload:
+            stream_id = payload["stream"]
+            if not isinstance(stream_id, str):
+                raise TypeError("graph_operator_stream_invalid")
+            stream = stream_id
+        if not (isinstance(op_id, str) and isinstance(family, str) and isinstance(stage, int) and isinstance(layer, int)):
+            raise TypeError("graph_isolated_operator_identity_invalid")
+        return cls(
+            op_id, family, stage, layer, stream, Slot.of(row["replica"]) if "replica" in row else EMPTY_SLOT,
+            row["physical_id"], row["occurrences"], row["total_ms"], row,
+        )
+
+    @property
+    def key(self) -> str:
+        if self.replica.present:
+            return f"r{self.replica.value}:{self.op_id}"
+        return f"{self.receipt['cohort_id']}:{self.op_id}"
 
 
-class _StageRates(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _StageRates:
     hbm: float
     vector: float
     link: float
@@ -234,7 +272,15 @@ class _StageRates(TypedDict):
 _StageRatesByKey: TypeAlias = dict[_StageKey, _StageRates]
 
 
-class _GraphRecord(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _Isolation:
+    duration_ms: float
+    precedence_ms: Slot[float] = EMPTY_SLOT
+    cohort_id: Slot[str] = EMPTY_SLOT
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphRecord:
     id: str
     op: LogicalOpNode
     replica: int
@@ -243,23 +289,93 @@ class _GraphRecord(TypedDict):
     ready: Event
     complete: Event
     collective_algorithm: str | None
-    collective_ready_ms: NotRequired[float]
-    native_local_ready: NotRequired[bool]
-    joint_collective: NotRequired[bool]
-    joint_isolated_ms: NotRequired[float]
-    cohort_id: NotRequired[str]
-    isolated_ms: NotRequired[float]
-    precedence_ms: NotRequired[float]
-    _peer_only: NotRequired[bool]
+    collective_ready_ms: Slot[float] = EMPTY_SLOT
+    collective: Literal["local", "joint", "native", "rendezvous"] = "local"
+    isolation: Slot[_Isolation] = EMPTY_SLOT
+
+    @property
+    def ready_ms(self) -> float:
+        if self.collective_ready_ms.present:
+            return self.collective_ready_ms.value
+        return _event_ms(self.ready.time)
+
+    @property
+    def complete_ms(self) -> float:
+        return _event_ms(self.complete.time)
 
 
 _GraphInterval: TypeAlias = tuple[float, float, _GraphRecord]
 
 
-class _GraphExposedBreakdown(TypedDict):
-    exposed_breakdown_ms: dict[str, float] | None
-    exposed_breakdown_pct: dict[str, float] | None
-    exposed_breakdown_basis: _WireRecord
+@dataclass(frozen=True, slots=True)
+class _ExposedCounts:
+    operator_intervals: int
+    realized_edges: int
+    communication_rendezvous_ms: float
+    control_dispatch_ms: float
+
+    def add(self, delta: _ExposedCounts, count: int) -> _ExposedCounts:
+        return _ExposedCounts(
+            self.operator_intervals + count * delta.operator_intervals,
+            self.realized_edges + count * delta.realized_edges,
+            self.communication_rendezvous_ms + count * delta.communication_rendezvous_ms,
+            self.control_dispatch_ms + count * delta.control_dispatch_ms,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _MeasuredClock:
+    source: ExposedBreakdown
+    replica: int
+    host_launch_ms: float
+    duration_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class _MissingClock:
+    reason: str
+    boundary: str
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphExposedBreakdown:
+    milliseconds: Slot[dict[str, float]]
+    percentages: Slot[dict[str, float]]
+    origin: _MeasuredClock | _MissingClock
+    counts: Slot[_ExposedCounts] = EMPTY_SLOT
+
+    @property
+    def available(self) -> bool:
+        return self.counts.present
+
+    def basis(self) -> _WireRecord:
+        origin = self.origin
+        if isinstance(origin, _MissingClock):
+            report = unavailable_clock_breakdown(origin.reason, boundary=origin.boundary)
+            return _plain_operator(wire_mapping(
+                report["exposed_breakdown_basis"], "graph_exposed_breakdown_basis_invalid",
+            ))
+        counts = self.counts.value
+        return {
+            **_plain_operator(origin.source["exposed_breakdown_basis"]),
+            "replica": origin.replica, "host_launch_ms": origin.host_launch_ms,
+            "duration_ms": origin.duration_ms, "method": "four_clock_service_attribution_v3",
+            "service_basis": "executed_interval_assigned_to_declared_dominant_physical_class_plus_attributed_causal_wait",
+            "declared_edges": True, "operator_intervals": counts.operator_intervals,
+            "realized_edges": counts.realized_edges,
+            "causal_wait_ms": {
+                "communication_rendezvous": counts.communication_rendezvous_ms,
+                "control_dispatch": counts.control_dispatch_ms,
+            },
+        }
+
+    def expanded(self, totals: dict[str, float], duration_ms: float, counts: _ExposedCounts) -> _GraphExposedBreakdown:
+        if isinstance(self.origin, _MissingClock):
+            raise ModelingError("cannot_expand_unavailable_clocks")
+        percentages = {c: 100.0 * v / duration_ms if duration_ms > 0.0 else 0.0 for c, v in totals.items()}
+        return _GraphExposedBreakdown(
+            Slot.of(totals), Slot.of(percentages), replace(self.origin, duration_ms=duration_ms), Slot.of(counts),
+        )
 
 
 class _PrecedenceBound(TypedDict):
@@ -268,7 +384,8 @@ class _PrecedenceBound(TypedDict):
     basis: str
 
 
-class _EngineSnapshot(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _EngineSnapshot:
     l2_fp: str
     stars_timing_active: bool
     stars_state: tuple[_StarsState, ...]
@@ -279,7 +396,8 @@ class _EngineSnapshot(TypedDict):
     recipes: dict[str, int]
 
 
-class _ReplicaSnapshot(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _ReplicaSnapshot:
     now: float
     die_l2_fp: str
 
@@ -306,14 +424,39 @@ class _LayerDelta(TypedDict):
     exposed_available: NotRequired[bool]
 
 
-_LayerDeltas: TypeAlias = dict[Hashable, _LayerDelta]
+@dataclass(frozen=True, slots=True)
+class _LayerSample:
+    prev_key: Hashable
+    fp_before: str
+    fp_after: str
+    l2_steady: bool
+    stars_steady: bool
+    aligned: bool
+    active_rep_count: int
+    serviced: dict[str, float]
+    busy_ms: dict[str, float]
+    work: dict[str, float]
+    recipes: dict[str, int]
+    completed_tasks: int
+    exposure: Slot[_GraphExposedBreakdown] = EMPTY_SLOT
+
+    def to_wire(self) -> _LayerDelta:
+        result: _LayerDelta = {
+            "prev_key": self.prev_key, "fp_before": self.fp_before, "fp_after": self.fp_after,
+            "l2_steady": self.l2_steady, "stars_steady": self.stars_steady, "aligned": self.aligned,
+            "active_rep_count": self.active_rep_count, "serviced": self.serviced, "busy_ms": self.busy_ms,
+            "work": self.work, "recipes": self.recipes, "completed_tasks": self.completed_tasks,
+        }
+        if self.exposure.present:
+            eb = self.exposure.value
+            result.update({
+                "exposed_breakdown_ms": eb.milliseconds.value_or({}),
+                "exposed_breakdown_basis": eb.basis(), "exposed_available": eb.available,
+            })
+        return result
 
 
-@dataclass(slots=True)
-class _ProbeContext:
-    execution: DeclaredGraphReplay | None = None
-    engine: Engine | None = None
-    active: bool = False
+_LayerDeltas: TypeAlias = dict[Hashable, _LayerSample]
 
 
 def _event_ms(time: float | None) -> float:
@@ -344,7 +487,7 @@ def _op_family(op: LogicalOpNode) -> str:
     return sem.value.value if sem.present else op.semantic_kind
 
 
-_GroupOptT = TypeVar("_GroupOptT")
+_GroupOptT = TypeVar("_GroupOptT", bound="_StateAccessRows | _MemoryBindingInput")
 
 
 class _ReplicaSelector(Generic[_GroupOptT]):
@@ -355,11 +498,12 @@ class _ReplicaSelector(Generic[_GroupOptT]):
     def _indexed(
         self, value: _GroupOptT | Mapping[int, _GroupOptT] | None,
     ) -> TypeGuard[Mapping[int, _GroupOptT]]:
-        if not isinstance(value, Mapping) or not value:
+        if not value or isinstance(value, Sequence):
             return False
-        if all(isinstance(key, str) for key in value):
+        candidate = next((key for key in value if isinstance(key, int)), None)
+        if candidate is None:
             return False
-        if not all(type(key) is int for key in value):
+        if not _replica_mapping(value, candidate) or not all(type(key) is int for key in value):
             raise ValueError("mixed_replica_option_keys")
         return True
 
@@ -369,13 +513,13 @@ class _ReplicaSelector(Generic[_GroupOptT]):
         return not self._indexed(value)
 
     def select(
-        self, value: _GroupOptT | Mapping[int, _GroupOptT] | None, replica: int,
-    ) -> _GroupOptT | None:
+        self, value: _GroupOptT | Mapping[int, _GroupOptT] | None, replicas: Iterable[int],
+    ) -> Mapping[int, _GroupOptT | None]:
         if self._indexed(value):
-            return value.get(replica)
+            return value
         if TYPE_CHECKING:
             assert self._shared(value)
-        return value
+        return {replica: value for replica in replicas}
 
 
 _memory_for_replica = _ReplicaSelector[_MemoryBindingInput]().select
@@ -385,11 +529,8 @@ _accesses_for_replica = _ReplicaSelector[_StateAccessRows]().select
 def _node_work_scalars(
     node: LogicalOpNode,
 ) -> tuple[float, float, float, float, float, float, tuple[tuple[str, float], ...]]:
-    """Read ``(flops, vector, hbm, link, mte2, mte3, matrix_flops)`` strictly from SSA contracts."""
-    rw = node.execution.lowering.resource_work
-    if not rw.present:
-        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ()
-    t = rw.value
+    """Read FLOPs, vector ops, HBM, link, MTE2, MTE3 and precision from one logical operation."""
+    t = iteration_resource_work(node)
     return (
         float(t.total_aic_flops), float(t.total_aiv_ops), float(t.total_hbm_bytes),
         float(t.hccl_bytes), float(t.mte2_aic_bytes + t.mte2_aiv_bytes),
@@ -440,7 +581,7 @@ def _is_eager_moe_dispatch_logical(node: LogicalOpNode, *, phase: str = "") -> b
     return (
         (phase or node.role).strip().lower() == "prefill"
         and node.execution.moe.ffn_role in _EAGER_MOE_DISPATCH_ROLES
-        and not node.op_id.endswith("_overlap")
+        and not node.sharding.ep_alltoall_overlap_branch.value_or(False)
     )
 
 
@@ -562,43 +703,31 @@ def analysis_view(case: Case, request_id: str, tokens: int, context: int, scope:
         **view_options)
 
 
-_RebindValue: TypeAlias = (
-    "str | int | float | bool | None | DataclassInstance | Hashable | "
-    "tuple[_RebindValue, ...] | list[_RebindValue] | dict[_RebindValue, _RebindValue]"
-)
-_RebindFieldNames: TypeAlias = dict[Hashable, tuple[str, ...]]
+_RebindValue: TypeAlias = "str | int | float | bool | None | DataclassInstance | Hashable | tuple[_RebindValue, ...]"
+_RebindFieldNames: TypeAlias = dict[Hashable, tuple[tuple[int, str], ...]]
 _ReplicaKey = TypeVar("_ReplicaKey", bound=Hashable)
 
 
-def _rebind_dataclass(value: _RebindValue) -> TypeGuard[DataclassInstance]:
+def _rebind_dataclass(value: _RebindValue) -> TypeGuard[_RebindRecord]:
     return is_dataclass(value) and not isclass(value)
 
 
-def _rebind_field_names(value: DataclassInstance, cache: _RebindFieldNames) -> tuple[str, ...]:
+def _rebind_field_values(value: _RebindRecord, cache: _RebindFieldNames) -> Iterable[tuple[str, _RebindValue]]:
+    # Frozen slotted records serialize in field order, including init=False
+    # fields. Keep the original ordinal, but replace only constructor fields.
     kind = type(value)
     names = cache.get(kind)
     if names is None:
         declared_fields: tuple[Field[_RebindValue], ...] = fields(value)
-        names = tuple(field.name for field in declared_fields if field.init)
+        names = tuple((i, field.name) for i, field in enumerate(declared_fields) if field.init)
         cache[kind] = names
-    return names
-
-
-def _rebind_field_values(value: DataclassInstance, cache: _RebindFieldNames) -> Iterable[tuple[str, _RebindValue]]:
-    # The default Python 3.11 state exposes original references for both
-    # dict-backed and slotted records, without recursively copying field values.
-    state = object.__getstate__(value)
-    values: dict[str, _RebindValue]
-    if isinstance(state, tuple) and len(state) == 2:
-        stored: dict[str, _RebindValue] | None = state[0]
-        slots: dict[str, _RebindValue] = state[1]
-        values = {**stored, **slots} if stored is not None else slots
-    elif isinstance(state, dict):
-        values = state
+    state = value.__getstate__()
+    if isinstance(state, list):
+        for index, name in names:
+            yield name, state[index]
     else:
-        values = {}
-    for name in _rebind_field_names(value, cache):
-        yield name, values[name]
+        for _, name in names:
+            yield name, state[name]
 
 
 _REBIND_ATOMIC_TYPES = (int, float, bool, type(None))
@@ -612,6 +741,11 @@ def _longest_common_prefix(keys: Sequence[str]) -> str:
         if not prefix:
             break
     return prefix
+
+
+def _require_immutable(item: _RebindValue) -> None:
+    if not isinstance(item, Hashable):
+        raise ModelingError(f"rebind_requires_immutable_value:{type(item).__name__}")
 
 
 def _scan_prefix_presence(root: _RebindValue, prefix: str, dc_fields: _RebindFieldNames) -> dict[int, bool]:
@@ -634,18 +768,9 @@ def _scan_prefix_presence(root: _RebindValue, prefix: str, dc_fields: _RebindFie
         if (cached := has_pfx.get(oid)) is not None:
             return cached
         found = False
-        if type(item) is tuple or type(item) is list:
+        if isinstance(item, tuple):
             for part in item:
                 if (prefix in part) if type(part) is str else (type(part) not in _REBIND_ATOMIC_TYPES and scan(part)):
-                    found = True
-        elif type(item) is dict:
-            for k, v in item.items():
-                kt, vt = type(k), type(v)
-                if (type(k) is str and prefix in k) or (type(v) is str and prefix in v):
-                    found = True
-                if (kt not in _REBIND_ATOMIC_TYPES and kt is not str and scan(k)) or (
-                    vt not in _REBIND_ATOMIC_TYPES and vt is not str and scan(v)
-                ):
                     found = True
         elif _rebind_dataclass(item):
             for _, val in _rebind_field_values(item, dc_fields):
@@ -653,10 +778,8 @@ def _scan_prefix_presence(root: _RebindValue, prefix: str, dc_fields: _RebindFie
                     found = True
         elif isinstance(item, str):
             found = prefix in item
-        elif isinstance(item, (tuple, list)):
-            found = any(scan(part) for part in item)
-        elif isinstance(item, dict):
-            found = any(scan(k) or scan(v) for k, v in item.items())
+        else:
+            _require_immutable(item)
         has_pfx[oid] = found
         return found
 
@@ -679,7 +802,7 @@ def _rebind_with_binding(
         if type(item) is str:
             return item if (prefix and prefix not in item) else pattern.sub(_sub, item)
         oid = id(item)
-        if has_pfx is not None and not has_pfx.get(oid, True):
+        if has_pfx is not None and oid in has_pfx and not has_pfx[oid]:
             return item
         if oid in memo:
             return memo[oid]
@@ -701,15 +824,6 @@ def _rebind_with_binding(
                 changed = changed or (after is not part)
                 out_list.append(after)
             return tuple(out_list) if changed else item
-        if type(item) is list:
-            return [visit(part) for part in item]
-        if type(item) is dict:
-            changed, out_dict = False, {}
-            for k, v in item.items():
-                nk, nv = visit(k), visit(v)
-                changed = changed or (nk is not k or nv is not v)
-                out_dict[nk] = nv
-            return out_dict if changed else item
         if _rebind_dataclass(item):
             updates: dict[str, _RebindValue] = {}
             for name, before in _rebind_field_values(item, dc_fields):
@@ -719,7 +833,7 @@ def _rebind_with_binding(
                     if prefix and prefix not in before:
                         continue
                     after = pattern.sub(_sub, before)
-                elif has_pfx is not None and not has_pfx.get(id(before), True):
+                elif has_pfx is not None and id(before) in has_pfx and not has_pfx[id(before)]:
                     continue
                 else:
                     after = visit(before)
@@ -730,10 +844,7 @@ def _rebind_with_binding(
             parts: tuple[_RebindValue, ...] = item
             result = tuple(visit(part) for part in parts)
             return item if all(a is b for a, b in zip(parts, result, strict=True)) else result
-        if isinstance(item, list):
-            return [visit(part) for part in item]
-        if isinstance(item, dict):
-            return {visit(key): visit(part) for key, part in item.items()}
+        _require_immutable(item)
         return item
 
     return visit(value)
@@ -798,35 +909,22 @@ def bounded_event_profile(engine: Engine) -> dict[str, int]:
 
 
 def accel_status(view: JsonObject) -> _AccelStatus:
-    """Stable compact subset of ``Engine.accel_status()`` for graph output."""
+    """Project the Engine's counters, including an explicitly disabled accelerator."""
+    return _accel_fields(**view)
+
+
+def _accel_fields(
+    *, accel_backend: JsonValue, native_steps: JsonValue, python_steps: JsonValue, fallback_reason: JsonValue,
+    mode: JsonValue | None = None, enabled: JsonValue = False, **_telemetry: JsonValue,
+) -> _AccelStatus:
     return {
-        "accel_backend": view.get("accel_backend"),
-        "native_steps": _json_int(view.get("native_steps") or 0),
-        "python_steps": _json_int(view.get("python_steps") or 0),
-        "fallback_reason": view.get("fallback_reason"),
-        "mode": view.get("mode"),
-        "enabled": bool(view.get("enabled")),
+        "accel_backend": accel_backend, "native_steps": _json_int(native_steps),
+        "python_steps": _json_int(python_steps), "fallback_reason": fallback_reason,
+        "mode": mode, "enabled": bool(enabled),
     }
 
 
-
-
 _InputValue = TypeVar("_InputValue")
-
-
-def _is_isolated_rows(rows: _InputValue) -> TypeGuard[list[_IsolatedRow]]:
-    if not isinstance(rows, list):
-        return False
-    records: list[_WireValue] = rows
-    return all(isinstance(row, dict) and isinstance(row.get("operator"), dict)
-               and isinstance(row.get("duration_ms"), (int, float)) for row in records)
-
-
-def _isolated_rows(report: Mapping[str, _InputValue]) -> list[_IsolatedRow]:
-    rows = report["operators"]
-    if not _is_isolated_rows(rows):
-        raise TypeError("graph_isolated_operator_rows_invalid")
-    return rows
 
 
 def _plain_operator(row: JsonObject) -> _WireRecord:
@@ -855,15 +953,15 @@ def _cube_service_seconds_logical(
         if amount <= 0.0:
             continue
         name = str(fmt).strip().lower()
-        rate = float(peaks.get(_DTYPE_PEAK_ALIASES.get(name) or name) or 0.0)
-        if rate <= 0.0 or not math.isfinite(rate):
+        rate = peaks.get(LookupResult.find(_DTYPE_PEAK_ALIASES, name).value_or(name))
+        if rate is None or rate <= 0.0 or not math.isfinite(rate):
             return None
         total_sec += amount / rate
         accounted_flops += amount
     residual = max(0.0, flops - accounted_flops)
     if residual > 0.0:
-        rate = float(peaks.get(_DTYPE_PEAK_ALIASES.get(dtype) or dtype) or 0.0)
-        if rate <= 0.0 or not math.isfinite(rate):
+        rate = peaks.get(LookupResult.find(_DTYPE_PEAK_ALIASES, dtype).value_or(dtype))
+        if rate is None or rate <= 0.0 or not math.isfinite(rate):
             return None
         total_sec += residual / rate
     return total_sec
@@ -878,21 +976,20 @@ def _dominant_role(
     priced_cube_ms: float | None = None,
 ) -> str | None:
     """Dominant physical service role of one SSA node occurrence by roofline argmax."""
+    if is_structural_iteration_node(node):
+        return ROLE_CONTROL
     flops, vec, hbm, link, mte2, mte3, phases = _node_work_scalars(node)
     if hbm <= 0.0:
         hbm = mte2 + mte3 + node.execution.memory.mte1_bytes.value_or(0.0) + node.quant.fixpipe_bytes.value_or(0.0)
-    if stage_rates:
-        peaks = stage_rates.get("compute_peaks") or {}
+    if stage_rates is not None:
+        peaks = stage_rates.compute_peaks
         cube_time = (
             _cube_service_seconds_logical(node, flops, phases, peaks)
             if priced_cube_ms is None else priced_cube_ms / 1000.0
         )
         if cube_time is None:
             return None
-        vec_rate, hbm_rate, link_rate = (
-            float(stage_rates.get("vector") or 0.0), float(stage_rates.get("hbm") or 0.0),
-            float(stage_rates.get("link") or 0.0),
-        )
+        vec_rate, hbm_rate, link_rate = stage_rates.vector, stage_rates.hbm, stage_rates.link
         times = (
             (ROLE_COMMUNICATION, (link / link_rate) if (link > 0.0 and link_rate > 0.0) else (float("inf") if link > 0.0 else 0.0)),
             (ROLE_CUBE, cube_time),
@@ -922,72 +1019,55 @@ def _stage_role_rates(execution: DeclaredGraphReplay) -> _StageRatesByKey:
     link_rate = max(link_rates, default=0.0)
     for (replica, stage), profile in execution.stage_profiles.items():
         rates = profile.rates
-        compute_peaks: Mapping[str, float] = profile.compute_peaks
-        hbm_rate = float(rates.get("hbm", (0.0,))[0]) * 1000.0
-        vec_rate = float(rates.get("vector", (0.0,))[0]) * 1000.0
-        peaks = {str(k).lower(): float(v) for k, v in dict(compute_peaks).items()}
-        out[(int(replica), int(stage))] = {
-            "hbm": hbm_rate, "vector": vec_rate,
-            "link": link_rate, "compute_peaks": peaks,
-        }
+        out[replica, stage] = _StageRates(
+            hbm=rates["hbm"][0] * 1000.0 if "hbm" in rates else 0.0,
+            vector=rates["vector"][0] * 1000.0 if "vector" in rates else 0.0,
+            link=link_rate, compute_peaks={k.lower(): v for k, v in profile.compute_peaks.items()},
+        )
     return out
 
 
 def unavailable_breakdown(reason: str, *, boundary: str) -> _GraphExposedBreakdown:
-    report = unavailable_clock_breakdown(reason, boundary=boundary)
-    basis = report["exposed_breakdown_basis"]
-    if not isinstance(basis, dict):
-        raise TypeError("graph_exposed_breakdown_basis_invalid")
-    return {
-        "exposed_breakdown_ms": None,
-        "exposed_breakdown_pct": None,
-        "exposed_breakdown_basis": _plain_operator(basis),
-    }
+    return _GraphExposedBreakdown(EMPTY_SLOT, EMPTY_SLOT, _MissingClock(reason, boundary))
 
 
 def _exposed_breakdown(
     records: Sequence[_GraphRecord], duration_ms: float, input_ready_ms: float, replica: int,
-    service_clocks_by_id: Mapping[str, ExposedClocks] | None = None,
     stage_rates_by_key: _StageRatesByKey | None = None,
     cube_ms_by_occurrence: Mapping[tuple[int, str], float] | None = None,
 ) -> _GraphExposedBreakdown:
     """Reduce executed occurrence service clocks onto the device-step boundary."""
     intervals: list[_GraphInterval] = []
     for record in records:
-        if record["replica"] != replica:
+        if record.replica != replica:
             continue
-        start = max(0.0, _event_ms(record.get("collective_ready_ms", record["ready"].time)) - float(input_ready_ms))
-        intervals.append((start, max(start, _event_ms(record["complete"].time) - float(input_ready_ms)), record))
-    if not any(_op_family(rec["op"]) != "barrier" for _, _, rec in intervals):
+        start = max(0.0, record.ready_ms - float(input_ready_ms))
+        intervals.append((start, max(start, record.complete_ms - float(input_ready_ms)), record))
+    if not any(_op_family(rec.op) != "barrier" for _, _, rec in intervals):
         return unavailable_breakdown("exposed_operator_intervals_missing", boundary="device_step")
     first_start = min(s for s, _, _ in intervals)
     span_end = max(e for _, e, _ in intervals)
     if abs(span_end - float(duration_ms)) > RECONCILE_FRACTION * max(RECONCILE_MIN_MS, float(duration_ms)):
         return unavailable_breakdown("unreconciled_execution_boundary", boundary="device_step")
-    identifiers = [str(rec.get("id") or f"record{i}") for i, (_, _, rec) in enumerate(intervals)]
+    identifiers = [rec.id for _, _, rec in intervals]
     if len(set(identifiers)) != len(identifiers):
         return unavailable_breakdown("exposed_occurrence_identity_duplicate", boundary="device_step")
-    has_deps = all("predecessors" in rec for _, _, rec in intervals)
-    dependencies = (
-        {identifiers[i]: tuple(rec["predecessors"]) for i, (_, _, rec) in enumerate(intervals)}
-        if has_deps else _serial_dependencies(intervals, identifiers)
-    )
+    dependencies = {rec.id: rec.predecessors for _, _, rec in intervals}
     local, waits = {}, {ROLE_COMMUNICATION: 0.0, ROLE_CONTROL: 0.0}
     for (_, _, record), node, (wait, elapsed) in zip(
         intervals, identifiers, _causal_wait_ms(intervals, identifiers, dependencies), strict=True,
     ):
-        op = record["op"]
+        op = record.op
         role = (
             ROLE_CONTROL if _op_family(op) == "barrier"
             else _dominant_role(
-                op, stage_rates=(stage_rates_by_key or {}).get((int(replica), int(op.stage or 0))) if stage_rates_by_key else None,
-                priced_cube_ms=(cube_ms_by_occurrence or {}).get((replica, op.op_id)),
+                op, stage_rates=stage_rates_by_key.get((replica, op.stage)) if stage_rates_by_key is not None else None,
+                priced_cube_ms=cube_ms_by_occurrence.get((replica, op.op_id)) if cube_ms_by_occurrence is not None else None,
             )
         )
         if role is None:
             return unavailable_breakdown(f"cube_service_rate_unresolved:{op.op_id}", boundary="device_step")
-        supplied = (service_clocks_by_id or {}).get(node)
-        service = supplied if isinstance(supplied, ExposedClocks) else _ROLE_CLOCKS[role](elapsed)
+        service = _ROLE_CLOCKS[role](elapsed)
         wait_role = ROLE_COMMUNICATION if role == ROLE_COMMUNICATION else ROLE_CONTROL
         waits[wait_role] += wait
         local[node] = advance_clocks((_ROLE_CLOCKS[wait_role](wait),), service)
@@ -998,21 +1078,15 @@ def _exposed_breakdown(
     if abs(expected - terminal.all_ms) > max(expected * CLOCK_GAP_LIMIT_FRACTION, CLOCK_GAP_ABS_FLOOR_MS):
         return unavailable_breakdown("unreconciled_service_clock_boundary", boundary="device_step")
     result = finish_breakdown(terminal, duration_ms=expected, boundary="device_step", control_ms=waits[ROLE_CONTROL])
-    result["exposed_breakdown_basis"].update({
-        "replica": int(replica),
-        "operator_intervals": sum(_op_family(rec["op"]) != "barrier" for _, _, rec in intervals),
-        "host_launch_ms": float(first_start),
-        "causal_wait_ms": {"communication_rendezvous": float(waits[ROLE_COMMUNICATION]), "control_dispatch": float(waits[ROLE_CONTROL])},
-        "method": "four_clock_service_attribution_v3",
-        "service_basis": "executed_interval_assigned_to_declared_dominant_physical_class_plus_attributed_causal_wait",
-        "declared_edges": bool(has_deps),
-        "realized_edges": sum(len(preds) for preds in dependencies.values()),
-    })
-    return {
-        "exposed_breakdown_ms": result["exposed_breakdown_ms"],
-        "exposed_breakdown_pct": result["exposed_breakdown_pct"],
-        "exposed_breakdown_basis": _plain_operator(result["exposed_breakdown_basis"]),
-    }
+    counts = _ExposedCounts(
+        sum(_op_family(rec.op) != "barrier" for _, _, rec in intervals),
+        sum(len(preds) for preds in dependencies.values()),
+        waits[ROLE_COMMUNICATION], waits[ROLE_CONTROL],
+    )
+    return _GraphExposedBreakdown(
+        Slot.of(result["exposed_breakdown_ms"]), Slot.of(result["exposed_breakdown_pct"]),
+        _MeasuredClock(result, replica, first_start, expected), Slot.of(counts),
+    )
 
 
 _ROLE_CLOCKS = MappingProxyType({
@@ -1020,20 +1094,6 @@ _ROLE_CLOCKS = MappingProxyType({
     ROLE_VECTOR: vector_clocks, ROLE_MEMORY: memory_clocks,
     ROLE_CONTROL: control_clocks,
 })
-
-
-def _interval_order(pair: tuple[_GraphInterval, str]) -> tuple[float, float]:
-    return pair[0][0], pair[0][1]
-
-
-def _serial_dependencies(
-    intervals: Sequence[_GraphInterval], identifiers: Sequence[str],
-) -> dict[str, tuple[str, ...]]:
-    """No declared edges: keep observed intervals serial in execution order."""
-    ordered = [identifier for _interval, identifier in sorted(
-        zip(intervals, identifiers, strict=True), key=_interval_order)]
-    return {node: (() if index == 0 else (ordered[index - 1],))
-            for index, node in enumerate(ordered)}
 
 
 def _causal_wait_ms(
@@ -1051,7 +1111,7 @@ def _causal_wait_ms(
     complete = {node: end for (_start, end, _record), node in zip(intervals, identifiers, strict=True)}
     split = []
     for (start, end, _record), node in zip(intervals, identifiers, strict=True):
-        floor = max((complete[pred] for pred in dependencies.get(node, ()) if pred in complete),
+        floor = max((complete[pred] for pred in dependencies[node] if pred in complete),
                     default=0.0)
         split.append((max(0.0, start - floor), max(0.0, end - max(start, floor))))
     return split
@@ -1080,11 +1140,10 @@ def _precedence_bound(
     parents: dict[str, str | None] = {}
     waiting: dict[str, int] = {}
     successors: dict[str, list[str]] = {}
-    indexed = {row["id"]: row for row in rows}
-    readiness = {row["id"]: row.get("collective_ready_ms", row["ready"].time) for row in rows}
+    indexed = {row.id: row for row in rows}
     dependencies = {
-        key: tuple(dep for dep in row["predecessors"]
-                   if dep not in indexed or _event_ms(indexed[dep]["complete"].time) <= _event_ms(readiness[key]))
+        key: tuple(dep for dep in row.predecessors
+                   if dep not in indexed or indexed[dep].complete_ms <= row.ready_ms)
         for key, row in indexed.items()
     }
     for key, deps in dependencies.items():
@@ -1098,8 +1157,9 @@ def _precedence_bound(
         predecessor = max(dependencies[key], key=ends.__getitem__, default=None)
         parents[key] = predecessor
         # A cold or independently warmed replay can miss reuse observed in the actual run.
-        realized_ms = _event_ms(row["complete"].time) - _event_ms(readiness[key])
-        admissible_ms = min(row.get("precedence_ms", row["isolated_ms"]), realized_ms)
+        realized_ms = row.complete_ms - row.ready_ms
+        timing = row.isolation.value
+        admissible_ms = min(timing.precedence_ms.value_or(timing.duration_ms), realized_ms)
         ends[key] = (ends[predecessor] if predecessor is not None else 0) + admissible_ms
         for successor in successors.get(key, ()):
             waiting[successor] -= 1
@@ -1162,10 +1222,10 @@ _COHORT_ERRORS = MappingProxyType({
 
 
 def _prepare_graphs(
-    case: Case, ops: _GraphInput, book: ExecutionProgramSelection, replay_scope: str | None,
+    case: Case, ops: Mapping[int, tuple[LogicalOpNode, ...]], book: ExecutionProgramSelection, replay_scope: str | None,
     external: Mapping[str, float], *, topology: Topology | None,
     participant_cache: _ParticipantCache, expanded: bool = False,
-) -> tuple[_LogicalGraphs, dict[int, str], str, Sequence[tuple[int, ...]], _ReplicaGroups]:
+) -> tuple[_LogicalGraphs, dict[int, str], str, Sequence[tuple[int, ...]]]:
     from .evaluation import expand_programs_logical
     from .execution.operator_replay import _replay_scope_logical
     from .network.unmodeled_gate import assert_timing_supported
@@ -1175,11 +1235,9 @@ def _prepare_graphs(
     )
 
     policy: PerLinearShardingPolicy | None = local_projection_policy(case.runtime)
-    raw_entries = ops.items() if isinstance(ops, Mapping) else ((0, ops),)
-    raw_l: _LogicalGraphs = {}
-    for r, items in raw_entries:
-        nodes = tuple(items)
-        raw_l[r] = nodes if expanded else expand_programs_logical(book, nodes)
+    raw_l = {
+        r: nodes if expanded else expand_programs_logical(book, nodes) for r, nodes in ops.items()
+    }
     graphs: _LogicalGraphs = bind_cohort_traffic_logical(case, raw_l)
     if len(graphs) > 1 or policy is not None:
         graphs = lower_local_projection_tp_cohort_logical(
@@ -1211,7 +1269,7 @@ def _prepare_graphs(
             cross_dp_links.add(participants)
     if cross_dp_links:
         groups = _merge_replica_groups(groups, sorted(cross_dp_links))
-    return graphs, scopes, replay_scope, groups, {r: group for group in groups for r in group}
+    return graphs, scopes, replay_scope, groups
 
 
 def _make_fast_layer_observer(
@@ -1287,12 +1345,12 @@ def _stars_boundary_state(engine: Engine, execution: DeclaredGraphReplay | None 
 
 def _capture_engine_snapshot(engine: Engine, execution: DeclaredGraphReplay | None = None) -> _EngineSnapshot:
     stars_timing_active, stars_state = _stars_boundary_state(engine, execution)
-    return {
-        "l2_fp": _l2_residency_digest(engine), "stars_timing_active": stars_timing_active, "stars_state": stars_state,
-        "serviced": dict(engine.serviced), "busy_ms": dict(engine.busy_ms), "completed_tasks": int(engine.completed_count or 0),
-        "work": dict(execution.work or {}) if execution is not None else {},
-        "recipes": dict(execution.recipes_used or {}) if execution is not None else {},
-    }
+    return _EngineSnapshot(
+        l2_fp=_l2_residency_digest(engine), stars_timing_active=stars_timing_active, stars_state=stars_state,
+        serviced=dict(engine.serviced), busy_ms=dict(engine.busy_ms), completed_tasks=engine.completed_count,
+        work=dict(execution.work) if execution is not None else {},
+        recipes=dict(execution.recipes_used) if execution is not None else {},
+    )
 
 
 def _layer_op_accounting_delta(
@@ -1300,7 +1358,7 @@ def _layer_op_accounting_delta(
 ) -> tuple[dict[str, float], dict[str, int]]:
     """Compute exact per-layer work and recipe totals from executed operators."""
     op_acct, prep_nodes = execution._op_accounting or {}, execution.prepared_nodes or {}
-    work_acc = {"flops": 0.0, "vector_ops": 0.0, "hbm_bytes": 0.0, "link_bytes": 0.0}
+    flops = vector_ops = hbm_bytes = link_bytes = 0.0
     recipes_acc: dict[str, int] = {}
     for rep_i, op_id, orig_op, prog_name in layer_ops:
         mult = int(dedup_mult.get(rep_i, 1))
@@ -1311,11 +1369,12 @@ def _layer_op_accounting_delta(
             fl, vo, hb, lb, _, _, _ = _node_work_scalars(p_op)
             rec_name = _node_program_label(p_op, prog_name)
         recipes_acc[rec_name] = recipes_acc.get(rec_name, 0) + mult
-        work_acc["flops"] += fl * mult
-        work_acc["vector_ops"] += vo * mult
-        work_acc["hbm_bytes"] += hb * mult
-        work_acc["link_bytes"] += lb * mult
-    return {k: v for k, v in work_acc.items() if v}, {k: v for k, v in recipes_acc.items() if v}
+        flops += fl * mult
+        vector_ops += vo * mult
+        hbm_bytes += hb * mult
+        link_bytes += lb * mult
+    work = {"flops": flops, "vector_ops": vector_ops, "hbm_bytes": hbm_bytes, "link_bytes": link_bytes}
+    return {k: v for k, v in work.items() if v}, {k: v for k, v in recipes_acc.items() if v}
 
 
 def _float_map_delta(after: Mapping[str, float], before: Mapping[str, float]) -> dict[str, float]:
@@ -1330,14 +1389,14 @@ def _float_map_delta(after: Mapping[str, float], before: Mapping[str, float]) ->
 def _finalize_cohort_layer_deltas(
     execution: DeclaredGraphReplay, engine: Engine, cohort_probe_order: _ProbeOrder,
     replica_snaps: Mapping[tuple[int, Hashable], _ReplicaSnapshot],
-    global_snaps: Mapping[Hashable, _EngineSnapshot], initial_snap: _EngineSnapshot | None,
+    global_snaps: Mapping[Hashable, _EngineSnapshot],
     observed_reps: Sequence[int], *, fast_span_only: bool,
     layer_ops_seen: Mapping[Hashable, Sequence[_LayerOp]] | None = None,
 ) -> _LayerDeltas:
     """Build per-representative-layer L2/STARS invariance and work deltas from boundary probes."""
     if not cohort_probe_order:
         return {}
-    dedup_meta = execution._dedup_cohorts or ()
+    dedup_meta = execution._dedup_cohorts
     dedup_mult = {int(entry["canonical"]): 1 + len(entry["peers"]) for entry in dedup_meta}
     has_eager_acct, eps = bool(execution._op_accounting), 1e-9
     deltas: _LayerDeltas = {}
@@ -1347,8 +1406,8 @@ def _finalize_cohort_layer_deltas(
         rep_present = [r for r in observed_reps if (r, rep_key) in replica_snaps and (r, prev_key) in replica_snaps]
         if not rep_present:
             continue
-        prev_times = [float(replica_snaps[(r, prev_key)]["now"]) for r in rep_present]
-        rep_times = [float(replica_snaps[(r, rep_key)]["now"]) for r in rep_present]
+        prev_times = [float(replica_snaps[(r, prev_key)].now) for r in rep_present]
+        rep_times = [float(replica_snaps[(r, rep_key)].now) for r in rep_present]
         aligned = len(rep_present) <= 1 or ((max(prev_times) - min(prev_times)) <= eps and (max(rep_times) - min(rep_times)) <= eps)
         after_g, before_g = global_snaps.get(rep_key), global_snaps.get(prev_key)
         serviced_delta: dict[str, float] = {}
@@ -1358,25 +1417,25 @@ def _finalize_cohort_layer_deltas(
         completed_delta = 0
         seen_ops = layer_ops_seen[rep_key] if (layer_ops_seen is not None and rep_key in layer_ops_seen) else ()
         if aligned and after_g is not None and before_g is not None:
-            fp_before, fp_after = str(before_g["l2_fp"]), str(after_g["l2_fp"])
+            fp_before, fp_after = str(before_g.l2_fp), str(after_g.l2_fp)
             l2_steady = bool(fp_before) and fp_before == fp_after
             stars_steady = (
-                not bool(before_g.get("stars_timing_active")) and not bool(after_g.get("stars_timing_active"))
-                and before_g.get("stars_state") == after_g.get("stars_state")
+                not bool(before_g.stars_timing_active) and not bool(after_g.stars_timing_active)
+                and before_g.stars_state == after_g.stars_state
             )
-            serviced_delta = _float_map_delta(after_g["serviced"], before_g["serviced"])
-            busy_delta = _float_map_delta(after_g["busy_ms"], before_g["busy_ms"])
-            work_delta = _float_map_delta(after_g["work"], before_g["work"])
-            before_rec = before_g["recipes"]
+            serviced_delta = _float_map_delta(after_g.serviced, before_g.serviced)
+            busy_delta = _float_map_delta(after_g.busy_ms, before_g.busy_ms)
+            work_delta = _float_map_delta(after_g.work, before_g.work)
+            before_rec = before_g.recipes
             recipes_delta = {
-                k: int(v) - prev_c for k, v in after_g["recipes"].items()
+                k: int(v) - prev_c for k, v in after_g.recipes.items()
                 if int(v) != (prev_c := int(before_rec[k]) if k in before_rec else 0)
             }
             if seen_ops and (has_eager_acct or (not work_delta and not recipes_delta)):
                 op_work_d, op_rec_d = _layer_op_accounting_delta(execution, seen_ops, dedup_mult)
                 work_delta = op_work_d if (op_work_d or not work_delta) else work_delta
                 recipes_delta = op_rec_d if (op_rec_d or not recipes_delta) else recipes_delta
-            completed_delta = int(after_g["completed_tasks"]) - int(before_g["completed_tasks"])
+            completed_delta = int(after_g.completed_tasks) - int(before_g.completed_tasks)
             if not fast_span_only and dedup_meta:
                 from .runtime.dp_cohort_dedup import _mirror_replica_resources
                 pp, proxy = max(1, int(execution.case.runtime.parallel.pp)), copy(engine)
@@ -1388,35 +1447,42 @@ def _finalize_cohort_layer_deltas(
                 busy_delta = {k: v for k, v in proxy.busy_ms.items() if v}
         else:
             l2_steady = all(
-                bool(replica_snaps[(r, prev_key)]["die_l2_fp"])
-                and replica_snaps[(r, prev_key)]["die_l2_fp"] == replica_snaps[(r, rep_key)]["die_l2_fp"]
+                bool(replica_snaps[(r, prev_key)].die_l2_fp)
+                and replica_snaps[(r, prev_key)].die_l2_fp == replica_snaps[(r, rep_key)].die_l2_fp
                 for r in rep_present
             )
-            fp_before = "|".join(str(replica_snaps[(r, prev_key)]["die_l2_fp"]) for r in rep_present)
-            fp_after = "|".join(str(replica_snaps[(r, rep_key)]["die_l2_fp"]) for r in rep_present)
+            fp_before = "|".join(str(replica_snaps[(r, prev_key)].die_l2_fp) for r in rep_present)
+            fp_after = "|".join(str(replica_snaps[(r, rep_key)].die_l2_fp) for r in rep_present)
             stars_steady = not _stars_boundary_state(engine, execution)[0]
             if seen_ops:
                 work_delta, recipes_delta = _layer_op_accounting_delta(execution, seen_ops, dedup_mult)
-        deltas[rep_key] = {
-            "prev_key": prev_key, "fp_before": fp_before, "fp_after": fp_after, "l2_steady": l2_steady,
-            "stars_steady": stars_steady, "aligned": aligned, "active_rep_count": len(rep_present),
-            "serviced": serviced_delta, "busy_ms": busy_delta, "work": work_delta,
-            "recipes": recipes_delta, "completed_tasks": completed_delta,
-        }
+        deltas[rep_key] = _LayerSample(
+            prev_key=prev_key, fp_before=fp_before, fp_after=fp_after, l2_steady=l2_steady,
+            stars_steady=stars_steady, aligned=aligned, active_rep_count=len(rep_present),
+            serviced=serviced_delta, busy_ms=busy_delta, work=work_delta,
+            recipes=recipes_delta, completed_tasks=completed_delta,
+        )
     return deltas
 
 
 def _build_cohort_probe_observer(
-    base_observer: _LogicalObserver | None,
+    execution: DeclaredGraphReplay,
     body_id_map: Mapping[str, Hashable],
     cohort_probe_order: _ProbeOrder,
     cohort_probe_sinks: Mapping[Hashable, frozenset[str]] | None = None,
 ) -> tuple[
-    _LogicalObserver, _ProbeContext, _ReplicaSnapshots, _GlobalSnapshots, dict[Hashable, list[_LayerOp]],
+    Callable[[], None], _ReplicaSnapshots, _GlobalSnapshots, dict[Hashable, list[_LayerOp]],
 ]:
     """Wrap ``on_operator`` to snapshot L2, STARS & work counters at exact layer exit boundaries."""
     probe_keys = {k for pair in cohort_probe_order for k in pair if k is not None}
-    ctx_ref = _ProbeContext()
+    base_observer = execution.on_logical_operator
+    engine = execution.engine
+    active = False
+
+    def activate() -> None:
+        nonlocal active
+        active = True
+
     pending_rep: dict[tuple[int, Hashable], int] = {}
     pending_global: dict[Hashable, int] = {}
     replica_die_ids: dict[int, set[int]] = {}
@@ -1432,12 +1498,8 @@ def _build_cohort_probe_observer(
             return
         rep_i = int(replica)
         layer_ops_seen.setdefault(lk, []).append((rep_i, str(op.op_id), op, str(program)))
-        execution, engine = ctx_ref.execution, ctx_ref.engine
-        if engine is None:
-            return
         die_set = replica_die_ids.setdefault(rep_i, set())
-        if execution is not None:
-            die_set.update(int(d) for d in execution.topology.ranks(rep_i, int(op.stage)))
+        die_set.update(int(d) for d in execution.topology.ranks(rep_i, int(op.stage)))
         sink_ids = cohort_probe_sinks.get(lk) if cohort_probe_sinks is not None else None
         if sink_ids is not None and op.op_id not in sink_ids:
             return
@@ -1447,18 +1509,19 @@ def _build_cohort_probe_observer(
 
         def _on_done(_ev: Event, _rep_i: int = rep_i, _lk: Hashable = lk, _rk: tuple[int, Hashable] = rk) -> None:
             pending_rep[_rk] -= 1
-            if pending_rep[_rk] == 0 and ctx_ref.active:
-                replica_snaps[_rk] = {
-                    "now": float(engine.now),
-                    "die_l2_fp": _replica_l2_digest(engine, tuple(replica_die_ids.get(_rep_i, ()))),
-                }
+            if pending_rep[_rk] == 0 and active:
+                replica_snaps[_rk] = _ReplicaSnapshot(
+                    now=float(engine.now),
+                    die_l2_fp=_replica_l2_digest(engine, tuple(replica_die_ids.get(_rep_i, ()))),
+                )
             pending_global[_lk] -= 1
-            if pending_global[_lk] == 0 and ctx_ref.active:
+            if pending_global[_lk] == 0 and active:
                 global_snaps[_lk] = _capture_engine_snapshot(engine, execution)
 
         engine.on_complete(complete, _on_done, native_hook=True)
 
-    return _on_op, ctx_ref, replica_snaps, global_snaps, layer_ops_seen
+    execution.on_logical_operator = _on_op
+    return activate, replica_snaps, global_snaps, layer_ops_seen
 
 
 def _finalize_run_graph_artifacts(
@@ -1466,34 +1529,35 @@ def _finalize_run_graph_artifacts(
     *, fast_span_only: bool, timeline_replicas: frozenset[int] | None,
     layer_events_by_replica: _LayerEvents | None, non_body_by_replica: _NonBodyEvents | None,
     tracked_by_replica: _TrackedEvents | None, cohort_probe_order: _ProbeOrder,
-    replica_snaps: _ReplicaSnapshots, global_snaps: _GlobalSnapshots, initial_snap: _EngineSnapshot | None,
+    replica_snaps: _ReplicaSnapshots, global_snaps: _GlobalSnapshots,
     cohort_layer_deltas_out: _LayerDeltas | None, layer_ops_seen: Mapping[Hashable, Sequence[_LayerOp]] | None = None,
 ) -> int:
     skipped_occurrences, dedup_cohorts = 0, execution._dedup_cohorts
     if not fast_span_only and dedup_cohorts:
         from .runtime.dp_cohort_dedup import _mirror_replica_resources
 
-        by_replica: dict[int, list[_GraphRecord]] = {}
-        for record in records:
-            by_replica.setdefault(record["replica"], []).append(record)
+        by_replica = _replica_records(records)
         pp = max(1, int(execution.case.runtime.parallel.pp))
         for entry in dedup_cohorts:
             canonical, peers = entry["canonical"], entry["peers"]
             _mirror_replica_resources(engine, execution.topology, canonical, peers, pp, mirror_links=entry["mirror_links"])
             if not (base_records := by_replica.get(canonical)):
                 continue
-            base_non_barrier, prefix = sum(_op_family(rec["op"]) != "barrier" for rec in base_records), f"r{canonical}:"
+            base_non_barrier, prefix = sum(_op_family(rec.op) != "barrier" for rec in base_records), f"r{canonical}:"
             for peer in peers:
                 if timeline_replicas is not None and peer not in timeline_replicas:
                     skipped_occurrences += base_non_barrier
                     continue
                 peer_ops: dict[str, LogicalOpNode] = {op.op_id: op for op in graphs.get(peer, ())}
                 for record in base_records:
-                    op: LogicalOpNode = lookup_or(peer_ops, record["op"].op_id, record["op"])
-                    records.append({
-                        **record, "id": _name(peer, op.op_id), "op": op, "replica": peer,
-                        "predecessors": tuple(_name(peer, p[len(prefix):]) if p.startswith(prefix) else p for p in record["predecessors"]),
-                    })
+                    op: LogicalOpNode = lookup_or(peer_ops, record.op.op_id, record.op)
+                    records.append(replace(
+                        record, id=_name(peer, op.op_id), op=op, replica=peer,
+                        predecessors=tuple(
+                            _name(peer, p[len(prefix):]) if p.startswith(prefix) else p
+                            for p in record.predecessors
+                        ),
+                    ))
     if dedup_cohorts and layer_events_by_replica is not None:
         for entry in dedup_cohorts:
             r0 = int(entry["canonical"])
@@ -1510,21 +1574,12 @@ def _finalize_run_graph_artifacts(
                         tracked_by_replica.setdefault((peer_i, oid), pair)
     if cohort_probe_order and cohort_layer_deltas_out is not None:
         cohort_layer_deltas_out.update(_finalize_cohort_layer_deltas(
-            execution, engine, cohort_probe_order, replica_snaps, global_snaps, initial_snap,
+            execution, engine, cohort_probe_order, replica_snaps, global_snaps,
             sorted({r for r, _ in replica_snaps}), fast_span_only=fast_span_only, layer_ops_seen=layer_ops_seen,
         ))
     return skipped_occurrences
 
 
-# Producer-owned metadata that T08/Memory needs but SERVICE does not accept.
-_MEMORY_FIELDS = (
-    "unit", "row_stride", "row_span", "byte_span", "span_format", "line_bytes",
-    "line_segments", "byte_segments", "ranges_complete", "coverage_bytes",
-    "purpose", "action", "port", "owner", "persistent", "temporary",
-    "representation", "tier", "rows", "request_slot", "physical_key",
-    "generation", "host_bytes", "source_ready", "grant_ready",
-    "decision_event", "last_use_event",
-)
 _CACHE_STORAGE_PREFIXES = ("kv:", "kv/", "gqa_kv", "draft_kv", "mla_kv", "paged_latent_kv", "index_pool_tail")
 
 
@@ -1544,172 +1599,260 @@ _PendingCountsAllGather: TypeAlias = (
     "_CountsAllGatherKey, _CountsAllGatherResult | None, LoweredCollective | None]"
 )
 _RecipePrograms: TypeAlias = "ExecutionProgramSelection | Mapping[str, Recipe]"
+_CacheFingerprints: TypeAlias = tuple[str, str]
 _JoinKey: TypeAlias = tuple[tuple[int, ...], str]
-_Joins: TypeAlias = dict[_JoinKey, list[_GraphRecord]]
+_Joins: TypeAlias = dict[_JoinKey, list[int]]
 _DurationKey: TypeAlias = tuple[int, int, str, str]
 _Durations: TypeAlias = dict[_DurationKey, float]
 _CohortSignature: TypeAlias = tuple[tuple[int, int, str], ...]
 _CohortCosts: TypeAlias = "dict[_CohortSignature, _CohortCostReport]"
 
 
-_FrozenStateValue: TypeAlias = "JsonNull | bool | int | float | str | Event | None | tuple[_FrozenStateValue, ...]"
-
-
-@dataclass(frozen=True, slots=True)
-class _MemoryField:
-    name: str
-    value: _FrozenStateValue
+_ReadyRef: TypeAlias = str | Event
 
 
 @dataclass(frozen=True, slots=True)
 class _BoundStateAccess:
-    """One physical access and the producer's associated allocation binding."""
+    """Bind the physical access and only the three edges read by the scheduler."""
 
     access: StateAccess
-    memory: tuple[_MemoryField, ...] = ()
+    source_ready: Slot[_ReadyRef] = EMPTY_SLOT
+    grant_ready: Slot[_ReadyRef] = EMPTY_SLOT
+    decision_event: Slot[_ReadyRef] = EMPTY_SLOT
+
+    def mandatory_edges(self, ids: Mapping[str, Event]) -> tuple[Event, ...]:
+        access = self.access
+        edges: dict[Event, None] = {}
+        for ref in (self.source_ready, self.grant_ready, self.decision_event):
+            if ref.present:
+                value = ref.value
+                if isinstance(value, Event):
+                    edges[value] = None
+                elif value in ids:
+                    edges[ids[value]] = None
+                else:
+                    raise ModelingError(f"state_access_missing_ready_event:{access.occurrence}:{value}")
+        # State identities may refer to a producer outside this local graph.
+        for identifier in (access.source, access.grant, access.decision):
+            if identifier and identifier in ids:
+                edges[ids[identifier]] = None
+        if not access.source and not self.source_ready.present and access.producer in ids:
+            edges[ids[access.producer]] = None
+        return tuple(edges)
 
 
-def _freeze_state_binding(value: _StateBindingValue) -> _FrozenStateValue:
-    if isinstance(value, Mapping):
-        return tuple(sorted((str(key), _freeze_state_binding(item))
-                            for key, item in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_state_binding(item) for item in value)
-    return value
+def _ready_ref(value: _StateBindingValue) -> Slot[_ReadyRef]:
+    if value is None or value is JsonNull.NULL:
+        return EMPTY_SLOT
+    if isinstance(value, Event) or (isinstance(value, str) and value):
+        return Slot.of(value)
+    raise ModelingError("state_access_event_reference_invalid")
 
 
-def _first_valid(requests: Sequence[str], padding: set[str]) -> str:
-    for request in requests:
-        if str(request) not in padding:
-            return str(request)
-    return str(requests[0]) if requests else "*"
-
-
-def _span_sequence(raw: _StateBindingValue) -> tuple[tuple[int | float | str, ...], ...]:
-    """Read both the single-span shorthand and the nested span declaration."""
-    if not isinstance(raw, (tuple, list)):
-        raise ValueError("state_access_span_range_invalid")
-    rows = (raw,) if raw and isinstance(raw[0], int) and not isinstance(raw[0], bool) else raw
-    spans: list[tuple[int | float | str, ...]] = []
-    for row in rows:
-        if not isinstance(row, (tuple, list)):
-            raise ValueError("state_access_span_range_invalid")
-        parts: list[int | float | str] = []
-        for part in row:
-            if not isinstance(part, (int, float, str)):
-                raise ValueError("state_access_span_range_invalid")
-            parts.append(part)
-        spans.append(tuple(parts))
-    return tuple(spans)
-
-
-def _bytes_and_span(
-    record: Mapping[str, _StateBindingValue], op: LogicalOpNode, direction: str,
-) -> tuple[float, _Span, str, _Span, str, str | None]:
-    value = record.get("bytes")
-    if value is None:
-        value = record.get("write_bytes" if direction == "write" else "read_bytes")
-    if value is None and (row_bytes := record.get("row_bytes")) is not None and (rows := record.get("rows")) is not None:
-        value = _state_number(row_bytes, "row_bytes") * _state_integer(rows, "rows")
-    if value is None:
-        value = (
-            op.execution.recurrent.state_write_bytes.value_or(0.0) if direction == "write"
-            else sum(a.bytes for a in op.execution.memory.memory_accesses if a.direction in {"read", "readwrite"})
-        )
-    byte_count = _state_number(value, "bytes") if value else 0.0
-    from mindie_agent.sim.prediction.offload.accesses import _canonical_span_format, _normalize_span
-
-    def _norm(raw_s: _StateBindingValue, fmt: str) -> tuple[_Span, str]:
-        s = _normalize_span(_span_sequence(raw_s), span_format=fmt)
-        return s, _canonical_span_format(s, fmt)
-
-    span_fmt = str(record.get("span_format") or "half_open")
-    byte_fmt = str(record.get("byte_span_format") or span_fmt)
-    norm_byte_span, canonical_byte_fmt = _norm(raw_bs, byte_fmt) if (raw_bs := record.get("byte_span")) else ((), "half_open")
-    raw_unit = record.get("unit") or record.get("span_unit")
-    declared_unit = None if raw_unit is None else str(raw_unit)
-    if span := record.get("span"):
-        norm, fmt = _norm(span, span_fmt)
-        return byte_count, norm, fmt, norm_byte_span, canonical_byte_fmt, declared_unit
-    if row_span := record.get("row_span"):
-        norm, fmt = _norm(row_span, span_fmt)
-        return byte_count, norm, fmt, norm_byte_span, canonical_byte_fmt, declared_unit or "rows"
-    if norm_byte_span:
-        return byte_count, norm_byte_span, canonical_byte_fmt, norm_byte_span, canonical_byte_fmt, declared_unit or "bytes"
-    return byte_count, (), "half_open", (), "half_open", declared_unit
-
-
-def _state_number(value: _StateBindingValue, name: str) -> float:
-    if isinstance(value, (int, float, str)):
-        return float(value)
-    raise ModelingError(f"state_access_number_invalid:{name}")
+def _state_text(value: _StateBindingValue, name: str, default: str = "") -> str:
+    if value is None or value is JsonNull.NULL:
+        return default
+    if isinstance(value, str):
+        return value
+    raise ModelingError(f"state_access_text_invalid:{name}")
 
 
 def _state_integer(value: _StateBindingValue, name: str) -> int:
-    if isinstance(value, (int, float, str)):
-        return int(value)
-    raise ModelingError(f"state_access_index_invalid:{name}")
+    match value:
+        case bool():
+            raise ModelingError(f"state_access_index_invalid:{name}")
+        case int() | str():
+            return int(value)
+        case float() if value.is_integer():
+            return int(value)
+        case _:
+            raise ModelingError(f"state_access_index_invalid:{name}")
+
+
+def _state_number(value: _StateBindingValue, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ModelingError(f"state_access_number_invalid:{name}")
+    return float(value)
+
+
+def _span_sequence(raw: _StateBindingValue) -> _Span:
+    """Read the single-span shorthand or nested declaration. StateAccess validates the format."""
+    if raw is None or raw is JsonNull.NULL:
+        return ()
+    if not isinstance(raw, (tuple, list)):
+        raise ValueError("state_access_span_range_invalid")
+    rows = (raw,) if raw and isinstance(raw[0], int) else raw
+    spans: list[tuple[int, ...]] = []
+    for row in rows:
+        if not isinstance(row, (tuple, list)):
+            raise ValueError("state_access_span_range_invalid")
+        spans.append(tuple(_state_integer(part, "span") for part in row))
+    return tuple(spans)
+
+
+def _state_request(
+    op: LogicalOpNode, work: LogicalIterationWork, request: str, declared: _StateBindingValue = None,
+) -> str:
+    if request not in ("", "*"):
+        return request
+    valid = tuple(view.request_id for view in work.plan.requests if not view.padding)
+    if len(valid) == 1:
+        return valid[0]
+    requests = op.requests
+    if not requests and declared is not None and declared is not JsonNull.NULL:
+        if isinstance(declared, str):
+            requests = (declared,)
+        elif isinstance(declared, (tuple, list)):
+            requests = tuple(_state_text(item, "requests") for item in declared)
+        else:
+            raise ModelingError("state_access_requests_invalid")
+    if not requests:
+        return "*"
+    padding = {view.request_id for view in work.plan.requests if view.padding}
+    return next((item for item in requests if item not in padding), requests[0])
+
+
+def _state_storage(op: LogicalOpNode, cache_kind: str) -> str:
+    return op.execution.recurrent.state_layout.text_or("kv" if cache_kind else "state")
+
+
+def _state_position(storage: str, cache_kind: str) -> str:
+    low = storage.strip().lower()
+    return "cache" if cache_kind or low == "kv" or low.startswith(_CACHE_STORAGE_PREFIXES) else "local"
+
+
+# Allocation-only declarations never become scheduling dependencies.
+_ALLOCATION_ATTRIBUTES = frozenset({
+    "stage", "layer", "row_stride", "line_bytes", "line_segments", "byte_segments",
+    "ranges_complete", "coverage_bytes", "purpose", "action", "port", "owner",
+    "representation", "tier", "request_slot", "physical_key", "generation", "host_bytes", "last_use_event",
+})
+
+
+def _declared_access(
+    op: LogicalOpNode, work: LogicalIterationWork, /, *,
+    occurrence: _StateBindingValue = None, producer: _StateBindingValue = None,
+    request: _StateBindingValue = None, requests: _StateBindingValue = None,
+    direction: _StateBindingValue = "read", storage: _StateBindingValue = None,
+    output: _StateBindingValue = None, position: _StateBindingValue = None,
+    state_version: _StateBindingValue = None, rank: _StateBindingValue = None,
+    scope: _StateBindingValue = "target", temporary: _StateBindingValue = False,
+    persistent: _StateBindingValue = None, source: _StateBindingValue = None,
+    reader: _StateBindingValue = None, grant: _StateBindingValue = None,
+    decision: _StateBindingValue = None, last_use: _StateBindingValue = None,
+    source_ready: _StateBindingValue = None, grant_ready: _StateBindingValue = None,
+    decision_event: _StateBindingValue = None, bytes: _StateBindingValue = None,
+    write_bytes: _StateBindingValue = None, read_bytes: _StateBindingValue = None,
+    rows: _StateBindingValue = None, row_bytes: _StateBindingValue = None,
+    span: _StateBindingValue = None, row_span: _StateBindingValue = None,
+    byte_span: _StateBindingValue = None, span_format: _StateBindingValue = "half_open",
+    byte_span_format: _StateBindingValue = None, unit: _StateBindingValue = None,
+    span_unit: _StateBindingValue = None, **allocation_fields: _StateBindingValue,
+) -> _BoundStateAccess:
+    """Decode a producer's external access declaration directly into the offload contract."""
+    from .offload import StateAccess
+
+    if unexpected := allocation_fields.keys() - _ALLOCATION_ATTRIBUTES:
+        raise ModelingError(f"state_access_unexpected_fields:{sorted(unexpected)}")
+    mode = _state_text(direction, "direction")
+    size = bytes
+    if size is None:
+        size = write_bytes if mode == "write" else read_bytes
+    if size is not None:
+        volume = _state_number(size, "bytes")
+    elif row_bytes is not None:
+        if rows is None:
+            raise ModelingError("state_access_row_count_required")
+        volume = _state_number(row_bytes, "row_bytes") * _state_integer(rows, "rows")
+    elif mode == "write":
+        volume = op.execution.recurrent.state_write_bytes.value_or(0.0)
+    else:
+        volume = sum(a.bytes for a in op.execution.memory.memory_accesses if a.direction in {"read", "readwrite"})
+
+    fmt = _state_text(span_format, "span_format")
+    byte_fmt = _state_text(byte_span_format, "byte_span_format", fmt)
+    logical, physical = _span_sequence(span), _span_sequence(byte_span)
+    default_unit = ""
+    if not logical and row_span is not None:
+        logical = _span_sequence(row_span)
+        default_unit = "rows"
+    if not logical and physical:
+        logical, fmt, default_unit = physical, byte_fmt, "bytes"
+    if persistent is None or persistent is JsonNull.NULL:
+        persistent = not temporary
+    if not isinstance(temporary, bool) or not isinstance(persistent, bool):
+        raise ModelingError("state_access_lifetime_flag_invalid")
+    kind = op.execution.attention.cache_kind.text_or("")
+    store = _state_text(storage, "storage", _state_storage(op, kind))
+    access = StateAccess(
+        occurrence=_state_text(occurrence, "occurrence", op.op_id),
+        producer=_state_text(producer, "producer", op.op_id),
+        request=_state_request(op, work, _state_text(request, "request"), requests),
+        stage=op.stage, layer=op.layer_idx, direction=mode,
+        position=_state_text(position, "position", _state_position(store, kind)),
+        output=_state_text(output, "output", kind), storage=store,
+        state_version=None if state_version is None or state_version is JsonNull.NULL else _state_integer(state_version, "state_version"),
+        span=logical, span_format=fmt, byte_span=physical, byte_span_format=byte_fmt,
+        span_unit=_state_text(span_unit if unit is None else unit, "unit", default_unit),
+        persistent=persistent, temporary=temporary,
+        rank=None if rank is None or rank is JsonNull.NULL else _state_integer(rank, "rank"),
+        scope=_state_text(scope, "scope"), bytes=volume, source=_state_text(source, "source"),
+        reader=_state_text(reader, "reader"), grant=_state_text(grant, "grant"),
+        decision=_state_text(decision, "decision"), last_use=_state_text(last_use, "last_use"),
+    )
+    return _BoundStateAccess(access, _ready_ref(source_ready), _ready_ref(grant_ready), _ready_ref(decision_event))
 
 
 def _normalise_one(record: _StateAccessRow, op: LogicalOpNode, work: LogicalIterationWork) -> _BoundStateAccess:
-    from mindie_agent.sim.prediction.offload import StateAccess
+    from .offload import StateAccess
 
-    if isinstance(record, StateAccess):
-        data: dict[str, _StateBindingValue] = {**record.to_dict()}
-    elif isinstance(record, Mapping):
-        data = dict(record)
-    else:
-        raise ModelingError("state_access_mapping_or_StateAccess_required")
-    padding = {v.request_id for v in work.plan.requests if v.padding}
-    valid = tuple(v.request_id for v in work.plan.requests if not v.padding)
-    raw_requests = op.requests or data.get("requests")
-    requests: tuple[str, ...] = (
-        (raw_requests,) if isinstance(raw_requests, str)
-        else tuple(str(i) for i in raw_requests) if isinstance(raw_requests, (tuple, list)) else ()
-    )
-    request = data.get("request")
-    if request in (None, "", "*"):
-        request = valid[0] if len(valid) == 1 else (str(requests[0]) if len(requests) == 1 else (_first_valid(requests, padding) if requests else "*"))
-    direction = str(data.get("direction") or "read")
-    if direction not in {"read", "write", "alias"}:
-        raise ValueError(f"state_access_direction_invalid:{direction}")
-    cache_kind = op.execution.attention.cache_kind.text_or("")
-    storage = str(data.get("storage") or op.execution.recurrent.state_layout.text_or("kv" if cache_kind else "state"))
-    if not (position := data.get("position")):
-        low = storage.strip().lower()
-        position = "cache" if (low == "kv" or any(low.startswith(p) for p in _CACHE_STORAGE_PREFIXES) or cache_kind) else "local"
-    bytes_val, span, fmt, byte_span, byte_fmt, unit = _bytes_and_span(data, op, direction)
-    version, rank = data.get("state_version"), data.get("rank")
-    temporary = bool(data.get("temporary", False))
-    raw_persistent = data.get("persistent")
-    access = StateAccess(
-        occurrence=str(data.get("occurrence") or op.op_id), producer=str(data.get("producer") or op.op_id),
-        request=str(request), stage=op.stage, layer=op.layer_idx, direction=direction, position=str(position),
-        output=str(data.get("output") or cache_kind or ""), storage=storage,
-        state_version=None if version is None else _state_integer(version, "state_version"),
-        span=span, span_format=fmt, byte_span=byte_span, byte_span_format=byte_fmt, span_unit=str(unit or ""),
-        persistent=(not temporary) if raw_persistent is None else bool(raw_persistent), temporary=temporary,
-        rank=None if rank is None else _state_integer(rank, "rank"), scope=str(data.get("scope") or "target"),
-        bytes=bytes_val, source=str(data.get("source") or ""), reader=str(data.get("reader") or ""),
-        grant=str(data.get("grant") or ""), decision=str(data.get("decision") or ""), last_use=str(data.get("last_use") or ""),
-    )
-    memory = {k: _freeze_state_binding(data[k]) for k in _MEMORY_FIELDS if k in data and data[k] is not None}
-    if unit is not None and "unit" not in memory:
-        memory["unit"] = str(unit)
-    return _BoundStateAccess(access, tuple(_MemoryField(k, v) for k, v in sorted(memory.items())))
+    if not isinstance(record, StateAccess):
+        return _declared_access(op, work, **record)
+    # Dispatch already supplies StateAccess. Keep its identity when fully bound.
+    kind = op.execution.attention.cache_kind.text_or("")
+    request = _state_request(op, work, record.request)
+    storage = record.storage or _state_storage(op, kind)
+    output = record.output or kind
+    position = record.position or _state_position(storage, kind)
+    use_bytes = not record.span and bool(record.byte_span)
+    if (request == record.request and storage == record.storage and output == record.output
+            and position == record.position and op.stage == record.stage and op.layer_idx == record.layer and not use_bytes):
+        return _BoundStateAccess(record)
+    return _BoundStateAccess(replace(
+        record, request=request, storage=storage, output=output, position=position,
+        stage=op.stage, layer=op.layer_idx,
+        span=record.byte_span if use_bytes else record.span,
+        span_format=record.byte_span_format if use_bytes else record.span_format,
+        span_unit="bytes" if use_bytes and not record.span_unit else record.span_unit,
+    ))
+
+
+_AccessIndex: TypeAlias = Mapping[str, tuple[_BoundStateAccess, ...]]
+
+
+def _index_accesses(
+    declarations: _StateAccessRows, work: LogicalIterationWork, nodes: Sequence[LogicalOpNode],
+) -> _AccessIndex:
+    """Freeze a shared iterable or named occurrence groups before the first engine submission."""
+    if isinstance(declarations, Mapping):
+        groups: Mapping[str, Iterable[_StateAccessRow] | None] = declarations
+        # A named empty group suppresses derived accesses only for this occurrence.
+        index: dict[str, tuple[_BoundStateAccess, ...]] = {}
+        for op in nodes:
+            if op.op_id in groups:
+                rows = groups[op.op_id]
+                index[op.op_id] = () if rows is None else tuple(_normalise_one(row, op, work) for row in rows)
+        return index
+    shared = tuple(declarations)
+    return {op.op_id: tuple(_normalise_one(row, op, work) for row in shared) for op in nodes}
 
 
 def bind_op_accesses(
-    work: LogicalIterationWork, op: LogicalOpNode, *, state_accesses: _StateAccessRows | None = None,
+    work: LogicalIterationWork, op: LogicalOpNode, *, state_accesses: _AccessIndex | None = None,
 ) -> tuple[_BoundStateAccess, ...]:
-    """Bind explicit access rows, producer declarations, or derived accesses."""
-    if isinstance(state_accesses, Mapping):
-        grouped: Mapping[str, Iterable[_StateAccessRow] | None] = state_accesses
-        if op.op_id in grouped:
-            rows = grouped[op.op_id]
-            return tuple(_normalise_one(row, op, work) for row in rows) if rows is not None else ()
-    elif state_accesses is not None:
-        return tuple(_normalise_one(row, op, work) for row in state_accesses)
+    """Bind prevalidated access rows, producer declarations, or derived accesses."""
+    if state_accesses is not None and op.op_id in state_accesses:
+        return state_accesses[op.op_id]
     from .offload.accesses import _declared_memory_accesses
 
     if op.execution.memory.memory_accesses:
@@ -1719,64 +1862,89 @@ def bind_op_accesses(
     return tuple(_normalise_one(row, op, work) for row in _accesses_from_ops(work, (op,)))
 
 
-def _copy_memory_fields(value: _StateBindingValue) -> dict[str, _StateBindingValue]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    raise TypeError("graph_memory_binding_fields_invalid")
+_Allocations: TypeAlias = tuple[_AllocationBinding, ...]
+_AllocationIndex: TypeAlias = Mapping[str, _Allocations]
 
 
-def memory_bindings_for(op: LogicalOpNode, bindings: _MemoryBindingInput | None) -> _MemoryBindingRows | None:
-    """Resolve this occurrence's per-allocation Memory bindings.
-
-    Accepted producer shapes are a flat ``allocation -> binding`` mapping, an
-    ``op_id -> {allocation: binding}`` mapping, or a sequence of binding rows
-    carrying ``occurrence``/``op_id`` and ``allocation``/``name``.
-    """
-    if bindings is not None:
-        if isinstance(bindings, Mapping):
-            occurrence_bindings = bindings.get(op.op_id)
-            if isinstance(occurrence_bindings, Mapping):
-                return {str(name): _copy_memory_fields(value) for name, value in occurrence_bindings.items()}
-            if bindings and all(isinstance(value, Mapping) for value in bindings.values()):
-                return {str(name): _copy_memory_fields(value) for name, value in bindings.items()}
-        else:
-            result = {}
-            for row in tuple(bindings):
-                if not isinstance(row, Mapping):
-                    continue
-                owner = str(row.get("occurrence") or row.get("op_id") or "")
-                if owner and owner != op.op_id:
-                    continue
-                name = row.get("allocation", row.get("name"))
-                if name:
-                    result[str(name)] = {
-                        str(key): value for key, value in row.items()
-                        if key not in {"occurrence", "op_id", "allocation", "name"}}
-            if result:
-                return result
-    return None
+def _allocation_fields(value: _StateBindingValue) -> Mapping[str, _StateBindingValue]:
+    """An allocation has named fields. Scalars, ranges and event references are field values."""
+    if value is None or isinstance(value, (int, float, str, tuple, list, Event, JsonNull)):
+        raise TypeError("graph_memory_binding_fields_invalid")
+    return value
 
 
-def event_for(value: _StateBindingValue, ids: Mapping[str, Event]) -> Event | None:
-    """Resolve an actual control edge, never by guessing an Event name."""
+def _memory_value(value: _StateBindingValue) -> _MemoryField:
     if isinstance(value, Event):
         return value
-    if isinstance(value, str) and value in ids:
-        return ids[value]
-    return None
+    if value is None:
+        raise TypeError("graph_memory_bindings_invalid")
+    if not isinstance(value, tuple):
+        return normalize_json(value)
+    if all(isinstance(item, str) for item in value):
+        return tuple(item for item in value if isinstance(item, str))
+    ranges: list[tuple[int, int]] = []
+    for pair in value:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise TypeError("graph_memory_binding_range_invalid")
+        start, end = pair
+        if type(start) is not int or type(end) is not int:
+            raise TypeError("graph_memory_binding_range_invalid")
+        ranges.append((start, end))
+    return tuple(ranges)
 
 
-def mandatory_edges(
-    access: StateAccess, ids: Mapping[str, Event], memory: Mapping[str, _StateBindingValue],
-) -> tuple[Event, ...]:
-    """Source-ready + destination-grant + decision edges for one access."""
-    candidates: list[_StateBindingValue] = [
-        memory.get("source_ready"), memory.get("grant_ready"), memory.get("decision_event"),
-        access.source or None, access.grant or None, access.decision or None,
-    ]
-    if not access.source and not memory.get("source_ready"):
-        candidates.append(access.producer)
-    return tuple({edge: None for raw in candidates if raw is not None and (edge := event_for(raw, ids)) is not None})
+def _allocation(name: str, fields: Mapping[str, _StateBindingValue]) -> _AllocationBinding:
+    if not name:
+        raise ModelingError("graph_memory_allocation_name_required")
+    return _AllocationBinding(name, tuple(
+        _MemoryBindingField(key, _snapshot_memory_value(_memory_value(value)))
+        for key, value in fields.items()
+    ))
+
+
+def _allocation_row(
+    *, occurrence: _StateBindingValue = None, op_id: _StateBindingValue = None,
+    allocation: _StateBindingValue = None, name: _StateBindingValue = None,
+    **fields: _StateBindingValue,
+) -> tuple[str, _AllocationBinding]:
+    if occurrence is not None and op_id is not None and occurrence != op_id:
+        raise ModelingError("graph_memory_occurrence_conflict")
+    if allocation is not None and name is not None and allocation != name:
+        raise ModelingError("graph_memory_allocation_conflict")
+    owner = _state_text(op_id if occurrence is None else occurrence, "occurrence")
+    buffer = _state_text(name if allocation is None else allocation, "allocation")
+    return owner, _allocation(buffer, fields)
+
+
+def _index_allocations(bindings: _MemoryBindingInput, nodes: Sequence[LogicalOpNode]) -> _AllocationIndex:
+    """Resolve the producer's occurrence scope once, then snapshot the engine's allocation records."""
+    op_ids = {op.op_id for op in nodes}
+    if isinstance(bindings, Mapping):
+        groups: Mapping[str, _StateBindingValue] = bindings
+        if op_ids.intersection(groups):
+            return {
+                owner: tuple(_allocation(name, _allocation_fields(row))
+                             for name, row in _allocation_fields(group).items())
+                for owner, group in groups.items() if owner in op_ids
+            }
+        shared = tuple(_allocation(name, _allocation_fields(row)) for name, row in groups.items())
+        return dict.fromkeys(op_ids, shared)
+    rows: dict[str, dict[str, _AllocationBinding]] = {}
+    for declaration in bindings:
+        owner, binding = _allocation_row(**_allocation_fields(declaration))
+        scoped = rows.setdefault(owner, {})
+        if binding.allocation in scoped:
+            raise ModelingError(f"graph_memory_allocation_duplicate:{owner}:{binding.allocation}")
+        scoped[binding.allocation] = binding
+    common = rows.pop("", {})
+    return {key: tuple((common | LookupResult.find(rows, key).value_or({})).values()) for key in op_ids}
+
+
+def _engine_memory_bindings(allocations: _Allocations) -> _MemoryBindings:
+    return {
+        row.allocation: {field.name: _project_memory_value(field.value) for field in row.fields}
+        for row in allocations
+    }
 
 
 _TRANSPORT_OBLIGATION_FAMILIES = frozenset({
@@ -1857,6 +2025,35 @@ def _collective_comm_groups(
     return resolve_transport_rank_groups_logical(execution.topology, op, replica)
 
 
+def _communicator_field(
+    rank: int, /, *, communicator: JsonValue | None = None, group_name: JsonValue | None = None,
+    **_operation: JsonValue,
+) -> str | None:
+    name = group_name if communicator is None or communicator is JsonNull.NULL else communicator
+    if name is None or name is JsonNull.NULL:
+        return None
+    if not isinstance(name, str) or not name:
+        raise ModelingError(f"collective_readiness_communicator_invalid:{rank}")
+    return name
+
+
+def _readiness_communicator(
+    rank: int, expected_id: str, expected_name: str | None, /, *,
+    call_id: JsonValue | PlainJsonValue = None, operation: JsonValue | PlainJsonValue = None,
+    **_details: JsonValue | PlainJsonValue,
+) -> str | None:
+    """Validate the selected C7 call once, before grouping observed ranks."""
+    if call_id != expected_id:
+        raise ModelingError(f"collective_readiness_call_id_mismatch:{expected_id}:{rank}")
+    if operation is None or operation is JsonNull.NULL:
+        return expected_name
+    fields = wire_mapping(normalize_json(operation), f"collective_readiness_operation_invalid:{rank}")
+    name = _communicator_field(rank, **fields)
+    if expected_name is not None and name != expected_name:
+        raise ModelingError(f"collective_readiness_communicator_mismatch:{rank}")
+    return name
+
+
 def _select_readiness_groups(
     report: JsonObject,
     groups: tuple[tuple[int, ...], ...],
@@ -1878,14 +2075,7 @@ def _select_readiness_groups(
     group_by_set = {frozenset(group): group for group in groups}
     by_comm: dict[str | None, set[int]] = {}
     for rank, call in selected.items():
-        if call.get("call_id") != call_id:
-            raise ModelingError(f"collective_readiness_call_id_mismatch:{call_id}:{rank}")
-        operation = call.get("operation") or {}
-        if not isinstance(operation, Mapping):
-            raise ModelingError(f"collective_readiness_operation_invalid:{rank}")
-        name = communicator or operation.get("communicator") or operation.get("group_name")
-        if name is not None and not isinstance(name, str):
-            raise ModelingError(f"collective_readiness_communicator_invalid:{rank}")
+        name = _readiness_communicator(rank, call_id, communicator, **call)
         by_comm.setdefault(name, set()).add(rank)
     if None in by_comm and len(by_comm) > 1:
         raise ModelingError("collective_readiness_communicator_ambiguous")
@@ -1904,7 +2094,7 @@ def observe_collective_readiness(execution: DeclaredGraphReplay, op: LogicalOpNo
 
     collective = op.execution.transport.value_or(TransportExecutionDeclaration()).collective.value_or(CollectiveExecutionDeclaration())
     report = execution.readiness_report
-    if not isinstance(report, dict):
+    if report is None:
         raise TypeError("graph_collective_readiness_report_invalid")
     call_id = collective.collective_call_id.value_or("")
     connection_id = collective.collective_connection_id.value if collective.collective_connection_id.present else None
@@ -1968,7 +2158,7 @@ def schedule_op_offload_reads(
     prefix: str, name: str, input_ready: Event, deps: list[Event], ids: Mapping[str, Event],
     layer_entries: Mapping[int, Event], expert_layer_events: dict[_StageKey, Event | None],
     last_expert_done: Mapping[int, Event], kv_layer_events: _StageEvents,
-    last_kv_done: Mapping[int, Event], state_accesses: _StateAccessRows | None,
+    last_kv_done: Mapping[int, Event], state_accesses: _AccessIndex | None,
     all_bound_accesses: list[_BoundStateAccess],
 ) -> tuple[_BoundStateAccess, ...]:
     """Bind expert and KV read offloads before an operator starts."""
@@ -2003,7 +2193,7 @@ def schedule_op_offload_reads(
             accesses: tuple[StateAccess, ...] = tuple(bound.access for bound in group)
             edges = tuple({
                 edge: None for bound in group
-                for edge in mandatory_edges(bound.access, ids, {field.name: field.value for field in bound.memory})
+                for edge in bound.mandatory_edges(ids)
             })
             mandatory = (execution.engine.boundary(
                 f"{name}:access_ready:{reader}", after=edges)
@@ -2229,17 +2419,45 @@ def _bind_eager_ag_ready(
     engine.on_complete(barrier_entry, _resolve_local, native_hook=True)
 
 
+def _find_upstream_counts_allgather_event(
+    op: LogicalOpNode,
+    op_by_id: Mapping[str, LogicalOpNode] | None,
+    ids: Mapping[str, Event],
+) -> Event | None:
+    if not op_by_id:
+        return None
+    queue: deque[str] = deque(_node_deps(op))
+    visited: set[str] = {op.op_id}
+    while queue:
+        dep_id = queue.popleft()
+        if dep_id in visited:
+            continue
+        visited.add(dep_id)
+        cand = op_by_id.get(dep_id)
+        if cand is None or cand.stage != op.stage or cand.layer_idx != op.layer_idx:
+            continue
+        if (
+            cand.semantic_kind == "allgather"
+            and domain_id_text(cand.sharding.group_axis) == "ep"
+            and not cand.execution.moe.ffn_role.present
+            and dep_id in ids
+        ):
+            return ids[dep_id]
+        queue.extend(_node_deps(cand))
+    return None
+
+
 def _submit_eager_counts_allgather(
     execution: DeclaredGraphReplay, op: LogicalOpNode, replica: int, stage_dies: Sequence[Device], *,
     num_experts: int, dtype_bytes: int, name: str, deps: Sequence[Event],
-    ids: Mapping[str, Event], owner: str,
+    ids: Mapping[str, Event], owner: str, op_by_id: Mapping[str, LogicalOpNode] | None = None,
 ) -> tuple[Event, dict[int, Event], str]:
     """Validate every counts AllGather group before emitting any split tasks."""
     from .collectives.protocol import lower_collective, submit_lowered_collective
 
     topology, engine = execution.topology, execution.engine
     stage_ranks = tuple(int(die.rank) for die in stage_dies)
-    histogram = ids.get(f"{str(op.op_id).rpartition('.')[0]}.moe_histogram_gather")
+    histogram = _find_upstream_counts_allgather_event(op, op_by_id, ids)
     pending: list[_PendingCountsAllGather] = []
     if histogram is None:
         for group in topology.groups("ep", replica, op.stage, sharding=op.sharding):
@@ -2300,6 +2518,7 @@ def _submit_eager_counts_allgather(
 def schedule_eager_moe_split_barrier(
     execution: DeclaredGraphReplay, op: LogicalOpNode, replica: int, scope: str,
     name: str, deps: list[Event], ids: Mapping[str, Event], dispatch_intervals: list[DispatchInterval],
+    *, op_by_id: Mapping[str, LogicalOpNode] | None = None,
 ) -> Event | None:
     """Wire ``EagerSplitBarrier`` into host+device Prefill Eager MoE dispatch."""
     if not execution.include_submission or scope != "none" or not _is_eager_moe_dispatch_logical(op):
@@ -2321,7 +2540,7 @@ def schedule_eager_moe_split_barrier(
     engine, owner = execution.engine, f"replica:{replica}"
     barrier_entry, ag_by_rank, ag_mode = _submit_eager_counts_allgather(
         execution, op, replica, stage_dies, num_experts=num_experts, dtype_bytes=dtype_bytes,
-        name=name, deps=deps, ids=ids, owner=owner,
+        name=name, deps=deps, ids=ids, owner=owner, op_by_id=op_by_id,
     )
     op_deps = _node_deps(op)
     indep_events = tuple(ev for oid, ev in ids.items() if oid not in op_deps) if spec.requires_explicit_device_sync else ()
@@ -2402,15 +2621,37 @@ def _project_existing_transport_receipt(
     return projected_receipt
 
 
-def _graph_execution_summary(execution: DeclaredGraphReplay) -> _ExecutionSummary:
-    """Project graph accounting and the Engine receipt."""
-    native_groups: list[_NativeGroupSummary] = execution.native_group_summary()
-    eng_summary: _ExecutionSummary = {**execution.engine.summary()}
+@dataclass(frozen=True, slots=True)
+class _ReplayExecution:
+    """Additive engine counters and step totals before projection to the public receipt."""
+
+    time_ms: float
+    serviced: dict[str, float]
+    busy_ms: dict[str, float]
+    completed_tasks: int
+    work: dict[str, float]
+    recipes: dict[str, int]
+    steps: StepSummary
+
+    def to_wire(self, diagnostics: _ExecutionSummary) -> _ExecutionSummary:
+        return {
+            **diagnostics, "time_ms": self.time_ms, "serviced": self.serviced,
+            "resource_busy_ms": self.busy_ms, "completed_tasks": self.completed_tasks,
+            "work": self.work, "recipes": self.recipes, "step_summary": self.steps.to_dict(),
+        }
+
+
+def _graph_execution_summary(
+    execution: DeclaredGraphReplay, native_groups: list[_NativeGroupSummary],
+) -> tuple[_ReplayExecution, _ExecutionSummary]:
+    """Capture exact counters before closing the Engine and its native arena."""
+    engine = execution.engine
     filter_q = bool(execution.stream_quota_by_res)
-    serviced = _filter_engine_metric(execution.engine.serviced, filter_q)
-    busy_ms = _filter_engine_metric(execution.engine.busy_ms, filter_q)
-    if len(serviced) != len(execution.engine.serviced) or len(busy_ms) != len(execution.engine.busy_ms):
-        eng_summary = {**eng_summary, "serviced": serviced, "resource_busy_ms": busy_ms}
+    serviced = _filter_engine_metric(engine.serviced, filter_q)
+    busy_ms = _filter_engine_metric(engine.busy_ms, filter_q)
+    if len(serviced) == len(engine.serviced) and len(busy_ms) == len(engine.busy_ms):
+        serviced = {k: v for k, v in serviced.items() if engine.resources[k].unit != "stage_fraction"}
+        busy_ms = {k: v for k, v in busy_ms.items() if engine.resources[k].unit != "stage_fraction"}
     stars = execution.stars_summary()
     published_transport_obs: JsonObject = {}
     if raw_transport_obs := execution._transport_obligations:
@@ -2421,20 +2662,20 @@ def _graph_execution_summary(execution: DeclaredGraphReplay) -> _ExecutionSummar
         projected_fields: dict[tuple[str, int], tuple[_TransportValue, JsonValue]] = {}
         for (rep, oid), rec in sorted(raw_transport_obs.items()):
             existing = rec["receipt"]
-            if existing is not None and existing.get("schema") == EVALUATED_TRANSPORT_RECEIPT_SCHEMA:
+            if existing is not None and "schema" in existing and existing["schema"] == EVALUATED_TRANSPORT_RECEIPT_SCHEMA:
                 published_transport_obs[f"r{rep}:{oid}"] = _project_existing_transport_receipt(existing, projected_fields)
             else:
                 published_transport_obs[f"r{rep}:{oid}"] = project_json(
                     publish_evaluated_transport_receipt(rec, op_id=str(oid), replica=int(rep)),
                 )
     stats = execution.joint_collective_stats
-    return {
-        **eng_summary, "work": dict(execution.work),
+    diagnostics: _ExecutionSummary = {
+        **engine.summary(),
         **({"work_basis": "logical_and_analytical_reference; executed_service_is_in_serviced"} if execution.cost.joint_native else {}),
-        "recipes": dict(execution.recipes_used), "submission": execution.submission_summary(),
+        "submission": execution.submission_summary(),
         **({"stars": stars} if stars else {}),
         **({"eager_split_barriers": list(execution.eager_split_barriers)} if execution.eager_split_barriers else {}),
-        "serving_io": execution.serving_io.summary(), "step_summary": execution.step_summary.to_dict(),
+        "serving_io": execution.serving_io.summary(),
         "rank_model": "representative_local_shard_per_stage",
         **({"native_group_count": _native_group_count(execution), "native_groups": native_groups} if native_groups else {}),
         **({"collective_readiness_observations": list(execution.readiness_observations),
@@ -2449,6 +2690,10 @@ def _graph_execution_summary(execution: DeclaredGraphReplay) -> _ExecutionSummar
            if (execution._joint_collective_trace is not None and stats is not None and stats["observations"]) else {}),
         **({"transport_obligations": published_transport_obs} if published_transport_obs else {}),
     }
+    return _ReplayExecution(
+        engine.now, serviced, busy_ms, engine.completed_count,
+        dict(execution.work), dict(execution.recipes_used), execution.step_summary,
+    ), diagnostics
 
 
 @runtime_checkable
@@ -2490,19 +2735,6 @@ def _graph_submission_order(
         raise ModelingError("execution_dependency_cycle") from exc
 
 
-def _engine_memory_bindings(rows: _MemoryBindingRows | None) -> _MemoryBindings:
-    if rows is None:
-        return {}
-    if _valid_engine_memory_bindings(rows):
-        return rows
-    raise TypeError("graph_memory_bindings_invalid")
-
-
-def _valid_engine_memory_bindings(rows: _MemoryBindingRows) -> TypeGuard[_MemoryBindings]:
-    return all(isinstance(value, (int, float, str, tuple, list, dict, Event))
-               or value is JsonNull.NULL for row in rows.values() for value in row.values())
-
-
 def _context_op(context: RecipeContext) -> LogicalOpNode:
     op = context.op
     if not isinstance(op, LogicalOpNode):
@@ -2527,12 +2759,6 @@ class _ServingIO(Protocol):
     ) -> tuple[dict[str, Event], dict[str, Event], Event]: ...
 
     def summary(self) -> _WireRecord: ...
-
-
-class _StepSummary(Protocol):
-    def record(self, step: ScheduledIteration) -> None: ...
-
-    def to_dict(self) -> _WireRecord: ...
 
 
 class DeclaredGraphReplay(OperatorProgramReplay):
@@ -2593,7 +2819,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         self.engine.ensure_state_ledger()
         self.prepared: dict[int, Event] = {}
         self.schedules: dict[int, Event] = {}
-        self.step_summary: _StepSummary = StepSummary()
+        self.step_summary = StepSummary()
         self.streams: dict[tuple[int, int, str], Event] = {}
         self.hosts: dict[_StageKey, Event] = {}
         self.submission_counts = {"eager_invocations": 0, "graph_replays": 0}
@@ -2636,7 +2862,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         source_send: Mapping[str, Event] | None = None,
         send_placeholders: Mapping[str, Event] | None = None, replica: int | None = None,
         memory_ledger: Memory | None = None, memory_pools: Sequence[str] | None = None,
-        memory_bindings: _MemoryBindingRows | None = None,
+        memory_bindings: _Allocations = (),
     ) -> Event:
         """Lower at admission time so live allocation and residency bindings apply."""
         engine = self.engine
@@ -2690,15 +2916,15 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             self.on_operator(original, replica, prog_label, ready_ev, complete)
 
     def add_group_logical(
-        self, works: Mapping[int, LogicalIterationWork], release_ms: float, **options: Unpack[_GroupOptions],
+        self, works: Mapping[int, LogicalIterationWork], release_ms: float, *,
+        external_inputs: _ReplicaInputs | None = None,
+        emitted_tokens: Mapping[int, Mapping[str, int]] | None = None,
+        memory_bindings: _MemoryBindingInput | Mapping[int, _MemoryBindingInput] | None = None,
+        state_accesses: _StateAccessRows | Mapping[int, _StateAccessRows] | None = None,
     ) -> _ReplicaSteps:
         """Compile an EP/local-TP cohort in pure SSA before releasing any collective events."""
         from .runtime.dp_cohort_dedup import evaluate_dp_cohort_dedup
 
-        external_inputs = options.get("external_inputs")
-        emitted_tokens = options.get("emitted_tokens")
-        memory_bindings = options.get("memory_bindings")
-        state_accesses = options.get("state_accesses")
         try:
             graphs = self._prepare_cohort_graphs_logical({r: work.nodes for r, work in works.items()})
             bound_works = {r: replace(work, nodes=graphs[r]) for r, work in works.items()}
@@ -2725,13 +2951,15 @@ class DeclaredGraphReplay(OperatorProgramReplay):
                     requires_peer_collectives=dedup_elig.requires_peer_collectives,
                 )
             steps: _ReplicaSteps = {}
+            memory_by_replica = _memory_for_replica(memory_bindings, bound_works)
+            accesses_by_replica = _accesses_for_replica(state_accesses, bound_works)
             for replica, work in bound_works.items():
                 steps[replica] = self.add_logical(
                     work, replica, release_ms,
                     external_inputs=external_inputs.get(replica) if external_inputs is not None else None,
                     emitted_tokens=emitted_tokens.get(replica) if emitted_tokens is not None else None,
-                    memory_bindings=_memory_for_replica(memory_bindings, replica),
-                    state_accesses=_accesses_for_replica(state_accesses, replica),
+                    memory_bindings=memory_by_replica.get(replica),
+                    state_accesses=accesses_by_replica.get(replica),
                 )
             self._dispatch_cohort_collectives_for_works(tuple(bound_works))
             self._collectives = None
@@ -2878,6 +3106,8 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             else expand_programs_logical(self.recipes, work.nodes),
             ids,
         )
+        access_index = None if state_accesses is None else _index_accesses(state_accesses, work, physical_ops)
+        allocation_index: _AllocationIndex = {} if memory_bindings is None else _index_allocations(memory_bindings, physical_ops)
         scope = work.replay_scope or ("full" if work.graph_bucket.present else "none")
         if self.include_submission and self.case.runtime.async_scheduling and replica in self.prepared:
             prep_sched = self.prepared.pop(replica)
@@ -2915,6 +3145,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         kernel_groups = KernelGroups(self, physical_ops, replica, prefix)
         step_replay_ids: dict[_DescriptorReplayKey, int] = {}
         allow_mixed_none = _has_mixed_none_capture(work, physical_ops)
+        op_by_id = {item.op_id: item for item in physical_ops}
         owner = f"replica:{replica}"
 
         for original in physical_ops:
@@ -2923,7 +3154,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             names, deps = self.stage_names[stage_key], [input_ready, *(ids[key] for key in _node_deps(op))]
             bound_accesses = schedule_op_offload_reads(
                 self, op, work, replica, prefix, name, input_ready, deps, ids,
-                layer_entries, expert_layer_events, last_expert_done, kv_layer_events, last_kv_done, state_accesses, all_bound_accesses,
+                layer_entries, expert_layer_events, last_expert_done, kv_layer_events, last_kv_done, access_index, all_bound_accesses,
             )
             deps.extend(kernel_groups.entry_dependencies(op, ids))
             stream_key = replica, op.stage, op.stream or "main"
@@ -2953,7 +3184,9 @@ class DeclaredGraphReplay(OperatorProgramReplay):
                 deps.append(host_launch)
             stars_issued = self._issue_eager_descriptors(engine, op, stage_key, owner, submit, captured, capture_key, host_launch, prepared, deps, step_replay_ids)
             dispatch_intervals.extend(DispatchInterval("stars", record.issue_done_event.value) for _, record, _ in stars_issued)
-            barrier_entry = schedule_eager_moe_split_barrier(self, op, replica, scope, name, deps, ids, dispatch_intervals)
+            barrier_entry = schedule_eager_moe_split_barrier(
+                self, op, replica, scope, name, deps, ids, dispatch_intervals, op_by_id=op_by_id,
+            )
             ready = engine.submit(name + ":ready", after=tuple(deps) or (schedule,), owner=owner)
             cross_dp = len(collective_participant_replicas_logical(self.topology, op, replica, cache=self._collective_participant_cache)) > 1
             op_flops, op_vec, op_hbm, op_link, _, _, _ = _node_work_scalars(op)
@@ -2978,11 +3211,16 @@ class DeclaredGraphReplay(OperatorProgramReplay):
                 coll_key = f"{op.op_id}@{','.join(map(str, grp_ranks))}" if grp_ranks and _declared_group_axis(op) == "local_tp" else op.op_id
                 collectives.setdefault(coll_key, []).append(CollectiveParticipant(replica, ready, context, recipe, name, complete))
             else:
-                stage_pool = self.stage_pools.get(stage_key)
-                hbm_pool = (stage_pool.get("hbm") if stage_pool is not None else None) or "hbm"
+                stage_pool = self.stage_pools[stage_key]
+                # A die without an explicit HBM pool uses the engine's unscoped pool.
+                memory_pools = None
+                if "hbm" in stage_pool:
+                    if not stage_pool["hbm"]:
+                        raise ModelingError(f"graph_hbm_pool_invalid:{stage_key}")
+                    memory_pools = (stage_pool["hbm"],)
                 complete = self._start_program(
                     context, recipe, name, ready, owner=owner, replica=replica, memory_ledger=self.memory,
-                    memory_pools=(hbm_pool,), memory_bindings=memory_bindings_for(op, memory_bindings),
+                    memory_pools=memory_pools, memory_bindings=LookupResult.find(allocation_index, op.op_id).value_or(()),
                 )
             complete = kernel_groups.finish(op, context, recipe, complete, stream_key)
             if stars_issued:
@@ -3176,7 +3414,8 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         return build_stars_summary(self)
 
     def summary(self) -> _ExecutionSummary:
-        return _graph_execution_summary(self)
+        counters, diagnostics = _graph_execution_summary(self, self.native_group_summary())
+        return counters.to_wire(diagnostics)
 
 
 def _submit_graph_steps_logical(
@@ -3200,19 +3439,19 @@ def _submit_graph_steps_logical(
 
 
 def _run_graph(
-    case: Case, ops: _GraphInput, graphs: _LogicalGraphs, scopes: Mapping[int, str],
+    case: Case, op_count: int, graphs: _LogicalGraphs, scopes: Mapping[int, str],
     groups: Sequence[tuple[int, ...]], ctx: EvaluationContext, book: ExecutionProgramSelection,
     external: Mapping[str, float], input_ready_ms: float, *, include_submission: bool,
     trace_limit: int, fast_span_only: bool, stream_plans: _StreamPlans | None,
     request_views: _RequestViews | None, participant_cache: _ParticipantCache,
     padded_tokens: int, sequence_layout: str, timeline_replicas: frozenset[int] | None = None,
-    compact: bool = False, isolated: bool = False, group_for: _ReplicaGroups | None = None,
-    fast_observer: _LogicalObserver | None = None, l2_fingerprints: dict[str, str] | None = None,
+    isolated: bool = False,
+    fast_observer: _LogicalObserver | None = None,
     cohort_probe_order: _ProbeOrder = (), cohort_probe_sinks: Mapping[Hashable, frozenset[str]] | None = None,
     body_id_map: Mapping[str, Hashable] | None = None, layer_events_by_replica: _LayerEvents | None = None,
     non_body_by_replica: _NonBodyEvents | None = None, tracked_by_replica: _TrackedEvents | None = None,
     cohort_layer_deltas_out: _LayerDeltas | None = None,
-) -> tuple[DeclaredGraphReplay, Engine, list[_GraphRecord], _ReplicaSteps, _StreamPlans | None, int, ExposedObserver]:
+) -> tuple[DeclaredGraphReplay, Engine, list[_GraphRecord], _ReplicaSteps, _StreamPlans | None, int, ExposedObserver, _CacheFingerprints]:
     from .evaluation import select_program_logical
     from .network.cost import CostLedger
     from .runtime.exposed_observer import ExposedObserver
@@ -3229,18 +3468,16 @@ def _run_graph(
             predecessors.append(streams[stream])
         streams[stream] = key
         recipe = select_program_logical(book, node)
-        records.append({
-            "id": key, "op": node, "replica": replica, "program": program,
-            "predecessors": tuple({dep: None for dep in predecessors}), "ready": ready, "complete": complete,
-            "collective_algorithm": recipe.algorithm if isinstance(recipe, _CollectiveRecipe) else None,
-        })
+        records.append(_GraphRecord(
+            key, node, replica, program, tuple({dep: None for dep in predecessors}), ready, complete,
+            recipe.algorithm if isinstance(recipe, _CollectiveRecipe) else None,
+        ))
 
     if stream_plans:
         from .streams import validate_stream_plan_ranks
         stream_plans = validate_stream_plan_ranks(
-            stream_plans if isinstance(stream_plans, Mapping) else tuple(stream_plans), set(graphs),
+            tuple(stream_plans) if isinstance(stream_plans, Sequence) else stream_plans, set(graphs),
         )
-    op_count = sum(len(g) for g in ops.values()) if isinstance(ops, Mapping) else len(ops)
     on_op: _LogicalObserver | None
     if fast_span_only:
         on_op = fast_observer
@@ -3250,14 +3487,6 @@ def _run_graph(
             observe(op, replica, program, ready, complete)
     else:
         on_op = observe
-    probe_ctx_ref: _ProbeContext | None = None
-    replica_snaps: _ReplicaSnapshots = {}
-    global_snaps: _GlobalSnapshots = {}
-    layer_ops_seen: dict[Hashable, list[_LayerOp]] = {}
-    if cohort_probe_order and body_id_map is not None:
-        on_op, probe_ctx_ref, replica_snaps, global_snaps, layer_ops_seen = _build_cohort_probe_observer(
-            on_op, body_id_map, cohort_probe_order, cohort_probe_sinks=cohort_probe_sinks,
-        )
     execution = DeclaredGraphReplay(
         case, ctx.cost, recipes=book, bindings=ctx.bindings, ledger=CostLedger(),
         include_submission=include_submission,
@@ -3272,18 +3501,24 @@ def _run_graph(
     execution._preexpanded_graph_work = True
     if len(graphs) > 1:
         execution.engine._limit_periodic_graph_snapshots = True
-    views_source = request_views
-    if isinstance(ops, _GraphMetadata):
-        views_source = ops.request_views if views_source is None else views_source
-        padded_tokens, sequence_layout = padded_tokens or ops.padded_tokens, sequence_layout or ops.sequence_layout
+    if request_views is None:
+        views_by_replica: Mapping[int, Sequence[RequestView]] = {}
+    elif isinstance(request_views, Sequence):
+        views_by_replica = dict.fromkeys(graphs, request_views)
+    else:
+        views_by_replica = request_views
     eff_padded = int(padded_tokens or 0)
     execution._active_padded_tokens, execution._active_layout = eff_padded, str(sequence_layout or "")
     engine = execution.engine
-    if probe_ctx_ref is not None:
-        probe_ctx_ref.execution, probe_ctx_ref.engine = execution, engine
-    initial_snap = _capture_engine_snapshot(engine, execution) if cohort_probe_order else None
-    if l2_fingerprints is not None:
-        l2_fingerprints["before"] = _l2_residency_digest(engine)
+    activate_probes: Callable[[], None] | None = None
+    replica_snaps: _ReplicaSnapshots = {}
+    global_snaps: _GlobalSnapshots = {}
+    layer_ops_seen: dict[Hashable, list[_LayerOp]] = {}
+    if cohort_probe_order and body_id_map is not None:
+        activate_probes, replica_snaps, global_snaps, layer_ops_seen = _build_cohort_probe_observer(
+            execution, body_id_map, cohort_probe_order, cohort_probe_sinks=cohort_probe_sinks,
+        )
+    fp_before = _l2_residency_digest(engine) if body_id_map is not None else ""
     engine.now = input_ready_ms
     inputs: dict[int, dict[str, Event]] = {}
     lworks: dict[int, LogicalIterationWork] = {}
@@ -3293,8 +3528,7 @@ def _run_graph(
             key: engine.submit(_name(replica, "input:" + key), release=max(value, input_ready_ms))
             for key, value in external.items() if key in dependencies
         }
-        raw_views = views_source.get(replica) if isinstance(views_source, Mapping) else views_source
-        views = tuple(raw_views) if raw_views is not None else ()
+        views = tuple(LookupResult.find(views_by_replica, replica).value_or(()))
         lworks[replica] = _LogicalIterationWork(
             nodes=nodes, plan=IterationPlan(views), stage_count=case.runtime.parallel.pp,
             valid_tokens=sum(v.logical_q_len for v in views),
@@ -3302,60 +3536,67 @@ def _run_graph(
             graph_bucket=EMPTY_SLOT, mode="graph", replay_scope=scopes[replica],
         )
     steps = _submit_graph_steps_logical(execution, lworks, groups, input_ready_ms, inputs)
-    if probe_ctx_ref is not None:
-        probe_ctx_ref.active = True
+    if activate_probes is not None:
+        activate_probes()
     engine.advance(until=tuple({step.completion: None for step in steps.values()}), first=False)
-    if l2_fingerprints is not None:
-        l2_fingerprints["after"] = _l2_residency_digest(engine)
+    fp_after = _l2_residency_digest(engine) if body_id_map is not None else ""
     skipped = _finalize_run_graph_artifacts(
         execution, engine, records, graphs, fast_span_only=fast_span_only,
         timeline_replicas=None if isolated else timeline_replicas,
         layer_events_by_replica=layer_events_by_replica, non_body_by_replica=non_body_by_replica,
         tracked_by_replica=tracked_by_replica, cohort_probe_order=cohort_probe_order,
-        replica_snaps=replica_snaps, global_snaps=global_snaps, initial_snap=initial_snap,
+        replica_snaps=replica_snaps, global_snaps=global_snaps,
         cohort_layer_deltas_out=cohort_layer_deltas_out, layer_ops_seen=layer_ops_seen,
     )
-    return execution, engine, records, steps, stream_plans, skipped, replica_observer
+    return execution, engine, records, steps, stream_plans, skipped, replica_observer, (fp_before, fp_after)
 
 
 def _bind_collective_readiness(
-    case: Case, records: Sequence[_GraphRecord], group_for: _ReplicaGroups,
-    execution: DeclaredGraphReplay, replica_observer: ExposedObserver | None = None,
+    case: Case, records: list[_GraphRecord], execution: DeclaredGraphReplay,
+    replica_observer: ExposedObserver,
 ) -> _Joins:
+    """Resolve participant readiness once and retain indices of jointly priced groups."""
     from .collectives.topology import Topology
 
     joins: _Joins = {}
     topology: Topology | None = execution.topology
-    for record in records:
-        op, r = record["op"], record["replica"]
+    for index, record in enumerate(records):
+        op = record.op
         if not (axis := _declared_group_axis(op)):
             continue
         if topology is None:
             topology = Topology(case.machine, case.runtime.parallel)
-        participant_replicas = collective_participant_replicas_logical(topology, op, r, cache=execution._collective_participant_cache)
-        if len(participant_replicas) <= 1:
+        participants = collective_participant_replicas_logical(
+            topology, op, record.replica, cache=execution._collective_participant_cache,
+        )
+        if len(participants) <= 1:
             continue
-        grp = (op.sharding.group_ranks or participant_replicas) if axis == "local_tp" else participant_replicas
-        joins.setdefault((grp, op.op_id), []).append(record)
-    for join_key, participants in joins.items():
-        if all(item["collective_algorithm"] for item in participants):
-            for item in participants:
-                item["joint_collective"] = True
-        elif execution.native_group_launches.get(participants[0]["op"].op_id):
-            for item in participants:
-                item["native_local_ready"] = True
+        group = (op.sharding.group_ranks or participants) if axis == "local_tp" else participants
+        joins.setdefault((group, op.op_id), []).append(index)
+    joint: _Joins = {}
+    for key, indices in joins.items():
+        if all(records[i].collective_algorithm for i in indices):
+            for i in indices:
+                records[i] = replace(records[i], collective="joint")
+            joint[key] = indices
+        elif execution.native_group_launches.get(key[1]):
+            for i in indices:
+                records[i] = replace(records[i], collective="native")
         else:
-            dependencies = tuple({dep: None for item in participants for dep in item["predecessors"]})
-            ready_ms = max(_event_ms(item["ready"].time) for item in participants)
-            if replica_observer is not None and (pr := replica_observer.collective_peer_ready_ms(join_key)).present and pr.value > ready_ms:
-                ready_ms = pr.value
-            for item in participants:
-                item["predecessors"], item["collective_ready_ms"] = dependencies, ready_ms
-    return joins
+            dependencies = tuple({dep: None for i in indices for dep in records[i].predecessors})
+            ready_ms = max(records[i].ready_ms for i in indices)
+            peer = replica_observer.collective_peer_ready_ms(key)
+            if peer.present:
+                ready_ms = max(ready_ms, peer.value)
+            for i in indices:
+                records[i] = replace(
+                    records[i], collective="rendezvous", predecessors=dependencies, collective_ready_ms=Slot.of(ready_ms),
+                )
+    return joint
 
 
 def _price_isolated_graph(
-    case: Case, graphs: _LogicalGraphs, joins: _Joins, scopes: Mapping[int, str],
+    case: Case, graphs: _LogicalGraphs, records: list[_GraphRecord], joins: _Joins, scopes: Mapping[int, str],
     book: ExecutionProgramSelection, primitives: PrimitiveStore | None, ctx: EvaluationContext,
     stream_plans: _StreamPlans | None,
 ) -> tuple[list[_IsolatedRow], _Durations, _Durations, float, _CohortCosts]:
@@ -3369,59 +3610,68 @@ def _price_isolated_graph(
     durations: _Durations = {}
     warm_durations: _Durations = {}
     cohort_cache: _CohortCosts = {}
-    for participants in joins.values():
-        if not participants[0].get("joint_collective"):
-            continue
-        nodes_by_rep = {item["replica"]: item["op"] for item in participants}
-        sig = tuple((rep, node.stage, physical_id_logical(node)) for rep, node in nodes_by_rep.items())
-        if sig not in cohort_cache:
-            report = cohort_operator_costs_logical(
-                case, nodes_by_rep, recipes=book, primitives=primitives,
-                replay_scope=scopes, evaluation=ctx, stream_plans=stream_plans,
-            )
-            report.update({"id": f"cohort{len(cohort_cache)}", "occurrences": 0})
-            for row in _isolated_rows(report):
-                row.update({"cohort_id": report["id"], "occurrences": 0, "total_ms": 0})
-                costs.append(row)
-            cohort_cache[sig] = report
-        report = cohort_cache[sig]
-        report["occurrences"] += 1
-        for item, row in zip(participants, _isolated_rows(report), strict=True):
-            row["occurrences"] += 1
-            row["total_ms"] += row["duration_ms"]
-            item["joint_isolated_ms"], item["cohort_id"] = row["duration_ms"], report["id"]
-    joint_nodes = {(i["replica"], i["op"].op_id) for m in joins.values() for i in m if i.get("joint_collective")}
+    cohorts: dict[_CohortSignature, list[list[int]]] = {}
+    for indices in joins.values():
+        signature = tuple(
+            (records[i].replica, records[i].op.stage, physical_id_logical(records[i].op))
+            for i in indices
+        )
+        cohorts.setdefault(signature, []).append(indices)
+    for signature, occurrences in cohorts.items():
+        nodes_by_rep = {records[i].replica: records[i].op for i in occurrences[0]}
+        report = cohort_operator_costs_logical(
+            case, nodes_by_rep, recipes=book, primitives=primitives,
+            replay_scope=scopes, evaluation=ctx, stream_plans=stream_plans,
+        )
+        cohort_id = f"cohort{len(cohort_cache)}"
+        report.update({"id": cohort_id, "occurrences": len(occurrences)})
+        cohort_cache[signature] = report
+        timings: list[_Isolation] = []
+        for source in report["operators"]:
+            cost = source.copy()
+            duration = source["duration_ms"]
+            cost.update({
+                "cohort_id": cohort_id, "occurrences": len(occurrences),
+                "total_ms": sum(duration for _ in occurrences),
+            })
+            costs.append(_IsolatedRow.from_receipt(cost))
+            timings.append(_Isolation(duration, Slot.of(0.0), Slot.of(cohort_id)))
+        for indices in occurrences:
+            for i, timing in zip(indices, timings, strict=True):
+                records[i] = replace(records[i], isolation=Slot.of(timing))
+    joint_nodes = {(records[i].replica, records[i].op.op_id) for indices in joins.values() for i in indices}
     for r, nodes in graphs.items():
         local_report = operator_costs_logical(
             case, tuple(n for n in nodes if (r, n.op_id) not in joint_nodes),
             recipes=book, primitives=primitives, replay_scope=scopes[r], replica=r,
             evaluation=ctx, stream_plans=stream_plans, _compute_warm=True,
         )
-        for row in _isolated_rows(local_report):
-            costs.append({"replica": r, **row})
-            key = (r, row["operator"]["stage"], row["physical_id"], (row["operator"].get("stream") or "main") if stream_plans else "")
-            cold_ms = float(row["duration_ms"])
-            warm_raw = row.get("warm_duration_ms")
-            durations[key] = cold_ms
-            warm_durations[key] = float(warm_raw if warm_raw is not None else cold_ms)
-    return costs, durations, warm_durations, sum(row["total_ms"] for row in costs), cohort_cache
+        for source in local_report["operators"]:
+            cost = source.copy()
+            cost["replica"] = r
+            row = _IsolatedRow.from_receipt(cost)
+            costs.append(row)
+            key = (r, row.stage, row.physical_id, row.stream if stream_plans else "")
+            durations[key] = cost["duration_ms"]
+            warm_durations[key] = durations[key]
+            if "warm_duration_ms" in cost:
+                warm_durations[key] = cost["warm_duration_ms"]
+    return costs, durations, warm_durations, sum(row.total_ms for row in costs), cohort_cache
 
 
 def _compulsory_cold_roots(records: Sequence[_GraphRecord]) -> frozenset[str]:
     """Return IDs of records guaranteed to start with cold die-local L2 cache."""
     by_stage: dict[tuple[int, int], list[_GraphRecord]] = {}
     for rec in records:
-        if rec.get("_peer_only"):
-            continue
-        by_stage.setdefault((int(rec["replica"]), int(rec["op"].stage)), []).append(rec)
+        by_stage.setdefault((int(rec.replica), int(rec.op.stage)), []).append(rec)
     cold_roots: set[str] = set()
     for group in by_stage.values():
-        ids = {rec["id"] for rec in group}
+        ids = {rec.id for rec in group}
         succ: dict[str, list[str]] = {rid: [] for rid in ids}
         roots: list[str] = []
         for rec in group:
-            rid = rec["id"]
-            preds = [p for p in rec["predecessors"] if p in ids]
+            rid = rec.id
+            preds = [p for p in rec.predecessors if p in ids]
             if not preds:
                 roots.append(rid)
             for p in preds:
@@ -3442,180 +3692,221 @@ def _compulsory_cold_roots(records: Sequence[_GraphRecord]) -> frozenset[str]:
     return frozenset(cold_roots)
 
 
-def _isolated_record_timing(
-    record: _GraphRecord, r: int, op: LogicalOpNode, phys_id: str,
-    durations: Mapping[_DurationKey, float], warm_durations: Mapping[_DurationKey, float],
-    cold_roots: frozenset[str], stream_plans: _StreamPlans | None,
-) -> tuple[float, float | None]:
-    if record.get("joint_collective"):
-        return record["joint_isolated_ms"], 0.0
-    op_stream = (op.stream or "main") if stream_plans else ""
-    key = (r, op.stage, phys_id, op_stream)
-    fam = _op_family(op)
-    cold_ms = 0.0 if fam == "barrier" else durations[key]
-    if fam != "barrier" and record["id"] not in cold_roots:
-        warm_val = warm_durations.get(key)
-        warm_ms = cold_ms if warm_val is None else warm_val
-        if warm_ms + 1e-12 < cold_ms:
-            return cold_ms, warm_ms
-    return cold_ms, None
+@dataclass(frozen=True, slots=True)
+class _EventWindow:
+    count: int
+    start_ms: float
+    end_ms: float
+    total_ms: float
+    longest_ms: float
+    isolated_ms: Slot[float]
+
+    @classmethod
+    def measure(cls, records: Sequence[_GraphRecord]) -> _EventWindow:
+        start, end = records[0].ready_ms, records[0].complete_ms
+        total = longest = isolated = 0.0
+        priced = records[0].isolation.present
+        for item in records:
+            if priced != item.isolation.present:
+                raise ModelingError("graph_incomplete_isolation")
+            ready, complete = item.ready_ms, item.complete_ms
+            start, end = min(start, ready), max(end, complete)
+            total += complete - ready
+            longest = max(longest, complete - ready)
+            if priced:
+                isolated += item.isolation.value.duration_ms
+        return cls(len(records), start, end, total, longest, Slot.of(isolated) if priced else EMPTY_SLOT)
+
+    def to_wire(self) -> _RankStats:
+        return {
+            "operator_events": self.count, "elapsed_ms": self.total_ms,
+            "ready_ms": self.start_ms, "complete_ms": self.end_ms,
+        }
 
 
-def _bump_rank_window(bucket: _RankStats, ready_ms: float, complete_ms: float, elapsed: float) -> None:
-    bucket["operator_events"] += 1
-    bucket["elapsed_ms"] += elapsed
-    bucket["ready_ms"] = min(bucket["ready_ms"], ready_ms)
-    bucket["complete_ms"] = max(bucket["complete_ms"], complete_ms)
+def _replica_records(records: Sequence[_GraphRecord]) -> dict[int, list[_GraphRecord]]:
+    groups: dict[int, list[_GraphRecord]] = {}
+    for record in records:
+        groups.setdefault(record.replica, []).append(record)
+    return groups
 
 
-def _accumulate_compact_record(
-    profile: _CompactProfile, record: _GraphRecord, ready_ms: float, complete_ms: float, elapsed: float,
-    native_payload: dict[str, _NativeValue] | None, isolated: bool,
-    durations: Mapping[_DurationKey, float], warm_durations: Mapping[_DurationKey, float],
-    cold_roots: frozenset[str], stream_plans: _StreamPlans | None, physical_id: Callable[[LogicalOpNode], str],
-) -> None:
-    op, r = record["op"], record["replica"]
-    op_fam, op_lyr, op_ph, op_rec = _op_family(op), op.layer_idx, op.role, _node_program_label(op, "")
-    profile["operator_events"] += 1
-    family = profile["by_family"].setdefault(op_fam, {"operator_events": 0, "elapsed_ms": 0.0, "replicas": {}})
-    family["operator_events"] += 1
-    family["elapsed_ms"] += elapsed
-    _bump_rank_window(profile["by_rank"].setdefault(r, {"operator_events": 0, "elapsed_ms": 0.0, "ready_ms": ready_ms, "complete_ms": complete_ms}), ready_ms, complete_ms, elapsed)
-    layer_totals = profile["by_layer"].setdefault(op_lyr, {"operator_events": 0, "elapsed_ms": 0.0})
-    layer_totals["operator_events"] += 1
-    layer_totals["elapsed_ms"] += elapsed
-    stats = profile["by_operator"].setdefault(f"s{op.stage}:{op.op_id}", {
-        "op_id": op.op_id, "stage": op.stage, "operator_events": 0,
-        "ready_ms": ready_ms, "complete_ms": complete_ms, "elapsed_ms": 0.0, "replicas": {},
-    })
-    stats["operator_events"] += 1
-    stats["ready_ms"], stats["complete_ms"] = min(stats["ready_ms"], ready_ms), max(stats["complete_ms"], complete_ms)
-    stats["elapsed_sum_ms"] = stats.get("elapsed_sum_ms", 0.0) + elapsed
-    stats["elapsed_ms"] = max(stats.get("elapsed_ms", 0.0), elapsed)
-    rank = stats["replicas"].setdefault(r, {
-        "operator_events": 0, "ready_ms": ready_ms, "complete_ms": complete_ms, "elapsed_ms": 0.0,
-        "family": op_fam, "layer": op_lyr, "stream": op.stream or "main", "phase": op_ph,
-        "recipe": op_rec, "program": record["program"], "source_boundary": op.source_boundary,
-    })
-    _bump_rank_window(rank, ready_ms, complete_ms, elapsed)
-    _project_operator_sources(rank, op, native_payload=native_payload)
-    if record.get("joint_collective"):
-        rank["collective_algorithm"] = record["collective_algorithm"]
-    if record.get("native_local_ready"):
-        rank["native_local_ready_ms"] = record["ready"].time
-    if "collective_ready_ms" in record:
-        rank["local_ready_ms"] = record["ready"].time
-        rank["rendezvous_wait_ms"] = max(rank.get("rendezvous_wait_ms", 0.0), ready_ms - _event_ms(record["ready"].time))
-        rank["rendezvous_events"] = rank.get("rendezvous_events", 0) + 1
-    if isolated:
-        iso, prec = _isolated_record_timing(record, r, op, physical_id(op), durations, warm_durations, cold_roots, stream_plans)
-        record["isolated_ms"] = iso
-        if prec is not None:
-            record["precedence_ms"] = prec
-        if record.get("joint_collective"):
-            rank.update({"cohort_id": record["cohort_id"], "isolation_boundary": "complete_collective_cohort"})
-        rank["isolated_ms"] = rank.get("isolated_ms", 0.0) + iso
-        stats["isolated_ms"] = stats.get("isolated_ms", 0.0) + iso
-        family["isolated_ms"] = family.get("isolated_ms", 0.0) + iso
-    _bump_rank_window(family["replicas"].setdefault(r, {"operator_events": 0, "elapsed_ms": 0.0, "ready_ms": ready_ms, "complete_ms": complete_ms}), ready_ms, complete_ms, elapsed)
+def _compact_rank(records: Sequence[_GraphRecord]) -> _RankOperator:
+    record = records[0]
+    op = record.op
+    window = _EventWindow.measure(records)
+    rank: _RankOperator = {
+        "operator_events": window.count, "elapsed_ms": window.total_ms,
+        "ready_ms": window.start_ms, "complete_ms": window.end_ms,
+        "family": _op_family(op), "layer": op.layer_idx,
+        "stream": op.stream or "main", "phase": op.role, "recipe": _node_program_label(op),
+        "program": record.program, "source_boundary": op.source_boundary,
+    }
+    _project_operator_sources(rank, op)
+    if record.collective == "joint":
+        rank["collective_algorithm"] = record.collective_algorithm
+    if record.collective == "native":
+        rank["native_local_ready_ms"] = record.ready.time
+    if record.collective_ready_ms.present:
+        rank["local_ready_ms"] = record.ready.time
+        rank["rendezvous_wait_ms"] = max(r.ready_ms - _event_ms(r.ready.time) for r in records)
+        rank["rendezvous_events"] = len(records)
+    if window.isolated_ms.present:
+        rank["isolated_ms"] = window.isolated_ms.value
+        cohort = record.isolation.value.cohort_id
+        if cohort.present:
+            rank.update({"cohort_id": cohort.value, "isolation_boundary": "complete_collective_cohort"})
+    return rank
+
+
+def _compact_operator(records: Sequence[_GraphRecord]) -> _OperatorStats:
+    window, op = _EventWindow.measure(records), records[0].op
+    result: _OperatorStats = {
+        "op_id": op.op_id, "stage": op.stage, "operator_events": window.count,
+        "ready_ms": window.start_ms, "complete_ms": window.end_ms, "elapsed_ms": window.longest_ms,
+        "elapsed_sum_ms": window.total_ms,
+        "replicas": {r: _compact_rank(items) for r, items in _replica_records(records).items()},
+    }
+    if window.isolated_ms.present:
+        result["isolated_ms"] = window.isolated_ms.value
+    return result
+
+
+def _compact_family(records: Sequence[_GraphRecord]) -> _FamilyStats:
+    window = _EventWindow.measure(records)
+    result: _FamilyStats = {
+        "operator_events": window.count, "elapsed_ms": window.total_ms,
+        "replicas": {r: _EventWindow.measure(items).to_wire() for r, items in _replica_records(records).items()},
+    }
+    if window.isolated_ms.present:
+        result["isolated_ms"] = window.isolated_ms.value
+    return result
+
+
+def _compact_profile(records: Sequence[_GraphRecord], duration: float) -> _CompactProfile:
+    families: dict[str, list[_GraphRecord]] = {}
+    operators: dict[tuple[int, str], list[_GraphRecord]] = {}
+    layers: dict[int, list[_GraphRecord]] = {}
+    for record in records:
+        op = record.op
+        families.setdefault(_op_family(op), []).append(record)
+        operators.setdefault((op.stage, op.op_id), []).append(record)
+        layers.setdefault(op.layer_idx, []).append(record)
+    return {
+        "duration_ms": duration, "operator_events": len(records),
+        "by_family": {name: _compact_family(group) for name, group in families.items()},
+        "by_operator": {f"s{stage}:{op_id}": _compact_operator(group) for (stage, op_id), group in operators.items()},
+        "by_rank": {r: _EventWindow.measure(group).to_wire() for r, group in _replica_records(records).items()},
+        "by_layer": {
+            layer: {"operator_events": len(group), "elapsed_ms": _EventWindow.measure(group).total_ms}
+            for layer, group in layers.items()
+        },
+    }
 
 
 def _annotate_isolated_precedence(
-    records: Sequence[_GraphRecord], durations: Mapping[_DurationKey, float],
+    records: list[_GraphRecord], durations: Mapping[_DurationKey, float],
     warm_durations: Mapping[_DurationKey, float], stream_plans: _StreamPlans | None,
-) -> frozenset[str]:
-    """Populate isolated and warm-admissible precedence times on every DAG record."""
+) -> None:
+    """Bind cold costs and admissible warm costs once for both views and the DAG."""
     from .execution.operator_replay import physical_id_logical
 
     cold_roots = _compulsory_cold_roots(records)
-    for record in records:
-        op, r = record["op"], record["replica"]
-        iso, prec = _isolated_record_timing(
-            record, r, op, physical_id_logical(op), durations, warm_durations, cold_roots, stream_plans,
-        )
-        record["isolated_ms"] = iso
-        if prec is not None:
-            record["precedence_ms"] = prec
-    return cold_roots
-
-
-def _graph_operator_rows(
-    records: Sequence[_GraphRecord], duration: float, compact: bool, isolated: bool,
-    durations: Mapping[_DurationKey, float], warm_durations: Mapping[_DurationKey, float],
-    stream_plans: _StreamPlans | None, *, cold_roots: frozenset[str] | None = None,
-) -> tuple[list[_TimelineRow], _CompactProfile | None]:
-    from .execution.operator_replay import physical_id_logical
-    if cold_roots is None:
-        cold_roots = _compulsory_cold_roots(records) if isolated else frozenset()
-    profile: _CompactProfile | None = (
-        {"duration_ms": duration, "operator_events": 0, "by_family": {}, "by_operator": {}, "by_rank": {}, "by_layer": {}}
-        if compact else None
-    )
-    rows: list[_TimelineRow] = []
-    for record in records:
-        op, r = record["op"], record["replica"]
-        ready_ms = _event_ms(record.get("collective_ready_ms", record["ready"].time))
-        complete_ms = _event_ms(record["complete"].time)
-        elapsed = complete_ms - ready_ms
-        native_call: NativeCallBinding | None = project_native_call(op)
-        native_payload = native_call.to_dict() if native_call is not None else None
-        if profile is not None:
-            _accumulate_compact_record(
-                profile, record, ready_ms, complete_ms, elapsed, native_payload,
-                isolated, durations, warm_durations, cold_roots, stream_plans, physical_id_logical)
+    for i, record in enumerate(records):
+        if record.collective == "joint":
+            if not record.isolation.present:
+                raise ModelingError(f"joint_isolation_missing:{record.id}")
             continue
-        phys_id = physical_id_logical(op)
+        op = record.op
+        stream = (op.stream or "main") if stream_plans else ""
+        key = (record.replica, op.stage, physical_id_logical(op), stream)
+        barrier = _op_family(op) == "barrier"
+        cold = 0.0 if barrier else durations[key]
+        warm = cold if barrier or record.id in cold_roots else warm_durations[key]
+        precedence: Slot[float] = Slot.of(warm) if warm + 1e-12 < cold else EMPTY_SLOT
+        records[i] = replace(record, isolation=Slot.of(_Isolation(cold, precedence)))
+
+
+@dataclass(frozen=True, slots=True)
+class _TimelineEvent:
+    id: str
+    replica: int
+    op: LogicalOpNode
+    program: str
+    physical_id: str
+    predecessors: tuple[str, ...]
+    ready_ms: float
+    complete_ms: float
+    elapsed_ms: float
+    algorithm: Slot[str]
+    local_ready_ms: Slot[float]
+    isolation: Slot[_Isolation]
+
+    @classmethod
+    def capture(cls, record: _GraphRecord) -> _TimelineEvent:
+        from .execution.operator_replay import physical_id_logical
+
+        ready_ms, complete_ms = record.ready_ms, record.complete_ms
+        return cls(
+            record.id, record.replica, record.op, record.program, physical_id_logical(record.op),
+            record.predecessors, ready_ms, complete_ms, complete_ms - ready_ms,
+            Slot.of(record.collective_algorithm) if record.collective == "joint" and record.collective_algorithm else EMPTY_SLOT,
+            Slot.of(_event_ms(record.ready.time)) if record.collective_ready_ms.present else EMPTY_SLOT,
+            record.isolation,
+        )
+
+    @property
+    def op_id(self) -> str:
+        return self.op.op_id
+
+    def to_wire(self) -> _TimelineRow:
+        op = self.op
         row: _TimelineRow = {
-            "id": record["id"], "replica": r, "op_id": op.op_id, "family": _op_family(op),
-            "recipe": _node_program_label(op, ""), "program": record["program"], "stage": op.stage,
+            "id": self.id, "replica": self.replica, "op_id": op.op_id, "family": _op_family(op),
+            "recipe": _node_program_label(op), "program": self.program, "stage": op.stage,
             "layer": op.layer_idx, "stream": op.stream or "main", "phase": op.role,
-            "physical_id": phys_id, "source_boundary": op.source_boundary,
-            "predecessors": list(record["predecessors"]),
-            "ready_ms": ready_ms, "complete_ms": complete_ms, "elapsed_ms": elapsed,
+            "physical_id": self.physical_id, "source_boundary": op.source_boundary,
+            "predecessors": list(self.predecessors),
+            "ready_ms": self.ready_ms, "complete_ms": self.complete_ms, "elapsed_ms": self.elapsed_ms,
         }
-        _project_operator_sources(row, op, native_payload=native_payload)
-        if record.get("joint_collective"):
-            row["collective_algorithm"] = record["collective_algorithm"]
-        if "collective_ready_ms" in record:
-            row["local_ready_ms"] = record["ready"].time
-            row["rendezvous_wait_ms"] = ready_ms - _event_ms(record["ready"].time)
-        if isolated:
-            iso, prec = _isolated_record_timing(
-                record, r, op, phys_id, durations, warm_durations, cold_roots, stream_plans,
-            )
-            row["isolated_ms"] = iso
-            if prec is not None:
-                row["precedence_ms"] = prec
-            if record.get("joint_collective"):
-                row.update({"cohort_id": record["cohort_id"], "isolation_boundary": "complete_collective_cohort"})
-        rows.append(row)
-    return rows, profile
+        _project_operator_sources(row, op)
+        if self.algorithm.present:
+            row["collective_algorithm"] = self.algorithm.value
+        if self.local_ready_ms.present:
+            row["local_ready_ms"] = self.local_ready_ms.value
+            row["rendezvous_wait_ms"] = self.ready_ms - self.local_ready_ms.value
+        if self.isolation.present:
+            timing = self.isolation.value
+            row["isolated_ms"] = timing.duration_ms
+            if timing.precedence_ms.present:
+                row["precedence_ms"] = timing.precedence_ms.value
+            if timing.cohort_id.present:
+                row.update({"cohort_id": timing.cohort_id.value, "isolation_boundary": "complete_collective_cohort"})
+        return row
 
 
-def _isolated_operator_profile(costs: Sequence[_IsolatedRow], isolated_sum: float) -> _IsolatedProfile:
-    isolated_profile: _IsolatedProfile = {
-        "operator_sum_ms": isolated_sum,
-        "by_family": {}, "by_operator": {},
-    }
+def _isolated_operator_profile(costs: Sequence[_IsolatedRow]) -> _IsolatedProfile:
+    families: dict[str, list[_IsolatedRow]] = {}
+    operators: dict[str, list[_IsolatedRow]] = {}
     for row in costs:
-        operator = row["operator"]
-        replica = row.get("replica")
-        key = (f"r{replica}:{operator['op_id']}" if replica is not None
-               else f"{row.get('cohort_id', 'cohort')}:{operator['op_id']}")
-        item = isolated_profile["by_operator"].setdefault(key, {
-            "replica": replica, "op_id": operator["op_id"],
-            "family": operator["family"], "stage": operator["stage"],
-            "layer": operator["layer"], "physical_id": row["physical_id"],
-            "occurrences": 0, "total_ms": 0.0,
-        })
-        item["occurrences"] += row["occurrences"]
-        item["total_ms"] += row["total_ms"]
-        family = isolated_profile["by_family"].setdefault(
-            operator["family"], {"occurrences": 0, "total_ms": 0.0})
-        family["occurrences"] += row["occurrences"]
-        family["total_ms"] += row["total_ms"]
-    return isolated_profile
-
+        families.setdefault(row.family, []).append(row)
+        operators.setdefault(row.key, []).append(row)
+    by_operator: dict[str, _IsolatedOperatorStats] = {}
+    for key, group in operators.items():
+        item = group[0]
+        by_operator[key] = {
+            "replica": item.replica.value if item.replica.present else None,
+            "op_id": item.op_id, "family": item.family, "stage": item.stage, "layer": item.layer,
+            "physical_id": item.physical_id, "occurrences": sum(row.occurrences for row in group),
+            "total_ms": sum(row.total_ms for row in group),
+        }
+    return {
+        "by_operator": by_operator,
+        "by_family": {
+            name: {"occurrences": sum(row.occurrences for row in group), "total_ms": sum(row.total_ms for row in group)}
+            for name, group in families.items()
+        },
+    }
 
 
 @runtime_checkable
@@ -3639,10 +3930,7 @@ class _OperatorSources(TypedDict, total=False):
     native_call: dict[str, _NativeValue]
 
 
-def _project_operator_sources(
-    output: _OperatorSources, op: LogicalOpNode,
-    *, native_payload: dict[str, _NativeValue] | None = None,
-) -> None:
+def _project_operator_sources(output: _OperatorSources, op: LogicalOpNode) -> None:
     fusion, lowering = op.execution.fusion, op.execution.lowering
     if fusion.fusion_role.present:
         output["fusion_role"] = fusion.fusion_role.value
@@ -3654,8 +3942,9 @@ def _project_operator_sources(
         output["source_role"] = lowering.structure_role.value
     if lowering.source.present:
         output["source_basis"] = lowering.source.value.name
-    if native_payload is not None:
-        output["native_call"] = native_payload
+    native_call = project_native_call(op)
+    if native_call is not None:
+        output["native_call"] = native_call.to_dict()
     if fusion.fusion_boundary.present:
         boundary = fusion.fusion_boundary.value
         if boundary.native.present:
@@ -3783,7 +4072,6 @@ class _IsolatedOperatorStats(_IsolatedTotals):
 
 
 class _IsolatedProfile(TypedDict):
-    operator_sum_ms: float
     by_family: dict[str, _IsolatedTotals]
     by_operator: dict[str, _IsolatedOperatorStats]
 
@@ -3793,6 +4081,15 @@ class _StepWindow(TypedDict):
     deliveries: dict[str, float]
 
 
+@dataclass(frozen=True, slots=True)
+class _RequestWindow:
+    commits: dict[str, float]
+    deliveries: dict[str, float]
+
+    def to_wire(self) -> _StepWindow:
+        return {"commits": self.commits, "deliveries": self.deliveries}
+
+
 class _ResourceRow(TypedDict):
     resource: str
     work: float
@@ -3800,6 +4097,26 @@ class _ResourceRow(TypedDict):
     capacity_per_ms: float
     capacity_bound_ms: float
     busy_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceCost:
+    resource: str
+    work: float
+    unit: str
+    capacity_per_ms: float
+    busy_ms: float
+
+    @property
+    def capacity_bound_ms(self) -> float:
+        return self.work / self.capacity_per_ms
+
+    def to_wire(self) -> _ResourceRow:
+        return {
+            "resource": self.resource, "work": self.work, "unit": self.unit,
+            "capacity_per_ms": self.capacity_per_ms, "capacity_bound_ms": self.capacity_bound_ms,
+            "busy_ms": self.busy_ms,
+        }
 
 
 _ReplicaLayerBounds: TypeAlias = dict[int, dict[Hashable, tuple[int, float, float]]]
@@ -3843,8 +4160,8 @@ class _GraphIsolated(TypedDict):
     by_family: NotRequired[dict[str, _IsolatedTotals]]
     by_operator: NotRequired[dict[str, _IsolatedOperatorStats]]
     operators_omitted: NotRequired[bool]
-    operators: NotRequired[list[_IsolatedRow]]
-    collective_cohorts: NotRequired[list[_WireRecord]]
+    operators: NotRequired[list[_OperatorCostRow]]
+    collective_cohorts: NotRequired[list[_CohortCostSummary]]
     sum_interpretation: NotRequired[str]
 
 
@@ -3877,29 +4194,99 @@ class _GraphResult(_GraphHead, total=False):
     tracked_op_elapsed_ms: dict[str, float]
     replica_tracked_op_elapsed_ms: dict[tuple[int, str], float]
     l2_residency_fingerprints: tuple[str, str]
-    cohort_layer_deltas: _LayerDeltas
+    cohort_layer_deltas: dict[Hashable, _LayerDelta]
 
 
-def _is_native_groups(value: _InputValue) -> TypeGuard[list[_NativeGroupSummary]]:
-    return isinstance(value, list)
+@dataclass(frozen=True, slots=True)
+class _CohortProbes:
+    fingerprints: _CacheFingerprints
+    layer_bounds: _ReplicaLayerBounds
+    non_body_bounds: _ReplicaBodyBounds
+    complete_ms: dict[int, float]
+    tracked: dict[tuple[int, str], float]
+    recorded: tuple[int, ...]
+    windows: dict[int, _RequestWindow]
+    deltas: _LayerDeltas
+
+    def project(self, out: _GraphResult, *, fast: bool) -> None:
+        primary = min(self.layer_bounds, default=0)
+        if fast:
+            out["layer_bounds"] = LookupResult.find(self.layer_bounds, primary).value_or({})
+            out["non_body_bounds"] = LookupResult.find(self.non_body_bounds, primary).value_or([])
+        out.update({
+            "replica_layer_bounds": self.layer_bounds, "replica_non_body_bounds": self.non_body_bounds,
+            "replica_complete_ms": self.complete_ms, "_dedup_recorded_replicas": list(self.recorded),
+        })
+        if self.windows:
+            out["_replica_step_windows"] = {r: item.to_wire() for r, item in self.windows.items()}
+        if self.tracked:
+            out["tracked_op_elapsed_ms"] = {
+                oid: elapsed for (replica, oid), elapsed in self.tracked.items() if replica == primary
+            }
+            out["replica_tracked_op_elapsed_ms"] = self.tracked
+        if self.deltas:
+            out["cohort_layer_deltas"] = {key: sample.to_wire() for key, sample in self.deltas.items()}
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphEvaluation:
+    """Retain live counters for cohort arithmetic and project only on return."""
+
+    header: _GraphResult
+    input_ready_ms: float
+    complete_ms: float
+    duration_ms: float
+    replicas: tuple[int, ...]
+    scopes: dict[int, str]
+    operator_occurrences: int
+    execution: _ReplayExecution
+    resources: tuple[_ResourceCost, ...]
+    timeline: tuple[_TimelineEvent, ...]
+    exposure: Slot[_GraphExposedBreakdown]
+    probes: Slot[_CohortProbes]
+    mode: Literal["fast", "compact", "timeline"]
+
+    @property
+    def exposed_available(self) -> bool:
+        return self.exposure.present and self.exposure.value.available
+
+    def to_wire(self, *, include_probes: bool = True) -> _GraphResult:
+        result = self.header.copy()
+        result.update({
+            "input_ready_ms": self.input_ready_ms, "complete_ms": self.complete_ms,
+            "duration_ms": self.duration_ms, "replicas": list(self.replicas),
+            "replay_scope_by_replica": self.scopes, "operator_occurrences": self.operator_occurrences,
+            "resources": [row.to_wire() for row in self.resources],
+            "execution": self.execution.to_wire(self.header["execution"]),
+        })
+        if self.mode == "timeline":
+            result["timeline"] = [row.to_wire() for row in self.timeline]
+        if self.exposure.present:
+            exposure = self.exposure.value
+            result["exposed_breakdown_ms"] = exposure.milliseconds.value if exposure.available else None
+            result["exposed_breakdown_pct"] = exposure.percentages.value if exposure.available else None
+            result["exposed_breakdown_basis"] = exposure.basis()
+        if self.probes.present:
+            result["l2_residency_fingerprints"] = self.probes.value.fingerprints
+            if include_probes:
+                self.probes.value.project(result, fast=self.mode == "fast")
+        return result
 
 
 def _record_native_bridge(
-    case: Case, records: Sequence[_GraphRecord], execution_summary: _ExecutionSummary, profile: _CompactProfile,
+    case: Case, records: Sequence[_GraphRecord], native_groups: list[_NativeGroupSummary], profile: _CompactProfile,
 ) -> None:
     native_records = [
         r for r in records
-        if (_op_family(r["op"]) in {"mc2_transport", "mc2_protocol"}
-            or r["op"].execution.transport.value_or(TransportExecutionDeclaration()).mc2_phase.present)
+        if (_op_family(r.op) in {"mc2_transport", "mc2_protocol"}
+            or r.op.execution.transport.value_or(TransportExecutionDeclaration()).mc2_phase.present)
     ]
     if not native_records:
         return
-    raw_groups = execution_summary.get("native_groups")
-    native_groups: list[_NativeGroupSummary] = list(raw_groups) if _is_native_groups(raw_groups) else []
     launched_ids = {group["op_id"] for group in native_groups}
-    launched = [r for r in native_records if r["op"].op_id in launched_ids]
-    protocol = [r for r in native_records if r["op"].op_id not in launched_ids]
-    all_bases = [str(b) for g in native_groups for b in (g.get("payload_basis") or {}).values()]
+    launched = [r for r in native_records if r.op.op_id in launched_ids]
+    protocol = [r for r in native_records if r.op.op_id not in launched_ids]
+    all_bases = [str(b) for g in native_groups for b in g["payload_basis"].values()]
     bases = sorted(set(all_bases))
     source_basis = next(
         (b for b in bases if "source_force_eplb" in b),
@@ -3907,14 +4294,14 @@ def _record_native_bridge(
     )
     if source_basis == "unknown":
         for rec in native_records:
-            tr = rec["op"].execution.transport
+            tr = rec.op.execution.transport
             if tr.present and tr.value.mc2_phase.present:
                 source_basis = tr.value.mc2_phase.value.payload_basis.text_or("unknown")
                 if source_basis != "unknown":
                     break
     exact = bool(native_groups) and all(b.startswith("source_force_eplb") or b == "actual_zero" for b in all_bases)
     expectation = any(b != "actual_zero" and not b.startswith("source_force_eplb") for b in all_bases)
-    directed = sum(int(g["directed_edges"]) for g in native_groups if "directed_edges" in g)
+    directed = sum(int(g["directed_edges"]) for g in native_groups)
     profile["native_bridge"] = {
         "status": "actual" if launched else "partial",
         "reason": "" if launched else "ordinary_frontend_native_group_not_materialized",
@@ -3926,16 +4313,16 @@ def _record_native_bridge(
         "physical_tp_scope": "resolved" if int(case.runtime.parallel.tp) == 1 else "unresolved_tp_rank_mapping",
         "native_operators": len(launched), "native_launch_groups": len(native_groups),
         "native_kernel_calls": len(native_groups), "protocol_operators": len(protocol),
-        "launch_modes": sorted({str(mode) for g in native_groups if (mode := g.get("launch_mode"))}),
+        "launch_modes": sorted({str(mode) for g in native_groups if (mode := g["launch_mode"])}),
         "directed_edges": directed,
-        "directed_frames": sum(int(g["directed_frames"]) for g in native_groups if "directed_frames" in g),
-        "transport_tx_bytes": sum(float(g["transport_tx_bytes"]) for g in native_groups if "transport_tx_bytes" in g),
-        "transport_rx_bytes": sum(float(g["transport_rx_bytes"]) for g in native_groups if "transport_rx_bytes" in g),
-        "transport_frames": sum(int(g["transport_frames"]) for g in native_groups if "transport_frames" in g),
-        "transport_edges": sum(int(g["transport_edges"]) for g in native_groups if "transport_edges" in g),
-        "total_edges": sum(int(g["total_edges"]) for g in native_groups if "total_edges" in g),
-        "payload_edges": sum(int(g["payload_edges"]) for g in native_groups if "payload_edges" in g),
-        "count_edges": sum(int(g["count_edges"]) for g in native_groups if "count_edges" in g),
+        "directed_frames": sum(int(g["directed_frames"]) for g in native_groups),
+        "transport_tx_bytes": sum(float(g["transport_tx_bytes"]) for g in native_groups),
+        "transport_rx_bytes": sum(float(g["transport_rx_bytes"]) for g in native_groups),
+        "transport_frames": sum(int(g["transport_frames"]) for g in native_groups),
+        "transport_edges": sum(int(g["transport_edges"]) for g in native_groups),
+        "total_edges": sum(int(g["total_edges"]) for g in native_groups),
+        "payload_edges": sum(int(g["payload_edges"]) for g in native_groups),
+        "count_edges": sum(int(g["count_edges"]) for g in native_groups),
         "operators": native_groups,
     }
 
@@ -3945,14 +4332,12 @@ def _critical_exposed_replica(graphs: _LogicalGraphs, records: Sequence[_GraphRe
     observed_end: dict[int, float] = {}
     non_barrier: set[int] = set()
     for record in records:
-        if record.get("_peer_only"):
-            continue
-        rep = int(record["replica"])
-        end_ms = _event_ms(record["complete"].time)
+        rep = int(record.replica)
+        end_ms = record.complete_ms
         prev = observed_end.get(rep)
         if prev is None or end_ms > prev:
             observed_end[rep] = end_ms
-        if _op_family(record["op"]) != "barrier":
+        if _op_family(record.op) != "barrier":
             non_barrier.add(rep)
     candidates = non_barrier or set(observed_end)
     if not candidates:
@@ -3966,46 +4351,39 @@ def _critical_exposed_replica(graphs: _LogicalGraphs, records: Sequence[_GraphRe
     return max(candidates, key=_rank_key)
 
 
-def _cohort_cost_receipt(report: _CohortCostReport) -> _WireRecord:
-    published = {key: value for key, value in report.items() if key != "operators"}
-    return {key: _wire_value(value) for key, value in published.items()}
-
-
-def _is_wire_scalar(value: _InputValue) -> TypeGuard[JsonValue | None]:
-    return value is None or value is JsonNull.NULL or isinstance(value, (str, int, float))
+def _cohort_cost_receipt(
+    *, operators: list[_OperatorCostRow], **summary: Unpack[_CohortCostSummary],
+) -> _CohortCostSummary:
+    """Omit operator rows from the public cohort summary without copying the payload twice."""
+    return summary
 
 
 def _wire_value(value: _InputValue) -> _WireValue:
-    if _is_wire_scalar(value):
-        return value
-    if isinstance(value, Mapping):
-        values: Mapping[str, _WireValue] = value
-        return values
-    if isinstance(value, (tuple, list)):
-        values_seq: Sequence[_WireValue] = value
-        return values_seq
-    raise TypeError("graph_wire_value_invalid")
+    """Project scheduled steps and task traces at the disaggregated report boundary."""
+    return None if value is None else project_json(value)
 
 
 def _assemble_graph_result(
     case: Case, graphs: _LogicalGraphs, records: list[_GraphRecord], steps: _ReplicaSteps,
-    execution: DeclaredGraphReplay, engine: Engine, rows: list[_TimelineRow], profile: _CompactProfile | None,
-    resources: list[_ResourceRow], head: _GraphResult, *, compact: bool, isolated: bool,
+    execution: DeclaredGraphReplay, engine: Engine, rows: tuple[_TimelineEvent, ...], profile: _CompactProfile | None,
+    resources: tuple[_ResourceCost, ...], result: _GraphResult, *, scopes: dict[int, str],
+    probes: Slot[_CohortProbes], occurrences: int, isolated: bool, end: float,
     costs: list[_IsolatedRow], isolated_sum: float, isolated_profile: _IsolatedProfile | None,
     cohort_cache: _CohortCosts, external_times: Mapping[str, float], input_ready_ms: float,
     duration: float, audit_allocations: bool,
-) -> _GraphResult:
-    execution_summary, parameter_summary, result = execution.summary(), execution.cost.summary(), head.copy()
-    if compact and profile is not None:
-        result.update({"resources": resources, "execution": execution_summary, "parameters": parameter_summary})
+) -> _GraphEvaluation:
+    native_groups = execution.native_group_summary()
+    execution_summary, result["execution"] = _graph_execution_summary(execution, native_groups)
+    result["parameters"] = execution.cost.summary()
+    if profile is not None:
         profile["steps_by_replica"] = {
             r: {"start_ms": s.start_ms, "device_end_ms": s.device_complete.time, "end_ms": s.completion.time}
             for r, s in steps.items()
         }
-        _record_native_bridge(case, records, execution_summary, profile)
+        _record_native_bridge(case, records, native_groups, profile)
         result.update({"result_mode": "compact", "profile": profile, "event_profile": bounded_event_profile(engine), "timeline_omitted": True, "events_omitted": True})
     else:
-        result.update({"timeline": rows, "resources": resources, "execution": execution_summary, "parameters": parameter_summary, "events": list(engine.trace)})
+        result["events"] = list(engine.trace)
         if evicted_spans := engine._evicted_service_spans:
             result["evicted_service_spans"] = {k: tuple(sp) for k, sp in evicted_spans.items()}
     exposed = (
@@ -4013,20 +4391,17 @@ def _assemble_graph_result(
                            stage_rates_by_key=_stage_role_rates(execution), cube_ms_by_occurrence=execution._priced_cube_service_ms)
         if graphs else unavailable_breakdown("exposed_operator_intervals_missing", boundary="device_step")
     )
-    result["exposed_breakdown_ms"] = exposed["exposed_breakdown_ms"]
-    result["exposed_breakdown_pct"] = exposed["exposed_breakdown_pct"]
-    result["exposed_breakdown_basis"] = exposed["exposed_breakdown_basis"]
     if isolated:
         path = _precedence_bound(records, external_times, input_ready_ms)
-        cap_bound = max((row["capacity_bound_ms"] for row in resources), default=0)
+        cap_bound = max((row.capacity_bound_ms for row in resources), default=0)
         isolated_result: _GraphIsolated = {"boundary": "sum_of_isolated_device_programs", "operator_sum_ms": isolated_sum}
-        if compact and isolated_profile is not None:
+        if isolated_profile is not None:
             isolated_result.update({"by_family": isolated_profile["by_family"], "by_operator": isolated_profile["by_operator"], "operators_omitted": True})
         else:
-            isolated_result["operators"] = costs
+            isolated_result["operators"] = [row.receipt for row in costs]
         if cohort_cache:
             isolated_result.update({
-                "collective_cohorts": [_cohort_cost_receipt(r) for r in cohort_cache.values()],
+                "collective_cohorts": [_cohort_cost_receipt(**r) for r in cohort_cache.values()],
                 "sum_interpretation": "sum_of_replica_representative_completion_spans",
             })
         result["isolated"] = isolated_result
@@ -4036,17 +4411,22 @@ def _assemble_graph_result(
         }
     if audit_allocations:
         result["allocation_trace"] = tuple(engine.allocation_trace)
-    return result
+    return _GraphEvaluation(
+        result, input_ready_ms, end, duration, tuple(graphs), scopes, occurrences, execution_summary,
+        resources, rows, Slot.of(exposed), probes, "compact" if profile is not None else "timeline",
+    )
 
 
-def _cohort_step_context(
-    execution: DeclaredGraphReplay, graphs: _LogicalGraphs, steps: _ReplicaSteps | None,
-) -> tuple[list[int], dict[int, _StepWindow]]:
-    dedup_meta = execution._dedup_cohorts or ()
-    dedup_peers = {int(peer) for entry in dedup_meta for peer in entry.get("peers", ())}
-    recorded = [int(r) for r in graphs if int(r) not in dedup_peers]
-    windows: dict[int, _StepWindow] = {}
-    for rep_i, step in (steps or {}).items():
+def _cohort_probes(
+    execution: DeclaredGraphReplay, graphs: _LogicalGraphs, steps: _ReplicaSteps, fingerprints: _CacheFingerprints,
+    layer_events: _LayerEvents, non_body: _NonBodyEvents, tracked: _TrackedEvents,
+    deltas: _LayerDeltas,
+) -> _CohortProbes:
+    dedup_meta = execution._dedup_cohorts
+    dedup_peers = {int(peer) for entry in dedup_meta for peer in entry["peers"]}
+    recorded = tuple(r for r in graphs if r not in dedup_peers)
+    windows: dict[int, _RequestWindow] = {}
+    for rep_i, step in steps.items():
         commits = {
             str(req): _event_ms(ev.time)
             for req, ev in (step.declared_commits or {}).items()
@@ -4058,163 +4438,58 @@ def _cohort_step_context(
             if ev.time is not None
         }
         if commits or deliveries:
-            windows[int(rep_i)] = {"commits": commits, "deliveries": deliveries}
-    return recorded, windows
-
-
-def _exec_backend(summary: _ExecutionSummary) -> JsonValue | None:
-    value = summary.get("accel_backend")
-    if isinstance(value, (str, int, float)) or value is JsonNull.NULL or value is None:
-        return value
-    raise TypeError("graph_engine_backend_invalid")
-
-
-def _attach_common_graph_bounds(
-    out: _GraphResult, execution: DeclaredGraphReplay, graphs: _LogicalGraphs, steps: _ReplicaSteps | None,
-    l2_fingerprints: dict[str, str] | None, replica_bounds_map: _ReplicaLayerBounds | None,
-    replica_non_body_map: _ReplicaBodyBounds | None, replica_complete_map: dict[int, float],
-    tracked_by_rep: _TrackedEvents | None, *, include_primary_layer_bounds: bool,
-) -> None:
-    if l2_fingerprints is not None:
-        out["l2_residency_fingerprints"] = (l2_fingerprints.get("before") or "", l2_fingerprints.get("after") or "")
-    if replica_bounds_map is not None:
-        if include_primary_layer_bounds:
-            r0 = min(replica_bounds_map, default=0)
-            out["layer_bounds"] = lb if (lb := replica_bounds_map.get(r0)) is not None else {}
-            out["non_body_bounds"] = nb if (replica_non_body_map is not None and (nb := replica_non_body_map.get(r0)) is not None) else []
-        out["replica_layer_bounds"] = replica_bounds_map
-        out["replica_non_body_bounds"] = replica_non_body_map or {}
-        out["replica_complete_ms"] = replica_complete_map
-        recorded, windows = _cohort_step_context(execution, graphs, steps)
-        out["_dedup_recorded_replicas"] = recorded
-        if windows:
-            out["_replica_step_windows"] = windows
-    if tracked_by_rep and (replica_bounds_map is not None or not include_primary_layer_bounds):
-        r0 = min(replica_bounds_map, default=0) if replica_bounds_map else min(graphs, default=0)
-        out["tracked_op_elapsed_ms"] = {
-            oid: _event_ms(c.time) - _event_ms(r.time) for (rep_i, oid), (r, c) in tracked_by_rep.items() if rep_i == r0
+            windows[rep_i] = _RequestWindow(commits, deliveries)
+    bounds = {
+        rep: {
+            key: (events[0][0], min(_event_ms(r.time) for _, r, _ in events),
+                  max(_event_ms(c.time) for _, _, c in events))
+            for key, events in layers.items() if events
         }
-        out["replica_tracked_op_elapsed_ms"] = {
-            (rep_i, oid): _event_ms(c.time) - _event_ms(r.time) for (rep_i, oid), (r, c) in tracked_by_rep.items()
-        }
-
-
-def _build_fast_span_result(
-    case: Case, execution: DeclaredGraphReplay, engine: Engine, graphs: _LogicalGraphs, replay_scope: str, *,
-    scopes: dict[int, str] | None = None, steps: _ReplicaSteps | None = None,
-    include_submission: bool, input_ready_ms: float, end: float, duration: float,
-    replica_bounds_map: _ReplicaLayerBounds | None, replica_non_body_map: _ReplicaBodyBounds | None,
-    replica_complete_map: dict[int, float], tracked_by_rep: _TrackedEvents | None,
-    l2_fingerprints: dict[str, str] | None, cohort_layer_deltas: _LayerDeltas,
-) -> _GraphResult:
-    summary = execution.summary()
-    out_fast: _GraphResult = {
-        "schema": "mindie-sim.graph/1", **model_coverage(case.model),
-        "boundary": ("submitted_device_graph" if include_submission else "device_graph"),
-        "input_ready_ms": input_ready_ms, "complete_ms": end, "duration_ms": duration,
-        "replicas": list(graphs), "replay_scope": replay_scope,
-        **({"replay_scope_by_replica": scopes} if scopes is not None else {}),
-        "operator_occurrences": 0, "resources": [], "execution": summary,
-        "engine_backend": _exec_backend(summary), "accel_status": accel_status(engine.accel_status()),
-        "fast_span_only": True,
+        for rep, layers in layer_events.items()
     }
-    _attach_common_graph_bounds(
-        out_fast, execution, graphs, steps, l2_fingerprints, replica_bounds_map,
-        replica_non_body_map, replica_complete_map, tracked_by_rep, include_primary_layer_bounds=True,
+    non_body_bounds = {
+        rep: [(_event_ms(r.time), _event_ms(c.time)) for r, c in events] for rep, events in non_body.items()
+    }
+    return _CohortProbes(
+        fingerprints, bounds, non_body_bounds,
+        {rep: _event_ms(step.completion.time) for rep, step in steps.items()},
+        {key: _event_ms(c.time) - _event_ms(r.time) for key, (r, c) in tracked.items()},
+        recorded, windows, deltas,
     )
-    if cohort_layer_deltas:
-        out_fast["cohort_layer_deltas"] = cohort_layer_deltas
-    return out_fast
 
 
-def _attach_cohort_graph_metadata(
-    assembled: _GraphResult, graphs: _LogicalGraphs, records: Sequence[_GraphRecord],
-    execution: DeclaredGraphReplay, body_id_map: Mapping[str, Hashable] | None,
-    l2_fingerprints: dict[str, str] | None, replica_bounds_map: _ReplicaLayerBounds | None,
-    replica_non_body_map: _ReplicaBodyBounds | None, replica_complete_map: dict[int, float],
-    cohort_layer_deltas: _LayerDeltas, tracked_by_rep: _TrackedEvents | None = None,
-    steps: _ReplicaSteps | None = None,
-) -> _GraphResult:
-    _attach_common_graph_bounds(
-        assembled, execution, graphs, steps, l2_fingerprints, replica_bounds_map,
-        replica_non_body_map, replica_complete_map, tracked_by_rep, include_primary_layer_bounds=False,
-    )
+def _expose_layer_deltas(
+    graphs: _LogicalGraphs, records: Sequence[_GraphRecord], steps: _ReplicaSteps,
+    execution: DeclaredGraphReplay, body_id_map: Mapping[str, Hashable], cohort_layer_deltas: _LayerDeltas,
+) -> _LayerDeltas:
     if not cohort_layer_deltas:
-        return assembled
+        return {}
+    measured = cohort_layer_deltas.copy()
     exposed_rep = _critical_exposed_replica(graphs, records, steps)
     stage_rates = _stage_role_rates(execution)
     for rep_key, delta_info in cohort_layer_deltas.items():
         rep_recs = [
             rec for rec in records
-            if rec["replica"] == exposed_rep and not rec.get("_peer_only")
-            and body_id_map is not None and body_id_map.get(rec["op"].op_id) == rep_key
+            if rec.replica == exposed_rep
+            and body_id_map.get(rec.op.op_id) == rep_key
         ]
         if rep_recs:
-            r_lo = min(_event_ms(rec.get("collective_ready_ms", rec["ready"].time)) for rec in rep_recs)
-            r_hi = max(_event_ms(rec["complete"].time) for rec in rep_recs)
+            r_lo = min(rec.ready_ms for rec in rep_recs)
+            r_hi = max(rec.complete_ms for rec in rep_recs)
             eb = _exposed_breakdown(rep_recs, max(0.0, r_hi - r_lo), r_lo, exposed_rep, stage_rates_by_key=stage_rates)
-            delta_info["exposed_breakdown_ms"] = dict(eb.get("exposed_breakdown_ms") or {})
-            delta_info["exposed_breakdown_basis"] = dict(eb.get("exposed_breakdown_basis") or {})
-            delta_info["exposed_available"] = bool((eb.get("exposed_breakdown_basis") or {}).get("available"))
-    assembled["cohort_layer_deltas"] = cohort_layer_deltas
-    return assembled
+            measured[rep_key] = replace(delta_info, exposure=Slot.of(eb))
+    return measured
 
 
-def _replica_graph_times(
-    steps: _ReplicaSteps, layer_events_by_rep: _LayerEvents | None, non_body_by_rep: _NonBodyEvents | None,
-) -> tuple[_ReplicaLayerBounds | None, _ReplicaBodyBounds | None, dict[int, float]]:
-    replica_bounds_map = (
-        {
-            rep_i: {
-                lyr: (evs[0][0], min(_event_ms(r.time) for _, r, _ in evs), max(_event_ms(c.time) for _, _, c in evs))
-                for lyr, evs in rep_map.items() if evs
-            }
-            for rep_i, rep_map in layer_events_by_rep.items()
-        }
-        if layer_events_by_rep is not None else None
+def _graph_resources(engine: Engine) -> tuple[_ResourceCost, ...]:
+    def bound(row: _ResourceCost) -> float:
+        return row.capacity_bound_ms
+
+    resources = (
+        _ResourceCost(name, amount, engine.resources[name].unit, engine.resources[name].rate, engine.busy_ms[name])
+        for name, amount in engine.serviced.items() if amount and "stream_quota@" not in name
     )
-    replica_non_body_map = (
-        {rep_i: [(_event_ms(r.time), _event_ms(c.time)) for r, c in evs]
-         for rep_i, evs in non_body_by_rep.items()}
-        if non_body_by_rep is not None else None
-    )
-    replica_complete_map = {int(r): _event_ms(step.completion.time) for r, step in steps.items()}
-    return replica_bounds_map, replica_non_body_map, replica_complete_map
-
-
-def _graph_result_summary(
-    case: Case, graphs: _LogicalGraphs, records: Sequence[_GraphRecord], engine: Engine,
-    replay_scope: str, scopes: dict[int, str], skipped_occurrences: int, *,
-    include_submission: bool, input_ready_ms: float, end: float, duration: float,
-) -> tuple[list[_ResourceRow], _GraphResult]:
-    resources: list[_ResourceRow] = [{
-        "resource": name, "work": amount, "unit": engine.resources[name].unit,
-        "capacity_per_ms": engine.resources[name].rate,
-        "capacity_bound_ms": amount / engine.resources[name].rate,
-        "busy_ms": engine.busy_ms[name],
-    } for name, amount in engine.serviced.items() if amount and "stream_quota@" not in name]
-    def _capacity_bound_ms(row: _ResourceRow) -> float:
-        return row["capacity_bound_ms"]
-
-    resources.sort(key=_capacity_bound_ms, reverse=True)
-    accel_view = engine.accel_status()
-    coverage = model_coverage(case.model)
-    head: _GraphResult = {
-        "schema": "mindie-sim.graph/1",
-        "model_coverage": coverage["model_coverage"],
-        "unmodeled_features": coverage["unmodeled_features"],
-        "degraded_submodules": coverage["degraded_submodules"],
-        "prediction_scope": coverage["prediction_scope"],
-        "engine_backend": accel_view.get("accel_backend"),
-        "accel_status": accel_status(accel_view),
-        "boundary": "submitted_device_graph" if include_submission else "device_graph",
-        "input_ready_ms": input_ready_ms, "complete_ms": end, "duration_ms": duration,
-        "replicas": list(graphs), "replay_scope": replay_scope, "replay_scope_by_replica": scopes,
-        "operator_occurrences": sum(
-            _op_family(record["op"]) != "barrier" and not record.get("_peer_only") for record in records
-        ) + skipped_occurrences,
-    }
-    return resources, head
+    return tuple(sorted(resources, key=bound, reverse=True))
 
 
 @runtime_checkable
@@ -4226,12 +4501,10 @@ def _is_graph_programs(book: _RecipePrograms | None) -> TypeGuard[ExecutionProgr
     return isinstance(book, _ExpandablePrograms)
 
 
-def _target_declaration(ops: _GraphInput) -> tuple[LogicalOpNode, ...] | Mapping[int, tuple[LogicalOpNode, ...]]:
-    if isinstance(ops, tuple):
-        return ops
-    if isinstance(ops, Mapping):
-        return ops if _is_tuple_graph_mapping(ops) else {r: tuple(items) for r, items in ops.items()}
-    return tuple(ops)
+def _target_declaration(ops: _GraphInput) -> Mapping[int, tuple[LogicalOpNode, ...]]:
+    if isinstance(ops, Sequence):
+        return {0: tuple(ops)}
+    return ops if _is_tuple_graph_mapping(ops) else {r: tuple(items) for r, items in ops.items()}
 
 
 def _is_tuple_graph_mapping(
@@ -4256,41 +4529,69 @@ def graph_costs(
     cohort_probe_sinks: Mapping[Hashable, frozenset[str]] | None = None, expanded: bool = False,
 ) -> _GraphResult:
     """Run a declared DAG or replica->DAG mapping without a request scheduler."""
+    return _evaluate_graph(
+        case, ops, recipes=recipes, primitives=primitives, external_inputs=external_inputs,
+        input_ready_ms=input_ready_ms, include_submission=include_submission, replay_scope=replay_scope,
+        isolated=isolated, trace_limit=trace_limit, compact=compact, audit_allocations=audit_allocations,
+        evaluation=evaluation, fast_span_only=fast_span_only, stream_plans=stream_plans,
+        request_views=request_views, padded_tokens=padded_tokens, sequence_layout=sequence_layout,
+        timeline_replicas=timeline_replicas, layer_span_body_ids=layer_span_body_ids,
+        fast_track_op_ids=fast_track_op_ids, cohort_probe_order=cohort_probe_order,
+        cohort_probe_sinks=cohort_probe_sinks, expanded=expanded,
+    ).to_wire()
+
+
+def _evaluate_graph(
+    case: Case | Mapping[str, JsonValue],
+    ops: Sequence[LogicalOpNode] | Mapping[int, Sequence[LogicalOpNode]], *,
+    recipes: ExecutionProgramSelection | Mapping[str, Recipe] | None = None,
+    primitives: PrimitiveStore | None = None, external_inputs: Mapping[str, float] | None = None,
+    input_ready_ms: float = 0, include_submission: bool = False, replay_scope: str | None = None,
+    isolated: bool = True, trace_limit: int = 0, compact: bool = False,
+    audit_allocations: bool = False, evaluation: EvaluationContext | None = None, fast_span_only: bool = False,
+    stream_plans: Mapping[int, StreamPlan] | Sequence[StreamPlan] | None = None,
+    request_views: Sequence[RequestView] | Mapping[int, Sequence[RequestView]] | None = None,
+    padded_tokens: int = 0, sequence_layout: str = "", timeline_replicas: Iterable[int] | None = None,
+    layer_span_body_ids: Mapping[str, Hashable] | None = None, fast_track_op_ids: Iterable[str] = (),
+    cohort_probe_order: Sequence[tuple[Hashable, Hashable | None]] = (),
+    cohort_probe_sinks: Mapping[Hashable, frozenset[str]] | None = None, expanded: bool = False,
+) -> _GraphEvaluation:
+    """Evaluate a declared graph, preserving typed measurements for layer expansion."""
     from .evaluation import context_for
     from .structure_types import DenoiserCostSummary, consume_target_declaration
 
-    case = consume_target_declaration(parse_case(case), _target_declaration(ops))
+    declared = _target_declaration(ops)
+    case = consume_target_declaration(parse_case(case), ops)
+    if isinstance(ops, _GraphMetadata):
+        if request_views is None:
+            request_views = ops.request_views
+        padded_tokens, sequence_layout = padded_tokens or ops.padded_tokens, sequence_layout or ops.sequence_layout
     if input_ready_ms < 0 or not math.isfinite(input_ready_ms):
         raise ValueError("graph_input_ready_time_must_be_finite_and_nonnegative")
     external = {} if external_inputs is None else dict(external_inputs)
     if any(value < 0 or not math.isfinite(value) for value in external.values()):
         raise ValueError("graph_external_input_time_must_be_finite_and_nonnegative")
     ctx = context_for(case, evaluation, recipes, primitives)
-    book = recipes or ctx.bindings.recipes
+    book = recipes if recipes is not None else ctx.bindings.recipes
     if not _is_graph_programs(book):
         raise AttributeError(f"'{type(book).__name__}' object has no attribute 'expand'")
     participant_cache: _ParticipantCache = {}
-    graphs, scopes, replay_scope, groups, group_for = _prepare_graphs(
-        case, ops, book, replay_scope, external, expanded=expanded,
+    graphs, scopes, replay_scope, groups = _prepare_graphs(
+        case, declared, book, replay_scope, external, expanded=expanded,
         topology=ctx.bindings.topology, participant_cache=participant_cache,
     )
     external_times = {_name(r, k): max(v, input_ready_ms) for r in graphs for k, v in external.items()}
     keep_replicas = frozenset(int(r) for r in timeline_replicas) if timeline_replicas is not None else None
-    body_id_map = (
-        (layer_span_body_ids if isinstance(layer_span_body_ids, Mapping) else {oid: ("target", -1) for oid in layer_span_body_ids})
-        if layer_span_body_ids is not None else None
-    )
+    body_id_map = layer_span_body_ids
     fast_observer, layer_events_by_rep, non_body_by_rep, tracked_by_rep = (
         _make_fast_layer_observer(body_id_map, track_op_ids=fast_track_op_ids) if body_id_map is not None else (None, None, None, None)
     )
-    l2_fingerprints: dict[str, str] | None = {} if layer_span_body_ids is not None else None
     cohort_layer_deltas: _LayerDeltas = {}
-    execution, engine, records, steps, stream_plans, skipped_occurrences, replica_observer = _run_graph(
-        case, ops, graphs, scopes, groups, ctx, book, external, input_ready_ms,
+    execution, engine, records, steps, stream_plans, skipped_occurrences, replica_observer, fingerprints = _run_graph(
+        case, sum(map(len, declared.values())), graphs, scopes, groups, ctx, book, external, input_ready_ms,
         include_submission=include_submission, trace_limit=trace_limit, fast_span_only=fast_span_only,
         stream_plans=stream_plans, request_views=request_views, padded_tokens=padded_tokens, sequence_layout=sequence_layout,
-        participant_cache=participant_cache, timeline_replicas=keep_replicas, compact=compact, isolated=isolated,
-        group_for=group_for, fast_observer=fast_observer, l2_fingerprints=l2_fingerprints,
+        participant_cache=participant_cache, timeline_replicas=keep_replicas, isolated=isolated, fast_observer=fast_observer,
         cohort_probe_order=cohort_probe_order, cohort_probe_sinks=cohort_probe_sinks, body_id_map=body_id_map,
         layer_events_by_replica=layer_events_by_rep, non_body_by_replica=non_body_by_rep,
         tracked_by_replica=tracked_by_rep, cohort_layer_deltas_out=cohort_layer_deltas,
@@ -4298,46 +4599,61 @@ def graph_costs(
     try:
         end = max((_event_ms(step.completion.time) for step in steps.values()), default=input_ready_ms)
         duration = end - input_ready_ms
-        replica_bounds_map, replica_non_body_map, replica_complete_map = _replica_graph_times(steps, layer_events_by_rep, non_body_by_rep)
+        joins: _Joins = {}
+        if not fast_span_only:
+            joins = _bind_collective_readiness(case, records, execution, replica_observer)
+        probes: Slot[_CohortProbes] = EMPTY_SLOT
+        if body_id_map is not None:
+            if layer_events_by_rep is None or non_body_by_rep is None or tracked_by_rep is None:
+                raise ModelingError("layer_probe_observer_missing")
+            if not fast_span_only:
+                cohort_layer_deltas = _expose_layer_deltas(
+                    graphs, records, steps, execution, body_id_map, cohort_layer_deltas,
+                )
+            probes = Slot.of(_cohort_probes(
+                execution, graphs, steps, fingerprints, layer_events_by_rep, non_body_by_rep, tracked_by_rep,
+                cohort_layer_deltas,
+            ))
+        accel_view = accel_status(engine.accel_status())
+        coverage = model_coverage(case.model)
+        head: _GraphResult = {
+            "schema": "mindie-sim.graph/1",
+            "model_coverage": coverage["model_coverage"], "unmodeled_features": coverage["unmodeled_features"],
+            "degraded_submodules": coverage["degraded_submodules"], "prediction_scope": coverage["prediction_scope"],
+            "engine_backend": accel_view["accel_backend"], "accel_status": accel_view,
+            "boundary": "submitted_device_graph" if include_submission else "device_graph", "replay_scope": replay_scope,
+        }
         if fast_span_only:
-            return _build_fast_span_result(
-                case, execution, engine, graphs, replay_scope, scopes=scopes, steps=steps,
-                include_submission=include_submission, input_ready_ms=input_ready_ms, end=end, duration=duration,
-                replica_bounds_map=replica_bounds_map, replica_non_body_map=replica_non_body_map,
-                replica_complete_map=replica_complete_map, tracked_by_rep=tracked_by_rep,
-                l2_fingerprints=l2_fingerprints, cohort_layer_deltas=cohort_layer_deltas,
+            head["fast_span_only"] = True
+            counters, head["execution"] = _graph_execution_summary(execution, execution.native_group_summary())
+            return _GraphEvaluation(
+                head, input_ready_ms, end, duration, tuple(graphs), scopes, 0,
+                counters, (), (), EMPTY_SLOT, probes, "fast",
             )
-        joins = _bind_collective_readiness(case, records, group_for, execution, replica_observer=replica_observer)
         costs, durations, warm_durations, isolated_sum, cohort_cache = (
-            _price_isolated_graph(case, graphs, joins, scopes, book, primitives, ctx, stream_plans)
+            _price_isolated_graph(case, graphs, records, joins, scopes, book, primitives, ctx, stream_plans)
             if isolated else ([], {}, {}, 0.0, {})
         )
-        cold_roots = _annotate_isolated_precedence(records, durations, warm_durations, stream_plans) if isolated else frozenset()
+        if isolated:
+            _annotate_isolated_precedence(records, durations, warm_durations, stream_plans)
         row_records = (
-            [r for r in records if not r.get("_peer_only") and r["replica"] in keep_replicas]
+            [r for r in records if r.replica in keep_replicas]
             if (keep_replicas is not None and not compact) else records
         )
-        rows, profile = _graph_operator_rows(row_records, duration, compact, isolated, durations, warm_durations, stream_plans, cold_roots=cold_roots)
-        isolated_profile = _isolated_operator_profile(costs, isolated_sum) if (compact and isolated) else None
+        rows = () if compact else tuple(map(_TimelineEvent.capture, row_records))
+        profile = _compact_profile(row_records, duration) if compact else None
+        isolated_profile = _isolated_operator_profile(costs) if (compact and isolated) else None
         if isolated_profile is not None:
             costs = []
-        resources, head = _graph_result_summary(
-            case, graphs, records, engine, replay_scope, scopes, skipped_occurrences,
-            include_submission=include_submission, input_ready_ms=input_ready_ms, end=end, duration=duration,
-        )
         if isinstance(ops, DenoiserCostSummary):
-            cost_fn = ops.cost_summary
-            if isinstance(ops, Mapping):
-                head["denoising"] = cost_fn(case, {r: tuple(items) for r, items in ops.items()}, duration)
-        assembled = _assemble_graph_result(
-            case, graphs, records, steps, execution, engine, rows, profile, resources, head,
-            compact=compact, isolated=isolated, costs=costs, isolated_sum=isolated_sum,
-            isolated_profile=isolated_profile, cohort_cache=cohort_cache, external_times=external_times,
-            input_ready_ms=input_ready_ms, duration=duration, audit_allocations=audit_allocations,
-        )
-        return _attach_cohort_graph_metadata(
-            assembled, graphs, records, execution, body_id_map, l2_fingerprints, replica_bounds_map,
-            replica_non_body_map, replica_complete_map, cohort_layer_deltas, tracked_by_rep=tracked_by_rep, steps=steps,
+            head["denoising"] = ops.cost_summary(case, declared, duration)
+        occurrences = sum(_op_family(record.op) != "barrier" for record in records) + skipped_occurrences
+        return _assemble_graph_result(
+            case, graphs, records, steps, execution, engine, rows, profile, _graph_resources(engine), head,
+            scopes=scopes, probes=probes, occurrences=occurrences, end=end, isolated=isolated,
+            costs=costs, isolated_sum=isolated_sum, isolated_profile=isolated_profile,
+            cohort_cache=cohort_cache, external_times=external_times, input_ready_ms=input_ready_ms,
+            duration=duration, audit_allocations=audit_allocations,
         )
     finally:
         engine.close()

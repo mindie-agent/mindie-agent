@@ -31,6 +31,7 @@ from typing import Final
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import SCATTER_PA_KV_CACHE
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
@@ -59,7 +60,13 @@ def _ctrl(role: str, shape: tuple[int, ...], dtype: str = "int32") -> OperandPor
 
 
 def _fia_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey:
-    if len(query.outputs) != 1 or len(query.operands) < 2:
+    if not query.outputs or len(query.operands) < 2:
+        return query
+    out, *stats = query.outputs
+    if stats and (
+        len(stats) != 1 or call.source.dcp.value_or(query.dcp_size) <= 1
+        or len(out.shape) != _RANK_3D or stats[0].dtype != "fp32" or stats[0].shape != out.shape[:2]
+    ):
         return query
     q_port = next((p for p in query.operands if p.role in {"q", "query"}), query.operands[0])
     kv = tuple(p for p in query.operands if p is not q_port)
@@ -82,9 +89,12 @@ def _fia_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) ->
         if p.dtype == "int8" and p.quant_mode == "dense" else replace(p, layout="ND")
         for p in kv
     )
+    # npu_fused_infer_attention_score_v2 returns the per-head log-sum-exp
+    # alongside the partial result when the DCP caller sets softmax_lse_flag.
+    outputs = tuple(replace(port, layout="ND") for port in query.outputs)
     return project_ports(
-        replace(query, operands=(replace(q_port, layout="ND"), *kv_ports), outputs=(replace(query.outputs[0], layout="ND"),)),
-        ("q", "k", "v"), ("out",),
+        replace(query, operands=(replace(q_port, layout="ND"), *kv_ports), outputs=outputs),
+        ("q", "k", "v"), ("out", "softmax_lse") if stats else ("out",),
     )
 
 
@@ -108,9 +118,18 @@ def _paired_float_query(call: AbiCallContext, abi: AbiDescriptor, query: AbiQuer
 def _paired_quant_query(call: AbiCallContext, abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey:
     if (query.abi_id == abi.symbol or query.world_size != 1
             or tuple(p.role for p in query.operands[:4]) == ("query", "key", "value", "sparse_indices")
-            or len(query.outputs) != 1 or not query.operands):
+            or not query.operands or not query.outputs):
         return query
     out, q_port = query.outputs[0], query.operands[0]
+    if len(query.outputs) == 3:
+        if (call.source.dcp.value_or(query.dcp_size) <= 1 or len(out.shape) != _RANK_3D
+                or any(stat.dtype != DTypeCode.FP32.value or stat.shape != out.shape[:2]
+                       for stat in (query.outputs[1], query.outputs[2]))):
+            return query
+        if len(q_port.shape) == _RANK_3D and q_port.shape[:2] == out.shape[1::-1]:
+            q_port = replace(q_port, shape=(*out.shape[:2], q_port.shape[-1]))
+    elif len(query.outputs) != 1:
+        return query
     raw_cache_dt = canonical_format(query.kv_cache_dtype)
     cache_dt = "fp8_e4m3fn" if raw_cache_dt in {"fp8", "fp8_e4m3"} else raw_cache_dt
     if (len(out.shape) != _RANK_3D or out.dtype != "bf16" or cache_dt not in _PACKED_SFA_DTYPES

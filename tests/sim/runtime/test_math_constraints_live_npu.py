@@ -31,6 +31,7 @@ from mindie_agent.sim.prediction.runtime.contracts import Event
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.runtime.host_submission import ScheduledIteration
 from mindie_agent.sim.prediction.runtime.ledger import Ledger
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.resolve.stack_solvers import validate_sparse_kv_offload
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.speculative import SpeculativeSpec
@@ -114,18 +115,18 @@ def _evaluate_pair_arms(sku: str) -> tuple[OriginStepEvaluation, OriginStepEvalu
     )
     req = StepRequest("decode", 1, 128, 2, scope="model", admission_mode=_PROBE)
     compiled = compile_clean_compiled_step(baseline, req, evaluate=False)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     table_slot = (
-        Slot.of(bridge.primitive_table)
-        if bridge.primitive_table.sku == bridge.case.machine.sku
+        Slot.of(deployment_primitives(built_graph.step.scenario))
+        if deployment_primitives(built_graph.step.scenario).sku == built_graph.deployment.contract.hardware.sku
         else EMPTY_SLOT
     )
     poisoned_case = replace(
-        bridge.case,
+        built_graph.deployment.as_case(),
         runtime=replace(
-            bridge.case.runtime,
+            built_graph.deployment.runtime,
             kernels={
-                **dict(bridge.case.runtime.kernels),
+                **dict(built_graph.deployment.runtime.kernels),
                 "overlap_shared_expert": True,
                 "enable_shared_expert_overlap": True,
             },
@@ -134,31 +135,26 @@ def _evaluate_pair_arms(sku: str) -> tuple[OriginStepEvaluation, OriginStepEvalu
 
     def _run(arm_case) -> OriginStepEvaluation:
         spine = CanonicalOriginSpine(arm_case, primitive_table=table_slot, resource_fusion=False)
-        env = spine.resolve_environment_from_contracts(
-            bridge.request,
-            bridge.scenario_contract,
-            bridge.quant_plan,
-            bridge.lowering_plan,
-        )
+        env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
         plan = spine.compile_logical_program(
             compiled.verified_program,
             environment=env,
-            request=bridge.request,
-            request_views=bridge.request_views,
+            request=built_graph.request,
+            request_views=dict(built_graph.request.requests_by_replica),
             resource_fusion=False,
         )
-        receipt = spine.evaluate(plan, scope=bridge.request.scope, reuse_periodic_lowering=True)
+        receipt = spine.evaluate(plan, scope=built_graph.request.scope, reuse_periodic_lowering=True)
         return project_origin_step(
             arm_case,
-            bridge.request,
+            built_graph.request,
             env,
             plan,
             receipt,
-            primitive_table=bridge.primitive_table,
+            primitive_table=deployment_primitives(built_graph.step.scenario),
             logical_nodes=compiled.verified_program.graph.nodes_by_rank,
         )
 
-    return _run(bridge.case), _run(poisoned_case)
+    return _run(built_graph.deployment.as_case()), _run(poisoned_case)
 
 
 def _check_pd_arm(payload: int, spec: PdKvTransferSpec) -> tuple[str, ...]:

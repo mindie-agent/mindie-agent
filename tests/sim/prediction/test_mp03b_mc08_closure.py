@@ -16,12 +16,15 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import SCATTER_PA_KV_CACHE
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.sim.catalog.ops import _vector_logical
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.observations.subgraph_parity import _select_soc_variant
+from mindie_agent.sim.resolve.case_input import case_request_to_resolved_step
 from mindie_agent.sim.schema.parallel import LinearShardingPlan
 from mindie_agent.sim.schema.step import StepRequest
 from tests.sim.prediction._helpers import (
@@ -37,7 +40,7 @@ _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     ("qwen3-30b-a3b", "a3", "s0.l0.norm1", 4, 1),
     ("qwen3-30b-a3b", "a5", "s0.l0.norm1", 4, 4),
     ("qwen3-30b-a3b", "a5", "s0.l0.norm1", 1, 4),
-    ("qwen4-exp-48l", "a3", "s0.l0.attention.hc_gate_mix", 4, 4),
+    ("qwen4-exp-48l", "a3", "s0.l0.attention.hc_norm", 4, 4),
 ])
 def test_vocab_placement_supplies_norm_activation(model, arch, norm, embedding_width, head_width):
     case = compose_pred_case(model, arch, options={
@@ -61,6 +64,9 @@ def test_vocab_placement_supplies_norm_activation(model, arch, norm, embedding_w
         activation, = (port for port in normalized.input_ports if port.producer_op_id == producer)
         assert activation.dtype == "bf16"
         assert activation.logical_shape[-1] == case.model.hidden_size
+        if model == "qwen4-exp-48l":
+            mix, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "s0.l0.attention.hc_gate_mix")
+            assert any(port.producer_op_id == norm for port in mix.input_ports)
 
 
 @pytest.mark.parametrize(("roles", "projection"), [
@@ -93,6 +99,7 @@ def test_fp8_local_tp_matmul_reads_gathered_payload_and_scales(roles, projection
         scale_output, = (port for port in source.output_ports if port.port_name == scales.producer_port_name)
         assert scale_output.dtype == scales.dtype == "fp32"
         assert scale_output.logical_shape == scales.logical_shape
+        assert gemm.spec.kind == "matrix"
         assert scales.logical_shape[0] == gemm.spec.m
 
 
@@ -103,7 +110,10 @@ def test_bf16_gqa_cache_retains_scatter_pa_kv_cache(arch):
         case, StepRequest("decode", context=32, admission_mode=_PROBE),
     )
     store, = (op for op in logical_graph.nodes_by_rank[0][1] if op.semantic_kind == "cache_store")
-    assert store.execution.lowering.native_kind.value.value == symbols.ScatterPaKvCache
+    assert store.logical_attrs.state_obligation_planes == ("kv_k", "kv_v")
+    assert [(port.port.value, port.dtype.value) for port in store.ports.kv_ports] == [
+        ("key", "bf16"), ("value", "bf16"),
+    ]
     registry = resolve_abi_registry()
     assert _select_soc_variant(
         ("ScatterPaKvCache", "ReshapeAndCache"), op=store, device_arch=arch, registry=registry,
@@ -112,37 +122,61 @@ def test_bf16_gqa_cache_retains_scatter_pa_kv_cache(arch):
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     writer, = (kernel for kernel in dict(plan.kernels_by_rank)[0] if kernel.family == "cache_store")
+    assert store.op_id in writer.source_logical_ids
+    assert writer.abi_binding.aclnn_symbol == SCATTER_PA_KV_CACHE
     assert "ScatterPaKvCache" in writer.abi_binding.device_kernel_expansion
     assert tuple(port.port_name for port in writer.input_ports) == (
         "key", "value", "key_cache", "value_cache", "slot_mapping",
     )
 
 
-def test_sparse_decode_query_restore_lowers_a_conserved_transpose():
+@pytest.mark.parametrize("pin", ["nightly", "rc1"])
+def test_sparse_decode_query_restore_lowers_a_conserved_transpose(pin: str) -> None:
+    # The old helper rebuilt a spec without the runtime layout override. Resolve
+    # the bound request through the production adapter and compare both layouts.
     case = compose_pred_case("deepseek-v3.2", "a5", options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2, "dcp": 2, "quant": "bf16",
-        "graph_capture_mode": "none", "enable_sfa_dcp_sharded_indexer": True, "indexer_kv_dtype": "bf16",
+        "stack_version": pin, "graph_capture_mode": "none",
+        "enable_sfa_dcp_sharded_indexer": True, "indexer_kv_dtype": "bf16",
     })
-    case = replace(case, runtime=replace(
+    forced = replace(case, runtime=replace(
         case.runtime,
         sharding_overrides=replace(case.runtime.sharding_overrides, sfa_dcp_force_tmajor_restore=True),
     ))
-    _, _, _, plan = compile_pred_step(
-        case,
-        StepRequest("decode", context=128, sequences=2, scope="model", admission_mode=_PROBE),
-    )
+    request = StepRequest("decode", context=128, sequences=2, scope="model", admission_mode=_PROBE)
+    step = case_request_to_resolved_step(forced, request)
+    default = case_request_to_resolved_step(case, request)
+    assert step.scenario.parallel.sfa_dcp_force_tmajor_restore
+    assert not default.scenario.parallel.sfa_dcp_force_tmajor_restore
+    assert step.resolved_digest != default.resolved_digest
+    assert step.step_identity != default.step_identity
+    result = compile_logical_step(step)
+    assert result.build_result.deployment.as_case().runtime.sharding_overrides.sfa_dcp_force_tmajor_restore
+    plan = result.physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
-    kernels = dict(plan.kernels_by_rank)[0]
-    transpose, = (kernel for kernel in kernels if kernel.abi_binding.device_kernel_expansion == ("Transpose",))
-    transfer = transpose.spec.affine_transfer.value
-    tokens, heads, width = transfer.destination.shape
-    assert (tokens, heads, width) == (2, 128, 576)
-    assert transfer.source.alloc_id == "s0.l0.dcp_query_allgather.output"
-    assert transfer.source.strides_bits == (16 * width, 16 * tokens * width, 16)
-    assert transfer.source.payload_bytes == transfer.destination.payload_bytes == 2 * tokens * heads * width
-    attention, = (kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.SparseFlashAttention)
-    assert any(port.logical_shape == transfer.destination.shape for port in attention.input_ports)
+    for _, kernels in plan.kernels_by_rank:
+        transpose, = (kernel for kernel in kernels if kernel.abi_binding.device_kernel_expansion == ("Transpose",))
+        assert transpose.spec.kind == "vector_norm"
+        transfer = transpose.spec.affine_transfer.value
+        tokens, heads, width = transfer.destination.shape
+        assert (tokens, heads, width) == (2, 128, 576)
+        assert transfer.source.alloc_id == "s0.l0.dcp_query_allgather.output"
+        assert transfer.source.strides_bits == (16 * width, 16 * tokens * width, 16)
+        assert transfer.source.payload_bytes == transfer.destination.payload_bytes == 2 * tokens * heads * width
+        attention, = (kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.SparseFlashAttentionVllm)
+        assert transpose.occurrence_key[-1] in attention.data_deps
+        assert any(port.logical_shape == transfer.destination.shape for port in attention.input_ports)
+
+    # No copy for keep_view=True, nor when permuting a singleton dimension.
+    single = case_request_to_resolved_step(forced, replace(request, sequences=1))
+    for alias_step in (default, single):
+        view = compile_logical_step(alias_step)
+        assert view.physical_plan.verify_work_conservation().value.is_clean
+        for _, kernels in view.physical_plan.kernels_by_rank:
+            assert not any(k.abi_binding.device_kernel_expansion == ("Transpose",) for k in kernels)
+            attention, = (k for k in kernels if k.abi_binding.aclnn_symbol == symbols.SparseFlashAttentionVllm)
+            assert "s0.l0.dcp_query_allgather" in attention.data_deps
 
 
 def test_sealed_cache_writer_availability_is_arch_specific():
@@ -169,6 +203,7 @@ def test_a5_indexer_cache_uses_int32_slot_mapping():
     assert plan.verify_work_conservation().value.is_clean
     writer, = (kernel for kernel in dict(plan.kernels_by_rank)[0]
                if kernel.abi_binding.aclnn_symbol == symbols.IndexerQuantCache)
+    assert writer.spec.kind == "cache_commit"
     assert writer.spec.index_write_kind == "quantize"
 
 

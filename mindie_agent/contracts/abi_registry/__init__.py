@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from ..abi_signatures import AbiSignatureRegistry, AbiSignatureTemplate
+from ..abi_signature_types import AbiSignatureRegistry, AbiSignatureTemplate
 from .aicpu_runtime_ops import TEMPLATES as AICPU_RUNTIME_OPS_TEMPLATES
 from .cann_attention_mla import TEMPLATES as CANN_ATTENTION_MLA_TEMPLATES
 from .cann_empirical_ops import TEMPLATES as CANN_EMPIRICAL_OPS_TEMPLATES

@@ -353,7 +353,7 @@ def test_bind_machine_rejects_cann_patch_relabeling(compiled):
     patched_spec = replace(base_spec, env=replace(base_spec.env, cann_version="9.3.0.P257"))
     scenario = resolve_scenario(patched_spec, enforce_production_admission=False)
     comp = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=128)), evaluate=False)
-    patched = comp.build_result.bridge.case
+    patched = comp.build_result.deployment.as_case()
     plan = comp.physical_plan
     spine = CanonicalOriginSpine(patched)
     rebound = spine.bind_machine(plan)

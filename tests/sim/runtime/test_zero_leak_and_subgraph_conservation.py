@@ -38,6 +38,7 @@ from mindie_agent.sim.ir.physical_plan import (
 from mindie_agent.sim.ir.subgraph_conservation import verify_declared_work_and_scale_conservation
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.leaf_lowering import LoweredLeafProgram
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
@@ -97,32 +98,27 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
         _MSO: True,
     }
     compiled = compile_clean_compiled_step(baseline, _DECODE, evaluate=False)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     program = compiled.verified_program.graph
     table_slot = (
-        Slot.of(bridge.primitive_table)
-        if bridge.primitive_table.sku == bridge.case.machine.sku
+        Slot.of(deployment_primitives(built_graph.step.scenario))
+        if deployment_primitives(built_graph.step.scenario).sku == built_graph.deployment.contract.hardware.sku
         else EMPTY_SLOT
     )
     poisoned_case = replace(
-        bridge.case,
-        runtime=replace(bridge.case.runtime, kernels={**dict(bridge.case.runtime.kernels), **aliases}),
+        built_graph.deployment.as_case(),
+        runtime=replace(built_graph.deployment.runtime, kernels={**dict(built_graph.deployment.runtime.kernels), **aliases}),
     )
 
     def evaluate(case: Case) -> EvaluatedOriginReceipt:
         assert case.model.layers == 24
         evaluator = CanonicalOriginSpine(case, primitive_table=table_slot, resource_fusion=False)
-        env = evaluator.resolve_environment_from_contracts(
-            bridge.request,
-            bridge.scenario_contract,
-            bridge.quant_plan,
-            bridge.lowering_plan,
-        )
+        env = evaluator.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
         plan = evaluator.compile_logical_program(
             compiled.verified_program,
             environment=env,
-            request=bridge.request,
-            request_views=bridge.request_views,
+            request=built_graph.request,
+            request_views=dict(built_graph.request.requests_by_replica),
             resource_fusion=False,
         )
         assert not plan.feature_plan.value.moe.multistream_overlap_shared_expert
@@ -138,7 +134,7 @@ def test_witness_one_legacy_metadata_cannot_enable_shared_expert_overlap(
         assert receipt.subgraph_conservation.value.is_clean is True
         return receipt
 
-    clean, stale = evaluate(bridge.case), evaluate(poisoned_case)
+    clean, stale = evaluate(built_graph.deployment.as_case()), evaluate(poisoned_case)
     delta = tuple(
         poisoned_metric - clean_metric
         for poisoned_metric, clean_metric in zip(

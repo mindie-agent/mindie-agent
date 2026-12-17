@@ -38,10 +38,9 @@ _A3, _A5 = "Ascend910_9362", "Ascend950DT_9582"
 _RC1, _NIGHTLY = StackReleasePin.ASCEND_V0340RC1.value, StackReleasePin.ASCEND_NIGHTLY.value
 
 
-def _launch_counts(model: str, hw: str, options: dict[str, object]) -> Counter[str]:
-    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
-    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
-    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+def _launch_counts_by_role(model: str, hw: str, options: dict[str, object]) -> tuple[Counter[str], Counter[str]]:
+    tp, dp, ep = options.get("tp", 1), options.get("dp", 1), options.get("ep", 1)
+    assert isinstance(tp, int) and isinstance(dp, int) and isinstance(ep, int)
     sp = options.get("sp")
     flashcomm1 = options.get("enable_flashcomm1")
     layers = options.get("layers")
@@ -51,10 +50,10 @@ def _launch_counts(model: str, hw: str, options: dict[str, object]) -> Counter[s
     stack_pin = options.get("stack_version")
     torch_compile = options.get("enable_torch_compile")
     raw_cap = options.get("graph_capture_mode")
-    graph_capture = "eager" if raw_cap == "none" else UNSET
     spec_method = options.get("spec_method")
-    proposals = options.get("mtp_proposal_tokens")
-    has_mtp = isinstance(proposals, int) and proposals > 0
+    proposals = options.get("mtp_proposal_tokens", 0)
+    assert isinstance(proposals, int) and proposals >= 0
+    has_mtp = proposals > 0
     spec = SimulationSpec(
         model=model,
         hardware=HardwareTarget(sku=hw, num_devices=max(tp * dp, ep, 1)),
@@ -63,7 +62,7 @@ def _launch_counts(model: str, hw: str, options: dict[str, object]) -> Counter[s
         opt=OptimizationSpec(
             quant=quant if isinstance(quant, str) else UNSET,
             kv_cache_dtype=kv_dtype if isinstance(kv_dtype, str) else UNSET,
-            graph_capture=graph_capture,
+            graph_capture="eager" if raw_cap == "none" else UNSET,
             torch_compile=torch_compile if isinstance(torch_compile, bool) else UNSET,
             flashcomm1=flashcomm1 if isinstance(flashcomm1, bool) else UNSET,
         ),
@@ -82,11 +81,19 @@ def _launch_counts(model: str, hw: str, options: dict[str, object]) -> Counter[s
     step = resolve_step(scenario, req)
     compiled = compile_logical_step(step)
     compiled.physical_plan.validate_executable_abis()
-    counts: Counter[str] = Counter()
+    assert compiled.physical_plan.verify_work_conservation().value.is_clean
+    target: Counter[str] = Counter()
+    draft: Counter[str] = Counter()
+    draft_nodes = {n.op_id for n in compiled.verified_program.graph.nodes_by_rank[0][1] if n.role == "draft"}
     for kernel in compiled.physical_plan.kernels_by_rank[0][1]:
-        for sym in kernel.abi_binding.device_kernel_expansion:
-            counts[sym] += 1
-    return counts
+        counts = draft if kernel.occurrence_key[-1] in draft_nodes else target
+        counts.update(kernel.abi_binding.device_kernel_expansion)
+    return target, draft
+
+
+def _launch_counts(model: str, hw: str, options: dict[str, object]) -> Counter[str]:
+    target, draft = _launch_counts_by_role(model, hw, options)
+    return target + draft
 
 
 def test_qwen38_flash_next_non_mtp_vs_mtp_and_ngp17() -> None:
@@ -94,11 +101,15 @@ def test_qwen38_flash_next_non_mtp_vs_mtp_and_ngp17() -> None:
         "layers": 4, "tp": 4, "dp": 1, "ep": 4, "quant": "w8a8_dynamic", "stack_version": _NIGHTLY,
     })
     assert (tp4["QuantBatchMatmulV3"], tp4["DequantSwigluQuant"], tp4["SwiGlu"]) == (14, 4, 0)
-    mtp = _launch_counts("qwen3.8-flash-next", _A3, {
+    mtp, draft = _launch_counts_by_role("qwen3.8-flash-next", _A3, {
         "layers": 4, "tp": 4, "dp": 1, "ep": 4, "quant": "w8a8_dynamic",
         "spec_method": "qwen3_5_mtp", "mtp_proposal_tokens": 3, "stack_version": _NIGHTLY,
     })
-    assert (mtp["QuantBatchMatmulV3"], mtp["DequantSwigluQuant"], mtp["SwiGlu"]) == (3, 0, 10)
+    # The W8A8_DYNAMIC exclusion applies to the MTP weights. Verification
+    # still executes all four target layers at the selected precision.
+    tracked = ("QuantBatchMatmulV3", "DequantSwigluQuant", "SwiGlu")
+    assert tuple(mtp[s] for s in tracked) == tuple(tp4[s] for s in tracked)
+    assert tuple(draft[s] for s in tracked) == (0, 0, 3)
     with pytest.raises(ModelingError, match=r"NGP#17:.*lastdim=160:requires_multiple_of_64"):
         _launch_counts("qwen3.8-flash-next", _A3, {
             "layers": 24, "n_routed_experts": 64, "tp": 8, "ep": 8,

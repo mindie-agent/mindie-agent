@@ -343,11 +343,123 @@ static double coupled_scale(const msim_ctx *c, const msim_link *l, uint64_t coho
     return l->rem / denom;
 }
 
+/* Match arbiter._needs_unit_tier_solver. An omitted placement spans the
+ * installed array. It can consume residual units, unlike an explicit mask
+ * of the same width. Single-lane rows (e.g. HBM) don't define core ratios. */
+static bool needs_unit_tier(const msim_ctx *c, const msim_task *t)
+{
+    int32_t num = 0, den = 0, k;
+    if (!(t->flags & MSIM_F_COUPLED)) return false;
+    for (k = 0; k < (int32_t)t->nlink; k++) {
+        const msim_link *l = &c->link[t->lstart + k];
+        int32_t width = c->res[l->res].units;
+        if (l->rem <= 0.0 || width == 1) continue;
+        if (den && num * width != unit_len(c, l) * den) return true;
+        num = unit_len(c, l);
+        den = width;
+    }
+    return false;
+}
+
+static int32_t component_root(int32_t *parent, int32_t r)
+{
+    while (parent[r] != r) {
+        parent[r] = parent[parent[r]];
+        r = parent[r];
+    }
+    return r;
+}
+
+/* Pack a non-proportional component for the same per-unit solver used
+ * by the Python driver. The scratch IDs are disjoint from live row state. */
+enum { MSIM_SELECTED = 1, MSIM_PENDING = 2 };
+
+static int32_t rates_unit_tier(msim_ctx *c, int32_t nact)
+{
+    int32_t *ids = c->touched_res;
+    int32_t i, k, nr = 0, nl = 0, np = 0, li = 0, pi = 0, fault[3];
+    int32_t *ints, *units, *offset, *res, *pos, *links, *place;
+    double *values, *rates, *rem, *caps, *out, *cohort;
+    uint8_t *flags, *coupled, *widened, *unplaced;
+    int32_t rc = MSIM_E_ARITH;
+
+    for (i = 0; i < nact; i++) {
+        const msim_task *t = &c->task[c->idx[i]];
+        for (k = 0; k < (int32_t)t->nlink; k++) {
+            const msim_link *l = &c->link[t->lstart + k];
+            if (l->coupled_comp == MSIM_SELECTED) ids[l->res] = -1;
+        }
+    }
+    for (i = 0; i < nact; i++) {
+        const msim_task *t = &c->task[c->idx[i]];
+        for (k = 0; k < (int32_t)t->nlink; k++) {
+            const msim_link *l = &c->link[t->lstart + k];
+            if (l->coupled_comp != MSIM_SELECTED) continue;
+            /* The bridge expands asymmetric uncoupled cohorts before entry. */
+            if (!(t->flags & MSIM_F_COUPLED) && t->cohort > 1) return MSIM_E_ARITH;
+            if (ids[l->res] < 0) ids[l->res] = nr++;
+            if (l->plen > MSIM_MAX_UENT - np) return MSIM_E_ARITH;
+            np += l->plen;
+            nl++;
+        }
+    }
+    if (!nl) return 0;
+    /* All counts are bounded by MSIM_MAX_{T,R,L,UENT}. Preserve task
+     * sequence, link order and first-seen resource order in the CSR. */
+    values = malloc(((size_t)nr + nact + 3u * nl) * sizeof(*values));
+    ints = malloc(((size_t)nr + nact + 3u * nl + np + 2u) * sizeof(*ints));
+    flags = malloc((size_t)nact + 2u * nl);
+    if (!values || !ints || !flags) goto cleanup;
+    rates = values; rem = rates + nr; caps = rem + nl; out = caps + nl;
+    cohort = out + nl; units = ints; offset = units + nr;
+    res = offset + nact + 1; pos = res + nl; links = pos + nl + 1; place = links + nl;
+    coupled = flags; widened = flags + nact; unplaced = widened + nl;
+    for (i = 0; i < nact; i++) {
+        const msim_task *t = &c->task[c->idx[i]];
+        coupled[i] = (t->flags & MSIM_F_COUPLED) != 0;
+        cohort[i] = (double)t->cohort;
+        offset[i] = li;
+        for (k = 0; k < (int32_t)t->nlink; k++) {
+            const msim_link *l = &c->link[t->lstart + k];
+            int32_t j, r;
+            if (l->coupled_comp != MSIM_SELECTED) continue;
+            r = ids[l->res];
+            rates[r] = c->res[l->res].rate;
+            units[r] = c->res[l->res].units;
+            links[li] = (int32_t)t->lstart + k;
+            res[li] = r;
+            rem[li] = l->rem;
+            /* A blocked FIFO link stalls its entire coupled flow. */
+            caps[li] = (c->res[l->res].policy && c->fifo_first[l->res] != (int32_t)t->lstart + k)
+                ? 0.0 : l->cap;
+            widened[li] = l->widened;
+            unplaced[li] = l->plen == 0;
+            pos[li++] = pi;
+            for (j = 0; j < l->plen; j++) place[pi++] = unit_at(c, l, j);
+        }
+    }
+    offset[nact] = li;
+    pos[li] = pi;
+    if (msim_fc_solve(nr, rates, units, nact, coupled, NULL, cohort, offset,
+            nl, res, rem, caps, widened, unplaced, pos, place, out, fault) != 0) goto cleanup;
+    for (i = 0; i < nl; i++) {
+        if (out[i] == 0.0) continue; /* no grant for a FIFO waiter */
+        c->link[links[i]].rate = out[i];
+        c->link[links[i]].mode = 1;
+    }
+    rc = 0;
+cleanup:
+    free(flags);
+    free(ints);
+    free(values);
+    return rc;
+}
+
 /* -- coupled / pinned joint arbitration (coupled.py order) -------------- */
-static int32_t rates_coupled(msim_ctx *c)
+static int32_t rates_component(msim_ctx *c, int32_t nact, bool unit_tier)
 {
     int32_t nf = 0, nc = 0, nslot = 0, nent = 0, owner_n = 0, ti, k, r, i;
-    int32_t total_u = 0, nact = 0, n_touched = 0, tr;
+    int32_t total_u = 0, n_touched = 0, tr;
     int32_t *ohead = c->ohead, *onext = c->onext, *oslot = c->oslot;
     msim_task *T = c->task;
     msim_link *L = c->link;
@@ -358,37 +470,26 @@ static int32_t rates_coupled(msim_ctx *c)
     msim_row *row = c->row;
 
     msim_next_epoch(&c->fifo_epoch, c->res_fifo_ep, c->nres);
-    /* Sort active coupled task slots by ascending ``seq`` to match Python
-     * ``sorted(active)`` binary64 summation order bit-for-bit. */
-    for (i = 0; i < c->act_n; i++) {
-        int32_t cur = c->act[i], pos;
-        if (T[cur].state != 1 || !T[cur].coupled_comp) continue;
-        pos = nact;
-        while (pos > 0 && T[c->idx[pos - 1]].seq > T[cur].seq) {
-            c->idx[pos] = c->idx[pos - 1];
-            pos--;
-        }
-        c->idx[pos] = cur;
-        nact++;
-    }
     for (i = 0; i < nact; i++) {
         msim_task *t = &T[c->idx[i]];
         ti = c->idx[i];
         if (t->nlink <= 0) continue;
         for (k = 0; k < (int32_t)t->nlink; k++) {
             int32_t li = (int32_t)t->lstart + k, rr;
-            if (L[li].rem <= 0.0 || !L[li].coupled_comp) continue;
+            if (L[li].rem <= 0.0 || L[li].coupled_comp != MSIM_SELECTED) continue;
             rr = L[li].res;
             if (c->res[rr].policy == 1) {
                 int32_t prev = (c->res_fifo_ep[rr] == c->fifo_epoch)
                     ? c->fifo_first[rr] : -1;
-                if (prev < 0 || proxy_less(c, ti, prev)) {
-                    c->fifo_first[rr] = ti;
+                if (prev < 0 || (unit_tier ? fifo_link_less(c, li, prev)
+                                          : proxy_less(c, ti, L[prev].task))) {
+                    c->fifo_first[rr] = li;
                     c->res_fifo_ep[rr] = c->fifo_epoch;
                 }
             }
         }
     }
+    if (unit_tier) return rates_unit_tier(c, nact);
     msim_next_epoch(&c->coef_epoch, c->res_coef_ep, c->nres);
     for (i = 0; i < nact; i++) {
         msim_task *t;
@@ -400,7 +501,7 @@ static int32_t rates_coupled(msim_ctx *c)
             return MSIM_E_ARITH;
         for (k = 0; k < (int32_t)t->nlink; k++) {
             int32_t li = (int32_t)t->lstart + k;
-            if (L[li].rem > 0.0 && L[li].coupled_comp) c->act_links[na++] = li;
+            if (L[li].rem > 0.0 && L[li].coupled_comp == MSIM_SELECTED) c->act_links[na++] = li;
         }
         if (na == 0) continue;
         groups = (t->flags & MSIM_F_COUPLED) ? 1 : na;
@@ -449,7 +550,7 @@ static int32_t rates_coupled(msim_ctx *c)
                     if (lim < f->limit) f->limit = lim;
                 }
                 winner = (c->res_fifo_ep[rr] == c->fifo_epoch) ? c->fifo_first[rr] : -1;
-                if (winner >= 0 && winner != ti) f->limit = 0.0;
+                if (winner >= 0 && winner != li) f->limit = 0.0;
             }
             nf++;
         }
@@ -794,6 +895,82 @@ static void sort_links_by_seq(const msim_ctx *c, int32_t *idx, int32_t n)
             root = child;
         }
     }
+}
+
+/* A release on another die must not add a rounding step to the local
+ * progressive fill. Form the Python resource components using coupled tasks
+ * only. An uncoupled task can contribute different links to different solves.
+ * res_chead is reused as a union-find before rates_component needs it. */
+static int32_t rates_coupled(msim_ctx *c)
+{
+    msim_task *T = c->task;
+    int32_t i, k, nact = 0, groups = 0;
+    int32_t *parent = c->res_chead, *head = c->res_lhead, *tail = c->res_ltail;
+    /* Sort active coupled task slots by ascending ``seq`` to match Python
+     * ``sorted(active)`` binary64 summation order bit-for-bit. */
+    for (i = 0; i < c->act_n; i++) {
+        int32_t cur = c->act[i], pos;
+        if (T[cur].state != 1 || !T[cur].coupled_comp) continue;
+        pos = nact;
+        while (pos > 0 && T[c->idx[pos - 1]].seq > T[cur].seq) {
+            c->idx[pos] = c->idx[pos - 1];
+            pos--;
+        }
+        c->idx[pos] = cur;
+        nact++;
+    }
+    for (i = 0; i < nact; i++) {
+        const msim_task *t = &T[c->idx[i]];
+        for (k = 0; k < (int32_t)t->nlink; k++) {
+            const msim_link *l = &c->link[t->lstart + k];
+            if (!l->coupled_comp) continue;
+            parent[l->res] = l->res;
+            head[l->res] = -1;
+        }
+    }
+    for (i = 0; i < nact; i++) {
+        const msim_task *t = &T[c->idx[i]];
+        int32_t root = -1;
+        if (!(t->flags & MSIM_F_COUPLED)) continue;
+        for (k = 0; k < (int32_t)t->nlink; k++) {
+            const msim_link *l = &c->link[t->lstart + k];
+            if (!l->coupled_comp) continue;
+            if (root < 0) root = component_root(parent, l->res);
+            else parent[component_root(parent, l->res)] = root;
+        }
+    }
+    for (i = 0; i < nact; i++) {
+        const msim_task *t = &T[c->idx[i]];
+        for (k = 0; k < (int32_t)t->nlink; k++) {
+            int32_t li = (int32_t)t->lstart + k, root;
+            msim_link *l = &c->link[li];
+            if (!l->coupled_comp) continue;
+            root = component_root(parent, l->res);
+            if (head[root] < 0) {
+                c->act_res[groups++] = root;
+                head[root] = li;
+            } else c->link_rnext[tail[root]] = li;
+            tail[root] = li;
+            c->link_rnext[li] = -1;
+            l->coupled_comp = MSIM_PENDING;
+        }
+    }
+    for (i = 0; i < groups; i++) {
+        int32_t first = head[c->act_res[i]], li, n = 0, rc;
+        bool unit_tier = false;
+        for (li = first; li >= 0; li = c->link_rnext[li]) {
+            int32_t ti = c->link[li].task;
+            c->link[li].coupled_comp = MSIM_SELECTED;
+            if (n && c->idx[n - 1] == ti) continue;
+            c->idx[n++] = ti;
+            if (needs_unit_tier(c, &T[ti])) unit_tier = true;
+        }
+        rc = rates_component(c, n, unit_tier);
+        if (rc != 0) return rc;
+        for (li = first; li >= 0; li = c->link_rnext[li])
+            c->link[li].coupled_comp = MSIM_PENDING;
+    }
+    return 0;
 }
 
 static int32_t compute_rates(msim_ctx *c)

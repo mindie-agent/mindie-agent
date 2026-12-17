@@ -28,6 +28,7 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
 from mindie_agent.sim.primitives import load_tilelang_calibration
+from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 from tests.subgraph_guards._helpers import (
@@ -187,16 +188,16 @@ def test_a7_dp_tp_ep_and_forced_routing() -> None:
     global_batch = 32
     for dp, tp, ep in ((4, 1, 4), (8, 1, 8), (2, 4, 8)):
         spec = build_spec(M3, DT, tp=tp, dp=dp, ep=ep, sp=False, moe_comm_mode="alltoall", fused_mc2=0, layers=4)
-        built = build_clean_graph(spec, DecodeRequest(bs=global_batch, ctx=1024))
+        built = build_clean_graph(spec, DecodeRequest(bs=global_batch // dp, ctx=1024))
         assert len(built.nodes_by_rank) == dp
         per_rank = global_batch // dp
         for _replica, nodes in built.nodes_by_rank:
             assert find_op(nodes, "s0.l3.attn").logical_outputs[0].shape[0] == per_rank
             tp_ops = [n for n in nodes if n.semantic_kind == "allreduce" and n.op_id.endswith(".attn_allreduce")]
             assert len(tp_ops) == (4 if tp > 1 else 0)
-            assert find_op_suffix(nodes, ".moe_dispatch", layer=3).semantic_kind == "alltoall"
-            assert find_op_suffix(nodes, ".moe_combine", layer=3).semantic_kind == "alltoall"
-        layer = built.bridge.case.model.layer_plans[3]
+            assert find_op_suffix(nodes, ".dispatch", layer=3).semantic_kind == "alltoall"
+            assert find_op_suffix(nodes, ".combine", layer=3).semantic_kind == "alltoall"
+        layer = built.deployment.contract.model.layer_plans[3]
         rows = balanced_expert_rows(global_batch * layer.top_k // ep, layer.num_experts // ep)
         assert sum(rows) * ep == global_batch * layer.top_k
 
@@ -209,7 +210,7 @@ def test_a7_sp_mc2_aclgraph_and_context_parallel() -> None:
         ).nodes_by_rank,
         0,
     )
-    assert find_op_suffix(plain, ".moe_dispatch", layer=3).semantic_kind == "alltoall"
+    assert find_op_suffix(plain, ".dispatch", layer=3).semantic_kind == "alltoall"
 
     mc2 = rank_nodes(
         build_clean_graph(
@@ -218,8 +219,8 @@ def test_a7_sp_mc2_aclgraph_and_context_parallel() -> None:
         ).nodes_by_rank,
         0,
     )
-    assert find_op_suffix(mc2, ".moe_dispatch", layer=3).semantic_kind == "mc2_protocol"
-    assert find_op_suffix(mc2, ".moe_combine", layer=3).semantic_kind == "mc2_protocol"
+    assert find_op_suffix(mc2, ".dispatch", layer=3).semantic_kind == "mc2_protocol"
+    assert find_op_suffix(mc2, ".unpack", layer=3).semantic_kind == "mc2_protocol"
     assert not any(n.semantic_kind == "alltoall" for n in mc2)
 
     for mode in ("full", "eager"):
@@ -237,11 +238,22 @@ def test_a7_sp_mc2_aclgraph_and_context_parallel() -> None:
     )
     assert any(n.semantic_kind == "gqa" for n in pcp_nodes)
 
-    dcp_nodes = rank_nodes(
-        build_clean_graph(build_spec(M3, DT, dp=1, tp=8, ep=8, dcp=2, layers=4), DecodeRequest(bs=4, ctx=1024)).nodes_by_rank,
-        0,
+    # MiniMax M3 has no MLA/SFA DCP exchange. It must reject the request
+    # before admitting an ordinary GQA graph with no exchange obligations.
+    with pytest.raises(UnsupportedDcpError, match="dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp"):
+        resolve_contracts(build_spec(M3, DT, dp=1, tp=8, ep=8, dcp=2, layers=4))
+    # With PCP=1, a DCP subgroup smaller than TP needs the sharded SFA indexer.
+    sparse = build_spec(
+        "deepseek-v3.2", DT, dp=1, tp=8, ep=8, dcp=2, layers=1, quant="bf16",
+        stack_pin="nightly", feature_track="proposed", sfa_dcp_sharded_indexer=False,
     )
-    assert any(n.semantic_kind == "gqa" for n in dcp_nodes)
+    request = DecodeRequest(bs=4, ctx=1024)
+    with pytest.raises(ModelingError, match="sfa_dcp_must_equal_tp"):
+        build_clean_graph(sparse, request)
+    sharded = build_clean_graph(sparse.with_opt(sfa_dcp_sharded_indexer=True), request)
+    dcp_nodes = rank_nodes(sharded.nodes_by_rank, 0)
+    assert any(n.semantic_kind == "indexer" for n in dcp_nodes)
+    assert sum(n.semantic_kind == "attention_merge" for n in dcp_nodes) == 1
 
 
 def test_a7_speculative_verify_and_draft_topologies() -> None:
@@ -283,7 +295,10 @@ def test_a7_speculative_commit_and_effective_tpot() -> None:
         context = state.computed
         view, = scheduler.schedule(1).requests
         expected_commit = accepted + 1
-        assert (view.q_len, view.draft_proposal_tokens, view.draft_advanced_tokens) == (1, proposals, expected_commit)
+        assert view.q_len == 1
+        assert (view.verify_query_len, view.draft_proposal_tokens, view.draft_advanced_tokens) == (
+            1 + proposals, proposals, expected_commit,
+        )
         assert state.pending_context - context == 1 + proposals
         compiled = compile_clean_step(
             spec,

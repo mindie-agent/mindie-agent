@@ -55,6 +55,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from mindie_agent.profiler.capture.collect import ProfileController, profile_window_from_serve_args
 from tests.profiler.vllm_online_evidence import (
     OnlineEvidenceError,
     build_vllm_argv,
@@ -77,8 +78,6 @@ from tests.profiler.vllm_online_memory import (
     scan_memory_phase_probes,
     validate_memory_probe_options,
 )
-
-from mindie_agent.profiler.capture.collect import ProfileController, profile_window_from_serve_args
 
 MAX_BODY = 512 * 1024
 

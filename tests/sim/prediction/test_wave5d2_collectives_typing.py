@@ -11,10 +11,11 @@
 """Exercise collective planning, accounting, and launch on the shared Engine."""
 
 import ast
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, cast
 
 import pytest
 from _support.collective_cases import case, exchange, per_pair_topology, ready_events, topology
@@ -55,6 +56,7 @@ from mindie_agent.sim.prediction.collectives.direct_peer import (
 from mindie_agent.sim.prediction.collectives.launch import (
     Mc2LaunchView,
     PrefixedResourceView,
+    _LaunchInput,
     build_launch_view,
     launch_native_cohort,
 )
@@ -153,7 +155,7 @@ def test_launch_view_and_prefixed_submission_keep_rank_local_caps() -> None:
 @pytest.mark.parametrize("defer", [False, True])
 def test_native_cohort_resolves_directed_queue_arrivals(defer: bool) -> None:
     engine = Engine(())
-    launches = []
+    launches: list[_LaunchInput] = []
     for rank, release in enumerate((0.0, 1.0)):
         peer = 1 - rank
         queue = UrmaQueueTrace((UrmaQueueEntry(peer, rank, 0, 1, 1, rank, 8),))
@@ -184,6 +186,16 @@ def test_native_cohort_resolves_directed_queue_arrivals(defer: bool) -> None:
     assert sorted(engine.serviced.values()) == pytest.approx([8, 8])
 
 
+class _PairwiseRecipeFactory(Protocol):
+    """RecipeContext's constructor omits the PairwisePlan required by DirectPeerCollective.lower."""
+
+    def __call__(
+        self, op: LogicalOpNode | PhysicalKernelOp, work: Mapping[str, float], names: Mapping[str, str],
+        rates: Mapping[str, float], core_count: int, /, *,
+        native_work: Mapping[str, float], collective_plan: Callable[[], PairwisePlan],
+    ) -> RecipeContext: ...
+
+
 def test_direct_peer_recipe_uses_frozen_plan_options() -> None:
     op = exchange(8)
     standard = direct_peer_collective(chunk_bytes=4, max_inflight_per_rank=1)
@@ -200,7 +212,9 @@ def test_direct_peer_recipe_uses_frozen_plan_options() -> None:
     fabric = per_pair_topology(2, capacity=8)
     plan = fabric.joint_plan(op, {0: 8}, algorithm="direct_peer")
     assert isinstance(plan, PairwisePlan)
-    context = RecipeContext(op, {}, {}, {}, 1, native_work={"link": 8}, collective_plan=lambda: plan)
+    make_context = cast(_PairwiseRecipeFactory, RecipeContext)
+    context = make_context(op, {}, {}, {}, 1, native_work={"link": 8}, collective_plan=lambda: plan)
+    assert context.collective_plan is not None and context.collective_plan() is plan
     engine = Engine(fabric.resources())
     done = direct_peer_collective().lower(context).start(engine, "peer", engine.submit("ready"))
     engine.advance(until=(done,))
@@ -494,7 +508,16 @@ def test_collectives_ast_pure_ir_and_zero_legacy_ratchet() -> None:
         tree = ast.parse(source)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module and "fusion_regions" in node.module:
-                raise AssertionError(f"{filename}:{node.lineno} imports fusion_regions")
+                # Replay reads SSA declarations through these typed accessors.
+                # Region construction and legacy recipe projections stay outside transport.
+                allowed = {
+                    "ring_pairwise.py": {"is_structural_iteration_node", "iteration_resource_work"},
+                    "waves.py": {"iteration_wire_bytes"},
+                }
+                assert node.module == "mindie_agent.sim.prediction.fusion_regions"
+                assert {item.name for item in node.names} <= allowed.get(filename, set())
+            if isinstance(node, ast.Import) and any("fusion_regions" in item.name for item in node.names):
+                raise AssertionError(f"{filename}:{node.lineno} imports fusion_regions directly")
             if isinstance(node, ast.Attribute):
                 if node.attr == "semantic_projection":
                     raise AssertionError(f"{filename}:{node.lineno} calls semantic_projection")

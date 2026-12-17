@@ -112,6 +112,12 @@ class VllmAscendCsrcTests(unittest.TestCase):
         self.assertFalse(_TORCH_MATRIX_IDS.intersection(self.by_id))
         supported = self.by_id.keys() | (_TORCH_MATRIX_IDS & torch_symbols)
         supported.update(alias for template in TEMPLATES for alias in template.aliases)
+        supported.update(
+            symbol
+            for template in all_registry_templates()
+            if template.ecosystem == "vllm_ascend_csrc"
+            for symbol in (template.abi_id, *template.aliases)
+        )
         for arch in ("a2", "a3", "a5"):
             path = _PACKAGE / f"sim/_data/abi/cann_abi_matrix_{arch}.json"
             entries = json.loads(path.read_text(encoding="utf-8"))["entries"]

@@ -18,11 +18,9 @@
 """
 from __future__ import annotations
 
+from mindie_agent.sim.prediction.values.contracts import LoweringValue as LoweringValue
 from mindie_agent.sim.prediction.values.rewrite import (
     set_input_ports_logical as set_input_ports_logical,
-)
-from mindie_agent.sim.prediction.values.typed import (
-    LoweringValue as LoweringValue,
 )
 from mindie_agent.sim.prediction.values.typed import (
     index_selection_value_logical as index_selection_value_logical,

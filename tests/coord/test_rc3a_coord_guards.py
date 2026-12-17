@@ -949,10 +949,16 @@ def test_host_queue_zipapp_python38_310_compatibility_guard(tmp_path: Path) -> N
                 continue
             src = zf.read(name).decode("utf-8")
             tree = ast.parse(src, filename=name)
-            # Track ImportFrom nodes that live inside a Try handler (guarded compat imports like StrEnum).
+            # Track ImportFrom nodes inside Try blocks or `if TYPE_CHECKING:` branches.
             guarded_imports: set[int] = set()
             for node in ast.walk(tree):
-                if isinstance(node, ast.Try):
+                if isinstance(node, ast.Try) or (
+                    isinstance(node, ast.If)
+                    and (
+                        (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+                        or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+                    )
+                ):
                     for body_node in node.body:
                         for sub in ast.walk(body_node):
                             if isinstance(sub, ast.ImportFrom):

@@ -53,7 +53,11 @@ PUBLISHER_CONFIGS = (
 @pytest.mark.parametrize(("family", "repo", "layers", "hidden"), PUBLISHER_CONFIGS)
 def test_packaged_publisher_checkpoint(family, repo, layers, hidden):
     model = load_model(family)
-    assert load_model(repo) is model
+    # A publisher reference retains the repository ID on the catalog model.
+    # All other fields, including every native layer, must match exactly.
+    published = load_model(repo)
+    assert published == replace(model, checkpoint_repo_id=repo)
+    assert published.layer_plans is model.layer_plans
     assert (model.layers, model.body_layers, model.hidden_size) == (layers, layers, hidden)
     assert all(plan.index == index and plan.scope == "body" for index, plan in enumerate(model.layer_plans))
     provenance = lookup_curated_checkpoint(repo).value.provenance

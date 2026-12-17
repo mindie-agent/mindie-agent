@@ -3965,6 +3965,12 @@ def _ensure_subreaper_running(
     lock_path = run_dir / "daemon.lock"
     if not params.get("subreaper_script"):
         _cache_subreaper_source(params)
+    raw_source = params.get("subreaper_source")
+    desired_sha256 = (
+        hashlib.sha256(raw_source.encode("utf-8")).hexdigest()
+        if isinstance(raw_source, str) and raw_source
+        else None
+    )
 
     try:
         ping = _uds_exchange(sock_path, {"op": "ping"}, token, timeout_s=5.0)
@@ -3975,7 +3981,8 @@ def _ensure_subreaper_running(
                 "subreaper_lease_gate_unsupported" if "lease_gate" in missing_req
                 else "subreaper_observation_unsupported"
             )
-            wants_upgrade = bool(missing_req) or (
+            source_stale = desired_sha256 is not None and ping.get("source_sha256") != desired_sha256
+            wants_upgrade = bool(missing_req) or source_stale or (
                 prefer_upgrade_if_idle
                 and (
                     "lease_gate" not in caps

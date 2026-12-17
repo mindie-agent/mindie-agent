@@ -52,6 +52,7 @@ from .validation import (
     KEEP,
     MATRIX_COMPUTE_POLICIES,
     MOE_COMM_MODES,
+    MOE_ROUTING_ASSUMPTIONS,
     TASK_QUEUE_LEVELS,
     UNSET_WIRE_MARKER,
     WORKLOAD_ROLES,
@@ -63,6 +64,7 @@ from .validation import (
     KeepType,
     MatrixComputePolicy,
     MoeCommModeKind,
+    MoeRoutingAssumptionKind,
     ProfilerStepPhase,
     ProfilerStepScope,
     SpeculationMethod,
@@ -108,6 +110,22 @@ class InlineModelConfig:
     def __post_init__(self) -> None:
         require_nonempty_str(self.name, "model_config.name")
         require_nonempty_str(self.config_json, "model_config.config_json")
+        try:
+            decoded = decode_json_object(self.config_json)
+        except ValueError as exc:
+            raise invalid_value_error(
+                "model_config.config_json",
+                self.config_json,
+                reason=f"Invalid inline model_config JSON: {exc}",
+                suggested_fix="Construct InlineModelConfig via InlineModelConfig.from_mapping(...).",
+            ) from exc
+        if not decoded:
+            raise invalid_value_error(
+                "model_config.config_json",
+                self.config_json,
+                reason="Inline model_config JSON object cannot be empty.",
+                suggested_fix="Provide a non-empty HuggingFace config.json mapping.",
+            )
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, JsonTree], *, path: str = "model") -> InlineModelConfig:
@@ -407,6 +425,8 @@ class WorkloadSpec:
     pd_kv_transfer: Maybe[str] = UNSET
     prefix_cache: Maybe[bool] = UNSET
     recompute_scheduler_enable: Maybe[bool] = UNSET
+    moe_routing_assumption: Maybe[MoeRoutingAssumptionKind] = UNSET
+    moe_routing_phase: Maybe[int] = UNSET
 
     def __post_init__(self) -> None:
         require_pos_int(self.prompt_tokens, "workload.prompt_tokens")
@@ -426,6 +446,8 @@ class WorkloadSpec:
         require_nonempty_str(self.pd_kv_transfer, "workload.pd_kv_transfer")
         require_bool(self.prefix_cache, "workload.prefix_cache")
         require_bool(self.recompute_scheduler_enable, "workload.recompute_scheduler_enable")
+        require_member(self.moe_routing_assumption, MOE_ROUTING_ASSUMPTIONS, "workload.moe_routing_assumption")
+        require_nonneg_int(self.moe_routing_phase, "workload.moe_routing_phase")
         if is_set(self.prefix_tokens) and is_set(self.prompt_tokens) and self.prefix_tokens > self.prompt_tokens:
             raise invalid_value_error(
                 "workload.prefix_tokens",
@@ -444,6 +466,8 @@ class WorkloadSpec:
             "max_model_len": wire_maybe(self.max_model_len),
             "max_num_batched_tokens": wire_maybe(self.max_num_batched_tokens),
             "max_num_seqs": wire_maybe(self.max_num_seqs),
+            "moe_routing_assumption": wire_maybe(self.moe_routing_assumption),
+            "moe_routing_phase": wire_maybe(self.moe_routing_phase),
             "output_tokens": wire_maybe(self.output_tokens),
             "pd_kv_transfer": wire_maybe(self.pd_kv_transfer),
             "prefix_cache": wire_maybe(self.prefix_cache),
@@ -539,6 +563,13 @@ class SimulationSpec:
 
     def __post_init__(self) -> None:
         require_nonempty_str(self.model, "model")
+        if self.model_config is not UNSET and not isinstance(self.model_config, InlineModelConfig):
+            raise invalid_value_error(
+                "model_config",
+                self.model_config,
+                reason="model_config must be an InlineModelConfig or UNSET.",
+                suggested_fix="Pass a mapping or InlineModelConfig to with_model_config(...) / with_model(...).",
+            )
         require_member(self.admission_tier, ADMISSION_TIERS, "admission_tier")
 
     def canonical_wire(self) -> JsonObject:
@@ -822,8 +853,11 @@ class SimulationSpec:
         pd_kv_transfer: Maybe[str] | KeepType = KEEP,
         prefix_cache: Maybe[bool] | KeepType = KEEP,
         recompute_scheduler_enable: Maybe[bool] | KeepType = KEEP,
+        moe_routing_assumption: Maybe[MoeRoutingAssumptionKind] | KeepType = KEEP,
+        moe_routing_phase: Maybe[int] | KeepType = KEEP,
     ) -> SimulationSpec:
         w = self.workload
+        phase_val: Maybe[int] = w.moe_routing_phase if isinstance(moe_routing_phase, KeepType) else moe_routing_phase
         return replace(self, workload=WorkloadSpec(
             prompt_tokens=pick_value(prompt_tokens, w.prompt_tokens),
             output_tokens=pick_value(output_tokens, w.output_tokens),
@@ -842,6 +876,8 @@ class SimulationSpec:
             pd_kv_transfer=pick_value(pd_kv_transfer, w.pd_kv_transfer),
             prefix_cache=pick_value(prefix_cache, w.prefix_cache),
             recompute_scheduler_enable=pick_value(recompute_scheduler_enable, w.recompute_scheduler_enable),
+            moe_routing_assumption=pick_value(moe_routing_assumption, w.moe_routing_assumption),
+            moe_routing_phase=phase_val,
         ))
 
     def with_expert(
@@ -895,7 +931,7 @@ __all__ = [
     "AdmissionTier", "CollectiveStartupMode", "DecodeRequest", "DenoiseRequest",
     "ExpertOverrides", "FeatureTrackKind", "GraphCaptureMode", "HardwareTarget",
     "HcclExpansionMode", "InlineModelConfig", "MatrixComputePolicy", "MoeCommModeKind",
-    "OptimizationSpec", "ParallelSpec", "PrefillRequest", "ProfilerEvidence",
+    "MoeRoutingAssumptionKind", "OptimizationSpec", "ParallelSpec", "PrefillRequest", "ProfilerEvidence",
     "ProfilerSequenceEvidence", "ProfilerStepEvidence", "ProfilerStepPhase",
     "ProfilerStepScope", "RequestView", "RuntimeEnv", "SimulationSpec",
     "SpeculationMethod", "SpeculationMethodAlias", "SpeculationSpec",

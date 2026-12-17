@@ -661,3 +661,87 @@ def test_remote_env_rejects_malformed_envelope_and_reports_shm_failures(tmp_path
     codes = {issue.code for issue in capped.conflicts}
     assert "shm_inventory_incomplete" in codes
     assert "shm_capacity_unavailable" not in codes
+
+
+@pytest.mark.tier0
+def test_checkpoint_modelslim_scale_bias_and_quant_params_not_flagged_as_fake_quant(
+    tmp_path: Path,
+) -> None:
+    """2D F32/F16 quant metadata (e.g. ModelSlim W4A8 scale_bias) must not trigger moe_fake_quant_oom_risk."""
+    model_dir = tmp_path / "qwen4_w4a8c8"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps({"head_dim": 128, "torch_dtype": "bfloat16"}),
+        encoding="utf-8",
+    )
+    prefix = "model.language_model.layers.0.mlp.experts.1"
+    (model_dir / "quant_model_description.json").write_text(
+        json.dumps(
+            {
+                "model_quant_type": "W4A8_DYNAMIC",
+                f"{prefix}.down_proj.weight": "W4A8_DYNAMIC",
+                f"{prefix}.down_proj.weight_scale": "W4A8_DYNAMIC",
+                f"{prefix}.down_proj.weight_offset": "W4A8_DYNAMIC",
+                f"{prefix}.down_proj.scale_bias": "W4A8_DYNAMIC",
+                f"{prefix}.gate_proj.weight": "W4A8_DYNAMIC",
+                f"{prefix}.gate_proj.weight_scale_second": "W4A8_DYNAMIC",
+                f"{prefix}.gate_proj.weight_offset_second": "W4A8_DYNAMIC",
+                f"{prefix}.up_proj.weight": "FP8",
+                f"{prefix}.up_proj.weight_scale_inv": "FP8",
+                f"{prefix}.up_proj.scales": "W4A16_AWQ",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Place scale_bias BEFORE weight to verify blueprint shape inference skips quant params.
+    tensors = {
+        f"{prefix}.down_proj.scale_bias": ("F32", [64, 16], b"\x00" * (64 * 16 * 4)),
+        f"{prefix}.down_proj.weight_scale": ("F32", [64, 1], b"\x00" * (64 * 4)),
+        f"{prefix}.down_proj.weight_offset": ("F32", [64, 1], b"\x00" * (64 * 4)),
+        f"{prefix}.down_proj.weight": ("I8", [32, 64], b"\x00" * (32 * 64)),
+        f"{prefix}.gate_proj.weight_scale_second": ("F32", [16, 16], b"\x00" * (16 * 16 * 4)),
+        f"{prefix}.gate_proj.weight_offset_second": ("F32", [16, 16], b"\x00" * (16 * 16 * 4)),
+        f"{prefix}.gate_proj.weight": ("I8", [32, 64], b"\x00" * (32 * 64)),
+        f"{prefix}.up_proj.weight_scale_inv": ("F32", [16, 16], b"\x00" * (16 * 16 * 4)),
+        f"{prefix}.up_proj.scales": ("F16", [16, 16], b"\x00" * (16 * 16 * 2)),
+        f"{prefix}.up_proj.weight": ("F8_E4M3", [64, 64], b"\x00" * (64 * 64)),
+        "model.language_model.layers.0.mlp.experts.w13_scale_bias": (
+            "F32", [8, 16], b"\x00" * (8 * 16 * 4),
+        ),
+        "model.language_model.layers.0.mlp.experts.w13_weight": (
+            "I8", [8, 32, 64], b"\x00" * (8 * 32 * 64),
+        ),
+    }
+    _write_safetensors(model_dir / "model.safetensors", tensors)
+    expected_total_bytes = sum(len(raw) for _, _, raw in tensors.values())
+
+    for spec in (model_dir, f"worker.example:{model_dir}"):
+        report = check_checkpoint(spec, remote_runner=_run_checkpoint_worker)
+        assert report.valid is True
+        assert report.issues == ()
+        assert report.declared_quantization == "W4A8_DYNAMIC"
+        assert report.total_weight_bytes == expected_total_bytes
+
+    scan = scan_checkpoint_headers(model_dir)
+    quant_scale_bytes = sum(
+        len(raw)
+        for name, (_, _, raw) in tensors.items()
+        if not name.endswith(("weight",))
+    )
+    assert scan["category_accounting"]["quant_scales"]["bytes"] == quant_scale_bytes
+    assert scan["scale_parent_bytes"]["moe_routed_experts"] == quant_scale_bytes
+    assert scan["category_accounting"]["quant_scales"]["params"] == 0
+    assert scan["tensor_name_patterns"]["inferred_shapes"]["expert_down_proj"] == [32, 64]
+
+    # Adding a real unquantized BF16 MoE projection weight MUST still fail strictly.
+    tensors["model.language_model.layers.0.mlp.experts.2.down_proj.weight"] = (
+        "BF16", [32, 32], b"\x00" * (32 * 32 * 2),
+    )
+    _write_safetensors(model_dir / "model.safetensors", tensors)
+    for spec in (model_dir, f"worker.example:{model_dir}"):
+        bad = check_checkpoint(spec, remote_runner=_run_checkpoint_worker)
+        assert bad.valid is False
+        assert any(
+            issue.code == "moe_fake_quant_oom_risk" and issue.severity == "error"
+            for issue in bad.issues
+        )

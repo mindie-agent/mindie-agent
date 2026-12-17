@@ -91,6 +91,10 @@ _BOUNDED_BY_POOL_INDEXING_KINDS: frozenset[str] = frozenset({
 })
 _PORT_DIRECTIONS: frozenset[str] = frozenset({"input", "output", "inout"})
 _ROPE_ABI_UNIT_DIM = 1
+_PAGED_POOL_RANK = 4
+_PAGED_LOGICAL_RANK = 3
+_PAGED_HEAD_AXIS = 2
+_SELECTION_IDENTITY_TUPLE_LEN = 3
 
 
 def _require_nonneg_int(value: int, tag: str) -> None:
@@ -283,6 +287,10 @@ class StepAccessFootprint:
     block_size: Slot[int] = EMPTY_SLOT
     active_tiles: Slot[int] = EMPTY_SLOT
     read_write_passes: int = 1
+    selection_identities: tuple[tuple[str, int, int], ...] = ()
+    selection_lists: tuple[tuple[int, ...], ...] = ()
+    selection_is_estimated: bool = False
+    is_window_clamped: bool = False
 
     def __post_init__(self) -> None:
         _require_nonneg_dims(self.accessed_dims, "step_access_footprint_invalid_dims")
@@ -304,6 +312,30 @@ class StepAccessFootprint:
         if self.active_tiles.present:
             _require_nonneg_int(self.active_tiles.value, "step_access_footprint_invalid_active_tiles")
         _require_pos_int(self.read_write_passes, "step_access_footprint_invalid_passes")
+        if type(self.selection_lists) is not tuple or any(
+            type(rows) is not tuple or any(type(addr) is not int for addr in rows)
+            for rows in self.selection_lists
+        ):
+            raise ModelingError("step_access_footprint_invalid_selection_lists")
+        if type(self.selection_identities) is not tuple or any(
+            type(ident) is not tuple
+            or len(ident) != _SELECTION_IDENTITY_TUPLE_LEN
+            or type(ident[0]) is not str
+            or type(ident[1]) is not int
+            or type(ident[2]) is not int
+            for ident in self.selection_identities
+        ):
+            raise ModelingError("step_access_footprint_invalid_selection_identities")
+        if self.selection_lists and self.selection_is_estimated:
+            raise ModelingError("step_access_footprint_explicit_selection_lists_cannot_be_estimated")
+        if (
+            self.selection_identities
+            and self.selection_lists
+            and len(self.selection_identities) != len(self.selection_lists)
+        ):
+            raise ModelingError(
+                f"step_access_footprint_identity_length_mismatch:{len(self.selection_identities)}!={len(self.selection_lists)}"
+            )
 
     @property
     def accessed_elements(self) -> int:
@@ -327,6 +359,10 @@ class StepAccessFootprint:
             "block_size": encode(self.block_size),
             "active_tiles": encode(self.active_tiles),
             "read_write_passes": encode(self.read_write_passes),
+            "selection_identities": encode(self.selection_identities),
+            "selection_lists": encode(self.selection_lists),
+            "selection_is_estimated": encode(self.selection_is_estimated),
+            "is_window_clamped": encode(self.is_window_clamped),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -341,6 +377,10 @@ class StepAccessFootprint:
             wire(self.block_size),
             wire(self.active_tiles),
             wire(self.read_write_passes),
+            wire(self.selection_identities),
+            wire(self.selection_lists),
+            wire(self.selection_is_estimated),
+            wire(self.is_window_clamped),
         )
 
 
@@ -565,6 +605,56 @@ def dense_four_layer_geometry(
     )
 
 
+def validate_port_four_layer_geometry(entry: PortFourLayerGeometry, owner: str) -> None:
+    """Validate cross-layer internal consistency of a bound PortFourLayerGeometry."""
+    geom = entry.geometry
+    logical = geom.logical
+    storage = geom.allocated_storage
+    abi = geom.abi_physical_view
+    footprint = geom.step_access_footprint
+    if footprint.dtype != logical.dtype:
+        raise ModelingError(
+            f"four_layer_footprint_dtype_mismatch:{owner}:{entry.port.value}:{logical.dtype}!={footprint.dtype}"
+        )
+    if storage.dtype != abi.dtype:
+        raise ModelingError(
+            f"four_layer_storage_abi_dtype_mismatch:{owner}:{entry.port.value}:{storage.dtype}!={abi.dtype}"
+        )
+    if footprint.indexing_kind == "paged_block_table":
+        if logical.dims != footprint.accessed_dims:
+            raise ModelingError(
+                f"four_layer_footprint_dims_mismatch:{owner}:{entry.port.value}:{logical.dims}!={footprint.accessed_dims}"
+            )
+        if logical.effective_tokens != footprint.active_tokens:
+            raise ModelingError(
+                f"four_layer_footprint_tokens_mismatch:{owner}:{entry.port.value}:"
+                f"{logical.effective_tokens}!={footprint.active_tokens}"
+            )
+        if (
+            storage.block_size.present
+            and footprint.block_size.present
+            and storage.block_size.value != footprint.block_size.value
+        ):
+            raise ModelingError(
+                f"four_layer_footprint_block_size_mismatch:{owner}:{entry.port.value}:"
+                f"{storage.block_size.value}!={footprint.block_size.value}"
+            )
+        if storage.num_blocks.present and storage.pool_dims and storage.pool_dims[0] != storage.num_blocks.value:
+            raise ModelingError(
+                f"four_layer_storage_blocks_mismatch:{owner}:{entry.port.value}:"
+                f"{storage.pool_dims[0]}!={storage.num_blocks.value}"
+            )
+        if (
+            len(storage.pool_dims) == _PAGED_POOL_RANK
+            and len(logical.dims) == _PAGED_LOGICAL_RANK
+            and storage.pool_dims[_PAGED_HEAD_AXIS:] != logical.dims[1:]
+        ):
+            raise ModelingError(
+                f"four_layer_storage_logical_head_mismatch:{owner}:{entry.port.value}:"
+                f"{storage.pool_dims[_PAGED_HEAD_AXIS:]}!={logical.dims[1:]}"
+            )
+
+
 def paged_kv_four_layer_geometry(
     *,
     seq_lens: tuple[int, ...],
@@ -577,6 +667,9 @@ def paged_kv_four_layer_geometry(
     abi_layout: op_enums.TensorLayout = "PA_BBND",
     access_mode: AccessModeKind = "read",
     pool_id: Slot[BufferName] = EMPTY_SLOT,
+    selection_lists: tuple[tuple[int, ...], ...] = (),
+    selection_identities: tuple[tuple[str, int, int], ...] = (),
+    is_window_clamped: bool = False,
 ) -> FourLayerTensorGeometry:
     """Construct four-layer geometry for 4D paged KV cache where step footprint tracks ``seq_lens``."""
     _require_nonneg_dims(seq_lens, "paged_kv_invalid_seq_lens")
@@ -588,6 +681,11 @@ def paged_kv_four_layer_geometry(
     active_blocks = sum((length + block_size - 1) // block_size for length in seq_lens if length > 0)
     pool_dims = (num_blocks, block_size, kv_heads, head_dim)
     logical_dims = (total_tokens, kv_heads, head_dim)
+    pool_name = pool_id.value.value if pool_id.present else ""
+    resolved_idents = selection_identities or (
+        tuple((pool_name, seq_idx, -1) for seq_idx in range(len(selection_lists)))
+        if selection_lists else ()
+    )
     return FourLayerTensorGeometry(
         logical=LogicalTensorGeom(dims=logical_dims, dtype=dtype, valid_tokens=Slot.of(total_tokens)),
         allocated_storage=AllocatedStorageGeom(
@@ -614,6 +712,10 @@ def paged_kv_four_layer_geometry(
             per_sequence_tokens=seq_lens,
             active_blocks=Slot.of(active_blocks),
             block_size=Slot.of(block_size),
+            selection_identities=resolved_idents,
+            selection_lists=selection_lists,
+            selection_is_estimated=not bool(selection_lists),
+            is_window_clamped=is_window_clamped,
         ),
     )
 
@@ -674,4 +776,5 @@ __all__ = (
     "derive_divisible_padding",
     "paged_kv_four_layer_geometry",
     "rotary_sincos_four_layer_geometry",
+    "validate_port_four_layer_geometry",
 )

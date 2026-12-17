@@ -71,7 +71,7 @@ EXPECTED_BUNDLED_FILES: tuple[str, ...] = (
     "mindie-host-js/win_process.mjs",
     "mindie-host-js/paths.mjs",
     "mindie-host-js/index.d.ts",
-    "skills/mindie-optimize/SKILL.md",
+    "skills/mindie-swarm/SKILL.md",
 )
 FORBIDDEN_COLD_MODULES: tuple[str, ...] = (
     "torch",

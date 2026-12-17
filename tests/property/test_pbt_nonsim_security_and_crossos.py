@@ -647,14 +647,19 @@ _POST_310_MEMBERS = {
 
 
 def _post_310_uses(source: ast.AST, path: str) -> list[str]:
-    """Spot unavailable imports while permitting the shipped StrEnum fallback."""
-    guarded_str_enum = {
+    """Spot unavailable imports while permitting explicit remote-runtime fallbacks."""
+    guarded_imports = {
         id(statement)
         for node in ast.walk(source) if isinstance(node, ast.Try)
         and any(isinstance(handler.type, ast.Name) and handler.type.id == "ImportError" for handler in node.handlers)
         for statement in node.body
-        if isinstance(statement, ast.ImportFrom) and statement.module == "enum"
+        if isinstance(statement, ast.ImportFrom) and statement.module in {"enum", "builtins"}
     }
+    guarded_imports.update(
+        id(statement) for node in ast.walk(source)
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+        for statement in node.body if isinstance(statement, ast.ImportFrom)
+    )
     modules = {name: name for name in _POST_310_MEMBERS}
     violations = []
     for node in ast.walk(source):
@@ -668,7 +673,9 @@ def _post_310_uses(source: ast.AST, path: str) -> list[str]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             module = node.module or ""
             for alias in node.names:
-                guarded = module == "enum" and alias.name == "StrEnum" and id(node) in guarded_str_enum
+                guarded = id(node) in guarded_imports and (module, alias.name) in {
+                    ("enum", "StrEnum"), ("builtins", "BaseExceptionGroup"),
+                }
                 if module in _POST_310_IMPORTS or (alias.name in _POST_310_MEMBERS.get(module, ()) and not guarded):
                     violations.append(f"{path}:{node.lineno}: {module}.{alias.name}")
     for node in ast.walk(source):

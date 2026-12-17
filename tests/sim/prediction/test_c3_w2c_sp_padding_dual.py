@@ -171,9 +171,9 @@ def test_sp_dual_pad_end_to_end_abi_conservation_and_no_double_floor() -> None:
 
     r0_ops = {k.occurrence_key[-1]: k for k in plan_pad.kernels_by_rank[0][1]}
     r0_rec = {kr.occurrence_key[-1]: kr for kr in receipt_pad.kernels if kr.occurrence_key[2] == 0}
-    assert "s0.l0.tp_attn.reduce_scatter.pad.memset" not in r0_ops
-    pad_op = r0_ops["s0.l0.tp_attn.reduce_scatter.pad"]
-    rs_op = r0_ops["s0.l0.tp_attn.reduce_scatter"]
+    assert "s0.l0.sp_post_attn_reduce_scatter.pad.memset" not in r0_ops
+    pad_op = r0_ops["s0.l0.sp_post_attn_reduce_scatter.pad"]
+    rs_op = r0_ops["s0.l0.sp_post_attn_reduce_scatter"]
 
     assert pad_op.abi_binding.aclnn_symbol == cann_symbols.ConstantPadNd
     assert pad_op.control_deps == ()
@@ -199,13 +199,13 @@ def test_sp_dual_pad_end_to_end_abi_conservation_and_no_double_floor() -> None:
     assert pad_rec.duration_us >= (2.0 * single_floor_ms + issue_ms) * 1000.0 - 1e-6
 
     # Single-node sp_shard also lowers via _CausalDualLaunchProgram with MemSet(M_p, D) + PadV3(M, D).
-    shard_op = r0_ops["sp_shard"]
+    shard_op = r0_ops["entry.sp_entry_scatter"]
     shard_lowered = spine_a3.lower_kernel(shard_op, plan_pad.hardware_env)
     assert isinstance(shard_lowered.program, _CausalDualLaunchProgram)
     shard_src = shard_lowered.source
     assert shard_src.total_work.hbm_read_bytes == expected_payload_bytes
     assert shard_src.total_work.hbm_write_bytes == expected_full_bytes + expected_payload_bytes
-    assert r0_rec["sp_shard"].duration_us > 2.0 * single_floor_ms * 1000.0
+    assert r0_rec[shard_op.occurrence_key[-1]].duration_us > 2.0 * single_floor_ms * 1000.0
 
     # Divisible batch (M=4, TP=4 -> M_p == M): zero extra pad/memset launches.
     _, _, _, plan_eq = compile_pred_step(
@@ -227,9 +227,9 @@ def test_sp_dual_pad_end_to_end_abi_conservation_and_no_double_floor() -> None:
     )
     plan_a5.validate_executable_abis()
     a5_ops = {k.occurrence_key[-1]: k for k in plan_a5.kernels_by_rank[0][1]}
-    assert "s0.l0.tp_attn.reduce_scatter.pad" in a5_ops
-    assert "s0.l0.tp_attn.reduce_scatter.pad.memset" not in a5_ops
-    a5_pad_lowered = spine_a5.lower_kernel(a5_ops["s0.l0.tp_attn.reduce_scatter.pad"], plan_a5.hardware_env)
+    assert "s0.l0.sp_post_attn_reduce_scatter.pad" in a5_ops
+    assert "s0.l0.sp_post_attn_reduce_scatter.pad.memset" not in a5_ops
+    a5_pad_lowered = spine_a5.lower_kernel(a5_ops["s0.l0.sp_post_attn_reduce_scatter.pad"], plan_a5.hardware_env)
     assert not isinstance(a5_pad_lowered.program, _CausalDualLaunchProgram)
     assert a5_pad_lowered.source.total_work.hbm_write_bytes == expected_full_bytes
 

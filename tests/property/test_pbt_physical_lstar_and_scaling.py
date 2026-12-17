@@ -74,6 +74,7 @@ from mindie_agent.sim.ir.physical_plan import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.spec import (
     UNSET,
@@ -216,8 +217,8 @@ def _compile_scenario(
 ) -> tuple[Case, CanonicalOriginSpine, PhysicalKernelPlan]:
     resolved_step = resolve_step(scenario, workload_request)
     compiled = compile_logical_step(resolved_step)
-    bridge = compiled.build_result.bridge
-    case = bridge.case
+    built_graph = compiled.build_result
+    case = built_graph.deployment.as_case()
     feature_options = (
         Slot.of(FeatureRequestOptions(exclude_optimizations=frozenset(exclude_optimizations)))
         if exclude_optimizations
@@ -225,31 +226,26 @@ def _compile_scenario(
     )
     spine = CanonicalOriginSpine(
         case,
-        primitive_table=Slot.of(bridge.primitive_table),
+        primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)),
         feature_options=feature_options,
         resource_fusion=False,
     )
-    if not exclude_optimizations and scope == bridge.request.scope:
+    if not exclude_optimizations and scope == built_graph.request.scope:
         return case, spine, compiled.physical_plan
-    step_req = replace(bridge.request, scope=scope)
-    env = spine.resolve_environment_from_contracts(
-        step_req,
-        bridge.scenario_contract,
-        bridge.quant_plan,
-        bridge.lowering_plan,
-    )
+    step_req = replace(built_graph.request, scope=scope)
+    env = spine.resolve_environment(step_req, scenario=built_graph.deployment.contract)
     raw_plan = spine.compile_logical_program(
         compiled.verified_program,
         environment=env,
         request=step_req,
-        request_views=bridge.request_views,
+        request_views=dict(built_graph.request.requests_by_replica),
         resource_fusion=False,
     )
     plan, _ = audit_post_lowering_capture(
         capture_intent=compiled.build_result.capture_intent,
         verified_program=compiled.verified_program,
         physical_plan=raw_plan,
-        bridge=bridge,
+        deployment=built_graph.deployment, request_views=dict(built_graph.request.requests_by_replica),
         env=env,
     )
     return case, spine, plan

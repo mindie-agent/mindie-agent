@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from math import prod
 from re import sub
 from types import MappingProxyType
@@ -21,7 +22,12 @@ from typing import TypeAlias
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.core.memo_scope import _bounded_lru_cache
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, LayerQuantBinding, domain_id_text
+from mindie_agent.sim.ir.bindings import (
+    CanonicalValueEncoder,
+    DTypeCode,
+    LayerQuantBinding,
+    domain_id_text,
+)
 from mindie_agent.sim.ir.conservation import (
     BitAffineIndexMap,
     DirectedInputBinding,
@@ -44,6 +50,7 @@ from mindie_agent.sim.schema.runtime_contracts import Software
 from .checkpoint_reader import (
     SAFETENSORS_BITS_PER_BYTE,
     CheckpointManifest,
+    EngramStorageMode,
     _extract_pattern_and_coords,
     _infer_scope,
     _split_tensor_suffix,
@@ -185,6 +192,22 @@ _INPUT_NORM_OPERANDS = frozenset({"input_norm", "input_norm_weight", "weight_inp
 _SHARED_EXPERT_OPERANDS = ("shared_gate", "shared_up", "shared_down")
 
 
+class _TableLookup(StrEnum):
+    ENGRAM_HOST = "engram_host"
+    ENGRAM_GATHER = "engram_gather"
+    PLE_HOST_UVA = "ple_host_uva"
+    PLE_GATHER = "ple_gather"
+    PLE_DEVICE_LOOKUP = "ple_device_lookup"
+
+    def parameter_role(self, table_id: int) -> str:
+        if self in (_TableLookup.ENGRAM_HOST, _TableLookup.ENGRAM_GATHER):
+            return f"engram_table_{table_id}"
+        return f"ple_table_{table_id}"
+
+
+_TABLE_LOOKUPS = MappingProxyType({op.value: op for op in _TableLookup})
+
+
 def parameter_consumer_roles(node: LogicalOpNode, packed_projection_ports: tuple[PortName, ...] = ()) -> Iterator[str]:
     name = sub(r"^(?:draft[^.]*\.)?(?:s\d+\.l\d+\.|dit\.l\d+\.)", "", node.op_id)
     linear_role = domain_id_text(node.logical_attrs.linear_role)
@@ -196,10 +219,8 @@ def parameter_consumer_roles(node: LogicalOpNode, packed_projection_ports: tuple
     if table.isdecimal():
         yield table_op
         yield from _OP_CONSUMERS.get(table_op, ())
-        if table_op in {"engram_host", "engram_gather"}:
-            yield f"engram_table_{table}"
-        if table_op in {"ple_host_uva", "ple_gather"}:
-            yield f"ple_table_{table}"
+        if table_op in _TABLE_LOOKUPS:
+            yield _TABLE_LOOKUPS[table_op].parameter_role(int(table))
     if linear_role:
         yield from _LINEAR_CONSUMERS.get(linear_role, ())
         if packed_kda:
@@ -238,13 +259,14 @@ def parameter_consumer_roles(node: LogicalOpNode, packed_projection_ports: tuple
         yield name.removeprefix("dual.").replace("image.", "img.").replace("text.", "txt.")
 
 
-_COMPONENT_PARAMETER_OPS = frozenset({
-    "final.attn_res_fwd", "dit.final.adaln_projection", "dit.noise_prediction",
-})
-
-
 def parameter_consumer_layer(node: LogicalOpNode) -> int:
-    return -1 if node.op_id in _COMPONENT_PARAMETER_OPS else node.layer_idx
+    if (
+        node.layer_idx < 0
+        or domain_id_text(node.logical_attrs.linear_role) == "dit.final"
+        or domain_id_text(node.execution.lowering.linear_role) == "dit.final"
+    ):
+        return -1
+    return node.layer_idx
 
 
 _EXTERNAL_DRAFT_HEADS = frozenset({
@@ -451,6 +473,10 @@ def _resolved_source_dtype(term: WeightTerm, binding: Slot[LayerQuantBinding], d
     return dtype
 
 
+def _is_quantized_ple_table(term: WeightTerm, quant: QuantSpec) -> bool:
+    return term.name.startswith("ple_table_") and EngramStorageMode(quant.engram_table_mode).device_quantized
+
+
 def _metadata_planes(term: WeightTerm, quant: QuantSpec, dtype: str) -> Iterator[tuple[str, str, tuple[int, ...]]]:
     rows, cols = term.rows, term.cols
     fmt = dtype.lower()
@@ -458,6 +484,11 @@ def _metadata_planes(term: WeightTerm, quant: QuantSpec, dtype: str) -> Iterator
     block_rows, block_cols = quant.weight_block
     scale_format = quant.scale_format
     group = max(1, quant.expert_block)
+    if _is_quantized_ple_table(term, quant):
+        storage = EngramStorageMode(quant.engram_table_mode)
+        scale_dtype = DTypeCode.FP32 if storage.device_int8 else DTypeCode.FP8_E8M0
+        yield "weight_scale", scale_dtype.value, (rows, _ceil_div(cols, MX_SCALE_GROUP_SIZE))
+        return
     if family == "engram_table" and fmt != "bf16":
         group, scale_format = MX_SCALE_GROUP_SIZE, "fp8_e8m0"
     elif fmt in {"mxfp4", "fp4", "fp4_e2m1"}:
@@ -496,6 +527,8 @@ def _term_obligations(
     if expert.present and term.name in ROUTED_TERMS:
         quant = quant.for_expert(expert.value)
     dtype = quant.source_format_for(term.category)
+    if _is_quantized_ple_table(term, quant):
+        dtype = EngramStorageMode(quant.engram_table_mode).payload_dtype.value
     if not (expert.present and term.quant.value_or(base_quant).for_category(term.category).expert_quant_overrides):
         dtype = _resolved_source_dtype(term, layer_quant, dtype)
     suffix = "bias" if term.name.endswith("_bias") else "weight"

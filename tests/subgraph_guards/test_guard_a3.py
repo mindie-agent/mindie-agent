@@ -97,7 +97,11 @@ def test_model_geometry_and_mla_phases() -> None:
         else:
             assert not any(p.indexer for p in spec_model.layer_plans)
             assert any(n.semantic_kind == "mla" for n in decode)
-            assert any(n.op_id.endswith(".q_absorb") for n in decode)
+            # A low-rank Q projection may absorb W_k in the fused MLA prolog.
+            absorbed = [n for n in decode if n.op_id.endswith(".q_absorb") or n.semantic_kind == "mla_prolog"]
+            assert len(absorbed) == 1
+            attention, = (n for n in decode if n.semantic_kind == "mla")
+            assert absorbed[0].op_id in attention.data_deps
             assert any(n.semantic_kind == "mla" for n in prefill)
             assert "aclnnFusedInferAttentionScore" in index
 
@@ -110,7 +114,7 @@ def test_dp_tp_ep_group_and_routing_conservation() -> None:
         )
         global_batch = 128
         local_batch = global_batch // dp
-        built = build_clean_graph(spec, DecodeRequest(bs=global_batch, ctx=4096))
+        built = build_clean_graph(spec, DecodeRequest(bs=global_batch // dp, ctx=4096))
         assert len(built.nodes_by_rank) == dp
         nodes = rank_nodes(built.nodes_by_rank, 0)
         attn = next(n for n in nodes if n.layer_idx == 0 and n.semantic_kind == "mla")
@@ -119,7 +123,7 @@ def test_dp_tp_ep_group_and_routing_conservation() -> None:
         assert len(reductions) == (2 if tp > 1 else 0)
         if tp == 1:
             assert not any(n.semantic_kind == "allreduce" for n in nodes)
-        for suffix in (".moe_dispatch", ".moe_combine"):
+        for suffix in (".dispatch", ".combine"):
             ex = find_op_suffix(nodes, suffix, layer=1)
             assert ex.semantic_kind == "alltoall"
         rows = balanced_expert_rows(global_batch * 6 // ep, 64 // ep)
@@ -148,7 +152,7 @@ def test_tp8_mc2_and_alltoall_shared_expert_overlap() -> None:
     )
     mc2_nodes = rank_nodes(build_clean_graph(mc2_spec, DecodeRequest(bs=16, ctx=4096)).nodes_by_rank, 0)
     index = _available_abi_names("a3")
-    for suffix, kind in ((".moe_dispatch", "MoeDistributeDispatchV2"), (".moe_combine", "MoeDistributeCombineV2")):
+    for suffix, kind in ((".dispatch", "MoeDistributeDispatchV2"), (".unpack", "MoeDistributeCombineV2")):
         step = find_op_suffix(mc2_nodes, suffix, layer=1)
         assert step.semantic_kind == "mc2_protocol"
         assert "aclnn" + kind in index
@@ -160,8 +164,8 @@ def test_tp8_mc2_and_alltoall_shared_expert_overlap() -> None:
         )
         built = build_clean_graph(spec, DecodeRequest(bs=16, ctx=4096))
         nodes = rank_nodes(built.nodes_by_rank, 0)
-        assert find_op_suffix(nodes, ".moe_dispatch", layer=1).semantic_kind == "alltoall"
-        assert find_op_suffix(nodes, ".moe_combine", layer=1).semantic_kind == "alltoall"
+        assert find_op_suffix(nodes, ".dispatch", layer=1).semantic_kind == "alltoall"
+        assert find_op_suffix(nodes, ".combine", layer=1).semantic_kind == "alltoall"
         assert built.step.scenario.moe_comm.multistream_shared_expert is overlap
 
 
@@ -207,8 +211,10 @@ def test_pipeline_layer_partition_and_activation_transfer() -> None:
     by_stage = [{n.layer_idx for n in nodes if n.stage == stage and n.layer_idx >= 0} for stage in range(2)]
     assert by_stage == [set(range(14)), set(range(14, 27))]
     sends = [n for n in nodes if n.semantic_kind == "pp_p2p"]
-    assert len(sends) >= 1
-    assert any(n.stage == 0 and n.logical_outputs[0].shape == (2, 2048) for n in sends)
+    # Each TP peer transmits one half of the two BF16 hidden rows.
+    packet, = (n for n in sends if n.stage == 0)
+    assert packet.logical_outputs[0].shape == (2, 2048 // 2)
+    assert 2 * packet.sharding.wire_bytes.value == 2 * 2048 * 2
 
 
 def test_asymmetric_pd_transfers_one_compressed_latent_copy() -> None:
@@ -248,7 +254,10 @@ def test_mtp_verify_width_commit_and_serial_draft() -> None:
         verify = proposals + 1
         expected_commit = committed + 1
         view = analysis_view(parsed, "analysis0:0", verify, 4096, "model", "decode")
-        assert (view.q_len, view.draft_proposal_tokens, view.draft_advanced_tokens) == (1, proposals, expected_commit)
+        assert view.q_len == 1
+        assert (view.verify_query_len, view.draft_proposal_tokens, view.draft_advanced_tokens) == (
+            1 + proposals, proposals, expected_commit,
+        )
 
         sliced = build_spec(
             model, DT, tp=8, ep=8, sp=False, quant="bf16", graph_capture="full",

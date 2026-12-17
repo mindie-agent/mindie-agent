@@ -2,41 +2,49 @@
 
 Use this guide when starting from a minimal user request (**model + weights + target host/NPUs + workload & SLO/accuracy constraints**) without a pre-built benchmark harness, baseline measurement, or profiler trace.
 
-## 1. Single-Owner Environment, Scheduling & Cache Setup (`env-stack`)
-Run on the target task host (never the local workstation). `env-stack` is the **sole owner** of host discovery, model/config shims, and the shared read-only `work/repos/` cache so parallel workers never duplicate shims or clones:
+## 1. Single-Owner Environment, Automatic Leases & Cache Setup (`env-stack`)
+Run on the target task host (never the local workstation). `env-stack` is the **sole owner** of host discovery, model/config shims, and the shared read-only `work/repos/` cache:
+- **Bare-host vs managed container targeting (`mindie-agent host` / `container` / `remote` / `lease`)**:
+  - Run `mindie-agent host show "$host"` and `mindie-agent container list "$host"` first to see any pre-registered container and running containers. Always pass an explicit `target` on remote MCP/CLI calls: append `-host` (`"${host}-host"`) or `--host-only` for bare host; use `"${host}/${container}"` or `--container "${container}"` for a specific container (supported across `remote`, `lease run`, and `lease compile` without touching `machines.json`).
+  - When an isolated task container is needed (instead of reusing an existing container), provision from the **local coordinator workstation shell** (where `~/.mindie/machines.json` lives — NOT inside `remote_Bash` on the target host) through **`mindie-agent container create`** (defaults to `--privileged`, `--shm-size 500g`, `--network host`, and auto-mounts Ascend driver/firmware/`npu-smi`/`dcmi`/`hccn`/`hixlep`, `/etc/hccl_rootinfo.json`, `/opt/mindie-agent`, `ccache`, and `PIP_CONSTRAINT`, avoiding unprivileged Docker UDA `EBUSY` / `aclInit 507899` failures):
+    `mindie-agent container create "$host" --image local-latest --name "$cname" --framework vllm-ascend --no-bind --mount "$WORK_DIR:$WORK_DIR:rw" --mount "$MODEL_DIR:$MODEL_DIR:ro" --json`
+    (`--no-bind` leaves the host's default bound container in `machines.json` untouched; target it directly via `"${host}/${cname}"` or `--container "$cname"` in `lease run` / `lease compile`, and remove temporary containers with `mindie-agent container remove "$host" --name "$cname"` when finished.)
+  - **Fast Preflight, Stack Inventory & Network/HCCL Diagnostics (≤ 15 min Stage-0 target)**:
+    - Run `mindie-agent check env --network --json` inside the container (or `--target "$host"` from coordinator) for a single ~2s read-only inventory of preinstalled packages (`vllm`, `vllm-ascend`, `torch`, `torch-npu`, `triton-ascend`, `fla-npu`, editable roots & `git_head`), native compilers (`bisheng`, `cmake`, `ninja`, `msprof`), reachable vs blocked mirrors (`github.com`/`gitcode.com`/`huggingface.co`/`hf-mirror.com`/`modelscope.cn`/configured `pip` index -> auto `HF_ENDPOINT` & mirror advice), CANN/SHM/ulimit/OPP checks, and Ascend 950 `mesh_clos` unwired-CLOS detection (`recommended_env` -> `HCCL_USE_NET_LAYER=0`).
+    - On Ascend 950/A5 hosts, also run `mindie-agent check fabric --json` to verify physical topology, hugepages, port pairs, and multi-plane HCCL advisories.
+    - Reuse the inventoried preinstalled stack directly (`PYTHONPATH` overlay for upstream Python deltas); if `git log` reveals an upstream `csrc/` correctness/perf fix for the target model or context length, spin off a parallel `lower_layer` worker immediately.
+  - **Early `DeepFusionTrack` Decoupling**: once the container is ready and `ceiling-model` publishes `work/kernel_orders/` + `CEILING.md`, launch single-die (`lease run --count 1`) MegaKernel workers on high-dividend regions ($\Delta_{\text{fusion}}^{\max} \ge 15\%$) in parallel with Day-0 serving & profiling so kernel iteration runs without waiting on multi-die serving bring-up.
 - **Hardware, topology & model scale (`M_fit` vs `M_target`)**:
-  - Inspect host fleet & topology (`mindie-agent probe "$host" --json`, `npu-smi info`, `lscpu`, `numactl --hardware`).
-  - Run zero-NPU preflights:
-    - `mindie-agent check checkpoint "$MODEL_DIR" --json` — verify shard integrity, quantization layout, and compute `M_fit` (minimum full-weight topology: e.g., `1 die` vs `1 node` vs multi-node) relative to target scale `M_target`.
-    - `mindie-agent check env --json` — verify CANN env, `/dev/shm/hccl*`, visible devices, and custom OPP mappings.
-- **First-class resource scheduling via `mindie-agent lease`** (never hand-roll `flock` or hardcoded port numbers!):
-  - Check active/queued occupancy cleanly (compact active-only by default): `mindie-agent lease status "$host" --json` (pass `--all` only when inspecting history).
-  - Acquire single-host dies + conflict-free service ports (buddy anti-fragmentation preserves intact TP2/TP4/TP8 blocks!): `mindie-agent lease acquire "$host" --count "$slots" --per-die-hbm-mb "$hbm" --service-port auto --wait 60 --json` (use `--service-port auto:8` when launching 8 independent replicas).
-  - Run one-shot jobs with auto-heartbeat & cleanup: `mindie-agent lease run "$host" --count "$slots" --service-port auto --wait 60 --timeout "$seconds" --json -- bash "$launch" "$run_id"` (injects `ASCEND_RT_VISIBLE_DEVICES`, `MINDIE_SERVICE_PORT`, and `MINDIE_SERVICE_PORTS`).
-  - Acquire 0-NPU host compile slots for C++/AscendC builds: `mindie-agent lease compile "$host" --slots 1 --wait 120 --json -- bash "$build"`.
-  - Acquire atomic multi-node or PD-disaggregated leases when `M_fit` or `M_target` spans nodes: `mindie-agent lease gang --hosts "$hosts" --count "$slots" --topology multi_node_roce --json` (or `--topology disaggregated_pd_pair --prefill-count "$p" --decode-count "$d"`).
-- **Hash-isolated compile caches (prevents concurrent cache corruption!)**:
-  - Never point multiple experiments with different code overlays or launch configs at a shared mutable `/root/.cache/vllm` or `/root/.triton` directory — concurrent compiles can corrupt FX/Inductor caches.
-  - Key cache directories by `(patch_hash, config_hash)` (e.g. `work/cache/<sig>/{vllm,triton,torchinductor}` via `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`), sharing a cache directory ONLY across identical code + config replicas.
-- **Serving stack & open-source repos**: identify exact container image, editable source trees, installed packages, CANN version, and compilers (`bisheng`, `msopgen`, `cmake`, `ninja`). Follow `mindie-agent guide show stack` to maintain one read-only `work/repos/` cache.
+  - Inspect host fleet (`mindie-agent probe "$host" --json`, `npu-smi info`, `lscpu`) and run zero-NPU checkpoint preflight:
+    - `mindie-agent check checkpoint "$MODEL_DIR" --json` (or `mindie-agent check checkpoint "$host:$MODEL_DIR" --json` from coordinator) — zero-flag shard integrity, quantization layout, `M_fit` vs `M_target`, and automatic Ascend chip compatibility (`npu-smi info` / `machines.json`: A2/A3 INT8 vs A5+ FP8/MXFP). If `checkpoint_arch_incompatible` fires, **stop immediately and report the wrong-architecture checkpoint to the user** instead of building workarounds.
+- **Automatic task-scoped scheduling via `mindie-agent lease` (auto-allocate ports/NPUs, auto-heartbeat, auto-release!)**:
+  - **Primary execution path (`lease run` / `lease run --background`)**: a remote subreaper automatically allocates idle NPUs + conflict-free ports, renews heartbeats every 30s for the entire job duration (supports multi-hour runs via `--timeout`, while crash-recovery heartbeat TTL stays `<= 600s`), and auto-releases on exit/stop/crash. Target an isolated `--no-bind` container directly with `"$host/$cname"` or `--container "$cname"` (or bare host via `"${host}-host"` / `--host-only`):
+    `mindie-agent lease run "$host" --count "$slots" --service-port auto --wait 60 --timeout "$seconds" --json -- bash "$launch" "$run_id"` (add `--background` for long servers/multi-hour evals; injects `ASCEND_RT_VISIBLE_DEVICES`, `MINDIE_SERVICE_PORT`, `MINDIE_SERVICE_PORTS`).
+  - **0-NPU compile slots**: `mindie-agent lease compile "$host" --slots 1 --wait 120 --json -- bash "$build"` (also accepts `"$host/$cname"`, `--container`, `--host-only`, and optional `--background`; waits until build exit by default so running inside your host's native background shell triggers automatic host wakeup).
+  - **Default automatic host wakeup for long remote runs**: `mindie-agent remote bash`, `lease run`, and `lease compile` all stay attached until remote exit by default (backed by zero-polling remote `subreaper_daemon`, surviving SSH drops). Run them inside your host's **native background shell** (`Bash(run_in_background=True)` / `run_command`) for automatic wakeup without polling (on Codex/DSH, block in-turn or via `action="wait"`). Reserve MCP `remote_Bash(run_in_background=True)` / `--background` for persistent daemons (servers); if a finite job backgrounds (`automatic_notification: false`), run its returned `wait_command` (`mindie-agent remote job wait ...`) — MCP background jobs never auto-wake an ended turn.
+  - **Multi-node / PD gang**: `mindie-agent lease gang --hosts "$hosts" --count "$slots" --topology multi_node_roce --json` (or `--topology disaggregated_pd_pair --prefill-count "$p" --decode-count "$d"`).
+  - **Read-only status**: `mindie-agent lease status "$host" --json`. Avoid manual `mindie-agent lease acquire "$host" --count "$slots" --per-die-hbm-mb "$hbm" --service-port auto --wait 60 --json` (heartbeat TTL hard-capped at `<= 600s`; Coordinator MUST NEVER hold leases). Keep the default shared host state dir (`/var/tmp/mindie-coord/v2`) — never override `--host-state-dir` on shared machines unless explicitly running isolated tests.
+- **Hash-isolated compile caches**:
+  - Never share mutable `/root/.cache/vllm` or `/root/.triton` across different overlays/configs. Key caches by `(patch_hash, config_hash)` via `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR` (`work/cache/<sig>/`).
+- **Official engine recipes & open-source repos**: inspect installed `vllm-ascend` official recipes (`recipes/models/`, `recipes/overlays/`, `docs/source/tutorials/models/`) and model source immediately, and follow `mindie-agent guide show stack` for shared read-only `work/repos/`.
 
-## 2. Honest Workload, Sharded Accuracy & Blind Holdout Harness (`workload-harness`)
-Build a fast, reproducible harness faithful to the user's workload and SLOs:
-- **Exact token geometry**: construct prompts using the **target model's real tokenizer** so input length, output length, and shared-prefix length match the user's specification exactly.
-- **Strict dataset separation**:
-  - Performance pool: large pool of unique requests matching target length/prefix distribution.
-  - Dev validation split (`acc_dev` or domain-appropriate quality metric): fast screening split during iteration.
-  - Isolated blind holdout split (`acc_holdout`): reserved exclusively for final combined sign-off (never tune on holdout).
-- **Disjoint request slices & safe warmup/prime**:
-  - Give each request a unique suffix/salt beyond the intended shared prefix, and assign strictly disjoint request slices across waves so leftover cache entries never inflate prefix hit rate.
-  - Generate at least `>= 8` tokens during warmup/prime probes (or validate completion via response `usage`) so single-token multi-byte UTF-8 empty text deltas never trigger false SSE failures.
-- **Multi-replica sharded accuracy**: when `available_dies >= 2 * M_fit` (e.g., 8 dies for a 1-die model), shard accuracy/holdout datasets across all available replicas in parallel instead of idling 7 dies on a 1-die serial run.
-- **Live `/metrics` + streaming telemetry**: record `TTFT` and `TPOT` (`mean`/`p50`/`p90`/`p95`/`p99`), output & total `tok/s`, errors, and live server `/metrics` deltas (prefix hit ratio, preemptions `== 0`, KV cache utilization, speculative acceptance if enabled).
+## 2. Lean, Honest Perf & Accuracy Harness (`workload-harness`)
+Keep the harness fast, concise (~100–250 lines, verified directly against the live Day-0 server instead of writing multi-module mock/unit-test suites upfront), faithful, and free of bloated audit rituals:
+- **Exact token geometry**: construct perf prompts using the **target model's real tokenizer** so input length, output length, and shared-prefix ratio match the user's spec exactly.
+- **Disjoint request slices & clean warmup**:
+  - Give each request a unique suffix/salt beyond the intended shared prefix and use strictly disjoint request slices across waves so leftover cache entries never inflate prefix hit rate.
+  - Generate `>= 8` tokens during warmup/prime probes so single-token UTF-8 deltas never trigger false SSE errors.
+  - Support **two perf modes**: (1) **Gate-2 fast SLO-boundary probe** (at the baseline's SLO-boundary concurrency `C = C_base`, short wave, ~1–2 min) to reject non-winners immediately; (2) **Gate-3 multi-wave steady-state sweep (`N >= 2 * C`)** ONLY for Gate-2 winners and final sign-off.
+- **Fast practical accuracy & degeneration check (NO 30-min `N=400 × 128k` mid-search rituals!)**:
+  - **Fast iteration check**: short-context benchmark slice (e.g., 64–128 questions, ~30–60s) to catch numerical/logic errors + small target-length long-context sanity slice (16–32 questions, ~1–2 min) to verify long-KV / prefix-cache / sparse-attention integrity, plus automatic checks for repetition loops, garbled text, or empty outputs.
+  - **Final sign-off (`acc_holdout`)**: reserve one untouched test split strictly for final combined sign-off (shard across replicas whenever `available_dies >= 2 * M_fit`).
+- **Live `/metrics` + user SLOs only**: record `TTFT`, `TPOT` (`mean`/`p50`/`p90`/`p95`/`p99`), output `tok/s`, errors (`== 0`), and `/metrics` deltas (prefix hit ratio, preemptions `== 0`, KV utilization, speculative acceptance). Enforce **only** the user's stated SLO constraints.
 
-## 3. Clean Baseline, Active Profiling & Bottleneck Ledger (`baseline-profile`)
-- **Clean Stock baseline (profiling OFF)**:
-  - Reuse a known working recipe for the model/SKU while preserving exact target weights and precision.
-  - Sweep concurrency/topology under the user's exact SLOs (binary-search `C_max` when PASS/FAIL gap > 10%) with `0` errors and `0` preemptions, plus dev accuracy baseline. Publish exact launch argv, env, metrics, and accuracy into `work/BASELINE.md`.
+## 3. Day-0 Strong Starting Config & Active Profiling (`baseline-profile`)
+- **Skip blind parameter-tuning garbage time**:
+  - Do NOT launch a crippled bare default (`max_num_seqs=8`, no MTP, no fused ops) and spend hours climbing flags one by one.
+  - Synthesize the **Day-0 Strong Starting Config** on CPU first from: (1) `mindie-agent check checkpoint "$MODEL_DIR" --json` + installed engine official recipes & model code (`MTP`, `fused_mc2`/`prefill_mc2`, offload, graph capture, `MBT`, `max_num_seqs`) + `mindie-agent sim ceiling` / `mindie-agent sim sweep --override-grid`; or (2) for **brand-new / 0-day models** without an official recipe or catalog entry, directly from `check checkpoint` + `config.json` + the model's forward source + nearest-architecture recipe (`mindie-agent sim predict --model "$MODEL_DIR" --admission-tier structural_probe`), treating unverified switches as falsifiable hypotheses (`mindie-agent guide show model`).
+  - Boot and measure THAT strong starting config directly (run at most a 1-point quick raw-stock smoke only if stock-vs-final comparison is requested) and record exact launch argv, env, metrics, and fast accuracy in `work/BASELINE.md`.
 - **Separate profiled capture**:
-  - Run a short dedicated profiled capture covering **both** prefill/mixed chunks (when uncached prefill is material) **and** steady-state decode (`mindie-agent guide show profile`).
-  - Reconcile against the Layer-1 ceiling (`mindie-agent guide show model`) and publish `work/BOTTLENECKS.md` ranked by `% gap to silicon ceiling`, listing exact shapes, dtypes, call counts, callers, and open-source repo attribution (`mindie-agent guide show stack`).
+  - Capture a short dedicated profile of the strong starting config covering **both** uncached prefill/mixed chunks **and** steady-state decode (`mindie-agent guide show profile`).
+  - Publish `work/BOTTLENECKS.md` ranked separately for **decode** and **prefill** with exact shapes, dtypes, call counts, callers, and open-source repo attribution (`mindie-agent guide show stack`).

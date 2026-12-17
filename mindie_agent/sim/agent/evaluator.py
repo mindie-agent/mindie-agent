@@ -26,9 +26,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Final, Literal, TypeVar
+from types import MappingProxyType
+from typing import Final, TypeVar, get_args
 
 from mindie_agent.sim.frontend import (
     FrontendCompiledStep,
@@ -60,6 +61,7 @@ from mindie_agent.sim.spec.overrides import UNSET, Maybe
 from mindie_agent.sim.spec.types import (
     CollectiveStartupMode,
     FeatureTrackKind,
+    GraphCaptureMode,
     HcclExpansionMode,
     MatrixComputePolicy,
     MoeCommModeKind,
@@ -70,77 +72,28 @@ from mindie_agent.sim.spec.types import (
 )
 
 from .analysis import match_scope_occurrences, screen_scope_bounds
-from .intervene import InterventionSpec, InterventionValue
+from .intervene import (
+    ConfigValue,
+    InterventionSpec,
+    PlanIntervention,
+    decode_config_changes,
+    decode_plan_intervention,
+)
 
 _NS_PER_US_INT: Final[int] = 1_000
 _LitT = TypeVar("_LitT", bound=str)
 
-_GRAPH_CAPTURE_MAP = GRAPH_MODE_ALIASES
-_MOE_COMM_MAP: Final[Mapping[str, MoeCommModeKind]] = {
-    "auto": "auto",
-    "allgather": "allgather",
-    "alltoall": "alltoall",
-    "alltoallv": "alltoallv",
-    "mc2": "mc2",
-    "dynamic": "dynamic",
-    "ep_alltoall": "ep_alltoall",
-}
-_FEATURE_TRACK_MAP: Final[Mapping[str, FeatureTrackKind]] = {
-    "shipping": "shipping",
-    "proposed": "proposed",
-    "target": "target",
-    "eager": "eager",
-}
-_HCCL_MODE_MAP: Final[Mapping[str, HcclExpansionMode]] = {
-    "AIV": "AIV",
-    "AI_CPU": "AI_CPU",
-    "CCU_SCHED": "CCU_SCHED",
-    "CCU_MS": "CCU_MS",
-    "SDMA": "SDMA",
-    "HOST": "HOST",
-    "HOST_TS": "HOST_TS",
-}
-_SPEC_METHOD_MAP: Final[Mapping[str, SpeculationMethod]] = {
-    "none": "none",
-    "mtp": "mtp",
-    "eagle": "eagle",
-    "eagle3": "eagle3",
-    "dflash": "dflash",
-    "dflash2": "dflash2",
-    "dspark": "dspark",
-    "ngram": "ngram",
-    "draft_model": "draft_model",
-}
-_WORKLOAD_ROLE_MAP: Final[Mapping[str, WorkloadRole]] = {
-    "colocated": "colocated",
-    "pd_prefill": "pd_prefill",
-    "pd_decode": "pd_decode",
-    "pd_disaggregated": "pd_disaggregated",
-    "diffusion": "diffusion",
-}
-_COLLECTIVE_STARTUP_MAP: Final[Mapping[str, CollectiveStartupMode]] = {
-    "calibrated": "calibrated",
-    "zero": "zero",
-    "nominal": "nominal",
-}
-_MATRIX_POLICY_MAP: Final[Mapping[str, MatrixComputePolicy]] = {
-    "native": "native",
-    "fallback_bf16": "fallback_bf16",
-    "strict": "strict",
-}
-_TQ_LEVEL_MAP: Final[Mapping[int, TaskQueueLevelSpec]] = {0: 0, 1: 1, 2: 2}
-PhysicalCaptureMode = Literal["eager", "aclgraph_full", "aclgraph_piecewise"]
-_PHYS_CAPTURE_MAP: Final[Mapping[str, PhysicalCaptureMode]] = {
-    "eager": "eager",
-    "none": "eager",
-    "aclgraph_piecewise": "aclgraph_piecewise",
-    "piecewise": "aclgraph_piecewise",
-    "aclgraph_full": "aclgraph_full",
-    "full": "aclgraph_full",
-}
+_MOE_MODES: tuple[MoeCommModeKind, ...] = get_args(MoeCommModeKind)
+_FEATURE_TRACKS: tuple[FeatureTrackKind, ...] = get_args(FeatureTrackKind)
+_HCCL_MODES: tuple[HcclExpansionMode, ...] = get_args(HcclExpansionMode)
+_SPEC_METHODS: tuple[SpeculationMethod, ...] = get_args(SpeculationMethod)
+_WORKLOAD_ROLES: tuple[WorkloadRole, ...] = ("colocated", "pd_prefill", "pd_decode", "pd_disaggregated", "diffusion")
+_COLLECTIVE_STARTUPS: tuple[CollectiveStartupMode, ...] = get_args(CollectiveStartupMode)
+_MATRIX_POLICIES: tuple[MatrixComputePolicy, ...] = get_args(MatrixComputePolicy)
+_QUEUE_LEVELS: tuple[TaskQueueLevelSpec, ...] = get_args(TaskQueueLevelSpec)
 
 
-def _maybe_int(val: InterventionValue, key: str) -> Maybe[int]:
+def _maybe_int(val: ConfigValue, key: str) -> Maybe[int]:
     if val is UNSET:
         return UNSET
     if type(val) is int:
@@ -148,7 +101,7 @@ def _maybe_int(val: InterventionValue, key: str) -> Maybe[int]:
     raise ModelingError(f"config_intervention_expected_int:{key}:{val!r}")
 
 
-def _maybe_bool(val: InterventionValue, key: str) -> Maybe[bool]:
+def _maybe_bool(val: ConfigValue, key: str) -> Maybe[bool]:
     if val is UNSET:
         return UNSET
     if type(val) is bool:
@@ -156,7 +109,7 @@ def _maybe_bool(val: InterventionValue, key: str) -> Maybe[bool]:
     raise ModelingError(f"config_intervention_expected_bool:{key}:{val!r}")
 
 
-def _maybe_str(val: InterventionValue, key: str) -> Maybe[str]:
+def _maybe_str(val: ConfigValue, key: str) -> Maybe[str]:
     if val is UNSET:
         return UNSET
     if isinstance(val, str):
@@ -164,48 +117,61 @@ def _maybe_str(val: InterventionValue, key: str) -> Maybe[str]:
     raise ModelingError(f"config_intervention_expected_str:{key}:{val!r}")
 
 
-def _maybe_float(val: InterventionValue, key: str) -> Maybe[float]:
+def _maybe_float(val: ConfigValue, key: str) -> Maybe[float]:
     if val is UNSET:
         return UNSET
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
+        try:
+            return float(val)
+        except OverflowError as exc:
+            raise ModelingError(f"config_intervention_expected_float:{key}") from exc
     raise ModelingError(f"config_intervention_expected_float:{key}:{val!r}")
 
 
-def _maybe_lit(val: InterventionValue, table: Mapping[str, _LitT], key: str) -> Maybe[_LitT]:
+def _maybe_lit(val: ConfigValue, choices: tuple[_LitT, ...], key: str) -> Maybe[_LitT]:
     if val is UNSET:
         return UNSET
-    if isinstance(val, str) and val in table:
-        return table[val]
+    for item in choices:
+        if val == item:
+            return item
     raise ModelingError(f"config_intervention_invalid_literal:{key}:{val!r}")
 
 
-def _maybe_tq(val: InterventionValue, key: str) -> Maybe[TaskQueueLevelSpec]:
+def _maybe_graph(val: ConfigValue, key: str) -> Maybe[GraphCaptureMode]:
     if val is UNSET:
         return UNSET
-    if type(val) is int and val in _TQ_LEVEL_MAP:
-        return _TQ_LEVEL_MAP[val]
+    if isinstance(val, str) and val in GRAPH_MODE_ALIASES:
+        return GRAPH_MODE_ALIASES[val]
+    raise ModelingError(f"config_intervention_invalid_literal:{key}:{val!r}")
+
+
+def _maybe_tq(val: ConfigValue, key: str) -> Maybe[TaskQueueLevelSpec]:
+    if val is UNSET:
+        return UNSET
+    for level in _QUEUE_LEVELS:
+        if type(val) is int and val == level:
+            return level
     raise ModelingError(f"config_intervention_invalid_task_queue_level:{key}:{val!r}")
 
 
-def _req_str(val: InterventionValue, key: str) -> str:
+def _req_str(val: ConfigValue, key: str) -> str:
     if isinstance(val, str):
         return val
     raise ModelingError(f"config_intervention_expected_str:{key}:{val!r}")
 
 
-def _req_int(val: InterventionValue, key: str) -> int:
+def _req_int(val: ConfigValue, key: str) -> int:
     if type(val) is int:
         return val
     raise ModelingError(f"config_intervention_expected_int:{key}:{val!r}")
 
 
-_SpecUpdater = Callable[[SimulationSpec, InterventionValue, str], SimulationSpec]
-_SPEC_FIELD_UPDATERS: Final[Mapping[str, _SpecUpdater]] = {
+_SpecUpdater = Callable[[SimulationSpec, ConfigValue, str], SimulationSpec]
+_SPEC_FIELD_UPDATERS: Final[MappingProxyType[str, _SpecUpdater]] = MappingProxyType({
     "opt.quant": lambda s, v, k: s.with_opt(quant=_maybe_str(v, k)),
     "opt.kv_cache_dtype": lambda s, v, k: s.with_opt(kv_cache_dtype=_maybe_str(v, k)),
     "opt.indexer_kv_dtype": lambda s, v, k: s.with_opt(indexer_kv_dtype=_maybe_str(v, k)),
-    "opt.graph_capture": lambda s, v, k: s.with_opt(graph_capture=_maybe_lit(v, _GRAPH_CAPTURE_MAP, k)),
+    "opt.graph_capture": lambda s, v, k: s.with_opt(graph_capture=_maybe_graph(v, k)),
     "opt.torch_compile": lambda s, v, k: s.with_opt(torch_compile=_maybe_bool(v, k)),
     "opt.npugraph_ex": lambda s, v, k: s.with_opt(npugraph_ex=_maybe_bool(v, k)),
     "opt.flashcomm1": lambda s, v, k: s.with_opt(flashcomm1=_maybe_bool(v, k)),
@@ -215,10 +181,10 @@ _SPEC_FIELD_UPDATERS: Final[Mapping[str, _SpecUpdater]] = {
     "opt.mlapo": lambda s, v, k: s.with_opt(mlapo=_maybe_bool(v, k)),
     "opt.multistream_shared_expert": lambda s, v, k: s.with_opt(multistream_shared_expert=_maybe_bool(v, k)),
     "opt.sfa_dcp_sharded_indexer": lambda s, v, k: s.with_opt(sfa_dcp_sharded_indexer=_maybe_bool(v, k)),
-    "opt.moe_comm_mode": lambda s, v, k: s.with_opt(moe_comm_mode=_maybe_lit(v, _MOE_COMM_MAP, k)),
+    "opt.moe_comm_mode": lambda s, v, k: s.with_opt(moe_comm_mode=_maybe_lit(v, _MOE_MODES, k)),
     "opt.engram_cpu_offload": lambda s, v, k: s.with_opt(engram_cpu_offload=_maybe_bool(v, k)),
     "opt.sparse_kv_offload": lambda s, v, k: s.with_opt(sparse_kv_offload=_maybe_bool(v, k)),
-    "opt.feature_track": lambda s, v, k: s.with_opt(feature_track=_maybe_lit(v, _FEATURE_TRACK_MAP, k)),
+    "opt.feature_track": lambda s, v, k: s.with_opt(feature_track=_maybe_lit(v, _FEATURE_TRACKS, k)),
     "parallel.tp": lambda s, v, k: s.with_parallel(tp=_maybe_int(v, k)),
     "parallel.dp": lambda s, v, k: s.with_parallel(dp=_maybe_int(v, k)),
     "parallel.ep": lambda s, v, k: s.with_parallel(ep=_maybe_int(v, k)),
@@ -231,11 +197,11 @@ _SPEC_FIELD_UPDATERS: Final[Mapping[str, _SpecUpdater]] = {
     "env.stack": lambda s, v, k: s.with_env(stack=_maybe_str(v, k)),
     "env.stack_pin": lambda s, v, k: s.with_env(stack_pin=_maybe_str(v, k)),
     "env.cann_version": lambda s, v, k: s.with_env(cann_version=_maybe_str(v, k)),
-    "env.hccl_op_expansion_mode": lambda s, v, k: s.with_env(hccl_op_expansion_mode=_maybe_lit(v, _HCCL_MODE_MAP, k)),
+    "env.hccl_op_expansion_mode": lambda s, v, k: s.with_env(hccl_op_expansion_mode=_maybe_lit(v, _HCCL_MODES, k)),
     "env.hccl_buffsize_mib": lambda s, v, k: s.with_env(hccl_buffsize_mib=_maybe_int(v, k)),
     "env.hccl_buffsize_ep_mib": lambda s, v, k: s.with_env(hccl_buffsize_ep_mib=_maybe_int(v, k)),
     "env.task_queue_level": lambda s, v, k: s.with_env(task_queue_level=_maybe_tq(v, k)),
-    "speculation.method": lambda s, v, k: s.with_speculation(method=_maybe_lit(v, _SPEC_METHOD_MAP, k)),
+    "speculation.method": lambda s, v, k: s.with_speculation(method=_maybe_lit(v, _SPEC_METHODS, k)),
     "speculation.proposal_tokens": lambda s, v, k: s.with_speculation(proposal_tokens=_maybe_int(v, k)),
     "speculation.acceptance_length": lambda s, v, k: s.with_speculation(acceptance_length=_maybe_float(v, k)),
     "speculation.recover_ssm": lambda s, v, k: s.with_speculation(recover_ssm=_maybe_bool(v, k)),
@@ -243,7 +209,7 @@ _SPEC_FIELD_UPDATERS: Final[Mapping[str, _SpecUpdater]] = {
     "workload.max_model_len": lambda s, v, k: s.with_workload(max_model_len=_maybe_int(v, k)),
     "workload.max_num_seqs": lambda s, v, k: s.with_workload(max_num_seqs=_maybe_int(v, k)),
     "workload.max_num_batched_tokens": lambda s, v, k: s.with_workload(max_num_batched_tokens=_maybe_int(v, k)),
-    "workload.role": lambda s, v, k: s.with_workload(role=_maybe_lit(v, _WORKLOAD_ROLE_MAP, k)),
+    "workload.role": lambda s, v, k: s.with_workload(role=_maybe_lit(v, _WORKLOAD_ROLES, k)),
     "hardware.sku": lambda s, v, k: s.with_hardware(sku=_req_str(v, k)),
     "hardware.num_devices": lambda s, v, k: s.with_hardware(num_devices=_req_int(v, k)),
     "hardware.ranks_per_node": lambda s, v, k: s.with_hardware(ranks_per_node=_maybe_int(v, k)),
@@ -251,26 +217,19 @@ _SPEC_FIELD_UPDATERS: Final[Mapping[str, _SpecUpdater]] = {
     "expert.n_routed_experts": lambda s, v, k: s.with_expert(n_routed_experts=_maybe_int(v, k)),
     "expert.num_experts_per_tok": lambda s, v, k: s.with_expert(num_experts_per_tok=_maybe_int(v, k)),
     "expert.collective_startup_mode": lambda s, v, k: s.with_expert(
-        collective_startup_mode=_maybe_lit(v, _COLLECTIVE_STARTUP_MAP, k),
+        collective_startup_mode=_maybe_lit(v, _COLLECTIVE_STARTUPS, k),
     ),
     "expert.matrix_compute_policy": lambda s, v, k: s.with_expert(
-        matrix_compute_policy=_maybe_lit(v, _MATRIX_POLICY_MAP, k),
+        matrix_compute_policy=_maybe_lit(v, _MATRIX_POLICIES, k),
     ),
-}
+})
 
 
-def apply_spec_change(spec: SimulationSpec, key: str, val: InterventionValue) -> SimulationSpec:
-    if isinstance(val, Mapping):
-        updated = spec
-        for sub_key, sub_val in val.items():
-            updated = apply_spec_change(updated, f"{key}.{sub_key}", sub_val)
-        return updated
-    updater = _SPEC_FIELD_UPDATERS.get(key)
-    if updater is None and "." not in key:
-        updater = _SPEC_FIELD_UPDATERS.get(f"opt.{key}") or _SPEC_FIELD_UPDATERS.get(f"parallel.{key}")
-    if updater is None:
-        raise ModelingError(f"unsupported_config_intervention_field:{key}")
-    return updater(spec, val, key)
+_CONFIG_NAMES: Final[MappingProxyType[str, str]] = MappingProxyType({
+    **{name: name for name in _SPEC_FIELD_UPDATERS},
+    **{name.split(".")[1]: name for name in _SPEC_FIELD_UPDATERS if name.startswith(("opt.", "parallel."))},
+    "parallel.cp": "parallel.dcp", "cp": "parallel.dcp",
+})
 
 
 def flatten_interventions(intervention: InterventionSpec) -> tuple[InterventionSpec, ...]:
@@ -368,49 +327,25 @@ def _sealed_item_key(item: tuple[OccurrenceKey, LeafExecutionProgram]) -> Occurr
     return item[0]
 
 
-def _extract_scale(changes: Mapping[str, InterventionValue], key: str, default: float) -> float:
-    raw = changes.get(key)
-    if raw is None:
-        return default
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0.0:
-        raise ModelingError(f"counterfactual_invalid_scale:{key}:{raw!r}")
-    return float(raw)
-
-
 def apply_plan_intervention(
     compiled: FrontendCompiledStep,
-    intervention: InterventionSpec,
+    intervention: PlanIntervention,
 ) -> tuple[FrontendCompiledStep, tuple[str, ...]]:
     """Apply a ``logical_graph`` or ``physical_plan`` intervention onto a sealed ``PhysicalKernelPlan``."""
     plan = compiled.physical_plan
     matched = set(match_scope_occurrences(plan, intervention.target_scope))
     if not matched:
         raise ModelingError(f"counterfactual_scope_matched_zero_ops:{intervention.arm_id}:{intervention.target_scope}")
-    changes = dict(intervention.changes)
-    work_scale = _extract_scale(changes, "work_scale", 1.0)
-    hbm_scale = _extract_scale(changes, "hbm_scale", work_scale)
-    compute_scale = _extract_scale(changes, "compute_scale", work_scale)
-    comm_scale = _extract_scale(changes, "comm_scale", work_scale)
-    floor_scale = _extract_scale(changes, "floor_scale", min(hbm_scale, compute_scale, comm_scale))
-    if (
-        (changes.get("fuse_hbm_traffic") is True or changes.get("fusion") is not None)
-        and "hbm_scale" not in changes
-        and "work_scale" not in changes
-    ):
-        hbm_scale = 0.5
-    stream_override = changes.get("stream_id")
-    if stream_override is not None and (type(stream_override) is not int or stream_override < 0):
-        raise ModelingError(f"counterfactual_invalid_stream_id:{stream_override!r}")
-    cap_raw = changes.get("capture_mode")
-    cap_override: PhysicalCaptureMode | None = None
-    if cap_raw is not None:
-        if not isinstance(cap_raw, str) or cap_raw not in _PHYS_CAPTURE_MAP:
-            raise ModelingError(f"counterfactual_invalid_capture_mode:{cap_raw!r}")
-        cap_override = _PHYS_CAPTURE_MAP[cap_raw]
+    hbm_scale = intervention.hbm_scale
+    compute_scale = intervention.compute_scale
+    comm_scale = intervention.comm_scale
+    floor_scale = intervention.floor_scale
 
-    bridge = compiled.build_result.bridge
-    spine = CanonicalOriginSpine(
-        bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False,
+    from mindie_agent.sim.resolve.deployment import deployment_primitives
+
+    built = compiled.build_result
+    spine = CanonicalOriginSpine.from_deployment(
+        built.deployment, deployment_primitives(built.step.scenario), resource_fusion=False,
     )
     sealed_map: dict[OccurrenceKey, LeafExecutionProgram] = dict(plan.sealed_leaf_programs)
     need_leaf_scale = any(abs(s - 1.0) > 1e-12 for s in (hbm_scale, compute_scale, comm_scale, floor_scale))
@@ -422,14 +357,15 @@ def apply_plan_intervention(
                 updated_ops.append(op)
                 continue
             new_op = op
-            if isinstance(stream_override, int):
-                new_op = replace(new_op, stream_id=stream_override)
-            if cap_override is not None:
-                new_op = replace(new_op, capture_mode=cap_override)
+            if intervention.stream_id.present:
+                new_op = replace(new_op, stream_id=intervention.stream_id.value)
+            if intervention.capture_mode.present:
+                new_op = replace(new_op, capture_mode=intervention.capture_mode.value)
             if need_leaf_scale:
-                base_prog = sealed_map.get(op.occurrence_key)
-                if base_prog is None:
-                    base_prog = spine.lower_kernel(new_op, plan.hardware_env).source
+                base_prog = (
+                    sealed_map[op.occurrence_key] if op.occurrence_key in sealed_map
+                    else spine.lower_kernel(new_op, plan.hardware_env).source
+                )
                 sealed_map[op.occurrence_key] = _scale_leaf_program(
                     base_prog,
                     hbm_scale=hbm_scale,
@@ -481,7 +417,7 @@ def compile_base_and_record(
     kv_pool_num_blocks: int | None,
 ) -> tuple[FrontendCompiledStep, ModelingExecution]:
     compiled = admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False)
-    _, execution = record_plan_execution(compiled.physical_plan, compiled.build_result.bridge.request.scope)
+    _, execution = record_plan_execution(compiled.physical_plan, compiled.build_result.request.scope)
     return compiled, execution
 
 
@@ -508,8 +444,8 @@ def compile_three_layer_intervention(
 ]:
     """Compile config/logical_graph/physical_plan/combined arm and compute proven bounds."""
     atoms = flatten_interventions(intervention)
-    cfg_atoms = tuple(a for a in atoms if a.layer == "config")
-    plan_atoms = tuple(a for a in atoms if a.layer in {"logical_graph", "physical_plan"})
+    cfg_atoms = tuple(decode_config_changes(a.changes, _CONFIG_NAMES) for a in atoms if a.layer == "config")
+    plan_atoms = tuple(decode_plan_intervention(a) for a in atoms if a.layer in {"logical_graph", "physical_plan"})
 
     hard_ns: int | None = None
     hard_ref = ""
@@ -535,8 +471,9 @@ def compile_three_layer_intervention(
     else:
         cand_spec = base_step.scenario.spec
         for cfg in cfg_atoms:
-            for key, val in cfg.changes:
-                cand_spec = apply_spec_change(cand_spec, key, val)
+            for change in cfg:
+                update = _SPEC_FIELD_UPDATERS[change.field]
+                cand_spec = update(cand_spec, change.value, change.field)
         cand_spec = replace(cand_spec, admission_tier=COUNTERFACTUAL_ADMISSION_TIER)
         cand_scenario = resolve_scenario(cand_spec, enforce_production_admission=False)
         mem = compute_resident_memory(cand_scenario)

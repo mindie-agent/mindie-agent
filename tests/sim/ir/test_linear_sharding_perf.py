@@ -154,7 +154,7 @@ def test_reshard_cache_evicts_least_recently_used_plan() -> None:
     assert cache.cache_info().currsize == maxsize
 
 
-# 48-layer DP16 decode compilation takes ~12.3s locally and can exceed 30s default budget under loaded xdist.
+@pytest.mark.usefixtures("compile_worker_gc")
 @pytest.mark.case_timeout(60)
 def test_qwen3_a3_dp16_48_layer_step_compiles_with_reshard_cache_hits() -> None:
     case = compose_case("qwen3-30b-a3b", "Ascend910_9362", options={

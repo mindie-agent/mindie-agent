@@ -8,10 +8,10 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Frozen Layer-3 workflow & campaign contracts shared across all MindIE-Agent workflows.
+"""Frozen Layer-3 workflow & campaign contracts for resumable hardware stack calibration.
 
 [Role] Defines immutable enums, frozen slotted dataclasses, errors, protocols, and workflow
-registry shared by profile-capture, calibrate-stack, model-ceiling, model-advisor, and CLI.
+registry shared by calibrate-stack and CLI.
 [Invariants]
 - Zero torch/torch_npu/device imports; imports strictly stdlib + mindie_agent.core.outcome.
 - Every exported dataclass is @dataclass(frozen=True, slots=True).
@@ -55,7 +55,6 @@ __all__ = (
     "DomainResult",
     "DomainVerdict",
     "FailureClass",
-    "ModelBlueprint",
     "ReconcileRequest",
     "ReconcileResult",
     "ReconcileRunningHook",
@@ -112,10 +111,7 @@ def _validate_safe_identifier(value: str, *, field_name: str) -> str:
 class WorkflowType(StrEnum):
     """Canonical productized Ascend workflow identifiers."""
 
-    PROFILE_CAPTURE = "profile-capture"
     CALIBRATE_STACK = "calibrate-stack"
-    MODEL_CEILING = "model-ceiling"
-    MODEL_ADVISOR = "model-advisor"
 
 
 class UnitState(StrEnum):
@@ -823,14 +819,6 @@ class WorkflowRunOptions:
 
 
 @dataclass(frozen=True, slots=True)
-class ModelCeilingOptions(WorkflowRunOptions):
-    """Campaign execution options for the model-ceiling workflow."""
-
-    budget_s: float | None = None
-    allow_slow_local: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class CalibrationSimAlignment:
     """Typed Phase B simulator parity and family coverage block inside CalibrationBundleManifest."""
 
@@ -902,41 +890,6 @@ class CalibrationBundleManifest:
             "artifacts": [a.to_dict() for a in self.artifacts],
             "sim_alignment": self.sim_alignment.to_dict(),
             "bundle_sha256": self.bundle_sha256,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ModelBlueprint:
-    """Canonical zero-tensor-I/O model architecture & weight blueprint (mindie-model-blueprint/1)."""
-
-    schema_version: Literal["mindie-model-blueprint/1"] = "mindie-model-blueprint/1"
-    model_id: str = ""
-    blueprint_sha256: str = ""
-    source: Mapping[str, Any] = field(default_factory=_empty_mapping)
-    architecture: Mapping[str, Any] = field(default_factory=_empty_mapping)
-    quantization: Mapping[str, Any] = field(default_factory=_empty_mapping)
-    weight_accounting: Mapping[str, Any] = field(default_factory=_empty_mapping)
-    sim_config_projection: Mapping[str, Any] = field(default_factory=_empty_mapping)
-    warnings: tuple[str, ...] = ()
-    provenance: str = "safetensors-headers"
-
-    def __post_init__(self) -> None:
-        if self.schema_version != "mindie-model-blueprint/1":
-            raise ValueError(f"Unsupported ModelBlueprint schema_version: {self.schema_version!r}")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema": self.schema_version,
-            "schema_version": self.schema_version,
-            "model_id": self.model_id,
-            "blueprint_sha256": self.blueprint_sha256,
-            "provenance": self.provenance,
-            "source": _to_plain_json(self.source),
-            "architecture": _to_plain_json(self.architecture),
-            "quantization": _to_plain_json(self.quantization),
-            "weight_accounting": _to_plain_json(self.weight_accounting),
-            "sim_config_projection": _to_plain_json(self.sim_config_projection),
-            "warnings": list(self.warnings),
         }
 
 

@@ -25,8 +25,9 @@
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
 from collections.abc import Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol, TypedDict
 
 from mindie_agent.contracts.ir.spine import LinearShardingRole
@@ -75,7 +76,7 @@ from mindie_agent.sim.ir.feature_plan import SpeculativeExecutionPolicy
 from mindie_agent.sim.ir.leaf_linkage import StatePlaneKind
 from mindie_agent.sim.ir.memory_ledger import BufferProvenance, LeafCapacityError
 from mindie_agent.sim.ir.physical_plan import ReplayRequestView
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.memory import (
@@ -109,7 +110,7 @@ from ..runtime.contracts import (
 )
 from ..runtime.ledger import Ledger
 from ..runtime.state import RuntimeState
-from .cache import _CacheStageParts, _PageStageParts
+from .cache import _CacheStageParts, _CohortBytes, _PageStageParts
 from .contracts import (
     _GenerationInput,
     _half_open_ranges,
@@ -118,6 +119,7 @@ from .contracts import (
     _HoldSnapshot,
     _LedgerBoundary,
     _PhysicalRef,
+    _slot_value,
     _union_bytes,
 )
 from .reporting import _MemoryReportingMixin
@@ -130,7 +132,6 @@ from .residency import (
     _bounce_pool_peaks,
     _CohortHolds,
     _CohortOwners,
-    _GrantBacking,
     _GrantBackingKey,
     _GrantEvent,
     _GrantRecord,
@@ -143,11 +144,12 @@ from .residency import (
     _PlacedStageWeights,
     _RangesInput,
     _RankRows,
+    _Release,
+    _RequestRelease,
     _SharedRecord,
     _storage_pool_id,
     _storage_pool_specs,
     _StoragePoolLocation,
-    _wire_int,
 )
 
 _MIB = 1024 * 1024
@@ -168,7 +170,7 @@ _BackingRef = tuple[str, str, Hashable, str]
 _HbmBackingKey = tuple[int, int, int, str, str, str, Hashable]
 _HostBackingKey = tuple[int, int, int, str, str, Hashable]
 _TimedHbmGrant = tuple[int, int, _BackingRef, float, bool, str]
-_RequestViewInput = RequestView | ReplayRequestView | Mapping[str, JsonValue]
+_RequestViewInput = RequestView | ReplayRequestView
 
 
 def _usable_hbm_bytes(hbm_bytes: int, gpu_memory_utilization: float) -> int:
@@ -236,9 +238,76 @@ def compute_kv_pool_blocks(
     return min(blocks, coupled_rank_limit.value_or(blocks))
 
 
-class _ClassifiedBacking(TypedDict):
-    ranges: list[tuple[float, float]]
-    kinds: set[str]
+@dataclass(frozen=True, slots=True)
+class _CacheRequest:
+    tokens: int
+    query: int
+    prefix_tokens: int = 0
+    prefix_key: str = ""
+    generation: int = 0
+
+    @classmethod
+    def from_view(cls, view: _RequestViewInput, phase: str) -> _CacheRequest:
+        if (view.phase or phase).strip().lower() == "decode":
+            query = view.global_q_len if view.global_q_len > 0 else max(1, view.q_len) + max(0, view.draft_proposal_tokens)
+            width = query
+        else:
+            query = 1
+            width = view.global_q_len if view.global_q_len > 0 else max(1, view.q_len)
+        tokens = max(0, view.kv_len, view.context + width)
+        return cls(
+            tokens, query, max(0, min(view.prefix_tokens, tokens)),
+            view.prefix_cache_key, view.prefix_identity.generation,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _CacheRequests:
+    by_replica: Mapping[int, tuple[_CacheRequest, ...]]
+    asymmetric: bool
+    supplied: bool
+
+    @classmethod
+    def from_inputs(
+        cls, *, replicas: int, phase: str, default_query: int,
+        request_views: Sequence[_RequestViewInput] | None,
+        request_views_by_replica: Mapping[int, Sequence[_RequestViewInput]] | Sequence[Sequence[_RequestViewInput]] | None,
+        sequence_lengths: Sequence[int] | None, query_lengths: Sequence[int] | None,
+    ) -> _CacheRequests:
+        """Resolve request geometry once for both host and device pools."""
+        def active(views: Sequence[_RequestViewInput]) -> tuple[_CacheRequest, ...]:
+            if any(not isinstance(view, (RequestView, ReplayRequestView)) for view in views):
+                raise ValueError("memory_receipt_request_view_required")
+            return tuple(_CacheRequest.from_view(view, phase) for view in views if not view.padding)
+
+        if request_views_by_replica is not None:
+            indexed = (
+                dict(enumerate(request_views_by_replica))
+                if isinstance(request_views_by_replica, Sequence) else request_views_by_replica
+            )
+            return cls({
+                rep: specs for rep in range(replicas)
+                if rep in indexed and (specs := active(indexed[rep]))
+            }, asymmetric=True, supplied=True)
+        if request_views is not None:
+            requests = active(request_views)
+        elif sequence_lengths is not None:
+            queries = query_lengths if query_lengths is not None else (default_query,) * len(sequence_lengths)
+            if len(queries) != len(sequence_lengths):
+                raise ValueError("memory_receipt_query_lengths_mismatch")
+            requests = tuple(
+                _CacheRequest(int(seq), max(1, int(query)))
+                for seq, query in zip(sequence_lengths, queries, strict=True) if seq > 0
+            )
+        else:
+            return cls({}, asymmetric=False, supplied=False)
+        return cls(dict.fromkeys(range(replicas), requests) if requests else {}, asymmetric=False, supplied=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClassifiedBacking:
+    ranges: list[tuple[float, float]] = field(default_factory=list)
+    kinds: set[str] = field(default_factory=set)
 
 
 class _PhysicalUsage(TypedDict):
@@ -249,7 +318,7 @@ class _PhysicalUsage(TypedDict):
     budget_version: int
 
 
-class _ProjectedStage(TypedDict):
+class _ProjectedStageWire(TypedDict):
     kv_alloc: int
     kv_valid: int
     idx_alloc: int
@@ -263,13 +332,74 @@ class _ProjectedStage(TypedDict):
     components_per_req: dict[str, float]
 
 
-class _DieBackings(TypedDict):
-    unbacked_live: float
-    unbacked_ret: float
-    unbacked_events: set[str]
-    all_ranges: dict[_BackingRef, list[tuple[float, float]]]
-    ret_ranges: dict[_BackingRef, list[tuple[float, float]]]
-    events: dict[_BackingRef, set[str]]
+@dataclass(frozen=True, slots=True)
+class _ProjectedStage:
+    kv_alloc: int = 0
+    kv_valid: int = 0
+    idx_alloc: int = 0
+    idx_valid: int = 0
+    rec: int = 0
+    draft: int = 0
+    page_group_reserve: int = 0
+    proj_staging: int = 0
+    proj_ssd: int = 0
+    components_batch: Mapping[str, int] = field(default_factory=dict)
+    components_per_req: Mapping[str, float] = field(default_factory=dict)
+
+    def to_wire(self) -> _ProjectedStageWire:
+        return {
+            "kv_alloc": self.kv_alloc, "kv_valid": self.kv_valid,
+            "idx_alloc": self.idx_alloc, "idx_valid": self.idx_valid,
+            "rec": self.rec, "draft": self.draft, "page_group_reserve": self.page_group_reserve,
+            "proj_staging": self.proj_staging, "proj_ssd": self.proj_ssd,
+            "components_batch": dict(self.components_batch), "components_per_req": dict(self.components_per_req),
+        }
+
+    def combine(self, other: _ProjectedStage, *, exclude_static: int = 0) -> _ProjectedStage:
+        """Sum independent batches, withholding the fixed C8 scale until all buckets are combined."""
+        components = Counter(self.components_batch)
+        components.update(other.components_batch)
+        if exclude_static:
+            components.pop("c8_static_channel_scale", None)
+        return _ProjectedStage(
+            kv_alloc=self.kv_alloc + max(0, other.kv_alloc - exclude_static),
+            kv_valid=self.kv_valid + max(0, other.kv_valid - exclude_static),
+            idx_alloc=self.idx_alloc + other.idx_alloc, idx_valid=self.idx_valid + other.idx_valid,
+            rec=self.rec + other.rec, draft=self.draft + other.draft,
+            page_group_reserve=self.page_group_reserve + other.page_group_reserve,
+            proj_staging=self.proj_staging + other.proj_staging, proj_ssd=self.proj_ssd + other.proj_ssd,
+            components_batch=components,
+        )
+
+    def with_static_scale(self, amount: int) -> _ProjectedStage:
+        if amount <= 0:
+            return self
+        return replace(
+            self, kv_alloc=self.kv_alloc + amount, kv_valid=self.kv_valid + amount,
+            components_batch={**self.components_batch, "c8_static_channel_scale": amount},
+        )
+
+    def deduct_prefix(self, component: str, indexer: bool, saved: int, ssd_saved: int) -> _ProjectedStage:
+        components = dict(self.components_batch)
+        if component in components:
+            components[component] = max(0, components[component] - saved)
+        kv = 0 if indexer else saved
+        idx = saved if indexer else 0
+        return replace(
+            self, kv_alloc=max(0, self.kv_alloc - kv), kv_valid=max(0, self.kv_valid - kv),
+            idx_alloc=max(0, self.idx_alloc - idx), idx_valid=max(0, self.idx_valid - idx),
+            proj_ssd=max(0, self.proj_ssd - ssd_saved), components_batch=components,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _DieBackings:
+    unbacked_live: float = 0.0
+    unbacked_ret: float = 0.0
+    unbacked_events: set[str] = field(default_factory=set)
+    all_ranges: dict[_BackingRef, list[tuple[float, float]]] = field(default_factory=dict)
+    ret_ranges: dict[_BackingRef, list[tuple[float, float]]] = field(default_factory=dict)
+    events: dict[_BackingRef, set[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,7 +603,7 @@ def _exact_half_open_int_ranges(
     return ((0, amt),) if amt > 0 else ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RecoverSsmRingBreakdown:
     """Exact HBM cost of storing ``K`` speculative SSM snapshots vs ``RecoverSSM``."""
 
@@ -955,16 +1085,15 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         """Construct typed ``AllocationBinding`` records with exact integer half-open ranges."""
         if self.ledger_domain is None:
             return ()
-        stage = int(spec.get("stage", 0))
-        rank_raw = spec.get("rank")
-        rank = 0 if rank_raw is None else int(rank_raw)
+        stage = int(spec.stage)
+        rank = spec.rank.value_or(0)
         account_rank = self._account_rank(rank)
-        amount = float(spec.get("bytes", 0.0))
-        generation = self._ledger_generation(spec.get("generation"))
+        amount = float(spec.bytes)
+        generation = self._ledger_generation(_slot_value(spec.generation))
         occurrence = self._ledger_occurrence(replica, stage, rank)
-        pool = _storage_pool_id(spec["tier"])
+        pool = _storage_pool_id(spec.tier)
         tier = "host" if pool == HOST_DRAM else pool.value
-        backing_id = spec["physical_key"]
+        backing_id = spec.physical_key
         backing_rank = self._backing_physical_rank(replica, stage, account_rank, tier)
         backing = BackingKey(
             physical_domain=self.ledger_domain.domain_id,
@@ -986,7 +1115,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 replica, stage, account_rank, tier=tier,
                 domain=self.ledger_domain.domain_id,
             )
-        ranges = _exact_half_open_int_ranges(spec.get("_ranges"), spec.get("bytes", 0))
+        ranges = _exact_half_open_int_ranges(spec.ref_ranges, spec.bytes)
         key = AllocationKey(
             occurrence=occurrence,
             scope_kind="invocation",
@@ -1000,11 +1129,11 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             amount=amount,
             backing=Slot.of(backing) if backing is not None else EMPTY_SLOT,
             byte_ranges=ranges,
-            owner=str(spec.get("owner") or ""),
-            storage=str(spec.get("storage") or ""),
+            owner=spec.owner.text_or(),
+            storage=spec.storage.text_or(),
             access="readwrite",
         )]
-        host_raw = spec.get("host_bytes", 0)
+        host_raw = spec.host_bytes
         host = float(host_raw)
         if host > 0.0:
             host_int = _exact_int_bound(host_raw, "memory_host_bytes")
@@ -1034,8 +1163,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     generation=generation,
                 )),
                 byte_ranges=((0, host_int),),
-                owner=str(spec.get("owner") or ""),
-                storage=str(spec.get("storage") or ""),
+                owner=spec.owner.text_or(),
+                storage=spec.storage.text_or(),
                 access="readwrite",
             ))
         return tuple(result)
@@ -1167,12 +1296,12 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             raise ValueError("memory_grant_index_out_of_range")
         record = self._grant_records.get((replica, str(name)))
         if rank is None:
-            rank = (record["rank"] if record is not None else None) or 0
+            rank = record.rank.value_or(0) if record is not None else 0
         if stage == 0 and record is not None:
-            stage = record["stage"]
+            stage = record.stage
         if not 0 <= stage < p.pp:
             raise ValueError("memory_stage_out_of_range")
-        value = float((record["bytes"] if record is not None else 0.0) if amount is None else amount)
+        value = float((record.bytes if record is not None else 0.0) if amount is None else amount)
         domain_id = self.ledger_domain.domain_id
         tier_norm = str(tier or "hbm").lower()
         if tier_norm == "host":
@@ -1200,13 +1329,13 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         if ranges is not None:
             byte_ranges = _exact_half_open_int_ranges(ranges, value)
         else:
-            raw = record["ranges"] if record is not None else None
+            raw = _slot_value(record.ranges) if record is not None else None
             byte_ranges = _exact_half_open_int_ranges(_half_open_ranges(raw, value), value)
         return AllocationBinding(
             key=key, pool=pool, amount=value, backing=Slot.of(backing) if backing is not None else EMPTY_SLOT,
             byte_ranges=byte_ranges, reservation_parent=Slot.of(parent) if parent is not None else EMPTY_SLOT,
-            owner=str(owner or (record["owner"] if record is not None else "")),
-            storage=str(storage or (record["storage"] if record is not None else "")),
+            owner=owner or (record.owner.text_or() if record is not None else ""),
+            storage=storage or (record.storage.text_or() if record is not None else ""),
             access=access, acquire=acquire)
 
     def _parse_ledger_pool(self, pool: PoolKey) -> tuple[str, int, int, int] | None:
@@ -1241,7 +1370,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             rk
             for readers in self._grant_readers.values()
             for snap in readers.values()
-            for rk in snap.get("readers", ())
+            for rk in snap.readers
         }
         return mirrored_allocs, mirrored_readers
 
@@ -1430,22 +1559,22 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
 
     def _grant_ref(self, spec: _GrantRecord) -> _PhysicalRef:
         return self._make_ref(
-            spec["replica"], rank=spec.get("rank"), stage=spec["stage"],
-            storage=spec.get("storage"), tier=spec.get("tier", "hbm"),
-            physical_key=spec["physical_key"],
-            generation=spec.get("generation"), size=spec["bytes"],
-            ranges=spec.get("_ranges"),
-            host_bytes=spec.get("host_bytes", 0.0),
+            spec.replica, rank=_slot_value(spec.rank), stage=spec.stage,
+            storage=_slot_value(spec.storage), tier=spec.tier,
+            physical_key=spec.physical_key,
+            generation=_slot_value(spec.generation), size=spec.bytes,
+            ranges=spec.ref_ranges,
+            host_bytes=spec.host_bytes,
         )
 
     def _shared_ref(self, replica: int, physical: str, record: _SharedRecord) -> tuple[_PhysicalRef, ...]:
         refs = []
-        for stage, amount in enumerate(record["stages"]):
+        for stage, amount in enumerate(record.stages):
             if amount <= 0.0:
                 continue
             refs.append(self._make_ref(
-                replica, rank=record.get("rank"), stage=stage,
-                storage=record.get("storage"), tier=record.get("tier", "hbm"),
+                replica, rank=_slot_value(record.rank), stage=stage,
+                storage=_slot_value(record.storage), tier=record.tier,
                 physical_key=physical, generation=None,
                 size=float(amount),
             ))
@@ -1624,24 +1753,24 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             staging_usage=stg_all, host_request=host_request,
         )
         resolved_q = self._effective_cache_query_tokens(eff_q)
-        return {
-            "demand": demand, "physical": physical,
-            "physical_ranks": physical_ranks,
-            "demand_ranks": own_logical_res,
-            "demand_staging": demand_staging,
-            "demand_staging_ranks": own_logical_stg,
-            "physical_staging": physical_staging,
-            "physical_staging_ranks": physical_staging_ranks,
-            "cohort_owner_ranks": res_map,
-            "cohort_staging_ranks": stg_map,
-            "cohort_logical_owner_ranks": logical_res_map,
-            "cohort_logical_staging_ranks": logical_stg_map,
-            "host_demand": float(host_demand),
-            "host_physical": float(host_physical),
-            "query_tokens": int(resolved_q),
-            "candidate_hbm": hbm, "candidate_host": host,
-            "ok": self._usage_budget_ok(hbm, host),
-        }
+        return _Admission(
+            demand=demand, physical=physical,
+            physical_ranks=physical_ranks,
+            demand_ranks=own_logical_res,
+            demand_staging=demand_staging,
+            demand_staging_ranks=own_logical_stg,
+            physical_staging=physical_staging,
+            physical_staging_ranks=physical_staging_ranks,
+            cohort_owner_ranks=res_map,
+            cohort_staging_ranks=stg_map,
+            cohort_logical_owner_ranks=logical_res_map,
+            cohort_logical_staging_ranks=logical_stg_map,
+            host_demand=float(host_demand),
+            host_physical=float(host_physical),
+            query_tokens=int(resolved_q),
+            candidate_hbm=hbm, candidate_host=host,
+            ok=self._usage_budget_ok(hbm, host),
+        )
 
     def resize(
         self, replica: int, request: str, tokens: int,
@@ -1660,38 +1789,38 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             query_tokens=query_tokens, proposal_tokens=proposal_tokens,
             phase=phase,
         )
-        if not candidate["ok"]:
+        if not candidate.ok:
             return False
         changed = (
-            self.owners.get(key) != candidate["physical"]
-            or self.owner_ranks.get(key) != candidate["physical_ranks"]
-            or self._cohort_owner_ranks.get(key) != candidate["cohort_owner_ranks"]
-            or self.logical_owners.get(key) != candidate["demand"]
-            or self.host_dram_owners.get(key) != candidate["host_physical"]
-            or self.staging_owners.get(key) != candidate["physical_staging"]
-            or self.request_query_tokens.get(key) != candidate["query_tokens"]
+            self.owners.get(key) != candidate.physical
+            or self.owner_ranks.get(key) != candidate.physical_ranks
+            or self._cohort_owner_ranks.get(key) != candidate.cohort_owner_ranks
+            or self.logical_owners.get(key) != candidate.demand
+            or self.host_dram_owners.get(key) != candidate.host_physical
+            or self.staging_owners.get(key) != candidate.physical_staging
+            or self.request_query_tokens.get(key) != candidate.query_tokens
         )
         log_res, log_stg, _ = self._cohort_logical_maps()
-        log_res[key] = candidate["cohort_logical_owner_ranks"]
-        log_stg[key] = candidate["cohort_logical_staging_ranks"]
-        self._cohort_owner_ranks[key] = candidate["cohort_owner_ranks"]
-        self._cohort_staging_ranks[key] = candidate["cohort_staging_ranks"]
+        log_res[key] = candidate.cohort_logical_owner_ranks
+        log_stg[key] = candidate.cohort_logical_staging_ranks
+        self._cohort_owner_ranks[key] = candidate.cohort_owner_ranks
+        self._cohort_staging_ranks[key] = candidate.cohort_staging_ranks
         self._set_physical(
-            replica, key, candidate["physical"], candidate["host_physical"],
-            candidate["physical_staging"],
-            physical_ranks=candidate["physical_ranks"],
-            staging_ranks=candidate["physical_staging_ranks"],
+            replica, key, candidate.physical, candidate.host_physical,
+            candidate.physical_staging,
+            physical_ranks=candidate.physical_ranks,
+            staging_ranks=candidate.physical_staging_ranks,
         )
-        self.logical_owners[key] = candidate["demand"]
-        self.logical_owner_ranks[key] = candidate["demand_ranks"]
-        self.logical_host_owners[key] = candidate["host_demand"]
-        self.logical_staging_owners[key] = candidate["demand_staging"]
-        self.logical_staging_rank[key] = candidate["demand_staging_ranks"]
+        self.logical_owners[key] = candidate.demand
+        self.logical_owner_ranks[key] = candidate.demand_ranks
+        self.logical_host_owners[key] = candidate.host_demand
+        self.logical_staging_owners[key] = candidate.demand_staging
+        self.logical_staging_rank[key] = candidate.demand_staging_ranks
         eff_valid = int(tokens) if valid_tokens is None else max(0, min(int(tokens), int(valid_tokens)))
         self.request_tokens[key] = int(tokens)
         self.request_valid_tokens[key] = eff_valid
         self.request_phases[key] = str(phase or "decode")
-        self.request_query_tokens[key] = int(candidate["query_tokens"])
+        self.request_query_tokens[key] = int(candidate.query_tokens)
         self.request_versions[key] = self.request_versions.get(key, 0) + 1
         if changed:
             self.budget_version += 1
@@ -1748,13 +1877,10 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         after_hbm, after_host = self._state_usage()
         freed_all = self._freed_total_bytes(before_hbm, before_host, after_hbm, after_host)
         if len(self.release_events) > events_before:
-            self.release_events[-1]["released_bytes"] = freed_all
+            self.release_events[-1] = replace(self.release_events[-1], released_bytes=freed_all)
         elif freed_all > 0.0:
             self.budget_version += 1
-            self.release_events.append({
-                "kind": "request", "replica": replica, "request": request,
-                "stages": sizes, "released_bytes": freed_all,
-            })
+            self.release_events.append(_Release(replica, freed_all, _RequestRelease(request, sizes)))
 
     def release_async_consumer(
         self, replica: int, request: str, consumer: str, *,
@@ -1796,7 +1922,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         after_hbm, after_host = self._state_usage()
         freed_all = self._freed_total_bytes(before_hbm, before_host, after_hbm, after_host)
         if len(self.release_events) > events_before:
-            self.release_events[-1]["released_bytes"] = freed_all
+            self.release_events[-1] = replace(self.release_events[-1], released_bytes=freed_all)
         return True
 
     def _add_typed_domain_usage(
@@ -2027,27 +2153,17 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         readers = [
             [[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)
         ]
-        backings: dict[_HbmBackingKey, _ClassifiedBacking] = {}
+        backings: defaultdict[_HbmBackingKey, _ClassifiedBacking] = defaultdict(_ClassifiedBacking)
         for holder, refs in self._refs.items():
-            kind = holder[1]
-            if kind == "grant_reader":
-                category = "reader"
-            elif kind == "selected":
-                category = "selected"
-            elif kind == "shared":
-                category = "shared"
-            elif kind == "grant":
-                category = "grant"
-            else:
-                category = kind
+            category = "reader" if holder[1] == "grant_reader" else holder[1]
             for ref in refs:
                 if ref.tier not in {"hbm", ""} or not ref.ranges:
                     continue
                 key = (holder[0], ref.rank, ref.stage, ref.storage,
                        ref.tier, ref.physical_key, ref.generation)
-                entry = backings.setdefault(key, {"ranges": [], "kinds": set()})
-                entry["ranges"].extend(ref.ranges)
-                entry["kinds"].add(category)
+                entry = backings[key]
+                entry.ranges.extend(ref.ranges)
+                entry.kinds.add(category)
         if self.ledger_domain is not None:
             mirrored_allocs, mirrored_readers = self._mirrored_typed_keys()
             backing_storage: dict[BackingKey, str] = {}
@@ -2068,9 +2184,9 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     key = (rep, rk, st, storage_str, "hbm",
                            str(grant.backing.value.storage_id),
                            _hashable_generation(grant.backing.value.generation))
-                    entry = backings.setdefault(key, {"ranges": [], "kinds": set()})
-                    entry["ranges"].extend((float(lo), float(hi)) for lo, hi in grant.ranges)
-                    entry["kinds"].add("grant")
+                    entry = backings[key]
+                    entry.ranges.extend((float(lo), float(hi)) for lo, hi in grant.ranges)
+                    entry.kinds.add("grant")
             for backing_rec in self.ledger_domain.backings.values():
                 parsed = self._parse_ledger_pool(backing_rec.pool)
                 if parsed is None or parsed[0] != "hbm":
@@ -2083,13 +2199,13 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                         continue
                     key = (rep, rk, st, storage_str, "hbm",
                            str(backing_rec.key.storage_id), gen)
-                    entry = backings.setdefault(key, {"ranges": [], "kinds": set()})
-                    entry["ranges"].extend((float(lo), float(hi)) for lo, hi in r_ranges)
-                    entry["kinds"].add("reader")
+                    entry = backings[key]
+                    entry.ranges.extend((float(lo), float(hi)) for lo, hi in r_ranges)
+                    entry.kinds.add("reader")
         for (replica, rank, stage, _storage, _tier, _key, _generation), entry in \
                 backings.items():
-            value = _union_bytes(entry["ranges"])
-            kinds = entry["kinds"]
+            value = _union_bytes(entry.ranges)
+            kinds = entry.kinds
             if "selected" in kinds:
                 selected[replica][stage][rank] += value
             elif "shared" in kinds:
@@ -2154,25 +2270,15 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         self._sync_domain_occupancy()
 
     def _rebuild_grant_backings(self) -> None:
-        backings: dict[_GrantBackingKey, _GrantBacking] = {}
-        for (replica, name), _record in self._grant_records.items():
-            binding = self._grant_bindings[(replica, name)]
-            key = (replica, binding["storage"], binding["tier"],
-                   binding["physical_key"], binding["rank"])
-            row = backings.setdefault(key, {
-                "stages": [0.0] * self.case.runtime.parallel.pp,
-                "host": 0.0, "names": [],
-            })
-            for stage, value in enumerate(self.grants.get((replica, name),
-                                                          ())):
-                row["stages"][stage] = max(row["stages"][stage], float(value))
-            row["host"] = max(row["host"], float(
-                self.grant_hosts.get((replica, name), 0.0)))
-            row["names"].append(name)
-        self.grant_backings = backings
+        # Aliases share one host allocation per physical backing.
+        backings: dict[_GrantBackingKey, float] = {}
+        for grant in self._grant_records.values():
+            key = (grant.replica, _slot_value(grant.storage), grant.tier,
+                   grant.physical_key, _slot_value(grant.rank))
+            backings[key] = max(backings.get(key, 0.0), grant.host_bytes)
         self.granted_host = [0.0] * self.case.runtime.parallel.dp
-        for key, row in backings.items():
-            self.granted_host[key[0]] += float(row["host"])
+        for key, host_bytes in backings.items():
+            self.granted_host[key[0]] += host_bytes
 
     def occupied_bytes(self, replica: int, stage: int, *, rank: int | None = None) -> float:
         """Committed HBM bytes (excluding fixed weights/reserve/workspace)."""
@@ -2311,8 +2417,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             if label and 0 <= rep < p.dp and 0 <= st < p.pp and 0 <= rk < self.width:
                 events_by_die[rep][st][rk].add(label)
 
-        for (rep, name), binding in self._grant_bindings.items():
-            ev_desc = self._describe_release_event(binding.get("event"))
+        for (rep, name), binding in self._grant_records.items():
+            ev_desc = self._describe_release_event(_slot_value(binding.event))
             if not ev_desc:
                 continue
             holder: _HolderKey = (rep, "grant", name)
@@ -2322,7 +2428,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     _add_ev(rep, ref.stage, ref.rank, f"grant:{name}:{ev_desc}")
         for (rep, grant_name), readers in self._grant_readers.items():
             for consumer, snap in readers.items():
-                ev_desc = self._describe_release_event(snap.get("event"))
+                ev_desc = self._describe_release_event(_slot_value(snap.event))
                 if not ev_desc:
                     continue
                 holder = self._grant_reader_holder(rep, grant_name, consumer)
@@ -2331,7 +2437,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     if ref.tier in {"hbm", ""} and ref.ranges:
                         _add_ev(rep, ref.stage, ref.rank, f"grant_reader:{grant_name}:{consumer}:{ev_desc}")
         for (rep, st, name), effect in self.effect_bindings.items():
-            ev_desc = self._describe_release_event(effect.get("event"))
+            ev_desc = self._describe_release_event(_slot_value(effect))
             if not ev_desc:
                 continue
             holder = (rep, "selected", st, name)
@@ -2379,7 +2485,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         unbounded: list[tuple[str, _HoldSnapshot]] = []
         event_labels: list[str] = []
         for cons, snap in sorted(holds.items()):
-            binding_event = next((val for name, val in reversed(snap.binding) if name == "event"), "")
+            binding_event = _slot_value(snap.event)
             ev_desc = self._describe_release_event(binding_event)
             if ev_desc:
                 event_labels.append(f"async_consumer:{req}:{cons}:{ev_desc}")
@@ -2483,37 +2589,21 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         """Per-die live & retained non-request HBM backing maps and explicit release events."""
         p = self.case.runtime.parallel
         drop_holders, _holder_events = self._collect_reclaimable_holders_and_events()
-        per_die: list[list[list[_DieBackings]]] = [
-            [
-                [
-                    {
-                        "unbacked_live": 0.0,
-                        "unbacked_ret": 0.0,
-                        "unbacked_events": set(),
-                        "all_ranges": {},
-                        "ret_ranges": {},
-                        "events": {},
-                    }
-                    for _ in range(self.width)
-                ]
-                for _ in range(p.pp)
-            ]
-            for _ in range(p.dp)
-        ]
+        per_die = [[[_DieBackings() for _ in range(self.width)] for _ in range(p.pp)] for _ in range(p.dp)]
         holder_ev_label: dict[_HolderKey, str] = {}
-        for (rep, name), binding in self._grant_bindings.items():
-            ev_desc = self._describe_release_event(binding.get("event"))
+        for (rep, name), binding in self._grant_records.items():
+            ev_desc = self._describe_release_event(_slot_value(binding.event))
             if ev_desc:
                 holder_ev_label[(rep, "grant", name)] = f"grant:{name}:{ev_desc}"
         for (rep, grant_name), readers in self._grant_readers.items():
             for consumer, snap in readers.items():
-                ev_desc = self._describe_release_event(snap.get("event"))
+                ev_desc = self._describe_release_event(_slot_value(snap.event))
                 if ev_desc:
                     holder_ev_label[self._grant_reader_holder(rep, grant_name, consumer)] = (
                         f"grant_reader:{grant_name}:{consumer}:{ev_desc}"
                     )
         for (rep, st, name), effect in self.effect_bindings.items():
-            ev_desc = self._describe_release_event(effect.get("event"))
+            ev_desc = self._describe_release_event(_slot_value(effect))
             if ev_desc:
                 holder_ev_label[(rep, "selected", st, name)] = f"selected:{name}:{ev_desc}"
 
@@ -2531,11 +2621,11 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     self._norm_receipt_gen(ref.generation),
                     str(ref.tier or "hbm").lower() or "hbm",
                 )
-                slot["all_ranges"].setdefault(bkey, []).extend(ref.ranges)
+                slot.all_ranges.setdefault(bkey, []).extend(ref.ranges)
                 if not is_drop:
-                    slot["ret_ranges"].setdefault(bkey, []).extend(ref.ranges)
+                    slot.ret_ranges.setdefault(bkey, []).extend(ref.ranges)
                 elif ev_lbl:
-                    slot["events"].setdefault(bkey, set()).add(ev_lbl)
+                    slot.events.setdefault(bkey, set()).add(ev_lbl)
 
         if (domain := self.ledger_domain) is not None:
             self._fold_typed_domain_non_request_backings(domain, per_die)
@@ -2560,22 +2650,22 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             )
             if not grant.backing.present:
                 if grant.acquire:
-                    slot["unbacked_live"] += float(grant.amount)
-                    if not is_recl:
-                        slot["unbacked_ret"] += float(grant.amount)
-                    else:
-                        slot["unbacked_events"].add(ev_lbl)
+                    per_die[rep][st][rk] = replace(
+                        slot, unbacked_live=slot.unbacked_live + grant.amount,
+                        unbacked_ret=slot.unbacked_ret + (0.0 if is_recl else grant.amount),
+                        unbacked_events=slot.unbacked_events | {ev_lbl} if is_recl else slot.unbacked_events,
+                    )
                 continue
             storage_str = str(grant.storage or "")
             backing_storage.setdefault(grant.backing.value, storage_str)
             if grant.acquire and grant.ranges:
                 pairs = [(float(lo), float(hi)) for lo, hi in grant.ranges]
                 bkey = (storage_str, str(grant.backing.value.storage_id), self._norm_receipt_gen(grant.backing.value.generation), "hbm")
-                slot["all_ranges"].setdefault(bkey, []).extend(pairs)
+                slot.all_ranges.setdefault(bkey, []).extend(pairs)
                 if not is_recl:
-                    slot["ret_ranges"].setdefault(bkey, []).extend(pairs)
+                    slot.ret_ranges.setdefault(bkey, []).extend(pairs)
                 else:
-                    slot["events"].setdefault(bkey, set()).add(ev_lbl)
+                    slot.events.setdefault(bkey, set()).add(ev_lbl)
         for backing_rec in domain.backings.values():
             parsed = self._parse_ledger_pool(backing_rec.pool)
             if parsed is None or parsed[0] != "hbm":
@@ -2588,8 +2678,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 if reader_key in mirrored_readers or not r_ranges:
                     continue
                 pairs = [(float(lo), float(hi)) for lo, hi in r_ranges]
-                slot["all_ranges"].setdefault(bkey, []).extend(pairs)
-                slot["events"].setdefault(bkey, set()).add(f"typed_reader:{reader_key}")
+                slot.all_ranges.setdefault(bkey, []).extend(pairs)
+                slot.events.setdefault(bkey, set()).add(f"typed_reader:{reader_key}")
 
     def _request_reclaimable_usage_and_events(self) -> tuple[_DieByteCounts, _SortedDieEvents]:
         """Per-die request-only ``(reclaimable_bytes, sorted_events)`` from active/retired requests."""
@@ -2638,18 +2728,18 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             for st in range(p.pp):
                 for rk in range(self.width):
                     slot = non_req[rep][st][rk]
-                    nr_live = slot["unbacked_live"] + sum(_union_bytes(r) for r in slot["all_ranges"].values())
-                    nr_ret = slot["unbacked_ret"] + sum(_union_bytes(r) for r in slot["ret_ranges"].values())
+                    nr_live = slot.unbacked_live + sum(_union_bytes(r) for r in slot.all_ranges.values())
+                    nr_ret = slot.unbacked_ret + sum(_union_bytes(r) for r in slot.ret_ranges.values())
                     nr_recl = max(0, int(round(nr_live - nr_ret)))
                     total = int(req_recl[rep][st][rk]) + nr_recl
                     reclaimable[rep][st][rk] = total
                     if total <= 0:
                         continue
                     evs = set(req_events[rep][st][rk])
-                    if slot["unbacked_live"] > slot["unbacked_ret"] + 1e-9:
-                        evs.update(slot["unbacked_events"])
-                    for bkey, b_evs in slot["events"].items():
-                        if _union_bytes(slot["all_ranges"].get(bkey, ())) > _union_bytes(slot["ret_ranges"].get(bkey, ())) + 1e-9:
+                    if slot.unbacked_live > slot.unbacked_ret + 1e-9:
+                        evs.update(slot.unbacked_events)
+                    for bkey, b_evs in slot.events.items():
+                        if _union_bytes(LookupResult.find(slot.all_ranges, bkey).value_or([])) > _union_bytes(LookupResult.find(slot.ret_ranges, bkey).value_or([])) + 1e-9:
                             evs.update(b_evs)
                     sorted_events[rep][st][rk] = tuple(sorted(evs))
         return reclaimable, sorted_events
@@ -2738,6 +2828,23 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         rank: int | None = None,
         phase: str = "decode",
         include_dp_cohort_extra: bool = True,
+    ) -> tuple[list[_ProjectedStageWire], HybridPoolReceipt | None]:
+        """Expose the stage breakdown consumed by memory-accounting reports."""
+        stages, hybrid = self._project_cache_stages(
+            sequence_tokens, batch_per_dp, query_tokens, rank=rank, phase=phase,
+            include_dp_cohort_extra=include_dp_cohort_extra,
+        )
+        return [stage.to_wire() for stage in stages], hybrid
+
+    def _project_cache_stages(
+        self,
+        sequence_tokens: int,
+        batch_per_dp: int,
+        query_tokens: int | None,
+        *,
+        rank: int | None = None,
+        phase: str = "decode",
+        include_dp_cohort_extra: bool = True,
     ) -> tuple[list[_ProjectedStage], HybridPoolReceipt | None]:
         """Exact per-stage integer cache pools and component breakdowns for one physical rank."""
         from .cache import _COMPONENT_POOL_MAP
@@ -2792,8 +2899,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 )
             )
         else:
-            cohort_alloc_parts = [{"kv": 0.0, "index": 0.0, "draft": 0.0} for _ in range(p.pp)]
-            cohort_valid_parts = [{"kv": 0.0, "index": 0.0, "draft": 0.0} for _ in range(p.pp)]
+            cohort_alloc_parts = [_CohortBytes() for _ in range(p.pp)]
+            cohort_valid_parts = [_CohortBytes() for _ in range(p.pp)]
             rank_base_per_req = (
                 list(self.cache_bytes(alloc_seq, padded=True, query_tokens=q_tok, phase=phase))
                 if rank is None
@@ -2840,13 +2947,16 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         abi = self.cache_state_abi
         if abi is not None and abi.kvpp_layer_owner_rank and rank is not None:
             adjustments = self._kvpp_cache_adjustments(seq, alloc_seq, rank, q_tok, phase, eff_block, abi)
-            for entry, delta in zip(per_stage, adjustments, strict=True):
-                keys: tuple[Literal["kv_alloc", "idx_alloc", "kv_valid", "idx_valid"], ...] = (
-                    "kv_alloc", "idx_alloc", "kv_valid", "idx_valid",
+            for st, (entry, delta) in enumerate(zip(per_stage, adjustments, strict=True)):
+                alloc_kv, alloc_idx, valid_kv, valid_idx = delta
+                per_stage[st] = replace(
+                    entry,
+                    kv_alloc=entry.kv_alloc + round(alloc_kv * b_int * hbm_ratio),
+                    idx_alloc=entry.idx_alloc + round(alloc_idx * b_int * hbm_ratio),
+                    kv_valid=entry.kv_valid + round(valid_kv * b_int * hbm_ratio),
+                    idx_valid=entry.idx_valid + round(valid_idx * b_int * hbm_ratio),
+                    proj_ssd=entry.proj_ssd + round((alloc_kv + alloc_idx) * b_int * self.offload_ratios.kvc_ssd_ratio),
                 )
-                for key, amount in zip(keys, delta, strict=True):
-                    entry[key] += round(amount * b_int * hbm_ratio)
-                entry["proj_ssd"] += round((delta[0] + delta[1]) * b_int * self.offload["kvc_ssd_ratio"])
         return per_stage, hybrid_b
 
     def _assemble_stage_die_cache_pool(
@@ -2859,8 +2969,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         group_part: _PageStageParts | None,
         group_payload_b: float,
         group_meta_b: float,
-        cohort_alloc: dict[str, float],
-        cohort_valid: dict[str, float],
+        cohort_alloc: _CohortBytes,
+        cohort_valid: _CohortBytes,
         hybrid_b: HybridPoolReceipt | None,
         hybrid_1: HybridPoolReceipt | None,
         rank_base_per_req_b: float,
@@ -2870,71 +2980,58 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         pool_map: dict[str, str],
     ) -> _ProjectedStage:
         """Conserve exact integer per-stage cache pools and component breakdowns."""
-        alloc_pools = {
-            "target_kv_bytes": 0.0, "indexer_k_bytes": 0.0,
-            "recurrent_state_bytes": 0.0, "draft_kv_bytes": 0.0,
-            "draft_state_bytes": 0.0,
-        }
-        valid_pools = {"target_kv_bytes": 0.0, "indexer_k_bytes": 0.0}
-        comp_per_req: dict[str, float] = {}
-        comp_batch: dict[str, int] = {}
+        alloc_kv = cohort_alloc.kv
+        valid_kv = cohort_valid.kv
+        valid_index = cohort_valid.index
+        comp_per_req: defaultdict[str, float] = defaultdict(float)
+        comp_batch: Counter[str] = Counter()
 
-        for name, detail in alloc_stage["components"].items():
-            val = float(detail["total"])
+        for name, detail in alloc_stage.components.items():
+            val = float(detail.total)
             if val <= 0.0:
                 continue
-            comp_per_req[name] = comp_per_req.get(name, 0.0) + val
-            key = pool_map.get(name)
-            if key in alloc_pools:
-                alloc_pools[key] += val
-        for name, detail in valid_stage["components"].items():
-            key = pool_map.get(name)
-            if key in valid_pools:
-                valid_pools[key] += float(detail["total"])
+            comp_per_req[name] += val
+            if pool_map.get(name) == "target_kv_bytes":
+                alloc_kv += val
+        for name, detail in valid_stage.components.items():
+            pool = pool_map.get(name)
+            if pool == "target_kv_bytes":
+                valid_kv += detail.total
+            elif pool == "indexer_k_bytes":
+                valid_index += detail.total
 
         group_reserve_per_req = 0.0
         if group_part is not None:
             known_group = 0.0
-            for name, page in group_part["components"].items():
-                part_alloc = float(page["alloc_payload"]) + float(page["alloc_scale"])
-                part_valid = float(page["valid_payload"]) + float(page["valid_scale"])
+            for name, page in group_part.components.items():
+                part_alloc = float(page.alloc_payload) + float(page.alloc_scale)
+                part_valid = float(page.valid_payload) + float(page.valid_scale)
                 if part_alloc > 0.0:
-                    comp_per_req[name] = comp_per_req.get(name, 0.0) + part_alloc
-                key = pool_map.get(name)
-                if key in alloc_pools:
-                    alloc_pools[key] += part_alloc
+                    comp_per_req[name] += part_alloc
+                pool = pool_map.get(name)
+                if pool is not None:
                     known_group += part_alloc
-                if key in valid_pools:
-                    valid_pools[key] += part_valid
+                if pool == "target_kv_bytes":
+                    alloc_kv += part_alloc
+                    valid_kv += part_valid
+                elif pool == "indexer_k_bytes":
+                    valid_index += part_valid
             group_reserve_per_req = max(0.0, group_payload_b - known_group)
             if group_reserve_per_req > 0.0:
-                comp_per_req["page_group_reserve"] = (
-                    comp_per_req.get("page_group_reserve", 0.0) + group_reserve_per_req
-                )
+                comp_per_req["page_group_reserve"] += group_reserve_per_req
             if group_meta_b > 0.0:
-                comp_per_req["page_metadata"] = (
-                    comp_per_req.get("page_metadata", 0.0) + group_meta_b
-                )
+                comp_per_req["page_metadata"] += group_meta_b
 
-        cohort_alloc_kv = float(cohort_alloc.get("kv", 0.0))
-        cohort_alloc_idx = float(cohort_alloc.get("index", 0.0))
-        cohort_alloc_drf = float(cohort_alloc.get("draft", 0.0))
-        if cohort_alloc_kv > 0.0:
-            comp_per_req["dcp_dp_cohort_kv"] = comp_per_req.get("dcp_dp_cohort_kv", 0.0) + cohort_alloc_kv
-            alloc_pools["target_kv_bytes"] += cohort_alloc_kv
-        if cohort_alloc_idx > 0.0:
-            comp_per_req["dcp_dp_cohort_index"] = comp_per_req.get("dcp_dp_cohort_index", 0.0) + cohort_alloc_idx
-            alloc_pools["indexer_k_bytes"] += cohort_alloc_idx
-        if cohort_alloc_drf > 0.0:
-            comp_per_req["dcp_dp_cohort_draft"] = comp_per_req.get("dcp_dp_cohort_draft", 0.0) + cohort_alloc_drf
-            alloc_pools["draft_kv_bytes"] += cohort_alloc_drf
-        valid_pools["target_kv_bytes"] += float(cohort_valid.get("kv", 0.0))
-        valid_pools["indexer_k_bytes"] += float(cohort_valid.get("index", 0.0))
+        for component, amount in (
+            ("dcp_dp_cohort_kv", cohort_alloc.kv), ("dcp_dp_cohort_index", cohort_alloc.index),
+            ("dcp_dp_cohort_draft", cohort_alloc.draft),
+        ):
+            if amount > 0:
+                comp_per_req[component] += amount
 
         if hybrid_b is not None and hybrid_b.contract.subsumed_draft_kv:
             comp_per_req.pop("draft_kv", None)
-        unscaled_draft_kv = comp_per_req.get("draft_kv", 0.0)
-        unscaled_draft_state = comp_per_req.get("draft_state", 0.0)
+        draft_bytes = sum(value for name, value in comp_per_req.items() if name in {"draft_kv", "draft_state"})
         for name, val in list(comp_per_req.items()):
             scaled = val * hbm_ratio
             comp_per_req[name] = scaled
@@ -2947,9 +3044,9 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 if hybrid_1 is not None else 0.0
             )
             if stride_res_b > 0:
-                comp_batch["page_group_reserve"] = comp_batch.get("page_group_reserve", 0) + stride_res_b
+                comp_batch["page_group_reserve"] += stride_res_b
             if stride_res_1 > 0.0:
-                comp_per_req["page_group_reserve"] = comp_per_req.get("page_group_reserve", 0.0) + stride_res_1
+                comp_per_req["page_group_reserve"] += stride_res_1
             outside_subsumed = (
                 int(hybrid_b.total_pool_bytes_by_stage[stage])
                 + int(hybrid_b.outside_replay_bytes_by_stage[stage])
@@ -2960,9 +3057,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 value for name, value in comp_batch.items() if name in outside_components
             )
             expected_total = expected_non_c8 + c8_static_b
-            gross = outside_subsumed + b_int * (
-                unscaled_draft_kv + unscaled_draft_state + cohort_alloc_kv + cohort_alloc_idx + cohort_alloc_drf
-            )
+            gross = outside_subsumed + b_int * (draft_bytes + cohort_alloc.total)
             page_reserve_total = stride_res_b
         else:
             page_reserve_total = int(round(b_int * group_reserve_per_req * hbm_ratio))
@@ -2973,106 +3068,42 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             comp_batch["c8_static_channel_scale"] = c8_static_b
             comp_per_req.setdefault("c8_static_channel_scale", 0.0)
 
-        idx_a = sum(comp_batch.get(c, 0) for c, k in pool_map.items() if k == "indexer_k_bytes")
-        rec_a = sum(comp_batch.get(c, 0) for c, k in pool_map.items() if k == "recurrent_state_bytes")
-        drf_a = comp_batch.get("draft_kv", 0) + comp_batch.get("draft_state", 0) + comp_batch.get("dcp_dp_cohort_draft", 0)
+        idx_a = sum(comp_batch[c] for c, k in pool_map.items() if k == "indexer_k_bytes")
+        rec_a = sum(comp_batch[c] for c, k in pool_map.items() if k == "recurrent_state_bytes")
+        drf_a = sum(comp_batch[c] for c in ("draft_kv", "draft_state", "dcp_dp_cohort_draft"))
         non_kv = idx_a + rec_a + drf_a
         residual = expected_total - sum(comp_batch.values())
         if residual != 0:
             if hybrid_b is not None or group_part is not None:
-                comp_batch["page_group_reserve"] = max(0, comp_batch.get("page_group_reserve", 0) + residual)
+                comp_batch["page_group_reserve"] = max(0, comp_batch["page_group_reserve"] + residual)
             else:
                 target_key = next((c for c in ("mla_kv", "gqa_kv", "window", "compressed_kv") if c in comp_batch), "page_group_reserve")
-                comp_batch[target_key] = max(0, comp_batch.get(target_key, 0) + residual)
+                comp_batch[target_key] = max(0, comp_batch[target_key] + residual)
         kv_a = (
             expected_total - non_kv
             if expected_total >= non_kv
-            else int(round(b_int * alloc_pools["target_kv_bytes"] * hbm_ratio)) + c8_static_b
+            else int(round(b_int * alloc_kv * hbm_ratio)) + c8_static_b
         )
-        return {
-            "kv_alloc": kv_a,
-            "kv_valid": int(round(b_int * valid_pools["target_kv_bytes"] * hbm_ratio)) + c8_static_b,
-            "idx_alloc": idx_a,
-            "idx_valid": int(round(b_int * valid_pools["indexer_k_bytes"] * hbm_ratio)),
-            "rec": rec_a,
-            "draft": drf_a,
-            "page_group_reserve": page_reserve_total,
-            "proj_staging": int(proj_staging_b),
-            "proj_ssd": round(gross * self.offload["kvc_ssd_ratio"]),
-            "components_batch": {k: v for k, v in comp_batch.items() if v > 0},
-            "components_per_req": {
+        return _ProjectedStage(
+            kv_alloc=kv_a,
+            kv_valid=int(round(b_int * valid_kv * hbm_ratio)) + c8_static_b,
+            idx_alloc=idx_a,
+            idx_valid=int(round(b_int * valid_index * hbm_ratio)),
+            rec=rec_a,
+            draft=drf_a,
+            page_group_reserve=page_reserve_total,
+            proj_staging=int(proj_staging_b),
+            proj_ssd=round(gross * self.offload_ratios.kvc_ssd_ratio),
+            components_batch={k: v for k, v in comp_batch.items() if v > 0},
+            components_per_req={
                 k: v for k, v in comp_per_req.items() if v > 0.0 or k == "c8_static_channel_scale"
             },
-        }
-
-    def _projected_stage_cache_pools(
-        self,
-        sequence_tokens: int | None,
-        batch_per_dp: int,
-        query_tokens: int | None,
-    ) -> list[dict[str, int]] | None:
-        """Per-stage projected KV/Index/State/Draft bytes for ``batch_per_dp`` requests."""
-        if sequence_tokens is None or int(batch_per_dp) <= 0:
-            return None
-        stages, _ = self._projected_die_cache_pools(
-            int(sequence_tokens), int(batch_per_dp), query_tokens, rank=None,
         )
-        return [
-            {
-                "kv_alloc": int(st["kv_alloc"]),
-                "kv_valid": int(st["kv_valid"]),
-                "idx_alloc": int(st["idx_alloc"]),
-                "idx_valid": int(st["idx_valid"]),
-                "rec": int(st["rec"]),
-                "draft": int(st["draft"]),
-                "page_group_reserve": int(st["page_group_reserve"]),
-            }
-            for st in stages
-        ]
-
-    def _extract_ragged_request_specs(
-        self,
-        views: Sequence[_RequestViewInput],
-        *,
-        default_phase: str,
-    ) -> tuple[tuple[int, int, int, str, int], ...]:
-        """Extract logical ``(seq_len, q_len, prefix_tokens, prefix_key, gen)`` per active view."""
-        specs: list[tuple[int, int, int, str, int]] = []
-        norm_default = str(default_phase or "decode").strip().lower()
-        for view in views:
-            if isinstance(view, (RequestView, ReplayRequestView)):
-                if view.padding:
-                    continue
-                v_phase = (view.phase or norm_default).strip().lower()
-                global_q, local_q, prop = view.global_q_len, view.q_len, view.draft_proposal_tokens
-                ctx, raw_kv = view.context, view.kv_len
-                p_tok, p_key, p_gen = view.prefix_tokens, view.prefix_cache_key, view.prefix_identity.generation
-            else:
-                if bool(view.get("padding", False)):
-                    continue
-                v_phase = str(view.get("phase", norm_default) or norm_default).strip().lower()
-                global_q = _wire_int(view.get("global_q_len"))
-                local_q = _wire_int(view.get("q_len"))
-                prop = _wire_int(view.get("draft_proposal_tokens"))
-                ctx = _wire_int(view.get("context"))
-                raw_kv = _wire_int(view.get("kv_len"))
-                p_tok = _wire_int(view.get("prefix_tokens"))
-                p_key = str(view.get("prefix_cache_key") or "")
-                p_gen = _wire_int(view.get("prefix_generation") or view.get("generation"))
-            if v_phase == "decode":
-                q_v = max(1, global_q) if global_q > 0 else max(1, (local_q or 1) + max(0, prop))
-                seq_v = max(0, max(raw_kv, ctx + q_v))
-            else:
-                eff_q = global_q if global_q > 0 else local_q
-                q_v = 1
-                seq_v = max(0, max(raw_kv, ctx + max(1, eff_q)))
-            specs.append((seq_v, q_v, max(0, min(p_tok, seq_v)), p_key, p_gen))
-        return tuple(specs)
 
     def _ragged_shared_prefix_dedup(
         self,
         acc: list[_ProjectedStage],
-        specs: Sequence[tuple[int, int, int, str, int]],
+        specs: Sequence[_CacheRequest],
         *,
         rank: int | None,
         phase: str,
@@ -3108,7 +3139,9 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         hbm_ratio = float(self.kvc_hbm_ratio)
         shared_spans: dict[tuple[int, str, str, int, int, str], list[tuple[int, int, float]]] = {}
         gross_shared: dict[tuple[int, str, str, int, int, str], float] = {}
-        for seq_v, q_v, p_tok, p_key, p_gen in specs:
+        for spec in specs:
+            seq_v, q_v = spec.tokens, spec.query
+            p_tok, p_key, p_gen = spec.prefix_tokens, spec.prefix_key, spec.generation
             if seq_v <= 0 or p_tok <= 0:
                 continue
             ckey = canonical_prefix_cache_key("shared", p_key)
@@ -3143,41 +3176,20 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     gross_shared[grp] = gross_shared.get(grp, 0.0) + float(item.valid_bytes) * dp_mult
         for (_lyr, comp, _ckey, _gen, st, pool_kind), spans in shared_spans.items():
             gross_saved = max(0.0, gross_shared[(_lyr, comp, _ckey, _gen, st, pool_kind)] - _union_elementary_spans(spans))
-            ssd_saved = round(gross_saved * self.offload["kvc_ssd_ratio"])
-            acc[st]["proj_ssd"] = max(0, acc[st]["proj_ssd"] - ssd_saved)
-            saved = round(gross_saved * hbm_ratio)
-            if saved <= 0:
-                continue
-            if pool_kind == "idx":
-                acc[st]["idx_alloc"] = max(0, acc[st]["idx_alloc"] - saved)
-                acc[st]["idx_valid"] = max(0, acc[st]["idx_valid"] - saved)
-            else:
-                acc[st]["kv_alloc"] = max(0, acc[st]["kv_alloc"] - saved)
-                acc[st]["kv_valid"] = max(0, acc[st]["kv_valid"] - saved)
-            if comp in acc[st]["components_batch"]:
-                acc[st]["components_batch"][comp] = max(0, acc[st]["components_batch"][comp] - saved)
+            ssd_saved = round(gross_saved * self.offload_ratios.kvc_ssd_ratio)
+            acc[st] = acc[st].deduct_prefix(comp, pool_kind == "idx", round(gross_saved * hbm_ratio), ssd_saved)
 
     def _empty_projected_stage_acc(self) -> list[_ProjectedStage]:
-        return [
-            {
-                "kv_alloc": 0, "kv_valid": 0, "idx_alloc": 0, "idx_valid": 0,
-                "rec": 0, "draft": 0, "page_group_reserve": 0, "proj_staging": 0, "proj_ssd": 0,
-                "components_batch": {}, "components_per_req": {},
-            }
-            for _ in range(self.case.runtime.parallel.pp)
-        ]
+        return [_ProjectedStage() for _ in range(self.case.runtime.parallel.pp)]
 
-    def _merge_stage_acc(self, dst: list[_ProjectedStage], src: list[_ProjectedStage]) -> None:
-        for st in range(self.case.runtime.parallel.pp):
-            for key in ("kv_alloc", "kv_valid", "idx_alloc", "idx_valid", "rec", "draft", "page_group_reserve",
-                        "proj_staging", "proj_ssd"):
-                dst[st][key] += int(src[st][key])
-            for comp_name, val in src[st].get("components_batch", {}).items():
-                dst[st]["components_batch"][comp_name] = dst[st]["components_batch"].get(comp_name, 0) + int(val)
+    @staticmethod
+    def _merge_stage_acc(dst: list[_ProjectedStage], src: list[_ProjectedStage]) -> None:
+        for st, (current, increment) in enumerate(zip(dst, src, strict=True)):
+            dst[st] = current.combine(increment)
 
     def _projected_ragged_die_cache_pools(
         self,
-        specs: Sequence[tuple[int, int, int, str, int]],
+        specs: Sequence[_CacheRequest],
         *,
         rank: int | None,
         phase: str,
@@ -3187,35 +3199,16 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         """Sum exact integer cache pools over ragged logical KV lengths (charging C8 once)."""
         p = self.case.runtime.parallel
         c8_stages = tuple(self.c8_static_channel_scale_by_stage)
-        buckets: dict[tuple[int, int], int] = {}
-        for seq_v, q_v, _p_tok, _p_key, _p_gen in specs:
-            if seq_v <= 0:
-                continue
-            buckets[(int(seq_v), int(q_v))] = buckets.get((int(seq_v), int(q_v)), 0) + 1
         acc = self._empty_projected_stage_acc()
+        buckets = Counter((spec.tokens, spec.query) for spec in specs if spec.tokens > 0)
         for (seq_v, q_v), count in sorted(buckets.items()):
-            stages, _ = self._projected_die_cache_pools(
+            stages, _ = self._project_cache_stages(
                 seq_v, count, q_v, rank=rank, phase=phase,
                 include_dp_cohort_extra=include_dp_cohort_extra,
             )
             for st in range(p.pp):
                 c8_b = int(c8_stages[st]) if st < len(c8_stages) else 0
-                entry = stages[st]
-                acc[st]["kv_alloc"] += max(0, int(entry["kv_alloc"]) - c8_b)
-                acc[st]["kv_valid"] += max(0, int(entry["kv_valid"]) - c8_b)
-                acc[st]["idx_alloc"] += int(entry["idx_alloc"])
-                acc[st]["idx_valid"] += int(entry["idx_valid"])
-                acc[st]["rec"] += int(entry["rec"])
-                acc[st]["draft"] += int(entry["draft"])
-                acc[st]["page_group_reserve"] += int(entry["page_group_reserve"])
-                acc[st]["proj_staging"] += int(entry["proj_staging"])
-                acc[st]["proj_ssd"] += int(entry["proj_ssd"])
-                for comp_name, val in entry.get("components_batch", {}).items():
-                    if comp_name == "c8_static_channel_scale":
-                        continue
-                    acc[st]["components_batch"][comp_name] = (
-                        acc[st]["components_batch"].get(comp_name, 0) + int(val)
-                    )
+                acc[st] = acc[st].combine(stages[st], exclude_static=c8_b)
         self._ragged_shared_prefix_dedup(
             acc, specs, rank=rank, phase=phase,
             include_dp_cohort_extra=include_dp_cohort_extra,
@@ -3223,15 +3216,12 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         if include_c8:
             for st in range(p.pp):
                 c8_b = int(c8_stages[st]) if st < len(c8_stages) else 0
-                if c8_b > 0:
-                    acc[st]["kv_alloc"] += c8_b
-                    acc[st]["kv_valid"] += c8_b
-                    acc[st]["components_batch"]["c8_static_channel_scale"] = c8_b
+                acc[st] = acc[st].with_static_scale(c8_b)
         return acc
 
     def _projected_peer_dcp_specs(
         self,
-        specs: Sequence[tuple[int, int, int, str, int]],
+        specs: Sequence[_CacheRequest],
         *,
         rank: int,
         phase: str,
@@ -3240,10 +3230,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         p = self.case.runtime.parallel
         hbm_ratio = float(self.kvc_hbm_ratio)
         acc = self._empty_projected_stage_acc()
-        buckets: dict[tuple[int, int], int] = {}
-        for seq_v, q_v, _p_tok, _p_key, _p_gen in specs:
-            if seq_v > 0:
-                buckets[(int(seq_v), int(q_v))] = buckets.get((int(seq_v), int(q_v)), 0) + 1
+        buckets = Counter((spec.tokens, spec.query) for spec in specs if spec.tokens > 0)
         for (seq_v, q_v), count in sorted(buckets.items()):
             a_parts = self._dp_cohort_extra_parts_by_stage(
                 seq_v, padded=True, rank=rank, query_tokens=q_v,
@@ -3258,31 +3245,20 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 if hbm_ratio < 1.0 else (0.0,) * p.pp
             )
             for st in range(p.pp):
-                kv_a = int(round(float(a_parts[st]["kv"]) * hbm_ratio * count))
-                kv_v = int(round(float(v_parts[st]["kv"]) * hbm_ratio * count))
-                idx_a = int(round(float(a_parts[st]["index"]) * hbm_ratio * count))
-                idx_v = int(round(float(v_parts[st]["index"]) * hbm_ratio * count))
-                drf_a = int(round(float(a_parts[st]["draft"]) * hbm_ratio * count))
-                acc[st]["kv_alloc"] += kv_a
-                acc[st]["kv_valid"] += kv_v
-                acc[st]["idx_alloc"] += idx_a
-                acc[st]["idx_valid"] += idx_v
-                acc[st]["draft"] += drf_a
-                acc[st]["proj_ssd"] += round(count * self.offload["kvc_ssd_ratio"] * sum(a_parts[st].values()))
-                if hbm_ratio < 1.0:
-                    acc[st]["proj_staging"] += int(round(float(layer_max[st]) * (1.0 - hbm_ratio) * count))
-                if kv_a > 0:
-                    acc[st]["components_batch"]["dcp_dp_cohort_kv"] = (
-                        acc[st]["components_batch"].get("dcp_dp_cohort_kv", 0) + kv_a
-                    )
-                if idx_a > 0:
-                    acc[st]["components_batch"]["dcp_dp_cohort_index"] = (
-                        acc[st]["components_batch"].get("dcp_dp_cohort_index", 0) + idx_a
-                    )
-                if drf_a > 0:
-                    acc[st]["components_batch"]["dcp_dp_cohort_draft"] = (
-                        acc[st]["components_batch"].get("dcp_dp_cohort_draft", 0) + drf_a
-                    )
+                kv_a = int(round(a_parts[st].kv * hbm_ratio * count))
+                kv_v = int(round(v_parts[st].kv * hbm_ratio * count))
+                idx_a = int(round(a_parts[st].index * hbm_ratio * count))
+                idx_v = int(round(v_parts[st].index * hbm_ratio * count))
+                drf_a = int(round(a_parts[st].draft * hbm_ratio * count))
+                components = {
+                    "dcp_dp_cohort_kv": kv_a, "dcp_dp_cohort_index": idx_a, "dcp_dp_cohort_draft": drf_a,
+                }
+                acc[st] = acc[st].combine(_ProjectedStage(
+                    kv_alloc=kv_a, kv_valid=kv_v, idx_alloc=idx_a, idx_valid=idx_v, draft=drf_a,
+                    proj_ssd=round(count * self.offload_ratios.kvc_ssd_ratio * a_parts[st].total),
+                    proj_staging=round(float(layer_max[st]) * (1.0 - hbm_ratio) * count),
+                    components_batch={key: size for key, size in components.items() if size > 0},
+                ))
         self._ragged_shared_prefix_dedup(
             acc, specs, rank=rank, phase=phase,
             include_dp_cohort_extra=False, peer_dcp_only=True,
@@ -3291,7 +3267,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
 
     def _scatter_dp_cohort_projected(
         self,
-        per_rep_specs: Mapping[int, tuple[tuple[int, int, int, str, int], ...]],
+        per_rep_specs: Mapping[int, tuple[_CacheRequest, ...]],
         *,
         dp_width: int,
         phase: str,
@@ -3326,10 +3302,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             for stages in resolved.values():
                 for st in range(p.pp):
                     c8_b = int(c8_stages[st]) if st < len(c8_stages) else 0
-                    if c8_b > 0:
-                        stages[st]["kv_alloc"] += c8_b
-                        stages[st]["kv_valid"] += c8_b
-                        stages[st]["components_batch"]["c8_static_channel_scale"] = c8_b
+                    stages[st] = stages[st].with_static_scale(c8_b)
         return resolved
 
     def _merge_die_non_request_and_extra_grants(
@@ -3339,9 +3312,9 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         base_gids: set[str],
     ) -> tuple[int, int, set[str]]:
         """Unify live non-request ledger backings with ``extra_grants`` by physical identity."""
-        all_ranges: dict[_BackingRef, list[tuple[float, float]]] = {k: list(v) for k, v in die_backings["all_ranges"].items()}
-        ret_ranges: dict[_BackingRef, list[tuple[float, float]]] = {k: list(v) for k, v in die_backings["ret_ranges"].items()}
-        events_map: dict[_BackingRef, set[str]] = {k: set(v) for k, v in die_backings["events"].items()}
+        all_ranges: dict[_BackingRef, list[tuple[float, float]]] = {k: list(v) for k, v in die_backings.all_ranges.items()}
+        ret_ranges: dict[_BackingRef, list[tuple[float, float]]] = {k: list(v) for k, v in die_backings.ret_ranges.items()}
+        events_map: dict[_BackingRef, set[str]] = {k: set(v) for k, v in die_backings.events.items()}
         fixed_backings = {
             (str(g.physical_backing_id), int(g.generation), str(g.tier or "hbm").lower() or "hbm")
             for g in dedup_grants
@@ -3374,8 +3347,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 events_map.setdefault(bkey, set()).add(ev)
             else:
                 ret_ranges.setdefault(bkey, []).append((0.0, raw_b))
-        unb_live = float(die_backings["unbacked_live"])
-        unb_ret = float(die_backings["unbacked_ret"])
+        unb_live = float(die_backings.unbacked_live)
+        unb_ret = float(die_backings.unbacked_ret)
         timed_live, timed_ret, timed_evs = (
             _timed_hbm_interval_peak(timed_hbm, all_ranges, ret_ranges)
             if timed_hbm else (0.0, 0.0, set())
@@ -3385,7 +3358,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         recl_total = max(0, int(round(live_total - ret_total)))
         evs: set[str] = set()
         if unb_live > unb_ret + 1e-9:
-            evs.update(die_backings["unbacked_events"])
+            evs.update(die_backings.unbacked_events)
         if timed_live > timed_ret + 1e-9:
             evs.update(timed_evs)
         for bkey, b_evs in events_map.items():
@@ -3395,7 +3368,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
 
     def _eval_live_phase_specs(
         self,
-        phase_map: Mapping[str, Mapping[int, Sequence[tuple[int, int, int, str, int]]]],
+        phase_map: Mapping[str, Mapping[int, Sequence[_CacheRequest]]],
         *,
         dp_width: int,
         spans_dp: bool,
@@ -3452,8 +3425,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         if not keys:
             return {}
         rank_divergent = self.rank_token_owners is not None or int(p.cp or 1) > 1
-        alloc_by_phase: dict[str, dict[int, list[tuple[int, int, int, str, int]]]] = {}
-        valid_by_phase: dict[str, dict[int, list[tuple[int, int, int, str, int]]]] = {}
+        alloc_by_phase: dict[str, dict[int, list[_CacheRequest]]] = {}
+        valid_by_phase: dict[str, dict[int, list[_CacheRequest]]] = {}
         untracked = [[[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)]
         has_untracked = False
         for key in keys:
@@ -3484,11 +3457,11 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             eff_valid = max([active_valid, *(int(h[1]) for h in holds.values())])
             if eff_alloc > 0:
                 alloc_by_phase.setdefault(req_phase, {}).setdefault(int(rep), []).append(
-                    (eff_alloc, active_q, 0, "", 0)
+                    _CacheRequest(eff_alloc, active_q)
                 )
             if eff_valid > 0:
                 valid_by_phase.setdefault(req_phase, {}).setdefault(int(rep), []).append(
-                    (eff_valid, active_q, 0, "", 0)
+                    _CacheRequest(eff_valid, active_q)
                 )
         resolved = self._eval_live_phase_specs(
             alloc_by_phase, dp_width=dp_width, spans_dp=spans_dp, rank_divergent=rank_divergent,
@@ -3500,8 +3473,10 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             for dkey, stages in resolved.items():
                 v_stages = valid_resolved.get(dkey)
                 for st in range(p.pp):
-                    stages[st]["kv_valid"] = int(v_stages[st]["kv_valid"]) if v_stages is not None else 0
-                    stages[st]["idx_valid"] = int(v_stages[st]["idx_valid"]) if v_stages is not None else 0
+                    stages[st] = replace(
+                        stages[st], kv_valid=v_stages[st].kv_valid if v_stages is not None else 0,
+                        idx_valid=v_stages[st].idx_valid if v_stages is not None else 0,
+                    )
         if has_untracked:
             for rep in range(p.dp):
                 for rk in range(self.width):
@@ -3511,8 +3486,10 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                             resolved[dkey] = self._empty_projected_stage_acc()
                         for st in range(p.pp):
                             extra_b = int(round(untracked[rep][st][rk]))
-                            resolved[dkey][st]["kv_alloc"] += extra_b
-                            resolved[dkey][st]["kv_valid"] += extra_b
+                            current = resolved[dkey][st]
+                            resolved[dkey][st] = replace(
+                                current, kv_alloc=current.kv_alloc + extra_b, kv_valid=current.kv_valid + extra_b,
+                            )
         return resolved
 
     def _build_die_receipt(
@@ -3556,19 +3533,19 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         bounce_bytes = self._bounce_peaks.get(_StoragePoolLocation(HBM, replica, stage, rank), 0)
         dyn_grant_only = max(0, dyn_live_b - req_b - stg_b - bounce_bytes)
         if projected is not None:
-            kv_a = projected["kv_alloc"]
-            kv_v = projected["kv_valid"]
-            idx_a = projected["idx_alloc"]
-            idx_v = projected["idx_valid"]
-            rec_b = projected["rec"]
-            drf_b = projected["draft"]
+            kv_a = projected.kv_alloc
+            kv_v = projected.kv_valid
+            idx_a = projected.idx_alloc
+            idx_v = projected.idx_valid
+            rec_b = projected.rec
+            drf_b = projected.draft
         elif live_pool is not None:
-            pool_kv_a = int(live_pool["kv_alloc"])
-            pool_kv_v = int(live_pool["kv_valid"])
-            idx_a = int(live_pool["idx_alloc"])
-            idx_v = int(live_pool["idx_valid"])
-            rec_b = int(live_pool["rec"])
-            drf_b = int(live_pool["draft"])
+            pool_kv_a = int(live_pool.kv_alloc)
+            pool_kv_v = int(live_pool.kv_valid)
+            idx_a = int(live_pool.idx_alloc)
+            idx_v = int(live_pool.idx_valid)
+            rec_b = int(live_pool.rec)
+            drf_b = int(live_pool.draft)
             non_kv = idx_a + rec_b + drf_b
             if req_b > pool_kv_a + non_kv:
                 pool_kv_a += req_b - (pool_kv_a + non_kv)
@@ -3630,7 +3607,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         prep_total = term_prep_b + prep_persist_b
         fixed_total = ckpt_b + vision_b + prep_total + ws_b + res_b
         if projected is not None:
-            eff_stg_b = int(projected.get("proj_staging", 0)) if self.kvc_hbm_ratio < 1.0 else stg_b
+            eff_stg_b = int(projected.proj_staging) if self.kvc_hbm_ratio < 1.0 else stg_b
             live_dyn = kv_a + idx_a + rec_b + drf_b + eff_stg_b + combined_grant_live
             total_reclaimable = min(live_dyn, max(0, int(non_req_recl)))
             combined_reclaim_events = tuple(sorted(non_req_evs)) if total_reclaimable > 0 else ()
@@ -3686,10 +3663,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         sequence_tokens: int | None,
         batch_per_dp: int | Sequence[int],
         query_tokens: int | None,
-        request_views: Sequence[_RequestViewInput] | None,
-        request_views_by_replica: Mapping[int, Sequence[_RequestViewInput]] | Sequence[Sequence[_RequestViewInput]] | None,
-        sequence_lengths: Sequence[int] | None,
-        query_lengths: Sequence[int] | None,
+        requests: _CacheRequests,
         dp_width: int,
         spans_dp: bool,
     ) -> dict[tuple[int, int], list[_ProjectedStage]]:
@@ -3699,46 +3673,16 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             self.rank_token_owners is not None or int(p.cp or 1) > 1
             or bool(self.cache_state_abi is not None and self.cache_state_abi.kvpp_layer_owner_rank)
         )
-        per_rep_specs: dict[int, tuple[tuple[int, int, int, str, int], ...]] = {}
-        is_asymmetric_views = False
-        if request_views_by_replica is not None:
-            is_asymmetric_views = True
-            for rep in range(p.dp):
-                if isinstance(request_views_by_replica, Mapping):
-                    raw_views = request_views_by_replica.get(rep, ())
-                else:
-                    raw_views = request_views_by_replica[rep] if rep < len(request_views_by_replica) else ()
-                specs = self._extract_ragged_request_specs(raw_views, default_phase=phase)
-                if specs:
-                    per_rep_specs[rep] = specs
-        elif request_views is not None:
-            specs = self._extract_ragged_request_specs(request_views, default_phase=phase)
-            if specs:
-                for rep in range(p.dp):
-                    per_rep_specs[rep] = specs
-        elif sequence_lengths is not None:
-            seq_list = [int(s) for s in sequence_lengths]
-            if query_lengths is not None:
-                q_list = [int(q) for q in query_lengths]
-                if len(q_list) != len(seq_list):
-                    raise ValueError("memory_receipt_query_lengths_mismatch")
-            else:
-                default_q = 1 if str(phase or "decode").strip().lower() == "prefill" else self._effective_cache_query_tokens(query_tokens)
-                q_list = [default_q] * len(seq_list)
-            specs = tuple((max(0, s), max(1, q), 0, "", 0) for s, q in zip(seq_list, q_list, strict=True) if s > 0)
-            if specs:
-                for rep in range(p.dp):
-                    per_rep_specs[rep] = specs
-
+        per_rep_specs = requests.by_replica
         if per_rep_specs:
-            if spans_dp and is_asymmetric_views:
+            if spans_dp and requests.asymmetric:
                 return self._scatter_dp_cohort_projected(
                     per_rep_specs, dp_width=dp_width, phase=str(phase),
                 )
             resolved: dict[tuple[int, int], list[_ProjectedStage]] = {}
-            ragged_cache: dict[tuple[tuple[tuple[int, int, int, str, int], ...], int | None], list[_ProjectedStage]] = {}
+            ragged_cache: dict[tuple[tuple[_CacheRequest, ...], int | None], list[_ProjectedStage]] = {}
             for rep, specs in per_rep_specs.items():
-                ckey: tuple[tuple[tuple[int, int, int, str, int], ...], int | None]
+                ckey: tuple[tuple[_CacheRequest, ...], int | None]
                 if rank_divergent:
                     for local_rk in range(self.width):
                         phys_rk = ((rep % dp_width) * p.pp) * self.width + local_rk if spans_dp else local_rk
@@ -3773,7 +3717,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         ):
             eff_q = 1 if str(phase or "decode").strip().lower() == "prefill" else self._effective_cache_query_tokens(query_tokens)
             asym_specs = {
-                rep: ((seq_int, int(eff_q), 0, "", 0),) * b_int
+                rep: (_CacheRequest(seq_int, int(eff_q)),) * b_int
                 for rep, b_int in enumerate(batches) if b_int > 0 and seq_int > 0
             }
             return self._scatter_dp_cohort_projected(
@@ -3790,14 +3734,14 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     phys_rk = ((rep % dp_width) * p.pp) * self.width + local_rk if spans_dp else local_rk
                     uniform_key = (seq_int, b_int, query_tokens, phys_rk)
                     if uniform_key not in cache_by_key:
-                        cache_by_key[uniform_key] = self._projected_die_cache_pools(
+                        cache_by_key[uniform_key] = self._project_cache_stages(
                             seq_int, b_int, query_tokens, rank=phys_rk, phase=str(phase),
                         )[0]
                     resolved[(rep, local_rk)] = cache_by_key[uniform_key]
             else:
                 uniform_key = (seq_int, b_int, query_tokens, None)
                 if uniform_key not in cache_by_key:
-                    cache_by_key[uniform_key] = self._projected_die_cache_pools(
+                    cache_by_key[uniform_key] = self._project_cache_stages(
                         seq_int, b_int, query_tokens, rank=None, phase=str(phase),
                     )[0]
                 for local_rk in range(self.width):
@@ -3811,52 +3755,22 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         sequence_tokens: int | None,
         batch_per_dp: int | Sequence[int],
         query_tokens: int | None,
-        request_views: Sequence[_RequestViewInput] | None,
-        request_views_by_replica: Mapping[int, Sequence[_RequestViewInput]] | Sequence[Sequence[_RequestViewInput]] | None,
-        sequence_lengths: Sequence[int] | None,
-        query_lengths: Sequence[int] | None,
+        requests: _CacheRequests,
     ) -> dict[int, float]:
         """Projected host-DRAM cache bytes per replica when offload tiers are active."""
-        if not self.sparse_offload and self.offload["kvc_ddr_ratio"] <= 0.0:
+        if not self.sparse_budget.present and self.offload_ratios.kvc_ddr_ratio <= 0.0:
             return {}
         p = self.case.runtime.parallel
         host_map: dict[int, float] = {}
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
         default_q = 1 if is_prefill else self._effective_cache_query_tokens(query_tokens)
-        if request_views_by_replica is not None:
-            for rep in range(p.dp):
-                raw_views = (
-                    request_views_by_replica.get(rep, ())
-                    if isinstance(request_views_by_replica, Mapping)
-                    else (request_views_by_replica[rep] if rep < len(request_views_by_replica) else ())
-                )
-                specs = self._extract_ragged_request_specs(raw_views, default_phase=phase)
-                if specs:
-                    host_map[rep] = float(sum(
-                        self.host_dram_cache_bytes(s, padded=True, query_tokens=q, phase=str(phase))
-                        for s, q, _pt, _pk, _pg in specs if s > 0
-                    ))
-            return host_map
-        if request_views is not None:
-            specs = self._extract_ragged_request_specs(request_views, default_phase=phase)
-            if specs:
-                val = float(sum(
-                    self.host_dram_cache_bytes(s, padded=True, query_tokens=q, phase=str(phase))
-                    for s, q, _pt, _pk, _pg in specs if s > 0
+        if requests.supplied:
+            for rep, specs in requests.by_replica.items():
+                host_map[rep] = float(sum(
+                    self.host_dram_cache_bytes(spec.tokens, padded=True, query_tokens=spec.query, phase=phase)
+                    for spec in specs if spec.tokens > 0
                 ))
-                return {rep: val for rep in range(p.dp)}
-            return {}
-        if sequence_lengths is not None:
-            seq_list = [int(s) for s in sequence_lengths]
-            q_list = (
-                [int(q) for q in query_lengths] if query_lengths is not None
-                else [default_q] * len(seq_list)
-            )
-            val = float(sum(
-                self.host_dram_cache_bytes(s, padded=True, query_tokens=q, phase=str(phase))
-                for s, q in zip(seq_list, q_list, strict=True) if s > 0
-            ))
-            return {rep: val for rep in range(p.dp)} if val > 0.0 else {}
+            return host_map
         if sequence_tokens is None or int(sequence_tokens) <= 0:
             return {}
         batches = (
@@ -4009,9 +3923,9 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         else:
             engram_mode = "device_hbm"
         policy = OffloadPolicySpec(
-            kvc_hbm_ratio=self.kvc_hbm_ratio, kvc_ddr_ratio=self.offload["kvc_ddr_ratio"],
-            kvc_ssd_ratio=self.offload["kvc_ssd_ratio"], expert_hbm_ratio=1 - self.offload["expert_ddr_ratio"],
-            expert_ddr_ratio=self.offload["expert_ddr_ratio"], engram_cpu_offload=engram_mode != "device_hbm",
+            kvc_hbm_ratio=self.kvc_hbm_ratio, kvc_ddr_ratio=self.offload_ratios.kvc_ddr_ratio,
+            kvc_ssd_ratio=self.offload_ratios.kvc_ssd_ratio, expert_hbm_ratio=1 - self.offload_ratios.expert_ddr_ratio,
+            expert_ddr_ratio=self.offload_ratios.expert_ddr_ratio, engram_cpu_offload=engram_mode != "device_hbm",
             engram_transfer_mode=engram_mode,
         )
         explicit_pool = "graph_pool_bytes" in self.case.runtime.memory or bool(self.policy.graph_pool_bytes)
@@ -4043,7 +3957,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         workspace_peaks: dict[int, tuple[Sequence[ScheduledLeafMemory], TransientWorkspacePeak]],
     ) -> DieResidentMemoryLedger:
         persistent_ids = {grant.grant_id for grant in persistent_grants}
-        roles: dict[str, int] = {}
+        roles: Counter[str] = Counter()
         domains = []
         known = {
             "gdn_prefill_checkpoint_workspace", "hccl_comm_buffer", "aclgraph_pool", "ngram_history",
@@ -4054,7 +3968,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             if category == "hccl_comm_buffer":
                 domains.append(grant.physical_backing_id.partition(":")[2])
             if category in known or grant.grant_id in persistent_ids:
-                roles[category] = roles.get(category, 0) + grant.billed_once_bytes
+                roles[category] += grant.billed_once_bytes
 
         provenance: BufferProvenance
         configured_pool = int(round(self.policy.graph_pool_bytes))
@@ -4085,20 +3999,20 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             if identity not in workspace_peaks:
                 workspace_peaks[identity] = scheduled, transient_workspace_peak(hw, scheduled)
             workspace = workspace_peaks[identity][1]
-        fragmentation = roles.get("allocator_fragmentation", 0)
+        fragmentation = roles["allocator_fragmentation"]
         if scheduled is not None and hw is not None and not fragmentation:
             fragmentation = _scheduled_fragmentation(hw, scheduled, workspace)
         explicit_comm = int(round(self.policy.communication_buffer_bytes))
-        static_scales = roles.get("c8_static_channel_scale", 0)
+        static_scales = roles["c8_static_channel_scale"]
         persistent = PersistentBufferBudget(
-            gdn_prefill_checkpoint_workspace_bytes=roles.get("gdn_prefill_checkpoint_workspace", 0),
-            hccl_comm_buffer_bytes=roles.get("hccl_comm_buffer", 0) + explicit_comm,
+            gdn_prefill_checkpoint_workspace_bytes=roles["gdn_prefill_checkpoint_workspace"],
+            hccl_comm_buffer_bytes=roles["hccl_comm_buffer"] + explicit_comm,
             hccl_buffsize_mib_configured=env.hccl_buffsize_mib if env is not None else 0,
             hccl_active_domains=tuple(sorted(set(domains))),
             aclgraph_pool_bytes=capture_pool,
             aclgraph_pool_provenance=provenance,
-            ngram_history_bytes=roles.get("ngram_history", 0),
-            megamoe_symbuf_bytes=roles.get("megamoe_symbuf", 0),
+            ngram_history_bytes=roles["ngram_history"],
+            megamoe_symbuf_bytes=roles["megamoe_symbuf"],
             static_kv_scale_bytes=static_scales,
             runtime_overhead_bytes=row.reserve_bytes - configured_pool - explicit_comm
             + sum(amount for role, amount in roles.items() if role not in known),
@@ -4141,7 +4055,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             if cache is not None and isinstance(cache.mamba_ssm_state_dtype, DTypeCode)
             else DTypeCode.FP32
         )
-        snapshot_bytes = roles.get("recurrent_snapshot", 0)
+        snapshot_bytes = roles["recurrent_snapshot"]
         ssd_backings: dict[tuple[str, int], int] = {}
         for grant in row.grants:
             if grant.tier == "ssd" and grant.lifetime != "load_peak_only":
@@ -4227,15 +4141,18 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         non_req_backings = self._collect_non_request_backings()
         dp_width = max(1, int(p.dcp_dp_width or 1))
         spans_dp = bool(p.cp_spans_dp) and dp_width > 1 and self.rank_token_owners is None
+        requests = _CacheRequests.from_inputs(
+            replicas=p.dp, phase=phase,
+            default_query=1 if phase.strip().lower() == "prefill" else self._effective_cache_query_tokens(query_tokens),
+            request_views=request_views, request_views_by_replica=request_views_by_replica,
+            sequence_lengths=sequence_lengths, query_lengths=query_lengths,
+        )
         projected_map = self._resolve_receipt_projected_by_replica(
             phase=str(phase),
             sequence_tokens=sequence_tokens,
             batch_per_dp=batch_per_dp,
             query_tokens=query_tokens,
-            request_views=request_views,
-            request_views_by_replica=request_views_by_replica,
-            sequence_lengths=sequence_lengths,
-            query_lengths=query_lengths,
+            requests=requests,
             dp_width=dp_width,
             spans_dp=spans_dp,
         )
@@ -4244,10 +4161,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             sequence_tokens=sequence_tokens,
             batch_per_dp=batch_per_dp,
             query_tokens=query_tokens,
-            request_views=request_views,
-            request_views_by_replica=request_views_by_replica,
-            sequence_lengths=sequence_lengths,
-            query_lengths=query_lengths,
+            requests=requests,
         )
         live_pool_map = (
             self._live_die_cache_pools(
@@ -4301,7 +4215,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     die_id = int(die_obj.rank)
                     snapshot_bytes = self._recurrent_snapshot_bytes(replica, stage, rank)
                     cache_pool = projected if projected is not None else live_pool
-                    ssd_bytes = cache_pool["proj_ssd"] if cache_pool is not None else 0
+                    ssd_bytes = cache_pool.proj_ssd if cache_pool is not None else 0
                     die_extra = tuple(
                         g for g in extra_grants if _grant_applies_to_die(g, replica, stage, rank, die_id)
                     )
@@ -4387,7 +4301,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         c8_stages = tuple(self.c8_static_channel_scale_by_stage)
         for st, val in enumerate(c8_stages):
             if val > 0:
-                gqa_cnt = counts.get("gqa_kv", [0] * pp)[st]
+                gqa_cnt = counts["gqa_kv"][st] if "gqa_kv" in counts else 0
                 counts.setdefault("c8_static_channel_scale", [0] * pp)[st] = gqa_cnt
                 kinds.setdefault("c8_static_channel_scale", "GQA Static C8 Channel Scales (Fixed/Die)")
         kinds.setdefault("page_group_reserve", "Hybrid Pool / Page-Group Reserve")
@@ -4461,7 +4375,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 stage_comp_per_req.append({"c8_static_channel_scale": 0.0} if c8_b > 0 else {})
                 continue
             if rank_divergent:
-                rank_stages, h_rec = self._projected_die_cache_pools(
+                rank_stages, h_rec = self._project_cache_stages(
                     seq, b_int, query_tokens, rank=phys_rk, phase=str(phase),
                 )
                 entry = rank_stages[st]
@@ -4469,12 +4383,12 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                     hybrid_receipt = h_rec
             else:
                 if cached_uniform is None:
-                    cached_uniform, hybrid_receipt = self._projected_die_cache_pools(
+                    cached_uniform, hybrid_receipt = self._project_cache_stages(
                         seq, b_int, query_tokens, rank=None, phase=str(phase),
                     )
                 entry = cached_uniform[st]
-            stage_comp_batch.append(dict(entry["components_batch"]))
-            stage_comp_per_req.append(dict(entry["components_per_req"]))
+            stage_comp_batch.append(dict(entry.components_batch))
+            stage_comp_per_req.append(dict(entry.components_per_req))
 
         layer_counts, kinds = self._component_layer_counts_and_kinds()
         raw_block = max(1, int(self.case.runtime.kv_block_size or DEFAULT_CACHE_BLOCK_SIZE))

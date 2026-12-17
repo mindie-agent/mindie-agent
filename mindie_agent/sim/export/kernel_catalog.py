@@ -119,8 +119,6 @@ from mindie_agent.sim.schema.report import (
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.structure_native import WireFields
 
-_LAYER_PATTERN = re.compile(r"(?:^|\.)l(\d+)(?:\.|$)")
-_CONTEXT_KV_PATTERN = re.compile(r"context_kv(\d+)(?:\.|$)")
 _MOE_EP_COMM_FAMILIES = frozenset({
     "dispatch", "combine", "mc2", "mc2_protocol", "mc2_transport",
 })
@@ -290,15 +288,12 @@ def export_op_contract_wire(spec: _ExportOp | None) -> WireFields:
             return wire
 
 
-def extract_layer_index(op_id: str, op_layer: int | None = None) -> int | None:
-    """Resolve integer decoder layer index from ``LogicalOpNode.layer_idx`` or ``op_id``."""
+def extract_layer_index(op_id: str = "", op_layer: int | None = None) -> int | None:
+    """Resolve integer decoder layer index from explicit ``op_layer`` metadata."""
+    del op_id
     if op_layer is not None and op_layer >= 0:
         return int(op_layer)
-    match = _LAYER_PATTERN.search(op_id)
-    if match is not None:
-        return int(op_id[match.start(1):match.end(1)])
-    ctx_match = _CONTEXT_KV_PATTERN.search(op_id)
-    return int(op_id[ctx_match.start(1):ctx_match.end(1)]) if ctx_match is not None else None
+    return None
 
 
 def strip_op_prefix(op_id: str) -> str:
@@ -562,8 +557,9 @@ _AUX_STREAM_INDEX = MappingProxyType({
 })
 
 
-def classify_stream_index(stream_name: str, family: str, op_id: str) -> int:
+def classify_stream_index(stream_name: str, family: str, op_id: str = "") -> int:
     """Resolve physical Ascend stream bucket (0=Compute, 1=MSO Aux, 2=HCCL/Comm)."""
+    del op_id
     lower = str(stream_name or "").strip().lower()
     fam = str(family or "").strip().lower()
     if lower in _AUX_STREAM_INDEX:
@@ -572,9 +568,7 @@ def classify_stream_index(stream_name: str, family: str, op_id: str) -> int:
         return 1
     if lower in {"comm", "hccl", "csa", "stream2", "2", "cp_decode_comm_stream"} or fam in COLLECTIVE_FAMILIES:
         return 2
-    if lower not in {"main", ""} and (
-        "shared_expert" in op_id.lower() or strip_op_prefix(op_id).lower().startswith("shared.")
-    ):
+    if fam.startswith("moe.shared") or fam == "shared_expert":
         return 1
     index = lower.removeprefix("stream")
     return int(index) if index.isdecimal() else 0
@@ -867,7 +861,8 @@ def _resolve_local_kv_heads(
     op_id: str, meta: _ProjectionRecord, case: Case, layer_plan: LayerPlan | None, local_q_heads: int,
 ) -> int:
     """Resolve rank-local KV head count for 4D GQA/MHA/MQA attention contracts."""
-    explicit = _int_value(_field(meta, "local_kv_heads") or 0)
+    del op_id
+    explicit = _int_value(_field(meta, "local_kv_heads") or _field(meta, "kv_heads") or 0)
     if explicit > 0:
         return explicit
     for view_key in ("attention_tensor_view", "attention_view"):
@@ -878,7 +873,13 @@ def _resolve_local_kv_heads(
                 return view_kv
     draft_spec = None
     auxiliary = case.model.auxiliary
-    if layer_plan is None and op_id.lower().startswith("draft") and auxiliary.present:
+    is_draft = (
+        _field(meta, "role") == "draft"
+        or _field(meta, "logical_role") == "draft"
+        or _field(meta, "model_scope") == "draft"
+        or _field(meta, "speculative_role") == "draft_step"
+    )
+    if layer_plan is None and is_draft and auxiliary.present:
         draft = auxiliary.value.enabled_draft("draft")
         if draft.present:
             draft_spec = draft.value

@@ -87,7 +87,7 @@ def test_real_repo_ratchet_gates_zero_violations_and_exact_baselines() -> None:
     assert measured["AG026"]["by_file"] == dict(AG026_MAX_BY_FILE) == {}
     assert measured["AG027"]["total"] == AG027_MAX_TOTAL == 0
     assert measured["AG027"]["by_file"] == dict(AG027_MAX_BY_FILE) == {}
-    assert measured["AG027"]["op_id_string_match_total"] == AG027_MAX_OP_ID_STRING_MATCH == 61
+    assert measured["AG027"]["op_id_string_match_total"] == AG027_MAX_OP_ID_STRING_MATCH == 0
     assert measured["AG027"]["op_id_string_match_by_file"] == dict(AG027_MAX_OP_ID_STRING_MATCH_BY_FILE)
     assert sum(AG027_MAX_OP_ID_STRING_MATCH_BY_FILE.values()) == AG027_MAX_OP_ID_STRING_MATCH
     assert 0 < measured["AG027"]["hub_abi"]["modules"] <= HUB_ABI_SOFT_MAX_MODULES
@@ -105,13 +105,14 @@ def test_real_repo_ratchet_gates_zero_violations_and_exact_baselines() -> None:
 
 
 @pytest.mark.tier1
+@pytest.mark.case_timeout(150)  # Two independent whole-tree CLI passes.
 def test_ratchet_cli_default_and_measure_json() -> None:
     """Standalone CLI exits 0 on repo baseline and emits valid JSON for --measure."""
     proc_ok = subprocess.run(
         [sys.executable, "-B", str(RATCHET_SCRIPT), "--root", str(REPO_ROOT)],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=65,
         check=False,
     )
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
@@ -121,12 +122,13 @@ def test_ratchet_cli_default_and_measure_json() -> None:
         [sys.executable, "-B", str(RATCHET_SCRIPT), "--root", str(REPO_ROOT), "--measure"],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=65,
         check=False,
     )
     assert proc_measure.returncode == 0, proc_measure.stdout + proc_measure.stderr
     payload = json.loads(proc_measure.stdout)
-    assert set(payload) == {"AG021-INH", "AG022", "AG023", "AG024", "AG025", "AG026", "AG027"}
+    assert set(payload) == {"AG021-INH", "AG022", "AG023", "AG024", "AG025", "AG026", "AG027", "AG028"}
+    assert payload["AG028"] == {"total": 0, "by_file": {}, "post_construct_total": 0, "sku_arch_pin_total": 0}
     assert payload["AG021-INH"]["total"] == AG021_MAX_TOTAL == 0
     assert payload["AG022"]["total"] == AG022_MAX_TOTAL == 0
     assert payload["AG023"]["total"] == AG023_MAX_TOTAL == 0

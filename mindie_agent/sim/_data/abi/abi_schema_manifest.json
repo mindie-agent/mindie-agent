@@ -33,9 +33,9 @@
   ],
   "arch_manifest_pattern": "cann_abi_matrix_{arch}.json",
   "sealed_sha256": {
-    "A2": "77150bd7c271c73371c511085d4b9c658b88a3a642bfe5e156b15e0f0e99cab4",
-    "A3": "1b18e4f08c9229313bd41659ca155d6593209dcafce6ebfa6dbc79a064d64768",
-    "A5": "6d50a5595bbb40c8aef181586552ca72a25e9b24fd085424651fc29ccb4bb164"
+    "A2": "a781da111c8053f5318254d752ef8fc5077964141a52c3868722be752b1f8f7b",
+    "A3": "6f3ae9b1ad384ee3f1d01ff01eafa99883b94d5851d57f286d40ee96c55995e3",
+    "A5": "adbf26e0dea290c9e92c7b9c32e955910ad9d8599a06be477aa56551553c94fa"
   },
   "cann_timeline": {
     "8.0": 800,
@@ -289,6 +289,12 @@
         "launch": "triton"
       },
       {
+        "id": "engram_int8_lookup",
+        "impl": "_engram_int8_gather_dequant_kernel",
+        "symbol": "_engram_int8_gather_dequant_kernel",
+        "launch": "triton"
+      },
+      {
         "id": "engram_uva_lookup",
         "impl": "_engram_host_uva_gather_dequant_kernel",
         "symbol": "_engram_host_uva_gather_dequant_kernel",
@@ -504,6 +510,12 @@
         "symbol": "aclnnIndexerQuantCache"
       },
       {
+        "id": "indexer_compress_epilog_v2",
+        "impl": "indexer_compress_epilog_v2",
+        "symbol": "IndexerCompressEpilogV2",
+        "launch": "ascend_custom_ops"
+      },
+      {
         "id": "index_cache_fold",
         "impl": "_pack_indices_kernel",
         "symbol": "_fold_indexer_rows",
@@ -666,9 +678,21 @@
         "symbol": "aclnnMlaPrologV4WeightNz"
       },
       {
+        "id": "moe_histc",
+        "impl": "aclnnHistc",
+        "symbol": "aclnnHistc",
+        "source": "cann/ops-math@3cc7e5bcbb8a592ee327319692ea390567a8dac6:math/histogram_v2/op_api/aclnn_histc.h#L34"
+      },
+      {
         "id": "moe_permute",
         "impl": "aclnnMoeTokenPermute",
         "symbol": "aclnnMoeTokenPermute"
+      },
+      {
+        "id": "moe_repeat_interleave",
+        "impl": "aclnnRepeatInterleave",
+        "symbol": "aclnnRepeatInterleave",
+        "source": "cann/ops-nn@4c45d0eaf41dc707178b73330fd058131a73e4bd:index/repeat_interleave/op_api/aclnn_repeat_interleave.h#L41"
       },
       {
         "id": "moe_transport_alltoall",
@@ -1576,6 +1600,18 @@
         "launch": "triton"
       },
       {
+        "id": "obs_pack_token_peer",
+        "impl": "_pack_token_peer",
+        "symbol": "_pack_token_peer",
+        "launch": "triton"
+      },
+      {
+        "id": "obs_pack_token_peer_tiled",
+        "impl": "_pack_token_peer_tiled",
+        "symbol": "_pack_token_peer_tiled",
+        "launch": "triton"
+      },
+      {
         "id": "obs_aclnnflatquantv2",
         "impl": "aclnnFlatQuantV2",
         "symbol": "aclnnFlatQuantV2"
@@ -1869,6 +1905,7 @@
       "swiglu_quantize",
       "pool_key_indexer",
       "indexer_quant_cache_c8",
+      "indexer_compress_epilog_v2",
       "sparse_lightning_indexer",
       "quant_lightning_v2",
       "dcp_fp32_indexer",
@@ -1884,6 +1921,8 @@
       "router_gt_scalar",
       "router_swhere",
       "router_index",
+      "moe_histc",
+      "moe_repeat_interleave",
       "qk_stats",
       "qk_apply",
       "triton_pcp_gdn_hupdate",
@@ -1917,6 +1956,7 @@
       "candidate_blocks",
       "index_cache_fold",
       "pool_kernel",
+      "engram_int8_lookup",
       "engram_uva_lookup",
       "causal_conv_arch35",
       "causal_conv_update",
@@ -2758,6 +2798,14 @@
           "val": "obs_pack_t1_peer"
         },
         {
+          "key": "_pack_token_peer",
+          "val": "obs_pack_token_peer"
+        },
+        {
+          "key": "_pack_token_peer_tiled",
+          "val": "obs_pack_token_peer_tiled"
+        },
+        {
           "key": "aclnnFlatQuantV2",
           "val": "obs_aclnnflatquantv2"
         },
@@ -2830,6 +2878,14 @@
         {
           "key": "Index",
           "val": "router_index"
+        },
+        {
+          "key": "HistogramV2",
+          "val": "moe_histc"
+        },
+        {
+          "key": "RepeatInterleave",
+          "val": "moe_repeat_interleave"
         }
       ],
       "tp_qk_norm_native": [
@@ -2988,12 +3044,20 @@
           "val": "engram_index"
         },
         {
+          "key": "_engram_int8_gather_dequant_kernel",
+          "val": "engram_int8_lookup"
+        },
+        {
           "key": "PoolKeyIndexer",
           "val": "pool_key_indexer"
         },
         {
           "key": "aclnnIndexerQuantCache",
           "val": "indexer_quant_cache_c8"
+        },
+        {
+          "key": "IndexerCompressEpilogV2",
+          "val": "indexer_compress_epilog_v2"
         },
         {
           "key": "Add",
@@ -3128,6 +3192,10 @@
         {
           "key": "KvCompressEpilogV2",
           "val": "aclnnKvCompressEpilog"
+        },
+        {
+          "key": "IndexerCompressEpilogV2",
+          "val": "indexer_compress_epilog_v2"
         },
         {
           "key": "ScatterNdUpdateSk",
@@ -4286,9 +4354,9 @@
                     "v": true
                   },
                   {
-                    "f": "op_tail",
-                    "op": "startswith",
-                    "v": "vision."
+                    "f": "attrs_activation_kind",
+                    "op": "ne",
+                    "v": ""
                   }
                 ]
               }
@@ -4788,9 +4856,8 @@
                 "v": "elementwise"
               },
               {
-                "f": "op_id",
-                "op": "endswith",
-                "v": ".attention.residual"
+                "f": "is_vector_binary_add",
+                "v": true
               }
             ]
           },
@@ -5056,7 +5123,7 @@
                 "v": "indexed_attention"
               },
               {
-                "f": "has_dcp_allgather_dep",
+                "f": "dcp_active",
                 "v": true
               },
               {
@@ -5094,9 +5161,20 @@
         },
         {
           "when": {
-            "f": "op_leaf",
-            "op": "startswith",
-            "v": "candidate_sort_prepare"
+            "any": [
+              {
+                "f": "native_kind",
+                "v": "_prepare_local_sort_inputs"
+              },
+              {
+                "f": "source_kernel",
+                "v": "_prepare_local_sort_inputs"
+              },
+              {
+                "f": "semantic_family",
+                "v": "candidate_sort_prepare"
+              }
+            ]
           },
           "emit": [
             "candidate_sort_prepare"
@@ -5327,9 +5405,8 @@
                 "v": "elementwise"
               },
               {
-                "f": "op_id",
-                "op": "endswith",
-                "v": ".gamma_shift"
+                "f": "is_gamma_shift",
+                "v": true
               }
             ]
           },
@@ -5345,14 +5422,12 @@
                 "v": "elementwise"
               },
               {
-                "f": "op_id",
-                "op": "startswith",
-                "v": "dit."
+                "f": "op_role",
+                "v": "denoise"
               },
               {
-                "f": "op_id",
-                "op": "endswith",
-                "v": "_gate_add"
+                "f": "is_vector_binary_add",
+                "v": true
               }
             ]
           },
@@ -5368,8 +5443,20 @@
                 "v": "elementwise"
               },
               {
-                "f": "op_id",
-                "v": "dit.cfg_guidance"
+                "any": [
+                  {
+                    "f": "is_vector_scalar_add",
+                    "v": true
+                  },
+                  {
+                    "f": "native_kind",
+                    "op": "in",
+                    "v": [
+                      "Adds",
+                      "aclnnAdds"
+                    ]
+                  }
+                ]
               }
             ]
           },
@@ -5818,8 +5905,6 @@
                     "f": "source_kernel",
                     "op": "in",
                     "v": [
-                      "_pack_t1_peer",
-                      "_pack_token_peer",
                       "_pack_dcp_output_lse_kernel"
                     ]
                   },
@@ -5847,8 +5932,6 @@
                 "f": "source_kernel",
                 "op": "in",
                 "v": [
-                  "_pack_t1_peer",
-                  "_pack_token_peer",
                   "_pack_dcp_output_lse_kernel"
                 ]
               },
@@ -5879,7 +5962,6 @@
                     "f": "source_kernel",
                     "op": "in",
                     "v": [
-                      "_fused_merge_kernel",
                       "_fused_dcp_lse_combine_kernel"
                     ]
                   }
@@ -5911,7 +5993,6 @@
                 "f": "source_kernel",
                 "op": "in",
                 "v": [
-                  "_fused_merge_kernel",
                   "_fused_dcp_lse_combine_kernel"
                 ]
               }
@@ -6633,9 +6714,8 @@
                 "v": "engram_rh2d"
               },
               {
-                "f": "op_leaf",
-                "op": "startswith",
-                "v": "engram_host_"
+                "f": "engram_storage_mode_present",
+                "v": true
               }
             ]
           },
@@ -9497,6 +9577,17 @@
           ]
         },
         {
+          "symbol": "IndexerCompressEpilogV2",
+          "in": [
+            "-cache",
+            "x",
+            "-slot_mapping"
+          ],
+          "out": [
+            "cache"
+          ]
+        },
+        {
           "symbol": "aclnnQuantLightningIndexerV2",
           "in": [
             "q",
@@ -10207,7 +10298,26 @@
           "motif": "block_sparse_attention"
         },
         {
+          "symbol": "hc_affine",
+          "in": [
+            "-output",
+            "-output"
+          ],
+          "out": [
+            "output"
+          ],
+          "motif": "hc_affine"
+        },
+        {
           "symbol": "hc_sinkhorn",
+          "in": [
+            "-output"
+          ],
+          "out": [
+            "output",
+            "post",
+            "comb"
+          ],
           "motif": "hc_sinkhorn"
         },
         {
@@ -10279,56 +10389,52 @@
         },
         {
           "symbol": "_pack_dcp_output_lse_kernel",
-          "if_arity": [
-            1,
-            1
-          ],
           "if_in0_layout": [
             "ND",
             "TND"
           ],
           "force_nd": true,
-          "append_in_ctrls": [
-            {
-              "role": "lse",
-              "dtype": "fp32",
-              "shape": "out0_prefix2",
-              "quant": "dense"
-            }
-          ],
           "in": [
             "output",
             "lse"
           ],
           "out": [
             "send"
+          ],
+          "arity_in": [
+            {
+              "n": 3,
+              "in": [
+                "output",
+                "softmax_max",
+                "softmax_sum"
+              ]
+            }
           ]
         },
         {
           "symbol": "_pack_dcp_output_lse_batched_kernel",
-          "if_arity": [
-            1,
-            1
-          ],
           "if_in0_layout": [
             "ND",
             "TND"
           ],
           "force_nd": true,
-          "append_in_ctrls": [
-            {
-              "role": "lse",
-              "dtype": "fp32",
-              "shape": "out0_prefix2",
-              "quant": "dense"
-            }
-          ],
           "in": [
             "output",
             "lse"
           ],
           "out": [
             "send"
+          ],
+          "arity_in": [
+            {
+              "n": 3,
+              "in": [
+                "output",
+                "softmax_max",
+                "softmax_sum"
+              ]
+            }
           ]
         }
       ]

@@ -39,6 +39,11 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 from .types import (
     MXFP4_DTYPES,
+    MXFP4_INDEX_DATA_BYTES,
+    MXFP4_INDEX_FORMAT,
+    MXFP4_INDEX_SCALE_BYTES,
+    MXFP4_INDEX_WIDTH,
+    MXFP4_SLOT_COORDS,
     AbiCallContext,
     AbiDescriptor,
     collective_rank_count,
@@ -60,6 +65,22 @@ _RANK_3D = 3
 
 
 def _fp8_indexer_query(query: AbiQueryKey) -> AbiQueryKey:
+    if (
+        tuple(p.role for p in query.operands) == ("q", "k", "w", "q_descale", "k_descale")
+        and query.operands[0].dtype == "fp8_e4m3fn"
+        and query.operands[0].scale_dtype == "fp32"
+    ):
+        q, key, weights, qs, ks = query.operands
+        if (
+            key.dtype != q.dtype or (weights.dtype, qs.dtype, ks.dtype) != ("fp32",) * 3
+            or len(q.shape) != _RANK_3D or len(key.shape) != _RANK_2D or q.shape[-1] != key.shape[-1]
+            or weights.shape != q.shape[:-1] or qs.shape != weights.shape or ks.shape != key.shape[:-1]
+        ):
+            raise ModelingError("quant_indexer_fp8_descale_geometry")
+        return replace(query, operands=(
+            replace(q, quant_mode="per_token_fp8"), replace(key, quant_mode="per_token_fp8", scale_dtype=ks.dtype),
+            dense_port(weights, "w"), dense_port(qs, "q_descale"), dense_port(ks, "k_descale"),
+        ))
     if len(query.operands) != _RANK_3D or not query.outputs:
         return query
     q, w, pk = query.operands
@@ -95,6 +116,24 @@ def _dcp_fp32_indexer_query(call: AbiCallContext, _abi: AbiDescriptor, query: Ab
 
 
 def _pool_key_indexer_query(_call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey:
+    if len(query.operands) == 5:
+        q, k, w, qd, kd = query.operands
+        w = replace(w, dtype="fp16") if q.dtype == "int8" and w.dtype == "bf16" else w
+        return replace(
+            query,
+            operands=tuple(
+                dense_port(p, r)
+                for p, r in zip((q, k, w, qd, kd), ("query", "key", "weights", "q_descale", "k_descale"), strict=True)
+            ),
+            outputs=tuple(
+                replace(p, role=r)
+                for p, r in zip(
+                    query.outputs,
+                    ("sparse_indices", "sparse_values") if len(query.outputs) == _RANK_2D else ("sparse_indices",),
+                    strict=True,
+                )
+            ),
+        )
     if len(query.operands) == _RANK_3D and any(p.quant_mode not in {"dense", "none"} or p.scale_dtype != "none" for p in query.operands[:2]):
         return query
     query = project_ports(query, ("query", "key", "weights"), ("sparse_indices", "sparse_values") if len(query.outputs) == _RANK_2D else ("sparse_indices",))
@@ -115,7 +154,11 @@ def _keypool_pack_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQue
     reqs = call.abi.active_requests.value_or(0)
     if (len(query.outputs) != 1 or reqs <= 0 or len(query.operands[0].shape) != _RANK_2D or len(query.outputs[0].shape) != _RANK_2D
             or not (0 < query.outputs[0].shape[0] <= query.operands[0].shape[0])
-            or not any(dep.endswith(".cann_pool_key_indexer") for dep in call.op.data_deps)):
+            or not any(
+                tensor.port.value == "pool_indices" and tensor.producer.present
+                and tensor.producer.value.value in call.op.data_deps
+                for tensor in call.op.ports.tensor_inputs
+            )):
         return query
     idx, out = query.operands[0], query.outputs[0]
     pos = OperandPortSig.create("positions", "int64", "ND", False, (out.shape[0],), "none", (), "none", ())
@@ -170,23 +213,54 @@ def _region_summary_query(_call: AbiCallContext, abi: AbiDescriptor, query: AbiQ
 
 
 def _mxfp4_index_store_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey:
-    packed, sc_cnt = call.abi.packed_elements.value_or(0), call.source.scale_count.value_or(0)
-    if len(query.operands) != 1 or len(query.outputs) != _RANK_2D or packed <= 0 or sc_cnt <= 0:
+    if len(query.operands) not in {1, _RANK_2D} or len(query.outputs) != _RANK_2D:
         return query
     src, (out, sc) = query.operands[0], query.outputs
-    if (len(src.shape) != _RANK_2D or len(out.shape) != _RANK_2D or out.dtype not in MXFP4_DTYPES or sc.dtype not in _INDEX_SCALE_BYTE_DTYPES
-            or src.shape[1] != out.shape[1] or src.shape[1] % packed or src.shape[0] < out.shape[0] or sc.shape != (out.shape[0], sc_cnt)):
+    if (
+        len(src.shape) != _RANK_2D or src.shape[1] != MXFP4_INDEX_WIDTH
+        or call.abi.packed_elements.value_or(0) != MXFP4_INDEX_FORMAT.packed_elements
+        or call.source.scale_count.value_or(0) != MXFP4_INDEX_SCALE_BYTES
+        or out.dtype not in MXFP4_DTYPES or sc.dtype not in _INDEX_SCALE_BYTE_DTYPES
+    ):
         return query
-    return replace(query, operands=(dense_port(src, "input"), OperandPortSig.create("slots", "int32", "ND", False, (src.shape[0], _RANK_2D), "none", (), "none", ())),
-                   outputs=(replace(out, role="data_cache", dtype="uint8", shape=(out.shape[0], src.shape[1] // packed)), replace(sc, role="scale_cache", dtype="uint8")))
+    stored = call.abi.valid_store_rows.value_or(src.shape[0])
+    if (not 0 <= stored <= src.shape[0] or out.shape != (stored, MXFP4_INDEX_WIDTH)
+            or sc.shape != (stored, MXFP4_INDEX_SCALE_BYTES)):
+        return query
+    coords = (src.shape[0], MXFP4_SLOT_COORDS)
+    slots = OperandPortSig.create("slots", "int32", "ND", False, coords, "none", (), "none", ())
+    if len(query.operands) == _RANK_2D:
+        supplied = query.operands[1]
+        if supplied.role not in {"slots", "slot_mapping", "slot_indices"} or replace(supplied, role="slots") != slots:
+            return query
+    elif call.op.quant.slot_dtype.text_or("") != "int32":
+        return query
+    return replace(
+        query, operands=(dense_port(src, "input"), slots),
+        outputs=(replace(out, role="data_cache", dtype="uint8", shape=(stored, MXFP4_INDEX_DATA_BYTES)),
+                 replace(sc, role="scale_cache", dtype="uint8")),
+    )
 
 
 def _mxfp4_index_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey | None:
     if len(query.operands) == 1 and len(query.outputs) == _RANK_2D:
         src, (data, sc) = query.operands[0], query.outputs
-        if data.dtype in MXFP4_DTYPES and sc.dtype in _INDEX_SCALE_BYTE_DTYPES and data.shape and sc.shape:
-            packed = call.abi.packed_elements.value_or(2)
-            return project_ports(replace(query, operands=(src,), outputs=(replace(data, dtype="int8", shape=(*data.shape[:-1], data.shape[-1] // packed)), replace(sc, dtype="int32", shape=sc.shape[:-1]))), ("input",), ("data", "scale"))
+        rows = prod(src.shape[:-1])
+        if (
+            data.dtype in MXFP4_DTYPES and sc.dtype in _INDEX_SCALE_BYTE_DTYPES
+            and src.shape[-1:] == (MXFP4_INDEX_WIDTH,)
+            and data.shape in {src.shape, (rows, MXFP4_INDEX_WIDTH)}
+            and sc.shape == (*data.shape[:-1], MXFP4_INDEX_SCALE_BYTES)
+            and call.abi.packed_elements.value_or(0) == MXFP4_INDEX_FORMAT.packed_elements
+            and call.source.scale_count.value_or(0) == MXFP4_INDEX_SCALE_BYTES
+        ):
+            # The kernel flattens all leading axes into one row index, and
+            # returns four E8M0 bytes via a single INT32 store per row.
+            return project_ports(replace(
+                query, operands=(replace(src, shape=(rows, MXFP4_INDEX_WIDTH)),),
+                outputs=(replace(data, dtype="int8", shape=(rows, MXFP4_INDEX_DATA_BYTES)),
+                         replace(sc, dtype="int32", shape=(rows,))),
+            ), ("input",), ("data", "scale"))
     return None
 
 
@@ -249,14 +323,56 @@ def _candidate_gather_query(_call: AbiCallContext, _abi: AbiDescriptor, query: A
     return None
 
 
-def _dcp_lse_merge_query(_call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey | None:
-    if len(query.outputs) != 1:
+def _dcp_word_pack_query(_call: AbiCallContext, abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey | None:
+    """Project the two-BF16 word view used on the wire without a cast."""
+    if len(query.operands) not in (2, 3) or len(query.outputs) != 1:
         return None
-    out_p = query.outputs[0]
-    dt = query.operands[0].dtype if query.operands else out_p.dtype
-    recv = OperandPortSig.create("recv", dt, "ND", False, out_p.shape, "dense", (), "none", ())
-    return replace(query, operands=(recv, replace(recv, role="local_output"), OperandPortSig.create("local_lse", "fp32", "ND", False, out_p.shape[:2], "dense", (), "none", ())),
-                   outputs=(replace(out_p, role="output", dtype=dt, layout="ND"),))
+    partial, *stats = query.operands
+    send, = query.outputs
+    if (partial.dtype != "bf16" or len(partial.shape) != _RANK_3D or partial.shape[-1] % 2
+            or any(s.dtype != "fp32" or s.shape != partial.shape[:2] for s in stats) or send.dtype != "int32"):
+        return None
+    rows, heads, width = partial.shape
+    if prod(send.shape) != rows * heads * (width // 2 + 1):
+        return None
+    shape = (heads * width // 2,) if abi.symbol == "_pack_t1_peer" else (rows, heads, width // 2)
+    words = OperandPortSig.create("output_words", "int32", "ND", False, shape, "none", (), "none", ())
+    roles = ("lse",) if len(stats) == 1 else ("softmax_max", "softmax_sum")
+    statistics = tuple(
+        replace(dense_port(port, role), layout="ND", shape=(rows, heads, 1))
+        for port, role in zip(stats, roles, strict=True)
+    )
+    return replace(query, operands=(words, *statistics), outputs=(replace(send, role="send", layout="ND"),))
+
+
+def _dcp_fast_merge_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey | None:
+    """Interpret one received packet as two zero-copy strided views."""
+    declarations = call.op.execution.kernels
+    if (not declarations.present or not declarations.value.dcp_lse_merge.present
+            or len(query.operands) != 1 or len(query.outputs) != 1):
+        return None
+    merge = declarations.value.dcp_lse_merge.value
+    recv, = query.operands
+    out, = query.outputs
+    if not merge.fast or recv.dtype != "int32" or len(out.shape) != _RANK_3D or out.dtype != "fp32":
+        return None
+    rows, heads, width = out.shape
+    parts = merge.partitions
+    if recv.shape != (parts, rows * heads * (width // 2 + 1)) or width % 2:
+        return None
+    shape = (parts, heads, rows) if rows == 1 else (parts, rows, heads)
+    vectors = OperandPortSig.create("partial_out", "bf16", "ND", False, (*shape, width), "dense", (), "none", ())
+    lse = OperandPortSig.create("partial_lse", "fp32", "ND", False, shape, "dense", (), "none", ())
+    return replace(query, operands=(vectors, lse), outputs=(replace(out, role="out", layout="ND"),))
+
+
+def _dcp_lse_merge_query(_call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey | None:
+    if len(query.outputs) != 1 or len(query.operands) not in (1, 3):
+        return None
+    # dcp_a2a.py aliases unused pointer slots to recv when HAS_LOCAL is
+    # false. Only live operands require storage or contribute memory work.
+    roles = ("recv",) if len(query.operands) == 1 else ("recv", "local_output", "local_lse")
+    return project_ports(query, roles, ("output",))
 
 
 def _scatter_nd_query(call: AbiCallContext, abi: AbiDescriptor, query: AbiQueryKey) -> AbiQueryKey | None:
@@ -307,8 +423,19 @@ def _hccl_send_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryK
     if len(query.outputs) != 1:
         return None
     out = query.outputs[0]
-    if ((call.op.semantic_kind == "cache_transfer" and call.group_axis == "pp" and len(query.operands) == 1 and out.dtype in _CACHE_TRANSFER)
-            or (call.op.semantic_kind == "pp_p2p" and call.op.op_id == "draft_proposal_transfer" and out.dtype == "int64")) and len(out.shape) == 1 and out.shape[0] > 0:
+    if call.op.semantic_kind == "cache_transfer":
+        if call.group_axis != "pp" or len(query.operands) != 1 or out.dtype not in _CACHE_TRANSFER:
+            return None
+        source, = query.operands
+        count = prod(out.shape)
+        if not out.shape or count <= 0 or source.dtype != out.dtype or prod(source.shape) != count:
+            return None
+        # HcclSend takes a flat count. Both SSA endpoints retain the page or
+        # per-token selection axes needed by their local readers.
+        return replace(query, operands=(replace(dense_port(source, "x"), shape=(count,)),),
+                       outputs=(replace(out, role="y", shape=(count,)),))
+    if (call.op.semantic_kind == "pp_p2p" and len(query.operands) == 1
+            and query.operands[0].dtype == out.dtype == "int64" and len(out.shape) == 1 and out.shape[0] > 0):
         return replace(query, operands=(dense_port(out, "x"),), outputs=(replace(out, role="y"),))
     if call.op.semantic_kind == "pp_p2p" and len(query.operands) == 1 and query.operands[0].dtype == out.dtype and 0 < prod(out.shape, start=1) <= prod(query.operands[0].shape, start=1):
         return replace(query, operands=(replace(dense_port(query.operands[0], "x"), shape=out.shape),), outputs=(replace(out, role="y"),))
@@ -363,6 +490,10 @@ INDEXER_COMM_PROJECTORS: Mapping[str, ProjectorFn] = MappingProxyType({
     PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER: _folded_qli_query,
     cann_symbols.GenericBlockSparseAttentionMetadata: _gbsa_metadata_query,
     cann_symbols.Gather: _candidate_gather_query,
+    "_pack_t1_peer": _dcp_word_pack_query,
+    "_pack_token_peer": _dcp_word_pack_query,
+    "_pack_token_peer_tiled": _dcp_word_pack_query,
+    "_fused_merge_kernel": _dcp_fast_merge_query,
     "_fused_dcp_lse_combine_kernel": _dcp_lse_merge_query,
     "_fused_dcp_lse_combine_head_scatter_kernel": _dcp_lse_merge_query,
     "_C_ascend.npu_scatter_nd_update_sk": _scatter_nd_query,

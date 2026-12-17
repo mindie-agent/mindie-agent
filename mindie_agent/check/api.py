@@ -21,8 +21,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+
+@dataclass(frozen=True, slots=True)
+class FabricPortProbe:
+    """Local TCP bind evidence. A failed probe cannot establish that a port is free."""
+
+    port_pair: tuple[int, int]
+    occupied_ports: tuple[int, ...]
+    unverified_ports: tuple[int, ...]
+
+
 PreflightSeverity = Literal["error", "warning", "info"]
 TensorRole = Literal["routed_expert", "shared_expert", "attention", "lm_head_or_embed", "other"]
+HardwareArch = Literal["A2", "A3", "A5", "A6", "310P"]
+HardwareArchSource = Literal["explicit", "machines_json", "local_probe"]
+QuantizationFamily = Literal["float", "int8", "fp8", "mixed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +91,11 @@ class CheckpointPreflightReport:
     ub_32b_aligned: bool | None
     role_breakdown: tuple[TensorRoleBreakdown, ...]
     issues: tuple[PreflightIssue, ...]
+    hardware_arch: HardwareArch | None = None
+    hardware_arch_source: HardwareArchSource | None = None
+    quantization_family: QuantizationFamily = "float"
+    quantization_schemes: tuple[str, ...] = ()
+    hardware_compatible: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +108,74 @@ class StaleShmEntry:
     stale_candidate: bool
     deletion_authorized: Literal[False] = False
     suggested_cleanup_cmd: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledPackageInfo:
+    """Zero-import package inventory entry from importlib.metadata."""
+
+    name: str
+    version: str
+    location: str | None = None
+    editable: bool = False
+    git_head: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StackInventory:
+    """Fast zero-import Ascend Python/CANN/compiler toolchain inventory."""
+
+    python_executable: str
+    python_version: str
+    packages: tuple[InstalledPackageInfo, ...] = ()
+    toolchains: tuple[tuple[str, str], ...] = ()  # (binary_name, resolved_path)
+    pip_index_url: str | None = None  # sanitized (no userinfo/query)
+    custom_opp_vendors: tuple[str, ...] = ()
+
+
+NetworkEndpointRole = Literal[
+    "git_upstream",
+    "git_mirror",
+    "model_hub",
+    "model_mirror",
+    "pip_index",
+    "proxy",
+]
+NetworkEndpointStatus = Literal[
+    "ok",
+    "timeout",
+    "dns_failed",
+    "refused",
+    "proxy_auth_required",
+    "via_proxy",
+    "unreachable",
+    "skipped",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkEndpointProbe:
+    """Single bounded endpoint reachability observation."""
+
+    name: str
+    role: NetworkEndpointRole
+    host: str
+    port: int
+    reachable: bool
+    status: NetworkEndpointStatus
+    latency_ms: int | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkProbeReport:
+    """Bounded parallel reachability probe for code, model hub, and pip mirrors."""
+
+    offline: bool
+    elapsed_ms: int
+    proxy_env: tuple[str, ...] = ()
+    endpoints: tuple[NetworkEndpointProbe, ...] = ()
+    recommended_mirrors: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +193,10 @@ class HostEnvProbe:
     shm_free_mb: int | None
     ulimit_nofile_soft: int | None
     ulimit_memlock_kb: int | None  # None = unlimited
+    rootinfo_present: bool | None = None
+    ascend_950_topo_present: bool = False
+    fabric_active_net_layers: tuple[int, ...] = ()
+    fabric_clos_net_layers: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +219,8 @@ class EnvCheckReport:
     shm_truncated: bool = False
     deletion_authorized: Literal[False] = False
     host_probe: HostEnvProbe | None = None
+    stack_inventory: StackInventory | None = None
+    network_probe: NetworkProbeReport | None = None
 
 
 @dataclass(frozen=True, slots=True)

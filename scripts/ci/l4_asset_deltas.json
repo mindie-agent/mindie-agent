@@ -1,7 +1,7 @@
 {
   "deltas": [
     {
-      "approval": "L4 \u00a71.3 and Appendix A",
+      "approval": "L4 §1.3 and Appendix A",
       "byte_length": 687442,
       "destination_path": "mindie_agent/profiler/data/ascend_op_abi_registry.json",
       "expected_production_test": "tests/profiler/test_op_abi_registry_v3.py",
@@ -12,48 +12,48 @@
       "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d"
     },
     {
-      "approval": "Campaign III local ABI integration",
-      "byte_length": 238556,
+      "approval": "S6D integrated closure, user requested ABI wiring",
+      "byte_length": 241267,
       "destination_path": "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
-      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
-      "new_sha256": "95a96b4e2372188fd6d52e88d528dd749861135d5311d081d1040417a6f443b2",
+      "expected_production_test": "tests/sim/catalog/test_qwen4_checkpoint_storage.py",
+      "new_sha256": "454282b6828cd94bad01019dcb166acbfc3e77ff097c09c8e29a37940941b621",
       "old_sha256": "4faaa5d0e5a8688bb4c0ecf1fdd46401041d3af7214acf873408132eb7184aa9",
-      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
-      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
-      "source_sha256": "95a96b4e2372188fd6d52e88d528dd749861135d5311d081d1040417a6f443b2"
+      "reason": "Bind declared Engram device lookup and project split HC producer roles onto the sealed affine and Sinkhorn signatures. No dtype relaxation.",
+      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
+      "source_sha256": "454282b6828cd94bad01019dcb166acbfc3e77ff097c09c8e29a37940941b621"
     },
     {
-      "approval": "Campaign III local ABI integration",
-      "byte_length": 684464,
+      "approval": "Stage 3 master rebase",
+      "byte_length": 684593,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a2.json",
-      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
-      "new_sha256": "271decdd2ecc1bd12b531cbf9278bdecd4b643df874e7edce5e1d2307d127cc5",
+      "expected_production_test": "tests/sim/hygiene/test_arch_governance_rules.py",
+      "new_sha256": "c6c394d15eef214f419fe654a7f197ef1ff0d3e89ca0d58311c90273832fbdfc",
       "old_sha256": "1a502d401bd45eb28aee8a57f5c63f228c8ff88e2b1bbe34cc2a2c7e2854aefe",
-      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
-      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
-      "source_sha256": "271decdd2ecc1bd12b531cbf9278bdecd4b643df874e7edce5e1d2307d127cc5"
+      "reason": "Rebase Stage 3 onto master usability baseline (dfb14b381)",
+      "source_commit": "4d59ab032c9459783ff895e6354fdb4e7267dc7d",
+      "source_sha256": "c6c394d15eef214f419fe654a7f197ef1ff0d3e89ca0d58311c90273832fbdfc"
     },
     {
-      "approval": "Campaign III local ABI integration",
-      "byte_length": 962741,
+      "approval": "Stage 3 master rebase",
+      "byte_length": 975461,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a3.json",
-      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
-      "new_sha256": "dc5dda91b07a9d2b1579b92f3e9e4af1e0a42ddd1a159f2553e6a088791f55d2",
+      "expected_production_test": "tests/sim/hygiene/test_arch_governance_rules.py",
+      "new_sha256": "198edba1f9d90ae3499e610891e8340c5d2d41ac47a71e4668b52567243e0df6",
       "old_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
-      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
-      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
-      "source_sha256": "dc5dda91b07a9d2b1579b92f3e9e4af1e0a42ddd1a159f2553e6a088791f55d2"
+      "reason": "Rebase Stage 3 onto master usability baseline (dfb14b381)",
+      "source_commit": "4d59ab032c9459783ff895e6354fdb4e7267dc7d",
+      "source_sha256": "198edba1f9d90ae3499e610891e8340c5d2d41ac47a71e4668b52567243e0df6"
     },
     {
-      "approval": "Campaign III local ABI integration",
-      "byte_length": 1092743,
+      "approval": "S6D integrated closure, user requested ABI wiring",
+      "byte_length": 1109830,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a5.json",
-      "expected_production_test": "tests/sim/hub/test_c3_recurrent_and_sharedkv_abi.py",
-      "new_sha256": "c495bde5e1da29fba64ff9fe905ff7115fc0ffc6d801df5826e5aec42b22b979",
+      "expected_production_test": "tests/sim/catalog/test_qwen4_checkpoint_storage.py",
+      "new_sha256": "e8449e13957a1c10ec740307e82030d4ee4348e6c1c1e51c1cde4736d5b0153a",
       "old_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
-      "reason": "Bind FLA recurrent V2 and A3 SharedKV metadata and decode, retaining pinned quantized ports, with verification restricted to measured combinations",
-      "source_commit": "a58f74b2fcc6fa7dcde0567c7d1f14528bca55ef",
-      "source_sha256": "c495bde5e1da29fba64ff9fe905ff7115fc0ffc6d801df5826e5aec42b22b979"
+      "reason": "Admit the A5 group-32 MXFP8 and E8M0 branch of the registered Engram lookup kernel. Same pinned 0c99d3fc source and SHA256, lines 62-100. Preserve the INT8 and FP32 signature.",
+      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
+      "source_sha256": "e8449e13957a1c10ec740307e82030d4ee4348e6c1c1e51c1cde4736d5b0153a"
     },
     {
       "approval": "MP-22 WC-PUB",
@@ -150,20 +150,20 @@
       "byte_length": 69824,
       "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
       "source_sha256": "2f1c4c48391285e2123cbb383514193481352798e3b0320ef1364429d7b31499",
-      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "reason": "Reconcile P01–P20 with isolated same-SKU device microbenchmarks and sealed provenance",
       "approval": "Campaign III - primitives",
       "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch22_a3_9362.json",
       "old_sha256": "8e49f977602888b9039080adcb1c02ac50aa19ccf8ff7b545aefcfbd8e8a4d65",
-      "new_sha256": "814d4e7ec506ac10a8f62a405376b34dd58a1f17b1751079b8789df4e2f8e31d",
-      "byte_length": 107401,
-      "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
-      "source_sha256": "814d4e7ec506ac10a8f62a405376b34dd58a1f17b1751079b8789df4e2f8e31d",
-      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
-      "approval": "Campaign III - primitives",
-      "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
+      "new_sha256": "ae5ca50aa3920dcf1e7000232a2ce5093a8df4900b0fa88bafcd305485fd7788",
+      "byte_length": 110279,
+      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
+      "source_sha256": "ae5ca50aa3920dcf1e7000232a2ce5093a8df4900b0fa88bafcd305485fd7788",
+      "reason": "Phase 1A same-SKU Device Event bands for P01, P15 and P18 with full untrimmed CV and raw capture digests",
+      "approval": "APE-2 Phase 1A L0 calibration",
+      "expected_production_test": "tests/sim/primitives/test_phase1a_l0.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch22_a3_9382.json",
@@ -172,20 +172,20 @@
       "byte_length": 100853,
       "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
       "source_sha256": "62e11b16354830b1a4b818daf959badc6f893618dad3626204f4891437cd2941",
-      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "reason": "Reconcile P01–P20 with isolated same-SKU device microbenchmarks and sealed provenance",
       "approval": "Campaign III - primitives",
       "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch35_a5_950dt.json",
       "old_sha256": "21022a60dd13e27051ca6e7f35acbf1fe8b165cba30166729f9d8782221e1067",
-      "new_sha256": "4f2f01a0127f0d816f029ab2a6df265f1c65526e0a08cecf8d21e403c1d3000d",
-      "byte_length": 394742,
-      "source_commit": "91c2baa5ca1e82bf61006cb9b719ba5b912fbda3",
-      "source_sha256": "4f2f01a0127f0d816f029ab2a6df265f1c65526e0a08cecf8d21e403c1d3000d",
-      "reason": "Campaign III R2: seal clean untrimmed-CV<=5% P18 (graph/env/queued) and P19 push-RTT/MTE3 candidates",
-      "approval": "Campaign III - primitives",
-      "expected_production_test": "tests/sim/operators/test_c3_r2_hccl.py"
+      "new_sha256": "016186f2fc4032aff475759bb858b7938afff9e10c5dc4175f64565ad2d10aee",
+      "byte_length": 411548,
+      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
+      "source_sha256": "016186f2fc4032aff475759bb858b7938afff9e10c5dc4175f64565ad2d10aee",
+      "reason": "Phase 1A same-SKU Device Event bands for P01, P15 and P18 with full untrimmed CV and raw capture digests",
+      "approval": "APE-2 Phase 1A L0 calibration",
+      "expected_production_test": "tests/sim/primitives/test_phase1a_l0.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/arch35_a5_950pr.json",
@@ -194,20 +194,20 @@
       "byte_length": 37265,
       "source_commit": "500d199c2a808b948b1a8c2586e70e0a570cac42",
       "source_sha256": "a64d5048a5067f38a69b254a112734ba68bd5851a6b8191429127c8cd87b2d8f",
-      "reason": "Reconcile P01\u2013P20 with isolated same-SKU device microbenchmarks and sealed provenance",
+      "reason": "Reconcile P01–P20 with isolated same-SKU device microbenchmarks and sealed provenance",
       "approval": "Campaign III - primitives",
       "expected_production_test": "tests/sim/primitives/test_c3_primitives_sealer.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/primitives/manifest.json",
       "old_sha256": "0e8d06d7fecb3b0a6dce6eb300e48912eac587b8f0a8fcaca3195f169fdf7bb9",
-      "new_sha256": "e29ad97f28812b2fb70b743b5821e7e3e291522c412f7d2d5403086916c9f22e",
+      "new_sha256": "0322cab7687483366baecfc16e3b1d9d7e0e23eaa06094ef1c0ba52638e89d3e",
       "byte_length": 5926,
-      "source_commit": "91c2baa5ca1e82bf61006cb9b719ba5b912fbda3",
-      "source_sha256": "e29ad97f28812b2fb70b743b5821e7e3e291522c412f7d2d5403086916c9f22e",
-      "reason": "Campaign III R2: seal clean untrimmed-CV<=5% P18 (graph/env/queued) and P19 push-RTT/MTE3 candidates",
-      "approval": "Campaign III - primitives",
-      "expected_production_test": "tests/sim/operators/test_c3_r2_hccl.py"
+      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
+      "source_sha256": "0322cab7687483366baecfc16e3b1d9d7e0e23eaa06094ef1c0ba52638e89d3e",
+      "reason": "Phase 1A same-SKU Device Event bands for P01, P15 and P18 with full untrimmed CV and raw capture digests",
+      "approval": "APE-2 Phase 1A L0 calibration",
+      "expected_production_test": "tests/sim/primitives/test_phase1a_l0.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/profiles/ascend.json",

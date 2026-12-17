@@ -25,6 +25,7 @@ from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.offload.executor import build_full_package_tarball
 from mindie_agent.profiler.sources.storage_locks import exclusive_lock
+from tests.gates.isolated_python import cold_commands
 from tests.perf.conftest import QWEN_DENSE, QWEN_MOE, ROOT, Workload
 
 pytestmark = pytest.mark.tier1
@@ -58,11 +59,11 @@ def test_cold_cli_help_budget(family, perf):
     perf.scenario(QWEN_DENSE if family == "sim" else QWEN_MOE)
     with perf.stage(f"{family}/cold_help"):
         elapsed = []
-        for _ in range(3):
-            result = _process("-m", "mindie_agent", family, "--help")
+        commands = ((sys.executable, "-B", "-m", "mindie_agent", family, "--help"),) * 3
+        for result in cold_commands(commands, timeout_s=15, cwd=ROOT):
             perf.check("exit_code", 0, result.exit_code, culprit=f"cli: {family} --help",
-                       details=result.stderr.decode(errors="replace")[-2000:])
-            perf.check("usage_emitted", True, b"usage:" in result.stdout.lower(), culprit=f"cli: {family} --help")
+                       details=result.stderr[-2000:])
+            perf.check("usage_emitted", True, "usage:" in result.stdout.lower(), culprit=f"cli: {family} --help")
             elapsed.append(result.elapsed_ms)
         measured = median(elapsed)
         details = {"samples_ms": elapsed, "statistic": "median of fresh Python processes", "imports": {}}

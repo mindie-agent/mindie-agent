@@ -26,6 +26,7 @@ from mindie_agent.sim.ir.leaf_program import (
     SyncEdge,
 )
 from mindie_agent.sim.ir.leaf_specs import KdaParams
+from mindie_agent.sim.ir.op_enums import TransferPipe
 from mindie_agent.sim.ir.total_values import Slot
 
 # ApplyGateInKernel consumes an add for dt_bias, then either a seven-step
@@ -173,6 +174,9 @@ def simulate_recurrent_sample_dag(
                         work_map["hbm_r"] = rr
                     if rw > 0:
                         work_map["hbm_w"] = rw
+                    for cap in stage.caps:
+                        if cap.pipe_name == TransferPipe.HBM_W.value:
+                            cap_map["hbm_w"] = cap.max_rate / w_bpms
         demands.append(work_map)
         caps_list.append(cap_map)
         latencies.append(stage.latency_ms)

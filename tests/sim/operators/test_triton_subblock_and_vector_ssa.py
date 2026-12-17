@@ -22,7 +22,7 @@ from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.hub.evaluator import _typed_engine, leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import _bind_triton_profile
+from mindie_agent.sim.hub.lowering.kernel_spec import bind_triton_profile
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     ModelingError,
@@ -411,7 +411,7 @@ def test_vector_leaf_delegates_triton_program_and_seven_vector_triton_ops(
     assert registry.lookup(routed) is VECTOR_DESCRIPTOR
 
 
-def test_c2b_triton_domain_partition_owns_all_18_kernels_and_typed_domain_specs(
+def test_c2b_triton_domain_partition_owns_all_kernels_and_typed_domain_specs(
     hw_a5: ResolvedHardwareEnv,
 ) -> None:
     registry = DefaultLeafFamilyRegistry()
@@ -432,7 +432,7 @@ def test_c2b_triton_domain_partition_owns_all_18_kernels_and_typed_domain_specs(
             covered.add(kernel)
             assert kernel.value in descriptor.owned_implementation_ids
             op, source = triton_witness(kernel)
-            routed = leaf_occurrence(_bind_triton_profile(op, source), registry)
+            routed = leaf_occurrence(bind_triton_profile(op, source), registry)
             assert routed.family == family
             assert registry.lookup(routed).family_name == family
             program = registry.lookup(routed).kernel.build_program(routed, hw_a5)

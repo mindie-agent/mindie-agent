@@ -9,7 +9,13 @@
 # See the Mulan PSL v2 for more details.
 
 
-"""Typed MX matrix execution and physical traffic accounting."""
+"""Typed MX matrix execution and physical traffic accounting.
+
+[Role] Lower resolved operand layouts, owners and scale planes to a Cube schedule.
+[Invariants] The tile grid, emitted transfers and resource bounds use the same cropped extents.
+[Timeouts & Locks] Bounded in-memory arithmetic without locks.
+[Side-Effect Policy] Return immutable stage descriptions.
+"""
 
 from __future__ import annotations
 
@@ -57,20 +63,34 @@ from mindie_agent.sim.ir.leaf_program import (
     WavePhaseSpec,
 )
 from mindie_agent.sim.ir.leaf_specs import (
+    GroupedMatrixParams,
     MatrixKernelSpec,
     MxQuantEpilogueParams,
     VectorNormKernelSpec,
 )
+from mindie_agent.sim.ir.op_enums import (
+    ActivationOp,
+    DeviceArch,
+    PhysicalLayout,
+    ScalePacking,
+    TransferPipe,
+)
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.operators.matrix.dense_leaf import (
+    MatrixWave,
+    matrix_cold_read_startup_ns,
+    matrix_copy_rate,
     matrix_critical_tile_area,
     matrix_fixpipe_terms,
     matrix_handoff_ms,
     matrix_load_cap,
     matrix_paired_aivs,
     matrix_panel_waves,
+    matrix_split_k,
+    matrix_strided_service,
     matrix_sum_work,
+    matrix_wave,
 )
 from mindie_agent.sim.prediction.runtime.l2_residency import (
     AdmissionMemoryView,
@@ -196,9 +216,10 @@ _DEFAULT_TILE_MN = 128
 # and examples/54_ascend950_fp4_mx_matmul/fp4_mx_matmul_aswt.cpp use 256-wide blocks.
 _MX_WIDE_TILE = 256
 _MX_L1_SLOTS = 2
+# Arch35 wqbmm/weight_quant_tool.h:66, weight_quant_cube_compute.h:319-357.
+# A scale window spans several independent payload panels on MTE2.
+_MX_SCALE_L1_K = 4096
 _MX_MTE1_BYTES_PER_CYCLE = 256
-_MX_FP4_KOUTER_BYTES_PER_CYCLE = 128
-_MX_SCALE_MTE1_BYTES_PER_CYCLE = 64
 _L0C_ELEMENT_BYTES = 4
 _QUANT_MATMUL_L2_BUDGET_FRACTION = 100 / 192
 _INT8_L2_IMPLEMENTATIONS = frozenset({
@@ -262,6 +283,7 @@ _WEIGHT_PORTS = frozenset({"b", "x2", "weight", "weights"})
 _ACTIVATION_SCALES = frozenset({"activation_scale", "activation_scales", "pertoken_scale", "x1_scale",
                                 "scale_a", "per_token_scale"})
 _WEIGHT_SCALES = frozenset({"weight_scale", "weight_scales", "scale", "x2_scale", "scale_b"})
+_WEIGHT_OFFSETS = frozenset({"offset", "weight_offset", "antiquant_offset"})
 _OUTPUT_PORTS = frozenset({"output", "out", "y", "activation", "tensor", "payload"})
 _OUTPUT_SCALES = frozenset({"scale", "scales", "mxscale", "activation_scales"})
 _DEFERRED_PRIMITIVES = ("superkernel", "load3d", "nddma", "dcci", "updatablegraph", "sqcq")
@@ -329,6 +351,9 @@ def _matrix_bytes(abi: PostLoadWeightABI, rows: int, k: int) -> tuple[int, int]:
     if not rows:
         return 0, 0
     payload, padding, scales = abi.physical_matrix_bytes(rows, k, _BITS[abi.resident_format])
+    if abi.storage_format == PhysicalLayout.ND.value and _BITS[abi.resident_format] == 4:
+        # Packed-x2 storage cannot share the tail byte of two adjacent rows.
+        payload = rows * _ceil(k, 2)
     return payload + padding, scales
 
 
@@ -338,6 +363,14 @@ class _Panels:
     misses: int
     scales: int
     scale_misses: int = 0
+
+    def gm_reads(self, payload_ub: bool, scale_ub: bool) -> _Panels:
+        """Each explicitly bound plane has its own residency."""
+        payload = 0 if payload_ub else self.requests - self.scales
+        cold = 0 if payload_ub else self.misses - self.scale_misses
+        scales = 0 if scale_ub else self.scales
+        scale_misses = 0 if scale_ub else self.scale_misses
+        return _Panels(payload + scales, cold + scale_misses, scales, scale_misses)
 
 
 def _panels(
@@ -417,7 +450,12 @@ def _native_tiles(
         tm, tn = shape
         ma, nb = _ceil(m, tm), _ceil(spec.n, tn)
         cube = 2 * matrix_critical_tile_area(m, spec.n, tm, tn, owners) * spec.k / cube_rate
-        supply = (a_bytes * nb + b_bytes * ma) * arch.aic_count / min(ma * nb, owners) / supply_rate
+        # Full tiles execute on the busiest lane until the final wave drains.
+        # A short last M or N strip cannot inflate the full-tile byte count.
+        waves = _ceil(ma * nb, owners)
+        left = waves * a_bytes * min(tm, m) / m * arch.aic_count / supply_rate
+        right = waves * b_bytes * min(tn, spec.n) / spec.n * arch.aic_count / supply_rate
+        supply = left + right
         if activation_copy_rate is not None and not spec.l2_weight_cache_disable:
             supply = max(supply, b_bytes * (ma - 1) / hw.l2_service_bytes_per_s)
         return max(cube, supply), supply
@@ -430,10 +468,29 @@ def _native_tiles(
     )
     max_tn = max(_FRACTAL_NZ_M_ALIGN, _align(spec.n, _FRACTAL_NZ_M_ALIGN))
     tn_floor = min(min_tn, max_tn)
-    return min(((tm, tn) for tm in _ARCH35_TILE_SHAPES for tn in _ARCH35_TILE_WIDTHS
-                if tm * tn * _L0C_ELEMENT_BYTES * l0c_slots <= arch.l0c_bytes
-                and tm <= max(_FRACTAL_NZ_M_ALIGN, _align(m, _FRACTAL_NZ_M_ALIGN))
-                and tn_floor <= tn <= max_tn), key=cost)
+    # Use the wide-N MX template for paired ND operands. Reserve the
+    # double-buffered L0C height for a full block before cropping a tail.
+    # Widths narrower than the base MN block would split the scale strip.
+    paired_nd = (a_abi.scale_pair_padded and b_abi.scale_pair_padded
+                 and b_abi.storage_format == PhysicalLayout.ND.value and spec.transpose_b)
+    heights = tuple(tm for tm in _ARCH35_TILE_SHAPES if tm == _FRACTAL_NZ_M_ALIGN or tm // 2 < m)
+    if paired_nd and _DEFAULT_TILE_MN ** 2 * _L0C_ELEMENT_BYTES * l0c_slots <= arch.l0c_bytes:
+        tn_floor = min(max_tn, _DEFAULT_TILE_MN)
+        heights = (_DEFAULT_TILE_MN,)
+    # The N floor constrains the hardware template, not its last live
+    # strip. When no power of two lies in the interval (e.g. 48..48),
+    # admit the smallest covering template. Keep wider choices out of
+    # the search when an in-range template already fits.
+    widths = tuple(tn for tn in _ARCH35_TILE_WIDTHS if tn >= tn_floor)
+    candidates = (
+        (tm, tn) for tm in heights for tn in widths
+        if (tn <= max_tn or tn == widths[0])
+        and tm * tn * _L0C_ELEMENT_BYTES * l0c_slots <= arch.l0c_bytes
+    )
+    best = min(candidates, key=cost, default=None)
+    if best is None:
+        raise ModelingError("mx_matrix_no_native_tile_fits_l0c")
+    return best
 
 
 def _quant_matmul_l2_tiles(
@@ -596,14 +653,16 @@ def _read_access(
 def _panel_reads(
     rank: int, sector: int, burst: int, panel: _Panels, copy: PipeName, bypass: bool,
     payload_port: TensorPortContract | None, scale_port: TensorPortContract | None, *,
-    packed_scale: bool = False, scale_name: str,
+    packed_scale: bool = False, scale_name: str, scale_copy: PipeName = "mte2_aic",
 ) -> tuple[DirectionalHbmAccess, ...]:
-    if not panel.requests or (payload_port is not None and payload_port.onchip_ub_resident):
+    if not panel.requests:
         return ()
     if panel.scales:
         scales = _Panels(panel.scales, panel.scale_misses, 0)
         scale_name = scale_port.port_name if scale_port is not None and not packed_scale else scale_name
-        scale = _read_access(rank, sector, burst, scales, copy, bypass, operand_port=Slot.of(PortName(scale_name)))
+        scale = _read_access(rank, sector, burst, scales, scale_copy, bypass, operand_port=Slot.of(PortName(scale_name)))
+        if panel.requests == panel.scales:
+            return (scale,)
         payload = _Panels(panel.requests - panel.scales, panel.misses - panel.scale_misses, 0)
         data = _read_access(rank, sector, burst, payload, copy, bypass, operand_port=_operand_port(payload_port))
         return (
@@ -675,7 +734,7 @@ def _cast_vector_ops(size_bytes: int, hw: ResolvedHardwareEnv, arch: DieMicroarc
 
 def _unpack(
     path: _Path, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec, rank: int,
-    aic: tuple[int, ...], aiv: tuple[int, ...], left: int, right: int, waves: int,
+    aic: tuple[int, ...], aiv: tuple[int, ...], left: int, right: int, waves: int, scale_bytes: int,
 ) -> tuple[tuple[LeafStageSpec, ...], int]:
     if not (path.msd or path.expand_both or path.widen_b):
         return (), 0
@@ -692,11 +751,17 @@ def _unpack(
         vector_work = ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", _cast_vector_ops(size, hw, arch)),))
     vector = LeafStageSpec("unpack_operands", vector_work, placement=(PipePlacement("aiv", aiv),))
     if path.widen_b and arch.has_ub_to_l1:
+        # TransMxScaleNdToDnVf gathers one B16 lane per pair of E8M0
+        # values. Use the B16 vector pipe separately from the A8W4 cast.
+        scales = (LeafStageSpec(
+            "transpose_weight_scales", ResourceWorkTerms(aiv_ops_by_dtype=(("fp16", scale_bytes // 2),)),
+            placement=(PipePlacement("aiv", aiv),),
+        ),) if scale_bytes else ()
         to_l1 = LeafStageSpec(
-            "weight_to_l1", ResourceWorkTerms(extended=(PipeWorkTerm("mte3_ub_l1", size, "bytes"),)),
+            "weight_to_l1", ResourceWorkTerms(extended=(PipeWorkTerm("mte3_ub_l1", size + scale_bytes, "bytes"),)),
             latency_ms=waves * matrix_handoff_ms(hw, local=True), placement=(PipePlacement("mte3_ub_l1", aiv),),
         )
-        return (vector, to_l1), 0
+        return (vector, *scales, to_l1), 0
     burst = arch.hbm_burst_granule_bytes
     write = _stage_transfer(rank, size, burst, "write", "mte3")
     read = _stage_transfer(rank, size, burst, "read", "mte2_aic")
@@ -777,63 +842,11 @@ def _fold_k_loop_waves(waves: tuple[TileWaveSpec, ...]) -> tuple[TileWaveSpec, .
     return tuple(folded)
 
 
-def _cold_read_startup_ns(hw: ResolvedHardwareEnv) -> float:
-    """Extract the fixed cold-read RTT intercept from calibrated DMA ramp samples."""
-    samples, _ = hw.routing_dma_ramps
-    if len(samples) < _MX_L1_SLOTS:
-        return 0.0
-    (first_bytes, first_ms), (next_bytes, next_ms) = samples[:_MX_L1_SLOTS]
-    if next_bytes <= first_bytes:
-        return 0.0
-    return max(0.0, first_ms - first_bytes * (next_ms - first_ms) / (next_bytes - first_bytes)) * _NS_PER_MS
-
-
-def _mx_load_cap(
-    hw: ResolvedHardwareEnv,
-    arch: DieMicroarchSpec,
-    active_aic: int,
-    *,
-    a_bytes: int,
-    b_bytes: int,
-    transpose_a: bool,
-    transpose_b: bool,
-    precision: ComputePrecision,
-    scale_bytes: int = 0,
-) -> PipeCapTerm:
-    """Model Arch35 MTE1 L1->L0 rate with FP4 K-outer 128B/cyc cap and serial 64B/cyc MX scale."""
-    if not _uses_arch35_matrix(hw):
-        return matrix_load_cap(
-            hw, arch, active_aic, a_bytes=a_bytes, b_bytes=b_bytes,
-            transpose_b=transpose_b, scale_bytes=scale_bytes,
-        )
-    modes = dict(arch.service_mode_rates_per_s)
-    if hw.rate_overlay.present:
-        modes.update(hw.rate_overlay.value.rates)
-    b_mode = "mte1_l0b_transpose" if transpose_b and "mte1_l0b_transpose" in modes else "mte1_l0b"
-    base = arch.chip_pipe_rate("mte1")
-    if ("mte1_l0a" in modes) != ("mte1_l0b" in modes):
-        raise ModelingError("matrix_load_service_partial_declaration")
-    a_rate, b_rate = (modes["mte1_l0a"], modes[b_mode]) if "mte1_l0a" in modes else (base, base)
-    if _BITS[precision] == 4:
-        k_outer_bps = arch.aic_count * arch.clock_hz * _MX_FP4_KOUTER_BYTES_PER_CYCLE
-        if transpose_a:
-            a_rate = min(a_rate, k_outer_bps)
-        if not transpose_b:
-            b_rate = min(b_rate, k_outer_bps)
-    if min(a_rate, b_rate, active_aic, a_bytes + b_bytes) <= 0:
-        raise ModelingError("matrix_load_service_required")
-    payload_s = a_bytes / a_rate + b_bytes / b_rate
-    scale_bps = arch.aic_count * arch.clock_hz * _MX_SCALE_MTE1_BYTES_PER_CYCLE
-    scale_s = scale_bytes / scale_bps if scale_bytes > 0 else 0.0
-    rate = (a_bytes + b_bytes) / (payload_s + scale_s) * active_aic / arch.aic_count
-    return PipeCapTerm("mte1", rate / 1000.0)
-
-
 def _publish(
     path: _Path, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec, rank: int, spec: MatrixKernelSpec,
     aic: tuple[int, ...], aiv: tuple[int, ...], elements: int, issued_elements: int, owner_waves: int,
     output: int, output_port: Slot[PortName], *, tile_n: int, write: bool, vector_ops: int,
-    splits: int = 1, atomic_split_k: bool = False,
+    splits: int = 1, atomic_split_k: bool = False, output_balance: float = 1.0,
 ) -> tuple[tuple[LeafStageSpec, ...], int, int]:
     burst = arch.hbm_burst_granule_bytes
     if atomic_split_k:
@@ -853,6 +866,7 @@ def _publish(
             in_bytes=issued_elements * _L0C_ELEMENT_BYTES * path.k_groups * splits,
             out_bytes=store_aligned if publication else store_logical,
         )
+        cap = replace(cap, max_rate=cap.max_rate * output_balance)
         if path.local and (spec.n % _FIXPIPE_N_ALIGN or tile_n % _FIXPIPE_N_ALIGN):
             cap = replace(cap, max_rate=cap.max_rate * _FIXPIPE_UNALIGNED_SHARE)
         write_caps: tuple[PipeCapTerm, ...] = (cap,)
@@ -897,6 +911,7 @@ def _publish(
         out_bytes=publication[0].aligned_bytes if publication else fix,
         local=local_passthrough,
     )
+    cap = replace(cap, max_rate=cap.max_rate * output_balance)
     if path.local and (spec.n % _FIXPIPE_N_ALIGN or tile_n % _FIXPIPE_N_ALIGN):
         cap = replace(cap, max_rate=cap.max_rate * _FIXPIPE_UNALIGNED_SHARE)
     stage_fix_bytes: float = 0.0
@@ -1013,8 +1028,11 @@ def _matrix_operand(
         or (port is not None and port.scale_plane == "e8m0_block1x32")
     )
     scale_bytes = _SCALE_BYTES.get("int64" if packed_scale else scale_format, 0)
-    if port is not None and port.scales.packing == "scale_offset" and not packed_scale:
-        scale_bytes = port.scale_bytes // spec.n
+    if port is not None and port.scales.packing == ScalePacking.SCALE_OFFSET.value and not packed_scale and spec.n and spec.k:
+        cells = (spec.n if weight else spec.m) * (_ceil(spec.k, group) if group else 1) * spec.batch_groups
+        scale_bytes, remainder = divmod(port.scale_bytes, cells)
+        if remainder or not scale_bytes:
+            raise ModelingError("matrix_scale_offset_cell_size_invalid")
     elif (weight and spec.n and not packed_scale and not group and not spec.grouped.present
           and port is not None and port.scale_plane == "per_channel_fp32" and len(port.scale_shape) == 3):
         scale_bytes, remainder = divmod(port.scale_bytes, spec.n)
@@ -1226,6 +1244,498 @@ def _quantizer_program(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MxLaunch:
+    """Resolved MX operands, compute path and hardware assigned to a single launch."""
+
+    op: PhysicalKernelOp
+    spec: MatrixKernelSpec
+    hw: ResolvedHardwareEnv
+    arch: DieMicroarchSpec
+    mx: MxQuantEpilogueParams
+    rows: tuple[int, ...]
+    precision: ComputePrecision
+    stream: StreamOverlapContract
+    gated: bool
+    a_abi: PostLoadWeightABI
+    b_abi: PostLoadWeightABI
+    activation_port: TensorPortContract | None
+    weight_port: TensorPortContract | None
+    prologue: LeafStageSpec | None
+    path: _Path
+
+
+@dataclass(frozen=True, slots=True)
+class _MxPanels:
+    """Admitted payload and scale visits and available owners before split-K."""
+
+    a_resident: bool
+    activation_copy_rate: float | None
+    b_resident: bool
+    burst: int
+    deepgemm: bool
+    epilogue: bool
+    group: GroupedMatrixParams | None
+    left: _Panels
+    mx_cube: bool
+    native_tiles: tuple[int, int] | None
+    owners: tuple[int, ...]
+    pipelined: bool
+    rank: int
+    right: _Panels
+    sector: int
+    traffic: _OperandTraffic
+
+
+def _plan_mx_panels(launch: _MxLaunch) -> _MxPanels:
+    op, spec, hw = launch.op, launch.spec, launch.hw
+    arch, mx, rows = launch.arch, launch.mx, launch.rows
+    precision, stream, a_abi = launch.precision, launch.stream, launch.a_abi
+    b_abi, activation_port, weight_port = launch.b_abi, launch.activation_port, launch.weight_port
+    path = launch.path
+    group = spec.grouped.value if spec.grouped.present else None
+    a_resident = activation_port is not None and activation_port.onchip_ub_resident
+    b_resident = weight_port is not None and weight_port.onchip_ub_resident
+    deepgemm = op.abi_binding.implementation_id.startswith("deepgemm_")
+    rank = op.occurrence_key[2]
+    owners = stream.aic_core_partition or tuple(range(arch.aic_count))
+    epilogue = launch.gated or mx.epilogue_activation != ActivationOp.NONE.value or bool(mx.epilogue_quant_dtype)
+    int8_l2 = (
+        op.abi_binding.implementation_id in _INT8_L2_IMPLEMENTATIONS
+        and precision == a_abi.resident_format == b_abi.resident_format == DTypeCode.INT8.value
+        and hw.l2_service_bytes_per_s > 0
+    )
+    pipelined = (
+        group is None
+        and (int8_l2 or path.msd or path.expand_both or path.local)
+        and launch.prologue is None
+        and not any(event.wait_stage for event in stream.wait_events)
+        and not any(event.signal_stage for event in stream.signal_events)
+    )
+    activation_copy_rate = None
+    arch22 = hw.arch_preset == DAV_2201_PRESET or (not hw.arch_preset and hw.soc_arch in {DeviceArch.A2.value, DeviceArch.A3.value})
+    if (pipelined and int8_l2 and arch22
+            and not (a_resident or spec.transpose_a) and spec.transpose_b):
+        per_aic = hw.primitive_band("P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core")
+        if per_aic.found:
+            activation_copy_rate = per_aic.value * arch.aic_count
+    native_tiles = None
+    if pipelined and not (spec.tile_m or spec.tile_n):
+        native_tiles = _native_tiles(spec, hw, arch, spec.m, a_abi, b_abi, precision, len(owners),
+                                     activation_copy_rate=activation_copy_rate, dual_level=path.dual_level)
+    admission_view = hw.admission_memory_view if isinstance(hw, _AdmissionMemoryCarrier) else None
+    if admission_view is None and isinstance(op, _AdmissionMemoryCarrier):
+        admission_view = op.admission_memory_view
+    traffic = _operand_traffic(spec, arch, rows, a_abi, b_abi, deepgemm, rank, admission_view,
+                               native_tiles=native_tiles,
+                               int8_l2_owners=len(owners) if pipelined and int8_l2 else 0)
+    # A single INT8 output tile has no inter-tile L2 reuse and keeps its
+    # operand loads together in the ordinary single-tile DAG.
+    pipelined = pipelined and (not int8_l2 or traffic.tile_count > 1)
+    left, right = traffic.left, traffic.right
+    # MSD splits the original activation once. The second stage reuses
+    # packed rows across N, so its producer must not repeat per tile.
+    if path.msd or path.expand_both:
+        a_payload = sum(_matrix_bytes(a_abi, r, spec.k)[0] for r in rows)
+        left = _Panels(a_payload + left.scales, a_payload + left.scale_misses, left.scales, left.scale_misses)
+    if path.expand_both:
+        b_payload = sum(bool(r) for r in rows) * _matrix_bytes(b_abi, spec.n, spec.k)[0]
+        right = _Panels(b_payload + right.scales, b_payload + right.scale_misses, right.scales, right.scale_misses)
+    mx_cube = a_abi.scale_pair_padded or b_abi.scale_pair_padded
+    sector, burst = arch.l2_sector_bytes, arch.hbm_burst_granule_bytes
+    return _MxPanels(
+        a_resident=a_resident, activation_copy_rate=activation_copy_rate, b_resident=b_resident,
+        burst=burst, deepgemm=deepgemm, epilogue=epilogue, group=group, left=left, mx_cube=mx_cube,
+        native_tiles=native_tiles, owners=owners, pipelined=pipelined, rank=rank, right=right,
+        sector=sector, traffic=traffic,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _MxGrid:
+    """Issued rows, K partitions, Cube waves and actual output extent."""
+
+    active_rows: int
+    aic: tuple[int, ...]
+    aiv: tuple[int, ...]
+    atomic_split_k: bool
+    bypass: bool
+    grid_rows: tuple[int, ...]
+    issued: int
+    k_fractals: int
+    k_issued: int
+    m_issued: int
+    mix_split_k: bool
+    n_issued: int
+    output_bytes: int
+    output_port: Slot[PortName]
+    output_width: int
+    owner_waves: int
+    ports: tuple[TensorPortContract, ...]
+    quantum: int
+    requested_k: int
+    splits: int
+    tm: int
+    tn: int
+    wave: MatrixWave
+    write: bool
+
+
+def _plan_mx_grid(launch: _MxLaunch, plan: _MxPanels) -> _MxGrid:
+    op, spec, hw = launch.op, launch.spec, launch.hw
+    arch, mx, rows = launch.arch, launch.mx, launch.rows
+    precision, stream, a_abi = launch.precision, launch.stream, launch.a_abi
+    b_abi, path = launch.b_abi, launch.path
+    group, mx_cube, owners = plan.group, plan.mx_cube, plan.owners
+    traffic = plan.traffic
+    active_rows = spec.m * spec.batch_groups
+    output_rows = max(active_rows, group.allocated_rows) if group and plan.deepgemm else active_rows
+    output_width = spec.n // 2 if launch.gated else spec.n
+    output_bytes, ports, output_port = _output(spec, mx, op, output_rows, output_width)
+    write = any(not port.onchip_ub_resident for port in ports)
+    quantum = _MX_PAIR if mx_cube else _FRACTAL_NZ_C0_BITS // _BITS[precision]
+    k_issued = _align(spec.k, quantum)
+    k_fractals = k_issued // quantum
+    # The L1 DMA and L0 LoadData extents are independent. Request a full
+    # ND row line when it fits the 256/512 K MX panel family. Explicit
+    # tiling and the resident L1 slot limit remain authoritative.
+    request = _MX_MTE1_BYTES_PER_CYCLE * 8 // _BITS[precision]
+    if mx_cube and b_abi.storage_format == PhysicalLayout.ND.value and spec.transpose_b:
+        request = min(_MX_L1_SLOTS * _MX_WIDE_TILE, arch.l2_line_bytes * 8 // _BITS[b_abi.resident_format])
+    requested_k = spec.tile_k or mx.l1_k_tile or request
+    split_limit = spec.split_k
+    if (group is None and not plan.deepgemm and mx_cube
+            and not (path.widen_b or path.dequant or plan.epilogue or launch.prologue or spec.tile_m or spec.tile_n or spec.tile_k)):
+        split_limit = matrix_split_k(spec, hw, len(owners), traffic.tile_count,
+                                     _align(requested_k, quantum), whole_wave=True)
+    splits = min(split_limit, k_fractals)
+    atomic_split_k = (
+        splits > 1
+        and not (
+            path.dequant or path.widen_b or path.msd or path.expand_both
+            or plan.epilogue or spec.has_bias or launch.prologue is not None
+        )
+        and spec.output_dtype in _FIXPIPE_ATOMIC_ADD_DTYPES
+    )
+    mix_split_k = splits > 1 and not atomic_split_k
+    grid_rows = rows if group or a_abi.storage_format == PhysicalLayout.ND.value else tuple(max(r, spec.padded_m) for r in rows)
+    m_issued = sum(_align(row * (2 if path.msd else 1), _FRACTAL_NZ_M_ALIGN) for row in grid_rows)
+    n_issued = _align(spec.n, _FRACTAL_NZ_M_ALIGN)
+    issued = 2 * m_issued * n_issued * k_issued
+    owner_tiles = traffic.tile_count * splits
+    aic = owners[:owner_tiles]
+    if path.dequant or path.widen_b or path.expand_both or plan.epilogue:
+        aiv = matrix_paired_aivs(stream, arch, aic, both=path.local or path.msd or path.widen_b)
+    elif mix_split_k:
+        aiv_pool = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+        aiv = aiv_pool[:min(len(aiv_pool), _MX_L1_SLOTS * traffic.tile_count)]
+    else:
+        aiv = ()
+    default_m, default_n = plan.native_tiles or (_DEFAULT_TILE_MN, _DEFAULT_TILE_MN)
+    tm = _align(min(max(grid_rows), spec.tile_m or (group.base_m if group else 0) or default_m), _FRACTAL_NZ_M_ALIGN)
+    tn = _align(min(spec.n, spec.tile_n or (group.base_n if group else 0) or default_n), _FRACTAL_NZ_M_ALIGN)
+    wave = matrix_wave(grid_rows, spec.n, tm, tn, len(aic), k_fractals, splits,
+                       a_bits=_BITS[precision], b_bits=_BITS[precision], msd=path.msd)
+    owner_waves = wave.waves
+    bypass = spec.l2_weight_cache_disable or max(rows) <= tm
+    return _MxGrid(
+        active_rows=active_rows, aic=aic, aiv=aiv, atomic_split_k=atomic_split_k, bypass=bypass,
+        grid_rows=grid_rows, issued=issued, k_fractals=k_fractals, k_issued=k_issued, m_issued=m_issued,
+        mix_split_k=mix_split_k, n_issued=n_issued, output_bytes=output_bytes, output_port=output_port,
+        output_width=output_width, owner_waves=owner_waves, ports=ports, quantum=quantum,
+        requested_k=requested_k, splits=splits, tm=tm, tn=tn, wave=wave, write=write,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _MxReads:
+    """Port-resolved GM traffic with independent cold and warm service ceilings."""
+
+    a_scale_ub: bool
+    accesses: tuple[DirectionalHbmAccess, ...]
+    activation_reads: tuple[DirectionalHbmAccess, ...]
+    aiv_mx_scale: bool
+    auxiliary: tuple[DirectionalHbmAccess, ...]
+    b_scale_ub: bool
+    caps: tuple[PipeCapTerm, ...]
+    cold_hbm_bps: float
+    read_stage: LeafStageSpec
+    warm_mte2_bps: float
+    weight_gm: _Panels
+    weight_reads: tuple[DirectionalHbmAccess, ...]
+
+
+def _plan_mx_reads(launch: _MxLaunch, plan: _MxPanels, grid: _MxGrid) -> _MxReads:
+    op, spec, hw = launch.op, launch.spec, launch.hw
+    arch, b_abi, activation_port = launch.arch, launch.b_abi, launch.activation_port
+    weight_port, path = launch.weight_port, launch.path
+    burst, rank, sector = plan.burst, plan.rank, plan.sector
+    aic, aiv, wave = grid.aic, grid.aiv, grid.wave
+    a_scale = _port(op.input_ports, _ACTIVATION_SCALES)
+    b_scale = _port(op.input_ports, _WEIGHT_SCALES)
+    a_scale_ub = a_scale.onchip_ub_resident if a_scale is not None else plan.a_resident
+    b_scale_ub = launch.prologue is None and (b_scale.onchip_ub_resident if b_scale is not None else plan.b_resident)
+    activation_reads = _panel_reads(
+        rank, sector, burst, plan.left.gm_reads(plan.a_resident, a_scale_ub),
+        "mte2_aiv" if path.msd or path.expand_both else "mte2_aic", False,
+        activation_port, a_scale, scale_name="scale_a",
+    )
+    tag_bypass = spec.l2_weight_cache_disable and weight_port is None
+    aiv_mx_scale = path.widen_b and b_abi.scale_pair_padded and arch.has_ub_to_l1
+    weight_gm = plan.right.gm_reads(plan.b_resident, b_scale_ub)
+    weight_reads = _panel_reads(
+        rank, burst if grid.bypass else sector, burst, weight_gm,
+        "mte2_aiv" if path.widen_b or path.expand_both else "mte2_aic", tag_bypass,
+        weight_port, b_scale, scale_name="scale_b", packed_scale=launch.prologue is not None,
+        scale_copy="mte2_aiv" if aiv_mx_scale else "mte2_aic",
+    )
+    caps: tuple[PipeCapTerm, ...] = ()
+    if plan.activation_copy_rate and plan.pipelined:
+        activation_reads = tuple(replace(access, l2_hits_on_copy_pipe=True) for access in activation_reads)
+    auxiliary: tuple[DirectionalHbmAccess, ...] = ()
+    offset = _port(op.input_ports, _WEIGHT_OFFSETS)
+    if offset and offset.physical_bytes:
+        if weight_port and weight_port.scales.packing == ScalePacking.SCALE_OFFSET.value:
+            raise ModelingError("matrix_offset_declared_twice")
+        if not offset.onchip_ub_resident:
+            auxiliary += (_stage_transfer(rank, offset.physical_bytes, burst, "read", "mte2_aic",
+                                          port=_operand_port(offset)),)
+    if spec.has_bias:
+        bias = _port(op.input_ports, frozenset({"bias"}))
+        if bias is None or not bias.onchip_ub_resident:
+            size = bias.physical_bytes if bias else spec.n * _L0C_ELEMENT_BYTES
+            auxiliary += (_stage_transfer(rank, size, burst, "read", "mte2_aic", port=_operand_port(bias)),)
+    accesses = activation_reads + weight_reads + auxiliary
+    cold_hbm_bps = 0.0
+    warm_mte2_bps = 0.0
+    owner_copy_ms = 0.0
+    if accesses:
+        nominal_mte2 = matrix_copy_rate(hw, arch, len(aic))
+        warm = hw.warm_aic_mte2_bw(len(aic))
+        if warm.found:
+            warm_mte2_bps = min(nominal_mte2, warm.value)
+        else:
+            hit_band = hw.primitive_band("P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core")
+            warm_mte2_bps = min(nominal_mte2, hit_band.value * len(aic)) if hit_band.found else nominal_mte2
+        if plan.activation_copy_rate and plan.pipelined:
+            warm_mte2_bps = min(warm_mte2_bps, plan.activation_copy_rate * len(aic) / arch.aic_count)
+        if wave.copy < 1:
+            # The busiest owner advances at the unshared MTE2 rate.
+            # Enforce that time per K panel, independently of how the
+            # aggregate DMA's residual sectors are assigned to the tail.
+            logical = sum(x.logical_bytes for x in accesses if x.copy_pipe == TransferPipe.MTE2_AIC.value)
+            owner_copy_ms = logical * _MS_PER_SECOND / (wave.copy * warm_mte2_bps)
+        nominal_hbm_r = arch.hbm_read_gbps * 1e9
+        hbm_r_bps = min(nominal_hbm_r, hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(nominal_hbm_r))
+        if path.widen_b or path.expand_both:
+            aiv_dram = next((rate for mode, rate in arch.service_mode_rates_per_s if mode == TransferPipe.MTE2_AIV_DRAM.value), 0.0)
+            cold_hbm_bps = min(hbm_r_bps, aiv_dram) if aiv_dram > 0 else hbm_r_bps
+        else:
+            cold = hw.cold_aic_hbm_bw(len(aic))
+            if cold.found:
+                cold_hbm_bps = min(hbm_r_bps, cold.value)
+            else:
+                aic_dram = next((rate for mode, rate in arch.service_mode_rates_per_s if mode == TransferPipe.MTE2_AIC_DRAM.value), 0.0)
+                cold_hbm_bps = min(hbm_r_bps, aic_dram) if aic_dram > 0 else hbm_r_bps
+            cold_hbm_bps = min(cold_hbm_bps, warm_mte2_bps)
+        if cold_hbm_bps > 0:
+            caps += (PipeCapTerm("hbm_r", cold_hbm_bps / 1000.0, rate_scope="chip_total"),)
+        if warm_mte2_bps > 0:
+            caps += (PipeCapTerm("mte2_aic", warm_mte2_bps / 1000.0, rate_scope="chip_total"),)
+    placement: tuple[PipePlacement, ...] = (PipePlacement("mte2_aic", aic),)
+    if any(access.copy_pipe == TransferPipe.MTE2_AIV.value for access in accesses):
+        placement += (PipePlacement("mte2_aiv", aiv),)
+    read_stage = LeafStageSpec("gm_read", hbm_accesses=accesses, placement=placement, caps=caps,
+                               latency_ms=owner_copy_ms, latency_from_first_service=bool(owner_copy_ms),
+                               stage_role=StageRole.GM_READ)
+    return _MxReads(
+        a_scale_ub=a_scale_ub, accesses=accesses, activation_reads=activation_reads,
+        aiv_mx_scale=aiv_mx_scale, auxiliary=auxiliary, b_scale_ub=b_scale_ub, caps=caps,
+        cold_hbm_bps=cold_hbm_bps, read_stage=read_stage, warm_mte2_bps=warm_mte2_bps,
+        weight_gm=weight_gm, weight_reads=weight_reads,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _MxLoads:
+    """Resident L1 and L0 panels with serial MTE2 operand service."""
+
+    cold_hbm_bps: float
+    elapsed_copy: bool
+    l0_k: int
+    l0_slots: int
+    l1_slots: int
+    left_payload: int
+    load: LeafStageSpec
+    panel_k: int
+    read_stage: LeafStageSpec
+    right_payload: int
+    scale_k: int
+    scale_l1: int
+    step_bytes: int
+
+
+def _plan_mx_loads(launch: _MxLaunch, plan: _MxPanels, grid: _MxGrid, reads: _MxReads) -> _MxLoads:
+    spec, hw, arch = launch.spec, launch.hw, launch.arch
+    mx, precision, a_abi = launch.mx, launch.precision, launch.a_abi
+    b_abi, path = launch.b_abi, launch.path
+    left, mx_cube, right = plan.left, plan.mx_cube, plan.right
+    aic, grid_rows, k_issued = grid.aic, grid.grid_rows, grid.k_issued
+    m_issued, n_issued, quantum = grid.m_issued, grid.n_issued, grid.quantum
+    requested_k, splits, tm = grid.requested_k, grid.splits, grid.tm
+    tn, wave = grid.tn, grid.wave
+    cold_hbm_bps, read_stage, warm_mte2_bps = reads.cold_hbm_bps, reads.read_stage, reads.warm_mte2_bps
+    weight_gm, weight_reads = reads.weight_gm, reads.weight_reads
+    left_payload, right_payload = left.requests - left.scales, right.requests - right.scales
+    l0a_bytes = _ceil(m_issued * _ceil(spec.n, tn) * k_issued * _BITS[precision], 8)
+    l0b_bytes = _ceil(n_issued * sum(_ceil(r, tm) for r in grid_rows) * k_issued * _BITS[precision], 8)
+    l0_scale_a = (
+        m_issued * _ceil(spec.n, tn) * _ceil(k_issued, a_abi.scale_group_size) * a_abi.scale_elem_bytes
+        if a_abi.scale_group_size > 0 and (a_abi.scale_pair_padded or a_abi.aux_bytes_fixed_per_tensor) else 0
+    )
+    l0_scale_b = (
+        n_issued * sum(_ceil(r, tm) for r in grid_rows) * _ceil(k_issued, b_abi.scale_group_size) * b_abi.scale_elem_bytes
+        if b_abi.scale_group_size > 0 and (b_abi.scale_pair_padded or b_abi.aux_bytes_fixed_per_tensor) else 0
+    )
+    scale_bytes = l0_scale_a + l0_scale_b
+    load_cap = matrix_load_cap(
+        hw, arch, len(aic), a_bytes=l0a_bytes, b_bytes=l0b_bytes,
+        transpose_a=spec.transpose_a, transpose_b=spec.transpose_b,
+        fp4=_BITS[precision] == 4, scale_bytes=scale_bytes, native_mx=path.local,
+        l0_fractions=wave.l0_fractions, scale_a_bytes=l0_scale_a,
+    )
+    transferred = l0a_bytes + l0b_bytes + (scale_bytes if path.local else 0)
+    load = LeafStageSpec("load_operands", ResourceWorkTerms(mte1_bytes=transferred),
+                         caps=(load_cap,), placement=(PipePlacement("mte1", aic),), stage_role=StageRole.LOAD_L0)
+    l1_slots = _A5_L1_SLOTS if path.local else _MX_L1_SLOTS
+    scale_rows = tm * a_abi.scale_pair_padded + tn * b_abi.scale_pair_padded
+    slice_k = _ceil(grid.k_fractals, splits) * quantum
+    scale_k = min(_MX_SCALE_L1_K, slice_k)
+    scale_slots = min(_MX_L1_SLOTS, _ceil(slice_k, scale_k))
+    scale_l1 = scale_slots * scale_rows * scale_k // _MX_GROUP
+    l1_available = arch.l1_bytes - scale_l1
+    step_bytes = sum(sum(_matrix_bytes(abi, extent, quantum)) for abi, extent in ((a_abi, tm), (b_abi, tn)))
+    step_bytes -= scale_rows * quantum // _MX_GROUP
+    if path.widen_b:
+        step_bytes += tn * quantum // 2
+    if mx_cube and step_bytes * _ceil(requested_k, quantum) * l1_slots > l1_available:
+        # Keep the continuous K extent and use the two physical ping-pong
+        # buffers before shrinking a panel to make room for prefetch.
+        l1_slots = _MX_L1_SLOTS
+    resident_k = l1_available // (l1_slots * step_bytes) * quantum
+    if not (spec.tile_k or mx.l1_k_tile):
+        while requested_k > resident_k and requested_k > quantum:
+            requested_k //= 2
+    if path.k_groups > 1 and not spec.tile_k:
+        group_k = mx.weight_scale_group_size if path.dual_level else _FP8_GROUP
+        requested_k = min(requested_k, group_k)
+    slice_fractals = grid.k_fractals // splits
+    max_panel_k = slice_fractals * quantum if splits > 1 else k_issued
+    panel_k = min(_align(requested_k, quantum), resident_k, max_panel_k)
+    if panel_k <= 0:
+        raise ModelingError("quant_matrix_l1_cannot_hold_fractal")
+    elapsed_copy = False
+    if (mx_cube and cold_hbm_bps and weight_reads and b_abi.storage_format == PhysicalLayout.ND.value
+            and spec.transpose_b and weight_reads[0].copy_pipe == TransferPipe.MTE2_AIC.value):
+        # A transposed view of [N,ceil(K/64),2] retains the original
+        # K-contiguous pitch. Scale and payload DMAs have different K.
+        bits = _BITS[b_abi.resident_format]
+        weight_s = matrix_strided_service(
+            hw, weight_gm.misses - weight_gm.scale_misses, _ceil(panel_k * bits, 8), _ceil(spec.k * bits, 8),
+            bypass=spec.l2_weight_cache_disable, contiguous_rate=cold_hbm_bps,
+        )
+        if weight_gm.scale_misses:
+            weight_s += matrix_strided_service(
+                hw, weight_gm.scale_misses, scale_k // _MX_GROUP, 2 * _ceil(spec.k, _MX_PAIR),
+                bypass=spec.l2_weight_cache_disable, contiguous_rate=cold_hbm_bps,
+            )
+        misses = sum(access.dram_service_bytes for access in reads.accesses if access.copy_pipe == TransferPipe.MTE2_AIC.value)
+        cold_s = weight_s + (misses - weight_gm.misses) / cold_hbm_bps
+        # Like the dense full-grid 2D path, the elapsed P01 surface
+        # includes first service. A partial grid still needs its own ramp.
+        elapsed_copy = len(aic) == arch.aic_count and weight_s > weight_gm.misses / cold_hbm_bps
+        # A and B issue serially on each MTE2. Overlap each operand's
+        # outstanding DRAM requests with its own L2 hits and line fills.
+        warm_cap = warm_mte2_bps
+        a_bytes = sum(access.aligned_bytes for access in reads.activation_reads if access.copy_pipe == TransferPipe.MTE2_AIC.value)
+        b_bytes = sum(access.aligned_bytes for access in weight_reads)
+        copy_s = max(a_bytes / warm_cap, cold_s - weight_s) + max(b_bytes / warm_cap, weight_s)
+        # Bind the incremental cold service only to outstanding misses.
+        # A live replay that resolves all accesses to L2 retains warm BW.
+        cold_hbm_bps = misses / cold_s
+        read_rate = misses / copy_s if weight_s > b_bytes / warm_cap else cold_hbm_bps
+        read_stage = replace(read_stage, caps=(PipeCapTerm("hbm_r", read_rate / _MS_PER_SECOND), *reads.caps[1:]))
+    # One L1 stage can supply multiple ping-pong LoadData microtiles.
+    # Limit their K in whole NZ fractals, independently for A and B.
+    l0_slots = 2 if path.local else 1
+    l0_k = min(panel_k, arch.l0a_bytes * 8 // (l0_slots * tm * _BITS[precision]),
+               arch.l0b_bytes * 8 // (l0_slots * tn * _BITS[precision]))
+    l0_k = l0_k // quantum * quantum
+    if not l0_k:
+        raise ModelingError("quant_matrix_l0_cannot_hold_fractal")
+    return _MxLoads(
+        cold_hbm_bps=cold_hbm_bps, elapsed_copy=elapsed_copy, l0_k=l0_k, l0_slots=l0_slots,
+        l1_slots=l1_slots, left_payload=left_payload, load=load, panel_k=panel_k, read_stage=read_stage,
+        right_payload=right_payload, scale_k=scale_k, scale_l1=scale_l1, step_bytes=step_bytes,
+    )
+
+
+def _mx_memory(
+    launch: _MxLaunch, plan: _MxPanels, grid: _MxGrid, reads: _MxReads, loads: _MxLoads,
+    stages: tuple[LeafStageSpec, ...], total: ResourceWorkTerms, l1_bytes: int, workspace: int,
+) -> MemoryFootprintDelta:
+    spec, arch, mx = launch.spec, launch.arch, launch.mx
+    precision, path = launch.precision, launch.path
+    aic, aiv, tm = grid.aic, grid.aiv, grid.tm
+    tn = grid.tn
+    l0_k = loads.l0_k
+    if grid.mix_split_k:
+        workspace += grid.active_rows * spec.n * grid.splits * _L0C_ELEMENT_BYTES
+    elif not path.local and (path.dequant or plan.epilogue):
+        workspace += min(_QUANT_RING_BYTES, _MX_L1_SLOTS * len(aic) * tm * tn * _L0C_ELEMENT_BYTES)
+    l0c_slots = _DUAL_L0C_SLOTS if path.dual_level else _A5_L0C_SLOTS if path.local else 1
+    l0c = tm * tn * _L0C_ELEMENT_BYTES * l0c_slots
+    if l0c > arch.l0c_bytes:
+        raise ModelingError(f"quant_matrix_l0c_capacity:{l0c}>{arch.l0c_bytes}")
+    ub_peak = 0
+    if aiv:
+        aiv_per_aic = max(1, len(aiv) // len(aic))
+        if path.widen_b:
+            ub_peak = max(
+                ub_peak,
+                _MX_L1_SLOTS * _ceil(_ceil(tn, aiv_per_aic) * l0_k * _MX_UNPACK_UB_NIBBLES, 2),
+            )
+            if reads.aiv_mx_scale:
+                # One input and one transposed scale panel per paired vector.
+                ub_peak += 2 * _ceil(tn, aiv_per_aic) * loads.scale_k // _MX_GROUP
+        if path.msd:
+            ub_peak = max(ub_peak, _MX_L1_SLOTS * _ceil(tm, aiv_per_aic) * l0_k)
+        if path.expand_both:
+            ub_peak = max(
+                ub_peak,
+                _ceil((_ceil(tm, aiv_per_aic) + _ceil(tn, aiv_per_aic)) * l0_k * _MX_UNPACK_UB_NIBBLES, 2),
+            )
+        if path.dequant or plan.epilogue or grid.mix_split_k:
+            out_elem = _ceil(_BITS[mx.epilogue_quant_dtype or spec.output_dtype], 8)
+            accum_slots = _MX_L1_SLOTS if path.k_groups > 1 else 1
+            ub_peak = max(
+                ub_peak,
+                _ceil(tm, aiv_per_aic) * tn * (accum_slots * _L0C_ELEMENT_BYTES + out_elem)
+                + tn * _L0C_ELEMENT_BYTES,
+            )
+        ub_peak = min(arch.ub_bytes, ub_peak)
+    return MemoryFootprintDelta(
+        workspace_peak_bytes=max(launch.op.workspace_bytes, workspace),
+        l1_peak_bytes=l1_bytes, l0c_peak_bytes=l0c,
+        l0a_peak_bytes=loads.l0_slots * tm * l0_k * _BITS[precision] // 8,
+        l0b_peak_bytes=loads.l0_slots * tn * l0_k * _BITS[precision] // 8,
+        ub_peak_bytes=ub_peak,
+        l2_working_set_bytes=plan.traffic.working_set, l2_hit_bytes=int(total.l2_bytes),
+        l2_miss_bytes=sum(access.miss_bytes for stage in stages for access in stage.hbm_accesses),
+        hbm_read_bytes=int(total.hbm_read_bytes), hbm_write_bytes=int(total.hbm_write_bytes),
+    )
+
+
 class MxQuantMatrix:
     """Lower a resolved matrix ABI to a bounded sequence of resource stages."""
 
@@ -1251,9 +1761,12 @@ class MxQuantMatrix:
             return _quantizer_program(op, hw, arch, stream, capture)
         if spec.kind != "matrix":
             raise ValueError(f"mx_matrix_spec_required:{spec.kind}")
-        if min(spec.m, spec.n, spec.k) < 0 or spec.split_k < 1 or (spec.grouped.present and spec.split_k > 1):
+        if (min(spec.m, spec.n, spec.k, spec.padded_m, spec.tile_m, spec.tile_n, spec.tile_k) < 0
+                or spec.split_k < 1 or (spec.grouped.present and spec.split_k > 1)):
             raise ValueError("mx_matrix_invalid_geometry_or_split_k")
         mx = spec.mx_quant.value_or(MxQuantEpilogueParams())
+        if min(mx.l1_k_tile, mx.weight_scale_group_size, mx.activation_scale_group_size) < 0:
+            raise ModelingError("mx_matrix_negative_panel_or_group")
         a = _port(op.input_ports, _ACTIVATION_PORTS)
         b = _port(op.input_ports, _WEIGHT_PORTS)
         aiv = stream.aiv_core_partition or tuple(range(arch.aiv_count))
@@ -1294,23 +1807,11 @@ class MxQuantMatrix:
         )
         if gated and spec.n % 2:
             raise ValueError("mx_matrix_gate_requires_even_width")
-        work, memory, stages, waves, ports, bound, tiling, floor, double_buffer = self._stages(
-            op,
-            spec,
-            hw,
-            arch,
-            mx,
-            rows,
-            precision,
-            stream,
-            gated,
-            a_abi,
-            b_abi,
-            a,
-            b,
-            prologue,
-            path,
+        launch = _MxLaunch(
+            op=op, spec=spec, hw=hw, arch=arch, mx=mx, rows=rows, precision=precision, stream=stream,
+            gated=gated, a_abi=a_abi, b_abi=b_abi, activation_port=a, weight_port=b, prologue=prologue, path=path,
         )
+        work, memory, stages, waves, ports, bound, tiling, floor, double_buffer = self._stages(launch)
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key,
             op.source_logical_ids,
@@ -1344,24 +1845,8 @@ class MxQuantMatrix:
             useful_flops=Metric.present(((precision, 2 * spec.batch_groups * spec.m * spec.n * spec.k),)),
         )
 
-    def _stages(
-        self,
-        op: PhysicalKernelOp,
-        spec: MatrixKernelSpec,
-        hw: ResolvedHardwareEnv,
-        arch: DieMicroarchSpec,
-        mx: MxQuantEpilogueParams,
-        rows: tuple[int, ...],
-        precision: ComputePrecision,
-        stream: StreamOverlapContract,
-        gated: bool,
-        a_abi: PostLoadWeightABI,
-        b_abi: PostLoadWeightABI,
-        activation_port: TensorPortContract | None,
-        weight_port: TensorPortContract | None,
-        prologue: LeafStageSpec | None,
-        path: _Path,
-    ) -> tuple[
+    @staticmethod
+    def _stages(launch: _MxLaunch) -> tuple[
         ResourceWorkTerms,
         MemoryFootprintDelta,
         tuple[LeafStageSpec, ...],
@@ -1372,276 +1857,70 @@ class MxQuantMatrix:
         LowerBoundFloor,
         Slot[ActiveCoreDoubleBufferSpec],
     ]:
+        op, spec, hw, arch = launch.op, launch.spec, launch.hw, launch.arch
+        mx, rows, precision = launch.mx, launch.rows, launch.precision
+        gated, a_abi, b_abi = launch.gated, launch.a_abi, launch.b_abi
+        path, prologue = launch.path, launch.prologue
         if not spec.m or not spec.n or not spec.k:
             return (
                 ResourceWorkTerms(), MemoryFootprintDelta(), (), (), (),
                 TheoreticalLowerBound(0, 0, 0), EMPTY_SLOT, LowerBoundFloor(), EMPTY_SLOT,
             )
-        group = spec.grouped.value if spec.grouped.present else None
-        a_resident = activation_port is not None and activation_port.onchip_ub_resident
-        b_resident = weight_port is not None and weight_port.onchip_ub_resident
-        deepgemm = op.abi_binding.implementation_id.startswith("deepgemm_")
-        rank = op.occurrence_key[2]
-        owners = stream.aic_core_partition or tuple(range(arch.aic_count))
-        epilogue = gated or mx.epilogue_activation != "none" or bool(mx.epilogue_quant_dtype)
-        int8_l2 = (
-            op.abi_binding.implementation_id in _INT8_L2_IMPLEMENTATIONS
-            and precision == a_abi.resident_format == b_abi.resident_format == "int8"
-            and hw.l2_service_bytes_per_s > 0
-        )
-        pipelined = (
-            group is None
-            and (int8_l2 or path.msd or path.expand_both or path.local)
-            and not (prologue or spec.split_k > 1)
-            and not any(event.wait_stage for event in stream.wait_events)
-            and not any(event.signal_stage for event in stream.signal_events)
-        )
-        activation_copy_rate = None
-        arch22 = hw.arch_preset == DAV_2201_PRESET or (not hw.arch_preset and hw.soc_arch in {"A2", "A3"})
-        if (pipelined and int8_l2 and arch22
-                and not (a_resident or spec.transpose_a) and spec.transpose_b):
-            per_aic = hw.primitive_band("P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core")
-            if per_aic.found:
-                activation_copy_rate = per_aic.value * arch.aic_count
-        native_tiles = None
-        if pipelined and not (spec.tile_m or spec.tile_n):
-            native_tiles = _native_tiles(spec, hw, arch, spec.m, a_abi, b_abi, precision, len(owners),
-                                         activation_copy_rate=activation_copy_rate, dual_level=path.dual_level)
-        admission_view = hw.admission_memory_view if isinstance(hw, _AdmissionMemoryCarrier) else None
-        if admission_view is None and isinstance(op, _AdmissionMemoryCarrier):
-            admission_view = op.admission_memory_view
-        traffic = _operand_traffic(spec, arch, rows, a_abi, b_abi, deepgemm, rank, admission_view,
-                                   native_tiles=native_tiles,
-                                   int8_l2_owners=len(owners) if pipelined and int8_l2 else 0)
-        # A single INT8 output tile has no inter-tile L2 reuse and keeps its
-        # operand loads together in the ordinary single-tile DAG.
-        pipelined = pipelined and (not int8_l2 or traffic.tile_count > 1)
-        left, right = traffic.left, traffic.right
-        # MSD splits the original activation once. The second stage reuses
-        # packed rows across N, so its producer must not repeat per tile.
-        if path.msd or path.expand_both:
-            a_payload = sum(_matrix_bytes(a_abi, r, spec.k)[0] for r in rows)
-            left = _Panels(a_payload + left.scales, a_payload + left.scale_misses, left.scales, left.scale_misses)
-        if path.expand_both:
-            b_payload = sum(bool(r) for r in rows) * _matrix_bytes(b_abi, spec.n, spec.k)[0]
-            right = _Panels(b_payload + right.scales, b_payload + right.scale_misses, right.scales, right.scale_misses)
-        mx_cube = a_abi.scale_pair_padded or b_abi.scale_pair_padded
-        sector, burst = arch.l2_sector_bytes, arch.hbm_burst_granule_bytes
-        active_rows = spec.m * spec.batch_groups
-        output_rows = max(active_rows, group.allocated_rows) if group and deepgemm else active_rows
-        output_width = spec.n // 2 if gated else spec.n
-        output_bytes, ports, output_port = _output(spec, mx, op, output_rows, output_width)
-        write = any(not port.onchip_ub_resident for port in ports)
-        quantum = _MX_PAIR if mx_cube else _FRACTAL_NZ_C0_BITS // _BITS[precision]
-        k_issued = _align(spec.k, quantum)
-        k_fractals = k_issued // quantum
-        splits = min(spec.split_k, k_fractals) if spec.split_k > 1 else 1
-        atomic_split_k = (
-            splits > 1
-            and not (
-                path.dequant or path.widen_b or path.msd or path.expand_both
-                or epilogue or spec.has_bias or prologue is not None
-            )
-            and spec.output_dtype in _FIXPIPE_ATOMIC_ADD_DTYPES
-        )
-        mix_split_k = splits > 1 and not atomic_split_k
-        m_issued = sum(_align(row * (2 if path.msd else 1), _FRACTAL_NZ_M_ALIGN) for row in rows)
-        n_issued = _align(spec.n, _FRACTAL_NZ_M_ALIGN)
-        issued = 2 * m_issued * n_issued * k_issued
-        owner_tiles = traffic.tile_count * splits
-        aic = owners[:owner_tiles]
-        owner_waves = _ceil(owner_tiles, len(aic))
-        if path.dequant or path.widen_b or path.expand_both or epilogue:
-            aiv = matrix_paired_aivs(stream, arch, aic, both=path.local or path.msd or path.widen_b)
-        elif mix_split_k:
-            aiv_pool = stream.aiv_core_partition or tuple(range(arch.aiv_count))
-            aiv = aiv_pool[:min(len(aiv_pool), _MX_L1_SLOTS * traffic.tile_count)]
-        else:
-            aiv = ()
-        default_m, default_n = native_tiles or (_DEFAULT_TILE_MN, _DEFAULT_TILE_MN)
-        tm = _align(min(max(rows), spec.tile_m or (group.base_m if group else 0) or default_m), _FRACTAL_NZ_M_ALIGN)
-        tn = _align(min(spec.n, spec.tile_n or (group.base_n if group else 0) or default_n), _FRACTAL_NZ_M_ALIGN)
-        bypass = spec.l2_weight_cache_disable or max(rows) <= tm
-        activation_reads = _panel_reads(
-            rank, sector, burst, left, "mte2_aiv" if path.msd or path.expand_both else "mte2_aic", False,
-            activation_port, _port(op.input_ports, _ACTIVATION_SCALES), scale_name="scale_a",
-        )
-        tag_bypass = spec.l2_weight_cache_disable and weight_port is None
-        weight_reads = _panel_reads(
-            rank, burst if bypass else sector, burst, right,
-            "mte2_aiv" if path.widen_b or path.expand_both else "mte2_aic", tag_bypass,
-            weight_port, _port(op.input_ports, _WEIGHT_SCALES), scale_name="scale_b", packed_scale=prologue is not None,
-        )
-        if (path.msd or path.expand_both) and left.scales and len(activation_reads) > 1:
-            activation_reads = (activation_reads[0], replace(activation_reads[1], copy_pipe="mte2_aic"))
-        if (path.widen_b or path.expand_both) and right.scales and len(weight_reads) > 1:
-            weight_reads = (weight_reads[0], replace(weight_reads[1], copy_pipe="mte2_aic"))
-        caps: tuple[PipeCapTerm, ...] = ()
-        if activation_copy_rate and pipelined:
-            activation_reads = tuple(replace(access, l2_hits_on_copy_pipe=True) for access in activation_reads)
-        accesses = activation_reads + weight_reads
-        if spec.has_bias:
-            bias = _port(op.input_ports, frozenset({"bias"}))
-            size = bias.physical_bytes if bias else spec.n * _L0C_ELEMENT_BYTES
-            accesses += (_stage_transfer(rank, size, burst, "read", "mte2_aic", port=_operand_port(bias)),)
-        cold_hbm_bps = 0.0
-        warm_mte2_bps = 0.0
-        if accesses:
-            nominal_mte2 = arch.chip_pipe_rate("mte2_aic", active_units=Slot.of(len(aic)))
-            warm = hw.warm_aic_mte2_bw(len(aic))
-            if warm.found:
-                warm_mte2_bps = min(nominal_mte2, warm.value)
-            else:
-                hit_band = hw.primitive_band("P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core")
-                warm_mte2_bps = min(nominal_mte2, hit_band.value * len(aic)) if hit_band.found else nominal_mte2
-            if activation_copy_rate and pipelined:
-                warm_mte2_bps = min(warm_mte2_bps, activation_copy_rate * len(aic) / arch.aic_count)
-            owner_balance = (
-                owner_tiles / (len(aic) * owner_waves)
-                if group is None and spec.batch_groups == 1 and owner_waves > 1 and owner_tiles % len(aic)
-                else 1.0
-            )
-            nominal_hbm_r = arch.hbm_read_gbps * 1e9
-            hbm_r_bps = min(nominal_hbm_r, hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(nominal_hbm_r))
-            if path.widen_b or path.expand_both:
-                aiv_dram = next((rate for mode, rate in arch.service_mode_rates_per_s if mode == "mte2_aiv_dram"), 0.0)
-                cold_hbm_bps = min(hbm_r_bps, aiv_dram) if aiv_dram > 0 else hbm_r_bps
-            else:
-                cold = hw.cold_aic_hbm_bw(len(aic))
-                if cold.found:
-                    cold_hbm_bps = min(hbm_r_bps, cold.value)
-                else:
-                    aic_dram = next((rate for mode, rate in arch.service_mode_rates_per_s if mode == "mte2_aic_dram"), 0.0)
-                    cold_hbm_bps = min(hbm_r_bps, aic_dram) if aic_dram > 0 else hbm_r_bps
-                cold_hbm_bps = min(cold_hbm_bps, warm_mte2_bps)
-            if cold_hbm_bps > 0:
-                caps += (PipeCapTerm("hbm_r", cold_hbm_bps / 1000.0, rate_scope="chip_total"),)
-            if warm_mte2_bps > 0:
-                caps += (PipeCapTerm("mte2_aic", warm_mte2_bps * owner_balance / 1000.0, rate_scope="chip_total"),)
-        placement: tuple[PipePlacement, ...] = (PipePlacement("mte2_aic", aic),)
-        if any(access.copy_pipe == "mte2_aiv" for access in accesses):
-            placement += (PipePlacement("mte2_aiv", aiv),)
-        read_stage = LeafStageSpec("gm_read", hbm_accesses=accesses, placement=placement, caps=caps, stage_role=StageRole.GM_READ)
-        left_payload, right_payload = left.requests - left.scales, right.requests - right.scales
-        l0a_bytes = _ceil(m_issued * _ceil(spec.n, tn) * k_issued * _BITS[precision], 8)
-        l0b_bytes = _ceil(n_issued * sum(_ceil(r, tm) for r in rows) * k_issued * _BITS[precision], 8)
-        l0_scale_a = (
-            m_issued * _ceil(spec.n, tn) * _ceil(k_issued, a_abi.scale_group_size) * a_abi.scale_elem_bytes
-            if a_abi.scale_group_size > 0 and (a_abi.scale_pair_padded or a_abi.aux_bytes_fixed_per_tensor) else 0
-        )
-        l0_scale_b = (
-            n_issued * sum(_ceil(r, tm) for r in rows) * _ceil(k_issued, b_abi.scale_group_size) * b_abi.scale_elem_bytes
-            if b_abi.scale_group_size > 0 and (b_abi.scale_pair_padded or b_abi.aux_bytes_fixed_per_tensor) else 0
-        )
-        scale_bytes = l0_scale_a + l0_scale_b
-        load_cap = _mx_load_cap(
-            hw, arch, len(aic), a_bytes=l0a_bytes, b_bytes=l0b_bytes,
-            transpose_a=spec.transpose_a, transpose_b=spec.transpose_b,
-            precision=precision, scale_bytes=scale_bytes,
-        )
-        load = LeafStageSpec("load_operands", ResourceWorkTerms(mte1_bytes=l0a_bytes + l0b_bytes),
-                             caps=(load_cap,), placement=(PipePlacement("mte1", aic),), stage_role=StageRole.LOAD_L0)
-        l1_slots = _A5_L1_SLOTS if path.local else _MX_L1_SLOTS
-        step_bytes = sum(sum(_matrix_bytes(abi, extent, quantum)) for abi, extent in ((a_abi, tm), (b_abi, tn)))
-        if path.widen_b:
-            step_bytes += tn * quantum // 2
-        resident_k = arch.l1_bytes // (l1_slots * step_bytes) * quantum
-        requested_k = spec.tile_k or _MX_MTE1_BYTES_PER_CYCLE * 8 // _BITS[precision]
-        if path.k_groups > 1 and not spec.tile_k:
-            group_k = mx.weight_scale_group_size if path.dual_level else _FP8_GROUP
-            requested_k = min(requested_k, group_k)
-        slice_fractals = k_fractals // splits
-        max_panel_k = slice_fractals * quantum if splits > 1 else k_issued
-        panel_k = min(_align(requested_k, quantum), resident_k, max_panel_k)
-        if panel_k <= 0:
-            raise ModelingError("quant_matrix_l1_cannot_hold_fractal")
-        # One L1 stage can supply multiple ping-pong LoadData microtiles.
-        # Limit their K in whole NZ fractals, independently for A and B.
-        l0_slots = 2 if path.local else 1
-        l0_k = min(panel_k, arch.l0a_bytes * 8 // (l0_slots * tm * _BITS[precision]),
-                   arch.l0b_bytes * 8 // (l0_slots * tn * _BITS[precision]))
-        l0_k = l0_k // quantum * quantum
-        if not l0_k:
-            raise ModelingError("quant_matrix_l0_cannot_hold_fractal")
+
+        plan = _plan_mx_panels(launch)
+        grid = _plan_mx_grid(launch, plan)
+        reads = _plan_mx_reads(launch, plan, grid)
+        loads = _plan_mx_loads(launch, plan, grid, reads)
+        rank = plan.rank
+        aic, aiv, k_issued = grid.aic, grid.aiv, grid.k_issued
+        m_issued, n_issued, owner_waves = grid.m_issued, grid.n_issued, grid.owner_waves
+        splits, wave = grid.splits, grid.wave
+        l0_k, load, panel_k = loads.l0_k, loads.load, loads.panel_k
         panels = _ceil(k_issued, panel_k * splits) if splits > 1 else _ceil(k_issued, panel_k)
-        l1_bytes = min(l1_slots, panels) * panel_k // quantum * step_bytes
-        cube_caps: tuple[PipeCapTerm, ...] = ()
-        if pipelined and spec.batch_groups == 1 and not path.msd:
-            critical = matrix_critical_tile_area(spec.m, spec.n, tm, tn, len(aic))
-            cube_caps = (PipeCapTerm("aic", m_issued * n_issued / (arch.aic_count * critical)),)
-        cube = LeafStageSpec("mmad", ResourceWorkTerms(aic_flops=((precision, issued),)), caps=cube_caps,
+        l1_bytes = min(loads.l1_slots, panels) * panel_k // grid.quantum * loads.step_bytes + loads.scale_l1
+        cube_caps = (PipeCapTerm("aic", wave.cube * len(aic) / arch.aic_count),)
+        cube = LeafStageSpec("mmad", ResourceWorkTerms(aic_flops=((precision, grid.issued),)), caps=cube_caps,
                              placement=(PipePlacement("aic", aic),), stage_role=StageRole.CUBE_COMPUTE)
-        unpack, workspace = _unpack(path, hw, arch, rank, aic, aiv, left_payload, right_payload, panels * owner_waves)
-        activation = "situ" if gated and mx.epilogue_activation == "none" else mx.epilogue_activation
-        vector_ops = active_rows * output_width * (_ACTIVATION_OPS[activation] + 4 * bool(mx.epilogue_quant_dtype))
+        unpack, workspace = _unpack(path, hw, arch, rank, aic, aiv, loads.left_payload, loads.right_payload, panels * owner_waves,
+                                    plan.right.scales if reads.aiv_mx_scale else 0)
+        activation = "situ" if gated and mx.epilogue_activation == ActivationOp.NONE.value else mx.epilogue_activation
+        vector_ops = grid.active_rows * grid.output_width * (_ACTIVATION_OPS[activation] + 4 * bool(mx.epilogue_quant_dtype))
         tail, k_loop_tail, physical_fix = _publish(
-            path, hw, arch, rank, spec, aic, aiv, active_rows * spec.n, m_issued * n_issued, owner_waves,
-            output_bytes, output_port, tile_n=tn, write=write, vector_ops=vector_ops,
-            splits=splits, atomic_split_k=atomic_split_k,
+            path, hw, arch, rank, spec, aic, aiv, grid.active_rows * spec.n, m_issued * n_issued, owner_waves,
+            grid.output_bytes, grid.output_port, tile_n=grid.tn, write=grid.write, vector_ops=vector_ops,
+            splits=splits, atomic_split_k=grid.atomic_split_k, output_balance=wave.output,
         )
-        stages = (read_stage, *unpack, load, cube, *tail)
+        # LoadData2DMx issues one A and one B instruction, each carrying its scale.
+        setup = 2 * owner_waves * hw.primitive_band("P02_load_data", "setup_ns").value_or(0.0) / _NS_PER_MS
+        if not (plan.pipelined and panels > 1):
+            load = replace(load, latency_ms=setup * _ceil(k_issued, l0_k * splits))
+        stages = (loads.read_stage, *unpack, load, cube, *tail)
         waves: tuple[TileWaveSpec, ...] = ()
-        if pipelined and panels > 1:
-            waves = matrix_panel_waves(stages, aic[0], panels, panel_k, k_issued, k_loop_tail=k_loop_tail)
-            if k_loop_tail > 0:
+        if plan.pipelined and panels > 1:
+            continuous = path.local and splits == 1 and not plan.group and (not unpack or path.widen_b and arch.has_ub_to_l1)
+            waves = matrix_panel_waves(stages, aic[0], panels, panel_k * splits, k_issued, k_loop_tail=k_loop_tail,
+                                       load_setup_ms=setup, load_k=l0_k * splits,
+                                       output_waves=owner_waves if continuous else 1)
+            if k_loop_tail > 0 or (continuous and owner_waves > 1 and panel_k * panels == k_issued):
                 waves = _fold_k_loop_waves(waves)
         if prologue is not None:
             stages = (prologue, *stages)
         total = matrix_sum_work(stages, precision)
         if physical_fix and physical_fix != total.fixpipe_bytes:
             total = replace(total, fixpipe_bytes=physical_fix)
-        if mix_split_k:
-            workspace += active_rows * spec.n * splits * _L0C_ELEMENT_BYTES
-        elif not path.local and (path.dequant or epilogue):
-            workspace += min(_QUANT_RING_BYTES, _MX_L1_SLOTS * len(aic) * tm * tn * _L0C_ELEMENT_BYTES)
-        l0c_slots = _DUAL_L0C_SLOTS if path.dual_level else _A5_L0C_SLOTS if path.local else 1
-        l0c = tm * tn * _L0C_ELEMENT_BYTES * l0c_slots
-        if l0c > arch.l0c_bytes:
-            raise ModelingError(f"quant_matrix_l0c_capacity:{l0c}>{arch.l0c_bytes}")
-        ub_peak = 0
-        if aiv:
-            aiv_per_aic = max(1, len(aiv) // len(aic))
-            if path.widen_b:
-                ub_peak = max(
-                    ub_peak,
-                    _MX_L1_SLOTS * _ceil(_ceil(tn, aiv_per_aic) * l0_k * _MX_UNPACK_UB_NIBBLES, 2),
-                )
-            if path.msd:
-                ub_peak = max(ub_peak, _MX_L1_SLOTS * _ceil(tm, aiv_per_aic) * l0_k)
-            if path.expand_both:
-                ub_peak = max(
-                    ub_peak,
-                    _ceil((_ceil(tm, aiv_per_aic) + _ceil(tn, aiv_per_aic)) * l0_k * _MX_UNPACK_UB_NIBBLES, 2),
-                )
-            if path.dequant or epilogue or mix_split_k:
-                out_elem = _ceil(_BITS[mx.epilogue_quant_dtype or spec.output_dtype], 8)
-                accum_slots = _MX_L1_SLOTS if path.k_groups > 1 else 1
-                ub_peak = max(
-                    ub_peak,
-                    _ceil(tm, aiv_per_aic) * tn * (accum_slots * _L0C_ELEMENT_BYTES + out_elem)
-                    + tn * _L0C_ELEMENT_BYTES,
-                )
-            ub_peak = min(arch.ub_bytes, ub_peak)
-        memory = MemoryFootprintDelta(
-            workspace_peak_bytes=max(op.workspace_bytes, workspace),
-            l1_peak_bytes=l1_bytes, l0c_peak_bytes=l0c,
-            l0a_peak_bytes=l0_slots * tm * l0_k * _BITS[precision] // 8,
-            l0b_peak_bytes=l0_slots * tn * l0_k * _BITS[precision] // 8,
-            ub_peak_bytes=ub_peak,
-            l2_working_set_bytes=traffic.working_set, l2_hit_bytes=int(total.l2_bytes),
-            l2_miss_bytes=sum(access.miss_bytes for stage in stages for access in stage.hbm_accesses),
-            hbm_read_bytes=int(total.hbm_read_bytes), hbm_write_bytes=int(total.hbm_write_bytes),
-        )
+        memory = _mx_memory(launch, plan, grid, reads, loads, stages, total, l1_bytes, workspace)
+        warm_mte2_bps = reads.warm_mte2_bps
+        cold_hbm_bps = loads.cold_hbm_bps
         compulsory_read = int(prologue.work.hbm_read_bytes) if prologue else 0
-        if not a_resident:
-            for row in rows:
-                payload, scales = _matrix_bytes(a_abi, row, spec.k)
-                compulsory_read += payload + scales
-        if not b_resident:
-            payload, scales = _matrix_bytes(b_abi, spec.n, spec.k)
-            compulsory_read += (payload + (scales if prologue is None else 0)) * sum(bool(row) for row in rows)
-        bound = _bounds(total, hw, arch, read_bytes=compulsory_read, write_bytes=output_bytes if write else 0)
-        rtt_ns = _cold_read_startup_ns(hw)
+        compulsory_read += sum(access.logical_bytes for access in reads.auxiliary)
+        for row in rows:
+            payload, scales = _matrix_bytes(a_abi, row, spec.k)
+            compulsory_read += (0 if plan.a_resident else payload) + (0 if reads.a_scale_ub else scales)
+        payload, scales = _matrix_bytes(b_abi, spec.n, spec.k)
+        per_bank = (0 if plan.b_resident else payload) + (0 if reads.b_scale_ub or prologue is not None else scales)
+        compulsory_read += per_bank * sum(bool(row) for row in rows)
+        bound = _bounds(total, hw, arch, read_bytes=compulsory_read, write_bytes=grid.output_bytes if grid.write else 0)
+        rtt_ns = matrix_cold_read_startup_ns(hw)
         startup_ms = rtt_ns / _NS_PER_MS if total.hbm_read_bytes else 0.0
         inv_class = "mix" if total.total_aiv_ops else "cube"
         invocation_ms = next(
@@ -1649,13 +1928,16 @@ class MxQuantMatrix:
              if entry.invocation_class.value == inv_class),
             0.0,
         )
+        if loads.elapsed_copy:
+            invocation_ms = max(invocation_ms, startup_ms)
+            startup_ms = 0.0
         floor = LowerBoundFloor(
             minimum_ms=max(invocation_ms, bound.l_star_us / 1000.0),
             setup_ms=startup_ms,
             provenance="hardware_invocation" if (invocation_ms or startup_ms) else "none",
         )
         double_buffer: Slot[ActiveCoreDoubleBufferSpec] = EMPTY_SLOT
-        if accesses and cold_hbm_bps > 0 and warm_mte2_bps > 0:
+        if reads.accesses and cold_hbm_bps > 0 and warm_mte2_bps > 0:
             double_buffer = Slot.of(ActiveCoreDoubleBufferSpec(
                 active_cores=len(aic),
                 total_cores=arch.aic_count,
@@ -1666,9 +1948,9 @@ class MxQuantMatrix:
                 mte_read_cap_bytes_per_s=warm_mte2_bps,
                 first_miss_rtt_ns=rtt_ns,
             ))
-        tiling = ShippingTilingSpec(tm, tn, panel_k, splits, len(aic), layout_a=spec.layout_a, layout_b=spec.layout_b,
+        tiling = ShippingTilingSpec(grid.tm, grid.tn, panel_k, splits, len(aic), layout_a=spec.layout_a, layout_b=spec.layout_b,
                                     evidence_ref=op.abi_binding.upstream_source_ref or op.abi_binding.implementation_id)
-        return total, memory, stages, waves, ports, bound, Slot.of(tiling), floor, double_buffer
+        return total, memory, stages, waves, grid.ports, bound, Slot.of(tiling), floor, double_buffer
 
 
 MX_QUANT_MATRIX_DESCRIPTOR = LeafKernelDescriptor(

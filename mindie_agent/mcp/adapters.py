@@ -160,6 +160,7 @@ _AGY_TASK_ACTION_MAP: Mapping[str, JobAction] = MappingProxyType(
         "list": "list",
         "status": "status",
         "output": "output",
+        "wait": "wait",
         "send_input": "stdin",
         "kill": "stop",
     }
@@ -832,7 +833,7 @@ def _degraded_fields(result: KernelResult) -> dict[str, Any]:
 
 _EFFECT_READONLY_ACTIONS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
-        "job": frozenset({"list", "status", "output"}),
+        "job": frozenset({"list", "status", "output", "wait"}),
         "admin": frozenset({"probe", "auth_status", "artifact_manifest", "artifact_pull"}),
         "workflow": frozenset({"list", "status", "inspect"}),
     }
@@ -880,6 +881,26 @@ def _text_prefix(text: str, budget: int) -> str:
         else:
             hi = mid - 1
     return prefix[:lo]
+
+
+def _background_next_step(dialect: DialectVariant) -> str:
+    """Return host-aware auto-wakeup guidance for remote background MCP jobs."""
+    if dialect in ("zcode", "cc", "wb", "kimi", "opencode"):
+        return (
+            "NO AUTO-WAKEUP: MCP background jobs will NOT wake an ended turn. "
+            "Run wait_command via your local Bash tool with run_in_background=true for automatic wakeup, "
+            "or run long commands via 'mindie-agent remote bash'/'lease run'/'lease compile' inside local Bash(run_in_background=true)."
+        )
+    if dialect == "agy":
+        return (
+            "NO AUTO-WAKEUP: MCP background jobs will NOT wake an ended turn. "
+            "Run wait_command via local run_command(WaitMsBeforeAsync=500) for automatic wakeup, "
+            "or block with remote_manage_task(Action='wait')."
+        )
+    return (
+        "NO AUTO-WAKEUP: do NOT end your turn waiting for this job. "
+        "Block until completion via action='wait' (or run wait_command synchronously via local shell)."
+    )
 
 
 def _bound_stream_preview(body: dict[str, Any]) -> tuple[str, str] | None:
@@ -1177,6 +1198,10 @@ class _BaseAdapter:
                 if jid_key != "job_id":
                     body.pop("job_id", None)
                 body[jid_key] = result.job_id
+            if body.get("host_wakeup") is False or body.get("mode") == "background":
+                body["automatic_notification"] = False
+                body["host_wakeup"] = False
+                body["next_step"] = _background_next_step(self._dialect)
             if _bound_stream_preview(body) is not None:
                 body["continuation_hint"] = "For full output, redirect stdout and stderr to remote files during execution."
         elif isinstance(result, RemoteJobResult):
@@ -1186,12 +1211,15 @@ class _BaseAdapter:
                 if jid_key != "job_id":
                     body.pop("job_id", None)
                 body[jid_key] = str(raw_jid)
+            if body.get("host_wakeup") is False:
+                body["automatic_notification"] = False
+                body["next_step"] = _background_next_step(self._dialect)
             if jid_key != "job_id" and isinstance(body.get("jobs"), list):
                 body["jobs"] = [
                     ({**{k: v for k, v in item.items() if k != "job_id"}, jid_key: str(item["job_id"])} if isinstance(item, Mapping) and "job_id" in item else item)
                     for item in body["jobs"]
                 ]
-            if isinstance(op, RemoteJobOp) and op.action == "output":
+            if isinstance(op, RemoteJobOp) and op.action in ("output", "wait"):
                 self._bound_job_preview(op, body)
         elif isinstance(result, KbResult):
             body = _compact_kb_body(op, result)
@@ -1447,7 +1475,8 @@ class CanonicalAdapter(_BaseAdapter):
         chars = args.get("chars")
         controls = _job_controls(args)
         _require_job_fields(action, job_id, chars, id_field="job_id", chars_field="chars", eof=controls["eof"])
-        wait_ms = _check_budget_ms(int(args.get("wait_ms", 0)), field="wait_ms")
+        default_wait = _MAX_WAIT_MS if action == "wait" else 0
+        wait_ms = _check_budget_ms(int(args.get("wait_ms", default_wait)), field="wait_ms")
         return RemoteJobOp(
             action=action,
             target=_opt_str(args.get("target")),
@@ -1534,7 +1563,10 @@ class ClaudeWbAdapter(_BaseAdapter):
         chars = args.get("chars")
         controls = _job_controls(args)
         _require_job_fields(action, job_id, chars, id_field="task_id", chars_field="chars", eof=controls["eof"])
-        if validate_strict_bool(args.get("block"), field="block", default=False):
+        if action == "wait":
+            raw_to = args.get("timeout", _MAX_WAIT_MS)
+            wait_ms = min(_require_nonneg_int(raw_to, field="timeout"), _MAX_WAIT_MS)
+        elif validate_strict_bool(args.get("block"), field="block", default=False):
             raw_to = args.get("timeout", 30_000)
             wait_ms = min(_require_nonneg_int(raw_to, field="timeout"), _MAX_WAIT_MS)
         else:
@@ -1705,7 +1737,8 @@ class AgyAdapter(_BaseAdapter):
         chars = args.get("Input")
         controls = _job_controls(args)
         _require_job_fields(action, job_id, chars, id_field="TaskId", chars_field="Input", eof=controls["eof"])
-        wait_ms = _check_budget_ms(int(args.get("wait_ms", 0)), field="wait_ms")
+        default_wait = _MAX_WAIT_MS if action == "wait" else 0
+        wait_ms = _check_budget_ms(int(args.get("wait_ms", default_wait)), field="wait_ms")
         return RemoteJobOp(
             action=action,
             target=_opt_str(args.get("target")),
@@ -1813,7 +1846,8 @@ class CodexAdapter(_BaseAdapter):
         if explicit_action is not None:
             _require_job_fields(explicit_action, job_id, chars, id_field="session_id", chars_field="chars", eof=controls["eof"])
             action: JobAction = explicit_action
-            wait_ms = max(0, min(int(raw_yt or 0), 300_000))
+            default_yt = _MAX_WAIT_MS if action == "wait" else 0
+            wait_ms = max(0, min(int(raw_yt if raw_yt is not None else default_yt), _MAX_WAIT_MS))
         else:
             if not job_id:
                 raise AdapterInputError(
@@ -1980,7 +2014,8 @@ class KimiAdapter(_BaseAdapter):
         chars = args.get("chars")
         controls = _job_controls(args)
         _require_job_fields(action, job_id, chars, id_field="task_id", chars_field="chars", eof=controls["eof"])
-        wait_ms = _check_budget_ms(int(args.get("wait_ms", 0)), field="wait_ms")
+        default_wait = _MAX_WAIT_MS if action == "wait" else 0
+        wait_ms = _check_budget_ms(int(args.get("wait_ms", default_wait)), field="wait_ms")
         return RemoteJobOp(
             action=action,
             target=_opt_str(args.get("target")),

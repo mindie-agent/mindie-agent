@@ -18,11 +18,12 @@ from typing import Literal
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.evaluator import evaluate_physical_plan
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
-from mindie_agent.sim.schema.runtime_contracts import Case
-from mindie_agent.sim.schema.step import StepRequest
-from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
+from mindie_agent.sim.resolve import ResolvedScenario, resolve_step
+from mindie_agent.sim.spec import DecodeRequest, PrefillRequest
+from tests.sim.prediction._helpers import resolve_pred_scenario
 
 pytestmark = pytest.mark.tier0
 
@@ -34,11 +35,9 @@ _DSL_MQSMLA = "tilelang_dsl.mixed_quant_sparse_flash_mla"
 
 
 def _compile_and_verify(
-    case: Case, *, role: Literal["prefill", "decode"], q_len: int, kv_len: int, batch: int,
-    check_subgraph: bool = True,
+    scenario: ResolvedScenario, request: DecodeRequest | PrefillRequest, *, check_subgraph: bool = True,
 ) -> PhysicalKernelPlan:
-    req = StepRequest(role, q_len, kv_len, batch, scope="model", admission_mode=_PROBE)
-    _, _, _, plan = compile_pred_step(case, req)
+    plan = compile_logical_step(resolve_step(scenario, request), scope="model").physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     if check_subgraph:
@@ -54,7 +53,7 @@ def _attention_ops(plan: PhysicalKernelPlan) -> tuple[PhysicalKernelOp, ...]:
     )
 
 
-def _a5_case(
+def _a5_scenario(
     model: str,
     *,
     quant: str,
@@ -66,8 +65,9 @@ def _a5_case(
     stack_version: str = _NIGHTLY,
     kv_cache_dtype: str | None = None,
     feature_track: str | None = None,
-) -> Case:
-    options: dict[str, SimulationAdmissionMode | int | str] = {
+    installed_providers: tuple[str, ...] = (),
+) -> ResolvedScenario:
+    options: dict[str, object] = {
         "admission_mode": _PROBE,
         "layers": layers,
         "quant": quant,
@@ -85,7 +85,9 @@ def _a5_case(
         options["kv_cache_dtype"] = kv_cache_dtype
     if feature_track is not None:
         options["feature_track"] = feature_track
-    return compose_pred_case(model, _A5, options=options)
+    if installed_providers:
+        options["installed_providers"] = installed_providers
+    return resolve_pred_scenario(model, _A5, options=options)
 
 
 @pytest.mark.parametrize(
@@ -101,11 +103,11 @@ def _a5_case(
 def test_a5_window_compressed_bf16_kv_routes_to_sparse_flash_mla(
     model: str, quant: str, kv_cache_dtype: str | None, tp: int, stack_version: str,
 ) -> None:
-    case = _a5_case(
+    scenario = _a5_scenario(
         model, quant=quant, kv_cache_dtype=kv_cache_dtype,
         layers=2, tp=tp, batch=4, stack_version=stack_version,
     )
-    plan = _compile_and_verify(case, role="decode", q_len=1, kv_len=4096, batch=4)
+    plan = _compile_and_verify(scenario, DecodeRequest(bs=4, ctx=4096))
     ops = _attention_ops(plan)
     assert len(ops) == 2
     for op in ops:
@@ -122,8 +124,10 @@ def test_a5_window_compressed_bf16_kv_routes_to_sparse_flash_mla(
     ],
 )
 def test_a5_window_compressed_packed_kv_routes_to_dsl_mqsmla(quant: str) -> None:
-    case = _a5_case("deepseek-v4.1-flash", quant=quant, layers=4, tp=1, batch=4)
-    plan = _compile_and_verify(case, role="decode", q_len=1, kv_len=4096, batch=4)
+    scenario = _a5_scenario(
+        "deepseek-v4.1-flash", quant=quant, layers=4, tp=1, batch=4, installed_providers=("tilelang",),
+    )
+    plan = _compile_and_verify(scenario, DecodeRequest(bs=4, ctx=4096))
     ops = _attention_ops(plan)
     assert len(ops) == 4
     for op in ops:
@@ -135,15 +139,20 @@ def test_a5_window_compressed_packed_kv_routes_to_dsl_mqsmla(quant: str) -> None
     ("model", "role", "q_len", "kv_len", "batch"),
     [
         pytest.param("deepseek-v3.2", "decode", 1, 4096, 4, id="dsv32-mxfp8-mxfp4-decode"),
-        pytest.param("deepseek-v3.2", "prefill", 4096, 4096, 1, id="dsv32-mxfp8-mxfp4-prefill"),
+        # This case replays all four layers on both ranks for a 4096-query
+        # causal prefill, including the complete indexer and cache traffic.
+        pytest.param("deepseek-v3.2", "prefill", 4096, 4096, 1, id="dsv32-mxfp8-mxfp4-prefill",
+                     marks=pytest.mark.case_timeout(60)),
         pytest.param("glm-5.2", "decode", 1, 4096, 4, id="glm52-shared-topk-mxfp8-mxfp4-decode"),
     ],
 )
 def test_a5_dense_indexed_rope_fp8_kv_routes_to_kv_quant_sfa(
     model: str, role: Literal["prefill", "decode"], q_len: int, kv_len: int, batch: int,
 ) -> None:
-    case = _a5_case(model, quant="mxfp8_mxfp4", layers=4, tp=2, batch=batch)
-    plan = _compile_and_verify(case, role=role, q_len=q_len, kv_len=kv_len, batch=batch)
+    scenario = _a5_scenario(model, quant="mxfp8_mxfp4", kv_cache_dtype="fp8_e4m3", layers=4, tp=2, batch=batch)
+    request = (PrefillRequest(bs=batch, prompt_len=kv_len, prefix_len=kv_len - q_len)
+               if role == "prefill" else DecodeRequest(bs=batch, ctx=kv_len))
+    plan = _compile_and_verify(scenario, request)
     ops = _attention_ops(plan)
     assert len(ops) == 4
     for op in ops:
@@ -159,8 +168,8 @@ def test_a5_dense_indexed_rope_fp8_kv_routes_to_kv_quant_sfa(
     ],
 )
 def test_a5_dense_indexed_rope_bf16_kv_prefill_routes_to_sparse_flash_attention(quant: str) -> None:
-    case = _a5_case("deepseek-v3.2", quant=quant, layers=2, tp=2, ep=1, batch=1)
-    plan = _compile_and_verify(case, role="prefill", q_len=4096, kv_len=4096, batch=1)
+    scenario = _a5_scenario("deepseek-v3.2", quant=quant, layers=2, tp=2, ep=1, batch=1)
+    plan = _compile_and_verify(scenario, PrefillRequest(bs=1, prompt_len=4096))
     ops = _attention_ops(plan)
     assert len(ops) == 2
     for op in ops:
@@ -168,10 +177,8 @@ def test_a5_dense_indexed_rope_bf16_kv_prefill_routes_to_sparse_flash_attention(
 
 
 def test_a5_dense_indexed_nope_bf16_prefill_routes_to_sparse_flash_mla() -> None:
-    case = _a5_case("glm-5.3-flash", quant="bf16", layers=4, tp=2, batch=1)
-    plan = _compile_and_verify(
-        case, role="prefill", q_len=4096, kv_len=4096, batch=1, check_subgraph=False,
-    )
+    scenario = _a5_scenario("glm-5.3-flash", quant="bf16", layers=4, tp=2, batch=1)
+    plan = _compile_and_verify(scenario, PrefillRequest(bs=1, prompt_len=4096), check_subgraph=False)
     ops = _attention_ops(plan)
     assert len(ops) == 1
     assert ops[0].abi_binding.aclnn_symbol == cann_symbols.SparseFlashMla
@@ -179,22 +186,21 @@ def test_a5_dense_indexed_nope_bf16_prefill_routes_to_sparse_flash_mla() -> None
 
 
 def test_a5_structural_guards_preserve_nope_fp8_and_rename_invariance() -> None:
-    nope_fp8 = _a5_case("glm-5.3-flash", quant="mxfp8", layers=4, tp=8, batch=1, prompt_tokens=512)
-    nope_plan = _compile_and_verify(nope_fp8, role="decode", q_len=1, kv_len=512, batch=1)
+    nope_fp8 = _a5_scenario(
+        "glm-5.3-flash", quant="mxfp8", kv_cache_dtype="fp8_e4m3", layers=4, tp=8, batch=1, prompt_tokens=512,
+    )
+    nope_plan = _compile_and_verify(nope_fp8, DecodeRequest(bs=1, ctx=512))
     nope_ops = _attention_ops(nope_plan)
     assert len(nope_ops) == 1
     assert nope_ops[0].abi_binding.aclnn_symbol == cann_symbols.FusedInferAttentionScore
 
-    # Pure structural invariance: renaming model.name must not change A5 SFA/SparseFlashMla routing.
-    base_window = _a5_case("deepseek-v4.1-flash", quant="bf16", layers=2, tp=1, batch=4)
-    renamed_window = replace(base_window, model=replace(base_window.model, name="synthetic-window-mla"))
-    win_plan = _compile_and_verify(renamed_window, role="decode", q_len=1, kv_len=4096, batch=4)
-    assert all(op.abi_binding.aclnn_symbol == cann_symbols.SparseFlashMla for op in _attention_ops(win_plan))
-
-    base_fp8 = _a5_case("deepseek-v3.2", quant="mxfp8_mxfp4", layers=2, tp=2, ep=1, batch=4)
-    renamed_fp8 = replace(base_fp8, model=replace(base_fp8.model, name="synthetic-indexed-mla"))
-    fp8_plan = _compile_and_verify(renamed_fp8, role="decode", q_len=1, kv_len=4096, batch=4)
-    assert all(
-        op.abi_binding.aclnn_symbol == cann_symbols.KvQuantSparseFlashAttentionVllm
-        for op in _attention_ops(fp8_plan)
-    )
+    # Resolve the catalog identity first. Only the display name seen by the
+    # emitter and ABI selector changes in this structural-invariance check.
+    for model, name, quant, kv, tp, expected in (
+        ("deepseek-v4.1-flash", "synthetic-window-mla", "bf16", "bf16", 1, cann_symbols.SparseFlashMla),
+        ("deepseek-v3.2", "synthetic-indexed-mla", "mxfp8_mxfp4", "fp8_e4m3", 2, cann_symbols.KvQuantSparseFlashAttentionVllm),
+    ):
+        base = _a5_scenario(model, layers=2, tp=tp, ep=1, quant=quant, kv_cache_dtype=kv)
+        renamed = replace(base, model_spec=replace(base.model_spec, name=name))
+        plan = _compile_and_verify(renamed, DecodeRequest(bs=4, ctx=4096))
+        assert tuple(op.abi_binding.aclnn_symbol for op in _attention_ops(plan)) == (expected, expected)

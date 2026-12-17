@@ -42,7 +42,11 @@ from mindie_agent.sim.ir.decision_contracts import DecisionCandidate
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
 from mindie_agent.sim.ir.modeling_contracts import Bottleneck
 from mindie_agent.sim.ir.op_enums import KernelFamily
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
+from mindie_agent.sim.ir.physical_plan import (
+    PhysicalKernelOp,
+    PhysicalKernelPlan,
+    PhysicalTensorLayout,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedLeaf
 
@@ -252,6 +256,22 @@ def _compare_trial(
     return ComparedTrial(observed, decision, resident_increment(reference, observed)), proposals
 
 
+def _substitution_inputs(op: PhysicalKernelOp) -> tuple[PhysicalTensorLayout, ...]:
+    """Compare the matrix operand by position and source, independent of its upstream result label."""
+    if op.spec.kind != "matrix" or not op.input_ports or not op.inputs:
+        return op.inputs
+    activation = op.input_ports[0]
+    # A fused norm may name the same native activation "payload" instead
+    # of "output". Preserve all storage, scale, dtype and affine fields.
+    if (activation.producer_kind != "op" or not activation.producer_op_id
+            or activation.producer_port_name not in {"payload", "output"}
+            or activation.quant_already_materialized or activation.scale_bytes
+            or op.inputs[0].name != f"{activation.producer_op_id}.{activation.producer_port_name}"):
+        return op.inputs
+    source = f"{activation.producer_rank}:{activation.producer_op_id}"
+    return (replace(op.inputs[0], name=source), *op.inputs[1:])
+
+
 def _change(parent: str, replay: ModelingReplay, proposal: LocalOptimizationTrial) -> LocalChange:
     # Compare the actual substitution, including original and replacement
     # payloads. A common intervention label alone cannot establish a match.
@@ -259,7 +279,8 @@ def _change(parent: str, replay: ModelingReplay, proposal: LocalOptimizationTria
     payload = tuple(
         (
             op.occurrence_key, orig.spec, op.spec, orig.abi_binding, op.abi_binding,
-            orig.hccl_group, op.hccl_group, orig.inputs, op.inputs, orig.outputs, op.outputs,
+            orig.hccl_group, op.hccl_group, _substitution_inputs(orig), _substitution_inputs(op),
+            orig.outputs, op.outputs,
             orig.stream_overlap, op.stream_overlap,
         )
         for op in proposal.kernels for orig in (ops[op.occurrence_key],)

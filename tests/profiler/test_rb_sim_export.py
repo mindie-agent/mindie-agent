@@ -343,7 +343,8 @@ def test_summary_selection_is_explicit_and_preserves_rank(tmp_path):
 
 
 def test_native_environment_has_one_constructor():
-    with use_sim_export_services(_sim_export_services()):
+    services = _sim_export_services()
+    with use_sim_export_services(services):
         result, gap = native._canonical_environment({
             "machine": {"backend": "ascend", "sku": "Ascend910_9392", "num_devices": 2},
             "runtime": {"parallel": {"tp": 2}, "graph_capture_mode": "none"},
@@ -353,6 +354,16 @@ def test_native_environment_has_one_constructor():
     assert len(result.machine.dies) == 2
     assert result.runtime.parallel.tp == 2
     assert result.runtime.graph_capture_mode == "none"
+    factory = services.execution_environment()
+    rebound = factory.from_hardware(result.machine, runtime=result.runtime)
+    assert rebound.machine is result.machine
+    assert rebound.runtime is result.runtime
+    assert rebound.hardware_env == result.hardware_env
+    from_sku = factory.from_hardware("Ascend910_9392")
+    assert from_sku.machine.sku == result.machine.sku
+    assert len(from_sku.machine.dies) == 1
+    with pytest.raises(ValueError, match="num_devices_differs_from_explicit_device_records"):
+        factory.from_hardware({"backend": "ascend", "sku": "Ascend910_9392", "num_devices": 1, "devices": [{}, {}]})
 
 
 def test_native_declared_cost_needs_verified_source_for_prediction(tmp_path):

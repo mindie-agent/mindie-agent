@@ -11,35 +11,56 @@
 
 """RC-6 work conservation, production evidence, and train-only HCCL timing."""
 
+import os
 from dataclasses import replace
+from typing import Literal
 
 import pytest
-from _support.clean_step import compile_clean_step as compile_origin_step
+from _support.clean_step import build_clean_spec
 from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.evaluator import build_typed_replay, leaf_occurrence
+from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import _collective_spec, _logical_attributes
-from mindie_agent.sim.ir.bindings import CacheDtypeBinding, DTypeCode
+from mindie_agent.sim.hub.lowering.semantics import logical_attributes
+from mindie_agent.sim.hub.lowering.specs_domain import collective_spec
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine, CompiledInvocation, ResolvedInvocation
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.conservation import admit_logical_graph, derive_directed_port_edges
+from mindie_agent.sim.ir.feature_plan import QuantAllReduceDtype
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, StreamWaitHandle
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
-from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, VectorNormKernelSpec
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.op_extended_contracts import (
+    CollectiveExecutionDeclaration,
+    TransportExecutionDeclaration,
+)
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.readiness import (
     SCHEMA,
     bind_pipeline_ready,
+    rank_ready_span,
     readiness_skew,
     synchronous_collective_timing,
 )
 from mindie_agent.sim.prediction.operators.collectives import CollectiveLeaf
+from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
 from mindie_agent.sim.prediction.runtime.engine import Engine
 from mindie_agent.sim.prediction.values.typed import typed_value
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import PlainJsonValue
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.runtime_policies import QuantizedAllReduceOverride
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest
+from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 from tests.sim.operators.test_collectives_mc2_and_attention_roofline import (
     _check_single_kernel_step,
     _lower,
@@ -155,7 +176,7 @@ def test_local_tp_alltoall_uses_full_payload_and_exact_alias_port(alias, offset,
     )
     output = typed_value(producer="exchange", output="output", shape=shape, dtype="bf16", role="output", source="exchange",
                          offset=offset, alias_of=alias)
-    spec = _collective_spec(
+    spec = collective_spec(
         node, "alltoall", "local_tp", "bf16", physical.hccl_group, hw.runtime_env,
         inputs=(second,), outputs=(output,), values={"pack": (first, second)},
     )
@@ -167,32 +188,56 @@ def test_local_tp_alltoall_uses_full_payload_and_exact_alias_port(alias, offset,
     assert (work.hccl_bytes, work.hbm_read_bytes, work.hbm_write_bytes) == (32, traffic, traffic)
 
 
+def _compile_tp_protocol(
+    protocol: Slot[CollectiveKernelSpec],
+) -> tuple[LogicalOpNode, PhysicalKernelPlan]:
+    """Admit a typed protocol on a real TP call, preserving the model's independent ledger."""
+    spec = build_clean_spec("qwen3-32b", _A5, admission_mode=_PROBE, layers=1, graph_capture="full", tp=4, quant="bf16")
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=4, ctx=1024)), scope="body")
+    graph = compiled.verified_program.graph
+    logical = next(node for _, nodes in graph.nodes_by_rank for node in nodes if node.semantic_kind == "allreduce")
+    assert logical.logical_outputs[0].shape == (4, 5120)
+    if protocol.present:
+        transport = logical.execution.transport.value_or(TransportExecutionDeclaration())
+        declaration = transport.collective.value_or(CollectiveExecutionDeclaration(collective_op=Slot.of("allreduce")))
+        transport = replace(transport, collective=Slot.of(replace(declaration, protocol=protocol)))
+        original = logical
+        logical = replace(original, execution=replace(original.execution, transport=Slot.of(transport)))
+        graph = replace(graph, nodes_by_rank=tuple(
+            (rank, tuple(logical if node is original else node for node in nodes))
+            for rank, nodes in graph.nodes_by_rank
+        ))
+    verified = admit_logical_graph(
+        graph, compiled.source_ledger, port_edges=derive_directed_port_edges(graph), materialized_boundary=True,
+    )
+    built = compiled.build_result
+    spine = CanonicalOriginSpine.from_deployment(built.deployment, deployment_primitives(scenario))
+    plan = spine.compile_logical_program(
+        verified, environment=compiled.environment, request=built.request,
+        request_views=dict(built.request.requests_by_replica),
+    )
+    return logical, plan
+
+
 @pytest.mark.parametrize("declare_evidence", (False, True))
 def test_compose_compile_leaf_evidence(declare_evidence):
-    case = compose_case("qwen3-32b", _A5, options={
-        "admission_mode": _PROBE,
-        "layers": 1, "graph_capture_mode": "full", "tp": 4, "quant": "bf16",
-    })
-    if declare_evidence:
-        # The caller attests that the buffers are identical and supplies causal
-        # ready times for the four communicator members on a common clock.
-        case = replace(case, runtime=replace(case.runtime, kernels={"hccl": {"allreduce": {
-            "in_place_alias_witness": True, "reduction_op_kind": "max",
-            "rank_ready_times_ns": [91, 97, 91, 101],
-        }}}))
-    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=1024, scope="body")
-    _, _, graph, plan = compile_origin_step(case, step)
-    logical = next(op for _, nodes in graph.nodes_by_rank for op in nodes if op.semantic_kind == "allreduce")
+    protocol = Slot.of(CollectiveKernelSpec(
+        payload_bytes=4 * 5120 * 2, in_place_alias_witness=True, reduction_op_kind="max",
+        ready_time_skew_ns=rank_ready_span((91, 97, 91, 101)),
+    )) if declare_evidence else Slot()
+    logical, plan = _compile_tp_protocol(protocol)
     physical = tuple(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key[-1] == logical.op_id)
     assert physical
     alias, reduction, skew_ns = (True, "max", 10.0) if declare_evidence else (False, "sum", 0.0)
     if declare_evidence:
-        protocol = logical.execution.transport.value.collective.value.protocol.value
-        assert (protocol.in_place_alias_witness, protocol.reduction_op_kind, protocol.ready_time_skew_ns) == (
+        evidence = logical.execution.transport.value.collective.value.protocol.value
+        assert (evidence.in_place_alias_witness, evidence.reduction_op_kind, evidence.ready_time_skew_ns) == (
             alias, reduction, skew_ns,
         )
     for op in physical:
         assert isinstance(op.spec, CollectiveKernelSpec)
+        assert op.spec.payload_bytes == 4 * 5120 * 2
         assert (op.spec.in_place_alias_witness, op.spec.reduction_op_kind, op.spec.ready_time_skew_ns) == (
             alias, reduction, skew_ns,
         )
@@ -210,7 +255,7 @@ def test_engine_readiness_separates_intrinsic_duration_and_ignores_c7_clocks():
     complete = engine.submit("complete", after=tuple(ready.values()), latency=0.011)
     assert not synchronous_collective_timing(ready, complete).present
     engine.advance(until=(complete,))
-    report = {"schema": SCHEMA, "calls": [
+    report: PlainJsonValue = {"schema": SCHEMA, "calls": [
         {"rank_index": rank, "operation": {"dtype": "bf16", "typed_bytes": 64},
          "entry": {"start_ns": stamp}, "completion": {"end_ns": stamp + 1}}
         for rank, stamp in ((0, 900_000), (1, 1))
@@ -221,13 +266,156 @@ def test_engine_readiness_separates_intrinsic_duration_and_ignores_c7_clocks():
 
 
 def test_builder_rejects_none_for_reducing_collective():
-    case = compose_case("qwen3-32b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 4, "quant": "bf16"})
-    case = replace(case, runtime=replace(case.runtime, kernels={"hccl": {"allreduce": {"reduction_op_kind": "none"}}}))
+    protocol = CollectiveKernelSpec(payload_bytes=4 * 5120 * 2, reduction_op_kind="none")
     with pytest.raises(ModelingError, match="collective_requires_reduction_op"):
-        compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=1, context=32, scope="body"))
+        _compile_tp_protocol(Slot.of(protocol))
 
 
-def test_quant_allreduce_amax_sync_uses_max_in_abi_and_leaf():
+def test_legacy_hccl_runtime_dictionary_cannot_be_silently_ignored():
+    case = compose_case("qwen3-32b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 4, "quant": "bf16"})
+    case = replace(case, runtime=replace(case.runtime, kernels={"hccl": {"allreduce": {
+        "in_place_alias_witness": True, "reduction_op_kind": "max", "rank_ready_times_ns": [91, 97, 91, 101],
+    }}}))
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=1, context=32, scope="body")
+    with pytest.raises(ModelingError, match="hccl"):
+        CanonicalOriginSpine(case).resolve_invocation(request)
+
+
+def _compile_a2_reduction(
+    dtype: QuantAllReduceDtype, minimum: int | Literal["auto"], *, capture: bool = False, tp: int = 4,
+) -> tuple[ResolvedInvocation, CompiledInvocation]:
+    case = compose_case("qwen3-32b", "Ascend910B4", options={
+        "admission_mode": _PROBE, "layers": 1, "tp": tp, "sp": False, "quant": "bf16",
+        "graph_capture_mode": "full" if capture else "none", "enable_flashcomm1": False,
+    })
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=3 if capture else 1, context=32, scope="body")
+    options = FeatureRequestOptions(
+        sp=Override.of(False), quantized_allreduce_dtype=Override.of(dtype),
+        quantized_allreduce_min_numel=minimum,
+    )
+    spine = CanonicalOriginSpine(case, feature_options=Slot.of(options))
+    invocation = spine.resolve_invocation(request)
+    return invocation, spine.compile_invocation(invocation.program, invocation)
+
+
+@pytest.mark.parametrize(("dtype", "minimum", "quantized"), (
+    ("int8", 1, True), ("int8", 5120, True), ("int8", 5121, False), ("none", 1, False),
+))
+def test_quant_allreduce_amax_sync_uses_max_in_abi_and_leaf(
+    dtype: QuantAllReduceDtype, minimum: int, quantized: bool,
+) -> None:
+    invocation, compiled = _compile_a2_reduction(dtype, minimum)
+    plan = compiled.physical_plan
+    features = invocation.environment.feature_plan.parallel
+    assert features.quantized_allreduce_dtype == dtype
+    if dtype == "int8":
+        assert features.quantized_allreduce_min_numel == minimum
+    # The A2 communicator gates on element count. Each of attention and FFN
+    # synchronizes one FP32 absmax per channel before summing its INT8 payload.
+    pair = (
+        ("max", DTypeCode.FP32, (5120,), 5120 * 4),
+        ("sum", DTypeCode.INT8, (1, 5120), 5120),
+    )
+    expected = (pair if quantized else (("sum", DTypeCode.BF16, (1, 5120), 5120 * 2),)) * 2
+    source = tuple(n for n in invocation.program.graph.nodes_by_rank[0][1] if n.semantic_kind == "allreduce")
+    assert len(source) == 2
+    assert all(n.logical_outputs[0].dtype == DTypeCode.BF16 for n in source)
+    nodes = compiled.logical_nodes[0][1]
+    reductions = tuple(op for op in nodes if op.semantic_kind == "allreduce")
+    assert len(reductions) == len(expected)
+    cache = invocation.environment.checkpoint_quant.cache_state_abi
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    for logical, (reduction, port_dtype, shape, nbytes) in zip(reductions, expected, strict=True):
+        assert logical_attributes(logical, cache).reduction_kind == Slot.of(reduction)
+        assert [(t.dtype, t.shape) for t in logical.logical_outputs] == [(port_dtype, shape)]
+        (op,) = (op for op in plan.kernels_by_rank[0][1] if op.occurrence_key[-1] == logical.op_id)
+        assert op.abi_binding.aclnn_symbol == "HcclAllreduce"
+        assert op.abi_binding.abi_id == "hcom_allReduce"
+        assert op.abi_binding.device_kernel_expansion == ("hcom_allReduce_",)
+        assert op.hccl_group.value.ranks == (0, 1, 2, 3)
+        assert isinstance(op.spec, CollectiveKernelSpec)
+        assert (op.spec.reduction_op_kind, op.spec.dtype, op.spec.payload_bytes) == (reduction, port_dtype, nbytes)
+        assert CollectiveLeaf().build_program(op, plan.hardware_env).total_work.hccl_bytes > 0
+
+
+@pytest.mark.parametrize(("tp", "elements_mi"), ((2, 8), (4, 16), (8, 30)))
+def test_quant_allreduce_uses_per_tp_default_elements(tp: int, elements_mi: int) -> None:
+    invocation, compiled = _compile_a2_reduction("int8", "auto", tp=tp)
+    assert invocation.environment.feature_plan.parallel.quantized_allreduce_min_numel == elements_mi * 1024**2
+    assert all(k.spec.dtype == DTypeCode.BF16 for k in compiled.physical_plan.kernels_by_rank[0][1]
+               if isinstance(k.spec, CollectiveKernelSpec) and k.spec.collective == "allreduce")
+
+
+def test_quant_allreduce_capture_shares_one_scale_and_quantizes_all_launch_rows() -> None:
+    channels, active, bucket = 5120, 3, 4
+    _, compiled = _compile_a2_reduction("int8", bucket * channels, capture=True)
+    plan = compiled.physical_plan
+    assert plan.verify_work_conservation().value.is_clean
+    kernels = plan.kernels_by_rank[0][1]
+    by_id = {k.occurrence_key[-1]: k for k in kernels}
+    restored = [k for k in kernels if k.abi_binding.abi_id == "torch_npu.npu_anti_quant"]
+    assert len(restored) == 2
+    for result in restored:
+        summed = by_id[result.input_ports[0].producer_op_id]
+        quant = by_id[summed.input_ports[0].producer_op_id]
+        scale = by_id[quant.input_ports[1].producer_op_id]
+        ratio = by_id[scale.input_ports[0].producer_op_id]
+        synced = by_id[ratio.input_ports[0].producer_op_id]
+        cast = by_id[synced.input_ports[0].producer_op_id]
+        amax = by_id[cast.input_ports[0].producer_op_id]
+        assert amax.input_ports[0].producer_op_id == quant.input_ports[0].producer_op_id
+        assert quant.input_ports[1] == result.input_ports[1]
+        assert quant.abi_binding.abi_id == "torch_npu.npu_quantize"
+        assert amax.abi_binding.abi_id == "torch.linalg.vector_norm"
+        assert isinstance(synced.spec, CollectiveKernelSpec) and synced.spec.reduction_op_kind == "max"
+        assert isinstance(summed.spec, CollectiveKernelSpec) and summed.spec.reduction_op_kind == "sum"
+        assert synced.spec.payload_bytes == channels * 4
+        assert summed.spec.payload_bytes == bucket * channels
+        assert isinstance(ratio.spec, VectorNormKernelSpec) and isinstance(scale.spec, VectorNormKernelSpec)
+        assert ratio.spec.vector_terms.value.terms[0].operands == ("x", 127 // 4)
+        assert scale.spec.vector_terms.value.terms[0].operands == ("x", 1e-8)
+        for op in (result, summed, quant):
+            assert op.output_ports[0].logical_shape == (active, channels)
+            assert op.output_ports[0].physical_shape == (bucket, channels)
+        for op, read, written in (
+            (amax, 2 * bucket, 2), (quant, 2 * bucket + 4, bucket), (result, bucket + 4, 2 * bucket),
+        ):
+            assert op.abi_binding.abi_verification_basis == "caller_unverified"
+            assert isinstance(op.spec, VectorNormKernelSpec)
+            assert all(t.iteration_shape == (bucket, channels) for t in op.spec.vector_terms.value.terms)
+            work = VectorPhysicsKernel().build_program(op, plan.hardware_env).total_work
+            assert (work.hbm_read_bytes, work.hbm_write_bytes) == (read * channels, written * channels)
+
+
+@pytest.mark.live_npu
+@pytest.mark.case_timeout(85)
+@pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="requires an assigned NPU")
+def test_live_channel_quantize_and_anti_quant_exact_rank_bound() -> None:
+    """Exercise the real single-device operators at both signed TP4 extremums."""
+    visible_live_phy_ids()
+    torch, torch_npu = require_live_npu()
+    device = torch.device("npu", torch.npu.current_device())
+    width, ranks = 128, 4
+    bound = 127 // ranks
+    scale = torch.tensor([0, 0.5, 1, 2] * (width // 4), dtype=torch.float32)
+    x = torch.tensor([bound, -bound, 0, 1], dtype=torch.float32)[:, None] * scale
+    flat = x.to(device=device, dtype=torch.bfloat16)
+    amax = torch.linalg.vector_norm(flat, dim=0, ord=float("inf")).float()
+    channel_scale = (amax / bound).clamp_min(1e-8)
+    payload = torch_npu.npu_quantize(flat, channel_scale, None, torch.int8, 1, True)
+    assert payload.abs().max().item() == bound
+    reduced = payload * ranks
+    restored = torch_npu.npu_anti_quant(reduced, channel_scale, dst_dtype=flat.dtype)
+    torch.testing.assert_close(restored.cpu(), (x * ranks).bfloat16(), rtol=0, atol=0)
+
+
+def test_quant_allreduce_rejects_explicit_zero_minimum() -> None:
+    with pytest.raises(ValueError, match="min_numel"):
+        _compile_a2_reduction("int8", 0)
+
+
+def test_legacy_quantized_allreduce_override_cannot_be_silently_ignored():
     case = compose_case("qwen3-32b", "Ascend910B4", options={"admission_mode": _PROBE, "layers": 1, "tp": 4, "quant": "bf16"})
     case = replace(case, runtime=replace(
         case.runtime,
@@ -237,16 +425,8 @@ def test_quant_allreduce_amax_sync_uses_max_in_abi_and_leaf():
         ),
     ))
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=1, context=32, scope="body")
-    _, _, graph, _ = compile_origin_step(case, request)
-    sync = tuple(op for op in graph.nodes_by_rank[0][1] if op.op_id.endswith(".quant_ar_amax_sync"))
-    assert len(sync) == 2
-    hw = resolve_hardware_env("Ascend910B4")
-    physical = _standalone(hw, "allreduce", "HcclAllReduce", CollectiveKernelSpec(), ranks=4)
-    cache = CacheDtypeBinding(DTypeCode.BF16, Slot(), Slot(), DTypeCode.FP32, DTypeCode.BF16, False, "ND", "none")
-    for op in sync:
-        assert _logical_attributes(op, cache).reduction_kind == Slot.of("max")
-        spec = _collective_spec(op, op.semantic_kind, "tp", op.logical_outputs[0].dtype.value, physical.hccl_group, hw.runtime_env)
-        assert spec.reduction_op_kind == "max"
+    with pytest.raises(ModelingError, match="quantized_allreduce"):
+        CanonicalOriginSpine(case).resolve_invocation(request)
 
 
 def test_ready_skew_delays_replay_without_changing_physical_work_or_bound():

@@ -38,16 +38,21 @@
 from __future__ import annotations
 
 import statistics
-from typing import Any, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
+from typing import Any
 
-from mindie_agent.profiler.sources.events import Event, Observation, ProfilerQueryError, ProfilerUsageError
+from mindie_agent.profiler.sources.events import (
+    Event,
+    Observation,
+    ProfilerUsageError,
+)
+
 from .measured_supply import (
     R64_IMAGE_SHA,
     SATURATION_THRESHOLD,
-    MatrixSupplyAccumulator,
     _dtype_slots,
-    summarize_measured_supply,
 )
+from .measured_supply_summary import MatrixSupplyAccumulator, summarize_measured_supply
 
 RESOURCE_SERVICE_SCHEMA = "mindie-profiler-resource-service/1"
 SPARSE_NATIVE_TYPE = "KvQuantSparseFlashAttention"

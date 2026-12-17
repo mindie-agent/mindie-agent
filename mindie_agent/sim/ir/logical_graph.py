@@ -747,22 +747,22 @@ class LogicalModelGraph:
     @property
     def boundary_roots(self) -> tuple[tuple[int, str], ...]:
         roots = {*(effect[0] for effect in self.state_effects), *(exit[0] for exit in self.published_outputs)}
-        structural_parents = {}
         for replica, nodes in self.nodes_by_rank:
-            for node in nodes:
-                key = replica, node.op_id
-                if node.declares_component_exit:
-                    roots.add(key)
-                if node.semantic_kind == "barrier":
-                    structural_parents[key] = tuple((replica, dep) for dep in (*node.data_deps, *node.control_deps))
-        # A published structural view has no launch. Commit its producers so
-        # replay can trace the same live slice after contracting the view.
-        pending = list(roots)
-        while pending:
-            for parent in structural_parents.get(pending.pop(), ()):
-                if parent not in roots:
-                    roots.add(parent)
-                    pending.append(parent)
+            by_id = {node.op_id: node for node in nodes}
+            roots.update((replica, node.op_id) for node in nodes if node.declares_component_exit)
+            # An idle replica can finish at a barrier over a narrowed SP
+            # AllGather. Neither the barrier nor a dense alias has a launch.
+            # Commit only the live chain up to the first executable producer.
+            pending = [op_id for rank, op_id in roots if rank == replica]
+            while pending:
+                node = by_id.get(pending.pop())
+                if node is None or (node.semantic_kind != "barrier" and not is_zero_kernel_view_node(node)):
+                    continue
+                for dep in (*node.data_deps, *node.control_deps):
+                    key = replica, dep
+                    if dep in by_id and key not in roots:
+                        roots.add(key)
+                        pending.append(dep)
         return tuple(sorted(roots))
 
     @property

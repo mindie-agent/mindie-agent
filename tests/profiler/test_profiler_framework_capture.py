@@ -19,7 +19,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.capture.framework_capture import (
     EXPERIMENTAL_CONFIG,
     ProfileWindowError,

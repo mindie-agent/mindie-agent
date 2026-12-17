@@ -17,6 +17,7 @@ lowering, and real ``prediction/runtime/Engine`` execution (ZH006/ZH009).
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Literal
 
 import mindie_agent.sim as sim
 import pytest
@@ -28,16 +29,22 @@ from mindie_agent.sim.frontend.common import (
     build_capture_declaration,
     build_step_capture_intent,
 )
-from mindie_agent.sim.frontend.ffn_moe import build_ffn_layer
+from mindie_agent.sim.frontend.driver import _make_replica_context, build_logical_graph
+from mindie_agent.sim.frontend.ffn_moe import FfnBoundary, build_ffn_layer
 from mindie_agent.sim.frontend.ffn_moe_comm import (
     resolve_eplb_slot_geometry,
     resolve_moe_transport_decision,
 )
+from mindie_agent.sim.frontend.spmd import plan_spmd_sharding
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_semantics import LinearSemantics, NormPointwiseSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
+from mindie_agent.sim.schema.tensors import TensorValue
 
 
 def _logical_nodes(compiled: CompiledStep) -> tuple[LogicalOpNode, ...]:
@@ -63,6 +70,216 @@ def _compile_and_predict(
     assert pred.span_ns > 0
     assert pred.realized_execution_sha256 == compiled.realized_execution_sha256
     return compiled, pred
+
+
+def _sp_moe_spec(*, superkernel: bool) -> sim.SimulationSpec:
+    return sim.SimulationSpec(
+        model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
+        parallel=sim.ParallelSpec(tp=4, ep=4, sp=True),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
+        opt=sim.OptimizationSpec(
+            quant="bf16", graph_capture="eager", flashcomm1=True, enable_super_kernel=superkernel,
+            multistream_shared_expert=True, moe_comm_mode="mc2", fused_mc2=0,
+        ),
+        expert=sim.ExpertOverrides(layers=4), admission_tier="counterfactual_hypothesis",
+    )
+
+
+def _sp_ffn_inputs(layer: int) -> tuple[LayerBuildContext, TensorValue, TensorValue]:
+    """Build sharded inputs of a dense-prefix MoE with an uneven TP partition."""
+    scenario = sim.resolve_scenario(_sp_moe_spec(superkernel=True), enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=5, ctx=128))
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    rctx = _make_replica_context(
+        step, deployment, step_request, 0, dict(step_request.requests_by_replica)[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
+    )
+    local_rows = plan_spmd_sharding(step).sp_padding.value.local_padded_extent.value
+    plan, prefix = rctx.model.layer_plans[layer], f"s0.l{layer}"
+    if plan.num_experts:
+        rctx = replace(rctx, active_tokens=local_rows)
+    ctx = LayerBuildContext(rctx, layer, plan, 0, prefix)
+    seed = LogicalGraphBuilder(prefix=prefix, layer_idx=layer, role="decode", stage=0, requests=rctx.request_ids)
+    shape = (local_rows, rctx.model.hidden_size)
+    hidden = seed.input("h", shape, rctx.act_dtype, producer=NodeId(f"{prefix}.input"), port=PortName("hidden_states"))
+    residual = seed.input("r", shape, rctx.act_dtype, producer=NodeId(f"{prefix}.skip"), port=PortName("residual"))
+    return ctx, hidden, residual
+
+
+@pytest.mark.parametrize("layer", [0, 3])
+@pytest.mark.parametrize("mode", ["mhc", "attn_res"])
+def test_ffn_external_residual_consumes_the_prepared_value(layer: int, mode: Literal["mhc", "attn_res"]) -> None:
+    ctx, hidden, residual = _sp_ffn_inputs(layer)
+    plan = (
+        replace(ctx.plan, residual_block_size=4) if mode == "attn_res"
+        else replace(ctx.plan, hyper_connections=True, hc_mult=4, hc_lowrank=0)
+    )
+    nodes, branch = build_ffn_layer(
+        replace(ctx, plan=plan), hidden, residual, ExplainAccumulator(), boundary=FfnBoundary(mode=mode),
+    )
+    by_id = {n.op_id.removeprefix(f"{ctx.prefix}."): n for n in nodes}
+    assert "ffn.attn_res_fwd" not in by_id and "ffn_residual_add" not in by_id
+    assert all(residual.producer not in n.data_deps for n in nodes)
+    if mode == "mhc":
+        norm = by_id["norm2"]
+        assert norm.semantic_kind == "rmsnorm" and len(norm.logical_outputs) == 1
+        assert isinstance(norm.semantics.value, NormPointwiseSemantics)
+        assert norm.semantics.value.residual_order == "none"
+        assert norm.input_producers == ((0, hidden.producer, hidden.output),)
+    else:
+        assert "norm2" not in by_id
+        first = by_id["shared.sp_gather" if layer else "gate_up"]
+        assert first.input_producers == ((0, hidden.producer, hidden.output),)
+        assert first.ports.tensor_inputs[0].producer_port.value.value == hidden.output
+    terminal = by_id["join" if layer else "ffn_allreduce"]
+    assert (branch.producer, branch.output) == (terminal.op_id, terminal.logical_outputs[0].name)
+
+
+@pytest.mark.parametrize("superkernel", [False, True])
+@pytest.mark.parametrize("tokens", [5, 8])
+def test_dense_sp_reduces_down_projection_before_local_residual(superkernel: bool, tokens: int) -> None:
+    """FC1 adds RS(down) to skip + RS(attention) on this rank, with or without SuperKernel."""
+    spec = sim.SimulationSpec(
+        model="qwen3.5-27b", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
+        parallel=sim.ParallelSpec(tp=4, sp=True),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
+        opt=sim.OptimizationSpec(
+            quant="bf16", graph_capture="eager", flashcomm1=True, enable_super_kernel=superkernel,
+        ),
+        expert=sim.ExpertOverrides(layers=1), admission_tier="counterfactual_hypothesis",
+    )
+    scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=tokens, ctx=128))
+    nodes = build_logical_graph(step, scope="body").nodes_by_rank[0][1]
+    by_id = {n.op_id.removeprefix("s0.l0."): n for n in nodes}
+    width = scenario.model_spec.hidden_size
+    local, valid, padded = (2, width), (tokens, width), (8, width)
+    attention, skip = by_id["sp_post_attn_reduce_scatter"], by_id["sp_shard"]
+    assert attention.logical_outputs[0].shape == skip.logical_outputs[0].shape == local
+    ffn_collectives = [
+        n.semantic_kind for n in nodes[nodes.index(attention) + 1 : nodes.index(by_id["ffn_residual_add"])]
+        if n.semantic_kind in {"allgather", "reduce_scatter", "allreduce"}
+    ]
+    assert ffn_collectives == ["allgather", "reduce_scatter"]
+    norm, gather = by_id["norm2"], by_id["sp_pre_ffn_allgather"]
+    assert gather.logical_outputs[0].shape == padded
+    assert gather.padding_plan.value.valid_extent == tokens
+    assert gather.padding_plan.value.pad_after == 8 - tokens
+    gathered = by_id["sp_pre_ffn_allgather_view"] if tokens < 8 else gather
+    assert gathered.logical_outputs[0].shape == valid
+    if tokens < 8:
+        assert gathered.data_deps == (gather.op_id,)
+    assert norm.semantic_kind == "add_rmsnorm" and norm.logical_outputs[0].shape == local
+    assert gather.input_producers == ((0, norm.op_id, norm.logical_outputs[0].name),)
+    assert by_id["gate_up"].data_deps == (gathered.op_id,)
+    gamma = by_id["norm2.gamma_shift"]
+    assert gamma.logical_outputs[0].shape == (width,)
+    assert norm.input_producers == (
+        (0, attention.op_id, attention.logical_outputs[0].name),
+        (1, skip.op_id, skip.logical_outputs[0].name),
+        (2, gamma.op_id, "gamma"),
+    )
+    assert next(t.shape for t in norm.logical_outputs if t.name == "residual") == local
+    down, scatter = by_id["down"], by_id["sp_post_ffn_reduce_scatter"]
+    assert down.logical_outputs[0].shape == valid and scatter.logical_outputs[0].shape == local
+    assert scatter.input_producers == ((0, down.op_id, down.logical_outputs[0].name),)
+    assert scatter.ports.tensor_inputs[0].producer.value.value == down.op_id
+    assert scatter.padding_plan.value == gather.padding_plan.value
+    add = by_id["ffn_residual_add"]
+    assert add.input_producers == (
+        (0, scatter.op_id, scatter.logical_outputs[0].name), (1, norm.op_id, "residual"),
+    )
+    assert add.ports.tensor_inputs[1].producer_port.value.value == "residual"
+    assert add.logical_outputs[0].shape == local
+
+
+def test_first_sp_moe_shards_full_skip_before_adding_attention() -> None:
+    from mindie_agent.sim.frontend.spmd import emit_deferred_residual_shard
+    from mindie_agent.sim.hub.lowering.ssa_ops import materialize_sp_padding_ops_logical
+
+    scenario = sim.resolve_scenario(_sp_moe_spec(superkernel=False), enforce_production_admission=False)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=5, ctx=128))
+    assert plan_spmd_sharding(step).deferred_sp_layer == 3
+    nodes = build_logical_graph(step, scope="body").nodes_by_rank[0][1]
+    by_id = {n.op_id.removeprefix("s0.l3."): n for n in nodes}
+    assert "sp_shard" not in by_id
+    assert by_id["s0.l2.down"].logical_outputs[0].shape[0] == 5
+    attention, skip = by_id["sp_post_attn_reduce_scatter"], by_id["sp_deferred_residual_shard"]
+    local = (2, scenario.model_spec.hidden_size)
+    assert attention.logical_outputs[0].shape == skip.logical_outputs[0].shape == local
+    assert skip.layer_idx == 3 and skip.semantic_kind == "view"
+    assert skip.logical_inputs[0].shape == (5, local[1])
+    assert skip.padding_plan.value == attention.padding_plan.value
+    padding = skip.padding_plan.value
+    assert (padding.valid_extent, padding.padded_extent, padding.pad_after, padding.local_padded_extent.value) == (5, 8, 3, 2)
+    assert skip.sharding.sequence_parallel.value.enabled and not skip.sharding.collective.present
+    assert skip.sharding.group_ranks == (0, 1, 2, 3)
+    assert tuple((s.rank, s.elements) for s in skip.sharding.shard_sizes) == (
+        (0, 2 * local[1]), (1, 2 * local[1]), (2, local[1]), (3, 0),
+    )
+    (padded,) = materialize_sp_padding_ops_logical((skip,))
+    assert padded.semantic_kind == "pad" and padded.ports.materialization.value == "right_padding_then_shard_view"
+    assert padded.ports.target_layout.value.storage_shape.value == (8, local[1])
+    assert padded.ports.target_layout.value.shape.value == local
+    ctx, _, local_skip = _sp_ffn_inputs(3)
+    extra, unchanged = emit_deferred_residual_shard(ctx, local_skip, 2, plan_spmd_sharding(ctx.replica_ctx.step))
+    assert not extra and unchanged is local_skip
+    norm, join, add = by_id["norm2"], by_id["join"], by_id["ffn_residual_add"]
+    assert norm.input_producers == (
+        (0, attention.op_id, attention.logical_outputs[0].name), (1, skip.op_id, skip.logical_outputs[0].name),
+    )
+    assert add.input_producers == ((0, join.op_id, join.logical_outputs[0].name), (1, norm.op_id, "residual"))
+    assert add.logical_outputs[0].shape == local
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_moe_router_precision_and_shared_sp_order_at_emission(aligned: bool) -> None:
+    ctx, hidden, residual = _sp_ffn_inputs(3)
+    model = ctx.replica_ctx.model
+    facts = tuple(fact for fact in model.catalog_facts if fact[0] != "need_fp32_gate")
+    model = replace(model, catalog_facts=(*facts, ("need_fp32_gate", True)))
+    ctx = replace(ctx, replica_ctx=replace(ctx.replica_ctx, model=model))
+    nodes, _ = build_ffn_layer(
+        ctx, hidden, residual, ExplainAccumulator(), boundary=FfnBoundary(superkernel_moe=aligned),
+    )
+    by_id = {n.op_id.removeprefix(f"{ctx.prefix}."): n for n in nodes}
+    router, gather = by_id["router"], by_id["shared.sp_gather"]
+    expected = hidden.dtype if aligned else DTypeCode.FP32
+    assert router.semantic_kind == "router" and router.logical_attrs.linear_role.value.value == "moe.router"
+    assert router.quant.linear_method.value == "dense" and router.quant.weight_layout.value == "ND"
+    assert router.quant.input_dtype.value == router.quant.weight_dtype.value == router.quant.compute_dtype.value == expected
+    assert router.logical_inputs[0].dtype == router.ports.tensor_inputs[0].dtype.value == expected
+    assert router.logical_outputs[0].dtype == DTypeCode.FP32
+    assert isinstance(router.semantics.value, LinearSemantics)
+    assert router.semantics.value.act_quant.storage_dtype == router.semantics.value.weight_quant.storage_dtype == expected
+    assert ("router_cast" not in by_id) is aligned
+    assert router.data_deps == (by_id["norm2" if aligned else "router_cast"].op_id,)
+    assert gather.data_deps == (by_id["norm2"].op_id,)
+    assert gather.control_deps == (by_id["mso_fork_wait"].op_id,)
+    assert router.op_id in by_id["shared.gate_up"].control_deps
+    # Each stage of this MC2 version releases the corresponding shared
+    # operation. Its predecessor is the real routed result, even if renamed.
+    activation, shared = by_id["expert_swiglu"], by_id["shared.swiglu"]
+    down, shared_down = by_id["expert_down"], by_id["shared.down"]
+    for routed, consumer in ((activation, shared), (down, shared_down)):
+        assert consumer.control_deps == (routed.op_id,)
+        assert tuple(e.predecessor.value for e in consumer.ports.control_edges.value) == consumer.control_deps
+        assert routed.op_id not in consumer.data_deps
+        assert nodes.index(routed) < nodes.index(consumer)
+    assert nodes.index(shared) < nodes.index(down)
+    assert nodes.index(shared_down) < nodes.index(by_id["unpack"])
+    assert (nodes.index(gather) == nodes.index(router) + 1) is aligned
+    norm, join, add = by_id["norm2"], by_id["join"], by_id["ffn_residual_add"]
+    assert norm.input_producers == ((0, hidden.producer, hidden.output), (1, residual.producer, residual.output))
+    assert add.input_producers == ((0, join.op_id, join.logical_outputs[0].name), (1, norm.op_id, "residual"))
+    assert add.logical_outputs[0].shape == (2, ctx.replica_ctx.model.hidden_size)
+    assert gather.logical_outputs[0].shape[0] == 8
+    assert by_id["shared.sp_trim"].logical_outputs[0].shape[0] == 5
+    pad = by_id["shared.sp_scatter.pad"]
+    assert pad.logical_outputs[0].shape[0] == 8
+    assert by_id["shared.sp_scatter"].logical_outputs[0].shape[0] == 2
+    assert (pad.ports.materialization_reason.text_or("") == "physical_padding") is aligned
+    assert (pad.logical_attrs.materialization_reason.text_or("") == "physical_padding") is aligned
 
 
 @pytest.mark.parametrize(
@@ -123,7 +340,7 @@ def test_dense_ffn_quantization_paths_a3_and_a5(
 
 
 def test_dense_ffn_clipped_swiglu_real_engine() -> None:
-    """Dense & MoE Clipped SwiGLU (swigluoai / swiglu_limit > 0) binds aclnnClippedSwiglu."""
+    """A5 unfolds the packed gate and up views into ordered clipped SwiGLU calls."""
     spec = sim.SimulationSpec(
         model="minimax-m3",
         hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=2),
@@ -139,6 +356,15 @@ def test_dense_ffn_clipped_swiglu_real_engine() -> None:
     kernels = _physical_kernels(compiled)
     syms = {k.abi_binding.aclnn_symbol for k in kernels}
     assert {"aclnnClamp", "aclnnSigmoid", "aclnnMuls", "aclnnAdds"} <= syms
+    by_id = {n.op_id: n for n in _logical_nodes(compiled)}
+    gate, up = by_id["s0.l0.swiglu.gate_clamp"], by_id["s0.l0.swiglu.up_clamp"]
+    assert gate.data_deps == up.data_deps == ("s0.l0.gate_up",)
+    assert gate.op_id in up.control_deps
+    assert up.op_id in by_id["s0.l0.swiglu.gate_muls"].control_deps
+    product = by_id["s0.l0.swiglu"]
+    assert product.data_deps == ("s0.l0.swiglu.gate_mul", "s0.l0.swiglu.up_add")
+    assert product.logical_outputs[0].name == "y"
+    assert by_id["s0.l0.down"].input_producers[0] == (0, product.op_id, "y")
 
 
 def test_dense_ffn_geglu_merged_and_split_gate_up() -> None:
@@ -155,15 +381,16 @@ def test_dense_ffn_geglu_merged_and_split_gate_up() -> None:
     )
     scenario = sim.resolve_scenario(spec, enforce_production_admission=False)
     step = sim.resolve_step(scenario, sim.DecodeRequest(bs=4, ctx=256))
-    bridge = bridge_step_to_runtime(step)
-    model = bridge.case.model
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    model = deployment.contract.model
     base_plan = model.layer_plans[0]
-    views = bridge.request_views[0]
+    views = dict(step_request.requests_by_replica)[0]
     cap_intent = build_step_capture_intent(step)
     rctx = ReplicaBuildContext(
         scenario=scenario,
         step=step,
-        bundle=bridge,
+        runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica),
         model=model,
         replica=0,
         stage=0,
@@ -229,10 +456,11 @@ def test_dense_ffn_geglu_merged_and_split_gate_up() -> None:
     )
     sc_mx8 = sim.resolve_scenario(spec_mx8, enforce_production_admission=False)
     st_mx8 = sim.resolve_step(sc_mx8, sim.DecodeRequest(bs=4, ctx=256))
-    b_mx8 = bridge_step_to_runtime(st_mx8)
+    deployment_mx8 = resolve_deployment(st_mx8.scenario)
+    step_request_mx8 = resolve_step_request(st_mx8)
     rctx_mx8 = ReplicaBuildContext(
-        scenario=sc_mx8, step=st_mx8, bundle=b_mx8, model=b_mx8.case.model, replica=0, stage=0,
-        role="decode", views=b_mx8.request_views[0], request_ids=tuple(v.request_id for v in b_mx8.request_views[0]),
+        scenario=sc_mx8, step=st_mx8, runtime=deployment_mx8.runtime, machine=deployment_mx8.contract.hardware, request_views=dict(step_request_mx8.requests_by_replica), model=deployment_mx8.contract.model, replica=0, stage=0,
+        role="decode", views=dict(step_request_mx8.requests_by_replica)[0], request_ids=tuple(v.request_id for v in dict(step_request_mx8.requests_by_replica)[0]),
         active_tokens=4, padded_tokens=4, logit_rows=4, q_lens=(1, 1, 1, 1),
         context_lens=(256, 256, 256, 256), seq_lens=(257, 257, 257, 257), sequence_pairs=(),
         act_dtype=DTypeCode.BF16, kv_dtype=DTypeCode.BF16, index_dtype=DTypeCode.BF16,
@@ -240,9 +468,9 @@ def test_dense_ffn_geglu_merged_and_split_gate_up() -> None:
         capture_intent=build_step_capture_intent(st_mx8), capture_decl=build_capture_declaration(st_mx8, 4, 0),
     )
     seed_mx8 = LogicalGraphBuilder(prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=rctx_mx8.request_ids)
-    h_mx8 = seed_mx8.input("h", (4, b_mx8.case.model.hidden_size), DTypeCode.BF16, producer=NodeId("s0.l0.o_proj"), port=PortName("out"))
-    r_mx8 = seed_mx8.input("r", (4, b_mx8.case.model.hidden_size), DTypeCode.BF16, producer=NodeId("s0.l0.norm1"), port=PortName("residual"))
-    ctx_mx8 = LayerBuildContext(replica_ctx=rctx_mx8, layer_idx=0, plan=b_mx8.case.model.layer_plans[0], stage=0, prefix="s0.l0")
+    h_mx8 = seed_mx8.input("h", (4, deployment_mx8.contract.model.hidden_size), DTypeCode.BF16, producer=NodeId("s0.l0.o_proj"), port=PortName("out"))
+    r_mx8 = seed_mx8.input("r", (4, deployment_mx8.contract.model.hidden_size), DTypeCode.BF16, producer=NodeId("s0.l0.norm1"), port=PortName("residual"))
+    ctx_mx8 = LayerBuildContext(replica_ctx=rctx_mx8, layer_idx=0, plan=deployment_mx8.contract.model.layer_plans[0], stage=0, prefix="s0.l0")
     mx8_nodes, _ = build_ffn_layer(ctx_mx8, h_mx8, r_mx8, ExplainAccumulator())
     mx8_q = next(n for n in mx8_nodes if n.op_id == "s0.l0.gate_up_quant")
     mx8_mm = next(n for n in mx8_nodes if n.op_id == "s0.l0.gate_up")
@@ -336,8 +564,8 @@ def test_moe_comm_allgather_alltoall_alltoallv(
         assert "aclnnMoeTokenUnpermute" in syms
 
 
-def test_moe_mc2_levels_1_2_3_arch_policy_and_downgrade_dedup() -> None:
-    """MC2 level 1 (A3 V2 vs A5 V3), level 2/3 downgrade SHA dedup, and true level 3 shared fusion."""
+def test_moe_mc2_level_one_dispatch_by_architecture() -> None:
+    """MC2 level 1 on A3 uses V2 and on A5 uses V3."""
     # Level 1 staged MC2 on A3 -> MoeDistributeDispatchV2 / CombineV2
     spec_a3 = sim.SimulationSpec(
         model="qwen3-30b-a3b",
@@ -370,6 +598,9 @@ def test_moe_mc2_levels_1_2_3_arch_policy_and_downgrade_dedup() -> None:
     assert "aclnnMoeDistributeDispatchV3" in a5_syms
     assert "aclnnMoeDistributeCombineV3" in a5_syms
 
+
+
+def test_gated_shared_expert_mc2_downgrade_dedup() -> None:
     # Level 3 -> 2 downgrade on gated shared expert MUST produce identical realized_execution_sha256
     base_gated = dict(
         model="qwen3.5-35b-a3b",
@@ -389,6 +620,9 @@ def test_moe_mc2_levels_1_2_3_arch_policy_and_downgrade_dedup() -> None:
     assert p_mc2_2.span_ns == p_mc2_3.span_ns
     assert any(k.abi_binding.aclnn_symbol == "aclnnMegaMoe" for k in _physical_kernels(c_mc2_2))
 
+
+
+def test_a5_mxfp4_ungated_shared_megamoe() -> None:
     # True Level 3 fused shared expert on A5 MXFP4 with ungated shared expert (DeepSeek-V3)
     spec_lvl3 = sim.SimulationSpec(
         model="deepseek-v3",
@@ -435,7 +669,8 @@ def test_moe_prefill_mc2_phase_gating() -> None:
 
     off_syms = {k.abi_binding.aclnn_symbol for k in _physical_kernels(c_off)}
     on_syms = {k.abi_binding.aclnn_symbol for k in _physical_kernels(c_on)}
-    assert "HcclAlltoAll" in off_syms
+    assert "HcclAllGather" in off_syms
+    assert "HcclReduceScatter" in off_syms
     assert "aclnnMegaMoe" not in off_syms
     assert "aclnnMegaMoe" in on_syms
     assert c_off.realized_execution_sha256 != c_on.realized_execution_sha256
@@ -583,42 +818,43 @@ def test_eplb_redundant_experts_and_force_eplb() -> None:
         enforce_production_admission=False,
     )
     st_a2 = sim.resolve_step(sc_a2, sim.DecodeRequest(bs=2, ctx=128))
-    b_a2 = bridge_step_to_runtime(st_a2)
+    deployment_a2 = resolve_deployment(st_a2.scenario)
+    step_request_a2 = resolve_step_request(st_a2)
     rctx_a2 = ReplicaBuildContext(
-        scenario=sc_a2, step=st_a2, bundle=b_a2, model=b_a2.case.model, replica=0, stage=0,
-        role="decode", views=b_a2.request_views[0], request_ids=tuple(v.request_id for v in b_a2.request_views[0]),
+        scenario=sc_a2, step=st_a2, runtime=deployment_a2.runtime, machine=deployment_a2.contract.hardware, request_views=dict(step_request_a2.requests_by_replica), model=deployment_a2.contract.model, replica=0, stage=0,
+        role="decode", views=dict(step_request_a2.requests_by_replica)[0], request_ids=tuple(v.request_id for v in dict(step_request_a2.requests_by_replica)[0]),
         active_tokens=2, padded_tokens=2, logit_rows=2, q_lens=(1, 1), context_lens=(128, 128),
         seq_lens=(129, 129), sequence_pairs=(), act_dtype=DTypeCode.BF16, kv_dtype=DTypeCode.BF16,
         index_dtype=DTypeCode.BF16, block_size=128, kernel_block_size=128, kv_pool_num_blocks=64,
         capture_intent=build_step_capture_intent(st_a2), capture_decl=build_capture_declaration(st_a2, 2, 0),
     )
-    ctx_a2 = LayerBuildContext(replica_ctx=rctx_a2, layer_idx=0, plan=b_a2.case.model.layer_plans[0], stage=0, prefix="s0.l0")
+    ctx_a2 = LayerBuildContext(replica_ctx=rctx_a2, layer_idx=0, plan=deployment_a2.contract.model.layer_plans[0], stage=0, prefix="s0.l0")
     eplb_a2 = resolve_eplb_slot_geometry(ctx_a2.plan, sc_a2.parallel, 0, force_eplb_mode="off")
     dec_a2 = resolve_moe_transport_decision(ctx_a2, eplb_a2, routed_weight_tag="bf16", routed_is_mx=False, has_shared=False)
     assert dec_a2.mode == "local"
     assert dec_a2.use_v2_local_routing is True
 
 
-def test_w2b_moe_mc2_v2_capacity_int32_pad_and_a5_v3_dispatch() -> None:
-    """Regression: 1A grouped-int32 skip double quant, 1B Arch22 idle EP rank, 2A MC2 V2 capacity, 2B A5 V3."""
+@pytest.mark.parametrize("comm_mode", [None, "alltoall"])
+def test_w2b_routed_int8_does_not_double_quantize(comm_mode: Literal["alltoall"] | None) -> None:
+    opt = sim.OptimizationSpec(
+        quant="w8a8", graph_capture="full", fused_mc2=0,
+        **({"moe_comm_mode": comm_mode} if comm_mode is not None else {}),  # type: ignore[arg-type]
+    )
+    spec_m31 = sim.SimulationSpec(
+        model="minimax-m3.1-flash", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=8),
+        parallel=sim.ParallelSpec(tp=1, dp=8, ep=8), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
+        opt=opt, workload=sim.WorkloadSpec(block_size=128, max_num_seqs=64),
+        expert=sim.ExpertOverrides(layers=4), admission_tier="counterfactual_hypothesis",
+    )
+    c_m31, _ = _compile_and_predict(spec_m31, sim.DecodeRequest(bs=4, ctx=256))
+    assert not any(n.op_id.endswith(".expert_up_quant") for n in _logical_nodes(c_m31))
+    assert any(k.abi_binding.aclnn_symbol == "aclnnDequantSwigluQuant" for k in _physical_kernels(c_m31))
+
+
+def test_w2b_idle_mc2_replica_keeps_full_ep_domain() -> None:
     from mindie_agent.sim.frontend.driver import compile_iteration_step
     from mindie_agent.sim.schema.workload import IterationPlan, RequestView
-
-    # 1A: minimax-m3.1 A3 W8A8 with MC2 staged & AllToAll must not double-quantize INT8 dispatch output
-    for comm_mode in (None, "alltoall"):
-        opt = sim.OptimizationSpec(
-            quant="w8a8", graph_capture="full", fused_mc2=0,
-            **({"moe_comm_mode": comm_mode} if comm_mode is not None else {}),  # type: ignore[arg-type]
-        )
-        spec_m31 = sim.SimulationSpec(
-            model="minimax-m3.1-flash", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=8),
-            parallel=sim.ParallelSpec(tp=1, dp=8, ep=8), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
-            opt=opt, workload=sim.WorkloadSpec(block_size=128, max_num_seqs=64),
-            expert=sim.ExpertOverrides(layers=4), admission_tier="counterfactual_hypothesis",
-        )
-        c_m31, _ = _compile_and_predict(spec_m31, sim.DecodeRequest(bs=4, ctx=256))
-        assert not any(n.op_id.endswith(".expert_up_quant") for n in _logical_nodes(c_m31))
-        assert any(k.abi_binding.aclnn_symbol == "aclnnDequantSwigluQuant" for k in _physical_kernels(c_m31))
 
     # 1B: Arch22 MC2 dispatch on idle/padding EP rank retains non-local EP rank domain
     spec_pad = sim.SimulationSpec(
@@ -635,7 +871,14 @@ def test_w2b_moe_mc2_v2_capacity_int32_pad_and_a5_v3_dispatch() -> None:
         1: IterationPlan((RequestView("pad1", 1, 0, True, "decode", padding=True),), 0),
     })
     assert len(c_pad.physical_plan.kernels_by_rank) == 2
+    idle = dict(c_pad.verified_program.graph.nodes_by_rank)[1]
+    assert idle[-1].logical_attrs.barrier_role.value == "replica_complete"
+    assert idle[-1].is_component_exit and not idle[-1].logical_outputs
+    assert not any(node.semantic_kind == "logits" for node in idle)
+    assert all(key[0] != 1 for key, *_ in c_pad.verified_program.graph.published_outputs)
 
+
+def test_w2b_moe_mc2_v2_capacity() -> None:
     # 2A: MC2 V2 physical buffer capacity (ep * bs_local * min(local_exp, top_k)) separated from active rows
     spec_v2 = sim.SimulationSpec(
         model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -655,6 +898,8 @@ def test_w2b_moe_mc2_v2_capacity_int32_pad_and_a5_v3_dispatch() -> None:
     assert l3_ks["s0.l3.expert_down"].output_ports[0].physical_shape == (32, 7168)
     assert l3_ks["s0.l3.unpack"].input_ports[0].physical_shape == (32, 7168)
 
+
+def test_w2b_moe_a5_v3_dispatch() -> None:
     # 2B: A5 default MoE decode selects MoeDistributeDispatchV3/CombineV3 instead of HcclAlltoAll
     spec_v3 = sim.SimulationSpec(
         model="minimax-m2", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
@@ -669,9 +914,8 @@ def test_w2b_moe_mc2_v2_capacity_int32_pad_and_a5_v3_dispatch() -> None:
     assert "HcclAlltoAll" not in v3_syms
 
 
-def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
-    """Regression: W8A8/W4A8 GroupedMatmulSwigluQuant(V2), router/MoeGatingTopK(Hash) ports, AscendQuantV2, TGR, glm-5.3."""
-    # 1. W4A8 routed fusion -> GroupedMatmulSwigluQuantV2 + router MatMulV3(fp32) + MoeGatingTopK(in=2, out=3)
+def test_routed_w4a8_grouped_projection_and_fp32_router() -> None:
+    # W4A8 routed fusion -> GroupedMatmulSwigluQuantV2 + router MatMulV3(fp32) + MoeGatingTopK(in=2, out=3)
     spec_w4 = sim.SimulationSpec(
         model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
         parallel=sim.ParallelSpec(tp=2, dp=2, ep=4), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
@@ -690,7 +934,9 @@ def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
     assert l3_w4["s0.l3.expert_down_quant"].abi_binding.aclnn_symbol == "aclnnGroupedMatmulSwigluQuantV2"
     assert "s0.l3.expert_swiglu" not in l3_w4
 
-    # 2. Static W8A8 -> AscendQuantV2
+
+def test_static_w8a8_ascend_quantization() -> None:
+    # Static W8A8 -> AscendQuantV2
     spec_st = sim.SimulationSpec(
         model="qwen3-32b", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
         parallel=sim.ParallelSpec(tp=4, dp=1, ep=1), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
@@ -702,7 +948,12 @@ def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
     st_exps = {exp for k in _physical_kernels(c_st) for exp in k.abi_binding.device_kernel_expansion}
     assert "AscendQuantV2" in st_exps
 
-    # 3. glm-5.3-flash EP=16 W8A8: routed GroupedMatmulSwigluQuant + shared INT32 DequantSwigluQuant
+
+# Keep the full four-layer, sixteen-rank replay and execution hash check.
+# The A3 CPU worker needs ~39 s for this case alone, including ~29 s in replay.
+@pytest.mark.case_timeout(75)
+def test_glm53_flash_routed_and_shared_expert_precision() -> None:
+    # glm-5.3-flash EP=16 W8A8: routed GroupedMatmulSwigluQuant + shared INT32 DequantSwigluQuant
     spec_glm = sim.SimulationSpec(
         model="glm-5.3-flash", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=16),
         parallel=sim.ParallelSpec(tp=1, dp=16, ep=16), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
@@ -715,7 +966,9 @@ def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
     assert "aclnnDequantSwigluQuant" in glm_syms
     assert "aclnnGroupedMatmulSwigluQuant" in glm_syms
 
-    # 4. sqrtsoftplus hash router (deepseek-v4.1) emits MoeGatingTopKHash
+
+def test_deepseek_v41_hash_gating_and_tgr_input() -> None:
+    # sqrtsoftplus hash router (deepseek-v4.1) emits MoeGatingTopKHash
     spec_d41 = sim.SimulationSpec(
         model="deepseek-v4.1", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
         parallel=sim.ParallelSpec(tp=2, dp=2, ep=4), env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="rc1"),
@@ -725,11 +978,12 @@ def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
     )
     sc_d41 = sim.resolve_scenario(spec_d41, enforce_production_admission=False)
     st_d41 = sim.resolve_step(sc_d41, sim.DecodeRequest(bs=4, ctx=256))
-    b_d41 = bridge_step_to_runtime(st_d41)
-    m_d41 = b_d41.case.model
+    deployment_d41 = resolve_deployment(st_d41.scenario)
+    step_request_d41 = resolve_step_request(st_d41)
+    m_d41 = deployment_d41.contract.model
     rctx_d41 = ReplicaBuildContext(
-        scenario=sc_d41, step=st_d41, bundle=b_d41, model=m_d41, replica=0, stage=0,
-        role="decode", views=b_d41.request_views[0], request_ids=tuple(v.request_id for v in b_d41.request_views[0]),
+        scenario=sc_d41, step=st_d41, runtime=deployment_d41.runtime, machine=deployment_d41.contract.hardware, request_views=dict(step_request_d41.requests_by_replica), model=m_d41, replica=0, stage=0,
+        role="decode", views=dict(step_request_d41.requests_by_replica)[0], request_ids=tuple(v.request_id for v in dict(step_request_d41.requests_by_replica)[0]),
         active_tokens=2, padded_tokens=2, logit_rows=2, q_lens=(1, 1), context_lens=(256, 256),
         seq_lens=(257, 257), sequence_pairs=(), act_dtype=DTypeCode.BF16, kv_dtype=DTypeCode.BF16,
         index_dtype=DTypeCode.BF16, block_size=128, kernel_block_size=128, kv_pool_num_blocks=64,
@@ -744,7 +998,7 @@ def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
     assert gating_d41.execution.lowering.native_kind.value.value == "aclnnMoeGatingTopKHash"
     assert gating_d41.execution.lowering.native_implementation.value.abi_id.value == "aclnnMoeGatingTopKHash"
 
-    # 5. TGR FFN pre-norm consumes hidden_in (attn_allreduce) when not already merged into attention.hc_post
+    # TGR FFN pre-norm consumes hidden_in (attn_allreduce) when not already merged into attention.hc_post
     tgr_plan = replace(m_d41.layer_plans[0], ffn="dense", num_experts=0, hyper_connections=True, hc_lowrank=4)
     ctx_tgr = LayerBuildContext(replica_ctx=rctx_d41, plan=tgr_plan, layer_idx=0, stage=0, prefix="s0.l0")
     tb2 = LogicalGraphBuilder(prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=rctx_d41.request_ids, replica=0)
@@ -754,14 +1008,11 @@ def test_w2c_moe_fusion_ports_static_quant_tgr_and_glm53() -> None:
     assert any("s0.l0.attn_allreduce" in n.data_deps for n in tgr_nodes)
 
 
-def test_w2c_hub_shared_int32_boundary_and_a5_fp8_megamoe_l3_downgrade() -> None:
-    """Verify shared INT32 SwiGLU boundary + A5 FP8 MegaMoE L3 downgrade/conservation + NGP#18."""
+def test_shared_int32_gate_boundary() -> None:
     from mindie_agent.sim.hub.lowering.ssa_ops import swiglu_boundary_logical
     from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
-    from mindie_agent.sim.ir.total_values import Slot
-    from mindie_agent.sim.schema.common import ModelingError
 
-    # 1. ssa_ops._INT32_GATE_OUTPUT aligns with MatrixOutputContract ("int32_quant_matmul_without_epilogue")
+    # ssa_ops._INT32_GATE_OUTPUT aligns with MatrixOutputContract ("int32_quant_matmul_without_epilogue")
     b = LogicalGraphBuilder(prefix="s0.l0", layer_idx=0, role="decode", stage=0, requests=("r0",), replica=0)
     x_in = b.input("x", (4, 128), DTypeCode.INT8, producer=NodeId("s0.l0.norm2"))
     b.matmul(x_in, weight_shape=(256, 128), transpose_b=True, output_dtype=Slot.of(DTypeCode.INT32), name="shared.gate_up")
@@ -776,32 +1027,40 @@ def test_w2c_hub_shared_int32_boundary_and_a5_fp8_megamoe_l3_downgrade() -> None
     )
     assert swiglu_boundary_logical(gate_node) == Slot.of("shared_accumulator")
 
-    # 2. A5 deepseek-v3.2 fp8 / hf_fp8_block MegaMoE L3 SPEC3 & SPEC7 downgrade cleanly to V3 unfused
-    for quant, prop_k in (("fp8", 3), ("hf_fp8_block", 7)):
-        spec = sim.SimulationSpec(
-            model="deepseek-v3.2",
-            hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
-            parallel=sim.ParallelSpec(tp=1, dp=4, ep=4, sp=False),
-            env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly-main@a28bbccfd"),
-            opt=sim.OptimizationSpec(
-                quant=quant, fused_mc2=3, kv_cache_dtype="fp8_e4m3", force_eplb=True,
-                graph_capture="full_decode_only", flashcomm1=False, multistream_shared_expert=False,
-                cudagraph_capture_sizes=(1, 2, 4, 8, 16),
-            ),
-            workload=sim.WorkloadSpec(max_model_len=4096, max_num_seqs=16, max_num_batched_tokens=2048),
-            speculation=sim.SpeculationSpec(method="mtp", proposal_tokens=prop_k, recover_ssm=False),
-            expert=sim.ExpertOverrides(layers=4, n_routed_experts=256, num_experts_per_tok=8),
-            admission_tier="structural_probe",
-        )
-        compiled, pred = _compile_and_predict(spec, sim.DecodeRequest(bs=1, ctx=332))
-        assert pred.span_ns > 0
-        assert compiled.physical_plan is not None
-        assert compiled.physical_plan.feature_plan.value.moe.enable_fused_mc2 == 0
-        syms = {k.abi_binding.aclnn_symbol for k in _physical_kernels(compiled)}
-        assert {"aclnnMoeDistributeDispatchV3", "aclnnGroupedMatmulV4", "aclnnMoeDistributeCombineV3"} <= syms
-        assert "aclnnMegaMoe" not in syms
 
-    # 3. NGP#18 stays strict for A5 w8a8_dynamic MegaMoE L3
+# The seven-proposal FP8 decode spans the 30 s tier budget on an A3 worker.
+@pytest.mark.parametrize(("quant", "prop_k"), (("fp8", 3), pytest.param("hf_fp8_block", 7, marks=pytest.mark.case_timeout(60))))
+def test_a5_fp8_megamoe_l3_speculation_downgrade(
+    quant: Literal["fp8", "hf_fp8_block"], prop_k: int,
+) -> None:
+    spec = sim.SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+        parallel=sim.ParallelSpec(tp=1, dp=4, ep=4, sp=False),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly-main@a28bbccfd"),
+        opt=sim.OptimizationSpec(
+            quant=quant, fused_mc2=3, kv_cache_dtype="fp8_e4m3", force_eplb=True,
+            graph_capture="full_decode_only", flashcomm1=False, multistream_shared_expert=False,
+            cudagraph_capture_sizes=(1, 2, 4, 8, 16),
+        ),
+        workload=sim.WorkloadSpec(max_model_len=4096, max_num_seqs=16, max_num_batched_tokens=2048),
+        speculation=sim.SpeculationSpec(method="mtp", proposal_tokens=prop_k, recover_ssm=False),
+        expert=sim.ExpertOverrides(layers=4, n_routed_experts=256, num_experts_per_tok=8),
+        admission_tier="structural_probe",
+    )
+    compiled, pred = _compile_and_predict(spec, sim.DecodeRequest(bs=1, ctx=332))
+    assert pred.span_ns > 0
+    assert compiled.physical_plan is not None
+    assert compiled.physical_plan.feature_plan.value.moe.enable_fused_mc2 == 0
+    syms = {k.abi_binding.aclnn_symbol for k in _physical_kernels(compiled)}
+    assert {"aclnnMoeDistributeDispatchV3", "aclnnGroupedMatmulV4", "aclnnMoeDistributeCombineV3"} <= syms
+    assert "aclnnMegaMoe" not in syms
+
+
+def test_a5_dynamic_w8a8_megamoe_l3_rejection() -> None:
+    from mindie_agent.sim.schema.common import ModelingError
+
+    # NGP#18 stays strict for A5 w8a8_dynamic MegaMoE L3
     ngp18_spec = sim.SimulationSpec(
         model="deepseek-v3.2",
         hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
@@ -816,11 +1075,8 @@ def test_w2c_hub_shared_int32_boundary_and_a5_fp8_megamoe_l3_downgrade() -> None
         _compile_and_predict(ngp18_spec, sim.DecodeRequest(bs=1, ctx=256))
 
 
-def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
-    """Zero-mock end-to-end regressions for W2d MoE/FFN fixes."""
-    from collections import Counter
-
-    # 1. Kimi-K3.1 PCP2 bs=1 tp=2: AttnRes dense gate_up aligns M with sp_pre_ffn_allgather
+def test_kimi_k31_pcp2_attnres_gate_rows() -> None:
+    # Kimi-K3.1 PCP2 bs=1 tp=2: AttnRes dense gate_up aligns M with sp_pre_ffn_allgather
     c_pcp, p_pcp = _compile_and_predict(
         sim.SimulationSpec(
             model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -834,7 +1090,9 @@ def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
     )
     assert p_pcp.span_ns > 0 and _physical_kernels(c_pcp)
 
-    # 2. Qwen3-32B W4A4LAOS (w4a4_dynamic): hydrated linear_method + per-channel weight_block=()
+
+def test_qwen3_w4a4laos_linear_method_and_scales() -> None:
+    # Qwen3-32B W4A4LAOS (w4a4_dynamic): hydrated linear_method + per-channel weight_block=()
     c_w44, p_w44 = _compile_and_predict(
         sim.SimulationSpec(
             model="qwen3-32b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
@@ -849,7 +1107,11 @@ def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
     assert p_w44.span_ns > 0
     assert any(k.abi_binding.aclnn_symbol == "aclnnQuantMatmulV5" for k in _physical_kernels(c_w44))
 
-    # 3. DSV3.2 W8A8 (3 dense + 1 MoE): shared INT32 gate_up -> DequantSwigluQuant
+
+def test_deepseek_v32_shared_gate_dequant_swiglu() -> None:
+    from collections import Counter
+
+    # DSV3.2 W8A8 (3 dense + 1 MoE): shared INT32 gate_up -> DequantSwigluQuant
     c_ds, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -869,7 +1131,11 @@ def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
     sh_up = next(k for k in r0_ds if k.occurrence_key[3] == "s0.l3.shared.gate_up")
     assert sh_up.output_ports[0].dtype == DTypeCode.INT32
 
-    # 4. Kimi-K3 SiTU: A5 MXFP -> GroupedMatmulSituQuant; A3 W4A8 -> GroupedMatmulSituQuantMsd + DequantSituQuant
+
+def test_kimi_k3_situ_quantization_by_architecture() -> None:
+    from collections import Counter
+
+    # Kimi-K3 SiTU: A5 MXFP -> GroupedMatmulSituQuant; A3 W4A8 -> GroupedMatmulSituQuantMsd + DequantSituQuant
     c_ka5, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="kimi-k3", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
@@ -902,7 +1168,11 @@ def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
     assert ka3_exp["DequantSituQuant"] == 2
     assert ka3_exp["SwiGlu"] == 0 and ka3_exp["Tanh"] == 0
 
-    # 5. MiniMax-M3.1 W8A8 & MiniMax-M3 BF16 MSO secondary stream ops
+
+def test_minimax_mso_secondary_stream_operations() -> None:
+    from collections import Counter
+
+    # MiniMax-M3.1 W8A8 & MiniMax-M3 BF16 MSO secondary stream ops
     c_mm31, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="minimax-m3.1", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -928,7 +1198,9 @@ def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
     assert mm31_sec["ClippedSwiglu"] == 0
     assert mm31_sec["MatMulV2"] == 0
 
-    # 6. Qwen3-30B-A3B TP4 EP4 FC1 DispatchV2 sharded rows + GLM-5 SP shared gather/scatter
+
+def test_flashcomm_dispatch_and_shared_gate_rows() -> None:
+    # Qwen3-30B-A3B TP4 EP4 FC1 DispatchV2 sharded rows + GLM-5 SP shared gather/scatter
     for bs, expected_rows in ((4, 1), (16, 4)):
         c_q30, _ = _compile_and_predict(
             sim.SimulationSpec(
@@ -964,9 +1236,8 @@ def test_w2d_pcp2_w4a4laos_shared_dequant_situ_mso_and_dispatch_rows() -> None:
     assert "s0.l3.shared.allreduce" not in g5_ids
 
 
-def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
-    """Zero-mock regressions for W2e SiTU MXFP, DP2+EAGLE3 SP, SiTU capacity, curated quant, and SP trim."""
-    # 1. Kimi-K3.1 A5 W4A8MXFP dense MLP SituMxQuant conservation + curated MXFP8 gate_up/latent
+def test_kimi_k31_dense_situ_quantized_projection() -> None:
+    # Kimi-K3.1 A5 W4A8MXFP dense MLP SituMxQuant conservation + curated MXFP8 gate_up/latent
     c_k31, p_k31 = _compile_and_predict(
         sim.SimulationSpec(
             model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
@@ -984,7 +1255,9 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     assert k31_r0["s0.l1.shared.down_quant"] == "_C_ascend.situ_mx_quant"
     assert k31_r0["s0.l1.latent_down_quant"] == "aclnnDynamicMxQuant"
 
-    # 2. MiniMax-M2.5 DP2+TP2+EAGLE3 verify: unpack rows match moe_sp_gather input
+
+def test_minimax_eagle3_unpacked_dispatch_rows() -> None:
+    # MiniMax-M2.5 DP2+TP2+EAGLE3 verify: unpack rows match moe_sp_gather input
     c_mm25, p_mm25 = _compile_and_predict(
         sim.SimulationSpec(
             model="minimax-m2.5", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
@@ -1003,7 +1276,9 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     assert mm25_r0["s0.l0.unpack"].outputs[0].logical_shape == (4, 3072)
     assert mm25_r0["s0.l0.moe_sp_gather"].outputs[0].logical_shape == (8, 3072)
 
-    # 3. Kimi-K3.1 BF16 staged MC2: eager SiTU Slice/Cast/elementwise run at MC2 capacity rows
+
+def test_kimi_k31_bf16_eager_situ_capacity() -> None:
+    # Kimi-K3.1 BF16 staged MC2: eager SiTU Slice/Cast/elementwise run at MC2 capacity rows
     c_situ, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=8),
@@ -1021,7 +1296,9 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     swi_rows = {k.outputs[0].logical_shape[0] for k in situ_r0 if k.occurrence_key[3].startswith("s0.l1.expert_swiglu")}
     assert disp_cap > 39 and swi_rows == {disp_cap}
 
-    # 4. Qwen3.8 A5 W8A8_DYNAMIC curated float shared_expert -> MatMul + SwiGlu (not DequantSwigluQuant)
+
+def test_qwen38_shared_expert_curated_projection() -> None:
+    # Qwen3.8 A5 W8A8_DYNAMIC curated float shared_expert -> MatMul + SwiGlu (not DequantSwigluQuant)
     c_q38, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="qwen3.8-2.4t-a95b", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
@@ -1039,7 +1316,9 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     assert q38_r0["s0.l0.shared.swiglu"] == "aclnnSwiGlu"
     assert q38_r0["s0.l0.shared.down"] == "aclnnMatmul"
 
-    # 5. GLM-5 DP2+TP2 FC1 BSPD1: shared.sp_trim keeps DynamicQuant at (1, 6144) before pad+scatter
+
+def test_glm5_shared_sp_trim_dynamic_quant_shape() -> None:
+    # GLM-5 DP2+TP2 FC1 BSPD1: shared.sp_trim keeps DynamicQuant at (1, 6144) before pad+scatter
     c_g5_bs1, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="glm-5", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
@@ -1057,7 +1336,9 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     assert g5_r0["s0.l3.shared.sp_scatter.pad"].outputs[0].logical_shape == (2, 6144)
     assert g5_r0["s0.l3.shared.sp_scatter"].outputs[0].logical_shape == (1, 6144)
 
-    # 6. Qwen3-30B-A3B TP2 EP2 BSPD1 & MiniMax-M2 A5 HFFP8 post-router SP
+
+def test_moe_post_router_sp_and_hf_fp8() -> None:
+    # Qwen3-30B-A3B TP2 EP2 BSPD1 & MiniMax-M2 A5 HFFP8 post-router SP
     c_q30_bs1, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="qwen3-30b-a3b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=2),
@@ -1072,7 +1353,9 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     assert c_q30_bs1.physical_plan is not None
     assert any(k.occurrence_key[3] == "s0.l0.moe_sp_gather" for k in dict(c_q30_bs1.physical_plan.kernels_by_rank)[0])
 
-    # 7. FFN activation quantize stamps expected_rows (prevents graph capture row shrink)
+
+def test_activation_quant_rows_respect_capture() -> None:
+    # FFN activation quantize stamps expected_rows (prevents graph capture row shrink)
     c_q32, _ = _compile_and_predict(
         sim.SimulationSpec(
             model="qwen3-32b", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=2),
@@ -1088,13 +1371,8 @@ def test_w2e_situ_mx_dp2_eagle3_mso_curated_quant_and_sp_trim() -> None:
     assert ffn_q and all(n.execution.token_work.expected_rows.present for n in ffn_q)
 
 
-def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> None:
-    """Zero-mock regressions for W2f SiTU Slice shapes, A5 latent RmsNormDynamicMxQuant, opt.quant_spec, MegaMoE, FP8 block quant, and EAGLE3 decode SP."""
-    from mindie_agent.sim.frontend.driver import compile_iteration_step
-    from mindie_agent.sim.schema.model_types import QuantSpec
-    from mindie_agent.sim.schema.workload import IterationPlan, RequestView
-
-    # 1. Kimi-K3.1 BF16 SiTU Slice preserves 2*inter physical input width (6144->3072 routed, 1536->768 shared)
+def test_kimi_k31_situ_slice_physical_width() -> None:
+    # Kimi-K3.1 BF16 SiTU Slice preserves 2*inter physical input width (6144->3072 routed, 1536->768 shared)
     c_situ, p_situ = _compile_and_predict(
         sim.SimulationSpec(
             model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=8),
@@ -1113,7 +1391,9 @@ def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> Non
     assert len(routed_slices) == 2 and all(k.input_ports[0].physical_shape[-1] == 6144 and k.output_ports[0].logical_shape[-1] == 3072 for k in routed_slices)
     assert len(shared_slices) == 2 and all(k.input_ports[0].physical_shape[-1] == 1536 and k.output_ports[0].logical_shape[-1] == 768 for k in shared_slices)
 
-    # 2A. Kimi-K3 A5 W4A8MXFP fuses post-latent RmsNorm + DynamicMxQuant -> RmsNormDynamicMxQuant
+
+def test_kimi_k3_post_latent_mxfp_norm() -> None:
+    # Kimi-K3 A5 W4A8MXFP fuses post-latent RmsNorm + DynamicMxQuant -> RmsNormDynamicMxQuant
     c_mx, p_mx = _compile_and_predict(
         sim.SimulationSpec(
             model="kimi-k3", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
@@ -1130,7 +1410,35 @@ def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> Non
     assert "RmsNormDynamicMxQuant" in mx_r0["s0.l1.latent_norm"].abi_binding.device_kernel_expansion
     assert "s0.l1.latent_up_quant" not in mx_r0
 
-    # 2B. Explicit opt.quant_spec exclusions take precedence over model default quant
+
+def test_kimi_latent_norm_and_up_project_the_full_mc2_bucket_before_trim() -> None:
+    compiled, _ = _compile_and_predict(
+        sim.SimulationSpec(
+            model="kimi-k3.1", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=2),
+            parallel=sim.ParallelSpec(tp=1, dp=2, ep=2),
+            env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+            opt=sim.OptimizationSpec(
+                quant="w4a8_mxfp", graph_capture="full_decode_only", cudagraph_capture_sizes=(1, 4),
+            ),
+            workload=sim.WorkloadSpec(block_size=128, max_num_seqs=4),
+            expert=sim.ExpertOverrides(layers=2), admission_tier="counterfactual_hypothesis",
+        ),
+        sim.DecodeRequest(bs=2, ctx=332),
+    )
+    assert compiled.physical_plan is not None
+    for _, kernels in compiled.physical_plan.kernels_by_rank:
+        ops = {k.occurrence_key[3]: k for k in kernels}
+        norm = ops["s0.l1.latent_norm"]
+        assert "RmsNormDynamicMxQuant" in norm.abi_binding.device_kernel_expansion
+        assert tuple(p.logical_shape for p in norm.output_ports[:2]) == ((4, 3584), (4, 56, 2))
+        assert ops["s0.l1.latent_up"].output_ports[0].logical_shape == (4, 7168)
+        assert ops["s0.l1.join"].output_ports[0].logical_shape == (2, 7168)
+
+
+def test_quant_spec_exclusions_override_model_defaults() -> None:
+    from mindie_agent.sim.schema.model_types import QuantSpec
+
+    # Explicit opt.quant_spec exclusions take precedence over model default quant
     qspec_excl = QuantSpec(
         name="W8A8_DYNAMIC+W4A8_DYNAMIC",
         weight_format="int8", activation_format="int8",
@@ -1154,7 +1462,9 @@ def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> Non
     assert "QuantBatchMatmulV3" not in qs_r0["s0.l0.down"].abi_binding.device_kernel_expansion
     assert "GroupedMatmulSituQuantMsd" in qs_r0["s0.l1.expert_down_quant"].abi_binding.device_kernel_expansion
 
-    # 3. A3 DSV3.2 W8A8 MegaMoE L2 (bs=1, dp=4, ep=4, force_eplb=True): MegaMoe enabled + BF16->FP32 MatMulV3 router (no Cast)
+
+def test_deepseek_v32_megamoe_level_two() -> None:
+    # A3 DSV3.2 W8A8 MegaMoE L2 (bs=1, dp=4, ep=4, force_eplb=True): MegaMoe enabled + BF16->FP32 MatMulV3 router (no Cast)
     c_mm, p_mm = _compile_and_predict(
         sim.SimulationSpec(
             model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -1174,7 +1484,9 @@ def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> Non
     assert mm_r0["s0.l3.router"].output_ports[0].dtype == DTypeCode.FP32
     assert "s0.l3.router_cast" not in mm_r0
 
-    # 4. A5 DSV3.2 FP8 alltoall: block-128 scale conservation + DynamicBlockQuant (closes C11 scale_bytes_deficit)
+
+def test_deepseek_v32_fp8_alltoall_block_scales() -> None:
+    # A5 DSV3.2 FP8 alltoall: block-128 scale conservation + DynamicBlockQuant (closes C11 scale_bytes_deficit)
     c_fp8, p_fp8 = _compile_and_predict(
         sim.SimulationSpec(
             model="deepseek-v3.2", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
@@ -1191,7 +1503,12 @@ def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> Non
     for q_id in ("s0.l3.pack_quant", "s0.l3.expert_down_quant", "s0.l3.shared.gate_up_quant", "s0.l3.shared.down_quant"):
         assert fp8_r0[q_id].abi_binding.aclnn_symbol == "aclnnDynamicBlockQuantV2"
 
-    # 5. MiniMax-M2.5 DP2+TP2 EAGLE3 decode with draft_proposal_tokens>0 (#275): consistent unpack/gather across ranks
+
+def test_minimax_eagle3_decode_proposal_sp_partition() -> None:
+    from mindie_agent.sim.frontend.driver import compile_iteration_step
+    from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+
+    # MiniMax-M2.5 DP2+TP2 EAGLE3 decode with draft_proposal_tokens>0 (#275): consistent unpack/gather across ranks
     sc_e3 = sim.resolve_scenario(
         sim.SimulationSpec(
             model="minimax-m2.5", hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
@@ -1210,17 +1527,23 @@ def test_w2f_situ_slice_mxfp_quant_spec_megamoe_fp8_block_and_sp_decode() -> Non
         1: IterationPlan(tuple(RequestView(f"r1_{i}", 1, 256, True, "decode", draft_proposal_tokens=3) for i in range(1)), 0),
     })
     assert c_e3.physical_plan is not None
-    for _, r_ks in c_e3.physical_plan.kernels_by_rank:
+    # One verified row plus three proposals per request. Each replica
+    # gathers its two TP chunks, with no extra DP bucket in this step.
+    rows_by_leader = {0: 2 * (1 + 3), 2: 1 * (1 + 3)}
+    assert {leader for leader, _ in c_e3.physical_plan.kernels_by_rank} == rows_by_leader.keys()
+    for leader, r_ks in c_e3.physical_plan.kernels_by_rank:
         by_op = {k.occurrence_key[3]: k for k in r_ks}
-        assert by_op["s0.l0.unpack"].outputs[0].logical_shape == (4, 3072)
-        assert by_op["s0.l0.moe_sp_gather"].outputs[0].logical_shape == (8, 3072)
+        rows = rows_by_leader[leader]
+        assert by_op["s0.l0.unpack"].outputs[0].logical_shape == (rows // 2, 3072)
+        gather = by_op["s0.l0.moe_sp_gather"]
+        assert gather.inputs[0].logical_shape == (rows // 2, 3072)
+        assert gather.outputs[0].logical_shape == (rows, 3072)
 
 
-def test_w2i_minimax_m31_dequant_swiglu_qwen35_mxnorm_and_gemma4_shapes() -> None:
-    """Zero-mock regressions for MiniMax-M3.1 DequantSwigluQuant/AddRmsNormDynamicQuant, Qwen3.5 MX norm fusion, and Gemma-4 shapes."""
+def test_minimax_m31_shared_and_routed_dequant() -> None:
     from collections import Counter
 
-    # 1. MiniMax-M3.1 A3 W8A8 explicit preset: shared+routed DequantSwigluQuant, dense AddRmsNormDynamicQuant, MSA norm1 unfused
+    # MiniMax-M3.1 A3 W8A8 explicit preset: shared+routed DequantSwigluQuant, dense AddRmsNormDynamicQuant, MSA norm1 unfused
     c_mm, p_mm = _compile_and_predict(
         sim.SimulationSpec(
             model="minimax-m3.1", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=8),
@@ -1240,7 +1563,11 @@ def test_w2i_minimax_m31_dequant_swiglu_qwen35_mxnorm_and_gemma4_shapes() -> Non
     assert mm_exp["AddRmsNormDynamicQuant"] == 3
     assert mm_exp["AddRmsNorm"] == 7
 
-    # 1b. MiniMax-M3.1-Flash A5 W8A8 expands swigluoai into ClipByValueV2 chain (no shared DequantSwigluQuant on A5)
+
+def test_minimax_m31_flash_clipped_swiglu() -> None:
+    from collections import Counter
+
+    # MiniMax-M3.1-Flash A5 W8A8 expands swigluoai into ClipByValueV2 chain (no shared DequantSwigluQuant on A5)
     c_mm_a5, p_mm_a5 = _compile_and_predict(
         sim.SimulationSpec(
             model="minimax-m3.1-flash", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
@@ -1258,7 +1585,11 @@ def test_w2i_minimax_m31_dequant_swiglu_qwen35_mxnorm_and_gemma4_shapes() -> Non
     assert mm_a5_exp["ClipByValueV2"] == 14
     assert mm_a5_exp["QuantBatchMatmulV3"] == 20
 
-    # 2. Qwen3.5-397B-A17B A5 W4A8_MXFP unit-offset full-attention norm1 fuses to AddRmsNormDynamicMxQuant + gamma_shift
+
+def test_qwen35_mxfp_full_attention_fused_norm() -> None:
+    from collections import Counter
+
+    # Qwen3.5-397B-A17B A5 W4A8_MXFP unit-offset full-attention norm1 fuses to AddRmsNormDynamicMxQuant + gamma_shift
     c_q35, p_q35 = _compile_and_predict(
         sim.SimulationSpec(
             model="qwen3.5-397b-a17b", hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
@@ -1275,7 +1606,9 @@ def test_w2i_minimax_m31_dequant_swiglu_qwen35_mxnorm_and_gemma4_shapes() -> Non
     assert q35_exp["AddRmsNormDynamicMxQuant"] == 1
     assert q35_exp["AddRmsNorm"] == 7
 
-    # 3. Gemma-4-26B-A4B MC2 staged GeGLU Slice runs at capacity rows (32,1408)->(32,704) & Index declares (128,) scale input
+
+def test_gemma4_capacity_geglu_and_router_bindings() -> None:
+    # Gemma-4-26B-A4B MC2 staged GeGLU Slice runs at capacity rows (32,1408)->(32,704) & Index declares (128,) scale input
     c_g4, p_g4 = _compile_and_predict(
         sim.SimulationSpec(
             model="gemma-4-26b-a4b", hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -1294,9 +1627,20 @@ def test_w2i_minimax_m31_dequant_swiglu_qwen35_mxnorm_and_gemma4_shapes() -> Non
     assert all(k.inputs[0].physical_shape == (32, 1408) and k.outputs[0].physical_shape == (32, 704) for k in g4_slices)
     g4_gelu = next(k for k in g4_r0 if k.occurrence_key[3] == "s0.l0.expert_swiglu_gelu")
     assert g4_gelu.inputs[0].physical_shape == (32, 704) and g4_gelu.outputs[0].physical_shape == (32, 704)
-    idx_node = next(n for n in _logical_nodes(c_g4) if n.op_id == "s0.l0.router_gather_expert_scale")
+    g4_nodes = {n.op_id.removeprefix("s0.l0."): n for n in _logical_nodes(c_g4) if n.layer_idx == 0}
+    idx_node = g4_nodes["router_gather_expert_scale"]
     assert idx_node.logical_inputs[0].shape == (128,)
     assert idx_node.logical_outputs[0].shape == (1, 8)
+    assert g4_nodes["router"].data_deps == (g4_nodes["router_dim_scale"].op_id,)
+    for name in ("norm2", "pre_experts_norm", "router_norm"):
+        assert g4_nodes[name].data_deps == (g4_nodes["attn_residual_add"].op_id,)
+    join = g4_nodes["join"]
+    expected = (g4_nodes["post_experts_norm"].op_id, g4_nodes["post_dense_norm"].op_id)
+    assert join.data_deps == expected
+    assert tuple(p.producer.value.value for p in join.ports.tensor_inputs) == expected
+    wait = g4_nodes["mso_join_wait"]
+    assert join.control_deps == (wait.op_id,)
+    assert tuple(e.predecessor.value for e in join.ports.control_edges.value) == (wait.op_id,)
 
 
 def test_w2j_gemma4_geglu_mc2_capacity_and_q30b_sp_shard_pad() -> None:
@@ -1439,3 +1783,107 @@ def test_w2j_a5_gating_elided_logits_gather_live_producer() -> None:
     assert gating_n.execution.lowering.native_call.present
     assert gating_n.execution.lowering.native_call.value.inputs[0].producer.value.value == "s0.l0.router"
     assert gating_n.execution.lowering.native_call.value.inputs[0].shape.value[0] == 4096
+
+
+def test_s2a_alltoallv_structural_pre_post_metadata_chain() -> None:
+    """Zero-mock end-to-end verification of TokenDispatcherWithAll2AllV pre/post metadata chain."""
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.prediction.operators.moe_transport.leaf import MoeTransportLeaf
+    from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
+
+    hw_a5 = resolve_hardware_env("Ascend950DT_9582")
+    vec_leaf = VectorPhysicsKernel()
+    transport_leaf = MoeTransportLeaf()
+
+    for sku, quant, hw in (
+        ("Ascend950DT_9582", "bf16", hw_a5),
+        ("Ascend950DT_9582", "w8a8", hw_a5),
+        ("Ascend910_9362", "bf16", resolve_hardware_env("Ascend910_9362")),
+    ):
+        spec = sim.SimulationSpec(
+            model="qwen3-30b-a3b",
+            hardware=sim.HardwareTarget(sku=sku, num_devices=4),
+            parallel=sim.ParallelSpec(dp=4, tp=1, ep=4),
+            env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+            opt=sim.OptimizationSpec(quant=quant, graph_capture="eager", fused_mc2=0, moe_comm_mode="alltoallv"),
+            workload=sim.WorkloadSpec(block_size=128, max_num_seqs=32),
+            expert=sim.ExpertOverrides(layers=2),
+            admission_tier="counterfactual_hypothesis",
+        )
+        c, p = _compile_and_predict(spec, sim.DecodeRequest(bs=4, ctx=256))
+        assert p.span_ns > 0 and c.physical_plan is not None
+        c.physical_plan.validate_executable_abis()
+        r0_nodes = {n.op_id: n for _, nodes in c.verified_program.graph.nodes_by_rank for n in nodes if n.layer_idx == 0}
+        r0_kernels = {k.occurrence_key[3]: k for k in dict(c.physical_plan.kernels_by_rank)[0] if k.occurrence_key[3].startswith("s0.l0.")}
+
+        for req_id in (
+            "s0.l0.alltoallv_histc",
+            "s0.l0.alltoallv_input_splits",
+            "s0.l0.moe_histogram_gather",
+            "s0.l0.alltoallv_output_splits",
+            "s0.l0.alltoallv_expert_tokens",
+            "s0.l0.alltoallv_repeat_interleave",
+            "s0.l0.pack",
+            "s0.l0.dispatch",
+            "s0.l0.moe_receive_reorder",
+            "s0.l0.moe_combine_unorder",
+            "s0.l0.combine",
+            "s0.l0.unpack",
+        ):
+            assert req_id in r0_kernels, f"missing {req_id} for {sku}/{quant}"
+        assert r0_nodes["s0.l0.alltoallv_local_expert_counts"].execution.lowering.launch_count.value == 0
+        assert r0_kernels["s0.l0.alltoallv_histc"].abi_binding.aclnn_symbol == "aclnnHistc"
+        assert r0_kernels["s0.l0.alltoallv_input_splits"].abi_binding.aclnn_symbol == "aclnnReduceSum"
+        assert r0_kernels["s0.l0.moe_histogram_gather"].abi_binding.aclnn_symbol == "HcclAllGather"
+        assert r0_kernels["s0.l0.alltoallv_output_splits"].abi_binding.aclnn_symbol == "aclnnReduceSum"
+        assert r0_kernels["s0.l0.alltoallv_expert_tokens"].abi_binding.aclnn_symbol == "aclnnReduceSum"
+        assert r0_kernels["s0.l0.alltoallv_repeat_interleave"].abi_binding.aclnn_symbol == "aclnnRepeatInterleave"
+        if quant == "w8a8":
+            assert "s0.l0.pack_quant" in r0_kernels
+
+        disp_k = r0_kernels["s0.l0.dispatch"]
+        assert [pt.port_name for pt in disp_k.input_ports] == [
+            "payload" if quant == "w8a8" else "output", "send_counts", "recv_counts",
+        ]
+        disp_prog = transport_leaf.build_program(disp_k, hw)
+        assert not any(s.stage_id.startswith("expert_counts_allgather") for s in disp_prog.stages)
+        assert any(s.stage_id == "values_alltoallv" for s in disp_prog.stages)
+
+    # Physical HBM+AIV scaling: Histc work scales with bs=4 -> bs=16 (no constant 109.43 us).
+    c_big, p_big = _compile_and_predict(
+        sim.SimulationSpec(
+            model="qwen3-30b-a3b",
+            hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+            parallel=sim.ParallelSpec(dp=4, tp=1, ep=4),
+            env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+            opt=sim.OptimizationSpec(quant="bf16", graph_capture="eager", fused_mc2=0, moe_comm_mode="alltoallv"),
+            workload=sim.WorkloadSpec(block_size=128, max_num_seqs=32),
+            expert=sim.ExpertOverrides(layers=2),
+            admission_tier="counterfactual_hypothesis",
+        ),
+        sim.DecodeRequest(bs=16, ctx=256),
+    )
+    c_small, _ = _compile_and_predict(
+        sim.SimulationSpec(
+            model="qwen3-30b-a3b",
+            hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+            parallel=sim.ParallelSpec(dp=4, tp=1, ep=4),
+            env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+            opt=sim.OptimizationSpec(quant="bf16", graph_capture="eager", fused_mc2=0, moe_comm_mode="alltoallv"),
+            workload=sim.WorkloadSpec(block_size=128, max_num_seqs=32),
+            expert=sim.ExpertOverrides(layers=2),
+            admission_tier="counterfactual_hypothesis",
+        ),
+        sim.DecodeRequest(bs=4, ctx=256),
+    )
+    assert p_big.span_ns > 0
+    small_hist_prog = vec_leaf.build_program(
+        next(k for k in dict(c_small.physical_plan.kernels_by_rank)[0] if k.occurrence_key[3] == "s0.l0.alltoallv_histc"),
+        hw_a5,
+    )
+    big_hist_prog = vec_leaf.build_program(
+        next(k for k in dict(c_big.physical_plan.kernels_by_rank)[0] if k.occurrence_key[3] == "s0.l0.alltoallv_histc"),
+        hw_a5,
+    )
+    assert big_hist_prog.total_work.total_aiv_ops == 4 * small_hist_prog.total_work.total_aiv_ops
+    assert big_hist_prog.total_work.hbm_read_bytes > small_hist_prog.total_work.hbm_read_bytes

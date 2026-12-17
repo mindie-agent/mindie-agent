@@ -1396,3 +1396,23 @@ def test_stage5_cannot_attest_alignment_with_prebuilt_execution_result(tmp_path:
     unit = CampaignKernel(state_dir).inspect(summary.campaign_id, unit_id="s5_sim_reconcile")["units"][0]
     assert unit["last_error_code"] == "INVALID_CALIBRATION_STAGE_EVIDENCE"
     assert not (out_dir / "calibration_bundle.v1.json").exists()
+
+
+@pytest.mark.tier1
+def test_one_layer_plans_bind_inline_architectures_and_first_decode_context():
+    from mindie_agent.integrations.sim_adapter import export_sim_one_layer_probe_plan
+
+    plans = [
+        export_sim_one_layer_probe_plan(config, sku="Ascend910_9392", batch_size=2, input_len=32, output_len=4)
+        for config in calibrate_stack._ONE_LAYER_ARCHETYPE_CONFIGS.values()
+    ]
+    assert len({plan["plan_id"] for plan in plans}) == len(plans)
+    for plan in plans:
+        clean = calibrate_stack._verify_timing_free_probe_plan(plan)
+        prefill, decode = clean["cases"]
+        assert (prefill["phase"], prefill["tokens"], prefill["context"]) == ("prefill", 32, 0)
+        assert (decode["phase"], decode["tokens"], decode["context"]) == ("decode", 1, 32)
+        assert prefill["batch_size"] == decode["batch_size"] == 2
+        assert prefill["graph_id"] != decode["graph_id"]
+        assert prefill["kernel_count"] > 0 and decode["kernel_count"] > 0
+        assert prefill["physical_plan_sha256"] != decode["physical_plan_sha256"]

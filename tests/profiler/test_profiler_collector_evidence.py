@@ -20,7 +20,6 @@ from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.profiler.analyze.segment import discover_rank_sources, load_steps_file
 from mindie_agent.profiler.capture.collector_evidence import (
     CollectorEvidenceError,
@@ -30,7 +29,10 @@ from mindie_agent.profiler.capture.collector_evidence import (
     inspect_kernel_db_clock_range,
     write_steps_file,
 )
-from mindie_agent.profiler.capture.framework_capture import build_capture_plan, scan_capture_artifacts
+from mindie_agent.profiler.capture.framework_capture import (
+    build_capture_plan,
+    scan_capture_artifacts,
+)
 
 
 def _capture() -> dict:

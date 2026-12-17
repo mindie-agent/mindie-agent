@@ -82,6 +82,7 @@ from mindie_agent.remote.api import (
 __all__ = (
     "MACHINES_SCHEMA_V2",
     "TargetSpec",
+    "apply_target_scope",
     "parse_explicit_endpoint",
     "target_from_machine_entry",
     "MAX_READ_LEDGER_ENTRIES",
@@ -1070,6 +1071,105 @@ def resolve_target(
         port = 22
 
     return _explicit_target_spec(user, host, port, container, cwd_override)
+
+
+def apply_target_scope(
+    raw_target: str | None,
+    *,
+    host_only: bool = False,
+    container: str | None = None,
+    machines_path: Path | None = None,
+) -> str | None:
+    """Apply explicit bare-host (`host_only`) or container override to a remote target string."""
+    if host_only and container is not None:
+        raise RemoteError(
+            "conflicting_target_scope",
+            "Cannot combine --host-only with --container",
+            submission_state=SubmissionState.NOT_SENT,
+            input_repair={
+                "field": "target",
+                "problem": "Conflicting target scope flags",
+                "suggestion": "Pass either --host-only or --container <name>, not both",
+            },
+        )
+    cleaned_container = container.strip() if container is not None else None
+    if container is not None and not cleaned_container:
+        raise RemoteError(
+            "invalid_container_override",
+            "--container must be a non-empty container name or ID",
+            submission_state=SubmissionState.NOT_SENT,
+        )
+    if not host_only and cleaned_container is None:
+        return raw_target
+    if cleaned_container is not None and (
+        "/" in cleaned_container or ":" in cleaned_container or "\x00" in cleaned_container
+    ):
+        raise RemoteError(
+            "invalid_container_override",
+            f"Invalid container name {container!r}",
+            submission_state=SubmissionState.NOT_SENT,
+        )
+
+    doc = load_machines_doc(machines_path=machines_path)
+    machines: dict[str, Any] = doc.get("machines", {})
+    requested = raw_target.strip() if raw_target is not None else ""
+    if requested in {"", "default", "auto", "local"}:
+        try:
+            requested = resolve_task_target(requested or None) or ""
+        except InputPayloadError as exc:
+            raise RemoteError(
+                exc.error_code, str(exc),
+                input_repair={"field": "target", "problem": exc.error_code, "suggestion": exc.remediation},
+            ) from exc
+    if requested in ("", "default"):
+        default_alias = doc.get("default_alias")
+        if not isinstance(default_alias, str) or not default_alias.strip():
+            raise RemoteError(
+                "no_default_target",
+                "No target or default_alias",
+                submission_state=SubmissionState.NOT_SENT,
+                input_repair={
+                    "field": "target",
+                    "problem": "missing_target",
+                    "suggestion": _TARGET_HINT,
+                },
+            )
+        raw_str = default_alias.strip()
+    else:
+        raw_str = requested
+
+    endpoint_part, cwd_override = _split_target_cwd(raw_str)
+    if not endpoint_part:
+        raise RemoteError(
+            "invalid_target",
+            f"Empty endpoint in target {raw_target!r}",
+            submission_state=SubmissionState.NOT_SENT,
+        )
+    cwd_suffix = f":{cwd_override}" if cwd_override is not None else ""
+    is_explicit_syntax = (
+        "@" in endpoint_part
+        or ":" in endpoint_part
+        or "/" in endpoint_part
+        or is_ip_literal(endpoint_part)
+    )
+    if not is_explicit_syntax:
+        hit = _lookup_machine_alias(endpoint_part, machines)
+        if hit is not None:
+            alias, _entry, _force_mode = hit
+            return f"{alias}-host{cwd_suffix}" if host_only else f"{alias}/{cleaned_container}{cwd_suffix}"
+        return f"{endpoint_part}{cwd_suffix}" if host_only else f"{endpoint_part}/{cleaned_container}{cwd_suffix}"
+
+    user, host, port, _existing_container = _parse_explicit_endpoint(endpoint_part)
+    if user is None and port is None:
+        hit = _lookup_machine_alias(host, machines)
+        if hit is not None:
+            alias, _entry, _force_mode = hit
+            return f"{alias}-host{cwd_suffix}" if host_only else f"{alias}/{cleaned_container}{cwd_suffix}"
+    host_literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    base = f"{user}@{host_literal}" if user else host_literal
+    if port is not None:
+        base = f"{base}:{port}"
+    return f"{base}{cwd_suffix}" if host_only else f"{base}/{cleaned_container}{cwd_suffix}"
 
 
 def validate_remote_path(

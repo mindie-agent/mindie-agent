@@ -40,16 +40,16 @@ from mindie_agent.core.api import (
 # ---------------------------------------------------------------------------
 
 ExplicitHostId: TypeAlias = Literal[
-    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp"
+    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode"
 ]
 HostId: TypeAlias = Literal[
-    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "unknown"
+    "codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode", "unknown"
 ]
 AdapterFamily: TypeAlias = Literal[
     "canonical", "claude_wb", "agy", "codex", "kimi"
 ]
 DialectVariant: TypeAlias = Literal[
-    "canonical", "opencode", "dsh", "omp", "cc", "wb", "agy", "codex", "kimi"
+    "canonical", "opencode", "dsh", "omp", "cc", "wb", "zcode", "agy", "codex", "kimi"
 ]
 SurfaceMode: TypeAlias = Literal[
     "all",
@@ -65,7 +65,7 @@ LaneKind: TypeAlias = Literal["read", "mut"]
 
 WriteMode: TypeAlias = Literal["overwrite", "create_only", "append"]
 GrepOutputMode: TypeAlias = Literal["content", "files", "count"]
-JobAction: TypeAlias = Literal["status", "output", "stdin", "stop", "list"]
+JobAction: TypeAlias = Literal["status", "output", "wait", "stdin", "stop", "list"]
 AdminAction: TypeAlias = Literal["probe", "auth_status", "artifact_pull", "artifact_push"]
 KbIntent: TypeAlias = Literal["apply", "reference"]
 KbMode: TypeAlias = Literal["reuse", "explore"]

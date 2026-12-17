@@ -33,9 +33,6 @@
 
 #include "_engine_accel_core.h"
 
-/* Omit when embedded in the sanitizer harness under renamed symbols. */
-#ifndef msim_abi_version
-
 #define MSIM_FC_HALF_STEP 0.5
 #define MSIM_FC_CAP_ULPS 8.0
 #define MSIM_FC_SAT_ULPS 16.0
@@ -230,13 +227,14 @@ static double msim_fc_sat_tol_exact(double cap, double res_v, double base_tol)
  *   code == 2: unit_service_overallocated at (res_idx, unit) (AssertionError)
  *   code == 3: invalid args / allocation failure (delegate to Python)
  */
-MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
+static int32_t msim_fc_solve(
     int32_t n_res,
     const double *res_rate,
     const int32_t *res_units,
     int32_t n_tasks,
     const uint8_t *task_coupled,
     const int32_t *task_cohort,
+    const double *arena_cohort,
     const int32_t *task_link_off,
     int32_t n_links,
     const int32_t *link_res,
@@ -299,7 +297,8 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
     }
     if (n_tasks <= 0 || n_links <= 0 || n_res <= 0) return 0;
     if (res_rate == NULL || res_units == NULL || task_coupled == NULL
-            || task_cohort == NULL || task_link_off == NULL || link_res == NULL
+            || (task_cohort == NULL && arena_cohort == NULL)
+            || task_link_off == NULL || link_res == NULL
             || link_rem == NULL || link_cap == NULL || link_widened == NULL
             || link_unplaced == NULL || link_place_off == NULL || out_rate == NULL
             || out_fault == NULL) {
@@ -364,7 +363,9 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
         int32_t l0 = task_link_off[t];
         int32_t l1 = task_link_off[t + 1];
         if (task_coupled[t]) {
-            int32_t cohort = task_cohort[t] > 1 ? task_cohort[t] : 1;
+            /* Arena multiplicities are uint64_t. Convert once at the same
+             * point in the arithmetic as Python without narrowing the ABI. */
+            double cohort = arena_cohort ? arena_cohort[t] : (double)task_cohort[t];
             int32_t ns = 0;
             bool blocked = false;
             double scale = 0.0;
@@ -399,7 +400,7 @@ MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
                     is_full = (seq_ok && n_u == cnt) ? 1 : 0;
                 }
                 denom = u_cap * (double)n_u;
-                if (cohort > 1 && !link_widened[l]) denom *= (double)cohort;
+                if (cohort > 1 && !link_widened[l]) denom *= cohort;
                 if (denom <= 0.0) {
                     scale = INFINITY;
                 } else if (!isinf(scale)) {
@@ -1194,5 +1195,30 @@ cleanup:
     return rc;
 }
 
-#endif /* !msim_abi_version */
+/* Keep the standalone solver's engine-arena/2 entry point unchanged. */
+#ifndef msim_abi_version
+MSIM_EXPORT int32_t msim_fast_single_tier_coupled(
+    int32_t n_res,
+    const double *res_rate,
+    const int32_t *res_units,
+    int32_t n_tasks,
+    const uint8_t *task_coupled,
+    const int32_t *task_cohort,
+    const int32_t *task_link_off,
+    int32_t n_links,
+    const int32_t *link_res,
+    const double *link_rem,
+    const double *link_cap,
+    const uint8_t *link_widened,
+    const uint8_t *link_unplaced,
+    const int32_t *link_place_off,
+    const int32_t *place_units,
+    double *out_rate,
+    int32_t *out_fault)
+{
+    return msim_fc_solve(n_res, res_rate, res_units, n_tasks, task_coupled,
+        task_cohort, NULL, task_link_off, n_links, link_res, link_rem, link_cap,
+        link_widened, link_unplaced, link_place_off, place_units, out_rate, out_fault);
+}
+#endif
 #endif /* MSIM_ENGINE_ACCEL_COUPLED_H */

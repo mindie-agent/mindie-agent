@@ -8,14 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Pre-compilation pure-SSA contractions, logical projection, node enrichment, and ABI resolution.
-
-[Role] Perform floating MLA transpose-BMM rebinding, grouped SwiGLU contraction, SiTU-MX
-       contraction, logical projection, pre-compile node enrichment, and op-level ABI resolution.
-[Invariants] Zero legacy ingress types, zero sibling private imports; verifies shipping ABI before contracting.
-[Timeouts & Locks] Synchronous in-memory graph rewrites with no locks.
-[Side-Effect Policy] Returns rewritten immutable tuples of LogicalOpNode and ResolvedAbiCapability records.
-"""
+"""Pre-compilation pure-SSA contractions, logical projection, node enrichment, and ABI resolution."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -27,6 +20,7 @@ from mindie_agent.contracts.abi_registry.hccl_mc2 import DISPATCH_FFN_COMBINE_BF
 from mindie_agent.sim.catalog.ops import precision_abi_for_gemm
 from mindie_agent.sim.hub import abi_resolver as _ar
 from mindie_agent.sim.hub import graph_rewrite as _gr
+from mindie_agent.sim.hub.abi.signatures import CHANNEL_REDUCE_CALLS
 from mindie_agent.sim.hub.lowering import ssa_ops as _sh
 from mindie_agent.sim.hub.lowering.ssa_ops import (
     MX32_SCALE_GROUP,
@@ -48,7 +42,7 @@ from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir import op_semantics as _sem
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir import subgraph_conservation as _sc
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 from mindie_agent.sim.prediction.fusion_regions import fold_fusion_execution_logical
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_SITU_IMPLEMENTATION
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL
@@ -59,14 +53,13 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.operators import operator_choice
-from mindie_agent.sim.schema.runtime_contracts import Case
 
 from . import abi_query as _aq
 from . import semantics as _sm
 from . import types as _t
 from . import values as _v
 from .specs_matrix_attn import matrix_spec
-from .types import RANK_2, Node, Ports, lookup_or, matrix_execution, node_deps, node_dtype, unslot
+from .types import RANK_2, Node, Ports, matrix_execution, node_deps, node_dtype, unslot
 
 _ABSORPTION_ROLES = frozenset({"key_absorption", "value_expansion"})
 _GROUPED_OUT_CAT = "mla.o_a"
@@ -85,43 +78,34 @@ def updated_attrs(op: Node, node: Node, spec: _ls.LeafKernelSpec) -> _od.Logical
         pairs = _t.first_slot(at.local_pairs, tp.local_pairs if tp is not None else EMPTY_SLOT, at.attention_score_pairs)
         return replace(node.logical_attrs, attention_local_pairs=pairs)
     if spec.kind == "moe_dispatch" and spec.stage == "mc2_gemm":
-        return replace(
-            node.logical_attrs,
-            matrix_geometry=Slot.of(_od.LogicalMatrixGeometry(*_t.typed_matrix_mnk(op, op.semantic_kind))),
-        )
+        return replace(node.logical_attrs, matrix_geometry=Slot.of(_od.LogicalMatrixGeometry(*_t.typed_matrix_mnk(op, op.semantic_kind))),)
     return node.logical_attrs
 
 
 def project_logical_node(
     node: Node, by_id: _t.NodesById, values: _t.ValuesById, cache: _t.CacheAbi, *, role: _lg.LogicalRole,
     layer: LayerPlan | None = None, vocab: int = 0, spec_tokens: int = 0,
-    join_rows: Slot[int] = EMPTY_SLOT, explicit_cast: bool = False, members: tuple[Node, ...] = ()
-) -> Node:
+    join_rows: Slot[int] = EMPTY_SLOT, explicit_cast: bool = False, members: tuple[Node, ...] = ()) -> Node:
     data, controls = _v.ordered_edges(node, by_id)
     kind, l_attn = _sm.semantic_kind(node), (layer.attention if layer is not None else None)
-    if (
-        _t.axis(node) == "dcp" or (kind == "mla" and node.sharding.dcp_degree.value_or(1) > 1)
-        or kind in {"dcp_attention", "dcp_logsumexp_attention_update"}
-    ):
-        kind = "dcp"
-    elif kind == "attention":
-        kind = l_attn if l_attn in {"gqa", "mla"} else "gqa"
-    elif kind in {"recurrent_vector", "recurrent_scan", "linear_attention"} and l_attn in {"kda", "gdn"}:
-        kind = l_attn
+    match True:
+        case _ if (_t.axis(node) == "dcp" or (kind == "mla" and node.sharding.dcp_degree.value_or(1) > 1) or kind in {"dcp_attention", "dcp_logsumexp_attention_update"}):
+            kind = "dcp"
+        case _ if kind == "attention":
+            kind = l_attn if l_attn in {"gqa", "mla"} else "gqa"
+        case _ if kind in {"recurrent_vector", "recurrent_scan", "linear_attention"} and l_attn in {"kda", "gdn"}:
+            kind = l_attn
     ins, outs, pub = _v.resolve_inputs(node, data, values, by_id), _v.tensors(values[node.op_id]), _v.caller_output_port(node)
     if _t.is_draft_context_query_ready(node) and pub == "draft_ready":
         outs = (_lg.TensorSpec("draft_ready", (0,), _b.DTypeCode.BOOL, 0),)
     sem = _sm.algebraic_semantics(node, cache, layer, vocab, spec_tokens)
     if explicit_cast and sem.present and isinstance(sem.value, _sem.LinearSemantics) and "cast" not in sem.value.epilogue_order:
         sem = Slot.of(replace(sem.value, epilogue_order=(*sem.value.epilogue_order, "cast")))
-    return replace(
-        node, semantic_kind=op_enums.parse_kernel_family(kind), role=role,
+    return replace(node, semantic_kind=op_enums.parse_kernel_family(kind), role=role,
         logical_inputs=_v.tensors(ins), logical_outputs=outs, data_deps=data, control_deps=controls, semantics=sem,
-        input_producers=tuple((i, v["producer"], v["value_id"]) for i, v in enumerate(ins) if v["producer"] in by_id),
-        published_call_output_port=_t.slot_if(bool(pub), pub),
-        logical_attrs=replace(_sm.logical_attributes(node, cache), iteration_attention_join_rows=join_rows),
-        contraction_members=members or node.contraction_members,
-    )
+        input_producers=tuple((i, v.producer, v.value_id) for i, v in enumerate(ins) if v.producer in by_id),
+        published_call_output_port=_t.slot_if(bool(pub), pub), logical_attrs=replace(_sm.logical_attributes(node, cache), iteration_attention_join_rows=join_rows),
+        contraction_members=members or node.contraction_members,)
 
 
 def standalone_logical_node(node: Node, cache: _t.CacheAbi) -> Node:
@@ -129,35 +113,27 @@ def standalone_logical_node(node: Node, cache: _t.CacheAbi) -> Node:
     return project_logical_node(node, by_id, {node.op_id: _v.produced_values_for(node, by_id)}, cache, role=node.role)
 
 
-def _control_predecessors(node: Node) -> tuple[str, ...]:
+def _cpreds(node: Node) -> tuple[str, ...]:
     return _t.dedupe_str((*(e.predecessor.value for e in node.ports.control_edges.value_or(())), *node.control_deps))
 
 
 def _same_schedule_domain(member: Node, anchor: Node) -> bool:
     m_cap, a_cap = _t.node_capture(member), _t.node_capture(anchor)
-    return (
-        (member.stage, member.layer_idx, member.role, member.stream, m_cap.segment)
-        == (anchor.stage, anchor.layer_idx, anchor.role, anchor.stream, a_cap.segment)
-        and m_cap.graph_captured == a_cap.graph_captured
-    )
+    return ((member.stage, member.layer_idx, member.role, member.stream, m_cap.segment)
+        == (anchor.stage, anchor.layer_idx, anchor.role, anchor.stream, a_cap.segment) and m_cap.graph_captured == a_cap.graph_captured)
 
 
 def _member_blocked(m: Node, anchor: Node) -> bool:
-    return bool(
-        m.is_component_exit or m.ports.component_exit.value_or(False)
-        or m.published_call_output_port.present or m.ports.published_call_output.present
-        or m.source_boundary or _t.node_link_bytes(m) or not _same_schedule_domain(m, anchor)
-    )
+    return bool(m.is_component_exit or m.ports.component_exit.value_or(False) or m.published_call_output_port.present or m.ports.published_call_output.present
+        or m.source_boundary or _t.node_link_bytes(m) or not _same_schedule_domain(m, anchor))
 
 
-def enrich_node_for_compile(
-    node: Node, by_id: _t.NodesById, case: Case, layer: LayerPlan | None, draft_active: bool, draft_rotary_dim: int
-) -> Node:
+def enrich_node_for_compile(node: Node, by_id: _t.NodesById, model: ModelSpec, layer: LayerPlan | None, draft_active: bool, draft_rotary_dim: int) -> Node:
     ex = node.execution
     attn, rec, shape = ex.attention, ex.recurrent, _t.node_shape(node)
     if layer is not None and layer.attention in {"kda", "gdn"} and node.semantic_kind in _t.RECURRENT_ABIS_FAMILIES:
         deps = node_deps(node)
-        src = lookup_or(by_id, deps[0], node) if node.semantic_kind == "triangular_solve" and deps else node
+        src = by_id[deps[0]] if node.semantic_kind == "triangular_solve" and deps else node
         rec = replace(rec, recurrent_attention_kind=Slot.of(op_enums.parse_recurrent_kind(layer.attention)))
         _, heads, dk, dv = _t.node_recurrent_dims(src)
         if heads and dk and dv:
@@ -168,17 +144,15 @@ def enrich_node_for_compile(
         (node.semantic_kind == "rotary" and not _t.is_draft_context_rope(node))
         or (node.semantic_kind == "elementwise" and attn.rotary_dim.present and not ex.lowering.native_kind.present)
     )
-    if is_1d_rot and len(shape) == 1 and 0 <= node.layer_idx < len(case.model.layer_plans):
-        dim = attn.rotary_dim.value_or(case.model.layer_plans[node.layer_idx].qk_rope_head_dim)
+    if is_1d_rot and len(shape) == 1 and 0 <= node.layer_idx < len(model.layer_plans):
+        dim = attn.rotary_dim.value_or(model.layer_plans[node.layer_idx].qk_rope_head_dim)
         attn = replace(attn, rotary_dim=Slot.of(dim))
         deps, cap = node_deps(node), unslot(node.capture)
         toks = cap.graph_physical_query_rows.value_or(0) if cap is not None else 0
         if (
             node.role == "prefill" and layer is not None and layer.attention == "mla"
             and node.semantic_kind == "elementwise" and dim and toks and len(deps) == RANK_2
-            and all(_t.node_shape(by_id[d])[:1] == (toks,) for d in deps if d in by_id)
-            and (comb := _rot.combined_rotary_shape(shape[0], toks, dim)) is not None
-        ):
+            and all(_t.node_shape(by_id[d])[:1] == (toks,) for d in deps if d in by_id) and (comb := _rot.combined_rotary_shape(shape[0], toks, dim)) is not None):
             attn = replace(attn, prefill_rotary_shape=Slot.of(comb))
     if _t.is_short_convolution(node) and layer is not None and not rec.kernel_width.present:
         rec = replace(rec, kernel_width=Slot.of(layer.conv_kernel))
@@ -191,12 +165,10 @@ def resolve_op_abi(
     op: Node, abi_node: Node, query: AbiQueryKey | None, transfer: _af.AffineTransfer | None,
     vec_decl: _sem.VectorSemantics | None, hw: _t.HwEnv, policy: _t.Policy, snap: _t.AbiSnap,
     resolver: _t.PlanAbiResolver, feat: _t.FeatSlot, q_bind: _t.QuantBind, layer: LayerPlan | None,
-    layout: str, inputs: _t.Values, in_ports: Ports, abi_out: _t.AbiPorts, out_ports: Ports, ideal: bool
-) -> _t.AbiCap:
+    layout: str, inputs: _t.Values, in_ports: Ports, abi_out: _t.AbiPorts, out_ports: Ports, ideal: bool) -> _t.AbiCap:
     low, loc_pol = op.execution.lowering, policy
     nat_call, nat_vec = unslot(low.native_call), unslot(low.native_implementation)
-    if (
-        not ideal and vec_decl is not None and nat_vec is not None
+    if (not ideal and vec_decl is not None and nat_vec is not None
         and _ar._binding_for(policy.caller_pins, abi_node).value_or("") == ""
         and (pin := (query.abi_id if query is not None else nat_vec.abi_id.value_or("")))
     ):
@@ -208,40 +180,33 @@ def resolve_op_abi(
             _t.is_hc_native_op(op) or query.abi_id in {cann_symbols.MoeTokenUnpermute, "_swiglustep_kernel"}
             or (_t.sparse_mla_prefill(op) and query.abi_id == cann_symbols.SparseFlashAttention)
             or (rec_k is not None and rec_k.variant == "recover_ssm_verify" and rec_k.gdn.present)
-        )
-    )
+        ))
     if auto_pin and query is not None:
         loc_pol = replace(loc_pol, caller_pins=(*loc_pol.caller_pins, _fp.AbiPinBinding(op.op_id, _dom.KernelId(query.abi_id))))
     if transfer is not None:
         return _gr.bind_affine_transfer(transfer, snap, hw.soc_arch, ideal=ideal)
-    if (
-        not ideal and vec_decl is not None and query is not None
-        and (
-            query.abi_id in {_t.SITU_MX, GROUPED_SITU_IMPLEMENTATION, cann_symbols.RmsNormDynamicMxQuant}
-            or (nat_vec is not None and query.abi_id in _aq.VECTOR_NATIVE_PORTS)
-        )
-    ):
+    if (not ideal and vec_decl is not None and query is not None and (query.abi_id in {_t.SITU_MX, GROUPED_SITU_IMPLEMENTATION, cann_symbols.RmsNormDynamicMxQuant}
+            or _aq.has_native_vector_ports(query.abi_id, nat_vec))):
+        if nat_vec is not None and query.abi_id in CHANNEL_REDUCE_CALLS:
+            if _ar._binding_for(policy.caller_pins, abi_node).value_or(query.abi_id) != query.abi_id:
+                raise ModelingError(f"quantized_allreduce_caller_pin_mismatch:{op.op_id}")
+            return _aq.bind_channel_reduce_call(query, nat_vec, vec_decl, feat)
         return _aq.bind_vector_native_abi(query, snap, hw)
     if (
         not ideal and nat_call is not None and nat_call.abi_id.value_or("") == DISPATCH_FFN_COMBINE_BF16
-        and _ar._binding_for(policy.caller_pins, abi_node).value_or(DISPATCH_FFN_COMBINE_BF16) == DISPATCH_FFN_COMBINE_BF16
-    ):
+        and _ar._binding_for(policy.caller_pins, abi_node).value_or(DISPATCH_FFN_COMBINE_BF16) == DISPATCH_FFN_COMBINE_BF16):
         return _aq.bind_dispatch_ffn_bf16(op, query, q_bind)
     if query is not None and (mg := unslot(op.execution.moe.megamoe_geometry)) is not None and layer is not None:
         query = _aq.megamoe_query(query, mg.base, q_bind, layer)
     if ideal:
         abi_in = _v.ideal_input_ports(inputs, in_ports)
-        abi_node = replace(
-            abi_node,
+        abi_node = replace(abi_node,
             logical_inputs=tuple(_lg.TensorSpec(p.role, p.shape, _t.dt_code(p.dtype), pt.payload_bytes) for p, pt in zip(abi_in, in_ports, strict=True)),
-            logical_outputs=tuple(_lg.TensorSpec(p.role, p.shape, _t.dt_code(p.dtype), pt.payload_bytes) for p, pt in zip(abi_out, out_ports, strict=True)),
-        )
+            logical_outputs=tuple(_lg.TensorSpec(p.role, p.shape, _t.dt_code(p.dtype), pt.payload_bytes) for p, pt in zip(abi_out, out_ports, strict=True)),)
         query = replace(query, operands=abi_in, outputs=abi_out) if query is not None else None
     ev_q = _sh.gdn_state_abi_evidence(query, _t.kernels(op).recurrent) if query and not ideal else query
-    abi = resolver.resolve_abi(
-        logical_op=abi_node, hw=hw, cann_abi_snapshot=snap, stack_policy=loc_pol,
-        quant_binding=q_bind, requested_layout=layout, abi_query=_t.slot_opt(ev_q), feature_plan=feat,
-    )
+    abi = resolver.resolve_abi(logical_op=abi_node, hw=hw, cann_abi_snapshot=snap, stack_policy=loc_pol,
+        quant_binding=q_bind, requested_layout=layout, abi_query=_t.slot_opt(ev_q), feature_plan=feat,)
     if auto_pin and query is not None:
         impl = query.abi_id if query.abi_id == "_C_ascend.npu_hc_post" else abi.implementation_id
         abi = replace(abi, binding_origin="auto_default", implementation_id=impl)
@@ -253,8 +218,7 @@ _HCCL_MODES: Final[tuple[_b.HcclOpExpansionMode, ...]] = ("AIV", "AI_CPU", "CCU_
 
 def finalize_op_abi(
     op: Node, abi: _t.AbiCap, query: AbiQueryKey | None, vec_d: _sem.VectorSemantics | None,
-    c_grp: _t.CommSlot, hw: _t.HwEnv, prepared: _v.RankInputs, ins: _t.Values, in_p: _t.Ports,
-    sh: _t.Shape, *, sp_pre: bool, ideal: bool,
+    c_grp: _t.CommSlot, hw: _t.HwEnv, prepared: _v.RankInputs, ins: _t.Values, in_p: _t.Ports, sh: _t.Shape, *, sp_pre: bool, ideal: bool,
 ) -> tuple[Node, _t.AbiCap, _t.CommSlot, _t.Values, _t.Ports, str]:
     low, nat_v = op.execution.lowering, unslot(op.execution.lowering.native_implementation)
     if not ideal and vec_d is not None and vec_d.situ.present and nat_v is not None:
@@ -299,7 +263,6 @@ def bind_floating_mla_transpose_bmm(
     replica: int, nodes: tuple[Node, ...], hw: _t.HwEnv,
     witnesses: dict[tuple[int, str], _pp.FloatingTransposePrecision] | None = None
 ) -> tuple[Node, ...]:
-    """Bind floating operands for MLA transpose BMM callers purely on LogicalOpNode."""
     by_id, bypassed, rebound = {n.op_id: n for n in nodes}, set[str](), False
     for node in nodes:
         matrix, q = matrix_execution(node), node.quant
@@ -351,12 +314,9 @@ def bind_floating_mla_transpose_bmm(
         low = node.execution.lowering
         if low.resource_work.present:
             flops = float(_t.FLOPS_PER_MAC * m * n * k)
-            low = replace(low, resource_work=Slot.of(replace(
-                low.resource_work.value, aic_flops=((_t.parse_compute_precision(dst_code.value), flops),), aiv_ops=0.0,
-            )))
+            low = replace(low, resource_work=Slot.of(replace(low.resource_work.value, aic_flops=((_t.parse_compute_precision(dst_code.value), flops),), aiv_ops=0.0,)))
         outs = (
-            (_lg.TensorSpec(node.logical_outputs[0].name, sh := node.logical_outputs[0].shape, dst_code,
-                            ceil(prod(sh) * dtype_bytes(dst_code))), *node.logical_outputs[1:])
+            (_lg.TensorSpec(node.logical_outputs[0].name, sh := node.logical_outputs[0].shape, dst_code, ceil(prod(sh) * dtype_bytes(dst_code))), *node.logical_outputs[1:])
             if node.logical_outputs else ()
         )
         by_id[node.op_id] = replace(
@@ -374,19 +334,17 @@ def bind_floating_mla_transpose_bmm(
     return tuple(n for n in by_id.values() if n.op_id not in bypassed or n.op_id in consumed)
 
 
-def _remap_control_aliases(
-    nodes: tuple[Node, ...], removed: set[str], replacements: dict[str, Node], aliases: dict[str, str]
-) -> tuple[Node, ...]:
+def _rmap_ctrl(nodes: tuple[Node, ...], removed: set[str], replacements: dict[str, Node], aliases: dict[str, str]) -> tuple[Node, ...]:
     out: list[Node] = []
     for node in nodes:
         if node.op_id in removed:
             continue
-        cur = lookup_or(replacements, node.op_id, node)
+        cur = LookupResult.find(replacements, node.op_id).value_or(node)
         if aliases:
             if any(d in aliases for d in cur.data_deps):
-                cur = replace(cur, data_deps=_t.dedupe_str(t for d in cur.data_deps if (t := lookup_or(aliases, d, d)) != cur.op_id))
+                cur = replace(cur, data_deps=_t.dedupe_str(t for d in cur.data_deps if (t := LookupResult.find(aliases, d).value_or(d)) != cur.op_id))
             if any(d in aliases for d in cur.control_deps):
-                cur = replace(cur, control_deps=_t.dedupe_str(t for d in cur.control_deps if (t := lookup_or(aliases, d, d)) != cur.op_id))
+                cur = replace(cur, control_deps=_t.dedupe_str(t for d in cur.control_deps if (t := LookupResult.find(aliases, d).value_or(d)) != cur.op_id))
             if cur.ports.control_edges.present and any(e.predecessor.value in aliases for e in cur.ports.control_edges.value):
                 remapped = tuple(
                     ne for e in cur.ports.control_edges.value
@@ -398,17 +356,14 @@ def _remap_control_aliases(
     return tuple(out)
 
 
-def bind_grouped_swiglu(
-    nodes: tuple[Node, ...], hw: _t.HwEnv, snap: _t.AbiSnap, graph: _t.Graph, symbols: frozenset[str]
-) -> tuple[Node, ...]:
-    """Contract closed grouped gate-up/activation/quantize chains with verified shipping ABI."""
+def bind_grouped_swiglu(nodes: tuple[Node, ...], hw: _t.HwEnv, snap: _t.AbiSnap, graph: _t.Graph, symbols: frozenset[str]) -> tuple[Node, ...]:
     reg = _ar.resolve_abi_registry()
     entries_by_sym = {s: frozenset(r.entry_id for r in snap.entries if r.symbol_or_kernel == s) for s in symbols}
     by_id, consumers = consumer_index_logical(nodes)
-    ctrl_sources = {d for n in nodes for d in _control_predecessors(n)}
+    ctrl_sources = {d for n in nodes for d in _cpreds(n)}
     removed, ctrl_aliases, replacements = set[str](), dict[str, str](), dict[str, Node]()
     for gate in nodes:
-        g_users = lookup_or(consumers, gate.op_id, ())
+        g_users = LookupResult.find(consumers, gate.op_id).value_or([])
         rows, cols, k_dim = _t.typed_matrix_mnk(gate, gate.semantic_kind)
         if (
             gate.semantic_kind != "grouped_gemm" or gate.execution.moe.expert_slot_weight_kind != Slot.of("gate_up")
@@ -416,7 +371,7 @@ def bind_grouped_swiglu(
         ):
             continue
         _, act = g_users[0]
-        act_users = [it for it in lookup_or(consumers, act.op_id, ()) if act.op_id in it[1].data_deps and act.op_id not in _control_predecessors(it[1])]
+        act_users = [it for it in LookupResult.find(consumers, act.op_id).value_or([]) if act.op_id in it[1].data_deps and act.op_id not in _cpreds(it[1])]
         scalar, in_abi = unslot(act.semantics), _t.abi_dtype(gate.quant.input_format.text_or(node_dtype(gate)))
         clipped = (
             isinstance(scalar, _sem.NormPointwiseSemantics)
@@ -434,10 +389,7 @@ def bind_grouped_swiglu(
             tail, members = act, (gate, act)
         else:
             continue
-        in_grp = all(
-            any(g.role.text_or("") == "grouped_gate_up_activation_quant" for g in m.execution.lowering.structure_subgraph_memberships)
-            for m in members[:-1]
-        )
+        in_grp = all(any(g.role.text_or("") == "grouped_gate_up_activation_quant" for g in m.execution.lowering.structure_subgraph_memberships) for m in members[:-1])
         if (
             tail.semantic_kind != "quantize" or not in_grp
             or any(node_deps(r) != (lf.op_id,) for lf, r in zip(members[:-1], members[1:], strict=True))
@@ -446,12 +398,12 @@ def bind_grouped_swiglu(
         ):
             continue
         outputs = _v.produced_values_for(tail, by_id)
-        if len(outputs) != RANK_2 or cols % RANK_2 or outputs[0]["logical_shape"] != [rows, cols // RANK_2] or outputs[1]["output"] not in _t.SCALE_OUTPUTS:
+        if len(outputs) != RANK_2 or cols % RANK_2 or outputs[0].logical_shape != (rows, cols // RANK_2) or outputs[1].output not in _t.SCALE_OUTPUTS:
             continue
         fused = grouped_swiglu_candidate_logical(
             gate, tail, members, outputs, matrix_execution(gate),
             matrix_spec(gate, node_dtype(gate), EMPTY_SLOT, gate.semantic_kind).mx_quant.value_or(_ls.MxQuantEpilogueParams()),
-            _t.scale_kind(outputs[0]["dtype"], "", Slot.of(outputs[1])), clipped_activation=act.semantics if clipped else EMPTY_SLOT,
+            _t.scale_kind(outputs[0].dtype, "", Slot.of(outputs[1])), clipped_activation=act.semantics if clipped else EMPTY_SLOT,
         )
         wsf = unslot(gate.quant.weight_storage_format)
         if fused.quant.linear_method == Slot.of("mx_fp8") and wsf is not None and wsf.format_id == "fp8_block1x32_fp8_e8m0":
@@ -471,7 +423,7 @@ def bind_grouped_swiglu(
         fused = replace(fused, logical_attrs=_sm.logical_attributes(fused, graph.checkpoint_quant.cache_state_abi))
         data, _ = _v.ordered_edges(fused, by_id)
         vals = {d: _v.produced_values_for(by_id[d], by_id) for d in data if d in by_id}
-        ins: _t.Values = tuple({**v, "layout_name": "FRACTAL_NZ"} if v["role"] == "weight" else v for v in _v.resolve_inputs(fused, data, vals, by_id))
+        ins: _t.Values = tuple(replace(v, layout_name="FRACTAL_NZ") if v.role == "weight" else v for v in _v.resolve_inputs(fused, data, vals, by_id))
         query = _aq.build_abi_query(
             fused, hw, snap, graph, EMPTY_SLOT,
             tuple(_v.abi_ports(ins, tuple(_v.tensor_ports(ins, inputs=True)), matrix_inputs=True)),
@@ -488,10 +440,10 @@ def bind_grouped_swiglu(
                 removed.add(m.op_id)
                 if m.op_id in ctrl_sources:
                     ctrl_aliases[m.op_id] = tail.op_id
-    return _remap_control_aliases(nodes, removed, replacements, ctrl_aliases) if removed else nodes
+    return _rmap_ctrl(nodes, removed, replacements, ctrl_aliases) if removed else nodes
 
 
-def _bind_situ_tensor_capacity(node: Node, inputs: _t.Shape, outputs: _t.Shape) -> Node:
+def _situ_cap(node: Node, inputs: _t.Shape, outputs: _t.Shape) -> Node:
     matrix = replace(
         matrix_execution(node), matrix_capacity_rows=Slot.of(outputs[0]),
         matrix_input_capacity_shape=Slot.of(inputs), matrix_output_capacity_shape=Slot.of(outputs),
@@ -504,9 +456,8 @@ def _bind_situ_tensor_capacity(node: Node, inputs: _t.Shape, outputs: _t.Shape) 
 
 
 def bind_situ_mx(nodes: tuple[Node, ...], snap: _t.AbiSnap, model: ModelSpec) -> tuple[Node, ...]:
-    """Contract admitted A5 SiTU callers and their E8M0 quantizers purely on LogicalOpNode."""
     by_id, consumers = consumer_index_logical(nodes)
-    ctrl_sources = {d for n in nodes for d in _control_predecessors(n)}
+    ctrl_sources = {d for n in nodes for d in _cpreds(n)}
     removed, replacements = set[str](), dict[str, Node]()
     for act in nodes:
         users, alg, shape, act_deps = consumers.get(act.op_id), unslot(act.semantics), _t.node_shape(act), node_deps(act)
@@ -527,10 +478,7 @@ def bind_situ_mx(nodes: tuple[Node, ...], snap: _t.AbiSnap, model: ModelSpec) ->
         ):
             continue
         grouped, matrix, m_spec = False, matrix_execution(gate), None
-        if (
-            gate.semantic_kind == "grouped_gemm" and gate.quant.precision_abi_signature.present
-            and len(consumers[gate.op_id]) == 1 and situ.linear_beta.value_or(0.0) > 0
-        ):
+        if (gate.semantic_kind == "grouped_gemm" and gate.quant.precision_abi_signature.present and len(consumers[gate.op_id]) == 1 and situ.linear_beta.value_or(0.0) > 0):
             m_spec = matrix_spec(gate, node_dtype(gate), EMPTY_SLOT, gate.semantic_kind)
             grouped = (
                 m_spec.grouped.present and m_spec.grouped.value.group_list_type != "key_value"
@@ -549,9 +497,7 @@ def bind_situ_mx(nodes: tuple[Node, ...], snap: _t.AbiSnap, model: ModelSpec) ->
         packed = _ll.TensorPortContract("packed", "ND", _b.DTypeCode.BF16, p_sh, p_sh, p_b, p_b, onchip_ub_resident=grouped)
         vec = situ_vector_semantics(packed, ports[0], situ, scales=Slot.of(ports[1]), group_size=MX32_SCALE_GROUP)
         if grouped and m_spec is not None:
-            fused = grouped_swiglu_candidate_logical(
-                gate, tail, members, outputs, matrix, m_spec.mx_quant.value, "e8m0_block1x32", clipped_activation=Slot.of(vec),
-            )
+            fused = grouped_swiglu_candidate_logical(gate, tail, members, outputs, matrix, m_spec.mx_quant.value, "e8m0_block1x32", clipped_activation=Slot.of(vec),)
             f_mat = matrix_execution(fused)
             fused = replace(
                 fused, ports=replace(fused.ports, layout_b=Slot.of("NZ")), quant=replace(fused.quant, weight_layout=Slot.of("FRACTAL_NZ")),
@@ -572,12 +518,12 @@ def bind_situ_mx(nodes: tuple[Node, ...], snap: _t.AbiSnap, model: ModelSpec) ->
                 ):
                     cap = alloc.value.allocated_global_tokens.value * model.layer_plans[down.layer_idx].top_k
                     if cap > rows:
-                        fused = _bind_situ_tensor_capacity(fused, (cap, m_spec.k), (cap, width))
+                        fused = _situ_cap(fused, (cap, m_spec.k), (cap, width))
                         d_m, d_n, d_k = _t.typed_matrix_mnk(down, down.semantic_kind)
                         d_dt = down.quant.output_format.text_or(node_dtype(down))
                         out_g = _od.TensorGeometry(down.ports.primary_output.value_or(_cs.PortName("output")), Slot.of(_b.DTypeCode(d_dt)), Slot.of((d_m, d_n)))
                         d_upd = replace(down, ports=replace(down.ports, tensor_outputs=(out_g,)))
-                        replacements[down.op_id] = _bind_situ_tensor_capacity(d_upd, (cap, d_k), (cap, d_n))
+                        replacements[down.op_id] = _situ_cap(d_upd, (cap, d_k), (cap, d_n))
         else:
             fused = replace(
                 tail, data_deps=act.data_deps, control_deps=act.control_deps, semantics=Slot.of(vec),
@@ -590,7 +536,7 @@ def bind_situ_mx(nodes: tuple[Node, ...], snap: _t.AbiSnap, model: ModelSpec) ->
         removed.update(m.op_id for m in members[:-1])
     if not removed:
         return nodes
-    bound = {**by_id, **replacements}
+    bound = by_id | replacements
     return tuple(bound[n.op_id] for n in nodes if n.op_id not in removed)
 
 
@@ -651,10 +597,7 @@ def _attn_res_vector(node: Node, geo: _ls.AttnResParams, ins: Ports, outs: Ports
     if geo.fuse_add:
         results["prefix_out"] = pfx
     upds = {it.port.value: it for it in node.ports.tensor_outputs}
-    out_p = tuple(
-        (_cs.PortName(results[p.port_name]), p) for p in outs
-        if p.port_name in results and not (p.port_name in upds and upds[p.port_name].producer_port.present)
-    )
+    out_p = tuple((_cs.PortName(results[p.port_name]), p) for p in outs if p.port_name in results and not (p.port_name in upds and upds[p.port_name].producer_port.present))
     return _sem.VectorSemantics(tuple((_cs.PortName(n), p) for n, p in src.items() if n in srcs), tuple(terms), out_p, independent_rows=rows)
 
 
@@ -695,7 +638,7 @@ def _device_vector_binding(
             gl = unslot(matrix_execution(node).group_list_values)
             return _wrap_vec((), (vt("result", "fill", "constant", (gl[0] if gl else 0,), sh, dt),), out)
         case "BroadcastTo" if len(refs) == 1:
-            if not values[0]["materialized"]:
+            if not values[0].materialized:
                 return Slot.of(_sem.VectorSemantics((), (), ()))
             return _wrap_vec(refs, (vt("result", "broadcast", "expand", opnds, sh, dt),), out)
         case ("MaskedFill" | "InplaceMaskedFillScalar") if len(refs) in {RANK_2, _MASKED_FILL_MAX_OPERANDS} and sum(p.dtype == "bool" for _, p in refs) == 1:
@@ -722,9 +665,12 @@ def bound_vector(node: Node, abi: _t.AbiCap, ins: Ports, outs: Ports, values: _t
             return Slot.of(decl)
         n_in, n_out = {p.port_name: p for p in ins}, {p.port_name: p for _, p in decl.outputs} | {p.port_name: p for p in outs}
         same_n = len(ins) == len(decl.inputs)
+        if abi.abi_id in CHANNEL_REDUCE_CALLS and ins[0].physical_shape != ins[0].logical_shape:
+            launch = ins[0].physical_shape
+            decl = replace(decl, terms=tuple(replace(term, iteration_shape=launch) for term in decl.terms))
         return Slot.of(replace(
             decl,
-            inputs=tuple((n, lookup_or(n_in, p.port_name, ins[i] if same_n else p)) for i, (n, p) in enumerate(decl.inputs)),
+            inputs=tuple((n, LookupResult.find(n_in, p.port_name).value_or(ins[i] if same_n else p)) for i, (n, p) in enumerate(decl.inputs)),
             outputs=tuple((n, n_out[p.port_name]) for n, p in decl.outputs),
         ))
     sym = abi.aclnn_symbol.removeprefix(cann_symbols.CANN_ENTRY_PREFIX)

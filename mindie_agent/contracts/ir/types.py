@@ -9,11 +9,10 @@
 # See the Mulan PSL v2 for more details.
 
 # Preserve the existing enum string representation.
-# ruff: noqa: UP042
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Literal
 
 from .spine import DType as DType
@@ -27,6 +26,18 @@ class ExecBoundary(str, Enum):
     COMPOSITE = "composite"  # Explicit multi-kernel / framework wrapper (e.g. causal_conv1d_fn)
     SUBGRAPH = "subgraph"  # Multi-node stream-coupled DAG cut
     STEP = "step"  # Full model forward step
+
+
+class RooflineVerdict(StrEnum):
+    PASS = "pass"
+    WARN_HEADROOM = "warn_headroom"
+    FAIL_BELOW_BAR = "fail_below_bar"
+    FAIL_PHYSICS_INVERSION = "fail_physics_inversion"
+    UNMEASURED = "unmeasured"
+
+    @property
+    def failed(self) -> bool:
+        return self in (self.FAIL_BELOW_BAR, self.FAIL_PHYSICS_INVERSION)
 
 
 class BoundRegime(str, Enum):

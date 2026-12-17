@@ -33,6 +33,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from mindie_agent.sim.catalog.cache_pools import (
@@ -42,6 +44,7 @@ from mindie_agent.sim.catalog.cache_pools import (
     evaluate_hybrid_pool_receipt,
     exact_element_bytes,
 )
+from mindie_agent.sim.catalog.checkpoint_reader import EngramStorageMode
 from mindie_agent.sim.catalog.config import _int
 from mindie_agent.sim.catalog.draft_weights import (
     lowrank_hc_draft_head_terms,
@@ -67,13 +70,18 @@ from mindie_agent.sim.ir.bindings import (
 )
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.leaf_linkage import SpeculativeStepContract
-from mindie_agent.sim.ir.leaf_specs import CausalConvParams, RecurrentKernelSpec
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.leaf_specs import (
+    CausalConvParams,
+    RecurrentKernelSpec,
+    SpecializedVectorAbi,
+)
+from mindie_agent.sim.ir.logical_graph import CaptureIntentSpec, LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract, PortBindingRecord
-from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import NativeCallDeclaration, TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpLoweringContract,
+    OpMemoryContract,
     OpTokenWorkContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
@@ -83,7 +91,12 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_wire import wire_array, wire_integer
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import EngramSpec, EngramTableSpec, merge_source
+from mindie_agent.sim.schema.model_types import (
+    MX_SCALE_GROUP_SIZE,
+    EngramSpec,
+    EngramTableSpec,
+    merge_source,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.tensors import TensorLayout
 
@@ -115,13 +128,13 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.runtime_contracts import Software
     from mindie_agent.sim.schema.workload import RequestView
 
-MX_GROUP = 32
+MX_GROUP = MX_SCALE_GROUP_SIZE
 INT8_SCALE_BYTES = 4
 MXFP8_SCALE_BYTES = 1
 PLE_HBM_SECTOR_BYTES = 128
 PLE_OWNER_CAPACITY_DEFAULT = 64
-PLE_QUANTIZED_FORMATS = frozenset({"int8", "mxfp8"})
-PLE_FLOAT_FORMATS = frozenset({"bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
+PLE_FLOAT_FORMATS = frozenset({DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32})
+PLE_INT8_LOOKUP_KERNEL = SpecializedVectorAbi.ENGRAM_INT8_LOOKUP.value
 DEFAULT_PLE_DIVISOR = 128
 PLE_LOOKUP_OPS_PER_ELEM = 2.0
 PLE_GATE_WRITE_HC_FACTOR = 2
@@ -138,6 +151,12 @@ QWEN4_EXP_PLE_SOURCE: dict[str, str] = SourceRef(
 ).to_dict()
 _SMALL_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 _MILLER_RABIN_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+
+
+class _PlePhase(StrEnum):
+    PREFILL = "prefill"
+    DECODE = "decode"
+    VERIFY = "verify"
 
 
 def _is_prime_64(value: int) -> bool:
@@ -183,7 +202,8 @@ def _nth_prime_after(start: int, count: int) -> int:
 
 def build_ple_spec(c: Mapping[str, JsonValue]) -> EngramSpec:
     """Build structural ``EngramSpec`` for per-layer n-gram conv PLE tables."""
-    ple_layers = [wire_integer(v, "catalog_numeric_value_invalid") for v in wire_array(c.get("ple_layer_ids", []) or [], "invalid_ple_layer_ids")]
+    layer_ids = wire_array(c["ple_layer_ids"], "invalid_ple_layer_ids") if "ple_layer_ids" in c else ()
+    ple_layers = [wire_integer(v, "catalog_numeric_value_invalid") for v in layer_ids]
     max_ngram = _int(c, "ngram_size")
     heads = _int(c, "heads_per_ngram")
     embed = _int(c, "ple_embed_dim")
@@ -230,61 +250,42 @@ def build_ple_spec(c: Mapping[str, JsonValue]) -> EngramSpec:
     )
 
 
-def _normalize_float_format(raw: str) -> str:
-    low = str(raw or "").strip().lower()
-    if low in {"bfloat16", "bf16"}:
-        return "bf16"
-    if low in {"float16", "fp16"}:
-        return "fp16"
-    if low in {"float32", "fp32"}:
-        return "fp32"
-    return low
-
-
-def _table_marker_format(quant: QuantSpec) -> str:
-    """Resolve declared PLE table format from checkpoint markers, or ``None``."""
-    overrides = dict(quant.category_overrides or ())
+def _table_marker_format(quant: QuantSpec) -> DTypeCode:
+    """Keep the table's physical representation independent of the GEMM recipe."""
+    storage = EngramStorageMode(quant.engram_table_mode)
+    if storage.device_int8:
+        return DTypeCode.INT8
+    if storage in {EngramStorageMode.HOST_FP8_E8M0, EngramStorageMode.DEVICE_MXFP8_E8M0}:
+        return DTypeCode.MXFP8
+    overrides = dict(quant.category_overrides)
     for role in ("ple_table", "engram_table"):
-        if role in overrides:
-            fields = dict(overrides[role])
-            wf = str(fields.get("weight_format", "") or "").lower().replace("-", "_")
-            if wf in PLE_FLOAT_FORMATS:
-                return _normalize_float_format(wf)
-            if wf in {"mxfp8", "mx_fp8", "fp8_e4m3", "fp8"}:
-                sf = str(fields.get("scale_format", "") or quant.scale_format or "").lower()
-                return "mxfp8" if sf in {"fp8_e8m0", "ue8m0"} or "mx" in wf else "int8"
-            if wf in {"int8", "w8a8"}:
-                return "int8"
-    exclusions = set(quant.exclusions or ())
-    if exclusions & {"ple_table", "engram_table", "ple"}:
-        native = _normalize_float_format(str(quant.native_format or ""))
-        if not native:
-            raise ModelingError("ple_lookup_format_undeclared")
-        return native
-    table_fmt = str(quant.engram_table_format or "").lower().replace("-", "_")
-    if table_fmt in PLE_FLOAT_FORMATS:
-        return _normalize_float_format(table_fmt)
-    if table_fmt in {"mxfp8", "mx_fp8", "fp8_e4m3", "fp8"}:
-        sf = str(quant.scale_format or "").lower()
-        return "mxfp8" if sf in {"fp8_e8m0", "ue8m0"} else "int8"
-    if table_fmt == "int8":
-        return "int8"
-    return ""
+        if role in overrides and "weight_format" in dict(overrides[role]):
+            table = quant.for_category(role)
+            dtype = (DTypeCode.INT8 if table.weight_format in _PLE_INT8_ALIASES
+                     else parse_dtype_code(table.weight_format))
+            if dtype is DTypeCode.FP8_E4M3:
+                return DTypeCode.MXFP8 if _PLE_SCALE_DTYPES.get(table.scale_format) is DTypeCode.FP8_E8M0 else DTypeCode.INT8
+            return dtype
+    if set(quant.exclusions).intersection(("ple_table", "engram_table", "ple")):
+        return parse_dtype_code(quant.native_format)
+    return parse_dtype_code(quant.engram_table_format)
 
 
-def ple_lookup_format(model: ModelSpec, runtime: Slot[Software] = EMPTY_SLOT) -> str:
+_PLE_INT8_ALIASES = {"w8a8": DTypeCode.INT8}
+_PLE_SCALE_DTYPES = {"fp8_e8m0": DTypeCode.FP8_E8M0, "ue8m0": DTypeCode.FP8_E8M0, "e8m0": DTypeCode.FP8_E8M0}
+
+
+def ple_lookup_format(model: ModelSpec, runtime: Slot[Software] = EMPTY_SLOT) -> DTypeCode:
     """Resolve declared PLE table precision strictly from checkpoint/runtime contracts."""
-    marker_fmt = _table_marker_format(model.quant.value) if model.quant.present else ""
-    if marker_fmt in PLE_FLOAT_FORMATS:
-        return marker_fmt
-    pass_active = runtime.present and "ple_quantized_lookup" in runtime.value.lowering_passes
-    if marker_fmt in PLE_QUANTIZED_FORMATS:
-        return marker_fmt
-    if pass_active:
+    if model.quant.present:
+        declared = _table_marker_format(model.quant.value)
+        if declared in PLE_FLOAT_FORMATS or declared in (DTypeCode.INT8, DTypeCode.MXFP8):
+            return declared
+    if runtime.present and "ple_quantized_lookup" in runtime.value.lowering_passes:
         raise ModelingError("ple_lookup_format_undeclared")
-    model_native = _normalize_float_format(str(model.activation_dtype or ""))
-    if model_native in PLE_FLOAT_FORMATS:
-        return model_native
+    native = parse_dtype_code(model.activation_dtype)
+    if native in PLE_FLOAT_FORMATS:
+        return native
     raise ModelingError("ple_lookup_format_undeclared")
 
 
@@ -295,16 +296,18 @@ def _ple_owned_hits(lookups: int, tp: int) -> int:
     return _ceil_div(lookups_i, tp_i)
 
 
-def _ple_row_bytes(width: int, lookup_format: str) -> int:
+def _ple_row_bytes(width: int, lookup_format: DTypeCode) -> int:
     width_i = int(width)
     if lookup_format in PLE_FLOAT_FORMATS:
         return exact_element_bytes(width_i, lookup_format)
-    scale_bytes = MXFP8_SCALE_BYTES if lookup_format == "mxfp8" else INT8_SCALE_BYTES
+    if width_i % MX_GROUP:
+        raise ModelingError(f"ple_invalid_quant_group_width:{width_i}:{MX_GROUP}")
+    scale_bytes = MXFP8_SCALE_BYTES if lookup_format is DTypeCode.MXFP8 else INT8_SCALE_BYTES
     return width_i + _ceil_div(width_i, MX_GROUP) * scale_bytes
 
 
 def _ple_read_bytes(
-    hits_local: int, width: int, lookup_format: str, *, sector_aligned: bool = False,
+    hits_local: int, width: int, lookup_format: DTypeCode, *, sector_aligned: bool = False,
 ) -> float:
     row_bytes = _ple_row_bytes(width, lookup_format)
     if sector_aligned and row_bytes > 0:
@@ -325,33 +328,73 @@ def _ple_conv_lengths(views: Sequence[RequestView], padded_tokens: int, mode: st
     total = sum(lengths)
     if total < padded_tokens:
         pad = padded_tokens - total
-        return (*lengths, pad) if mode == "prefill" else (*lengths, *(1,) * pad)
+        return (*lengths, pad) if mode == _PlePhase.PREFILL else (*lengths, *(1,) * pad)
     return lengths
+
+
+def _quantized_ple_call(
+    table: EngramTableSpec, tp: int, lookups: int, output: tuple[int, int], act_dtype: str, query_id: str,
+    lookup_format: DTypeCode,
+) -> NativeCallDeclaration:
+    """Declare the per-TP table partition and its FP32 scale plane for selected rows."""
+    rows, width = _ceil_div(table.rows, tp), table.width
+    mx = lookup_format is DTypeCode.MXFP8
+    payload = DTypeCode.FP8_E4M3 if mx else DTypeCode.INT8
+    scales = DTypeCode.FP8_E8M0 if mx else DTypeCode.FP32
+    return NativeCallDeclaration(
+        abi_id=Slot.of(PLE_INT8_LOOKUP_KERNEL), native_kinds=(PLE_INT8_LOOKUP_KERNEL,),
+        inputs=(
+            TensorGeometry(PortName("weight"), Slot.of(payload), Slot.of((rows, width))),
+            TensorGeometry(PortName("scale"), Slot.of(scales), Slot.of((rows, width // MX_GROUP))),
+            TensorGeometry(
+                PortName("ids"), Slot.of(DTypeCode.INT64), Slot.of((lookups,)),
+                producer=Slot.of(NodeId(query_id)), producer_port=Slot.of(PortName("output")),
+            ),
+        ),
+        outputs=(TensorGeometry(PortName("output"), Slot.of(parse_dtype_code(act_dtype)), Slot.of(output)),),
+    )
 
 
 def _build_ple_table_lookup_logical(
     *, prefix: str, table: EngramTableSpec, query_id: str, stage: int, layer: int,
     requests: tuple[str, ...], mode: str, padded_tokens: int, embed: int, width: int,
     lookups: int, hits_local: int, act_dtype: str, read_bytes: float, tp: int, has_host: bool, aiv_capacity: int,
+    lookup_format: DTypeCode,
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> LogicalOpNode:
     """Emit pure SSA PLE table lookup ``LogicalOpNode``."""
     token_work = OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups))
     sharding, provenance = OpShardingContract(tp=Slot.of(tp)), OpaqueProvenance.from_diagnostic("columns_per_table", str(embed // width))
     if has_host:
         host = vector_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.ple_host_uva_t{table.table_id}", deps=(query_id,), stage=stage, layer=layer,
             requests=requests, dtype=act_dtype, family="engram_rh2d", phase=mode, shape=(padded_tokens, embed),
             sharding=sharding, provenance=provenance, execution=OpExecutionContract(token_work=token_work),
         )
         return with_host_staging_logical(host, host_read_bytes=read_bytes, transfer_bytes=read_bytes, host_vector_ops=float(lookups * PLE_LOOKUP_OPS_PER_ELEM))
     owners = _ple_owners(hits_local, aiv_capacity)
+    lowering = OpLoweringContract(
+        invocation_class=Slot.of("vector"), vector_submode=Slot.of("outer_axis_reduction"),
+        launched_blocks=Slot.of(owners), active_aivs=Slot.of(owners),
+    )
+    memory = OpMemoryContract(random_row_cache_line_bytes=Slot.of(read_bytes))
+    if lookup_format in {DTypeCode.INT8, DTypeCode.MXFP8}:
+        memory = replace(memory, storage_mode=Slot.of("device_int8" if lookup_format is DTypeCode.INT8 else "device_mxfp8"))
+        lowering = replace(
+            lowering, native_kind=Slot.of(SymbolName(PLE_INT8_LOOKUP_KERNEL)),
+            native_implementation=Slot.of(_quantized_ple_call(
+                table, tp, lookups, (padded_tokens, embed), act_dtype, query_id, lookup_format,
+            )),
+        )
     return vector_logical(
+        capture_intent=capture_intent,
         op_id=f"{prefix}.ple_device_lookup_t{table.table_id}", deps=(query_id,), stage=stage, layer=layer,
         requests=requests, dtype=act_dtype, family="engram_gather", phase=mode, shape=(padded_tokens, embed),
         sharding=sharding, provenance=provenance,
         execution=OpExecutionContract(
-            token_work=token_work,
-            lowering=OpLoweringContract(invocation_class=Slot.of("vector"), vector_submode=Slot.of("outer_axis_reduction"), launched_blocks=Slot.of(owners), active_aivs=Slot.of(owners)),
+            token_work=replace(token_work, charged_lookups=Slot.of(hits_local)),
+            memory=memory, lowering=lowering,
         ),
     )
 
@@ -360,6 +403,7 @@ def _lower_ple_logical(
     *, prefix: str, plan: LayerPlan, stage: int, deps: str, model: ModelSpec, parallel: ParallelSpec,
     quant: QuantSpec, mode: str, padded_tokens: int, views: Sequence[RequestView], runtime: Slot[Software],
     aiv_capacity: int = 0,
+    capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> tuple[list[LogicalOpNode], str]:
     """Emit pure L1 SSA PLE ``LogicalOpNode``s (hardware-agnostic; zero L1->L3 imports)."""
     if not model.engram.present or not is_ple_engram(model.engram.value):
@@ -373,16 +417,18 @@ def _lower_ple_logical(
     lookup_format, hits_local = ple_lookup_format(model, runtime), _ple_owned_hits(lookups, parallel.tp)
     read_bytes, conv_k = _ple_read_bytes(hits_local, width, lookup_format), ple_conv_kernel_size(engram)
     has_host = bool(runtime.value.engram_cpu_offload if runtime.present else False)
-    prefill_lengths = tuple(v.logical_q_len for v in views if v.phase == "prefill" and v.logical_q_len > 0)
+    prefill_lengths = tuple(v.logical_q_len for v in views if v.phase == _PlePhase.PREFILL and v.logical_q_len > 0)
     gate_owners = _ple_owners(padded_tokens, aiv_capacity)
-    is_spec_decode = mode == "verify" or any(not v.padding and v.phase in {"decode", "verify"} and int(v.q_len) > 1 for v in views)
+    is_spec_decode = mode == _PlePhase.VERIFY or any(not v.padding and v.phase in {_PlePhase.DECODE, _PlePhase.VERIFY} and int(v.q_len) > 1 for v in views)
     nodes, last = list[LogicalOpNode](), ""
     for table in engram.tables:
         if table.layer_id != plan.index:
             continue
         query = vector_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.ple_ngram_ids_t{table.table_id}", deps=(deps,), stage=stage, layer=plan.index,
-            requests=requests, dtype="fp32", family="engram_query", phase=mode, shape=(padded_tokens, engram.lookups_per_token_per_table),
+            requests=requests, dtype=DTypeCode.INT64 if lookup_format in {DTypeCode.INT8, DTypeCode.MXFP8} and not has_host else DTypeCode.FP32,
+            family="engram_query", phase=mode, shape=(padded_tokens, engram.lookups_per_token_per_table),
             provenance=OpaqueProvenance.from_pairs((("columns_per_table", str(columns)),)),
             execution=OpExecutionContract(
                 token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id), lookups=Slot.of(lookups)),
@@ -390,14 +436,17 @@ def _lower_ple_logical(
             ),
         )
         lookup = _build_ple_table_lookup_logical(
+            capture_intent=capture_intent,
             prefix=prefix, table=table, query_id=query.op_id, stage=stage, layer=plan.index, requests=requests,
             mode=mode, padded_tokens=padded_tokens, embed=embed, width=width, lookups=lookups, hits_local=hits_local,
             act_dtype=act_dtype, read_bytes=read_bytes, tp=parallel.tp, has_host=has_host, aiv_capacity=aiv_capacity,
+            lookup_format=lookup_format,
         )
         nodes.extend((query, lookup))
         gathered = lookup.op_id
         if parallel.tp > 1:
             reduce = comm_logical(
+                capture_intent=capture_intent,
                 op_id=f"{prefix}.ple_allreduce_t{table.table_id}", deps=(gathered,), stage=stage,
                 layer=plan.index, requests=requests, family="tp_allreduce", phase=mode,
                 dtype=act_dtype, shape=(padded_tokens, embed),
@@ -405,12 +454,13 @@ def _lower_ple_logical(
             nodes.append(reduce)
             gathered = reduce.op_id
         kv = gemm_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.ple_kv_proj_t{table.table_id}", deps=(gathered,), stage=stage, layer=plan.index,
             requests=requests, m=padded_tokens, n=(hc_mult + 1) * h, k=embed, quant=quant, category="ple_proj", phase=mode, family="gemm",
             execution=OpExecutionContract(token_work=OpTokenWorkContract(table_id=Slot.of(table.table_id))),
         )
         gate_ports, conv_ports, gate_id = OpPortContract(), OpPortContract(), f"{prefix}.ple_gate_t{table.table_id}"
-        if mode == "prefill" and prefill_lengths:
+        if mode == _PlePhase.PREFILL and prefill_lengths:
             channels = hc_mult * h
             packed, port = TensorLayout.contiguous((len(prefill_lengths), max(prefill_lengths), channels)), PortName("conv_input")
             gate_ports = OpPortContract(tensor_outputs=(
@@ -423,6 +473,7 @@ def _lower_ple_logical(
                 affine_realizations=(AffinePortRealization(port.value, Slot.of(BitAffineIndexMap(permuted.shape, 0, tuple(s * bits for s in permuted.strides), bits))),),
             )
         gate = vector_logical(
+            capture_intent=capture_intent,
             op_id=gate_id, deps=(kv.op_id,), stage=stage, layer=plan.index, requests=requests, dtype=act_dtype,
             family="engram_apply", phase=mode, shape=(padded_tokens, PLE_GATE_WRITE_HC_FACTOR * hc_mult * h), ports=gate_ports,
             execution=OpExecutionContract(
@@ -432,7 +483,7 @@ def _lower_ple_logical(
         )
         conv_lengths = _ple_conv_lengths(views, padded_tokens, mode)
         max_q = max(conv_lengths, default=1)
-        ple_spec = mode != "prefill" and is_spec_decode
+        ple_spec = mode != _PlePhase.PREFILL and is_spec_decode
         state_slots = (conv_k - 1) + (max(0, max_q - 1) if ple_spec else 0)
         spec_contract = (
             Slot.of(SpeculativeStepContract(
@@ -444,18 +495,19 @@ def _lower_ple_logical(
             if ple_spec
             else EMPTY_SLOT
         )
-        conv_lowering = OpLoweringContract() if mode == "prefill" else OpLoweringContract(native_kind=Slot.of(SymbolName(PLE_CONV_SPEC_KERNEL if is_spec_decode else PLE_CONV_DECODE_KERNEL)))
+        conv_lowering = OpLoweringContract() if mode == _PlePhase.PREFILL else OpLoweringContract(native_kind=Slot.of(SymbolName(PLE_CONV_SPEC_KERNEL if is_spec_decode else PLE_CONV_DECODE_KERNEL)))
         conv = vector_logical(
+            capture_intent=capture_intent,
             op_id=f"{prefix}.ple_short_conv_t{table.table_id}", deps=(gate.op_id, deps), stage=stage, layer=plan.index,
             requests=requests, dtype=act_dtype, family="conv1d", phase=mode, shape=(padded_tokens, hc_mult * h), ports=conv_ports,
             execution=OpExecutionContract(
                 lowering=conv_lowering,
                 kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(RecurrentKernelSpec(
-                    variant="causal_conv_prefill" if mode == "prefill" else "causal_conv_update",
+                    variant="causal_conv_prefill" if mode == _PlePhase.PREFILL else "causal_conv_update",
                     lengths=conv_lengths, dtype=parse_dtype_code(act_dtype), state_dtype=parse_dtype_code(act_dtype),
                     speculative=spec_contract,
                     causal_conv=Slot.of(CausalConvParams(
-                        hc_mult * h, conv_k, "varlen" if mode == "prefill" else "incremental",
+                        hc_mult * h, conv_k, "varlen" if mode == _PlePhase.PREFILL else "incremental",
                         activation="silu", state_history_slots=state_slots,
                         seq_lengths=conv_lengths, has_residual_add=True,
                     )),
@@ -464,9 +516,10 @@ def _lower_ple_logical(
         )
         nodes.extend((kv, gate, conv))
         last = conv.op_id
-        if parallel.pcp > 1 and conv_k > 1 and any(v.phase == "prefill" for v in views):
-            prefill_reqs = sum(1 for v in views if v.phase == "prefill")
+        if parallel.pcp > 1 and conv_k > 1 and any(v.phase == _PlePhase.PREFILL for v in views):
+            prefill_reqs = sum(1 for v in views if v.phase == _PlePhase.PREFILL)
             pcp_conv = comm_logical(
+                capture_intent=capture_intent,
                 op_id=f"{prefix}.pcp_ple_conv_state_t{table.table_id}", deps=(last,), stage=stage, layer=plan.index,
                 requests=requests, family="allgather", phase=mode, dtype=act_dtype,
                 shape=(prefill_reqs * (conv_k - 1), hc_mult * h), sharding=OpShardingContract(group_axis=Slot.of(AxisName("pcp"))),

@@ -614,7 +614,7 @@ def test_8hosts_ssot_plugins_and_omp_g1_g4_gates_e2e(
         t0 = time.perf_counter()
         dets = {hid: drv.detect() for hid, drv in drivers.items()}
         samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        assert len(dets) == 8
+        assert len(dets) == len(ALL_HOST_IDS)
     assert sorted(samples_ms)[len(samples_ms) // 2] < 10.0
 
     omp_executable = _install_omp_cli_fixture(tmp_path / "omp_bin", monkeypatch)
@@ -704,6 +704,7 @@ def test_one_step_install_all_8_hosts_closed_loop_e2e(
         "WORKBUDDY_HOME": tmp_path / "hosts" / "workbuddy",
         "OPENCODE_CONFIG_DIR": tmp_path / "hosts" / "opencode",
         "OMP_HOME": tmp_path / "hosts" / "omp",
+        "ZCODE_HOME": tmp_path / "hosts" / "zcode",
     }
     for env_key, dir_path in host_homes.items():
         dir_path.mkdir(parents=True, exist_ok=True)
@@ -738,14 +739,14 @@ def test_one_step_install_all_8_hosts_closed_loop_e2e(
         receipt = installer.install_mindie_agent(opts)
 
     assert receipt.outcome is OutcomeState.SUCCEEDED, receipt.message
-    assert len(receipt.host_receipts) == 8
+    assert len(receipt.host_receipts) == len(ALL_HOST_IDS)
     assert tuple(hr.host_id for hr in receipt.host_receipts) == ALL_HOST_IDS
     for hr in receipt.host_receipts:
         assert hr.outcome is OutcomeState.SUCCEEDED, f"host {hr.host_id} failed: {hr.message}"
         assert hr.verified is True
 
-    # Verify plan invariants across all 8 hosts: non-generational shim, 7 zero-hook + Codex 1 Interrupt.
-    assert len(receipt.plan.host_plans) == 8
+    # Verify plan invariants across all hosts: non-generational shim, zero-hook + Codex 1 Interrupt.
+    assert len(receipt.plan.host_plans) == len(ALL_HOST_IDS)
     for hp in receipt.plan.host_plans:
         assert any(tok.endswith("mindie_shim.py") for tok in hp.mcp_command)
         assert not any("/runtimes/" in tok.replace("\\", "/") for tok in hp.mcp_command)

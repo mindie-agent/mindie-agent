@@ -106,6 +106,7 @@ SpeculationMethodAlias = Literal[
     "medusa",
 ]
 FeatureTrackKind = Literal["eager", "shipping", "proposed", "target"]
+MoeRoutingAssumptionKind = Literal["probabilistic", "continuous_balanced", "grouped_balanced"]
 MoeCommModeKind = Literal[
     "auto",
     "allgather",
@@ -151,6 +152,11 @@ WORKLOAD_ROLES: Final[frozenset[str]] = frozenset({
     "pd_decode",
     "pd_disaggregated",
     "diffusion",
+})
+MOE_ROUTING_ASSUMPTIONS: Final[frozenset[str]] = frozenset({
+    "probabilistic",
+    "continuous_balanced",
+    "grouped_balanced",
 })
 SPECULATION_METHODS: Final[frozenset[str]] = frozenset({
     "none",
@@ -560,6 +566,23 @@ def coerce_quant_spec(raw: QuantSpec | Mapping[str, JsonTree], path: str = "opt.
         raise invalid_value_error(path, obj, reason=f"Invalid structured QuantSpec: {exc}", suggested_fix="Provide valid QuantSpec fields.") from exc
 
 
+CANONICAL_QUANT_PRESETS: Final[tuple[str, ...]] = (
+    "bf16",
+    "fp16",
+    "w8a8",
+    "w8a8_dynamic",
+    "w4a8",
+    "w4a8_dynamic",
+    "w4a16",
+    "w8a16",
+    "fp8",
+    "mxfp8",
+    "mxfp4",
+    "fp4_e2m1",
+    "hif8",
+)
+
+
 _QUANT_SPEC_CANONICAL_TOKENS: Final[Mapping[str, str]] = MappingProxyType({
     "w8a8_mxfp8+w4a8_mxfp": "mxfp8_mxfp4",
     "w4a8_mxfp": "mxfp8_mxfp4",
@@ -570,6 +593,16 @@ _QUANT_SPEC_CANONICAL_TOKENS: Final[Mapping[str, str]] = MappingProxyType({
 })
 
 
+def canonical_weight_preset(recipe: str) -> str:
+    """Resolve a weight-only catalog choice. KV precision is a separate input."""
+    key = recipe.strip().lower()
+    if key.endswith("c8"):
+        return ""
+    if key in _QUANT_SPEC_CANONICAL_TOKENS:
+        key = _QUANT_SPEC_CANONICAL_TOKENS[key]
+    return key if key in CANONICAL_QUANT_PRESETS else ""
+
+
 def canonical_quant_token_for_spec(qspec: QuantSpec) -> str:
     """Derive canonical resolver quant token from a structured ``QuantSpec`` without losing its detail."""
     raw = qspec.name.strip().lower()
@@ -577,6 +610,11 @@ def canonical_quant_token_for_spec(qspec: QuantSpec) -> str:
     ef = qspec.expert_weight_format.strip().lower()
     if wf in {"fp8_e4m3", "mxfp8"} and ef in {"mxfp4", "fp4_e2m1"}:
         return "mxfp8_mxfp4"
+    preset = canonical_weight_preset(raw)
+    if preset:
+        return preset
+    # Composite recipes (including a KV suffix) can be normalized only
+    # here, with the full quantization specification still available.
     if raw in _QUANT_SPEC_CANONICAL_TOKENS:
         return _QUANT_SPEC_CANONICAL_TOKENS[raw]
     return raw

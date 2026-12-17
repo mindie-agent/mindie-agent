@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Literal, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 from uuid import UUID
 
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
@@ -113,7 +113,8 @@ _LINUX_BOOT_ID_PATH = _LINUX_PROC_ROOT / "sys/kernel/random/boot_id"
 _BOOT_ID_CACHE: str | None = None
 _DARWIN_LIBC: ctypes.CDLL | None = None
 _LINUX_LIBC: ctypes.CDLL | None = None
-_WinHandle = ctypes.c_void_p | int
+if TYPE_CHECKING:
+    _WinHandle = ctypes.c_void_p | int
 _WIN32_KERNEL32: _Win32Kernel | None = None
 
 

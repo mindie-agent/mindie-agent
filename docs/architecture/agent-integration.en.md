@@ -4,7 +4,7 @@
 
 Most infrastructure tools are built exclusively around a human developer reading unbounded terminal output. When an AI coding agent invokes those tools, failure modes multiply rapidly: bloated tool schemas crowd out reasoning context, brittle pre-call handshake tokens break subagents, multi-hundred-megabyte logs truncate JSON streams, and a single helper error stalls the entire task.
 
-MindIE-Agent is architected from first principles around **AI-Agent-as-a-User**. Instead of trapping users inside another closed chat wrapper, it integrates natively into **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, and **OMP** through **single-source multi-host compilation**, **Silent Default-On Progressive Disclosure**, **Zero-Binding MCP Invocation**, **token-budgeted responses**, and **honest native escape routes**.
+MindIE-Agent is architected from first principles around **AI-Agent-as-a-User**. Instead of trapping users inside another closed chat wrapper, it integrates natively into **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, **OMP**, and **ZCode** through **single-source multi-host compilation**, **Silent Default-On Progressive Disclosure**, **Zero-Binding MCP Invocation**, **token-budgeted responses**, and **honest native escape routes**.
 
 ---
 
@@ -16,20 +16,20 @@ When a developer asks their coding agent in plain language—*"Connect to our re
 | --- | --- |
 | **Resident Prompt & Schema Bloat**: Exposing dozens of verbose MCP tools and multi-thousand-token instructions burns context budget before the agent reads a single line of user code | **Dual-Surface Split (Resident MCP + Lazy CLI)**: Default MCP exposes strictly **11 high-frequency tools** (`tools/list <= 6.5 KiB` across all dialects) paired with a `<= 20`-line / `<= 600`-token `SKILL.md`; heavy simulation, profiling, and workflows run via `< 25 ms` lazy CLI subcommands and `0`-token on-demand skills |
 | **Mismatched Host Tool Idioms**: Each coding agent is trained on distinct native tool conventions (`Read/Bash`, `read_file/run_command`, `exec_command/write_stdin`), causing parameter hallucinations on unfamiliar schemas | **5 Pure-Function Host-Dialect Families**: During MCP `initialize`, the gateway resolves the host identity once and projects canonical operations into the exact tool names and job-handle keys native to that host |
-| **Fragile Pre-Call Session Binding**: Requiring `PreToolUse` hook nonces, private `_meta` headers, or session bind files breaks forked subagents and concurrent tool batches | **Zero-Binding MCP Invocation**: Standard `tools/call` works on packet one with zero `_meta`, zero prior hooks, and zero synthetic nonces; 7 of 8 hosts run with **zero lifecycle hooks** (`0 ms` per-turn overhead) |
+| **Fragile Pre-Call Session Binding**: Requiring `PreToolUse` hook nonces, private `_meta` headers, or session bind files breaks forked subagents and concurrent tool batches | **Zero-Binding MCP Invocation**: Standard `tools/call` works on packet one with zero `_meta`, zero prior hooks, and zero synthetic nonces; 8 of 9 hosts run with **zero lifecycle hooks** (`0 ms` per-turn overhead) |
 | **Context-Flooding Raw Dumps**: Dumping thousands of `plog` lines or raw `msprof` tables straight to `stdout` blows up context windows or corrupts JSON parsing | **Navigation-First Retrieval + Bounded Spill Pointers**: Knowledge queries return compact navigation cards and deduplicated deltas first; oversized payloads atomically spill to disk behind a valid JSON `SpillPointer` with SHA-256 and preview fields |
 | **Dead-End Tool Errors**: Cryptic tracebacks cause blind retry loops or duplicate remote mutations after a network hiccup | **1-Step Input Repair + Tri-State Honesty & Escape Routes**: Invalid arguments return actionable `InputRepairHint` examples; ambiguous remote writes halt for read-only reconciliation; helper failures hand off cleanly to native shell/SSH |
 
 ---
 
-## 2. Single-Source Integration Across 8 Hosts & 5 Tool-Dialect Families
+## 2. Single-Source Integration Across 9 Hosts & 5 Tool-Dialect Families
 
-Maintaining eight separate host plugins by hand inevitably leads to schema drift and broken upgrades. MindIE-Agent compiles every host integration from a single declarative manifest (`plugins/ssot.yaml`, paired with `packages/mindie-host-js/` and `mindie_agent/install/_ssot_compiled.py`), routing all eight hosts to one non-generational entry path (`$MINDIE_DATA_HOME/current/mindie_shim.py`):
+Maintaining nine separate host plugins by hand inevitably leads to schema drift and broken upgrades. MindIE-Agent compiles every host integration from a single declarative manifest (`plugins/ssot.yaml`, paired with `packages/mindie-host-js/` and `mindie_agent/install/_ssot_compiled.py`), routing all nine hosts to one non-generational entry path (`$MINDIE_DATA_HOME/current/mindie_shim.py`):
 
 ```mermaid
 flowchart LR
     SSOT["Single Source of Truth (plugins/ssot.yaml + SKILL.md.tmpl)"] --> GEN["Installer & Manifest Compiler (mindie_agent/install/)"]
-    GEN --> H1["Claude Code / WorkBuddy (claude_wb dialect)"]
+    GEN --> H1["Claude Code / WorkBuddy / ZCode (claude_wb dialect)"]
     GEN --> H2["Google Antigravity (agy dialect)"]
     GEN --> H3["OpenAI Codex CLI (codex dialect + 3s Interrupt hook)"]
     GEN --> H4["Kimi CLI (kimi dialect)"]
@@ -43,7 +43,7 @@ flowchart LR
     SHIM --> MCP["Concurrent Zero-Binding MCP Gateway (mindie_agent/mcp/)"]
 ```
 
-### 2.1 Eight-Host Integration Matrix
+### 2.1 Nine-Host Integration Matrix
 
 | Coding Host | Host ID (`--host`) | Dialect Family (`AdapterFamily`) | Native Registration Mechanism | Lifecycle Hook Footprint |
 | --- | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ flowchart LR
 | **WorkBuddy** | `wb` | `claude_wb` | Multi-manifest static bundle with multi-account backup & rollback | **0 hooks** |
 | **OpenCode** | `oc` | `canonical` | Programmatic ESM plugin aligned with XDG config paths | **0 hooks** |
 | **OMP** | `omp` | `canonical` | TypeScript extension link + static JSON MCP registration | **0 hooks** |
+| **ZCode** | `zcode` | `claude_wb` | Atomic `~/.zcode/cli/config.json` (`mcp.servers`) & `~/.zcode/skills/` registration; detects CLI & macOS `/Applications/ZCode.app` | **0 hooks** |
 
 ### 2.2 Pure-Function Host-Dialect Adapters (`mindie_agent/mcp/adapters.py`)
 
@@ -78,7 +79,7 @@ flowchart TD
     CHECK -- "Yes (Matches Ascend Engineering Semantics)" --> T1["Tier 1 (Resident <=600 tok): Compact SKILL.md + 11 Core MCP Tools"]
     T1 --> NEED{"Needs Closed-Loop Tuning or Multi-Stage Workflows?"}
     NEED -- "Everyday Remote Ops & Knowledge Lookup" --> EXEC1["Call kb_query / remote_* or mindie-agent <cmd> --schema"]
-    NEED -- "AB/BA Optimization or Stack Calibration/Sizing" --> T2["Tier 2 (0 Resident Tokens, Loaded On Demand): mindie-optimize / mindie-workflows"]
+    NEED -- "Explicit /mindie-swarm Closed-Loop Tuning" --> T2["Tier 2 (0 Resident Tokens, Manual-Only): mindie-swarm + On-Demand guide show"]
     T2 --> EXEC2["Run Structured CLI Loop (exp / workflow / sim / profiler --json)"]
 ```
 
@@ -86,7 +87,7 @@ flowchart TD
    - Users never need to type `/mindie-agent` to unlock capabilities; primary agents, forked subagents, and background automations route semantically out of the box.
    - CI gates enforce a strict **`<= 20`-line, `<= 600`-token** ceiling on `plugins/templates/SKILL.md.tmpl` and ban installation, proxy, or `SHA256SUMS` boilerplate from runtime skills (all onboarding and enterprise network docs live strictly under `docs/install/`).
 2. **Tier 2 — Zero-Resident-Cost Specialist Skills & Schema Self-Discovery**
-   - Closed-loop experimentation (`skills/mindie-optimize/SKILL.md`) and resumable multi-stage campaigns (`skills/mindie-workflows/SKILL.md`) carry **0 resident tokens**, loading only when an optimization or sizing campaign begins.
+   - Closed-loop swarm experimentation (`skills/mindie-swarm/SKILL.md`) carries **0 resident tokens** and is **manual-invocation only** (loaded only when the user explicitly invokes `/mindie-swarm` or `$mindie-swarm`); focused progressive guides (`bootstrap`, `model`, `profile`, `stack`, `replay`, `verify`) load on demand via `mindie-agent guide show <topic>`, while long-running stack calibration runs through `mindie-agent workflow calibrate-stack`, keeping extra workflow shells out of resident context.
    - Before guessing CLI flags on any subcommand, agents invoke `mindie-agent <subcmd> --schema` to retrieve the exact `mindie-cli-schema/1` JSON contract in milliseconds with zero disk or network side effects.
 3. **100% Non-Intrusion in Non-Ascend Workspaces**
    - **Zero Idle Threads or Disk Writes**: Until a tool is actually called, `MCPStdioServer` spawns **0 worker threads** (`<= 40 MiB` idle RSS) and writes **0 files**;

@@ -17,10 +17,8 @@ import json
 from pathlib import Path
 
 import pytest
-from mindie_agent.core.outcome import ExitCode
 from mindie_agent.integrations.profiler_adapter import describe_hardware, resolve_hardware_sku
 from mindie_agent.profiler.abi import hardware_presets
-from mindie_agent.workflows.model_advisor import AdvisorUsageError, resolve_sku_profile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRESETS_JSON_PATH = (
@@ -70,51 +68,3 @@ def test_hardware_presets_module_has_only_profiler_and_shared_imports() -> None:
         assert parts[0] not in {"mindie_sim", "torch", "torch_npu"}, module
         if parts[0] == "mindie_agent":
             assert parts[1:2] in (["profiler"], ["contracts"], ["core"]), module
-
-
-@pytest.mark.tier0
-@pytest.mark.case_timeout(45)
-def test_resolve_sku_profile_documented_capacities_and_override_semantics() -> None:
-    b4_32 = resolve_sku_profile("Ascend910B4")
-    b4_64 = resolve_sku_profile("Ascend910B4-1")
-    assert b4_32.sku == "Ascend910B4"
-    assert b4_32.hbm_capacity_gib == pytest.approx(32.0)
-    assert b4_32.hbm_capacity_source == "sim.device.memory_bytes"
-    assert b4_64.sku == "Ascend910B4-1"
-    assert b4_64.hbm_capacity_gib == pytest.approx(64.0)
-    assert b4_64.hbm_capacity_source == "sim.device.memory_bytes"
-
-    for sku, expected_gib in (
-        ("Ascend910_9392", 64.0),
-        ("Ascend950DT_9582", 96.0),
-        ("Ascend950PR_958b", 112.0),
-    ):
-        prof = resolve_sku_profile(sku)
-        assert prof.hbm_capacity_gib == pytest.approx(expected_gib)
-        assert prof.hbm_capacity_source == "sim.device.memory_bytes"
-        assert prof.hbm_bytes_per_s is not None and prof.hbm_bytes_per_s > 0
-
-    # Explicit --sku-memory-gb override on a known SKU preserves calibrated peaks while honoring override
-    overridden = resolve_sku_profile("Ascend910B4", sku_memory_gb=48.0)
-    assert overridden.sku == "Ascend910B4"
-    assert overridden.hbm_capacity_gib == pytest.approx(48.0)
-    assert overridden.hbm_capacity_source == "user_override(--sku-memory-gb)"
-    assert overridden.hbm_bytes_per_s == pytest.approx(800e9)
-
-    # Unrecognized SKU without --sku-memory-gb fails closed with ExitCode.USAGE_ERROR (2)
-    with pytest.raises(AdvisorUsageError) as exc_info:
-        resolve_sku_profile("CustomFutureNPU_X1")
-    assert exc_info.value.exit_code is ExitCode.USAGE_ERROR
-
-    # Unrecognized SKU WITH explicit --sku-memory-gb honors memory without fabricating peaks
-    custom = resolve_sku_profile("CustomFutureNPU_X1", sku_memory_gb=80.0)
-    assert custom.sku == "CustomFutureNPU_X1"
-    assert custom.hbm_capacity_gib == pytest.approx(80.0)
-    assert custom.hbm_capacity_source == "user_override(--sku-memory-gb)"
-    assert custom.hbm_bytes_per_s is None
-    assert not custom.compute_peaks
-
-    # Invalid negative/NaN override rejected with ExitCode.USAGE_ERROR
-    with pytest.raises(AdvisorUsageError) as bad_mem:
-        resolve_sku_profile("Ascend910B4-1", sku_memory_gb=-1.0)
-    assert bad_mem.value.exit_code is ExitCode.USAGE_ERROR

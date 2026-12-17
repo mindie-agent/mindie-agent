@@ -19,16 +19,18 @@ import json
 import sys
 import tomllib
 from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from importlib.util import resolve_name
 from pathlib import Path
+from typing import TypeGuard
 
 PACKAGE = "mindie_agent"
 REPO = Path(__file__).resolve().parents[2]
 SHARED = {"contracts", "core"}
 SERVICES = {"remote", "coord", "offload", "knowledge", "diagnostics", "debugger", "check"}
 LOWER = SHARED | SERVICES
-ENGINES = {"sim", "profiler"}
+ENGINES = {"sim", "profiler", "feature_design", "kernel"}
 ALLOWED = {
     "contracts": set(),
     "core": {"contracts", "core"},
@@ -77,7 +79,9 @@ def production_paths(root: Path) -> list[Path]:
     return sorted((root / PACKAGE).rglob("*.py"))
 
 
-def import_targets(node: ast.Import | ast.ImportFrom, package: str, modules: set[str]):
+def import_targets(
+    node: ast.Import | ast.ImportFrom, package: str, modules: set[str]
+) -> Iterator[str]:
     if isinstance(node, ast.Import):
         yield from (alias.name for alias in node.names)
         return
@@ -111,7 +115,7 @@ def literal_string(node: ast.AST) -> str:
     return ""
 
 
-def is_timer_probe(node: ast.AST) -> bool:
+def is_timer_probe(node: ast.AST) -> TypeGuard[ast.Compare]:
     if not isinstance(node, ast.Compare):
         return False
     return any(
@@ -124,7 +128,7 @@ def is_timer_probe(node: ast.AST) -> bool:
     )
 
 
-def ancestors(node: ast.AST, parents: dict[ast.AST, ast.AST]):
+def ancestors(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> Iterator[ast.AST]:
     while node in parents:
         node = parents[node]
         yield node
@@ -246,13 +250,13 @@ def _module_str_constants(tree: ast.Module) -> dict[str, str]:
     return constants
 
 
-def references(tree: ast.Module, name: str, path: Path, modules: set[str]):
+def references(tree: ast.Module, name: str, path: Path, modules: set[str]) -> Iterator[Reference]:
     package = name if path.name == "__init__.py" else name.rpartition(".")[0]
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     loaders = loader_names(tree)
     str_consts = _module_str_constants(tree)
     for node in ast.walk(tree):
-        targets = ()
+        targets: Iterable[str]
         relative = False
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             targets = import_targets(node, package, modules)
@@ -263,6 +267,8 @@ def references(tree: ast.Module, name: str, path: Path, modules: set[str]):
         elif isinstance(node, ast.Constant):
             target = string_reference(node, parents[node], package, path, modules)
             targets = (target,) if target else ()
+        else:
+            continue
         for target in targets:
             yield Reference(
                 target,
@@ -285,6 +291,8 @@ def violation(source: str, reference: Reference, legacy: bool) -> str | None:
     if top != PACKAGE:
         if layer == "contracts" and top not in sys.stdlib_module_names:
             return f"contracts may only import stdlib, found {name}"
+        if layer == "kernel" and top not in sys.stdlib_module_names:
+            return f"kernel cannot import third-party dependencies, found {name}"
         if layer in LOWER | {"exp", "workflows", "integrations"} | OUTER and top in {
             "torch",
             "torch_npu",
@@ -341,7 +349,9 @@ def reachable(roots: set[str], edges: dict[str, set[str]]) -> set[str]:
     return seen
 
 
-def inspect(root: Path, *, allow_legacy_bridges: bool = False) -> tuple[dict, list[str]]:
+def inspect(
+    root: Path, *, allow_legacy_bridges: bool = False
+) -> tuple[dict[str, object], list[str]]:
     paths = {module_name(path, root): path for path in production_paths(root)}
     modules = set(paths)
     findings = [] if paths else [f"empty production scan under {PACKAGE}/"]

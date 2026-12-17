@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 import pytest
@@ -73,8 +74,14 @@ def test_live_unfused_moe_gelu_mul_runs_over_capacity_padded_rows(
     # Padded tail rows are actively processed by both GELU and Mul (not truncated to active rows).
     assert torch.any(out_exact[_ACTIVE_ROWS:].cpu() != 0)
     assert torch.any(out_tanh[_ACTIVE_ROWS:].cpu() != 0)
-    # Exact GELU and tanh-approx GELU remain numerically distinct on the same packed input.
-    assert float((out_exact.cpu().float() - out_tanh.cpu().float()).abs().max()) > 0.0
+    # Both flags can dispatch aclnnGelu on A3. Check that the stimulus
+    # distinguishes the two mathematical functions before device rounding.
+    gate = gate_npu.float()
+    exact = 0.5 * gate * (1.0 + torch.erf(gate / math.sqrt(2.0)))
+    approx = 0.5 * gate * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (gate + 0.044715 * gate**3)))
+    assert float((exact - approx).abs().max().item()) > 0.0
+    torch.testing.assert_close(out_exact.float(), exact * up_npu.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_tanh.float(), approx * up_npu.float(), atol=atol, rtol=rtol)
 
     # Cross-check physical lane bytes against clean-sheet SSA split gated activation contract.
     expected_lane_bytes = out_exact.numel() * out_exact.element_size()

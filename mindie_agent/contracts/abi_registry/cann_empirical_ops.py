@@ -17,7 +17,7 @@
   and ``vllm-ascend`` upstream headers/kernels.
 
 [Invariants]
-  * Pure stdlib + relative imports from ``..abi_signatures``.
+  * Pure stdlib + relative imports from ``..abi_signature_types``.
   * Every ``abi_id`` and alias is disjoint from ``SIG-01``..``SIG-10`` packs.
 
 [Timeouts & Locks]
@@ -29,7 +29,7 @@
 
 from __future__ import annotations
 
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiArityVariant,
     AbiAttrTemplate,
     AbiSignatureTemplate,
@@ -396,6 +396,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         abi_id="MoeGatingTopKHash",
         family="moe_routing",
         ecosystem="vllm_ascend_csrc",
+        aliases=("aclnnMoeGatingTopKHash",),
         inputs=(
             _in("x"),
             _in("bias", "bias", "weight", optional=True),

@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 from ..abi_invocation import AbiAttrKind, AbiScalarValue
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiArityVariant,
     AbiAttrTemplate,
     AbiSignatureTemplate,
@@ -375,10 +375,10 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         ),
     ),
     AbiSignatureTemplate(
-        abi_id="aclnnRecurrentGatedDeltaRuleV2",
+        abi_id="fla_npu_stable.npu_recurrent_gated_delta_rule",
         family="linear_attention",
         ecosystem="fla_npu",
-        aliases=("fla_npu_stable::npu_recurrent_gated_delta_rule",),
+        aliases=("fla_npu_stable::npu_recurrent_gated_delta_rule", "aclnnRecurrentGatedDeltaRuleV2"),
         inputs=(
             _in("query"), _in("key"), _in("value"), _in("beta"), _in("state", "kv_cache"),
             _in("actual_seq_lengths", "seq_lens"), _in("ssm_state_indices", "index"),

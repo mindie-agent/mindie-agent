@@ -25,6 +25,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import NamedTuple
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -409,7 +410,7 @@ def _overlap_canonical_intervals(
         return 0
     if len(left) > len(right):
         left, right = right, left
-    nl, nr = len(left), len(right)
+    nl = len(left)
     l_min, l_max = left[0][0], left[-1][1]
     j0 = bisect_left(right, (l_min, 0))
     if j0 > 0 and right[j0 - 1][1] > l_min:
@@ -1134,19 +1135,14 @@ def _measure_periodic_combo(
                 if l_cov or r_cov:
                     total += s_hi - s_lo
                 elif act := tuple(dict.fromkeys((*l_act, *r_act), True)):
-                    def union_bytes(w0: int, w1: int) -> int:
-                        return _stream_union_bytes(act, w0, w1)
-
-                    total += _periodic_seg(act, s_lo, s_hi, union_bytes)
+                    total += _periodic_seg(act, s_lo, s_hi, partial(_stream_union_bytes, act))
             elif (l_cov or l_act) and (r_cov or r_act):
                 if l_cov and r_cov:
                     total += s_hi - s_lo
                 else:
                     act = tuple(dict.fromkeys((*l_act, *r_act), True))
 
-                    def intersect_bytes(w0: int, w1: int) -> int:
-                        return _stream_intersect_bytes(l_cov, l_act, r_cov, r_act, w0, w1)
-
+                    intersect_bytes = partial(_stream_intersect_bytes, l_cov, l_act, r_cov, r_act)
                     total += _periodic_seg(act, s_lo, s_hi, intersect_bytes)
         while idx < n_ev and events[idx][0] == cur_x:
             edge = events[idx]

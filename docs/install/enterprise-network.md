@@ -144,7 +144,7 @@ python3 scripts/install.py \
 
 1. `install.py` — 零第三方依赖的单文件安装引导程序
 2. `SHA256SUMS` — 绑定文件名的全量产物 SHA-256 校验清单
-3. `release-channel.json` — 精简发布通道与 8 端宿主版本兼容元数据
+3. `release-channel.json` — 精简发布通道与 9 端宿主版本兼容元数据
 4. `mindie-agent-<version>-wheelhouse.tar.gz` — 内含 `mindie-agent`、`PyYAML`、`packaging` 及依赖锁定的离线 Wheelhouse
 5. `mindie-corpora-<version>.tar.gz` — 昇腾四级工程知识语料归档包（仅在显式传入 `--skip-corpora` 时可省略）
 

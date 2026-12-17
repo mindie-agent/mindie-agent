@@ -1,8 +1,12 @@
 name = "MindIESimSpec"
-defaultTargets = ["MindIESimSpec", "AxiomCheck"]
+defaultTargets = ["MindIESimSpec", "AxiomCheck", "FeatureDesign"]
 
 [[lean_lib]]
 name = "MindIESimSpec"
 
 [[lean_lib]]
 name = "AxiomCheck"
+
+[[lean_lib]]
+name = "FeatureDesign"
+roots = ["FeatureDesign.Checker", "FeatureDesign.Tails", "FeatureDesign.Interval", "FeatureDesign.Selection", "FeatureDesign.Routing", "FeatureDesign.Residual", "FeatureDesign.Calibration"]

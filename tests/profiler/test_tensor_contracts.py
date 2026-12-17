@@ -16,7 +16,6 @@ from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.contracts.signatures import observed_contract, observed_contract_diagnostic
 from mindie_agent.profiler.sources.events import Window
 from mindie_agent.profiler.sources.normalized import kernel_rows, row_from_event

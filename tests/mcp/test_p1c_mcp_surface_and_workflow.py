@@ -327,6 +327,7 @@ def test_p1c_workflow_strict_params_and_real_cli_dry_runs(tmp_path: Path) -> Non
     resps = _rpc_roundtrip(
         [
             # 1. Unknown key on start -> rejected with input_repair listing valid keys (NEVER silently dropped!).
+            # 1. Unknown key on calibrate-stack -> rejected cleanly with input_repair listing valid keys.
             {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -335,8 +336,8 @@ def test_p1c_workflow_strict_params_and_real_cli_dry_runs(tmp_path: Path) -> Non
                     "name": "mindie_workflow",
                     "arguments": {
                         "action": "start",
-                        "workflow": "model-ceiling",
-                        "params": {"model": "qwen3", "bogus_param": "ascend-a2", "dry_run": True},
+                        "workflow": "calibrate-stack",
+                        "params": {"profile": "quick", "bogus_param": "ascend-a2", "dry_run": True},
                     },
                 },
             },
@@ -406,26 +407,6 @@ def test_p1c_workflow_strict_params_and_real_cli_dry_runs(tmp_path: Path) -> Non
                     },
                 },
             },
-            # 6. Structured JSON array for `shapes` MUST be JSON-encoded (double quotes), NEVER Python repr!
-            {
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "mindie_workflow",
-                    "arguments": {
-                        "action": "start",
-                        "workflow": "profile-capture",
-                        "campaign_id": "camp-shapes-json",
-                        "params": {
-                            "mode": "msprof",
-                            "command": "python infer.py",
-                            "dry_run": True,
-                            "shapes": [{"batch": 1, "seq": 1024}, {"batch": 4, "seq": 2048}],
-                        },
-                    },
-                },
-            },
             # 7. Mirror ALL calibrate-stack CLI flags (s4_capture_cmd, s4_trace_dir, require_sim_alignment, target->--host).
             {
                 "jsonrpc": "2.0",
@@ -470,12 +451,12 @@ def test_p1c_workflow_strict_params_and_real_cli_dry_runs(tmp_path: Path) -> Non
     )
     by_id = {r["id"]: r["result"] for r in resps}
 
-    # 1. Unknown key `bogus_param` on model-ceiling rejected with input_repair listing valid keys.
+    # 1. Unknown key `bogus_param` on calibrate-stack rejected with input_repair listing valid keys.
     assert by_id[1]["isError"] is True
     b1 = json.loads(by_id[1]["content"][0]["text"])
     assert b1["error_code"] == "invalid_argument"
     assert b1["input_repair"]["field"] == "params.bogus_param"
-    assert "solve_mode" in b1["input_repair"]["suggestion"]
+    assert "profile" in b1["input_repair"]["suggestion"]
 
     # 2. Unknown key on list rejected with input_repair.
     assert by_id[2]["isError"] is True
@@ -509,9 +490,9 @@ def test_p1c_workflow_strict_params_and_real_cli_dry_runs(tmp_path: Path) -> Non
     assert "has no attribute" not in b50["message"]
     assert "reconcile" in b50["message"].lower() or "unknown_external" in b50["message"].lower()
 
-    assert {reply["id"] for reply in resps if reply["jsonrpc"] == "2.0"} == {1, 2, 3, 4, 5, 50, 6, 7, 8}
+    assert {reply["id"] for reply in resps if reply["jsonrpc"] == "2.0"} == {1, 2, 3, 4, 5, 50, 7, 8}
     for req_id, workflow, campaign in (
-        (6, "profile-capture", "camp-shapes-json"), (7, "calibrate-stack", "camp-cal-flags"),
+        (7, "calibrate-stack", "camp-cal-flags"),
     ):
         result = by_id[req_id]
         body = json.loads(result["content"][0]["text"])
@@ -520,7 +501,6 @@ def test_p1c_workflow_strict_params_and_real_cli_dry_runs(tmp_path: Path) -> Non
         assert body["payload"]["ephemeral_dry_run"] is True
         assert body["payload"]["counts"]["total"] == body["payload"]["counts"]["would_execute"]
         assert not (state_dir / campaign).exists()
-    assert json.loads(by_id[6]["content"][0]["text"])["payload"]["counts"]["total"] == 6
 
     # 8. Conflicting target + host rejected.
     assert by_id[8]["isError"] is True
@@ -608,7 +588,7 @@ def test_p1c_workflow_cooperative_abort_no_deadlock(
     # Case C: Live locked controller observes canonical cancel.request.json written via MCP abort and stops cleanly!
     live_cid = "camp-abort-live-ctrl"
     live_spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id=live_cid,
         env_fingerprint_id="env-live-abort",
         stages=(StageSpec(stage_id="S1", stage_order=0),),

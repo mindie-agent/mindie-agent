@@ -19,10 +19,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from math import ceil, isfinite, log2
 from typing import Literal
 
 from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
     FabricPortKey,
     HcclOpExpansionMode,
     ModelingError,
@@ -38,7 +41,14 @@ from mindie_agent.sim.ir.leaf_program import (
     StageRole,
     SyncEdge,
 )
-from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, MoeDispatchKernelSpec
+from mindie_agent.sim.ir.op_enums import (
+    BindingOrigin,
+    DeviceArch,
+    ExecutorMode,
+    FabricTransport,
+    LaunchInterface,
+)
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import dtype_bytes
@@ -220,7 +230,7 @@ def resolve_allgather_shard_bytes(op: PhysicalKernelOp, payload: int, count: int
         shard, gathered = op.inputs[0].payload_bytes, op.outputs[0].payload_bytes
         if gathered == shard * count and shard % block == 0 and payload in {shard, gathered, gathered - shard}:
             return shard
-    if not (op.inputs or op.outputs) and op.abi_binding.launch_path == "hccl" and op.abi_binding.binding_origin == "caller":
+    if not (op.inputs or op.outputs) and op.abi_binding.launch_path == LaunchInterface.HCCL.value and op.abi_binding.binding_origin == BindingOrigin.CALLER.value:
         shard, tail = divmod(payload, count * block)
         if tail:
             if strict:
@@ -341,7 +351,7 @@ def _estimate_aicpu_unfold_events(
 def resolve_aicpu_kernel_expansion(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> AicpuKernelExpansionPlan:
     """Resolve companion AICPU launch kernel and A5 primary kernel substitution for an HCCL collective."""
     spec, abi = op.spec, op.abi_binding
-    if op.family not in _COLLECTIVE_PHYSICAL_FAMILIES or not isinstance(spec, CollectiveKernelSpec) or abi.launch_path != "hccl" or not op.hccl_group.present or not hw.fabric.present:
+    if op.family not in _COLLECTIVE_PHYSICAL_FAMILIES or not isinstance(spec, CollectiveKernelSpec) or abi.launch_path != LaunchInterface.HCCL.value or not op.hccl_group.present or not hw.fabric.present:
         return AicpuKernelExpansionPlan("", "", "", "")
     collective, group, local_die = resolve_collective_kind(spec, abi.implementation_id), op.hccl_group.value, op.occurrence_key[2]
     if collective == "direct_peer" or len(group.ranks) <= 1 or local_die not in group.ranks:
@@ -387,7 +397,17 @@ def resolve_hccl_executor(
     if mode in ("CCU_MS", "CCU_SCHED") and hw.soc_arch != "A5":
         raise ModelingError(f"hccl_ccu_unsupported:{hw.soc_arch}:{mode}")
     if collective in ("mc2_dispatch", "mc2_combine"):
-        return "rdma_urma" if is_rdma else ("sdma" if mode == "SDMA" else (aicpu_exec if mode in ("AI_CPU", "HOST", "HOST_TS") else "aiv"))
+        if is_rdma:
+            return "rdma_urma"
+        if mode == ExecutorMode.SDMA.value:
+            return "sdma"
+        # A5 MoeDistribute V3 handles the dedicated MC2 group on device.
+        # Ordinary HCCL expansion is independent of this kernel. MegaMoE
+        # and generic AllToAll transports have their own launch contracts.
+        if (hw.soc_arch == DeviceArch.A5.value and op.abi_binding.launch_path == LaunchInterface.CANN.value
+                and isinstance(op.spec, MoeDispatchKernelSpec) and op.spec.variant == collective):
+            return "aiv"
+        return aicpu_exec if mode in (ExecutorMode.AI_CPU.value, ExecutorMode.HOST.value, ExecutorMode.HOST_TS.value) else "aiv"
     if collective == "state_transfer":
         return "rdma_urma" if is_rdma else ("aiv" if mode == "AIV" else "sdma")
 
@@ -564,31 +584,32 @@ def _slice_port_terms(
     return terms, total
 
 
-def emit_wire_exchange_stages(
-    route: FabricRouteBinding, executor: WireExecutor, rounds: Sequence[WireRoundTraffic], options: WireExchangeOptions,
-) -> WireExchangeEmission:
-    """Emit directional wire-exchange stages, CCU/AICPU control sync, and 3-pipe AIV masks."""
-    if not rounds:
-        return WireExchangeEmission((), (), 0.0, 0.0, 0, 0, 1)
-    is_ccu, is_aicpu, is_aiv = executor in ("ccu_ms", "ccu_sched"), executor in ("aicpu_sdma", "aicpu_rdma"), executor == "aiv"
-    aiv_placement: tuple[PipePlacement, ...] = ()
-    if is_aiv and options.active_aiv_units > 0:
-        active = min(options.active_aiv_units, route.total_aiv_units) if route.total_aiv_units > 0 else options.active_aiv_units
-        aiv_placement = tuple(PipePlacement(pipe, tuple(range(active))) for pipe in AIV_PLACEMENT_PIPES)
+class _WireEngine(StrEnum):
+    CCU_MS = "ccu_ms"
+    CCU_SCHED = "ccu_sched"
+    AICPU_SDMA = "aicpu_sdma"
+    AICPU_RDMA = "aicpu_rdma"
+    AIV = "aiv"
+    SDMA = "sdma"
+    RDMA_URMA = "rdma_urma"
 
+
+@dataclass(frozen=True, slots=True)
+class _RoundDemand:
+    rounds: tuple[tuple[int, WireRoundTraffic, int, int, int], ...]
+    max_pair: int
+    total_tx: int
+    total_rx: int
+    links: int
+    any_status: bool
+    link_floor_us: float
+
+
+def _round_demand(route: FabricRouteBinding, rounds: Sequence[WireRoundTraffic]) -> _RoundDemand:
+    """Compute endpoint, pair and wire cuts before partitioning into slices."""
     active_rounds: list[tuple[int, WireRoundTraffic, int, int, int]] = []
     max_pair = total_tx = total_rx = total_links = 0
     any_status, link_floor_us = False, 0.0
-    reduce_placement = aiv_placement
-    if is_aiv and options.reduce_aiv_units:
-        active = min(options.reduce_aiv_units, route.total_aiv_units or options.reduce_aiv_units)
-        first = min(options.active_aiv_units, max(0, route.total_aiv_units - active)) if options.staged_reduction else 0
-        reduce_placement = tuple(PipePlacement(pipe, tuple(range(first, first + active))) for pipe in AIV_PLACEMENT_PIPES)
-    sdma = executor in {"sdma", "aicpu_sdma"}
-    atomic = (options.atomic_reduction and (is_aiv or (sdma and route.transport in {"SIO", "HCCS"}))
-              and options.reduce_precision in {"fp32", "fp16", "bf16", "int8", "int32"}
-              and route.atomic_bytes_per_ms > 0.0)
-
     for idx, rd in enumerate(rounds):
         rd_tx, rd_rx = sum(f.byte_count for f in rd.outgoing), sum(f.byte_count for f in rd.incoming)
         rd_pair = rd.busiest_pair_bytes or max((f.byte_count for f in (*rd.outgoing, *rd.incoming)), default=0)
@@ -604,17 +625,21 @@ def emit_wire_exchange_stages(
         total_links += rd.active_fanout or sum(1 for f in rd.outgoing if f.byte_count > 0)
         any_status = any_status or rd.status_bytes_per_peer > 0
         active_rounds.append((idx, rd, rd_pair, rd_end, rd_wire))
-    if not active_rounds:
-        return WireExchangeEmission((), (), 0.0, 0.0, 0, 0, 1)
+    return _RoundDemand(tuple(active_rounds), max_pair, total_tx, total_rx, total_links, any_status, link_floor_us)
 
+
+def _wire_window(
+    route: FabricRouteBinding, executor: WireExecutor, options: WireExchangeOptions, demand: _RoundDemand, *, is_ccu: bool,
+) -> tuple[bool, int, bool, float]:
+    """Validate CCU peer shards and derive the shared slice and startup policy."""
     m2m = options.ccu_m2m_shard_bytes.present
-    if m2m and (executor != "ccu_sched" or
-                sum(r.reduced_bytes for _, r, _, _, _ in active_rounds) != options.ccu_m2m_shard_bytes.value * (len(route.ranks) - 1)):
+    if m2m and (executor != _WireEngine.CCU_SCHED.value or
+                sum(r.reduced_bytes for _, r, _, _, _ in demand.rounds) != options.ccu_m2m_shard_bytes.value * (len(route.ranks) - 1)):
         raise ModelingError("ccu_m2m_shard_work_mismatch")
     eff_win = min(UB_MAX_DATA_SIZE_BYTES, options.slice_window_bytes) if is_ccu else options.slice_window_bytes
     # For AllReduce the scratch contract is expressed in bytes of the
     # whole input, not a single peer's P-way shard.
-    window_demand = options.payload_bytes or max_pair
+    window_demand = options.payload_bytes or demand.max_pair
     outer_slices = max(1, ceil(window_demand / eff_win)) if eff_win else 1
     fast_single = is_ccu and options.ccu_single_loop and options.captured and outer_slices == 1
     mc2_peer_sync_us = max(
@@ -623,10 +648,48 @@ def emit_wire_exchange_stages(
     )
     startup_us = (
         0.0 if not options.charge_startup else route.physical_hop_us if is_ccu
-        else (route.status_sync_us if any_status else route.physical_hop_us) if executor in ("sdma", "rdma_urma")
+        else (route.status_sync_us if demand.any_status else route.physical_hop_us) if executor in (_WireEngine.SDMA.value, _WireEngine.RDMA_URMA.value)
         else mc2_peer_sync_us if options.collective in _MC2_COLLECTIVES
         else (route.startup_blocked_us if options.captured else route.startup_eager_us)
     )
+    return m2m, outer_slices, fast_single, startup_us
+
+
+def _aiv_masks(
+    route: FabricRouteBinding, options: WireExchangeOptions, *, is_aiv: bool,
+) -> tuple[tuple[PipePlacement, ...], tuple[PipePlacement, ...]]:
+    aiv_placement: tuple[PipePlacement, ...] = ()
+    if is_aiv and options.active_aiv_units > 0:
+        active = min(options.active_aiv_units, route.total_aiv_units) if route.total_aiv_units > 0 else options.active_aiv_units
+        aiv_placement = tuple(PipePlacement(pipe, tuple(range(active))) for pipe in AIV_PLACEMENT_PIPES)
+    reduce_placement = aiv_placement
+    if is_aiv and options.reduce_aiv_units:
+        active = min(options.reduce_aiv_units, route.total_aiv_units or options.reduce_aiv_units)
+        first = min(options.active_aiv_units, max(0, route.total_aiv_units - active)) if options.staged_reduction else 0
+        reduce_placement = tuple(PipePlacement(pipe, tuple(range(first, first + active))) for pipe in AIV_PLACEMENT_PIPES)
+    return aiv_placement, reduce_placement
+
+
+def emit_wire_exchange_stages(
+    route: FabricRouteBinding, executor: WireExecutor, rounds: Sequence[WireRoundTraffic], options: WireExchangeOptions,
+) -> WireExchangeEmission:
+    """Emit directional wire-exchange stages, CCU/AICPU control sync, and 3-pipe AIV masks."""
+    if not rounds:
+        return WireExchangeEmission((), (), 0.0, 0.0, 0, 0, 1)
+    demand = _round_demand(route, rounds)
+    active_rounds = demand.rounds
+    if not active_rounds:
+        return WireExchangeEmission((), (), 0.0, 0.0, 0, 0, 1)
+    is_ccu = executor in (_WireEngine.CCU_MS.value, _WireEngine.CCU_SCHED.value)
+    is_aicpu = executor in (_WireEngine.AICPU_SDMA.value, _WireEngine.AICPU_RDMA.value)
+    is_aiv = executor == _WireEngine.AIV.value
+    aiv_placement, reduce_placement = _aiv_masks(route, options, is_aiv=is_aiv)
+    sdma = executor in {_WireEngine.SDMA.value, _WireEngine.AICPU_SDMA.value}
+    atomic = (options.atomic_reduction and (is_aiv or (sdma and route.transport in {FabricTransport.SIO.value, FabricTransport.HCCS.value}))
+              and options.reduce_precision in {DTypeCode.FP32, DTypeCode.FP16, DTypeCode.BF16, DTypeCode.INT8, DTypeCode.INT32}
+              and route.atomic_bytes_per_ms > 0.0)
+
+    m2m, outer_slices, fast_single, startup_us = _wire_window(route, executor, options, demand, is_ccu=is_ccu)
     stages: list[LeafStageSpec] = []
     edges: list[SyncEdge] = []
     previous: str | None = None
@@ -638,7 +701,7 @@ def emit_wire_exchange_stages(
             edges.append(SyncEdge(previous, stage.stage_id, kind))
         previous = stage.stage_id
 
-    grid_msg_bytes = resolve_aiv_grid_msg_bytes(route, options, total_tx) if is_aiv else 0
+    grid_msg_bytes = resolve_aiv_grid_msg_bytes(route, options, demand.total_tx) if is_aiv else 0
     aiv_budget: CollectiveThreeStageBudget | None = None
     if is_aiv and route.aiv_grid_curve.present and grid_msg_bytes > 0:
         total_phys_us = sum(
@@ -652,7 +715,7 @@ def emit_wire_exchange_stages(
         startup_us = aiv_budget.prepare_us
     if is_aicpu and options.charge_aicpu_launch:
         base_ms = options.aicpu_launch_floor_ms if options.aicpu_launch_floor_ms > 0.0 else route.aicpu_launch_floor_ms
-        launch_ms = compute_aicpu_launch_ms(base_ms, options.captured, len(route.ranks), total_links, outer_slices, route.event_us)
+        launch_ms = compute_aicpu_launch_ms(base_ms, options.captured, len(route.ranks), demand.links, outer_slices, route.event_us)
         _emit(LeafStageSpec("aicpu_p2p_launch" if options.collective in _P2P_COLLECTIVES else "aicpu_launch", ResourceWorkTerms(aicpu_ms=launch_ms), keep_empty=True, stage_role=StageRole.WIRE_LAUNCH))
     if not is_ccu and options.charge_startup:
         aiv_pre_us = aiv_budget.prepare_us if aiv_budget is not None else (startup_us + route.aiv_barrier_us)
@@ -673,10 +736,10 @@ def emit_wire_exchange_stages(
     for s_idx in range(outer_slices):
         s_tag = f".s{s_idx}" if outer_slices > 1 else ""
         ccu_red_us = ccu_post_us = 0.0
-        ccu_shard = _partition_int(options.ccu_m2m_shard_bytes.value_or(max_pair), outer_slices, s_idx)
+        ccu_shard = _partition_int(options.ccu_m2m_shard_bytes.value_or(demand.max_pair), outer_slices, s_idx)
         sync = is_ccu and (options.charge_startup or outer_slices > 1)
         if is_ccu:
-            ccu_exec: Literal["ccu_ms", "ccu_sched"] = "ccu_ms" if executor == "ccu_ms" else "ccu_sched"
+            ccu_exec: Literal["ccu_ms", "ccu_sched"] = "ccu_ms" if executor == _WireEngine.CCU_MS.value else "ccu_sched"
             pre_us, ccu_red_us, ccu_post_us = _ccu_slice_sync_us(route, ccu_exec, options, slice_shard_bytes=ccu_shard, fast_single_loop=fast_single)
             if s_idx == 0 and options.captured and route.npugraph_startup_us > pre_us + ccu_post_us:
                 pre_us += route.npugraph_startup_us - (pre_us + ccu_post_us)
@@ -752,7 +815,7 @@ def emit_wire_exchange_stages(
             _emit(LeafStageSpec(f"ccu_postsync{s_tag}", latency_ms=ccu_post_us / 1_000.0, keep_empty=True, stage_role=StageRole.CCU_POSTSYNC))
     if aiv_budget is not None and last_red_r < 0 and aiv_budget.publish_confirm_us > 0.0:
         _emit(LeafStageSpec("aiv_publish_confirm", latency_ms=aiv_budget.publish_confirm_us / 1_000.0, keep_empty=True, stage_role=StageRole.RANK_BARRIER))
-    return WireExchangeEmission(tuple(stages), tuple(edges), link_floor_us, startup_us, total_tx, total_rx, outer_slices)
+    return WireExchangeEmission(tuple(stages), tuple(edges), demand.link_floor_us, startup_us, demand.total_tx, demand.total_rx, outer_slices)
 
 
 def build_pipelined_mc2_dag(

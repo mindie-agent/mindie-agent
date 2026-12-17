@@ -15,8 +15,8 @@ MindIE-Agent 是面向 **华为昇腾（Ascend）NPU** 研发、性能调优与�
 
 ### 1. 轻量单包架构与多宿主原生集成
 
-- **零本地守护进程、零控制面 `torch` 依赖**：纯 Python 单包分发（压缩态 `<= 12 MiB`），核心运行时仅依赖 `PyYAML` 与 `packaging`，无需后台常驻服务或系统级定时任务，不污染用户业务环境。
-- **8 大 AI 编程宿主原生接入**：通过单一 `stdio` MCP 服务（`mindie-agent mcp serve`）对外提供 11 个常驻零前置绑定 MCP 工具与可选工作流入口（`--surface workflow`，含 `mindie_workflow` 有界仿真与 SHA-256 校验 `read_artifact`），自动适配 Codex CLI、Claude Code、Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy 与 OMP 宿主协议。
+- **零本地守护进程、零控制面 `torch` 依赖**：纯 Python 单包分发（压缩态 `<= 50 MiB`），核心运行时仅依赖 `PyYAML` 与 `packaging`，无需后台常驻服务或系统级定时任务，不污染用户业务环境。
+- **9 大 AI 编程宿主原生接入**：通过单一 `stdio` MCP 服务（`mindie-agent mcp serve`）对外提供 11 个常驻零前置绑定 MCP 工具与可选工作流入口（`--surface workflow`，含 `mindie_workflow` 有界仿真与 SHA-256 校验 `read_artifact`），自动适配 Codex CLI、Claude Code、Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy、OMP 与 ZCode 宿主协议。
 - **隔离安装与原子升级**：通过隔离虚拟环境槽位、`.inuse` 代际锁与稳定入口垫片支持在线安装、离线/内网（Air-Gap）部署、双槽位原子升级、一键回滚与干净卸载。
 
 ### 2. 昇腾全链路工程工具集
@@ -49,7 +49,7 @@ MindIE-Agent 是面向 **华为昇腾（Ascend）NPU** 研发、性能调优与�
 
 ### 已支持 AI 编程宿主
 
-Codex CLI、Claude Code、Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy、OMP。
+Codex CLI、Claude Code、Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy、OMP、ZCode。
 
 ---
 
@@ -70,7 +70,7 @@ Codex CLI、Claude Code、Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy、
 ### 当前版本（`v0.2.0`）
 
 - 整合单包无环分层架构、22 个懒加载 CLI 子命令与 11 个常驻零前置绑定 MCP 工具。
-- 完成 8 大 AI 编程宿主统一接入、隔离安装与原子槽位升级回滚体系，以及 Pre-Flight ETA 与 `BoundedMapPool` v2 主机算力安全防护。
+- 完成 9 大 AI 编程宿主统一接入、隔离安装与原子槽位升级回滚体系，以及 Pre-Flight ETA 与 `BoundedMapPool` v2 主机算力安全防护。
 - 提供 56 模型纯 CPU 因果性能仿真、双语原子导出、远端原地只读剖析、无守护 `HostQueue` 租约、零上下文故障分诊与 535 单元四级知识语料。
 - 完整双语技术发布说明请参阅 **[`v0.2.0` 正式发布说明](../releases/v0.2.0.md)**（[English](../releases/v0.2.0.en.md)）。
 

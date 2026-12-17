@@ -27,8 +27,8 @@ from mindie_agent.sim.hub.abi_resolver import (
     load_cann_abi_snapshot,
     resolve_abi_registry,
 )
-from mindie_agent.sim.hub.lowering import _bind_vector_native_abi
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
+from mindie_agent.sim.hub.lowering.abi_query import bind_vector_native_abi
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName, RuntimeEnvSemantics
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.hub_contracts import (
@@ -41,15 +41,17 @@ from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.resolve.stack_rules import TRAIT_IMPLEMENTATION_RULES, resolve_stack_profile
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
 from tests.sim.hub._fixtures import (
     KV_QUANT_FP8,
     compile_hub_step,
     compose_hub_case,
+    resolve_hub_environment,
 )
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -164,13 +166,12 @@ def _compile_kernels(
         "layers": layers, "tp": _SINGLE_RANK, "dp": _SINGLE_RANK, "ep": _SINGLE_RANK,
         "quant": quant, "kv_cache_dtype": kv_cache_dtype, "admission_mode": _PROBE,
     }
-    if enable_mlapo is not None:
-        opts["enable_mlapo"] = enable_mlapo
     case = compose_hub_case(model, sku, options=opts)
     tokens = _PREFILL_TOKENS if phase == "prefill" else _DECODE_TOKENS
     context = 0 if phase == "prefill" else _CONTEXT_512
     step = StepRequest(phase, tokens=tokens, context=context, scope="model", admission_mode=_PROBE)
-    _, env, _, plan = compile_hub_step(case, step)
+    features = EMPTY_SLOT if enable_mlapo is None else Slot.of(FeatureRequestOptions(enable_mlapo=Override.of(enable_mlapo)))
+    _, env, _, plan = compile_hub_step(case, step, feature_options=features)
     return {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}, env
 
 
@@ -345,7 +346,7 @@ def test_d5_d7_and_d1c_dynamic_quant_grouped_swiglu_and_aclnn_neg() -> None:
         neg_in = OperandPortSig.create("self", "fp32", "ND", False, neg_shape, "dense", (), "none", ())
         neg_out = OperandPortSig.create("out", "fp32", "ND", False, neg_shape, "dense", (), "none", ())
         neg_q = _query(arch, NEG_ABI_ID, "neg", (neg_in,), (neg_out,))
-        bound = _bind_vector_native_abi(neg_q, snap, _hw(arch))
+        bound = bind_vector_native_abi(neg_q, snap, _hw(arch))
         assert (bound.abi_id, bound.device_kernel_expansion) == (NEG_ABI_ID, ("Neg",))
 
         in_p = TensorPortContract("self", "ND", DTypeCode.FP32, neg_shape, neg_shape, neg_bytes, neg_bytes)
@@ -392,14 +393,16 @@ def test_gate_a_checkpoint_kv_a5_auto_kv_and_mlapo_eligibility() -> None:
     assert compose_hub_case("deepseek-v4-flash-0731", _A5_SKU, options={**base_opts, "quant": "fp8"}).model.quant.value.kv_dtype == "bf16"
     assert compose_hub_case("kimi-k3.1", _A5_SKU, options={**base_opts, "quant": "w8a8_dynamic"}).model.quant.value.kv_dtype == "bf16"
 
-    _, inv = _compile_kernels(_DSV41, _A3_SKU, quant="w4a8_dynamic", kv_cache_dtype="bf16", phase="decode", enable_mlapo=True)
-    assert inv.environment.feature_plan.fusions.mla_prolog_enabled is False
-    assert any(d.rule == "MX-06" for d in inv.environment.feature_plan.diagnostics)
+    _, env = _compile_kernels(_DSV41, _A3_SKU, quant="w4a8_dynamic", kv_cache_dtype="bf16", phase="decode", enable_mlapo=True)
+    assert env.feature_plan.fusions.mla_prolog_enabled is False
+    assert any(d.rule == "MX-06" for d in env.feature_plan.diagnostics)
 
+    qwen_case = compose_hub_case("qwen3-8b", _A3_SKU, options={
+        "layers": _SINGLE_RANK, "tp": _SINGLE_RANK, "admission_mode": _PROBE,
+    })
     with pytest.raises(ModelingError, match="MX-06"):
-        qwen_case = compose_hub_case("qwen3-8b", _A3_SKU, options={
-            "layers": _SINGLE_RANK, "tp": _SINGLE_RANK, "enable_mlapo": True, "admission_mode": _PROBE,
-        })
-        CanonicalOriginSpine(qwen_case).resolve_environment(
+        resolve_hub_environment(
+            qwen_case,
             StepRequest("decode", tokens=_DECODE_TOKENS, context=_CONTEXT_512, scope="model", admission_mode=_PROBE),
+            feature_options=Slot.of(FeatureRequestOptions(enable_mlapo=Override.of(True))),
         )

@@ -10,7 +10,7 @@
 
 """Ultra-thin fully lazy top-level CLI router for `mindie-agent` (`mindie`).
 
-[Role] Route all 20 canonical subcommands (+ `debug` alias and `help`) via static string specs
+[Role] Route canonical subcommands and aliases via static string specs
 with zero heavy top-level imports so `--version`/`--help` cold start stays <25ms and <18 MiB.
 [Invariants]
 - Top-level imports strictly limited to `importlib`, `os`, `sys` (never `json`/`argparse`/`pathlib`).
@@ -67,6 +67,7 @@ SUBCOMMAND_ROUTES: dict[str, str] = {
     "debugger": "mindie_agent.cli.workflows:run_dbg_cli",
     # Subsystem 7: Simulation / profiling bridges, scientific ledger & resumable workflows
     "sim": "mindie_agent.integrations.sim_adapter:run_cli",
+    "kernel": "mindie_agent.cli.kernel:run",
     "profiler": "mindie_agent.integrations.profiler_adapter:run_cli",
     "prof": "mindie_agent.integrations.profiler_adapter:run_cli",
     "exp": "mindie_agent.cli.workflows:run_exp_cli",
@@ -88,7 +89,7 @@ _PREFIX_PASSTHROUGH_SUBCOMMANDS: frozenset[str] = frozenset(
 )
 _RAW_STDIO_SUBCOMMANDS: frozenset[str] = frozenset({"mcp"})
 _ROUTED_SCHEMA_SUBCOMMANDS = frozenset(
-    {"install", "uninstall", "update", "sharing", "doctor", "remote", "guide"}
+    {"install", "uninstall", "update", "sharing", "doctor", "remote", "guide", "kernel"}
 )
 _PARSER_ROUTES = {
     "install": "mindie_agent.install.cli:_build_install_parser",
@@ -98,6 +99,7 @@ _PARSER_ROUTES = {
     "doctor": "mindie_agent.install.doctor:build_doctor_parser",
     "remote": "mindie_agent.remote.cli:_build_parser",
     "guide": "mindie_agent.cli.guide:_build_guide_parser",
+    "kernel": "mindie_agent.cli.kernel:parser",
     "sim": "mindie_agent.sim.cli:parser",
     "profiler": "mindie_agent.profiler.cli.main:_root_parser",
     **dict.fromkeys(_PREFIX_PASSTHROUGH_SUBCOMMANDS, "mindie_agent.coord.cli:build_coord_parser"),
@@ -111,6 +113,7 @@ _JSON_GUARD_SUBCOMMANDS: frozenset[str] = frozenset(
         "doctor",
         "remote",
         "guide",
+        "kernel",
         "sim",
         "profiler",
         "prof",
@@ -135,11 +138,12 @@ commands:
   sharing     Manage outbound diagnostics/knowledge sharing consent
   mcp         Run aggregated MCP gateway (`mcp serve`)
   remote      Remote SSH auth, probe, artifacts, and validation
-  host        Manage Ascend hosts (`add|list|remove|mesh`)
+  host        Manage Ascend hosts (`add|list|show|remove|mesh`)
   probe       Probe cluster NPU/HBM capacity
-  container   Manage Ascend containers (`create|bind|remove`)
+  container   Manage Ascend containers (`create|bind|unbind|list|inspect|remove`)
   lease       Acquire and manage NPU/compile/gang leases
   kb          Ascend engineering knowledge corpus search, distillation, sync, and lint (alias: knowledge)
+  kernel      Scaffold, check, build and verify Direct-ELF kernels
   dfx         Inspect live progress artifacts for long-running simulation and profiling jobs
   diag        Zero-daemon diagnostics, health bundles, and trace inspection (alias: diagnostics)
   check       Preflight checkpoint and environment checks
@@ -147,7 +151,7 @@ commands:
   sim         Causal Ascend NPU performance simulator, counterfactual comparator, and trace reconciler
   profiler    Remote Ascend NPU profiler, operator benchmarker, and trace analyzer (alias: prof)
   exp         Scientific experiment ledger with paired A/B evaluation gates
-  workflow    Resumable Ascend NPU engineering workflows (profile-capture, calibrate-stack, model-advisor, model-ceiling) (alias: wf)
+  workflow    Resumable hardware stack calibration workflow (calibrate-stack) (alias: wf)
   guide       Progressive on-demand tool guides for optimization workers (`list|show <topic>`)
   version     Print mindie-agent version (--version, -V)
   help        Show this help message (--help, -h)
@@ -183,7 +187,7 @@ _ROOT_SCHEMA_JSON = (
     '"positionals":[{"dest":"command","type":"string","required":false,'
     '"help":"Canonical subcommand name.","name":"command"}],'
     '"subcommands":["check","container","dbg","dfx","diag","doctor","exp","guide","help","host","install",'
-    '"kb","lease","mcp","probe","profiler","remote","sharing","sim","uninstall",'
+    '"kb","kernel","lease","mcp","probe","profiler","remote","sharing","sim","uninstall",'
     '"update","version","workflow"],'
     '"exit_codes":[0,1,2,3,4,10,11,130]}\n'
 )
@@ -386,7 +390,14 @@ def _validate_handler_result(subcmd: str, result: object) -> int:
 
 def _invoke_handler(subcmd: str, handler, argv: list[str]) -> int:
     try:
-        result = handler(argv)
+        if subcmd == "exp" and _is_operational(subcmd, _cold_args_before_separator(argv)):
+            from mindie_agent.exp.ledger import bind_device_verifier
+            from mindie_agent.integrations.kernel_bridge import verify_device_runs
+
+            with bind_device_verifier(verify_device_runs):
+                result = handler(argv)
+        else:
+            result = handler(argv)
     except SystemExit as exc:
         if isinstance(exc.code, str):
             sys.stderr.write(f"{exc.code}\n")
@@ -475,6 +486,9 @@ def _persist_dispatch_trace(snapshot) -> None:
 
 
 def _invoke_with_trace(subcmd: str, invoke, handler, argv: list[str]) -> int:
+    from enum import StrEnum
+    from functools import partial
+
     from mindie_agent.core.observability import (
         phase_timer,
         register_trace_sink,
@@ -482,11 +496,23 @@ def _invoke_with_trace(subcmd: str, invoke, handler, argv: list[str]) -> int:
         trace_operation,
     )
     from mindie_agent.core.outcome import ExitCode, MindieCoreError, OutcomeState
-    from mindie_agent.diagnostics.ring import configure
 
-    configure()
-    register_trace_sink(_persist_dispatch_trace)
+    class ParsedDispatch(StrEnum):
+        SIM = "sim"
+
+    def configure_dispatch() -> None:
+        from mindie_agent.diagnostics.ring import configure
+
+        configure()
+        register_trace_sink(_persist_dispatch_trace)
+
     command = _CANONICAL_ALIAS_MAP.get(subcmd, subcmd)
+    if command == ParsedDispatch.SIM:
+        # Sim validates argv before preflight. Skip all ring setup on
+        # usage errors while tracing the entire operational dispatch.
+        handler = partial(handler, on_dispatch=configure_dispatch)
+    else:
+        configure_dispatch()
     with trace_operation(command, surface="cli"), phase_timer("dispatch_ms"):
         try:
             rc = invoke(subcmd, handler, argv)

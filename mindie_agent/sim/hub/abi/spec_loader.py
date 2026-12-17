@@ -340,6 +340,9 @@ def _parse_kernel_expansions(raw: JsonValue) -> tuple[KernelExpansionRule, ...]:
 
 
 def _load_port_roles(raw_rows: Sequence[JsonObject]) -> Mapping[str, PortRoleSpec]:
+    symbols = {_req_str(row, "symbol") for row in raw_rows}
+    if len(symbols) != len(raw_rows):
+        raise ModelingError("abi_spec_duplicate_caller_symbol:use_arity_in_or_arity_out")
     return MappingProxyType({
         _req_str(row, "symbol"): PortRoleSpec(
             _req_str(row, "symbol"), _opt_str_tuple(row, "in"), _opt_str_tuple(row, "out"),

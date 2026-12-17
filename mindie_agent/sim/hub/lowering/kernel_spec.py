@@ -8,13 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""O(1) LeafKernelSpec projection and Triton profile binding.
-
-[Role] Project LogicalOpNode + ABI onto LeafKernelSpec and bind Triton profiles.
-[Invariants] Pure SSA IR, zero sibling private imports, zero lambdas.
-[Timeouts & Locks] Synchronous in-memory, lock-free.
-[Side-Effect Policy] Pure; returns immutable LeafKernelSpec / PhysicalKernelOp.
-"""
+"""O(1) LeafKernelSpec projection and Triton profile binding."""
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -32,17 +26,18 @@ from mindie_agent.sim.ir import op_extended_contracts as _oe
 from mindie_agent.sim.ir import op_semantics as _os
 from mindie_agent.sim.ir import physical_plan as _pp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT as _ES
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import LookupResult, Slot
 from mindie_agent.sim.prediction.operators.grouped_moe import leaf as _gm
 from mindie_agent.sim.prediction.operators.mla.leaf import PCP_SPARSE_PREFILL as _PCP_SP
 from mindie_agent.sim.prediction.operators.paged_mla import paged_mla_dispatch as _pmd
 from mindie_agent.sim.prediction.operators.rotary.common import ROTARY_MUL_ABI as _ROT_ABI
 from mindie_agent.sim.prediction.operators.triton import ALL_TRITON_IMPLEMENTATION_IDS as _TRI_IDS
 from mindie_agent.sim.prediction.operators.triton import profiles as _tp
+from mindie_agent.sim.prediction.operators.vector.leaf import engram_lookup_program
 from mindie_agent.sim.schema.common import ModelingError as _ME
 from mindie_agent.sim.schema.common import dtype_bytes as _db
 from mindie_agent.sim.schema.operators import operator_choice as _oc
-from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.schema.runtime_contracts import Software
 
 from . import specs_domain as _sd
 from . import specs_matrix_attn as _sm
@@ -53,9 +48,9 @@ from .types import RANK_2 as _R2
 from .types import RANK_3 as _R3
 from .types import Graph, Node, Values
 from .types import dt_code as _dc
-from .types import lookup_or as _lor
 from .types import node_shape as _ns
 from .types import slot_text as _st
+from .values import tensor_ports
 
 _OF = Slot.of
 _GDN_NKS = frozenset({"fused_qkvzba_split_reshape_cat", "fused_gdn_prepare_kernel"})
@@ -75,9 +70,7 @@ _NAT_VEC: Final[Mapping[str, _ls.VectorNormVariant]] = MappingProxyType({
     "_apply_global_rmsnorm_kernel": "qk_rmsnorm_rotary", _t.QSA_MASK_PREP_NATIVE_KIND: "qsa_mask_prep",
     _t.QSA_MASK_SCATTER_NATIVE_KIND: "qsa_mask_scatter", "_engram_req_index_kernel": "engram_request_index",
 })
-_NORM_RED = frozenset({
-    "rmsnorm", "layernorm", "add_rmsnorm", "add_rmsnorm_quant", _ls.SpecializedVectorAbi.UNIT_OFFSET_RMS,
-})
+_NORM_RED = frozenset({"rmsnorm", "layernorm", "add_rmsnorm", "add_rmsnorm_quant", _ls.SpecializedVectorAbi.UNIT_OFFSET_RMS,})
 _NRC_SYMS = frozenset({"RmsNormRopeConcatFused", _cs.NormRopeConcat})
 _EV: Final[_t.ValuesById] = MappingProxyType({})
 _EN: Final[_t.NodesById] = MappingProxyType({})
@@ -102,7 +95,7 @@ class _Ctx:
     w: int
     d: _oe.KernelExecutionDeclarations
     df: Slot[_fp.DiffusionFeatureConfig]
-    cs: Slot[Case]
+    runtime: Slot[Software]
     req: _t.Requests
     cg: _t.CommSlot
     re: _t.RuntimeSlot
@@ -133,25 +126,19 @@ def _vn(
 
 def _meta_red(c: _Ctx) -> _ls.VectorNormKernelSpec:
     n, b, ins, outs = c.n, c.b, c.ins, c.outs
-    sh, dt = (tuple(outs[0]["logical_shape"]) if outs else _ns(n)), _t.node_dtype(n)
-    odt = outs[0]["dtype"] if outs else n.quant.output_format.text_or(dt)
-    idt = ins[0]["dtype"] if ins else n.quant.input_format.text_or(dt)
-    if c.f == "attention_metadata" and (
-        b.implementation_id == "gbsa_metadata"
-        or b.aclnn_symbol in {_cs.SparseFlashMlaMetadata, _cs.SparseAttnSharedkvMetadata}
-    ):
+    sh, dt = (outs[0].logical_shape if outs else _ns(n)), _t.node_dtype(n)
+    odt = outs[0].dtype if outs else n.quant.output_format.text_or(dt)
+    idt = ins[0].dtype if ins else n.quant.input_format.text_or(dt)
+    if c.f == "attention_metadata" and (b.implementation_id == "gbsa_metadata" or b.aclnn_symbol in {_cs.SparseFlashMlaMetadata, _cs.SparseAttnSharedkvMetadata}):
         return _ls.VectorNormKernelSpec(variant="attention_metadata", input_dtype=_dc(idt), output_dtype=_dc(odt))
     if c.f == "reduce" and b.aclnn_symbol in {"ReduceSum", _cs.ReduceSum}:
         el, ext = prod(sh), n.execution.pointwise.reduction_width.value_or(0)
         if ins and el:
-            ext, rem = divmod(prod(ins[0]["logical_shape"]), el)
+            ext, rem = divmod(prod(ins[0].logical_shape), el)
             if rem:
                 raise _ME(f"reduce_sum_input_shape_mismatch:{n.op_id}")
         if ext > 0:
-            return _ls.VectorNormKernelSpec(
-                variant="reduce_sum", rows=el, width=1, reduction_extent=ext,
-                input_dtype=_dc(idt), output_dtype=_dc(odt),
-            )
+            return _ls.VectorNormKernelSpec(variant="reduce_sum", rows=el, width=1, reduction_extent=ext, input_dtype=_dc(idt), output_dtype=_dc(odt),)
     raise _ME(f"unmatched_lowering_op_family:{n.op_id}:{c.f}")
 
 
@@ -159,13 +146,25 @@ def _cache_sp(c: _Ctx) -> _ls.CacheCommitKernelSpec:
     n, f, ins, outs = c.n, c.f, c.ins, c.outs
     dt, odt, r, w, ca = c.dt, c.odt, c.r, c.w, c.ca
     var, pln = _t.CACHE_VARIANTS[f]
+    if f == "cache_transfer" and len(n.logical_outputs) == 1 and n.logical_outputs[0].name == "sparse_indices":
+        indices, = n.logical_outputs
+        rows = indices.shape[0]
+        return _ls.CacheCommitKernelSpec(
+            variant="pd_kv_handoff_cast", state_plane="index_k", tokens=rows,
+            row_bytes=indices.logical_bytes // rows, source_dtype=indices.dtype,
+            cache_dtype=indices.dtype, cache_layout="ND", speculative=c.sp,
+        )
     cdt = ca.prefill_kv_handoff_dtype.value if c.g.role == "pd_prefill" and ca.prefill_kv_handoff_dtype.present else None
     sh, q, ex = _ns(n), n.quant, n.execution
-    sv = next((v for v in ins if str(_lor(v, "consumer_field", v["output"])) not in _NON_SRC and v["dtype"] not in _INT_DT), None)
-    sdt = q.source_dtype.text_or(q.input_format.text_or(sv["dtype"] if sv is not None and f in _KV_SRC else dt))
+    sv = next((v for v in ins if v.input_name not in _NON_SRC and v.dtype not in _INT_DT), None)
+    sdt = q.source_dtype.text_or(q.input_format.text_or(sv.dtype if sv is not None and f in _KV_SRC else dt))
+    if ex.attention.cache_kind.text_or("") == "gqa" and n.ports.kv_ports:
+        odt = n.ports.kv_ports[0].dtype.value
+        if any(p.dtype.value != odt for p in n.ports.kv_ports):
+            raise _ME(f"cache_store_plane_dtype_mismatch:{n.op_id}")
     if c.im == "ScatterPaCache":
         dt, odt = sdt, _st(q.kv_cache_dtype, odt)
-        csh = next((tuple(v["logical_shape"]) for v in ins if _lor(v, "consumer_field", v["output"]) in {"x", "key", "updates"}), sh)
+        csh = next((v.logical_shape for v in ins if v.input_name in {"x", "key", "updates"}), sh)
         r = c.d.write_rows.value_or(csh[0] if len(csh) > 1 else int(bool(csh)))
         sz_dt, rsh = ("fp8_e4m3" if odt == "fp8_e4m3fn" else odt), (csh[1:] if len(csh) > 1 else csh)
         rb = round(ex.memory.cache_row_bytes.value) if ex.memory.cache_row_bytes.present else (ceil(prod(rsh) * _db(sz_dt)) if csh else 0)
@@ -175,11 +174,18 @@ def _cache_sp(c: _Ctx) -> _ls.CacheCommitKernelSpec:
         wb = _t.declared_cache_write_bytes(n, by_id=c.bid, output_dtype=odt) if r else None
         rb = (
             0 if not r else round(wb / r) if wb is not None
-            else round(sum(v["bytes"] for v in outs) / r) if outs
+            else round(sum(v.bytes for v in outs) / r) if outs
             else ceil(prod(sh[1:]) * _db(odt)) if len(sh) >= _R2 else 0
         )
     rep, nq = _t.unslot(ex.attention.cache_format), ex.attention.direct_cache_write.value_or(False)
     grp, cw = (rep.group_size.value_or(0), w if nq else w - rep.suffix_elements.value_or(0)) if rep is not None and rep.dtype.value != dt else (0, 0)
+    if f == "kv_compress" and ex.attention.cache_kind == _OF("mla"):
+        # The first output is the latent payload. Scales and the optional
+        # rotary suffix have separate storage and are not quantized again.
+        if rep is None or not outs or outs[0].dtype != rep.dtype or len(outs[0].logical_shape) < _R2:
+            raise _ME(f"mla_compressed_cache_payload_required:{n.op_id}")
+        var, pln = "mla_latent_cache_store", "mla_latent"
+        cw = prod(outs[0].logical_shape[1:]) if grp else 0
     return _ls.CacheCommitKernelSpec(
         variant=_oc(var, _CVARS), state_plane=_oc(pln, _CPLNS),
         tokens=r, row_bytes=rb, source_dtype=_dc(dt), cache_dtype=_dc(cdt or odt),
@@ -196,10 +202,7 @@ def _vec_sp(c: _Ctx) -> _ls.VectorNormKernelSpec:
     pre_r = ex.attention.prefill_rotary_shape.value_or(())
     sqkv = _t.is_split_qkv_rope(n) or b.aclnn_symbol in _t.SPLIT_QKV_SYMBOLS
     pr = im in {_ls.ROTARY_PARTIAL_ABI, "v41_partial_rotary"} or b.abi_id == "InplacePartialRotaryMul"
-    is_r = (
-        im in {_ROT_ABI, _ls.ROTARY_PRECOMPUTE_ABI} | _t.TRITON_ROTARY_ABIS
-        or bool(pre_r) or f in {"rotary", "rotary_embedding", "inplace_partial_rotary_mul"}
-    )
+    is_r = (im in {_ROT_ABI, _ls.ROTARY_PRECOMPUTE_ABI} | _t.TRITON_ROTARY_ABIS or bool(pre_r) or f in {"rotary", "rotary_embedding", "inplace_partial_rotary_mul"})
     hd = sh[-_R2] if is_r and len(sh) >= _R3 else 1
     if pre_r:
         tk, hd, w = pre_r
@@ -220,38 +223,44 @@ def _vec_sp(c: _Ctx) -> _ls.VectorNormKernelSpec:
         (f == "tensor_copy" and (d.interleaved_qkvzba.value_or(False) or nk in _GDN_NKS), "gdn_projection_split"),
         (ex.lowering.tensor_copy_kind == _OF("contiguous_copy"), "tensor_copy_alu"),
         (ex.recurrent.state_contract == _OF("commit_plan"), "kda_commit_plan"),
-        (nk in _NAT_VEC, _lor(_NAT_VEC, nk, "triton")),
+        *(((True, _NAT_VEC[nk]),) if nk in _NAT_VEC else ()),
         (f == "engram_query" and nk == "_ple_ngram_ids_kernel", "ple_ngram_ids"),
         (f == "engram_apply", "ple_gate" if nk == "_ple_gate_kernel" else "engram_gate_apply"),
         (ex.moe.ffn_role == _OF("route_normalize"), "route_normalize"),
     )
     rf = _st(ex.lowering.semantic_family, f) if f == "custom" else f
     var = next((v for h, v in vc if h), None) or _ls.resolve_vector_norm_variant(
-        n.op_id, _lor(_t.VECTOR_FAMILY_ALIASES, rf, rf), implementation_id=im, aclnn_symbol=b.aclnn_symbol,
+        n.op_id, LookupResult.find(_t.VECTOR_FAMILY_ALIASES, rf).value_or(rf), implementation_id=im, aclnn_symbol=b.aclnn_symbol,
     )
     if var in {"engram_request_index", "pointwise_alu"} and ex.token_work.row_elements.present:
         r, w = ex.token_work.tokens.value_or(r), ex.token_work.row_elements.value_or(w)
     elif var == "gdn_projection_split" and len(outs) > 1:
-        w = sum(o["logical_shape"][-1] for o in outs if o["logical_shape"])
+        w = sum(o.logical_shape[-1] for o in outs if o.logical_shape)
+    if var in {"pointwise_activation", "pointwise_alu"} and n.capture.present and outs and ins:
+        cap = n.capture.value
+        launch = cap.graph_physical_query_rows.value_or(0)
+        if (cap.graph_captured.value_or(False) and r == cap.graph_active_query_rows.value_or(0) < launch
+                and all(value.storage_shape[:1] == (launch,) for value in (ins[0], outs[0]))):
+            r = launch
     if var in _NORM_RED and (rw := pw.reduction_width.value_or(pw.hidden_size.value_or(w))) and (r * w) % rw == 0:
         r, w = r * w // rw, rw
-    idt = q.input_dtype.text_or(q.input_format.text_or(ins[0]["dtype"] if ins else dt))
+    idt = q.input_dtype.text_or(q.input_format.text_or(ins[0].dtype if ins else dt))
     act = pw.activation.value_or("none")
     gelu: Slot[Literal["gelu", "gelu_tanh"]] = _OF(act) if f in {"gelu", "activation"} and act in {"gelu", "gelu_tanh"} else _ES
     grp = q.activation_group_size.value_or(q.group_size.value_or(0))
-    scv = next((v for v in outs if str(v["output"]) in _t.SCALE_OUTPUTS), None)
-    scp = _t.scale_kind(odt, "group" if scv and scv["dtype"] == "fp16" and grp else "", _t.slot_opt(scv))
+    scv = next((v for v in outs if str(v.output) in _t.SCALE_OUTPUTS), None)
+    scp = _t.scale_kind(odt, "group" if scv and scv.dtype == "fp16" and grp else "", _t.slot_opt(scv))
     ar = _t.slot_if(_t.is_dynamic_quantize(n), ex.token_work.expected_rows.value_or(float(r)))
     pg: Slot[tuple[int, int]] = _ES
     if _t.is_sp_right_pad(n):
-        pi = n.ports.input_shape.value_or(_t.typed_input_port_shape(n) or (tuple(ins[0]["logical_shape"]) if ins else sh))
+        pi = n.ports.input_shape.value_or(_t.typed_input_port_shape(n) or (ins[0].logical_shape if ins else sh))
         pg = _OF((pi[0], (_t.typed_output_storage_shape(n) or sh)[0]))
     kgw = 0
     if n.semantic_kind == "elementwise" and ex.recurrent.dk.present and len(sh) == _R3:
         r, w, kgw = sh
 
     def _pdt(vs: Values, nms: frozenset[str]) -> _b.DTypeCode | Literal[""]:
-        return _b.parse_optional_dtype_code(next((v["dtype"] for v in vs if str(v.get("consumer_field") or v["output"]) in nms), dt))
+        return _b.parse_optional_dtype_code(next((v.dtype for v in vs if v.input_name in nms), dt))
 
     gg = var == "gdn_gating"
     rh, rhd = (rot.num_heads, rot.head_dim) if rot is not None else (1, 0)
@@ -288,7 +297,6 @@ def _mega_rt(n: Node, g: Graph, sp: _t.SpecSlot, ly: _t.LayerSlot) -> _t.RouteSl
     )
     if not cnt and ly.present:
         bk = ly.value.num_experts // ps
-        # Contracting a GMM must retain the same active expert set as lowering it alone.
         act = next((ceil(m.execution.moe.expected_active_experts.value) for m in n.contraction_members if m.execution.moe.expected_active_experts.present), 0)
         cnt, _ = _pp.estimated_group_rows(round(geo.routed_rows), tk * ps, bk, bk, act)
     rv, mn = sum(cnt), tk * tkp
@@ -302,14 +310,14 @@ def _mega_rt(n: Node, g: Graph, sp: _t.SpecSlot, ly: _t.LayerSlot) -> _t.RouteSl
 
 def _sp_pool(c: _Ctx) -> _ls.LeafKernelSpec:
     p = c.d.compression_pool.value
-    if c.f == "index_pool" and c.outs and len(c.outs[0]["logical_shape"]) == _R2:
-        p = replace(p, completed_rows=c.outs[0]["logical_shape"][0], width=c.outs[0]["logical_shape"][1])
+    if c.f == "index_pool" and c.outs and len(c.outs[0].logical_shape) == _R2:
+        p = replace(p, completed_rows=c.outs[0].logical_shape[0], width=c.outs[0].logical_shape[1])
     return _vn(c, "index_pool" if c.f == "index_pool" else "compression_pool", r=p.completed_rows, w=p.width, cp=_OF(p))
 
 
 def _sp_merge(c: _Ctx) -> _ls.LeafKernelSpec:
     mg = c.d.candidate_merge.value
-    if cd := next((v["logical_shape"] for v in c.ins if len(v["logical_shape"]) == _t.RANK_4), ()):
+    if cd := next((v.logical_shape for v in c.ins if len(v.logical_shape) == _t.RANK_4), ()):
         mg = replace(mg, peers=cd[0], tile_rows=cd[1], top_k=cd[_R2])
     if c.b.aclnn_symbol == "_merge_candidates":
         mg = replace(mg, route="presorted_merge")
@@ -373,7 +381,7 @@ def _sp_cache(c: _Ctx) -> _ls.LeafKernelSpec:
 
 
 def _sp_rec(c: _Ctx) -> _ls.LeafKernelSpec:
-    rt = _OF(c.cs.value.runtime) if c.cs.present else _ES
+    rt = c.runtime
     f = "short_convolution" if _t.is_short_convolution(c.n) else c.f
     return _sd.recurrent_spec(c.n, c.g, rt, c.req, f, c.r, c.w, c.dt, c.sp, c.b)
 
@@ -388,21 +396,18 @@ def _sp_idx(c: _Ctx) -> _ls.LeafKernelSpec:
         return ix
     if not {_cs.PoolKeyIndexer, "PoolKeyIndexer"} & {c.b.abi_id, c.b.aclnn_symbol, c.im}:
         raise _ME(f"pool_key_indexer_requires_selected_abi:{c.n.op_id}")
-    if (io := next((v for v in c.outs if v["dtype"] == "int32"), None)) is None:
+    if (io := next((v for v in c.outs if v.dtype == "int32"), None)) is None:
         raise _ME(f"pool_key_indexer_requires_index_output:{c.n.op_id}")
-    pr, ic = io["logical_shape"]
-    rv = any(v["output"] == "sparse_values" for v in c.outs)
-    return replace(
-        ix, query_tokens=pr, return_values=rv,
-        pool_indexer=_OF(replace(ix.pool_indexer.value, physical_rows=pr, index_columns=ic, return_values=rv)),
-    )
+    pr, ic = io.logical_shape
+    rv = any(v.output == "sparse_values" for v in c.outs)
+    return replace(ix, query_tokens=pr, return_values=rv, pool_indexer=_OF(replace(ix.pool_indexer.value, physical_rows=pr, index_columns=ic, return_values=rv)),)
 
 
 def _sp_kp(c: _Ctx) -> _ls.LeafKernelSpec | None:
     if c.b.abi_id != "KeyPool":
         return None
-    at, sh, i0, os = c.n.execution.attention, _ns(c.n), c.ins[0], c.outs[0]["logical_shape"]
-    fb = sh[:_R3] if len(sh) >= _R3 else ((i0["storage_shape"] or i0["logical_shape"])[0], os[-1], i0["logical_shape"][-1])
+    at, sh, i0, os = c.n.execution.attention, _ns(c.n), c.ins[0], c.outs[0].logical_shape
+    fb = sh[:_R3] if len(sh) >= _R3 else ((i0.storage_shape or i0.logical_shape)[0], os[-1], i0.logical_shape[-1])
     return _ls.SparseIndexerKernelSpec(
         variant="dsa_indexer_prolog", query_tokens=at.query_rows.value_or(fb[0]),
         index_dim=at.head_dim.value_or(fb[1]), scanned_rows=at.v_head_dim.value_or(fb[_R2]),
@@ -411,7 +416,10 @@ def _sp_kp(c: _Ctx) -> _ls.LeafKernelSpec | None:
 
 
 def _sp_mrt(c: _Ctx) -> _ls.LeafKernelSpec:
-    return _sd.moe_routing_spec(c.n, c.f, c.rt, c.dt, c.odt, c.r, c.w)
+    spec = _sd.moe_routing_spec(c.n, c.f, c.rt, c.dt, c.odt, c.r, c.w)
+    if c.b.aclnn_symbol == _cs.MoeInitRoutingV3 and spec.variant == "moe_init_routing_v2":
+        return replace(spec, variant="moe_init_routing_v3")
+    return spec
 
 
 def _sp_ep(c: _Ctx) -> _ls.LeafKernelSpec:
@@ -426,11 +434,11 @@ def _sp_col(c: _Ctx) -> _ls.LeafKernelSpec:
         c.rt.present or bool(c.n.execution.moe.moe_transport_kind.text_or("")) or _t.transport(c.n).moe_dispatch.present
     ):
         return _sp_ep(c)
-    return _sd.collective_spec(c.n, _lor(_t.COLLECTIVE_FAMILY_ALIASES, c.f, c.f), c.ax, c.dt, c.cg, c.re, inputs=c.ins, outputs=c.outs, values=c.vals)
+    return _sd.collective_spec(c.n, LookupResult.find(_t.COLLECTIVE_FAMILY_ALIASES, c.f).value_or(c.f), c.ax, c.dt, c.cg, c.re, inputs=c.ins, outputs=c.outs, values=c.vals)
 
 
 def _sp_hc_rms(c: _Ctx) -> _ls.LeafKernelSpec:
-    ish = tuple(c.ins[0]["logical_shape"]) if c.ins and c.ins[0]["logical_shape"] else ()
+    ish = c.ins[0].logical_shape if c.ins and c.ins[0].logical_shape else ()
     return _vn(c, "hc_inv_rms", r=1, w=prod(ish) if ish else c.r * c.w)
 
 
@@ -462,15 +470,14 @@ _BY_FAM: Final[Mapping[str, _Fn]] = MappingProxyType({
 
 
 def _sp_pad_vector_terms(c: _Ctx) -> _t.VecSlot:
-    if c.f != "pad" or not c.vec.present:
+    if c.f != "pad" or not c.vec.present or not c.vec.value.terms:
         return c.vec
-    v = c.vec.value
-    if not v.terms or v.terms[-1].kind != "indexed_move" or v.terms[-1].operation != "pad":
+    v, pt = c.vec.value, c.vec.value.terms[-1]
+    if (pt.kind, pt.operation) != ("indexed_move", "pad"):
         return c.vec
-    pt = v.terms[-1]
     if (
         c.n.execution.lowering.native_kinds == (_PAD_V3,)
-        and any(d.endswith(".memset") for d in c.n.control_deps)
+        and any((source := c.bid.get(dep)) is not None and _dt.SymbolName("MemSet") in source.execution.lowering.native_kinds for dep in c.n.control_deps)
         and 0 not in pt.iteration_shape and isinstance(src := pt.operands[0], str)
     ):
         cp = _os.VectorTermBinding(
@@ -478,29 +485,35 @@ def _sp_pad_vector_terms(c: _Ctx) -> _t.VecSlot:
             result_shape=_OF(pt.iteration_shape), destination_index=pt.destination_index,
         )
         return _OF(replace(v, terms=(cp,)))
-    if (
-        _DUAL_PAD.issubset(c.b.device_kernel_expansion)
-        and len(v.terms) == _R2 and v.terms[0].kind == "fill"
-        and prod(pt.output_shape) > prod(v.terms[0].iteration_shape)
-    ):
+    if (_DUAL_PAD.issubset(c.b.device_kernel_expansion) and len(v.terms) == _R2 and v.terms[0].kind == "fill" and prod(pt.output_shape) > prod(v.terms[0].iteration_shape)):
         return _OF(replace(v, terms=(replace(v.terms[0], iteration_shape=pt.output_shape), pt)))
     return c.vec
 
 
 def _dispatch(c: _Ctx) -> _ls.LeafKernelSpec:
     n, d = c.n, c.d
+    if c.im == _ls.SpecializedVectorAbi.ENGRAM_INT8_LOOKUP:
+        weight, scale, ids = tensor_ports(c.ins, inputs=True)
+        output, = tensor_ports(c.outs)
+        work = n.execution.token_work
+        program = engram_lookup_program(
+            weight, scale, ids, output, lookups=work.lookups.value, hits=work.charged_lookups.value,
+            row_bytes=n.execution.memory.random_row_cache_line_bytes.value, op_id=n.op_id,
+        )
+        return _vn(c, "indexed_gather", vt=_OF(program))
     if (
         c.vec.present
         and not any((d.hyper_connection.present, d.compression_pool.present, d.candidate_merge.present, d.dcp_lse_merge.present))
         and not _t.is_matrix(c.f, n) and c.f not in _t.MOE_ROUTING_FAMILIES and c.im not in _t.VECTOR_TRITON_IDS
     ):
         return _vn(c, "ssa", vt=_sp_pad_vector_terms(c))
-    if c.f in {"attention_metadata", "reduce"}:
-        return _meta_red(c)
-    if d.compression_pool.present:
-        return _sp_pool(c)
-    if d.candidate_merge.present:
-        return _sp_merge(c)
+    match c.f, d.compression_pool.present, d.candidate_merge.present:
+        case "attention_metadata" | "reduce", _, _:
+            return _meta_red(c)
+        case _, True, _:
+            return _sp_pool(c)
+        case _, _, True:
+            return _sp_merge(c)
     if c.im in _t.VECTOR_TRITON_IDS:
         return _vn(c, "triton", sp=c.sp)
     if _t.is_moe_receive_reorder(n) or _t.is_moe_combine_unorder(n):
@@ -509,18 +522,19 @@ def _dispatch(c: _Ctx) -> _ls.LeafKernelSpec:
         return res
     if _t.is_vision_attention(n):
         return _sp_vis(c)
-    if c.f == "megamoe":
-        return _sp_mega(c)
-    if c.f in _t.MC2_MATRIX_KINDS:
-        return _sp_mc2(c)
-    if n.execution.lowering.program_kind.text_or("") == "matmul":
-        return _sp_mat(c)
+    match c.f, n.execution.lowering.program_kind.text_or(""):
+        case "megamoe", _:
+            return _sp_mega(c)
+        case family, _ if family in _t.MC2_MATRIX_KINDS:
+            return _sp_mc2(c)
+        case _, "matmul":
+            return _sp_mat(c)
     if c.b.aclnn_symbol in _NRC_SYMS or c.b.abi_id == "RmsNormRopeConcatFused" or c.im == "mindie_sd_norm_rope_concat":
         return _sd.diffusion_spec(n, "norm_rope_concat", c.dt, c.odt, c.r, c.w, c.df)
+    if d.diffusion.present:
+        return _sp_diff(c)
     if (fn := _BY_FAM.get(c.f)) is not None and (res := fn(c)) is not None:
         return res
-    if n.role == "denoise" and d.sparse_keep_blocks.present:
-        return _sp_diff(c)
     if _t.is_short_convolution(n):
         return _sp_rec(c)
     hr = {c.im, n.execution.pointwise.hc_role.text_or("")}
@@ -536,13 +550,12 @@ def _dispatch(c: _Ctx) -> _ls.LeafKernelSpec:
 
 
 def build_kernel_spec(
-    node: Node, graph: Graph, binding: _t.AbiCap, outputs: Values, case: Slot[Case] = _ES,
+    node: Node, graph: Graph, binding: _t.AbiCap, outputs: Values, runtime: Slot[Software] = _ES,
     requests: _t.Requests = (), *, feature_plan: _t.FeatSlot = _ES,
     comm_group: _t.CommSlot = _ES, runtime_env: _t.RuntimeSlot = _ES, layer: _t.LayerSlot = _ES,
     inputs: Values = (), rotary_coefficient_dtype: str = "fp32", values: _t.ValuesById = _EV,
     vector: _t.VecSlot = _ES, by_id: _t.NodesById = _EN,
 ) -> _ls.LeafKernelSpec:
-    """Select and bind LeafKernelSpec strictly from LogicalOpNode."""
     f, im = ("sparse_index_remap" if _t.is_sparse_index_remap(node) else _sk(node)), binding.implementation_id
     if f == "megamoe" and im.removeprefix(_cs.CANN_ENTRY_PREFIX) not in _pp.FUSED_MOE_IMPLEMENTATIONS:
         raise _ME(f"megamoe_compute_abi_required:{node.op_id}:{im}")
@@ -553,11 +566,11 @@ def build_kernel_spec(
     rt = _sm.routing_link(node, graph.parallel, sp, grouped_matrix=f in {"grouped_gemm", "grouped_moe", "dequant_swiglu_quant"})
     if f == "megamoe" and not rt.present:
         rt = _mega_rt(node, graph, sp, layer)
-    dt = _t.node_dtype(node) or _st(node.quant.comm_dtype) or (outputs[0]["dtype"] if outputs else "")
+    dt = _t.node_dtype(node) or _st(node.quant.comm_dtype) or (outputs[0].dtype if outputs else "")
     if not dt:
         raise _ME(f"kernel_tensor_dtype_required:{node.op_id}")
     r, w = _t.typed_rows_width(node, f, outputs)
-    odt = outputs[0]["dtype"] if outputs else node.quant.output_format.text_or(dt)
+    odt = outputs[0].dtype if outputs else node.quant.output_format.text_or(dt)
     if im in _pmd.FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS:
         f = "dsa_sparse_mla"
     elif im == "ScatterPaCache" and f not in _t.CACHE_VARIANTS:
@@ -566,7 +579,7 @@ def build_kernel_spec(
         f = "mla_prolog"
     return _dispatch(_Ctx(
         node, f, graph, binding, im, ca, sp, rt, dt, odt, r, w, _t.kernels(node),
-        feature_plan.value.diffusion if feature_plan.present else _ES, case, requests, comm_group,
+        feature_plan.value.diffusion if feature_plan.present else _ES, runtime, requests, comm_group,
         runtime_env, layer, inputs, outputs, rotary_coefficient_dtype, values, vector, by_id, _t.axis(node),
     ))
 
@@ -577,7 +590,7 @@ def validate_standalone_leaf_family(node: Node) -> None:
         _ls.resolve_vector_norm_variant(node.op_id, rf)
 
 
-def bind_triton_profile(op: _pp.PhysicalKernelOp, source: Node) -> _pp.PhysicalKernelOp:
+def bind_triton_profile(op: _pp.PhysicalKernelOp, source: Node, stack_state: Slot[_dt.SealedStackState] = _ES,) -> _pp.PhysicalKernelOp:
     sp = op.spec
     if not isinstance(sp, (_ls.VectorNormKernelSpec, _ls.MoeRoutingKernelSpec, _ls.AttentionKernelSpec, _ls.RecurrentKernelSpec)):
         raise _ME(f"triton_invalid_profile_spec:{op.occurrence_key}:{sp.kind}")
@@ -587,7 +600,7 @@ def bind_triton_profile(op: _pp.PhysicalKernelOp, source: Node) -> _pp.PhysicalK
         ngram_scan_tile=ln.ngram_scan_tile.value_or(_tp.TritonLaunchGeometry().ngram_scan_tile),
         rows_per_program=ln.rows_per_program.value_or(1), rotary_dim=source.execution.attention.rotary_dim,
         q_width=ln.q_width, k_width=ln.k_width, v_width=ln.v_width,
-    ))
+    ), stack=_t.unslot(stack_state))
     bd: _ls.LeafKernelSpec
     match sp:
         case _ls.VectorNormKernelSpec() | _ls.MoeRoutingKernelSpec() | _ls.AttentionKernelSpec() | _ls.RecurrentKernelSpec():

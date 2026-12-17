@@ -13,10 +13,13 @@
 from collections import Counter
 
 import pytest
+from _support.clean_step import build_clean_spec
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import _DECLARED_TRITON_ABIS
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec import DecodeRequest
 from tests.sim.hub._fixtures import compose_hub_case, evaluate_hub_step
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -25,11 +28,11 @@ _A5 = "Ascend950DT_9582"
 
 
 def _kernel_symbols(model: str, hw: str, **opts: object) -> Counter[str]:
-    dp = int(opts.get("dp", 1))
-    case = compose_hub_case(model, hw, options={"admission_mode": _PROBE, "layers": 4, **opts})
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(StepRequest("decode", 1, 512, (1,) * dp, scope="model", admission_mode=_PROBE))
-    plan = spine.compile_physical_plan(inv.program, inv)
+    spec = build_clean_spec(model, hw, options={"admission_mode": _PROBE, "layers": 4, **opts})
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    # An implicit decode batch is replicated independently on every DP rank.
+    plan = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=512))).physical_plan
+    plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
     return Counter(sym for k in dict(plan.kernels_by_rank)[0] for sym in k.abi_binding.device_kernel_expansion)
 

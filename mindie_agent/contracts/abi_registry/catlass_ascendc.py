@@ -20,7 +20,7 @@
   Assemble immutable templates in memory without runtime I/O.
 """
 
-from ..abi_signatures import AbiAttrTemplate, AbiSignatureTemplate, AbiSlotTemplate
+from ..abi_signature_types import AbiAttrTemplate, AbiSignatureTemplate, AbiSlotTemplate
 
 
 def _input(

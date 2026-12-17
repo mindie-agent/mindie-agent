@@ -95,6 +95,7 @@ from ..runtime.l2_residency import (
     primitive_working_set_sweep,
 )
 from ..streams import StreamOwners
+from ..values.iteration_work import iteration_wire_bytes as _node_wire_bytes
 from .cohort import CollectiveParticipant, _CohortMixin
 from .context import StageProfile, _ContextMixin, build_stage_profiles
 from .streams import (
@@ -105,7 +106,6 @@ from .streams import (
     _MetadataValue,
     _node_physical_key_logical,
     _node_primary_dtype,
-    _node_wire_bytes,
 )
 
 

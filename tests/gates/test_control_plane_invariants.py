@@ -16,7 +16,7 @@ Enforces:
    (<22 MiB on Windows) over 10 real subprocess runs.
 3. `mindie_agent.core` acyclic internal import DAG and zero upward imports into any non-core subsystem.
 4. Whole-package module & subsystem import DAG acyclicity.
-5. On-demand `skills/mindie-optimize/SKILL.md` presence, frontmatter validity, and concise line budget.
+5. Manual-only `skills/mindie-swarm/SKILL.md` presence, frontmatter validity, and concise line budget.
 """
 
 from __future__ import annotations
@@ -24,13 +24,12 @@ from __future__ import annotations
 import ast
 import statistics
 import sys
-import time
 from collections import defaultdict
 from pathlib import Path
 
 import pytest
 import yaml
-from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
+from tests.gates.isolated_python import cold_commands
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
@@ -215,23 +214,16 @@ raise SystemExit(rc)
     rss_mibs: list[float] = []
     # Launch the same Python runtime directly, without the Windows venv redirector.
     python = sys._base_executable
-    for _ in range(10):
-        spec = ProcessSpec(
-            (python, "-B", "-c", script),
-            Deadline.from_timeout(2.0),
-            cwd=REPO_ROOT,
-            env_overrides=(("PYTHONPATH", str(REPO_ROOT)),),
-        )
-        t0 = time.perf_counter_ns()
-        proc = run_owned(spec)
-        assert proc.exit_code == 0 and not proc.timed_out, proc.stderr
-        assert not proc.stdout_truncated and not proc.stderr_truncated
-        assert proc.stdout.strip() == b"mindie-agent 0.2.0"
+    # Exclude machine-wide site hooks installed by training frameworks.
+    commands = ((python, "-S", "-B", "-c", script),) * 10
+    for sample in cold_commands(commands, timeout_s=2.0):
+        assert sample.exit_code == 0, sample.stderr
+        assert sample.stdout.strip() == "mindie-agent 0.2.0"
         # perf_counter uses the same clock in both processes. Measure through
         # version dispatch, before the child loads any RSS measurement code.
-        version_finished_ns, peak_bytes = map(int, proc.stderr.split())
-        assert version_finished_ns > t0
-        times_ms.append((version_finished_ns - t0) / 1_000_000)
+        version_finished_ns, peak_bytes = map(int, sample.stderr.split())
+        assert version_finished_ns > sample.start_ns
+        times_ms.append((version_finished_ns - sample.start_ns) / 1_000_000)
         assert peak_bytes > 0, "Peak RSS must be an OS measurement"
         rss_mibs.append(peak_bytes / (1024 * 1024))
 
@@ -244,19 +236,22 @@ raise SystemExit(rc)
 
 
 @pytest.mark.tier0
-def test_mindie_optimize_on_demand_skill_contract() -> None:
+def test_mindie_swarm_manual_skill_contract() -> None:
     from mindie_agent.cli.guide import GUIDE_TOPICS, load_guide
 
-    skill_path = REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md"
-    assert skill_path.is_file(), "skills/mindie-optimize/SKILL.md must exist"
+    skill_path = REPO_ROOT / "skills" / "mindie-swarm" / "SKILL.md"
+    assert skill_path.is_file(), "skills/mindie-swarm/SKILL.md must exist"
+    assert not (REPO_ROOT / "skills" / "mindie-optimize").exists()
+    assert not (REPO_ROOT / "skills" / "mindie-workflows").exists()
     text = skill_path.read_text(encoding="utf-8")
     lines = text.splitlines()
-    assert len(lines) <= 120, f"On-demand skill too long ({len(lines)} lines > 120)"
+    assert len(lines) <= 120, f"Manual swarm skill too long ({len(lines)} lines > 120)"
     assert text.startswith("---\n"), "SKILL.md must begin with YAML frontmatter"
     _, frontmatter_raw, body = text.split("---\n", 2)
     meta = yaml.safe_load(frontmatter_raw)
-    assert meta["name"] == "mindie-optimize"
+    assert meta["name"] == "mindie-swarm"
     assert isinstance(meta["description"], str) and len(meta["description"]) > 20
+    assert "Manual-invocation only" in meta["description"]
     assert "HCCL" not in meta["description"] and "CANN" not in meta["description"]
     for anchor in (
         "Coordinator",
@@ -272,9 +267,17 @@ def test_mindie_optimize_on_demand_skill_contract() -> None:
     for topic, _ in GUIDE_TOPICS:
         content = load_guide(topic)
         assert len(content.splitlines()) >= 10, f"Guide {topic!r} unexpectedly empty"
+    assert "workflows" not in dict(GUIDE_TOPICS)
+    with pytest.raises(ValueError, match="Unknown guide topic 'workflows'"):
+        load_guide("workflows")
     assert "kb_query" in load_guide("model")
+    assert "mindie-agent sim ceiling" in load_guide("model")
     assert "mindie-agent profiler inventory" in load_guide("profile")
     assert "work/BOTTLENECKS.md" in load_guide("bootstrap")
+    assert "mindie-agent sim ceiling" in body
     assert "https://gitcode.com/cann/ops-transformer.git" in load_guide("stack")
     assert "https://gitcode.com/cann/hccl.git" in load_guide("stack")
     assert "https://gitcode.com/Ascend/AscendNPU-IR.git" in load_guide("stack")
+    from mindie_agent.workflows.cli import WorkflowType
+
+    assert tuple(w.value for w in WorkflowType) == ("calibrate-stack",)

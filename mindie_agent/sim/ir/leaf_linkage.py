@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from math import gcd, isfinite
 from typing import Literal, get_args
@@ -163,9 +163,13 @@ class TensorPortContract:
     producer_port_name: str = ""
     quant_already_materialized: bool = False
     onchip_ub_resident: bool = False
+    producer_kind: Literal["op", "persistent_buffer", "external_boundary", "transdata"] = "op"
+    producer_rank: int = -1
 
     def __post_init__(self) -> None:
         _require_dtype_code(self.dtype, "tensor_port_contract_dtype")
+        if self.producer_kind not in {"op", "persistent_buffer", "external_boundary", "transdata"}:
+            raise ValueError(f"tensor_port_contract_invalid_producer_kind:{self.producer_kind}")
 
     @property
     def scale_plane(self) -> ScalePlaneKind:
@@ -196,8 +200,10 @@ class TensorPortContract:
             "physical_bytes": encode(self.physical_bytes),
             "physical_shape": encode(self.physical_shape),
             "port_name": encode(self.port_name),
+            "producer_kind": encode(self.producer_kind),
             "producer_op_id": encode(self.producer_op_id),
             "producer_port_name": encode(self.producer_port_name),
+            "producer_rank": encode(self.producer_rank),
             "quant_already_materialized": encode(self.quant_already_materialized),
             "scales": encode(self.scales),
             "storage_format": encode(self.storage_format),
@@ -207,9 +213,37 @@ class TensorPortContract:
         return (
             wire(self.dtype), wire(self.logical_shape), wire(self.onchip_ub_resident),
             wire(self.payload_bytes), wire(self.physical_bytes), wire(self.physical_shape),
-            wire(self.port_name), wire(self.producer_op_id), wire(self.producer_port_name),
+            wire(self.port_name), wire(self.producer_kind), wire(self.producer_op_id),
+            wire(self.producer_port_name), wire(self.producer_rank),
             wire(self.quant_already_materialized), wire(self.scales), wire(self.storage_format),
         )
+
+
+def bind_persistent_buffer(port: TensorPortContract, rank: int, buffer_id: str) -> TensorPortContract:
+    """Bind a tensor port to a rank-local persistent buffer without op-id string parsing."""
+    return replace(port, producer_op_id=buffer_id, producer_kind="persistent_buffer", producer_rank=rank)
+
+
+def bind_external_boundary(port: TensorPortContract) -> TensorPortContract:
+    """Mark a tensor port as fed by an external step/body boundary."""
+    return replace(port, producer_op_id="", producer_kind="external_boundary", producer_rank=-1)
+
+
+def bind_op_producer(
+    port: TensorPortContract,
+    producer_op_id: str,
+    producer_port_name: str,
+    *,
+    transdata: bool = False,
+) -> TensorPortContract:
+    """Bind a tensor port to an upstream kernel or layout-conversion producer."""
+    return replace(
+        port,
+        producer_op_id=producer_op_id,
+        producer_port_name=producer_port_name,
+        producer_kind="transdata" if transdata else "op",
+        producer_rank=-1,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +338,25 @@ class SpeculativeStepContract:
 # ---------------------------------------------------------------------------
 
 RoutingPolicyKind = Literal["balanced", "source_force_eplb", "skewed"]
+RoutingAllocationBasis = Literal[
+    "",
+    "source_force_eplb_cursor",
+    "continuous_balanced_cursor",
+    "grouped_balanced_cursor",
+    "explicit_token_routes",
+    "probabilistic_ep_estimate",
+    "uniform_balanced",
+]
+RoutingRealizationMode = Literal["exact_routing", "probabilistic_estimate"]
+RoutingApplicabilityScope = Literal[
+    "",
+    "exact_token_expert_ledger",
+    "balanced_expert_ledger",
+    "force_eplb_source_ledger",
+    "probabilistic_straggler_ep_bound",
+    "probabilistic_mc2_decode",
+    "synthetic_uniform_test",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +425,15 @@ class UrmaQueueTrace:
         }
 
 
+def uniform_incoming_rows(assignments: tuple[int, ...], rank: int) -> tuple[int, ...]:
+    """Rows each source sends to this destination under the cyclic EP split."""
+    peers = len(assignments)
+    if not 0 <= rank < peers:
+        raise ValueError("routing_uniform_rank_required")
+    return tuple(count // peers + ((rank - src) % peers < count % peers)
+                 for src, count in enumerate(assignments))
+
+
 @dataclass(frozen=True, slots=True)
 class RoutingRealizationContract:
     """Shared MoE token/slot conservation contract across Router -> InitRouting ->
@@ -404,6 +466,21 @@ class RoutingRealizationContract:
     ordered_routes: tuple[TokenRouteWitness, ...] = ()
     valid_tokens: int = 0  # Global source tokens before top-k fan-out.
     uniform_source_assignments: tuple[int, ...] = ()
+    peer_assignment_rows: tuple[tuple[int, ...], ...] = ()
+    deduplicated_peer_rows: tuple[tuple[int, ...], ...] = ()
+    deduplicated_combine_reductions: tuple[int, ...] = ()
+    source_valid_tokens: tuple[int, ...] = ()
+    source_allocated_tokens: tuple[int, ...] = ()
+    allocation_basis: RoutingAllocationBasis = ""
+    valid_slots: int = 0
+    source_valid_slots: tuple[int, ...] = ()
+    capacity_slots: int = 0
+    source_allocated_slots: tuple[int, ...] = ()
+    padded_transport_slots: int = 0
+    duplicate_send_slots: int = 0
+    dropped_routed_tokens: int = 0
+    realization_mode: RoutingRealizationMode = "exact_routing"
+    applicability_scope: RoutingApplicabilityScope = ""
 
     def __post_init__(self) -> None:
         assignments = self.uniform_source_assignments
@@ -411,6 +488,63 @@ class RoutingRealizationContract:
                             or any(type(count) is not int or count < 0 for count in assignments)
                             or sum(assignments) != self.global_routed_tokens):
             raise ValueError("routing_uniform_source_assignments_invalid")
+        if self.peer_assignment_rows:
+            if (
+                len(self.peer_assignment_rows) != self.ep_world_size
+                or any(
+                    len(row) != self.ep_world_size or any(type(v) is not int or v < 0 for v in row)
+                    for row in self.peer_assignment_rows
+                )
+            ):
+                raise ValueError("routing_peer_assignment_rows_invalid")
+            row_sums = tuple(sum(row) for row in self.peer_assignment_rows)
+            col_sums = tuple(
+                sum(row[dst] for row in self.peer_assignment_rows)
+                for dst in range(self.ep_world_size)
+            )
+            if sum(row_sums) != self.global_routed_tokens:
+                raise ValueError("routing_peer_assignment_total_mismatch")
+            if assignments and row_sums != assignments:
+                raise ValueError("routing_peer_assignment_source_mismatch")
+            if col_sums and (max(col_sums) != self.max_rank_received_tokens or self.local_received_tokens not in col_sums):
+                raise ValueError("routing_peer_assignment_destination_mismatch")
+        if self.deduplicated_peer_rows:
+            if (
+                len(self.deduplicated_peer_rows) != self.ep_world_size
+                or any(
+                    len(row) != self.ep_world_size or any(type(v) is not int or v < 0 for v in row)
+                    for row in self.deduplicated_peer_rows
+                )
+            ):
+                raise ValueError("routing_deduplicated_peer_rows_invalid")
+            if self.peer_assignment_rows and any(
+                self.deduplicated_peer_rows[src][dst] > self.peer_assignment_rows[src][dst]
+                for src in range(self.ep_world_size)
+                for dst in range(self.ep_world_size)
+            ):
+                raise ValueError("routing_deduplicated_exceeds_slot_assignments")
+        if self.deduplicated_combine_reductions and (
+            len(self.deduplicated_combine_reductions) != self.ep_world_size
+            or any(type(v) is not int or v < 0 for v in self.deduplicated_combine_reductions)
+        ):
+            raise ValueError("routing_deduplicated_combine_reductions_invalid")
+        if self.source_valid_tokens and (
+            len(self.source_valid_tokens) != self.ep_world_size
+            or any(type(v) is not int or v < 0 for v in self.source_valid_tokens)
+            or sum(self.source_valid_tokens) != self.valid_tokens
+        ):
+            raise ValueError("routing_source_valid_tokens_invalid")
+        if self.source_allocated_tokens and (
+            len(self.source_allocated_tokens) != self.ep_world_size
+            or any(type(v) is not int or v < 0 for v in self.source_allocated_tokens)
+            or (
+                self.source_valid_tokens
+                and any(
+                    v > a for v, a in zip(self.source_valid_tokens, self.source_allocated_tokens, strict=True)
+                )
+            )
+        ):
+            raise ValueError("routing_source_allocated_tokens_invalid")
         if any(not 0 <= route.source_rank < self.ep_world_size
                or not 0 <= route.destination_rank < self.ep_world_size
                or not 0 <= route.choice_index < self.top_k
@@ -456,21 +590,118 @@ class RoutingRealizationContract:
             raise ValueError(
                 f"routing_spec_verify_width_mismatch:{self.verify_width}!={self.speculative.value.verify_width}"
             )
+        self._validate_five_way_ledger()
+
+    def _validate_five_way_ledger(self) -> None:
+        """Enforce non-conflated five-way slot accounting, global valid-slot conservation, and explicit mode."""
+        for name, value in (
+            ("valid_slots", self.valid_slots),
+            ("capacity_slots", self.capacity_slots),
+            ("padded_transport_slots", self.padded_transport_slots),
+            ("duplicate_send_slots", self.duplicate_send_slots),
+            ("dropped_routed_tokens", self.dropped_routed_tokens),
+        ):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"routing_{name}_invalid:{value}")
+        for name, vec in (
+            ("source_valid_slots", self.source_valid_slots),
+            ("source_allocated_slots", self.source_allocated_slots),
+        ):
+            if vec and (len(vec) != self.ep_world_size or any(type(v) is not int or v < 0 for v in vec)):
+                raise ValueError(f"routing_{name}_invalid")
+        if self.drop_pad_mode == "dropless" and self.dropped_routed_tokens != 0:
+            raise ValueError(f"routing_dropless_cannot_drop_tokens:{self.dropped_routed_tokens}")
+        if self.realization_mode == "probabilistic_estimate" and self.peer_assignment_rows:
+            raise ValueError("routing_probabilistic_cannot_carry_exact_peer_matrix")
+        if self.realization_mode == "exact_routing" and self.allocation_basis == "probabilistic_ep_estimate":
+            raise ValueError("routing_exact_mode_probabilistic_basis_mismatch")
+        if self.realization_mode == "probabilistic_estimate" and self.applicability_scope == "exact_token_expert_ledger":
+            raise ValueError("routing_probabilistic_mode_exact_scope_mismatch")
+        self._validate_valid_slot_conservation()
+        self._validate_capacity_and_transport_bounds()
+
+    def _validate_valid_slot_conservation(self) -> None:
+        if self.source_valid_tokens:
+            if self.valid_tokens and sum(self.source_valid_tokens) != self.valid_tokens:
+                raise ValueError("routing_valid_tokens_sum_mismatch")
+            expected_per_source = tuple(v * self.top_k for v in self.source_valid_tokens)
+            expected_valid_total = sum(expected_per_source)
+            if self.source_valid_slots and self.source_valid_slots != expected_per_source:
+                raise ValueError("routing_source_valid_slots_mismatch")
+            if self.drop_pad_mode == "dropless":
+                if self.global_routed_tokens != expected_valid_total:
+                    raise ValueError(
+                        f"routing_global_valid_slots_conservation_mismatch:{expected_valid_total}!={self.global_routed_tokens}"
+                    )
+                if self.uniform_source_assignments and self.uniform_source_assignments != expected_per_source:
+                    raise ValueError("routing_uniform_assignments_source_valid_mismatch")
+                if self.valid_slots and self.valid_slots != expected_valid_total:
+                    raise ValueError("routing_valid_slots_total_mismatch")
+                if self.peer_assignment_rows:
+                    row_sums = tuple(sum(row) for row in self.peer_assignment_rows)
+                    if row_sums != expected_per_source:
+                        raise ValueError("routing_peer_row_sums_source_valid_mismatch")
+            else:
+                if self.valid_slots and self.valid_slots != expected_valid_total:
+                    raise ValueError("routing_valid_slots_total_mismatch")
+                if self.valid_slots and self.valid_slots - self.dropped_routed_tokens != self.global_routed_tokens:
+                    raise ValueError("routing_drop_pad_conservation_mismatch")
+            return
+        if self.drop_pad_mode == "dropless":
+            if self.valid_tokens > 0 and self.global_routed_tokens != self.valid_tokens * self.top_k:
+                raise ValueError("routing_valid_tokens_global_routed_mismatch")
+            if self.valid_slots > 0 and self.valid_slots != self.global_routed_tokens:
+                raise ValueError("routing_valid_slots_global_routed_mismatch")
+            if self.source_valid_slots and sum(self.source_valid_slots) != self.global_routed_tokens:
+                raise ValueError("routing_source_valid_slots_sum_mismatch")
+        elif self.valid_slots and self.valid_slots - self.dropped_routed_tokens != self.global_routed_tokens:
+            raise ValueError("routing_drop_pad_conservation_mismatch")
+
+    def _validate_capacity_and_transport_bounds(self) -> None:
+        if self.source_allocated_tokens and self.source_allocated_slots:
+            expected_alloc = tuple(a * self.top_k for a in self.source_allocated_tokens)
+            if self.source_allocated_slots != expected_alloc:
+                raise ValueError("routing_source_allocated_slots_mismatch")
+        if self.capacity_slots and self.source_allocated_slots and self.capacity_slots != sum(self.source_allocated_slots):
+            raise ValueError("routing_capacity_slots_sum_mismatch")
+        if self.drop_pad_mode == "dropless":
+            if self.capacity_slots and self.valid_slots and self.capacity_slots < self.valid_slots:
+                raise ValueError("routing_capacity_below_valid_slots")
+            if self.padded_transport_slots and self.valid_slots and self.padded_transport_slots < self.valid_slots:
+                raise ValueError("routing_padded_transport_below_valid_slots")
+        if self.peer_assignment_rows and self.deduplicated_peer_rows:
+            peer_total = sum(sum(row) for row in self.peer_assignment_rows)
+            dedup_total = sum(sum(row) for row in self.deduplicated_peer_rows)
+            if dedup_total > peer_total:
+                raise ValueError("routing_deduplicated_rows_exceed_peer_rows")
+            if self.duplicate_send_slots and self.duplicate_send_slots != peer_total - dedup_total:
+                raise ValueError("routing_duplicate_send_slots_mismatch")
+        if self.duplicate_send_slots and self.valid_slots and self.duplicate_send_slots > self.valid_slots:
+            raise ValueError("routing_duplicate_sends_exceed_valid_slots")
 
     def uniform_rank_traffic(
         self, rank: int, *, deduplicate: bool = False,
     ) -> tuple[tuple[int, ...], tuple[int, ...], int]:
         """Return outgoing and incoming pair counts (including self) and combine reductions."""
         peers, top_k = self.ep_world_size, self.top_k
+        if not 0 <= rank < peers:
+            raise ValueError("routing_uniform_rank_required")
+        if deduplicate and self.deduplicated_peer_rows:
+            outgoing = self.deduplicated_peer_rows[rank]
+            incoming = tuple(row[rank] for row in self.deduplicated_peer_rows)
+            reductions = self.deduplicated_combine_reductions[rank] if self.deduplicated_combine_reductions else 0
+            return outgoing, incoming, reductions
+        if not deduplicate and self.peer_assignment_rows:
+            outgoing = self.peer_assignment_rows[rank]
+            incoming = tuple(row[rank] for row in self.peer_assignment_rows)
+            return outgoing, incoming, 0
         assignments = self.uniform_source_assignments
-        if not assignments or not 0 <= rank < peers:
+        if not assignments:
             raise ValueError("routing_uniform_rank_required")
         if not deduplicate:
-            pairs = tuple(divmod(count, peers) for count in assignments)
-            base, remainder = pairs[rank]
+            base, remainder = divmod(assignments[rank], peers)
             outgoing = tuple(base + ((dst - rank) % peers < remainder) for dst in range(peers))
-            incoming = tuple(base + ((rank - src) % peers < remainder)
-                             for src, (base, remainder) in enumerate(pairs))
+            incoming = uniform_incoming_rows(assignments, rank)
             return outgoing, incoming, 0
 
         # A token visits at most one full circle of distinct peers. Its start
@@ -537,7 +768,12 @@ class RoutingRealizationContract:
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         fields = {
             "active_experts_per_rank": encode(self.active_experts_per_rank),
+            "allocation_basis": encode(self.allocation_basis),
+            "applicability_scope": encode(self.applicability_scope),
+            "capacity_slots": encode(self.capacity_slots),
             "contract_id": encode(self.contract_id),
+            "deduplicated_combine_reductions": encode(self.deduplicated_combine_reductions),
+            "deduplicated_peer_rows": encode(self.deduplicated_peer_rows),
             "dispatch_capacity_rows": encode(self.dispatch_capacity_rows),
             "drop_pad_mode": encode(self.drop_pad_mode),
             "ep_world_size": encode(self.ep_world_size),
@@ -550,10 +786,19 @@ class RoutingRealizationContract:
             "num_logical_experts": encode(self.num_logical_experts),
             "num_physical_experts": encode(self.num_physical_experts),
             "ordered_routes": encode(self.ordered_routes),
+            "peer_assignment_rows": encode(self.peer_assignment_rows),
             "per_expert_token_counts": encode(self.per_expert_token_counts),
             "redundant_slots": encode(self.redundant_slots),
             "routing_policy": encode(self.routing_policy),
             "routing_sp_enabled": encode(self.routing_sp_enabled),
+            "dropped_routed_tokens": encode(self.dropped_routed_tokens),
+            "duplicate_send_slots": encode(self.duplicate_send_slots),
+            "padded_transport_slots": encode(self.padded_transport_slots),
+            "realization_mode": encode(self.realization_mode),
+            "source_allocated_slots": encode(self.source_allocated_slots),
+            "source_allocated_tokens": encode(self.source_allocated_tokens),
+            "source_valid_slots": encode(self.source_valid_slots),
+            "source_valid_tokens": encode(self.source_valid_tokens),
             "speculative": encode(self.speculative),
             "straggler_rank_token_counts": encode(self.straggler_rank_token_counts),
             "straggler_skew_ratio": encode(self.straggler_skew_ratio),
@@ -562,6 +807,7 @@ class RoutingRealizationContract:
             "valid_tokens": encode(self.valid_tokens),
             "verify_width": encode(self.verify_width),
             "uniform_source_assignments": encode(self.uniform_source_assignments),
+            "valid_slots": encode(self.valid_slots),
         }
         return fields
 

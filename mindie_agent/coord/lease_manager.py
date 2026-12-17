@@ -48,7 +48,7 @@ from mindie_agent.coord.api import (
     LeaseRequest,
     MachineRecord,
 )
-from mindie_agent.coord.container_provision import inspect_container
+from mindie_agent.coord.container_provision import CommandRunner, inspect_container
 from mindie_agent.coord.host_queue_client import (
     HostQueueClient,
     HostQueueError,
@@ -118,12 +118,49 @@ def _resolve_leased_job_dispatch(
     *,
     cwd: str | None,
     use_container: bool = True,
+    container_override: str | None = None,
+    runner: CommandRunner | None = None,
 ) -> tuple[TargetSpec, str, str | None, str | None, str | None]:
     """Keep HostQueue gate & lease anchor on the host; dispatch Docker workloads into the container."""
+    if container_override is not None:
+        if not use_container:
+            raise HostQueueError(
+                "conflicting_target_scope",
+                "Cannot combine bare-host execution (--host-only) with an explicit container target.",
+                "Pass either `--host-only` / `<alias>-host` or `--container <name>` / `<alias>/<container>`.",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        target_cname = container_override.strip()
+        if not target_cname or "/" in target_cname or ":" in target_cname or "\x00" in target_cname:
+            raise HostQueueError(
+                "invalid_container_override",
+                f"Invalid container target {container_override!r}.",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        pinned_id = (
+            (rec.container.container_id or "").lower()
+            if (rec.container is not None and rec.container.mode == "docker_exec" and rec.container.name == target_cname)
+            else ""
+        )
+        if not is_valid_container_id_64(pinned_id):
+            observed = inspect_container(rec, container_name=target_cname, runner=runner)
+            if (
+                not observed.running
+                or not is_valid_container_id_64(observed.container_id)
+                or (pinned_id and not observed.container_id.startswith(pinned_id))
+            ):
+                raise HostQueueError(
+                    "container_not_pinned",
+                    f"Cannot verify a running container {target_cname!r} on {rec.alias}",
+                )
+            pinned_id = observed.container_id
+        host_tspec = machine_to_target_spec(rec, use_container=False, cwd=None)
+        return (host_tspec, "/tmp", target_cname, pinned_id, cwd)
+
     if use_container and rec.container is not None and rec.container.mode == "docker_exec":
         pinned_id = (rec.container.container_id or "").lower()
         if not is_valid_container_id_64(pinned_id):
-            observed = inspect_container(rec)
+            observed = inspect_container(rec, runner=runner)
             if (not observed.running or not is_valid_container_id_64(observed.container_id)
                 or (pinned_id and not observed.container_id.startswith(pinned_id))
             ):
@@ -753,6 +790,7 @@ def managed_lease(
 def _read_adopted_lease(
     lease_id: str, machine: MachineRecord, client: HostQueueClient,
     registry: MachinesRegistry | None, data_home: Path | None, owner: str,
+    *, expected_container: str | None = None,
 ) -> LeaseReceipt:
     indexed = lookup_lease_entry(lease_id, data_home=data_home)
     if indexed is not None and (indexed.host_alias, indexed.host_state_dir) != (machine.alias, client.host_state_dir):
@@ -770,7 +808,7 @@ def _read_adopted_lease(
         receipt.state != "active" or receipt.mode not in ("exclusive", "shared") or receipt.owner != owner
         or not receipt.allowed_phy_ids
         or (indexed is not None and indexed.npu_ids and indexed.npu_ids != receipt.allowed_phy_ids)
-        or (receipt.container is not None and (machine.container is None or receipt.container != machine.container.name))
+        or (receipt.container is not None and (expected_container is None or receipt.container != expected_container))
     ):
         raise HostQueueError(
             "lease_adoption_invalid", f"Lease {lease_id} is not an eligible NPU allocation for {owner!r} on {machine.alias}",
@@ -813,6 +851,8 @@ def run_with_managed_lease(
     subreaper_bridge: ManagedJobBridge | None = None,
     host_state_dir: str | None = None,
     data_home: Path | None = None,
+    use_container: bool = True,
+    container_override: str | None = None,
 ) -> ManagedRunResult:
     """Execute `command_argv` under a managed NPU lease (remote managed job for SSH hosts, local for loopback)."""
     if any(not math.isfinite(seconds) or seconds <= 0 for seconds in (timeout_s, heartbeat_interval_s, heartbeat_ttl_s)):
@@ -832,7 +872,7 @@ def run_with_managed_lease(
     alias_str = target_alias.alias if isinstance(target_alias, MachineRecord) else str(target_alias)
     rec = target_alias if isinstance(target_alias, MachineRecord) else hq.resolve_machine(alias_str)
 
-    if not background and lease_id is None and is_local_target(rec):
+    if not background and lease_id is None and container_override is None and is_local_target(rec):
         release_receipts: list[LeaseReceipt] = []
         with managed_lease(
             rec,
@@ -887,7 +927,9 @@ def run_with_managed_lease(
             release_receipt=release_receipts[0],
         )
 
-    tspec, host_cwd, c_name, c_id, c_cwd = _resolve_leased_job_dispatch(rec, cwd=cwd)
+    tspec, host_cwd, c_name, c_id, c_cwd = _resolve_leased_job_dispatch(
+        rec, cwd=cwd, use_container=use_container, container_override=container_override,
+    )
     bridge = subreaper_bridge or RemoteManagedJobBridge()
     resolved_owner = resolve_owner(owner)
     if lease_id is None:
@@ -903,7 +945,9 @@ def run_with_managed_lease(
         ), machine=rec)
         _require_active_lease(hq, rec, receipt)
     else:
-        receipt = _read_adopted_lease(lease_id, rec, hq, registry, data_home, resolved_owner)
+        receipt = _read_adopted_lease(
+            lease_id, rec, hq, registry, data_home, resolved_owner, expected_container=c_name,
+        )
 
     # A prepared job carries no release hook. The go request installs it together with the gate.
     job_id = f"lease_run_{uuid.uuid4().hex[:12]}"

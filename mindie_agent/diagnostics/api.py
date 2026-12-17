@@ -71,6 +71,42 @@ DrainOutcome = Literal[
     "permanent_failed",
     "dry_run_ready",
 ]
+CommHangCause = Literal[
+    "device_cycle_timeout",
+    "host_count_poll_timeout",
+    "sq_credit_starvation",
+    "cq_credit_starvation",
+    "peer_mapping_mismatch",
+    "address_span_mismatch",
+    "boot_id_mismatch",
+    "dead_peer",
+    "unknown",
+]
+PeerHealth = Literal["unknown", "all_healthy", "dead_peer"]
+CommRecovery = Literal["inspect", "abort_host_wait", "reinitialize", "abort_local"]
+
+
+@dataclass(frozen=True, slots=True)
+class CommHangFinding:
+    """Only a locator is retained. Logs may contain peer addresses or identifiers."""
+
+    cause: CommHangCause
+    source: Literal["stderr", "device"]
+    line: int
+
+
+@dataclass(frozen=True, slots=True)
+class CommHangDiagnosis:
+    """Advisory action for a single job. The classifier never executes recovery."""
+
+    cause: CommHangCause
+    findings: tuple[CommHangFinding, ...]
+    peer_health: PeerHealth
+    recovery: CommRecovery
+    full_job_restart: bool
+    collective_allowed: bool
+    guidance: str
+    schema: Literal["mindie-comm-hang/1"] = "mindie-comm-hang/1"
 
 
 @dataclass(frozen=True, slots=True)

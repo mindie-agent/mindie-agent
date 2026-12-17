@@ -1624,9 +1624,20 @@ def test_cli_host_probe_container_lease_and_all_exit_codes(tmp_path: Path, loopb
         machine: MachineRecord, script: str, timeout_s: float, cancel_token: CancellationToken
     ) -> tuple[int, str, str]:
         if "docker inspect" in script:
+            if "task-iso" in script:
+                return (0, "STATUS=UNUSABLE_MISSING\n", "")
             return (
                 0,
                 f"INSPECT={_FAKE_CID_64}|true|quay.io/ascend/vllm-ascend:v0.9-a2|true|docker_exec|A2|testops\nEXEC_RC=0\n",
+                "",
+            )
+        if "docker run" in script and "task-iso" in script:
+            return (
+                0,
+                f'__MINDIE_JSON__={{"success":true,"container_id":"{_FAKE_CID_64}","container_name":"task-iso",'
+                '"python_path":"/usr/bin/python3","smoke_verified":true,"ssh_port":null,'
+                '"ccache_dir":"/var/cache/mindie-ccache","compile_cache_root":"/var/cache/mindie-compile",'
+                '"pip_constraint_file":"/etc/mindie-pip-constraints.txt"}\n',
                 "",
             )
         return (0, "", "")
@@ -1672,6 +1683,78 @@ def test_cli_host_probe_container_lease_and_all_exit_codes(tmp_path: Path, loopb
         base_deps,
     )
     assert rc == 0 and json.loads(out)["receipt"]["reused"] is True
+
+    rc, out, _ = _run_cli(["host", "show", "a2-0"], base_deps)
+    assert rc == 0 and "container:" in out and "privileged=True" in out
+
+    # container create --no-bind --mount validates mounts, keeps existing host binding, and rejects bad mounts
+    rc, out, _ = _run_cli(
+        [
+            "container", "create", "a2-0",
+            "--image", "quay.io/ascend/vllm-ascend:v0.9-a2",
+            "--name", "task-iso",
+            "--no-bind",
+            "--mount", "/srv/work:/srv/work:rw",
+            "--mount", "/srv/models:/srv/models:ro",
+            "--json",
+        ],
+        base_deps,
+    )
+    assert rc == 0
+    no_bind_doc = json.loads(out)["receipt"]
+    assert no_bind_doc["bound"] is False and no_bind_doc["container_name"] == "task-iso"
+    # Existing binding for a2-0 in machines.json stays unchanged when --no-bind is passed.
+    bound_after = load_machines(path=mpath).get("a2-0")
+    assert bound_after is not None and bound_after.container is not None
+    assert bound_after.container.name != "task-iso"
+
+    rc, out, _ = _run_cli(
+        [
+            "container", "create", "a2-0",
+            "--image", "quay.io/ascend/vllm-ascend:v0.9-a2",
+            "--name", "bad-mnt",
+            "--mount", "relative/path:/work:rw",
+            "--json",
+        ],
+        base_deps,
+    )
+    assert rc == 2 and json.loads(out)["error_code"] == "invalid_mount_spec"
+
+    # Provision script includes Ascend 950DT/A2/A3 conditional host mounts, extra mounts, and mounts_sha label.
+    a5_script = build_provision_script(
+        ContainerProvisionSpec(
+            host_alias="a5-0",
+            image="quay.nju.edu.cn/ascend/vllm-ascend:nightly-main-a5",
+            name="a5-task",
+            framework="vllm-ascend",
+            extra_mounts=("/srv/work:/srv/work:rw", "/srv/models:/srv/models:ro"),
+            bind=False,
+        ),
+        resolved_image="quay.nju.edu.cn/ascend/vllm-ascend:nightly-main-a5",
+        owner="testops",
+        machine_type="A5",
+        container_name="a5-task",
+    )
+    assert len(a5_script.encode("utf-8")) < PROVISION_SCRIPT_MAX_BYTES
+    assert "--privileged=true" in a5_script
+    for expected_path in ("/usr/local/Ascend/firmware", "/usr/local/dcmi", "/etc/hixlep", "/etc/ascend_driver.conf", "/etc/hccn.conf"):
+        assert expected_path in a5_script
+    assert "-v /srv/work:/srv/work:rw" in a5_script
+    assert "-v /srv/models:/srv/models:ro" in a5_script
+    assert "com.mindie.mounts_sha=" in a5_script
+
+    # Fast reuse fails closed when requested extra_mounts digest differs from existing container label.
+    dec_mnt_conflict = evaluate_fast_reuse(
+        0,
+        f"INSPECT={_FAKE_CID_64}|true|quay.io/ascend/vllm-ascend:v0.9-a2|true|docker_exec|A2|testops|deadbeef00000000\nEXEC_RC=0\n",
+        "",
+        expected_image="quay.io/ascend/vllm-ascend:v0.9-a2",
+        expected_mode="docker_exec",
+        expected_privileged=True,
+        expected_machine_type="A2",
+        expected_mounts_sha="1111222233334444",
+    )
+    assert dec_mnt_conflict.action == "conflict" and "mounts_sha" in dec_mnt_conflict.reason
 
     rc, out, _ = _run_cli(
         ["container", "create", "a2-0", "--image", "quay.io/ascend/vllm-ascend:latest", "--json"],
@@ -1857,3 +1940,122 @@ def test_cli_output_spill_over_16kib_and_ci_no_subprocess_or_kill0(tmp_path: Pat
                     raise AssertionError(f"raw os.kill(pid, 0) found in {rel}")
     # Ensure no read-only temp file permission surprises during pytest teardown.
     assert stat.S_ISREG(spill_file.stat().st_mode)
+
+
+@pytest.mark.tier1
+def test_container_unbind_and_lease_explicit_container_or_host_targeting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`container unbind` clears machines.json cleanly; `lease run|compile` support `<alias>/<ctr>`, `<alias>-host`, `--container`, `--host-only`, and `MINDIE_TASK_TARGET`."""
+    from mindie_agent.coord.cli import _CliArgumentError, _resolve_lease_target, build_coord_parser
+    from mindie_agent.coord.lease_manager import _resolve_leased_job_dispatch
+    from mindie_agent.coord.machines import load_machines, upsert_machine
+
+    cfg = tmp_path / "cfg"
+    data = tmp_path / "data"
+    mpath = cfg / "machines.json"
+    bound_rec = MachineRecord(
+        alias="a5-0",
+        ssh_host="192.0.2.50",
+        machine_type="A5",
+        container=ContainerBinding(
+            mode="docker_exec",
+            name="shared-old-ctr",
+            image="quay.io/ascend/vllm-ascend:v0.9-a5",
+            python="/usr/bin/python3",
+            privileged=False,
+            container_id=_FAKE_CID_64,
+        ),
+    )
+    upsert_machine(bound_rec, path=mpath)
+
+    # 1. `_resolve_lease_target` parses <alias>/<ctr>, <alias>-host, <alias>-host/<ctr>, flags, and MINDIE_TASK_TARGET.
+    reg = load_machines(path=mpath)
+    assert _resolve_lease_target("a5-0", reg, mpath) == ("a5-0", None, True)
+    assert _resolve_lease_target("a5-0-host", reg, mpath) == ("a5-0", None, False)
+    assert _resolve_lease_target("a5-0/zc-task", reg, mpath) == ("a5-0", "zc-task", True)
+    assert _resolve_lease_target("a5-0-host/zc-task", reg, mpath) == ("a5-0", "zc-task", True)
+    assert _resolve_lease_target("a5-0", reg, mpath, container_flag="zc-task") == ("a5-0", "zc-task", True)
+    assert _resolve_lease_target("a5-0", reg, mpath, host_only_flag=True) == ("a5-0", None, False)
+    assert _resolve_lease_target("a5-0/zc-task", reg, mpath, container_flag="zc-task") == ("a5-0", "zc-task", True)
+
+    monkeypatch.setenv("MINDIE_TASK_TARGET", "a5-0/zc-env")
+    assert _resolve_lease_target("default", reg, mpath) == ("a5-0", "zc-env", True)
+    monkeypatch.delenv("MINDIE_TASK_TARGET", raising=False)
+
+    with pytest.raises(_CliArgumentError):
+        _resolve_lease_target("a5-0/zc-task", reg, mpath, host_only_flag=True)
+    with pytest.raises(_CliArgumentError):
+        _resolve_lease_target("a5-0", reg, mpath, container_flag="zc-task", host_only_flag=True)
+    with pytest.raises(_CliArgumentError):
+        _resolve_lease_target("a5-0/zc-a", reg, mpath, container_flag="zc-b")
+
+    # 2. `_resolve_leased_job_dispatch` honors container_override and use_container=False without mutating machines.json.
+    override_cid = "b" * 64
+    probe_scripts: list[str] = []
+
+    def _inspect_runner(rec: MachineRecord, script: str, _timeout_s: float, _cancel: Any) -> tuple[int, str, str]:
+        probe_scripts.append(script)
+        return (
+            0,
+            f"INSPECT={override_cid}|true|quay.io/ascend/vllm-ascend:nightly-main-a5|true|docker_exec|A5|tester|\nEXEC_RC=0\n",
+            "",
+        )
+
+    tspec_c, host_cwd_c, c_name, c_id, c_cwd = _resolve_leased_job_dispatch(
+        bound_rec, cwd="/srv/work", use_container=True, container_override="zc-task", runner=_inspect_runner,
+    )
+    assert len(probe_scripts) == 1 and "zc-task" in probe_scripts[0]
+    assert tspec_c.container_name is None and host_cwd_c == "/tmp"
+    assert c_name == "zc-task" and c_id == override_cid and c_cwd == "/srv/work"
+
+    tspec_h, host_cwd_h, h_cname, h_cid, h_ccwd = _resolve_leased_job_dispatch(
+        bound_rec, cwd="/srv/work", use_container=False, container_override=None,
+    )
+    assert tspec_h.container_name is None and host_cwd_h == "/srv/work"
+    assert (h_cname, h_cid, h_ccwd) == (None, None, None)
+
+    # 3. CLI parser accepts --container and --host-only on both `lease run` and `lease compile`.
+    parser = build_coord_parser()
+    ns_run = parser.parse_args(["lease", "run", "a5-0/zc-task", "--count", "2", "--container", "zc-task"])
+    assert ns_run.alias == "a5-0/zc-task" and ns_run.container == "zc-task" and ns_run.host_only is False
+    ns_comp = parser.parse_args(["lease", "compile", "a5-0", "--host-only", "--slots", "1"])
+    assert ns_comp.alias == "a5-0" and ns_comp.host_only is True and ns_comp.container is None
+
+    # 4. `container unbind` clears machines.json without touching remote containers and is idempotent.
+    called_remote: list[str] = []
+
+    def _forbidden_runner(*_args: Any, **_kwargs: Any) -> tuple[int, str, str]:
+        called_remote.append("called")
+        return (1, "", "should not call ssh")
+
+    deps = CoordCliDeps(config_home=cfg, data_home=data, machines_path=mpath, command_runner=_forbidden_runner)
+    rc, out, _ = _run_cli(["container", "unbind", "a5-0", "--json"], deps)
+    assert rc == 0 and called_remote == []
+    doc = json.loads(out)
+    assert doc["ok"] is True and doc["receipt"]["removed"] is False and doc["receipt"]["binding_cleared"] is True
+    assert doc["receipt"]["container_name"] == "shared-old-ctr"
+    reloaded = load_machines(path=mpath).get("a5-0")
+    assert reloaded is not None and reloaded.container is None
+
+    # Idempotent second call when already unbound.
+    rc2, out2, _ = _run_cli(["container", "unbind", "a5-0", "--json"], deps)
+    assert rc2 == 0 and json.loads(out2)["receipt"]["binding_cleared"] is False
+
+    # 5. `container inspect <alias>/<ctr>` and `container remove <alias>/<ctr>` parse shorthand target.
+    inspect_deps = CoordCliDeps(config_home=cfg, data_home=data, machines_path=mpath, command_runner=_inspect_runner)
+    rc_i, out_i, _ = _run_cli(["container", "inspect", "a5-0/zc-task", "--json"], inspect_deps)
+    assert rc_i == 0 and json.loads(out_i)["container"]["container_name"] == "zc-task"
+    rc_bad_c, out_bad_c, err_bad_c = _run_cli(
+        ["container", "inspect", "a5-0/zc-task", "--name", "other-ctr", "--json"], inspect_deps
+    )
+    assert rc_bad_c == 2 and "Conflicting container names" in (out_bad_c + err_bad_c)
+
+    # 6. Conflicting `--devices` + `--count` fails closed with usage error instead of silently ignoring `--count`.
+    rc_bad_d, out_bad_d, err_bad_d = _run_cli(
+        ["lease", "acquire", "a5-0", "--devices", "0,1", "--count", "4", "--json"], deps
+    )
+    assert rc_bad_d == 2 and "--count" in (out_bad_d + err_bad_d)
+
+

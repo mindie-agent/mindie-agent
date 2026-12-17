@@ -20,18 +20,34 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Sequence
-from typing import NotRequired, Protocol, TypedDict
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from ..runtime.contracts import Event, EventKey, LocalBoundaryToken, ReaderKey
 from .cache import _MemoryCacheMixin
-from .contracts import _half_open_ranges, _HoldBindingValue, _HoldSnapshot
+from .contracts import _half_open_ranges, _HoldSnapshot, _slot_value
 from .grants import _GrantDecision, _MemoryGrantsMixin
-from .residency import _CohortRows, _HbmUsage, _HoldEvent, _HostUsage, _RangesInput, _RankRows
+from .residency import (
+    _CohortRows,
+    _ConsumerRelease,
+    _GrantReader,
+    _HbmUsage,
+    _HoldEvent,
+    _HostUsage,
+    _RangesInput,
+    _RankRows,
+    _ReaderRelease,
+    _Release,
+    _RequestRelease,
+)
 
 _Boundary = Event | EventKey | LocalBoundaryToken
 
 
-class _Admission(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _Admission:
     demand: tuple[float, ...]
     physical: tuple[float, ...]
     physical_ranks: _RankRows
@@ -40,16 +56,16 @@ class _Admission(TypedDict):
     demand_staging_ranks: _RankRows
     physical_staging: tuple[float, ...]
     physical_staging_ranks: _RankRows
-    cohort_owner_ranks: NotRequired[_CohortRows]
-    cohort_staging_ranks: NotRequired[_CohortRows]
-    cohort_logical_owner_ranks: NotRequired[_CohortRows]
-    cohort_logical_staging_ranks: NotRequired[_CohortRows]
     host_demand: float
     host_physical: float
     query_tokens: int
     candidate_hbm: _HbmUsage
     candidate_host: _HostUsage
     ok: bool
+    cohort_owner_ranks: _CohortRows = field(default_factory=dict)
+    cohort_staging_ranks: _CohortRows = field(default_factory=dict)
+    cohort_logical_owner_ranks: _CohortRows = field(default_factory=dict)
+    cohort_logical_staging_ranks: _CohortRows = field(default_factory=dict)
 
 
 class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
@@ -180,20 +196,20 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
             exclude_request=key, request_usage=request_usage,
             staging_usage=staging_usage, host_request=host_request)
         resolved_q = self._effective_cache_query_tokens(eff_q)
-        return {
-            "demand": demand, "physical": physical,
-            "physical_ranks": physical_ranks,
-            "demand_ranks": tuple(tuple(row) for row in resident_ranks),
-            "demand_staging": demand_staging,
-            "demand_staging_ranks": tuple(tuple(row) for row in staging_ranks),
-            "physical_staging": physical_staging,
-            "physical_staging_ranks": physical_staging_ranks,
-            "host_demand": float(host_demand),
-            "host_physical": float(host_physical),
-            "query_tokens": int(resolved_q),
-            "candidate_hbm": hbm, "candidate_host": host,
-            "ok": self._usage_budget_ok(hbm, host),
-        }
+        return _Admission(
+            demand=demand, physical=physical,
+            physical_ranks=physical_ranks,
+            demand_ranks=tuple(tuple(row) for row in resident_ranks),
+            demand_staging=demand_staging,
+            demand_staging_ranks=tuple(tuple(row) for row in staging_ranks),
+            physical_staging=physical_staging,
+            physical_staging_ranks=physical_staging_ranks,
+            host_demand=float(host_demand),
+            host_physical=float(host_physical),
+            query_tokens=int(resolved_q),
+            candidate_hbm=hbm, candidate_host=host,
+            ok=self._usage_budget_ok(hbm, host),
+        )
 
     def admissible_tokens(
         self, replica: int, request: str, tokens: int, *, granularity: int = 1,
@@ -227,7 +243,7 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
                 query_tokens=query_tokens, proposal_tokens=proposal_tokens,
                 phase=phase,
             )
-            if candidate["ok"]:
+            if candidate.ok:
                 best = max(best, mid)
                 lo = mid + granularity
             else:
@@ -258,12 +274,12 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
         )
         base_hbm, base_host = self._state_usage(exclude_request=key)
         decision = self._grant_decision_payload(
-            replica, candidate["candidate_hbm"], candidate["candidate_host"],
-            base_hbm, base_host, [], exclude_request=key)
+            replica, candidate.candidate_hbm, candidate.candidate_host,
+            base_hbm, base_host, [], exclude_request=key).to_wire()
         decision.update({
             "request": request, "tokens": int(tokens),
-            "query_tokens": int(candidate["query_tokens"]),
-            "physical_ranks": candidate["physical_ranks"],
+            "query_tokens": int(candidate.query_tokens),
+            "physical_ranks": candidate.physical_ranks,
         })
         return decision
 
@@ -278,31 +294,31 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
             query_tokens=query_tokens, proposal_tokens=proposal_tokens,
             phase=phase,
         )
-        if not candidate["ok"]:
+        if not candidate.ok:
             return False
         changed = (
-            self.owners.get(key) != candidate["physical"]
-            or self.owner_ranks.get(key) != candidate["physical_ranks"]
-            or self.logical_owners.get(key) != candidate["demand"]
-            or self.host_dram_owners.get(key) != candidate["host_physical"]
-            or self.staging_owners.get(key) != candidate["physical_staging"]
-            or self.request_query_tokens.get(key) != candidate["query_tokens"]
+            self.owners.get(key) != candidate.physical
+            or self.owner_ranks.get(key) != candidate.physical_ranks
+            or self.logical_owners.get(key) != candidate.demand
+            or self.host_dram_owners.get(key) != candidate.host_physical
+            or self.staging_owners.get(key) != candidate.physical_staging
+            or self.request_query_tokens.get(key) != candidate.query_tokens
         )
         self._set_physical(
-            replica, key, candidate["physical"], candidate["host_physical"],
-            candidate["physical_staging"],
-            physical_ranks=candidate["physical_ranks"],
-            staging_ranks=candidate["physical_staging_ranks"])
-        self.logical_owners[key] = candidate["demand"]
-        self.logical_owner_ranks[key] = candidate["demand_ranks"]
-        self.logical_host_owners[key] = candidate["host_demand"]
-        self.logical_staging_owners[key] = candidate["demand_staging"]
-        self.logical_staging_rank[key] = candidate["demand_staging_ranks"]
+            replica, key, candidate.physical, candidate.host_physical,
+            candidate.physical_staging,
+            physical_ranks=candidate.physical_ranks,
+            staging_ranks=candidate.physical_staging_ranks)
+        self.logical_owners[key] = candidate.demand
+        self.logical_owner_ranks[key] = candidate.demand_ranks
+        self.logical_host_owners[key] = candidate.host_demand
+        self.logical_staging_owners[key] = candidate.demand_staging
+        self.logical_staging_rank[key] = candidate.demand_staging_ranks
         eff_valid = int(tokens) if valid_tokens is None else max(0, min(int(tokens), int(valid_tokens)))
         self.request_tokens[key] = int(tokens)
         self.request_valid_tokens[key] = eff_valid
         self.request_phases[key] = str(phase or "decode")
-        self.request_query_tokens[key] = int(candidate["query_tokens"])
+        self.request_query_tokens[key] = int(candidate.query_tokens)
         self.request_versions[key] = self.request_versions.get(key, 0) + 1
         if changed:
             self.budget_version += 1
@@ -342,10 +358,7 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
         released = max(0.0, before - self._replica_occupied(replica))
         if any(size > 0.0 for size in sizes):
             self.budget_version += 1
-            self.release_events.append({
-                "kind": "request", "replica": replica, "request": request,
-                "stages": sizes, "released_bytes": released,
-            })
+            self.release_events.append(_Release(replica, released, _RequestRelease(request, sizes)))
 
     def release(self, replica: int, request: str) -> None:
         """Retire a request without clearing unfinished async consumers.
@@ -386,13 +399,6 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
         self.async_consumer_holds.pop(key, None)
         self.retired_requests.discard(key)
         self._free_request(replica, request)
-
-    def _hold_binding(self, storage: str | None, ranges: _RangesInput | None, generation: int | None, event: _HoldEvent | None) -> tuple[tuple[str, _HoldBindingValue], ...]:
-        return (
-            ("event", event), ("generation", generation),
-            ("ranges", tuple(row if isinstance(row, (int, float)) else tuple(row) for row in ranges or ())),
-            ("storage", storage),
-        )
 
     def _retain_typed_readers(self, replica: int, grant: str, consumer: str,
                               event: _HoldEvent | None) -> tuple[ReaderKey, ...] | None:
@@ -449,32 +455,31 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
             if record is None:
                 return False
             if rank is not None:
-                record_rank = record.get("rank")
+                record_rank = _slot_value(record.rank)
                 if record_rank is None or int(rank) != int(record_rank):
                     return False
-            record_generation = record["generation"]
+            record_generation = _slot_value(record.generation)
             if generation is not None and record_generation is not None and generation != record_generation:
                 return False
             ref_ranges = (
-                _half_open_ranges(ranges, record["bytes"])
-                if ranges is not None else record.get("_ranges"))
+                _half_open_ranges(ranges, record.bytes)
+                if ranges is not None else record.ref_ranges)
             ref = self._make_ref(
-                replica, rank=record.get("rank"), stage=record["stage"],
-                storage=record.get("storage"), tier=record.get("tier", "hbm"),
-                physical_key=record.get("physical_key"),
-                generation=record.get("generation"),
-                size=record["bytes"], ranges=ref_ranges,
-                host_bytes=record.get("host_bytes", 0.0))
+                replica, rank=_slot_value(record.rank), stage=record.stage,
+                storage=_slot_value(record.storage), tier=record.tier,
+                physical_key=record.physical_key,
+                generation=_slot_value(record.generation),
+                size=record.bytes, ranges=ref_ranges,
+                host_bytes=record.host_bytes)
             readers = self._grant_readers.get((replica, str(grant)))
             existing = readers.get(consumer) if readers else None
             if existing is not None:
                 return (
-                    existing.get("ref") == ref
-                    and existing.get("generation") == generation
-                    and existing.get("event") == event
-                    and existing.get("storage") == storage
-                    and tuple(existing.get("ranges") or ())
-                    == tuple(ref_ranges or ()))
+                    existing.ref == ref
+                    and _slot_value(existing.generation) == generation
+                    and _slot_value(existing.event) == event
+                    and _slot_value(existing.storage) == storage
+                    and existing.ranges == ref_ranges)
             holder = self._grant_reader_holder(replica, str(grant), consumer)
             hbm, candidate_host = self._state_usage(extra_holders=[(holder, (ref,))])
             if not self._usage_budget_ok(hbm, candidate_host) or self._additional_pool_shortfalls([(holder, (ref,))]):
@@ -484,12 +489,12 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
             if typed_readers is None:
                 return False
             self._set_ref(holder, (ref,))
-            self._grant_readers.setdefault(
-                (replica, str(grant)), {})[consumer] = {
-                "ref": ref, "generation": generation, "event": event,
-                "storage": storage, "ranges": tuple(ref_ranges or ()),
-                "rank": ref.rank, "readers": typed_readers,
-            }
+            self._grant_readers.setdefault((replica, str(grant)), {})[consumer] = _GrantReader(
+                ref=ref, generation=Slot.of(generation) if generation is not None else EMPTY_SLOT,
+                event=Slot.of(event) if event is not None else EMPTY_SLOT,
+                storage=Slot.of(storage) if storage is not None else EMPTY_SLOT,
+                ranges=ref_ranges, readers=typed_readers,
+            )
             self._sync_usage()
             self.budget_version += 1
             return True
@@ -508,12 +513,13 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
         rank_staging = self.logical_staging_rank.get(key)
         if rank_staging is None:
             rank_staging = self._replicate_ranks(staging)
-        binding = self._hold_binding(storage, ranges, generation, event)
         snapshot = _HoldSnapshot(
-            tuple(stages), float(host), self.request_versions.get(key, 0),
-            tuple(staging), binding,
-            tuple(tuple(row) for row in rank_stages),
-            tuple(tuple(row) for row in rank_staging),
+            tuple(stages), float(host), self.request_versions.get(key, 0), tuple(staging),
+            tuple(tuple(row) for row in rank_stages), tuple(tuple(row) for row in rank_staging),
+            tuple(row if isinstance(row, (int, float)) else tuple(row) for row in ranges or ()),
+            storage=Slot.of(storage) if storage is not None else EMPTY_SLOT,
+            generation=Slot.of(generation) if generation is not None else EMPTY_SLOT,
+            event=Slot.of(event) if event is not None else EMPTY_SLOT,
         )
         holds = self.async_consumer_holds.get(key)
         existing_hold = holds.get(consumer) if holds else None
@@ -543,11 +549,10 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
                 # rank-qualified completion belongs to an explicit reader.
                 return False
             snapshot = holds[consumer]
-            binding = dict(snapshot.binding)
-            bound_generation = binding.get("generation")
+            bound_generation = _slot_value(snapshot.generation)
             if generation is not None and isinstance(bound_generation, int) and generation != bound_generation:
                 return False
-            bound_event = binding.get("event")
+            bound_event = _slot_value(snapshot.event)
             if event is not None and event != bound_event:
                 return False
             before = self._replica_occupied(replica)
@@ -577,15 +582,10 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
                     physical_ranks=physical_ranks,
                     staging_ranks=staging_ranks)
                 self.budget_version += 1
-            self.release_events.append({
-                "kind": "async_consumer", "replica": replica,
-                "request": request, "consumer": consumer,
-                "stages": snapshot.stages, "host_dram": snapshot.host_dram,
-                "staging": snapshot.staging, "version": snapshot.version,
-                "binding": dict(snapshot.binding),
-                "released_bytes": max(
-                    0.0, before - self._replica_occupied(replica)),
-            })
+            self.release_events.append(_Release(
+                replica, max(0.0, before - self._replica_occupied(replica)),
+                _ConsumerRelease(request, consumer, snapshot),
+            ))
             return True
         return self.release_grant_reader(
             replica, request, consumer, generation=generation, event=event,
@@ -600,19 +600,19 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
         if not readers or consumer not in readers:
             return False
         snapshot = readers[consumer]
-        if rank is not None and int(snapshot["ref"].rank) != int(rank):
+        if rank is not None and int(snapshot.ref.rank) != int(rank):
             return False
-        bound_generation = snapshot.get("generation")
+        bound_generation = _slot_value(snapshot.generation)
         if (generation is not None and bound_generation is not None
                 and int(generation) != int(bound_generation)):
             return False
-        bound_event = snapshot.get("event")
+        bound_event = _slot_value(snapshot.event)
         if event is not None and event != bound_event:
             return False
         if self.ledger_domain is not None:
             from ..runtime.ledger import Ledger as _Ledger
             from ..runtime.ledger import LedgerError
-            for reader_key in snapshot.get("readers", ()):
+            for reader_key in snapshot.readers:
                 with contextlib.suppress(LedgerError):
                     _Ledger.retire_reader(self.runtime_state.value, reader_key)
         before_hbm, before_host = self._state_usage()
@@ -623,12 +623,7 @@ class _MemoryRequestsMixin(_MemoryCacheMixin, _MemoryGrantsMixin, Protocol):
         self._sync_usage()
         after_hbm, after_host = self._state_usage()
         released_bytes = self._freed_total_bytes(before_hbm, before_host, after_hbm, after_host)
-        self.release_events.append({
-            "kind": "grant_reader", "replica": replica,
-            "grant": grant, "consumer": consumer,
-            "binding": snapshot,
-            "released_bytes": released_bytes,
-        })
+        self.release_events.append(_Release(replica, released_bytes, _ReaderRelease(grant, consumer, snapshot)))
         self.budget_version += 1
         return True
 

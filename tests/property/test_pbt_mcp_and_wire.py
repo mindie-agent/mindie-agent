@@ -78,6 +78,7 @@ _ALL_FAMILIES_WITH_OPENCODE: tuple[tuple[AdapterFamily, DialectVariant], ...] = 
     ("canonical", "canonical"),
     ("canonical", "opencode"),
     ("claude_wb", "cc"),
+    ("claude_wb", "zcode"),
     ("agy", "agy"),
     ("codex", "codex"),
     ("kimi", "kimi"),
@@ -145,10 +146,9 @@ _MINDIE_ERROR_MODULES: tuple[str, ...] = (
     "mindie_agent.install.channel",
     "mindie_agent.offload.executor",
     "mindie_agent.offload.router",
+    "mindie_agent.sim.cli.ceiling",
     "mindie_agent.workflows.api",
     "mindie_agent.workflows.calibrate_stack",
-    "mindie_agent.workflows.model_advisor",
-    "mindie_agent.workflows.model_ceiling",
 )
 
 
@@ -302,6 +302,11 @@ def _instantiate_mindie_core_error(
         return cls(msg)  # type: ignore[call-arg]
     if name == "ManagedLeaseReleaseError":
         return cls(f"lease-{rng.randint(1, 99)}", "ascend-a2-01", msg)  # type: ignore[call-arg]
+    if name == "ReconciliationCapabilityGap":
+        return cls(
+            capability="capture", entry="reconcile", kind="unsupported", code="CAPTURE_UNAVAILABLE",
+            message=msg, affected_results=("alignment",),
+        )
     if name in (
         "ContainerProvisionError",
         "GangLeaseError",
@@ -344,6 +349,11 @@ def _instantiate_mindie_core_error(
         return cls(cid, msg)  # type: ignore[call-arg]
     if name == "CalibrationSkuMismatchError":
         return cls("Ascend910B4", "Ascend910_9392")  # type: ignore[call-arg]
+    if name == "ReconciliationCapabilityGap":
+        return cls(  # type: ignore[call-arg]
+            capability="subgraph", entry="reconcile", kind="unsupported",
+            code="RECONCILIATION_CAPABILITY_GAP", message=msg, affected_results=("alignment",),
+        )
     # Generic fallback for any newly added MindieCoreError subclass.
     try:
         return cls(msg, error_code="PBT_GENERIC_ERROR")
@@ -861,20 +871,14 @@ def test_pbt_codex_18_workflow_strict_params(
 
     def _gen(rng: random.Random) -> dict[str, Any]:
         base = gen_mcp_params(rng)
-        batch_a, seq_a = rng.randint(1, 16), rng.choice((128, 512, 1024, 2048))
-        batch_b, seq_b = batch_a + 1, rng.choice((256, 1024, 4096))
-        base["shape_objs"] = [
-            {"batch": batch_a, "seq": seq_a},
-            {"batch": batch_b, "seq": seq_b},
-        ]
         base["wf_action"] = rng.choice(("list", "status", "inspect", "abort", "resume", "reconcile"))
+        base["profile"] = rng.choice(("quick", "standard", "full"))
         return base
 
     def _prop(sample: dict[str, Any]) -> None:
         bool_str: str = sample["bool_str"]
         unknown_key: str = sample["unknown_key"]
         structured_val: dict[str, Any] = sample["structured_val"]
-        shape_objs: list[dict[str, int]] = sample["shape_objs"]
 
         # 1. Direct structured JSON encoder: ALWAYS valid JSON, NEVER Python repr single quotes!
         encoded_struct = _encode_workflow_cli_value(structured_val)
@@ -940,21 +944,19 @@ def test_pbt_codex_18_workflow_strict_params(
                     },
                 },
             },
-            # (e) Structured shapes list -> executes a real CLI dry run.
+            # (e) Dry-run calibrate-stack -> executes a real CLI dry run with 0 state writes.
             {
                 "jsonrpc": "2.0",
-                "id": "shapes-json",
+                "id": "dry-run-check",
                 "method": "tools/call",
                 "params": {
                     "name": "mindie_workflow",
                     "arguments": {
                         "action": "start",
-                        "workflow": "profile-capture",
-                        "campaign_id": "shapes-preview",
+                        "workflow": "calibrate-stack",
+                        "campaign_id": "calibrate-preview",
                         "params": {
-                            "mode": "msprof",
-                            "command": "python infer.py",
-                            "shapes": shape_objs,
+                            "profile": sample["profile"],
                             "dry_run": True,
                         },
                     },
@@ -988,15 +990,15 @@ def test_pbt_codex_18_workflow_strict_params(
             assert isinstance(repair, dict) and repair["field"] == f"params.{unknown_key}"
             assert repair["problem"] == "unknown_parameter"
 
-        # The real CLI expands both JSON shape objects into capture units.
-        res_shapes = by_id["shapes-json"]
-        assert res_shapes["isError"] is False
-        preview = json.loads(res_shapes["content"][0]["text"])
+        # The real CLI executes an ephemeral calibrate-stack dry run without creating campaign state.
+        res_dry = by_id["dry-run-check"]
+        assert res_dry["isError"] is False
+        preview = json.loads(res_dry["content"][0]["text"])
         assert preview["ephemeral_dry_run"] is True
         counts = preview["payload"]["counts"]
-        assert counts["would_execute"] == len(shape_objs) + 4
+        assert counts["would_execute"] >= 1
         assert counts["would_skip_cache"] == 0
-        assert not (state_dir / "shapes-preview").exists()
+        assert not (state_dir / "calibrate-preview").exists()
 
     for_all(_gen, _prop, examples=12, name="codex_18_workflow_strict_params", shrink=_no_shrink)
 
@@ -1120,7 +1122,7 @@ def test_pbt_p1_3_abort_state_machine_contract(tmp_path: Path) -> None:
     def _seed_campaign(state_dir: Path, cid: str, scenario: str) -> Path:
         kernel = wf_kernel.CampaignKernel(state_dir=state_dir)
         spec = CampaignSpec(
-            workflow_type=WorkflowType.PROFILE_CAPTURE,
+            workflow_type=WorkflowType.CALIBRATE_STACK,
             campaign_id=cid,
             env_fingerprint_id="env-pbt-abort",
             stages=(StageSpec(stage_id="S1", stage_order=0),),
@@ -1213,7 +1215,7 @@ def test_pbt_p1_3_abort_state_machine_contract(tmp_path: Path) -> None:
 
         if scenario == "active_draining":
             live_spec = CampaignSpec(
-                workflow_type=WorkflowType.PROFILE_CAPTURE,
+                workflow_type=WorkflowType.CALIBRATE_STACK,
                 campaign_id=cid,
                 env_fingerprint_id="env-pbt-live",
                 stages=(StageSpec(stage_id="S1", stage_order=0),),
@@ -1394,9 +1396,8 @@ def test_pbt_rt_p2_001_strict_bool_enforcement(tmp_path: Path) -> None:
         ("start", "calibrate-stack", "dry_run"),
         ("start", "calibrate-stack", "sync"),
         ("start", "calibrate-stack", "with_1layer"),
-        ("start", "profile-capture", "dry_run"),
-        ("start", "model-ceiling", "analytical_preview"),
-        ("start", "model-advisor", "analytical_only"),
+        ("start", "calibrate-stack", "enable_phase_b"),
+        ("start", "calibrate-stack", "require_sim_alignment"),
         ("resume", None, "reconcile_confirmed"),
         ("resume", None, "retry_failed"),
         ("inspect", None, "failed_only"),
@@ -1446,13 +1447,9 @@ def test_pbt_rt_p2_015_dry_run_never_returns_fake_campaign_id(tmp_path: Path) ->
     data_home = tmp_path / "pbt_dry_run"
 
     def _gen(rng: random.Random) -> dict[str, Any]:
-        wf = rng.choice(("calibrate-stack", "profile-capture"))
         explicit_cid = f"explicit-dry-{rng.randint(1, 999)}" if rng.random() < 0.5 else None
-        if wf == "calibrate-stack":
-            params: dict[str, Any] = {"profile": rng.choice(("quick", "standard", "full")), "dry_run": True}
-        else:
-            params = {"mode": "msprof", "command": "python infer.py", "shapes": f"{rng.randint(1, 8)}x{rng.choice((128, 512, 1024))}", "dry_run": True}
-        return {"workflow": wf, "campaign_id": explicit_cid, "params": params, "host": rng.choice(("codex", "cc", "dsh"))}
+        params: dict[str, Any] = {"profile": rng.choice(("quick", "standard", "full")), "dry_run": True}
+        return {"workflow": "calibrate-stack", "campaign_id": explicit_cid, "params": params, "host": rng.choice(("codex", "cc", "dsh"))}
 
     def _prop(sample: dict[str, Any]) -> None:
         wf_args: dict[str, Any] = {"action": "start", "workflow": sample["workflow"], "params": sample["params"]}

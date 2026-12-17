@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.__main__ import main
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.compare.compare import compare_profiles

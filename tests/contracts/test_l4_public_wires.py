@@ -73,7 +73,7 @@ def _export_clean_model_structure() -> dict[str, object]:
     scenario = resolve_scenario(spec)
     step = resolve_step(scenario, PrefillRequest(bs=1, prompt_len=4, prefix_len=0))
     built = build_logical_graph(step)
-    case = built.bridge.case
+    case = built.deployment.as_case()
     graphs = {0: dict(built.nodes_by_rank)[0]}
     raw = build_structure_graph(
         graphs,

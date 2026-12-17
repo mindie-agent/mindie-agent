@@ -31,6 +31,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
     SharedKvParams,
 )
+from mindie_agent.sim.ir.op_enums import KernelFamily
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalTensorLayout
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.attention import ATTENTION_LEAF_DESCRIPTOR
@@ -62,7 +63,7 @@ def _layout(port: TensorPortContract) -> PhysicalTensorLayout:
 
 
 def _op(
-    family: str, implementation: str, symbol: str, spec: LeafKernelSpec,
+    family: KernelFamily, implementation: str, symbol: str, spec: LeafKernelSpec,
     inputs: tuple[TensorPortContract, ...], outputs: tuple[TensorPortContract, ...],
     *, launch_path: symbols.AbiLaunchPath = "aclnn",
 ) -> PhysicalKernelOp:
@@ -91,7 +92,7 @@ def _assert_execution(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: Le
     engine = _typed_engine(hw, (op,))
     done = lower_leaf_program(program, hw).start(engine, op.occurrence_key[-1], engine.submit("ready"))
     engine.advance()
-    assert done.time > 0
+    assert done.time is not None and done.time > 0
     for accesses in _accesses(program).values():
         for access in accesses:
             if access.operand_port.present:
@@ -125,7 +126,46 @@ def test_attention_binds_declared_inputs_output_and_lse() -> None:
 
 
 @pytest.mark.tier0
-def test_qwen3_decode_stream_binds_packed_kv_cache():
+@pytest.mark.parametrize(("sku", "tp", "pin"), [(_A3, 1, "rc1"), (_A5, 2, "nightly")])
+def test_w8a16_attention_preserves_native_activations_and_channel_metadata(sku: str, tp: int, pin: str) -> None:
+    """W8A16 loads [K,N] INT8 weights and two independent native-precision N-vectors."""
+    case = compose_case("qwen3-0.6b", sku, options={
+        "admission_mode": _PROBE, "tp": tp, "layers": 1, "quant": "w8a16", "stack_pin": pin,
+    })
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=3, context=32, scope="model")
+    _, _, graph, plan = compile_origin_step(case, request)
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    for _, nodes in graph.nodes_by_rank:
+        by_id = {n.op_id: n for n in nodes}
+        for name in ("s0.l0.qkv", "s0.l0.o_proj"):
+            assert f"{name}_quant" not in by_id
+            node = by_id[name]
+            assert node.quant.linear_method.value == "w8a16"
+            assert node.quant.compute_dtype.value is DTypeCode.BF16
+            assert not node.quant.activation_scale_format.present
+    for _, kernels in plan.kernels_by_rank:
+        for name in ("s0.l0.qkv", "s0.l0.o_proj"):
+            op, = (k for k in kernels if k.occurrence_key[-1] == name)
+            assert op.abi_binding.aclnn_symbol == symbols.WeightQuantBatchMatmulV2
+            assert isinstance(op.spec, MatrixKernelSpec) and not op.spec.transpose_b
+            x, w, scale, offset = op.input_ports
+            # O consumes a [T,H,D] attention result viewed as [T,H*D] by GEMM.
+            assert x.logical_shape[0] == 3 and prod(x.logical_shape[1:]) == op.spec.k
+            capture = dict(plan.capture_declarations)[op.occurrence_key[0], name]
+            assert op.spec.m == 3
+            assert capture.bucket.value == 4
+            assert x.physical_shape == (capture.bucket.value, op.spec.k)
+            assert w.dtype is DTypeCode.INT8 and w.logical_shape == (op.spec.k, op.spec.n)
+            assert (scale.port_name, offset.port_name) == ("antiquant_scale", "antiquant_offset")
+            assert scale.logical_shape == offset.logical_shape == (op.spec.n,)
+            assert x.dtype is scale.dtype is offset.dtype is op.output_ports[0].dtype is DTypeCode.BF16
+            assert scale.payload_bytes == offset.payload_bytes == 2 * op.spec.n
+            assert op.implicit_weight_scale_bytes == w.scale_bytes == 0
+
+
+@pytest.mark.tier0
+def test_qwen3_decode_stream_binds_packed_kv_cache() -> None:
     case = compose_case("qwen3-32b", _A5, options={"admission_mode": _PROBE, "tp": 4, "layers": 1, "quant": "bf16"})
     request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=4096, scope="body")
     _, env, _, plan = compile_origin_step(case, request)
@@ -139,9 +179,9 @@ def test_qwen3_decode_stream_binds_packed_kv_cache():
     assert (append.producer_op_id, append.producer_port_name) == ("s0.l0.kv_cache_store", "output")
     # A full paged-history read must not alias the just-appended tokens at offset zero.
     assert all(access.logical_bytes > append.physical_bytes for access in reads)
-    assert {_access_stream(op, stream, access, {})[2].backing_allocation for access in reads} == {
-        "history:0:0:s0.l0.attn:kv_cache",
-    }
+    for access in reads:
+        history = _access_stream(op, stream, access, {})
+        assert history is not None and history[2].backing_allocation == "history:0:0:s0.l0.attn:kv_cache"
 
 
 @pytest.mark.tier0
@@ -230,9 +270,9 @@ def test_flat_quant_binds_activation_and_kronecker_factors() -> None:
     _assert_execution(op, hw, program)
 
 
-# Full 725-file scan_tree(root) AST typing scan exceeds 60s under A3 -n 64 concurrency.
+# The whole-tree semantic index takes about 185 s on the ARM CPU runner.
 @pytest.mark.tier1
-@pytest.mark.case_timeout(120)
+@pytest.mark.case_timeout(300)
 def test_dense_leaf_has_zero_ast_typing_debt() -> None:
     root = Path(__file__).resolve().parents[3]
     dense = "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py"

@@ -1,9 +1,9 @@
-# Installation, Eight-Host Setup & Atomic Updates
+# Installation, Nine-Host Setup & Atomic Updates
 
 [简体中文](./install-and-update.md) | **English** · [Docs Home](./README.en.md) · [Architecture](./architecture.en.md) · [CLI & MCP](./cli-and-mcp.en.md) · [Enterprise & Air-Gap](./install/enterprise-network.en.md) · [Glossary](./glossary.en.md)
 
 > [!TIP]
-> **Zero Host Pollution, Zero Login Gate, Instant Rollback**: MindIE-Agent installs into a self-contained directory without touching system Python or project virtual environments, carries zero `torch` / `torch_npu` control-plane dependencies, and requires no `gh` or forge login. A single install registers one permanent **Stable Entry Shim** across **8 AI coding hosts**, enabling **Dual-Slot Atomic Upgrade & Rollback** without ever rewriting host config files.
+> **Zero Host Pollution, Zero Login Gate, Instant Rollback**: MindIE-Agent installs into a self-contained directory without touching system Python or project virtual environments, carries zero `torch` / `torch_npu` control-plane dependencies, and requires no `gh` or forge login. A single install registers one permanent **Stable Entry Shim** across **9 AI coding hosts**, enabling **Dual-Slot Atomic Upgrade & Rollback** without ever rewriting host config files.
 
 Deploying behind a corporate TLS-inspecting proxy, custom Root CA, internal PyPI mirror, or fully air-gapped enclave? Jump straight to the [Enterprise Network & Air-Gap Deployment Guide](./install/enterprise-network.en.md).
 
@@ -62,13 +62,13 @@ mindie install --host codex,cc,agy --surface all,workflow
 
 ---
 
-## Eight-Host Auto-Detection & Silent Integration
+## Nine-Host Auto-Detection & Silent Integration
 
-MindIE-Agent compiles a single source-of-truth manifest (`plugins/ssot.yaml`) into deterministic integrations for **8 AI coding hosts**:
+MindIE-Agent compiles a single source-of-truth manifest (`plugins/ssot.yaml`) into deterministic integrations for **9 AI coding hosts**:
 
 - **Stable Entry Shim (`current/mindie_shim.py`)**: Every host configuration points permanently to `$MINDIE_DATA_HOME/current/mindie_shim.py` — never to versioned slot paths — so runtime upgrades and rollbacks never rewrite host configuration files.
 - **Silent Default-On Progressive Disclosure**: Compiled host skill routing stays compact (`<= 20` lines, `<= 600` tokens) with zero slash-command activation hurdles — automatically engaging on Ascend tasks while staying completely out of the way in non-Ascend workspaces.
-- **Zero-Overhead Hook Posture**: Seven hosts register **0 hooks** (`0 ms` idle turn overhead); only `codex` registers a single native 3-second `Interrupt` hook to cascade user cancellations to active remote commands.
+- **Zero-Overhead Hook Posture**: Eight hosts register **0 hooks** (`0 ms` idle turn overhead); only `codex` registers a single native 3-second `Interrupt` hook to cascade user cancellations to active remote commands.
 
 | Host ID | Host Name | Supported SemVer | MCP Registration | Hooks | Platform & Integration Highlights |
 | --- | --- | --- | --- | --- | --- |
@@ -80,6 +80,7 @@ MindIE-Agent compiles a single source-of-truth manifest (`plugins/ssot.yaml`) in
 | `wb` | **Tencent WorkBuddy** | `>=5.0.0,<9.0.0` | `static_multi_manifest` | `0` | Transactional multi-account backup & rollback; detects `/Applications/WorkBuddy.app` |
 | `oc` | **OpenCode** | `>=2.0.0,<5.0.0` | `programmatic_esm` | `0` | Uses `@mindie-agent/host-js` windowless spawning and `mtimeMs` context caching |
 | `omp` | **Oh-My-Pi (OMP)** | `>=0.1.0,<30.0.0` | `static_json_abs_path` | `0` | Absolute-path JSON + `./index.ts` linked windowlessly via `omp plugin link` |
+| `zcode` | **ZCode** | `>=0.1.0,<10.0.0` | `static_json_abs_path` | `0` | Atomically merges `mcp.servers` in `~/.zcode/cli/config.json` + `~/.zcode/skills/`; auto-detects `zcode` CLI and macOS `/Applications/ZCode.app` |
 
 ---
 
@@ -96,7 +97,7 @@ $MINDIE_CONFIG_HOME/                    # Default: ~/.mindie
 └── ssh/                                # Managed Ed25519 keys & SSH auth profiles
 
 $MINDIE_DATA_HOME/                      # POSIX: ~/.local/share/mindie-agent | Win: %LOCALAPPDATA%\mindie-agent
-├── current/mindie_shim.py              # Permanent cross-platform entry shim referenced by all 8 hosts
+├── current/mindie_shim.py              # Permanent cross-platform entry shim referenced by all 9 hosts
 ├── bin/mindie-agent, bin/mindie        # CLI wrappers (+ .cmd on Windows)
 ├── cache/update-state.json             # Throttled 24h async update-check state
 └── runtime/
@@ -138,7 +139,7 @@ If uninstall defers runtime slots that are still in use, wait for their processe
 
 | Platform | Key Behavior & Operational Guidance |
 | --- | --- |
-| **macOS**<br/>*(Apple Silicon / Intel)* | Discovers CLI hosts on `PATH` plus desktop bundles under `/Applications/Antigravity.app` and `/Applications/WorkBuddy.app`. Connects over SSH to remote Ascend clusters and runs `mindie sim` locally on CPU. |
+| **macOS**<br/>*(Apple Silicon / Intel)* | Discovers CLI hosts on `PATH` plus desktop bundles under `/Applications/Antigravity.app`, `/Applications/WorkBuddy.app`, and `/Applications/ZCode.app`. Connects over SSH to remote Ascend clusters and runs `mindie sim` locally on CPU. |
 | **Linux**<br/>*(x86_64 / ARM64)* | Runs cleanly in user space on laptops, jump hosts, Ascend bare-metal servers, or containers — zero `systemd` services, zero background daemons, and zero root privileges required. |
 | **WSL2**<br/>*(Ubuntu / Linux)* | **Keep `MINDIE_DATA_HOME` on native Linux `ext4`** (such as `~/.local/share/mindie-agent`). Because SQLite WAL locking is unsafe over 9p/DrvFS mounts, MindIE-Agent proactively rejects `/mnt/c/...` targets (`DRVFS_UNSUPPORTED`, exit `10`) and filters out Windows `.exe`/`.cmd` shims on `/mnt/*`. |
 | **Windows 11**<br/>*(PowerShell 5.1+ / 7+)* | Skips 0-byte Microsoft Store `WindowsApps` Python stubs, launches signed `python.exe -B -X utf8` with `CREATE_NO_WINDOW` (zero console popups), tolerates PowerShell 5.1 UTF-8 BOM configs alongside GBK/CP936 consoles, and applies bounded jittered retries for transient NTFS `WinError 5/32/33` and `_wopen EACCES` on atomic replace/read. If `LongPathsEnabled=0` and your user profile path is long, set a short `$env:MINDIE_DATA_HOME = "C:\ma"` before installing (see [Windows Long Paths](./install/enterprise-network.en.md#windows-long-paths)). |
@@ -150,7 +151,7 @@ If uninstall defers runtime slots that are still in use, wait for their processe
 Whenever you want to verify local slot integrity, host registrations, SSH reachability, or corporate proxy/CA trust, run the **strictly read-only** `mindie doctor` command:
 
 ```bash
-# 1. Audit local runtime slots, 8-host shims, KB index, and diagnostics health
+# 1. Audit local runtime slots, 9-host shims, KB index, and diagnostics health
 mindie doctor
 
 # 2. Probe registered remote Ascend hosts via parallel BatchMode SSH (<= 15s budget)

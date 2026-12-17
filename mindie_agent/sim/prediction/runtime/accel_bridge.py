@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 from . import accel_build, accel_cache, accel_loader
 from .accel_loader import AccelUnavailable, load_library
-from .accel_runtime import NativeRuntime, coupled_placement_proportional
+from .accel_runtime import NativeRuntime
 from .accel_sync import (
     adopt_frontier,
     can_rearm,
@@ -208,8 +208,6 @@ def _remaining_shapes_valid(engine: NativeRuntime, task: _Task) -> bool:
             return False
         if any(type(unit) is not int or unit < 0 or unit >= limit for unit in units):
             return False
-    if task.coupled and task.placement and len(task.remaining) > 1:
-        return coupled_placement_proportional(engine, task)
     return True
 
 
@@ -915,8 +913,6 @@ class NativeBackend:
                 return _Compatibility.CHECK_PAYLOAD
             if pd.get(rk) != rv:
                 return _Compatibility.CHECK_PAYLOAD
-        if prep.coupled and prep.placement and engine._partial_placed_live:
-            return _Compatibility.CHECK_PAYLOAD
         ver = engine._resource_version
         if self._prep_cache_ver != ver:
             self._prep_ok_cache.clear()

@@ -85,7 +85,8 @@ from mindie_agent.install.shim import (
     shim_path_for,
 )
 
-_ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", "mindie-optimize", "mindie-workflows")
+_ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", "mindie-swarm")
+_LEGACY_SKILL_NAMES: tuple[str, ...] = ("mindie-optimize", "mindie-workflows")
 _CODEX_MCP_KEY: str = "mindie_agent"
 _CODEX_TOML_START: str = "# mindie-agent:start"
 _CODEX_TOML_END: str = "# mindie-agent:end"
@@ -158,6 +159,7 @@ __all__ = (
     "OmpHostInstaller",
     "OpenCodeHostInstaller",
     "WorkBuddyHostInstaller",
+    "ZCodeHostInstaller",
     "get_host_installer",
     "get_host_installers",
     "register_kimi_via_loopback",
@@ -355,18 +357,97 @@ def _unmerge_mcp_json(
     return [target_path]
 
 
+def _merge_nested_mcp_servers_json(
+    target_path: Path,
+    server_name: str,
+    server_entry: Mapping[str, Any],
+    writer: _TransactionalWriter,
+) -> None:
+    """Atomically merge `mcp.servers.<server_name>` into a JSON config, preserving all unrelated keys."""
+    existing, err = _read_json_safe(target_path)
+    if existing is None:
+        if err != "missing":
+            raise PreconditionError(
+                "HOST_CONFIG_CORRUPT",
+                f"Cannot merge MCP config at {target_path}: {err}",
+                f"Fix JSON syntax in {target_path} before reinstalling.",
+            )
+        doc: dict[str, Any] = {}
+    else:
+        doc = dict(existing)
+
+    raw_mcp = doc.get("mcp")
+    if raw_mcp is not None and not isinstance(raw_mcp, dict):
+        raise PreconditionError(
+            "HOST_CONFIG_CORRUPT",
+            f"Expected JSON object for 'mcp' in {target_path}, got {type(raw_mcp).__name__}.",
+            f"Fix the 'mcp' field in {target_path} before reinstalling.",
+        )
+    mcp_obj = dict(raw_mcp) if isinstance(raw_mcp, dict) else {}
+    raw_servers = mcp_obj.get("servers")
+    if raw_servers is not None and not isinstance(raw_servers, dict):
+        raise PreconditionError(
+            "HOST_CONFIG_CORRUPT",
+            f"Expected JSON object for 'mcp.servers' in {target_path}, got {type(raw_servers).__name__}.",
+            f"Fix the 'mcp.servers' field in {target_path} before reinstalling.",
+        )
+    servers = dict(raw_servers) if isinstance(raw_servers, dict) else {}
+    servers[server_name] = dict(server_entry)
+    mcp_obj["servers"] = servers
+    doc["mcp"] = mcp_obj
+    writer.write_text(target_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+
+
+def _unmerge_nested_mcp_servers_json(
+    target_path: Path,
+    server_names: tuple[str, ...] = ("mindie-agent", "mindie_agent"),
+    *,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Remove only MindIE entries from `mcp.servers` in a JSON config while preserving all user entries."""
+    doc, _err = _read_json_safe(target_path)
+    if doc is None:
+        return []
+    mcp_obj = doc.get("mcp")
+    if not isinstance(mcp_obj, dict):
+        return []
+    servers = mcp_obj.get("servers")
+    if not isinstance(servers, dict):
+        return []
+    removed = False
+    new_servers = dict(servers)
+    for name in server_names:
+        if name in new_servers:
+            new_servers.pop(name, None)
+            removed = True
+    if not removed:
+        return []
+    if not dry_run:
+        new_doc = dict(doc)
+        new_mcp = dict(mcp_obj)
+        new_mcp["servers"] = new_servers
+        new_doc["mcp"] = new_mcp
+        atomic_write_text(target_path, json.dumps(new_doc, indent=2, ensure_ascii=False) + "\n")
+    return [target_path]
+
+
 def _copy_native_skills(
     bundle: Mapping[str, str],
     skills_dir: Path,
     writer: _TransactionalWriter,
 ) -> None:
-    """Copy all compiled skills (`mindie-agent`, `mindie-optimize`, `mindie-workflows`) into native host skills dir."""
+    """Copy compiled skills (`mindie-agent`, `mindie-swarm`) + optional Codex openai.yaml into native host skills dir."""
     for sname in _ALL_SKILL_NAMES:
-        suffix = f"skills/{sname}/SKILL.md"
-        for rel_key, content in bundle.items():
-            if rel_key.replace("\\", "/").endswith(suffix):
-                writer.write_text(skills_dir / sname / "SKILL.md", content)
-                break
+        for rel_suffix, dst_rel in (
+            (f"skills/{sname}/SKILL.md", Path(sname) / "SKILL.md"),
+            (f"skills/{sname}/agents/openai.yaml", Path(sname) / "agents" / "openai.yaml"),
+        ):
+            for rel_key, content in bundle.items():
+                if rel_key.replace("\\", "/").endswith(rel_suffix):
+                    writer.write_text(skills_dir / dst_rel, content)
+                    break
+    for legacy in _LEGACY_SKILL_NAMES:
+        _remove_tree_safe(skills_dir / legacy)
 
 
 def _is_junction_target(target: str) -> bool:
@@ -452,9 +533,9 @@ def _mcp_json_has_mindie(path: Path, server_names: tuple[str, ...] = ("mindie-ag
 
 
 def _remove_native_skills(skills_dir: Path, *, dry_run: bool = False) -> list[Path]:
-    """Remove only MindIE-owned skill directories from a host skills dir (never touches user skills)."""
+    """Remove only MindIE-owned skill directories (incl. retired legacy names) from a host skills dir."""
     removed: list[Path] = []
-    for sname in _ALL_SKILL_NAMES:
+    for sname in (*_ALL_SKILL_NAMES, *_LEGACY_SKILL_NAMES):
         removed.extend(_remove_tree_safe(skills_dir / sname, dry_run=dry_run))
     return removed
 
@@ -862,6 +943,9 @@ def _write_compiled_bundle(
     root_dir: Path,
     writer: _TransactionalWriter,
 ) -> None:
+    for base in (root_dir / "skills", root_dir / "plugins" / "mindie-agent" / "skills"):
+        for legacy in _LEGACY_SKILL_NAMES:
+            _remove_tree_safe(base / legacy)
     for rel_path, content in sorted(bundle.items()):
         target = root_dir / rel_path
         if rel_path.replace("\\", "/") == ".codebuddy-plugin/marketplace.json":
@@ -1181,7 +1265,7 @@ def register_kimi_via_loopback(
 
 
 _MAC_APPLICATIONS_DIR = Path("/Applications")
-_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app"}
+_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app", "zcode": "ZCode.app"}
 
 
 def _mac_host_binary(host_id: HostId) -> Path | None:
@@ -1354,7 +1438,7 @@ def _codex_marketplace_matches(marketplace: Mapping[str, Any], bundle: Path) -> 
 
 
 class CodexHostInstaller(_BaseHostInstaller):
-    """Codex host driver: native `config.toml` + `$CODEX_HOME/hooks.json` + 3 skills + 660s MCP."""
+    """Codex host driver: native `config.toml` + `$CODEX_HOME/hooks.json` + 2 skills + 660s MCP."""
 
     _host_id: HostId = "codex"
     _hooks_count: int = 1
@@ -1462,7 +1546,7 @@ class CodexHostInstaller(_BaseHostInstaller):
                 OutcomeState.SUCCEEDED,
                 writer.written_paths,
                 True,
-                f"Configured Codex MCP, 1 Interrupt hook and 3 skills ({len(toml_env_vars)} platform env_vars). {health.details}",
+                f"Configured Codex MCP, 1 Interrupt hook and 2 skills ({len(toml_env_vars)} platform env_vars). {health.details}",
                 native_discovery=health.native_discovery,
             )
         except TimeoutError:
@@ -1842,7 +1926,7 @@ class ClaudeCodeHostInstaller(_BaseHostInstaller):
             return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, str(exc))
         return HostInstallReceipt(
             self._host_id, OutcomeState.SUCCEEDED, (*writer.written_paths, *touched), True,
-            f"Registered and enabled Claude plugin {_MINDIE_PLUGIN_ID} (1 MCP, 3 skills, 0 hooks).",
+            f"Registered and enabled Claude plugin {_MINDIE_PLUGIN_ID} (1 MCP, 2 skills, 0 hooks).",
             native_discovery="verified",
         )
 
@@ -1935,13 +2019,13 @@ class ClaudeCodeHostInstaller(_BaseHostInstaller):
         if status != "healthy":
             return HostHealthItem(self._host_id, status, detail, remediation=repair)
         return HostHealthItem(
-            self._host_id, "healthy", f"Claude plugin {_MINDIE_PLUGIN_ID} is enabled (1 MCP, 3 skills, 0 hooks).",
+            self._host_id, "healthy", f"Claude plugin {_MINDIE_PLUGIN_ID} is enabled (1 MCP, 2 skills, 0 hooks).",
             native_discovery="verified",
         )
 
 
 class AntigravityHostInstaller(_BaseHostInstaller):
-    """Google Antigravity (`agy`) driver: absolute non-generational path, 3 skills, `disable-slash-command: true`, 0 hooks."""
+    """Google Antigravity (`agy`) driver: absolute non-generational path, 2 skills, `disable-slash-command: true`, 0 hooks."""
 
     _host_id: HostId = "agy"
     _hooks_count: int = 0
@@ -1993,7 +2077,7 @@ class AntigravityHostInstaller(_BaseHostInstaller):
                 OutcomeState.SUCCEEDED,
                 writer.written_paths,
                 True,
-                "Configured AGY plugin & 3 skills with absolute non-generational entry (0 hooks).",
+                "Configured AGY plugin & 2 skills with absolute non-generational entry (0 hooks).",
             )
         except TimeoutError:
             writer.rollback()
@@ -2064,7 +2148,7 @@ class AntigravityHostInstaller(_BaseHostInstaller):
         status, detail = _check_command_health(cmd, srv.get("args"), host_id="agy", platform_kind=self._platform())
         if status != "healthy":
             return HostHealthItem(self._host_id, status, detail)
-        return HostHealthItem(self._host_id, "healthy", "agy plugin bundle configured (absolute entry, 3 skills, 0 hooks).")
+        return HostHealthItem(self._host_id, "healthy", "agy plugin bundle configured (absolute entry, 2 skills, 0 hooks).")
 
 
 _DSH_PATCH_START = "# mindie-agent:start"
@@ -2573,7 +2657,7 @@ class DshHostInstaller(_BaseHostInstaller):
 
 
 class KimiHostInstaller(_BaseHostInstaller):
-    """Kimi Code driver: atomic `<KIMI_CODE_HOME>/mcp.json` + all 3 `skills/` registration (0 kimi web spawn)."""
+    """Kimi Code driver: atomic `<KIMI_CODE_HOME>/mcp.json` + 2 `skills/` registration (0 kimi web spawn)."""
 
     _host_id: HostId = "kimi"
     _hooks_count: int = 0
@@ -2656,7 +2740,7 @@ class KimiHostInstaller(_BaseHostInstaller):
                 OutcomeState.SUCCEEDED,
                 writer.written_paths,
                 True,
-                f"Registered Kimi MCP in {mcp_json_path} and 3 skills in {cfg_dir / 'skills'} (660000ms MCP, 0 hooks).",
+                f"Registered Kimi MCP in {mcp_json_path} and 2 skills in {cfg_dir / 'skills'} (660000ms MCP, 0 hooks).",
             )
         except TimeoutError:
             writer.rollback()
@@ -2712,6 +2796,176 @@ class KimiHostInstaller(_BaseHostInstaller):
         if srv.get("toolTimeoutMs") != EXPECTED_TOOL_TIMEOUT_MS:
             return HostHealthItem(self._host_id, "misconfigured", f"kimi toolTimeoutMs={srv.get('toolTimeoutMs')} != 660000")
         return HostHealthItem(self._host_id, "healthy", f"kimi configured at {mcp_json_path} (660000ms MCP, 0 hooks).")
+
+
+_ZCODE_ALLOWED_MCP_KEYS: frozenset[str] = frozenset(
+    {"type", "command", "args", "cwd", "env", "enabled", "timeoutMs"}
+)
+
+
+class ZCodeHostInstaller(_BaseHostInstaller):
+    """ZCode driver: atomic `~/.zcode/cli/config.json` (`mcp.servers`) + `~/.zcode/skills/` registration (0 hooks)."""
+
+    _host_id: HostId = "zcode"
+    _hooks_count: int = 0
+
+    def _config_json_path(self, cfg_dir: Path) -> Path:
+        return cfg_dir / "cli" / "config.json"
+
+    def _plugin_dir(self) -> Path:
+        return resolve_data_home() / "plugins" / "zcode"
+
+    def plan(
+        self,
+        detection: HostDetection,
+        *,
+        shim_path: Path,
+        signed_python: Path,
+        surface: str = "all",
+    ) -> HostInstallPlan:
+        cmd = self._build_mcp_command(
+            shim_path=shim_path,
+            signed_python=signed_python,
+            surface=surface,
+            force_abs=True,
+        )
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        config_json_path = self._config_json_path(cfg_dir)
+        skill_path = cfg_dir / "skills" / "mindie-agent" / "SKILL.md"
+        return HostInstallPlan(
+            host_id=self._host_id,
+            target_paths=(config_json_path, skill_path),
+            mcp_command=cmd,
+            hooks_count=0,
+            skill_path=skill_path,
+            actions=(
+                f"merge_zcode_config_json:{config_json_path}",
+                f"write_zcode_skills:{cfg_dir / 'skills'}",
+            ),
+        )
+
+    def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
+        if deadline.is_expired():
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, "Deadline expired.")
+        cfg_dir = self._config_dir()
+        config_json_path = self._config_json_path(cfg_dir)
+        plugin_dir = self._plugin_dir()
+        writer = _TransactionalWriter()
+        try:
+            ssot = load_ssot()
+            bundle = compile_host_plugin(self._host_id, ssot=ssot, mcp_command=plan.mcp_command)
+            _write_compiled_bundle(bundle, plugin_dir, writer)
+            mcp_doc = json.loads(bundle[".mcp.json"])
+            raw_srv = dict(mcp_doc["mcpServers"][ssot.mcp.server_name])
+            srv_entry = {k: v for k, v in raw_srv.items() if k in _ZCODE_ALLOWED_MCP_KEYS}
+            _merge_nested_mcp_servers_json(config_json_path, ssot.mcp.server_name, srv_entry, writer)
+            _copy_native_skills(bundle, cfg_dir / "skills", writer)
+            return HostInstallReceipt(
+                self._host_id,
+                OutcomeState.SUCCEEDED,
+                writer.written_paths,
+                True,
+                (
+                    f"Registered ZCode MCP in {config_json_path} and {len(_ALL_SKILL_NAMES)} skills "
+                    f"in {cfg_dir / 'skills'} (660000ms MCP, 0 hooks)."
+                ),
+            )
+        except TimeoutError:
+            writer.rollback()
+            raise
+        except (OSError, PreconditionError, ValueError, KeyError) as exc:
+            writer.rollback()
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, (), False, str(exc))
+
+    def uninstall(self, detection: HostDetection, *, dry_run: bool = False) -> HostInstallReceipt:
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        touched: list[Path] = []
+        try:
+            touched.extend(_unmerge_nested_mcp_servers_json(self._config_json_path(cfg_dir), dry_run=dry_run))
+            touched.extend(_remove_native_skills(cfg_dir / "skills", dry_run=dry_run))
+            touched.extend(_remove_tree_safe(self._plugin_dir(), dry_run=dry_run))
+            return HostInstallReceipt(
+                self._host_id,
+                OutcomeState.SUCCEEDED,
+                tuple(touched),
+                True,
+                f"Uninstalled ZCode MindIE integration ({len(touched)} path(s)).",
+            )
+        except TimeoutError:
+            raise
+        except (OSError, PreconditionError) as exc:
+            return HostInstallReceipt(self._host_id, OutcomeState.FAILED, tuple(touched), False, str(exc))
+
+    def _verify_installed_readonly(self, detection: HostDetection) -> HostHealthItem:
+        cfg_dir = detection.config_dir if detection.config_dir is not None else self._config_dir()
+        config_json_path = self._config_json_path(cfg_dir)
+        plugin_dir = self._plugin_dir()
+        doc, err = _read_json_safe(config_json_path)
+        servers = _json_object(_json_object((doc or {}).get("mcp")).get("servers"))
+        has_native = "mindie-agent" in servers
+        has_artifacts = os.path.lexists(to_win_extended_path(plugin_dir)) or _has_any_native_skill(cfg_dir / "skills")
+        if not has_native and not has_artifacts and err in (None, "missing"):
+            return HostHealthItem(
+                self._host_id,
+                "not_installed",
+                "ZCode MindIE registration is absent.",
+                remediation="Run `mindie-agent install --host zcode`.",
+            )
+        srv = servers.get("mindie-agent")
+        if not isinstance(srv, dict):
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"ZCode partial install: native registration missing or invalid at {config_json_path} ({err or 'no MindIE server object'}).",
+                remediation="Re-run `mindie-agent install --host zcode`.",
+            )
+        unknown_keys = sorted(set(srv.keys()) - _ZCODE_ALLOWED_MCP_KEYS)
+        if unknown_keys:
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"ZCode config.json has unsupported MCP keys: {', '.join(unknown_keys)}",
+                remediation="Re-run `mindie-agent install --host zcode`.",
+            )
+        if srv.get("enabled") is False:
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"ZCode MCP server mindie-agent is disabled in {config_json_path}",
+                remediation="Set `enabled: true` or re-run `mindie-agent install --host zcode`.",
+            )
+        cmd = srv.get("command")
+        if not isinstance(cmd, str) or not Path(cmd).is_absolute():
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"ZCode command must be an absolute path, got {cmd!r}",
+                remediation="Re-run `mindie-agent install --host zcode`.",
+            )
+        status, detail = _check_command_health(
+            cmd, srv.get("args"), host_id="zcode", platform_kind=self._platform()
+        )
+        if status != "healthy":
+            return HostHealthItem(self._host_id, status, detail)
+        if srv.get("timeoutMs") != EXPECTED_TOOL_TIMEOUT_MS:
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"zcode timeoutMs={srv.get('timeoutMs')} != 660000",
+                remediation="Re-run `mindie-agent install --host zcode`.",
+            )
+        if not all((cfg_dir / "skills" / name / "SKILL.md").is_file() for name in _ALL_SKILL_NAMES):
+            return HostHealthItem(
+                self._host_id,
+                "misconfigured",
+                f"ZCode skills missing under {cfg_dir / 'skills'}",
+                remediation="Re-run `mindie-agent install --host zcode`.",
+            )
+        return HostHealthItem(
+            self._host_id,
+            "healthy",
+            f"zcode configured at {config_json_path} (660000ms MCP, {len(_ALL_SKILL_NAMES)} skills, 0 hooks).",
+        )
 
 
 WB_MARKETPLACE = "mindie-agent-marketplace"
@@ -3111,7 +3365,7 @@ def _is_mindie_oc_plugin_entry(raw_entry: Any, bundle_root: Path) -> bool:
 
 
 class OpenCodeHostInstaller(_BaseHostInstaller):
-    """OpenCode (`oc`) driver: latest OpenCode V2 (`mcp.servers` + `plugins` + V2 `Plugin.define`/`editor.set`) + 3 skills."""
+    """OpenCode (`oc`) driver: latest OpenCode V2 (`mcp.servers` + `plugins` + V2 `Plugin.define`/`editor.set`) + 2 skills."""
 
     _host_id: HostId = "oc"
     _hooks_count: int = 0
@@ -3171,7 +3425,7 @@ class OpenCodeHostInstaller(_BaseHostInstaller):
                 OutcomeState.SUCCEEDED,
                 writer.written_paths,
                 True,
-                "Configured OpenCode V2 native config & 3 skills (0 hooks).",
+                "Configured OpenCode V2 native config & 2 skills (0 hooks).",
             )
         except TimeoutError:
             writer.rollback()
@@ -3418,7 +3672,7 @@ class OpenCodeHostInstaller(_BaseHostInstaller):
         return HostHealthItem(
             self._host_id,
             "healthy",
-            "oc configured (V2 mcp.servers + plugins, 3 skills, mtimeMs <1ms, 0 hooks).",
+            "oc configured (V2 mcp.servers + plugins, 2 skills, mtimeMs <1ms, 0 hooks).",
         )
 
 
@@ -3701,7 +3955,7 @@ class OmpHostInstaller(_BaseHostInstaller):
                 OutcomeState.SUCCEEDED,
                 written,
                 True,
-                f"Linked and verified OMP plugin at {plugin_dir} (3 skills, 660000ms MCP, 0 hooks).",
+                f"Linked and verified OMP plugin at {plugin_dir} (2 skills, 660000ms MCP, 0 hooks).",
                 native_discovery="verified",
             )
         except TimeoutError:
@@ -3976,6 +4230,11 @@ def read_registered_surface(
                 if not linked:
                     raise ValueError(detail)
                 path = plugin_dir / ".mcp.json"
+            case "zcode":
+                native = cfg / "cli" / "config.json"
+                mcp = _required_native_json(native).get("mcp")
+                server = _registered_server(_json_object(mcp).get("servers"), "mindie-agent")
+                command, args = server.get("command"), server.get("args")
         if path is not None:
             server = _registered_server(_required_native_json(path).get("mcpServers"), "mindie-agent")
             command, args = server.get("command"), server.get("args")
@@ -4005,6 +4264,7 @@ def _build_default_installers(
         WorkBuddyHostInstaller(platform_kind=platform_kind),
         OpenCodeHostInstaller(platform_kind=platform_kind),
         OmpHostInstaller(platform_kind=platform_kind),
+        ZCodeHostInstaller(platform_kind=platform_kind),
     ]
     return {drv.host_id: drv for drv in drivers}
 

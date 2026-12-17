@@ -12,13 +12,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from math import isfinite
 from typing import Generic, Literal, Never, TypeAlias, TypeVar
 
 _T_co = TypeVar("_T_co", covariant=True)
+_K = TypeVar("_K")
 # Bind fallback types through the receiver while keeping these containers covariant.
 T = TypeVar("T")
 Status = Literal["present", "unobserved", "not_applicable"]
@@ -95,6 +96,13 @@ class LookupResult(Generic[_T_co]):
 
     def value_or(self: LookupResult[T], default: T) -> T:
         return self.matches[0] if self.matches else default
+
+    @staticmethod
+    def find(index: Mapping[_K, T], key: _K) -> LookupResult[T]:
+        """Look up an optional member of an already decoded index, retaining absence."""
+        if key in index:
+            return LookupResult.hit(index[key])
+        return _LOOKUP_MISS
 
     @staticmethod
     def hit(value: T) -> LookupResult[T]:

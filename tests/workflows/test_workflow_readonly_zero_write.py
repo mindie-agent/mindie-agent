@@ -35,10 +35,7 @@ from mindie_agent.workflows.kernel import CampaignKernel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALL_SUBCOMMANDS: tuple[str, ...] = (
-    "profile-capture",
     "calibrate-stack",
-    "model-advisor",
-    "model-ceiling",
     "status",
     "list",
     "inspect",
@@ -113,7 +110,6 @@ def test_readonly_schema_help_and_dry_run_create_zero_files_on_missing_data_home
     env, iso = _isolated_env(tmp_path)
     _apply_env(monkeypatch, env)
     missing_state = iso / "never_created_state"
-    missing_out = iso / "never_created_out.json"
 
     invocations: list[tuple[list[str], ExitCode]] = [
         (["--help"], ExitCode.OK),
@@ -125,42 +121,7 @@ def test_readonly_schema_help_and_dry_run_create_zero_files_on_missing_data_home
         (["inspect", "missing-id", "--json"], ExitCode.USAGE_ERROR),
         (["inspect", "missing-id", "--state-dir", str(missing_state), "--json"], ExitCode.USAGE_ERROR),
         (
-            [
-                "model-ceiling",
-                "--model",
-                "deepseek-r1",
-                "--sku",
-                "Ascend910_9392",
-                "--analytical-preview",
-                "--dry-run",
-                "--state-dir",
-                str(missing_state),
-                "--out",
-                str(missing_out),
-                "--json",
-            ],
-            ExitCode.OK,
-        ),
-        (
-            [
-                "profile-capture",
-                "--mode",
-                "msprof",
-                "--command",
-                "python3 infer.py",
-                "--dry-run",
-                "--state-dir",
-                str(missing_state),
-                "--json",
-            ],
-            ExitCode.OK,
-        ),
-        (
             ["calibrate-stack", "--profile", "quick", "--dry-run", "--state-dir", str(missing_state), "--json"],
-            ExitCode.OK,
-        ),
-        (
-            ["model-advisor", "--model", "deepseek-r1", "--dry-run", "--state-dir", str(missing_state), "--json"],
             ExitCode.OK,
         ),
     ]
@@ -204,7 +165,7 @@ def test_readonly_observability_zero_writes_on_populated_campaign_tree(
         for idx in range(10)
     )
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-zero-write",
         stages=(
             StageSpec(stage_id="S1_RUN", stage_order=0),
@@ -230,14 +191,14 @@ def test_readonly_observability_zero_writes_on_populated_campaign_tree(
 
     for argv in (
         ["list", "--json"],
-        ["list", "--state-dir", str(state_dir), "--workflow-type", "profile-capture", "--json"],
+        ["list", "--state-dir", str(state_dir), "--workflow-type", "calibrate-stack", "--json"],
         ["list", "--state-dir", str(state_dir)],
         ["status", "camp-zero-write", "--json"],
         ["status", "camp-zero-write", "--state-dir", str(state_dir)],
         ["inspect", "camp-zero-write", "--json"],
         ["inspect", "camp-zero-write", "--unit", "u_03", "--json"],
         ["inspect", "camp-zero-write", "--state-dir", str(state_dir)],
-        ["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910_9392", "--analytical-preview", "--dry-run", "--json"],
+        ["calibrate-stack", "--profile", "quick", "--dry-run", "--json"],
     ):
         rc, out, err = _run_cli(argv)
         assert rc == 0, f"{argv} failed: rc={rc} err={err!r}"
@@ -260,7 +221,7 @@ def test_readonly_observability_zero_writes_on_populated_campaign_tree(
         (["status", "nonexistent", "--json"], ExitCode.USAGE_ERROR),
         (["inspect", "nonexistent", "--json"], ExitCode.USAGE_ERROR),
         (
-            ["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910_9392", "--analytical-preview", "--dry-run", "--json"],
+            ["calibrate-stack", "--profile", "quick", "--dry-run", "--json"],
             ExitCode.OK,
         ),
     ],

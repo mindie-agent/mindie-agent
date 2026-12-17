@@ -14,7 +14,7 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.workload import (
     RequestView,
@@ -42,7 +42,7 @@ def test_speculative_method_at_case_ingress() -> None:
         parallel=ParallelSpec(tp=4),
         speculation=SpeculationSpec(method="mtp", proposal_tokens=1),
     )
-    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
+    case = resolve_deployment(resolve_scenario(spec)).as_case()
     assert policy.to_dict()["spec_method"] == "mtp"
     assert case.runtime.speculative_input.spec_method == "mtp"
     assert case.runtime.speculative_input.draft_mode == "mtp"

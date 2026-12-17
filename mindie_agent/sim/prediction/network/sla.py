@@ -62,19 +62,16 @@ from ..graph_analysis import analysis_view
 from ..structure import parse_case
 from .capacity_window import (
     CapacityTotals,
+    _capacity_projection,
     _prefill_step_token_budget,
     _vram_max_sequences_per_dp,
     _workspace_tokens_for_window,
     apply_sla_baseline_gains,
-    capacity_window,
 )
 from .peaks import (
     _SCALE_KEYS,
     DEFAULT_OUTPUT_BUDGET,
     _check_pos_float,
-    _integer,
-    _number,
-    _record,
     _resolve_speculative_tokens,
     _validate_geometry,
     decode_sla_work_floor,
@@ -115,6 +112,52 @@ _SlaScales: TypeAlias = tuple[float, ...]
 _SearchCaps: TypeAlias = tuple[int | None, int | None, int | None]
 _CapacityWindows: TypeAlias = Callable[[int], tuple[CapacityTotals, CapacityTotals]]
 _CohortHop: TypeAlias = tuple[Hashable, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Scenario:
+    scenario_id: str
+    label: str
+    scales: _SlaScales
+
+    @classmethod
+    def from_wire(cls, *, id: JsonTree = "custom", label: JsonTree = None, **options: JsonTree) -> _Scenario:
+        if "target_mbu" in options:
+            raise ValueError("target_efficiency_scaling_retired:use_evaluate_modeling")
+        if not isinstance(id, str) or (label is not None and not isinstance(label, str)):
+            raise ValueError("sla_scenario_id_and_label_must_be_strings")
+        scales = tuple(_check_pos_float(f"scenario_scale_{key}", LookupResult.find(options, key).value_or(1.0)) for key in _SCALE_KEYS)
+        return cls(id, id if label is None else label, scales)
+
+
+@dataclass(frozen=True, slots=True)
+class _SolvedScenario:
+    scenario: _Scenario
+    current_caps: _SearchCaps
+    lifecycle_caps: _SearchCaps
+    life_ctx: int | None
+    verify_tokens: int | None
+    windows: _CapacityWindows
+    certification: SlaCertificationReceipt
+    latency_batch: int
+
+    @property
+    def search_complete(self) -> bool:
+        return all(result.certified_exhaustive for result in self.certification.dimension_results)
+
+
+@dataclass(frozen=True, slots=True)
+class _SlaLatency:
+    mean: Slot[float] = EMPTY_SLOT
+    tail: Slot[float] = EMPTY_SLOT
+    step: Slot[float] = EMPTY_SLOT
+
+    def to_wire(self) -> dict[str, float | None]:
+        return {
+            "tpot_mean_ctx_ms": self.mean.value if self.mean.present else None,
+            "tpot_tail_ctx_ms": self.tail.value if self.tail.present else None,
+            "step_latency_ms": self.step.value if self.step.present else None,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,12 +271,7 @@ def solve_sla_sizing(
         scenario_source = list(DEFAULT_SLA_SCENARIOS)
     if not scenario_source:
         raise ModelingError("sla_requires_nonempty_scenarios")
-    scenario_list = [dict(scenario) for scenario in scenario_source]
-    for scenario in scenario_list:
-        if "target_mbu" in scenario:
-            raise ValueError("target_efficiency_scaling_retired:use_evaluate_modeling")
-        for key in _SCALE_KEYS:
-            _check_pos_float(f"scenario_scale_{key}", scenario.get(key, 1.0))
+    scenario_list = [_Scenario.from_wire(**row) for row in scenario_source]
 
     parsed = parse_case(case)
     assert_timing_supported(parsed, entry="solve_sla_sizing")
@@ -298,18 +336,26 @@ def solve_sla_sizing(
         deadline_monotonic=deadline_monotonic,
         primitive_table=table if table is not None else ACTIVE_PRIMITIVE_TABLE.get())
 
-    results = [run.solve_one(scen) for scen in scenario_list]
+    solved: list[_SolvedScenario] = []
+    results = []
+    for scenario in scenario_list:
+        solution = run.solve_one(scenario)
+        solved.append(solution)
+        results.append(run.scenario_wire(solution))
     if arrival_rps is not None:
-        for result in results:
-            result["finite_arrival"] = run.solve_arrival(result, arrival_rps)
-    base_r = next((row for row in results if row["scenario_id"] == "baseline"), None)
-    if base_r is None:
-        base_r = next((row for row in results if tuple(_record(row["scales"]).values()) == run.baseline_scales), None)
-    if base_r is None:
-        base_r = run.solve_one(DEFAULT_SLA_SCENARIOS[0])
-    apply_sla_baseline_gains(results, base_r)
+        for solution, result in zip(solved, results, strict=True):
+            result["finite_arrival"] = run.solve_arrival(solution, arrival_rps)
+    baseline_index = next((i for i, item in enumerate(solved) if item.scenario.scenario_id == "baseline"), None)
+    if baseline_index is None:
+        baseline_index = next((i for i, item in enumerate(solved) if item.scenario.scales == run.baseline_scales), None)
+    if baseline_index is None:
+        base = run.solve_one(_Scenario.from_wire(**DEFAULT_SLA_SCENARIOS[0]))
+        baseline_row = run.scenario_wire(base)
+    else:
+        base, baseline_row = solved[baseline_index], results[baseline_index]
+    apply_sla_baseline_gains(results, baseline_row)
     async_mem_summary = (
-        _sla_async_memory(parsed, base_r, phase, context, q_tokens, emit_tokens,
+        _sla_async_memory(parsed, base, phase, context, q_tokens, emit_tokens,
                           decode_q_tokens, decode_emit_tokens, output_budget)
         if phase != "denoise_step" else None
     )
@@ -318,16 +364,16 @@ def solve_sla_sizing(
     return {"schema": "mindie-sim.hardware-sla/1", "sla_ms": sla_ms, "context": context, "phase": phase, "scope": scope, "timing_boundary": "target_body_only" if scope == "body" else "full_model_step", "included_components": describe_included_components(parsed, scope=scope), "tokens_per_seq": q_tokens, "emitted_tokens_per_seq": emit_tokens, "prefill_tokens_per_seq": q_tokens if prefill else None, "decode_emitted_tokens_per_seq": decode_emit_tokens if phase != "denoise_step" else None, "dp": dp, "max_sequences_per_dp": b_max,
             "sla_metric": _SLA_METRICS[phase],
             "solver": {"monotonicity_assumed": run.monotone_ramp,
-                       "b_sla_is_proven_max": all(row["b_sla_is_proven_max"] for row in results),
+                       "b_sla_is_proven_max": all(item.certification.b_sla_certified_global for item in solved),
                        "objective": "certify_sla_capacity_and_goodput",
-                       "certified_dual_bound_search": all(_record(row["search"])["certified_optimal"] for row in results),
+                       "certified_dual_bound_search": all(item.search_complete for item in solved),
                        "bounded_non_monotonic_dispatch_probe": not run.monotone_ramp,
                        "status_interpretation": "feasible_candidate_found_or_explicit_sla_capacity_domain_infeasibility"},
             "async_scheduling_memory": async_mem_summary, "scenarios": results}
 
 
 def _sla_async_memory(
-    parsed: CaseSpec, base_r: Mapping[str, SlaReportValue], phase: str, context: int,
+    parsed: CaseSpec, base: _SolvedScenario, phase: str, context: int,
     q_tokens: int, emit_tokens: float, decode_q_tokens: int, decode_emit_tokens: float,
     output_budget: int,
 ) -> dict[str, SlaReportValue]:
@@ -339,8 +385,10 @@ def _sla_async_memory(
     seq_sync_len = max(1, (context + q_tokens) if prefill else (context + max(q_tokens, output_budget)))
     seq_lifecycle_len = max(1, (context + q_tokens + max(lifecycle_query, output_budget)) if prefill else seq_sync_len)
     seq_async_len = max(1, seq_lifecycle_len + mem_async_b1.async_in_flight_lookahead_steps * lifecycle_query)
-    b_vram_sync = _integer(base_r["b_vram_max_sync"])
-    b_vram_async = _integer(base_r["b_vram_max_async"])
+    b_vram, b_vram_sync, b_vram_async = base.current_caps
+    if b_vram is None or b_vram_sync is None or b_vram_async is None:
+        raise ModelingError("sla_async_capacity_required")
+    b_sla = base.certification.b_sla_max
     if prefill:
         life_ctx = context + q_tokens
         life_sync = _vram_max_sequences_per_dp(parsed, context=life_ctx, tokens_per_seq=lifecycle_query,
@@ -352,10 +400,10 @@ def _sla_async_memory(
     else:
         life_ctx = context
         life_sync, life_async = b_vram_sync, b_vram_async
-    capacity_window_b1 = capacity_window(
+    capacity_window_b1 = _capacity_projection(
         parsed, phase=phase, context=context, tokens_per_seq=q_tokens, sequences=1,
         output_budget=output_budget, emitted_tokens_per_seq=emit_tokens)
-    lifecycle_capacity_window_b1 = capacity_window(
+    lifecycle_capacity_window_b1 = _capacity_projection(
         parsed, phase="decode", context=life_ctx, tokens_per_seq=lifecycle_query, sequences=1,
         output_budget=output_budget, emitted_tokens_per_seq=lifecycle_emit)
 
@@ -365,32 +413,32 @@ def _sla_async_memory(
         "lifecycle_window": "prefix_query_plus_output_budget" if prefill else "decode_step",
         "prefill_tokens_per_seq": q_tokens if prefill else None,
         "decode_emitted_tokens_per_seq": lifecycle_emit,
-        "b_vram_max_sync": base_r["b_vram_max_sync"],
-        "b_vram_max_async": base_r["b_vram_max_async"],
+        "b_vram_max_sync": b_vram_sync,
+        "b_vram_max_async": b_vram_async,
         "b_vram_max_lifecycle_sync": int(life_sync),
         "b_vram_max_lifecycle_async": int(life_async),
         "b_vram_max_joint_sync": int(min(b_vram_sync, life_sync)),
         "b_vram_max_joint_async": int(min(b_vram_async, life_async)),
-        "delta_b_vram_from_disabling_async": base_r["delta_b_vram_from_disabling_async"],
+        "delta_b_vram_from_disabling_async": max(0, b_vram_sync - b_vram_async),
         "delayed_release_steps_async": mem_async_b1.async_delayed_release_steps,
         "in_flight_lookahead_tokens_async": mem_async_b1.async_in_flight_lookahead_steps * lifecycle_query,
         "kv_bytes_per_seq_sync_per_stage": [float(value) for value in mem_async_b1.cache_bytes(seq_sync_len, padded=True)],
         "kv_bytes_per_seq_lifecycle_per_stage": [float(value) for value in mem_async_b1.cache_bytes(seq_lifecycle_len, padded=True)],
         "kv_bytes_per_seq_async_per_stage": [float(value) for value in mem_async_b1.cache_bytes(seq_async_len, padded=True)],
         "async_workspace_overhead_bytes_at_b1_per_stage": [float(value) for value in mem_async_b1.async_workspace],
-        "capacity_window_b1": project_json(capacity_window_b1),
-        "lifecycle_capacity_window_b1": project_json(lifecycle_capacity_window_b1),
+        "capacity_window_b1": project_json(capacity_window_b1.to_wire()),
+        "lifecycle_capacity_window_b1": project_json(lifecycle_capacity_window_b1.to_wire()),
         "joint_capacity_b1": {
-            "supply_bytes": min(capacity_window_b1["supply_bytes"], lifecycle_capacity_window_b1["supply_bytes"]),
-            "active_kv_bytes": capacity_window_b1["active_kv_bytes"],
-            "retiring_kv_bytes": lifecycle_capacity_window_b1["retiring_kv_bytes"],
-            "workspace_bytes": max(capacity_window_b1["workspace_bytes"], lifecycle_capacity_window_b1["workspace_bytes"]),
-            "peak_bytes": max(capacity_window_b1["peak_bytes"], lifecycle_capacity_window_b1["peak_bytes"]),
-            "headroom_bytes": min(capacity_window_b1["headroom_bytes"], lifecycle_capacity_window_b1["headroom_bytes"]),
-            "fits": bool(capacity_window_b1["fits"] and lifecycle_capacity_window_b1["fits"]),
+            "supply_bytes": min(capacity_window_b1.supply_bytes, lifecycle_capacity_window_b1.supply_bytes),
+            "active_kv_bytes": capacity_window_b1.active_kv_bytes,
+            "retiring_kv_bytes": lifecycle_capacity_window_b1.retiring_kv_bytes,
+            "workspace_bytes": max(capacity_window_b1.workspace_bytes, lifecycle_capacity_window_b1.workspace_bytes),
+            "peak_bytes": max(capacity_window_b1.peak_bytes, lifecycle_capacity_window_b1.peak_bytes),
+            "headroom_bytes": min(capacity_window_b1.headroom_bytes, lifecycle_capacity_window_b1.headroom_bytes),
+            "fits": bool(capacity_window_b1.fits and lifecycle_capacity_window_b1.fits),
         },
-        "hbm_bound_at_baseline": _integer(base_r["b_vram_max"]) < _integer(base_r["b_sla"]),
-        "disabling_async_unlocks_concurrency": b_vram_sync > b_vram_async and b_vram_async < _integer(base_r["b_sla"]),
+        "hbm_bound_at_baseline": b_vram < b_sla,
+        "disabling_async_unlocks_concurrency": b_vram_sync > b_vram_async and b_vram_async < b_sla,
     }
 
 
@@ -800,18 +848,18 @@ class _SLASizingRun:
 
     def sla_metrics(
         self, s_key: _SlaScales, b: int, *, remaining: int | None = None,
-    ) -> tuple[SlaVerdict, dict[str, float | None]]:
+    ) -> tuple[SlaVerdict, _SlaLatency]:
         tail = self.eval_at(s_key, b, remaining=remaining, context=self.tail_context)
         decode = self.phase == "decode"
         observed = self._step_sla_ms(tail.step_ms)
         fails = self.unchunkable or observed > self.sla_ms
         mean = (self.analysis_cache.get(self._analysis_key(s_key, b, remaining, None))
                 if fails else self.eval_at(s_key, b, remaining=remaining))
-        metrics = {
-            "tpot_mean_ctx_ms": self._step_sla_ms(mean.step_ms) if decode and mean is not None else None,
-            "tpot_tail_ctx_ms": observed if decode else None,
-            "step_latency_ms": observed if self.phase == "denoise_step" else None,
-        }
+        metrics = _SlaLatency(
+            Slot.of(self._step_sla_ms(mean.step_ms)) if decode and mean is not None else EMPTY_SLOT,
+            Slot.of(observed) if decode else EMPTY_SLOT,
+            Slot.of(observed) if self.phase == "denoise_step" else EMPTY_SLOT,
+        )
         if fails:
             return "FAIL", metrics
         if mean is None or mean.unresolved_tail or tail.unresolved_tail:
@@ -871,11 +919,7 @@ class _SLASizingRun:
         window_cache: dict[int, tuple[CapacityTotals, CapacityTotals]] = {}
 
         def rejected_window() -> CapacityTotals:
-            return {
-                "supply_bytes": 0.0, "active_kv_bytes": 0.0,
-                "retiring_kv_bytes": 0.0, "workspace_bytes": 0.0,
-                "peak_bytes": 0.0, "headroom_bytes": 0.0, "fits": False,
-            }
+            return CapacityTotals(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
 
         def candidate_windows(b: int) -> tuple[CapacityTotals, CapacityTotals]:
             if b in window_cache:
@@ -883,14 +927,14 @@ class _SLASizingRun:
             if unchunkable:
                 window_cache[b] = (rejected_window(), rejected_window())
                 return window_cache[b]
-            current_window = capacity_window(
+            current_window = _capacity_projection(
                 parsed, phase=phase, context=context, tokens_per_seq=q_tokens,
                 sequences=b, output_budget=output_budget,
                 emitted_tokens_per_seq=emit_tokens, hbm_capacity_scale=hbm_capacity_scale)
             if phase != "prefill":
                 lifecycle_window = current_window
             else:
-                lifecycle_window = capacity_window(
+                lifecycle_window = _capacity_projection(
                     parsed, phase="decode", context=life_ctx, tokens_per_seq=verify_tokens,
                     sequences=b, output_budget=output_budget,
                     emitted_tokens_per_seq=decode_emit_tokens,
@@ -903,9 +947,9 @@ class _SLASizingRun:
             life_ctx, verify_tokens, candidate_windows,
         )
 
-    def solve_one(self, scen: Mapping[str, SlaReportValue]) -> dict[str, SlaReportValue]:
+    def solve_one(self, scen: _Scenario) -> _SolvedScenario:
         self._check_deadline()
-        s_key = tuple(_number(scen.get(k, 1.0)) for k in _SCALE_KEYS)
+        s_key = scen.scales
         diffusion = self.phase == "denoise_step"
         current_caps: _SearchCaps
         lifecycle_caps: _SearchCaps
@@ -936,7 +980,7 @@ class _SLASizingRun:
 
         def evaluate(b: int) -> SlaRampObservation:
             nonlocal latency_b
-            if not all(window["fits"] for window in candidate_windows(b)):
+            if not all(window.fits for window in candidate_windows(b)):
                 return SlaRampObservation("UNCONSTRAINED", Metric.present(False))
             tail = self.eval_at(s_key, b, context=self.tail_context)
             if self._step_sla_ms(tail.step_ms) > self.sla_ms:
@@ -954,7 +998,7 @@ class _SLASizingRun:
             return SlaRampObservation(verdict, Metric.present(fits), scalar_present(goodput) if verdict == "PASS" and fits else Metric.unobserved())
 
         def evaluate_capacity(b: int) -> bool:
-            return (all(window["fits"] for window in candidate_windows(b))
+            return (all(window.fits for window in candidate_windows(b))
                     and self.eval_at(s_key, b, context=self.tail_context).fits_hbm
                     and self.eval_at(s_key, b).fits_hbm)
 
@@ -979,7 +1023,7 @@ class _SLASizingRun:
             latency_samples: dict[int, float] = {}
 
             def evaluate_latency(b: int) -> SlaRampObservation:
-                if not all(window["fits"] for window in candidate_windows(b)):
+                if not all(window.fits for window in candidate_windows(b)):
                     return SlaRampObservation("UNCONSTRAINED", Metric.present(False))
                 if physical_floor is not None and self._step_sla_ms(physical_floor.step_ms(b)) > self.sla_ms:
                     return SlaRampObservation("FAIL", Metric.present(True))
@@ -1026,50 +1070,46 @@ class _SLASizingRun:
                 and certification.b_sla_max and certification.b_sla_max + 1 == next_b <= self.b_max
                 and not evaluate_capacity(next_b) and self.sla_metrics(s_key, next_b)[0] == "PASS"):
             latency_b = max(latency_b, next_b)
-        if scen.get("id") == "baseline" and certification.b_sla_max:
+        if scen.scenario_id == "baseline" and certification.b_sla_max:
             self.base_b_hint = certification.b_sla_max
         if diffusion:
             current_caps = lifecycle_caps = (certification.b_vram_max, None, None)
-        return self._scenario_result(
-            scen, s_key, current_caps, lifecycle_caps, life_ctx, verify_tokens,
+        return _SolvedScenario(
+            scen, current_caps, lifecycle_caps, life_ctx, verify_tokens,
             candidate_windows, certification, latency_b,
         )
 
     def _denoise_windows(self, s_key: _SlaScales, b: int) -> tuple[CapacityTotals, CapacityTotals]:
-        window: CapacityTotals
         if self.unchunkable:
-            window = {
-                "supply_bytes": 0, "active_kv_bytes": 0, "retiring_kv_bytes": 0,
-                "workspace_bytes": 0, "peak_bytes": 0, "headroom_bytes": 0, "fits": False,
-            }
+            window = CapacityTotals(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
         else:
             memory = self.eval_at(s_key, b).memory.value
             peak = max(memory.total_used_bytes, memory.load_peak_hbm_bytes)
-            window = {
-                "supply_bytes": memory.usable_hbm_budget_bytes,
-                "active_kv_bytes": memory.kv_cache_bytes,
-                "retiring_kv_bytes": 0,
-                "workspace_bytes": memory.workspace_bytes,
-                "peak_bytes": peak,
-                "headroom_bytes": memory.usable_hbm_budget_bytes - peak,
-                "fits": memory.fits_hbm,
-            }
+            window = CapacityTotals(
+                supply_bytes=memory.usable_hbm_budget_bytes,
+                active_kv_bytes=memory.kv_cache_bytes,
+                retiring_kv_bytes=0,
+                workspace_bytes=memory.workspace_bytes,
+                peak_bytes=peak,
+                headroom_bytes=memory.usable_hbm_budget_bytes - peak,
+                fits=memory.fits_hbm,
+            )
         return window, window
 
     def solve_arrival(
-        self, scenario: Mapping[str, SlaReportValue], arrival_rps: float,
+        self, solution: _SolvedScenario, arrival_rps: float,
     ) -> dict[str, SlaReportValue]:
         """Find the first feasible integer batch satisfying Little's Law."""
         remaining = max(0, self.output_budget - 1)
         if not remaining:
             return {"arrival_rps": arrival_rps, "feasible": True, "b": 0, "mean_resident_sequences": 0.0}
         verify_steps = remaining / self.emit_tokens
-        s_key = tuple(map(_number, _record(scenario["scales"]).values()))
+        s_key = solution.scenario.scales
         windows = self._scenario_capacity(s_key[-1])[-1]
-        limit = _integer(scenario["b_vram_max_joint"])
+        limit = solution.certification.b_vram_max
         for b in range(1, limit + 1):
             self._check_deadline()
-            if not all(window["fits"] for window in windows(b)):
+            if not all(window.fits for window in windows(b)):
                 continue
             evaluated = self.eval_at(s_key, b, remaining=remaining)
             if not evaluated.fits_hbm:
@@ -1088,7 +1128,7 @@ class _SLASizingRun:
         return {"arrival_rps": arrival_rps, "feasible": False, "b": None, "max_batch_per_dp": limit}
 
     def _candidate_record(
-        self, b: int, evaluation: _StepSample, *, scen: Mapping[str, SlaReportValue],
+        self, b: int, evaluation: _StepSample, *, scen: _Scenario,
         s_key: _SlaScales, b_joint: int, b_vram: int | None, b_lifecycle: int | None,
         life_ctx: int | None, verify_tokens: int | None, candidate_windows: _CapacityWindows,
     ) -> dict[str, SlaReportValue]:
@@ -1100,9 +1140,9 @@ class _SLASizingRun:
         sla_pass = verdict == "PASS"
         current_window, lifecycle_window = candidate_windows(int(b))
         capacity_pass = bool(
-            b <= b_joint and current_window["fits"] and evaluation.fits_hbm
+            b <= b_joint and current_window.fits and evaluation.fits_hbm
             and self.eval_at(s_key, b, context=self.tail_context).fits_hbm
-            and lifecycle_window["fits"] and not unchunkable)
+            and lifecycle_window.fits and not unchunkable)
         return {
             "b": int(b), "step_ms": float(evaluation.step_ms),
             "step_basis": evaluation.step_basis,
@@ -1115,34 +1155,34 @@ class _SLASizingRun:
                                "decode_query_tokens": verify_tokens,
                                "decode_emitted_tokens_per_seq": (
                                    decode_emit_tokens if phase == "prefill" else emit_tokens)},
-            "hardware": {"scenario_id": scen.get("id", "custom"),
+            "hardware": {"scenario_id": scen.scenario_id,
                          "scales": dict(zip(_SCALE_KEYS, s_key, strict=True))},
             "plan": {"kind": "physical_kernel_plan", "selection": "canonical_origin"},
             "sla": {"metric": _SLA_METRICS[phase], "limit_ms": float(sla_ms), "pass": sla_pass,
                     "verdict": verdict},
-            **metrics,
+            **metrics.to_wire(),
             "capacity": {"b_vram_max": int(b_joint), "b_vram_current": int(b_vram if b_vram is not None else b_joint),
                          "b_vram_lifecycle": int(b_lifecycle if b_lifecycle is not None else b_joint), "pass": bool(capacity_pass),
-                         "supply_bytes": current_window["supply_bytes"],
-                         "active_kv_bytes": current_window["active_kv_bytes"],
-                         "retiring_kv_bytes": current_window["retiring_kv_bytes"],
-                         "workspace_bytes": current_window["workspace_bytes"],
-                         "peak_bytes": current_window["peak_bytes"],
-                         "headroom_bytes": current_window["headroom_bytes"],
-                         "lifecycle_headroom_bytes": lifecycle_window["headroom_bytes"]},
+                         "supply_bytes": current_window.supply_bytes,
+                         "active_kv_bytes": current_window.active_kv_bytes,
+                         "retiring_kv_bytes": current_window.retiring_kv_bytes,
+                         "workspace_bytes": current_window.workspace_bytes,
+                         "peak_bytes": current_window.peak_bytes,
+                         "headroom_bytes": current_window.headroom_bytes,
+                         "lifecycle_headroom_bytes": lifecycle_window.headroom_bytes},
             "service_lifecycle": {
                 "phase": "decode", "context_tokens": life_ctx,
                 "query_tokens_per_sequence": verify_tokens,
                 "emitted_tokens_per_sequence": (
                     decode_emit_tokens if phase == "prefill" else emit_tokens),
                 "capacity": {
-                    "supply_bytes": lifecycle_window["supply_bytes"],
-                    "active_kv_bytes": lifecycle_window["active_kv_bytes"],
-                    "retiring_kv_bytes": lifecycle_window["retiring_kv_bytes"],
-                    "workspace_bytes": lifecycle_window["workspace_bytes"],
-                    "peak_bytes": lifecycle_window["peak_bytes"],
-                    "headroom_bytes": lifecycle_window["headroom_bytes"],
-                    "fits": lifecycle_window["fits"],
+                    "supply_bytes": lifecycle_window.supply_bytes,
+                    "active_kv_bytes": lifecycle_window.active_kv_bytes,
+                    "retiring_kv_bytes": lifecycle_window.retiring_kv_bytes,
+                    "workspace_bytes": lifecycle_window.workspace_bytes,
+                    "peak_bytes": lifecycle_window.peak_bytes,
+                    "headroom_bytes": lifecycle_window.headroom_bytes,
+                    "fits": lifecycle_window.fits,
                 },
             },
             "feasible": bool(sla_pass and capacity_pass),
@@ -1153,12 +1193,12 @@ class _SLASizingRun:
             "bottleneck_shares": dict(evaluation.bottleneck_shares),
         }
 
-    def _scenario_result(
-        self, scen: Mapping[str, SlaReportValue], s_key: _SlaScales,
-        current_caps: _SearchCaps, lifecycle_caps: _SearchCaps,
-        life_ctx: int | None, verify_tokens: int | None, candidate_windows: _CapacityWindows,
-        certification: SlaCertificationReceipt, latency_b: int,
-    ) -> dict[str, SlaReportValue]:
+    def scenario_wire(self, solution: _SolvedScenario) -> dict[str, SlaReportValue]:
+        scen, certification = solution.scenario, solution.certification
+        s_key, candidate_windows = scen.scales, solution.windows
+        latency_b = solution.latency_batch
+        current_caps, lifecycle_caps = solution.current_caps, solution.lifecycle_caps
+        life_ctx, verify_tokens = solution.life_ctx, solution.verify_tokens
         b_vram, b_vram_sync, b_vram_async = current_caps
         b_lifecycle, b_life_sync, b_life_async = lifecycle_caps
         b_joint = certification.b_vram_max
@@ -1175,11 +1215,9 @@ class _SLASizingRun:
                 b_lifecycle=b_lifecycle, life_ctx=life_ctx, verify_tokens=verify_tokens,
                 candidate_windows=candidate_windows,
             )
-        b1_fits = all(window["fits"] for window in candidate_windows(1))
+        b1_fits = all(window.fits for window in candidate_windows(1))
         b1_verdict: SlaVerdict = "UNCONSTRAINED"
-        b1_metrics: dict[str, float | None] = {
-            "tpot_mean_ctx_ms": None, "tpot_tail_ctx_ms": None, "step_latency_ms": None,
-        }
+        b1_metrics = _SlaLatency()
         b1_mean = None
         if b1_fits:
             b1_verdict, b1_metrics = self.sla_metrics(s_key, 1)
@@ -1218,41 +1256,41 @@ class _SLASizingRun:
         selected_b = b_feas or b_sla or 1
         selected_current_window, selected_lifecycle_window = candidate_windows(selected_b)
         metrics = self.sla_metrics(s_key, selected_b)[1] if selected_b != 1 else b1_metrics
-        search_complete = all(result.certified_exhaustive for result in certification.dimension_results)
+        search_complete = solution.search_complete
         delta_vram = max(0, b_vram_sync - b_vram_async) if b_vram_sync is not None and b_vram_async is not None else None
         score = certification.goodput_tps_per_allocated_die
         return {
-            "scenario_id": scen.get("id", "custom"), "label": scen.get("label", scen.get("id", "custom")), "scales": dict(zip(_SCALE_KEYS, s_key, strict=True)),
+            "scenario_id": scen.scenario_id, "label": scen.label, "scales": dict(zip(_SCALE_KEYS, s_key, strict=True)),
             "b_sla": b_sla, "b_vram_max": b_vram, "b_vram_max_joint": b_joint,
             "b_sla_max": b_sla, "b_prefix_max": certification.b_prefix_max,
             "b_goodput_opt": b_feas, "b_sla_certified_global": certification.b_sla_certified_global,
             "sla_metric": _SLA_METRICS[phase], "sla_verdict": certification.sla_verdict,
             "tail_status": certification.tail_status, "unresolved_intervals": certification.unresolved_intervals,
             "goodput_tps_per_allocated_die": score.value if score.status == "present" else None,
-            **metrics,
+            **metrics.to_wire(),
             "b_vram_max_lifecycle_sync": b_life_sync, "b_vram_max_lifecycle_async": b_life_async,
             "b_vram_max_sync": b_vram_sync, "b_vram_max_async": b_vram_async,
             "prefill_tokens_per_seq": q_tokens if phase == "prefill" else None,
             "decode_emitted_tokens_per_seq": decode_emit_tokens if phase != "denoise_step" else None,
             "emitted_tokens_per_seq": emit_tokens,
-            "capacity_window": project_json(selected_current_window),
-            "lifecycle_capacity_window": project_json(selected_lifecycle_window),
+            "capacity_window": project_json(selected_current_window.to_wire()),
+            "lifecycle_capacity_window": project_json(selected_lifecycle_window.to_wire()),
             "joint_capacity": {
                 "sequences": selected_b,
-                "current_supply_bytes": selected_current_window["supply_bytes"],
-                "current_active_kv_bytes": selected_current_window["active_kv_bytes"],
-                "current_retiring_kv_bytes": selected_current_window["retiring_kv_bytes"],
-                "current_workspace_bytes": selected_current_window["workspace_bytes"],
-                "current_peak_bytes": selected_current_window["peak_bytes"],
-                "current_headroom_bytes": selected_current_window["headroom_bytes"],
-                "lifecycle_supply_bytes": selected_lifecycle_window["supply_bytes"],
-                "lifecycle_active_kv_bytes": selected_lifecycle_window["active_kv_bytes"],
-                "lifecycle_retiring_kv_bytes": selected_lifecycle_window["retiring_kv_bytes"],
-                "lifecycle_workspace_bytes": selected_lifecycle_window["workspace_bytes"],
-                "lifecycle_peak_bytes": selected_lifecycle_window["peak_bytes"],
-                "lifecycle_headroom_bytes": selected_lifecycle_window["headroom_bytes"],
-                "fits": bool(selected_b <= b_joint and selected_current_window["fits"]
-                             and selected_lifecycle_window["fits"] and output_network.fits_hbm),
+                "current_supply_bytes": selected_current_window.supply_bytes,
+                "current_active_kv_bytes": selected_current_window.active_kv_bytes,
+                "current_retiring_kv_bytes": selected_current_window.retiring_kv_bytes,
+                "current_workspace_bytes": selected_current_window.workspace_bytes,
+                "current_peak_bytes": selected_current_window.peak_bytes,
+                "current_headroom_bytes": selected_current_window.headroom_bytes,
+                "lifecycle_supply_bytes": selected_lifecycle_window.supply_bytes,
+                "lifecycle_active_kv_bytes": selected_lifecycle_window.active_kv_bytes,
+                "lifecycle_retiring_kv_bytes": selected_lifecycle_window.retiring_kv_bytes,
+                "lifecycle_workspace_bytes": selected_lifecycle_window.workspace_bytes,
+                "lifecycle_peak_bytes": selected_lifecycle_window.peak_bytes,
+                "lifecycle_headroom_bytes": selected_lifecycle_window.headroom_bytes,
+                "fits": bool(selected_b <= b_joint and selected_current_window.fits
+                             and selected_lifecycle_window.fits and output_network.fits_hbm),
             },
             "delta_b_vram_from_disabling_async": delta_vram, "hbm_bound": bool(b_joint < latency_b),
             "b_feasible": b_feas, "domain_max_b": self.domain_cap, "domain_limit_reason": self.domain_reason,
@@ -1286,14 +1324,14 @@ class _SLASizingRun:
             "tps_at_b1": self.throughput(1, b1_ms),
             "step_ms_at_sla": eval_sla.step_ms, "tps_at_sla": tps_sla,
             "target_step_tps_at_sla": tps_sla * q_tokens / emit_tokens,
-            "step_ms_feasible": feasible_candidate["step_ms"] if jointly_feasible and feasible_candidate is not None else None,
+            "step_ms_feasible": feasible_ev.step_ms if jointly_feasible and feasible_ev is not None else None,
             "tps_feasible": tps_feas,
-            "feasible_network_mbu": feasible_candidate["network_mbu"] if jointly_feasible and feasible_candidate is not None else None,
-            "feasible_network_cube_mfu": feasible_candidate["network_cube_mfu"] if jointly_feasible and feasible_candidate is not None else None,
-            "feasible_network_vec_mfu": feasible_candidate["network_vec_mfu"] if jointly_feasible and feasible_candidate is not None else None,
-            "feasible_network_link_util": feasible_candidate["network_link_util"] if jointly_feasible and feasible_candidate is not None else None,
-            "feasible_network_roofline_efficiency": feasible_candidate["network_roofline_efficiency"] if jointly_feasible and feasible_candidate is not None else None,
-            "feasible_bottleneck_shares": feasible_candidate["bottleneck_shares"] if jointly_feasible and feasible_candidate is not None else None,
+            "feasible_network_mbu": feasible_ev.network_mbu if jointly_feasible and feasible_ev is not None else None,
+            "feasible_network_cube_mfu": feasible_ev.network_cube_mfu if jointly_feasible and feasible_ev is not None else None,
+            "feasible_network_vec_mfu": feasible_ev.network_vec_mfu if jointly_feasible and feasible_ev is not None else None,
+            "feasible_network_link_util": feasible_ev.network_link_util if jointly_feasible and feasible_ev is not None else None,
+            "feasible_network_roofline_efficiency": feasible_ev.network_roofline_efficiency if jointly_feasible and feasible_ev is not None else None,
+            "feasible_bottleneck_shares": feasible_ev.bottleneck_shares if jointly_feasible and feasible_ev is not None else None,
             "network_source": output_network_source,
             "network_mbu": output_network.network_mbu, "network_mbu_at_sla": eval_sla.network_mbu,
             "network_cube_mfu": output_network.network_cube_mfu, "network_cube_mfu_at_sla": eval_sla.network_cube_mfu,

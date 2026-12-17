@@ -216,8 +216,11 @@ def test_a5_mxfp4_mte1_kouter_128b_and_padded_e8m0_scale() -> None:
     a_rate = modes["mte1_l0a"]
     b_kouter_rate = min(modes["mte1_l0b"], arch.aic_count * arch.clock_hz * 128)
     scale_rate = arch.aic_count * arch.clock_hz * 64
-    expected_rate = (l0a + l0b) / (l0a / a_rate + l0b / b_kouter_rate + padded_scales / scale_rate) / 1000.0
-    assert outer_b_cap.max_rate == pytest.approx(expected_rate, rel=1e-4)
+    # LoadData2DMx moves data and scales. Check their bytes and the original
+    # physical service time independently of the cap's byte normalization.
+    expected_ms = (l0a / a_rate + l0b / b_kouter_rate + padded_scales / scale_rate) * 1000.0
+    assert k_outer_b.total_work.mte1_bytes == l0a + l0b + padded_scales
+    assert k_outer_b.total_work.mte1_bytes / outer_b_cap.max_rate == pytest.approx(expected_ms, rel=1e-4)
 
     # Activation E8M0 scale HBM read respects L2 sector and DRAM burst alignment.
     scale_accesses = [
@@ -264,10 +267,12 @@ def test_a5_mxfp4_rejects_illegal_tn16_and_penalizes_forced_unaligned_fixpipe() 
     leaf_tn16, _ = _run_mx(_mx_op("mxfp4_gemm", symbols.QuantMatmulV5, replace(aligned_base, tile_n=16)), hw)
     cap32 = next(c for c in _stage_map(leaf_tn32)["fixpipe"].caps if c.pipe == "fixpipe")
     cap16 = next(c for c in _stage_map(leaf_tn16)["fixpipe"].caps if c.pipe == "fixpipe")
-    # tn=32 uses 18 AICs while tn=16 uses 32 AICs; normalize per-AIC rate to verify 0.3125x penalty.
+    # The 36 narrow tiles need two waves on 32 AICs. Remove their idle slots
+    # before comparing per-owner Fixpipe rates against the 18-tile single wave.
     per_aic_32 = cap32.max_rate / leaf_tn32.shipping_tiling.value.active_cores
     per_aic_16 = cap16.max_rate / leaf_tn16.shipping_tiling.value.active_cores
-    assert per_aic_16 / per_aic_32 == pytest.approx(0.25 / 0.80, rel=1e-4)
+    assert leaf_tn16.double_buffer.value.tile_waves == 2
+    assert per_aic_16 / per_aic_32 == pytest.approx((36 / (2 * 32)) * (0.25 / 0.80), rel=1e-4)
 
 
 def test_a5_mx_first_miss_rtt_ub_peak_and_pertensor_fp8_nvfp4_pipelining() -> None:

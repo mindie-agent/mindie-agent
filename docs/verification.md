@@ -2,16 +2,16 @@
 
 **简体中文** · [English](./verification.en.md) · [返回首页](../README.md) · [文档中心](./README.md) · [安装与更新](./install-and-update.md) · [发布流程](./release-process.md) · [术语表](./glossary.md)
 
-MindIE-Agent 同时运行在开发者的个人终端（macOS、WSL2、Windows 11）、8 款 AI 编程宿主客户端以及远端 **Ascend 910B（A2）/ 910C（A3 双 Die）/ 950DT（A5）** 生产集群之上。任何一处路径解析偏差、锁竞争、终端编码差异或未确认远端副作用，都可能直接影响真实研发工作流。
+MindIE-Agent 同时运行在开发者的个人终端（macOS、WSL2、Windows 11）、9 款 AI 编程宿主客户端以及远端 **Ascend 910B（A2）/ 910C（A3 双 Die）/ 950DT（A5）** 生产集群之上。任何一处路径解析偏差、锁竞争、终端编码差异或未确认远端副作用，都可能直接影响真实研发工作流。
 
-本文档介绍 MindIE-Agent 的**四级质量验证金字塔**、**四类操作平台 × 八大宿主隔离验证流程**以及**实机端到端巡检规范**，确保每次变更在完全不污染本机与共享集群的前提下得到可复现验证。
+本文档介绍 MindIE-Agent 的**四级质量验证金字塔**、**四类操作平台 × 九大宿主隔离验证流程**以及**实机端到端巡检规范**，确保每次变更在完全不污染本机与共享集群的前提下得到可复现验证。
 
 ```mermaid
 flowchart TD
     T0["第一层：纯内存单元与黄金样本测试 (tier0, < 5 s)<br/>零磁盘 · 零子进程 · 契约/词法守卫/脱敏/仿真守恒"]
     T1["第二层：本地进程、SQLite 与文件系统集成测试 (tier1, < 15 s)<br/>全环境变量沙盒隔离 · 双槽位升级 · MCP 双帧并发"]
     T2["第三层：实机昇腾 NPU 集成验证 (live_npu, < 25 s)<br/>SSH npu-smi 探测 · 隔离 HostQueue 租约 · 原地 msprof 解析"]
-    T3["第四层：多平台 Wheel 表面与八宿主端到端巡检 (live_host, < 90 s)<br/>macOS / WSL2 / Win11 / Ascend · 18 项原子能力 + 6 项自治场景"]
+    T3["第四层：多平台 Wheel 表面与九宿主端到端巡检 (live_host, < 90 s)<br/>macOS / WSL2 / Win11 / Ascend · 18 项原子能力 + 6 项自治场景"]
 
     T0 --> T1 --> T2 --> T3
 ```
@@ -44,14 +44,14 @@ flowchart TD
 
 ## 2. 跨四类操作系统与集群的宿主表面隔离验证
 
-[`scripts/verify_host_surface.py`](../scripts/verify_host_surface.py) 是零第三方依赖的纯 Python 3.11+ 标准库验证工具，针对已构建的 `mindie-agent` Wheel 包在四大目标平台与八大 AI 编程宿主表面执行端到端隔离核验：
+[`scripts/verify_host_surface.py`](../scripts/verify_host_surface.py) 是零第三方依赖的纯 Python 3.11+ 标准库验证工具，针对已构建的 `mindie-agent` Wheel 包在四大目标平台与九大 AI 编程宿主表面执行端到端隔离核验：
 
 | 平台 Profile (`--profile`) | 目标运行环境 | 核验宿主集合 (`--host`) | 平台专属关键验证项 |
 | --- | --- | --- | --- |
 | `mac` | **macOS Apple Silicon (ARM64)** | `codex`, `dsh`, `cc`, `agy`, `oc`, `kimi` | `< 25 ms` 冷启动、11 工具 MCP 握手（`<= 6,500 B`）、macOS 桌面应用包探测（`Antigravity.app`、`WorkBuddy.app`）、DSH Cordis 插件 `apply()` 返回 `void` 校验。 |
 | `wsl2` | **WSL2 Ubuntu Linux (x86_64)** | `codex`, `cc`, `oc`, `kimi`, `omp`, `dsh`, `agy` | `< 25 ms` 冷启动、OMP 跨平台宿主兼容门禁（零 Windows 阻塞调用、660s 超时与代理/CA 透传、零旧版双轨残留）、**WSL2 DrvFS `/mnt/c` SQLite 显式拒绝**（退出码 `10`）。 |
 | `win11` | **Windows 11 原生环境 (PowerShell)** | `wb`, `codex`, `cc`, `omp`, `agy` | `< 50 ms` 冷启动、Windows 智能应用控制（SAC）兼容的 `< 50` 行纯标准库稳定垫片（已签名 `python.exe -B -X utf8` + `LockFileEx`）、嵌套 Win32 Job Object 与 `CREATE_NO_WINDOW` 零弹窗校验、WorkBuddy `>= 5.0.0` 清单校验。 |
-| `ascend` | **Ascend 910B (A2) / 910C (A3) / 950DT (A5) 集群** | `codex`, `dsh`, `cc`, `oc` + 远端 NPU 链路 | SSH `npu-smi` 多代际拓扑探测（含 A3 双 Die 与 A5）、容器只读识别与复用、隔离 `HostQueue` 租约完整生命周期、纯标准库远端预检与调试载荷（`check env`/`checkpoint`、`dbg triage`/`slim-moe`）、离线 535 单元知识库检索。 |
+| `ascend` | **Ascend 910B (A2) / 910C (A3) / 950DT (A5) 集群** | `codex`, `dsh`, `cc`, `oc` + 远端 NPU 链路 | SSH `npu-smi` 多代际拓扑探测（含 A3 双 Die 与 A5）、容器只读识别与复用、隔离 `HostQueue` 租约完整生命周期、纯标准库远端预检与调试载荷（`check env`/`checkpoint`、`dbg triage`/`slim-moe`）、离线 542 单元知识库检索。 |
 
 > [!WARNING]
 > **WSL2 文件系统注意事项**：在 WSL2 环境下运行或验证 MindIE-Agent 时，请始终将 `$MINDIE_DATA_HOME` 与 `$TMPDIR` 置于原生 Linux `ext4` 文件系统（如 `~/.local/share/mindie-agent` 与 `/tmp/...`）。由于 9p/DrvFS 挂载不支持可靠的 SQLite WAL 文件锁，指向 `/mnt/c/...` 会按设计立即返回 `DrvFSUnsupportedError`（退出码 `10`），绝不静默降级损坏数据。
@@ -67,12 +67,12 @@ flowchart TD
 | 用例范围 | 覆盖领域 | 核心验收标准 |
 | --- | --- | --- |
 | `M01` | **MCP 网关** | 按宿主方言返回精确 11 个工具、Schema 体积达标、首次零 `_meta` 冷调用即成功。 |
-| `M02–M03` | **分级工程知识库** | 535 单元语料 `< 1.5 ms` 热检索、`known_refs` 去重、批量精读与 `@<revision>` 精确引用校验。 |
+| `M02–M03` | **分级工程知识库** | 542 单元语料 `< 1.5 ms` 热检索、`known_refs` 去重、批量精读与 `@<revision>` 精确引用校验。 |
 | `M04–M08` | **远端 NPU 开发底座** | 远端文件读写/补丁回读一致性与沙盒路径约束、快速命令与后台作业生命周期、高危命令拦截拒绝、Zip-Slip/反斜杠/符号链接/Win11 NTFS 联接点阻断与流式产物 SHA-256 校验。 |
 | `M09–M11` | **集群协同与设备租约** | A2 / A3 双 Die / A5 `npu-smi` 只读探测（`<= 15 s`）、三级健康准入策略（`OK > Warning > Alarm` 排序准入与 `Critical/Fault/Error/Offline` 拒收）、隔离目录 `HostQueue` 租约生命周期与 `cann:<version>` 镜像识别。 |
 | `M12–M14` | **诊断、预检与调试器** | `doctor` 与 `diag status` 零磁盘写入、`diag bundle` 通过双层脱敏校验、`check env`/`checkpoint` 8 字节头预检、CANN/RTS 错误码解码与流式 `dbg triage` / 纯标准库 `slim-moe`。 |
 | `M15–M16` | **自适应卸载与实验账本** | 四级算力卸载（`T0–T3`）自动路由、181 条算子 ABI 注册表查询、`exp` 科学账本提案与 AB/BA 门禁裁决。 |
-| `M17–M18` | **安装集成与双槽位生命周期** | `< 30 ms` 零写入安装预演、`plugins/ssot.yaml` 八宿主配置核验、`< 25 ms` 冷启动及 `n -> n+1 -> n+2` `.inuse` 租约保护切换。 |
+| `M17–M18` | **安装集成与双槽位生命周期** | `< 30 ms` 零写入安装预演、`plugins/ssot.yaml` 九宿主配置核验、`< 25 ms` 冷启动及 `n -> n+1 -> n+2` `.inuse` 租约保护切换。 |
 
 ### 6 项端到端自治研发场景（`S01..S06`）
 
@@ -118,8 +118,8 @@ flowchart TD
 
 每次正式打包发布前，构建产物除了通过静态门禁外，还必须通过两道独立消费端门禁（详见 [发布流程](./release-process.md)）：
 
-1. **发布消费端契约门禁（[`scripts/release/check_r3_consumer.py`](../scripts/release/check_r3_consumer.py)）**：直接调用真实安装器的通道解析代码校验 `< 30` 行 `release-channel.json`、8 宿主 SemVer 兼容区间、全 HTTPS 链接与流式 `SHA256SUMS`，并主动注入篡改摘要、`http://` 降级链接与超限包体三类负向用例验证拦截有效性。
-2. **隔离 Wheel 冒烟门禁（[`scripts/release/check_r7_wheel_smoke.py`](../scripts/release/check_r7_wheel_smoke.py)）**：在全新隔离虚拟环境中验证 Wheel 体积上限（压缩 `<= 12 MiB` / 解压 `<= 45 MiB`）、导入零标准输出噪声、零 `torch`/`torch_npu` 驻留、10 轮冷启动中位耗时、MCP 实时握手及三代槽位原子更新与垃圾回收。
+1. **发布消费端契约门禁（[`scripts/release/check_r3_consumer.py`](../scripts/release/check_r3_consumer.py)）**：直接调用真实安装器的通道解析代码校验 `< 30` 行 `release-channel.json`、9 宿主 SemVer 兼容区间、全 HTTPS 链接与流式 `SHA256SUMS`，并主动注入篡改摘要、`http://` 降级链接与超限包体三类负向用例验证拦截有效性。
+2. **隔离 Wheel 冒烟门禁（[`scripts/release/check_r7_wheel_smoke.py`](../scripts/release/check_r7_wheel_smoke.py)）**：在全新隔离虚拟环境中验证 Wheel 体积上限（压缩 `<= 50 MiB` / 解压 `<= 200 MiB`）、导入零标准输出噪声、零 `torch`/`torch_npu` 驻留、10 轮冷启动中位耗时、MCP 实时握手及三代槽位原子更新与垃圾回收。
 
 ---
 

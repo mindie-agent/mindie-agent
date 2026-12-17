@@ -458,6 +458,23 @@ def test_scan_source_files_zero_false_positives_on_real_src_and_catches_injected
 
 
 @pytest.mark.tier1
+def test_per_token_quantization_aliases_are_not_credentials(tmp_path: Path) -> None:
+    source = tmp_path / "modes.py"
+    source.write_text(
+        'aliases = {"per_token": "per_token", "w8a8_pertoken": "w8a8_dynamic"}\n'
+        'QUANT_MODE_HIF8_PERTOKEN = 8\n'
+        'options = {"per_token": "credential_value", "w8a8_pertoken": "unknown"}\n'
+        'api_token = "per_token"\n'
+        'QUANT_MODE_HIF8_PERTOKEN = "credential_value"\n',
+        encoding="utf-8",
+    )
+    findings = redact.scan_source_files([source], repo_root=tmp_path)
+    assert [f.line for f in findings if f.rule_id == "password_assignment"] == [3, 3, 5]
+    assert [f.line for f in findings if f.rule_id == "r2_env_secret_assign"] == [4]
+    assert redact.redact_local('{"per_token": "per_token"}')[0].findings
+
+
+@pytest.mark.tier1
 def test_source_token_heuristics_preserve_credential_findings(tmp_path: Path) -> None:
     source = tmp_path / "tags.py"
     source.write_text(

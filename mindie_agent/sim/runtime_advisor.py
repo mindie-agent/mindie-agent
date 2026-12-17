@@ -73,16 +73,17 @@ PREFLIGHT_SLOW_LOCAL_GATE_S = 120.0
 _LOCAL_SWEEP_MIN_RAM_GIB = 3.5
 _BASELINE_CANDIDATE_S_C11: dict[str, float] = {
     "solve": 0.45, "sweep": 0.60, "sla": 0.55,
-    "compare-skus": 1.20, "matrix": 0.90, "model-ceiling": 1.50, "export": 0.30,
+    "compare-skus": 1.20, "matrix": 0.90, "ceiling": 1.50, "export": 0.30,
 }
 _BASELINE_CANDIDATE_S_PYTHON: dict[str, float] = {
     "solve": 12.0, "sweep": 18.0, "sla": 15.0,
-    "compare-skus": 28.0, "matrix": 22.0, "model-ceiling": 35.0, "export": 3.0,
+    "compare-skus": 28.0, "matrix": 22.0, "ceiling": 35.0, "export": 3.0,
 }
 _PREFLIGHT_ACTIONS = (
     "1. List remote Linux servers with `mindie host list` and offload with "
     "`--target auto` or `--target <alias>`.",
-    "2. Build native C11 accelerator locally (`mindie sim build-accel` or `mindie sim doctor`) for ~20-30x speedup.",
+    "2. Ensure native C11 accelerator is available (auto-built when gcc/clang is on PATH, "
+    "or run `mindie doctor` to verify C11 accel) for ~20-30x speedup.",
     "3. Narrow the search space (`--devices`, `--parallel`, `--top-k`, or fewer SKUs/scenarios).",
     "4. Explicitly acknowledge slow local execution with `--allow-slow-local` "
     "(optionally paired with `--budget-s <seconds>`).",
@@ -160,13 +161,12 @@ def evaluate_preflight_admission(
         (slow and (not c11_active or constrained))
         or (host.pressure_level == "critical" and candidate_count > 1)
     )
-    prefix = "workflow" if name == "model-ceiling" else "sim"
     return PreflightAdmissionResult(
         ok=not offload,
         status="local_compute_insufficient" if offload else "admitted",
         error_code="local_compute_insufficient" if offload else None,
         decision="offload_recommended" if offload else "local_admitted",
-        command=command if " " in command else f"{prefix} {name}",
+        command=command if " " in command else f"sim {name}",
         available_ram_gib=host.available_gib,
         total_ram_gib=host.total_gib,
         swap_used_gib=host.swap_used_gib,
@@ -365,7 +365,8 @@ def probe_host_environment(*, ensure_accel: bool = False, verify_accel: bool = F
     elif not library_ready:
         warnings.append(
             f"C11 _engine_accel is not built yet ({build_status.get('reason')}); "
-            "run `mindie sim doctor` or `mindie sim build-accel` to prebuild."
+            "it auto-builds on the next `mindie sim` compute command when a C compiler is on PATH "
+            "(or run `mindie doctor` to verify)."
         )
     backend = BACKEND_C11 if verified else BACKEND_PYTHON
     library_reason = None if library_ready else str(build_status.get("reason") or "unavailable")
@@ -505,8 +506,8 @@ def _agent_offload_guidance(host: HostEnvironment, *, estimated_work_units: int)
         "agent_steps": [
             "1. List SSH hosts with `mindie host list` and check connectivity with `mindie remote probe`.",
             "2. Select a Linux server with >= 32 usable cores, >= 64 GiB free RAM, gcc/clang.",
-            "3. Run `mindie sim doctor` on the remote host to build and verify C11 accel.",
-            "4. Run `mindie sim compare-skus ... --jobs auto` or `mindie sim sla ... --jobs auto`.",
+            "3. Run `mindie doctor` on the remote host to verify C11 accel readiness (auto-builds on first `mindie sim` run).",
+            "4. Run `mindie sim sweep ... --jobs auto` or `mindie sim ceiling ...`.",
         ] if offload_recommended else [],
     }
 
@@ -522,7 +523,7 @@ def emit_heavy_run_notice(command: str, *, workers: int, work_units: int) -> Non
         f"[mindie sim {command}] advisory: backend={env['execution_backend']} "
         f"workers={workers}/{env['host_cpu_count']}cpu "
         f"avail_ram={env['host_available_ram_gib']}GiB ({reason}). "
-        f"Run `mindie sim doctor` for offload guidance.\n")
+        f"Run `mindie doctor` for host/accel readiness.\n")
     sys.stderr.flush()
 
 

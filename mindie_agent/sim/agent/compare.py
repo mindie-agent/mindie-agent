@@ -25,7 +25,7 @@
     ``conditionally_pruned``.
   * Unexecuted arms (pruned, deduplicated, failed, infeasible) ALWAYS report
     ``independent_delta_ns=None``.
-  * Any attempt to label a counterfactual input/output as ``certified_shipping``
+  * Labeling a counterfactual input or output as ``certified_shipping``
     raises ``CounterfactualAdmissionError`` (a ``ValueError``).
 [Timeouts & Locks] Synchronous in-memory orchestration; delegates compilation
   and replay to the injected ``CounterfactualEvaluator`` protocol.
@@ -43,7 +43,7 @@ from mindie_agent.sim.frontend import (
     FrontendCompiledStep,
     admit_and_compile_step,
 )
-from mindie_agent.sim.ir.bindings import ModelingError
+from mindie_agent.sim.ir.bindings import ModelingError, canonical_sha256
 from mindie_agent.sim.ir.comparison import (
     COUNTERFACTUAL_ADMISSION_TIER,
     ArmStatus,
@@ -278,8 +278,7 @@ def _compute_evaluated_gain(
     combined_delta = baseline_ns - result.span_ns
     base_arm = arm.constituents[0]
     added_ids = "+".join(sub.arm_id for sub in arm.constituents[1:])
-    base_span = evaluated_spans.get(base_arm.arm_id)
-    if base_span is None:
+    if base_arm.arm_id not in evaluated_spans:
         breakdown = IncrementalGainBreakdown(
             baseline_ns=baseline_ns,
             arm_ns=result.span_ns,
@@ -292,6 +291,7 @@ def _compute_evaluated_gain(
             base_arm_id=base_arm.arm_id,
         )
         return breakdown, None
+    base_span = evaluated_spans[base_arm.arm_id]
     delta_a = baseline_ns - base_span
     cond_delta = base_span - result.span_ns
     if combined_delta != delta_a + cond_delta:
@@ -309,11 +309,9 @@ def _compute_evaluated_gain(
     )
     added_delta: int | None = None
     synergy_delta: int | None = None
-    if len(arm.constituents) == 2:
-        added_span = evaluated_spans.get(arm.constituents[1].arm_id)
-        if added_span is not None:
-            added_delta = baseline_ns - added_span
-            synergy_delta = cond_delta - added_delta
+    if len(arm.constituents) == 2 and arm.constituents[1].arm_id in evaluated_spans:
+        added_delta = baseline_ns - evaluated_spans[arm.constituents[1].arm_id]
+        synergy_delta = cond_delta - added_delta
     entry = IncrementalMatrixEntry(
         base_arm_id=base_arm.arm_id,
         added_arm_id=added_ids,
@@ -338,7 +336,7 @@ def extract_bottlenecks_ns(
 ) -> tuple[tuple[Bottleneck, int], ...]:
     """Extract a strictly conserved bottleneck breakdown summing to ``span_ns``."""
     s = receipt.summary
-    totals: dict[Bottleneck, int] = {}
+    totals: Counter[Bottleneck] = Counter()
     for res, ns in (
         (Bottleneck.CUBE, max(0, round(s.exposed_cube_us * _NS_PER_US_INT))),
         (Bottleneck.VECTOR_ALU, max(0, round(s.exposed_vector_us * _NS_PER_US_INT))),
@@ -349,12 +347,12 @@ def extract_bottlenecks_ns(
         (Bottleneck.STREAM_WAIT_BUBBLE, max(0, s.idle_or_wait_ns)),
     ):
         if ns > 0:
-            totals[res] = totals.get(res, 0) + ns
+            totals[res] += ns
     if not totals:
         return ((Bottleneck.SERVICE_LATENCY, span_ns),)
     diff = span_ns - sum(totals.values())
     if diff > 0:
-        totals[Bottleneck.STREAM_WAIT_BUBBLE] = totals.get(Bottleneck.STREAM_WAIT_BUBBLE, 0) + diff
+        totals[Bottleneck.STREAM_WAIT_BUBBLE] += diff
     elif diff < 0:
         rem = -diff
         for res, ns in sorted(totals.items(), key=_bottleneck_sort_key):
@@ -362,7 +360,7 @@ def extract_bottlenecks_ns(
             totals[res], rem = ns - take, rem - take
             if rem == 0:
                 break
-        totals = {res: ns for res, ns in totals.items() if ns > 0}
+        totals = +totals  # Drop exhausted bottlenecks.
         if not totals:
             return ((Bottleneck.SERVICE_LATENCY, span_ns),)
     return tuple(sorted(totals.items(), key=_bottleneck_sort_key))
@@ -429,11 +427,22 @@ class FrontendCounterfactualEvaluator:
         self.replay_calls: list[str] = []
 
     def _base_pair(self, step: ResolvedStep) -> tuple[FrontendCompiledStep, ModelingExecution]:
-        cached = self._base_cache.get(step.resolved_digest)
-        if cached is not None:
-            return cached
+        identity_key = canonical_sha256(
+            (step.step_identity, step.request_views, step.requests_by_replica, bool(step.request.request_views))
+        )
+        cache_key = f"{step.resolved_digest}:{identity_key}"
+        if cache_key in self._base_cache:
+            cached = self._base_cache[cache_key]
+            cached_compiled, _ = cached
+            cached_step = cached_compiled.build_result.step
+            if (
+                cached_step == step
+                and cached_step.step_identity == step.step_identity
+                and cached_step.requests_by_replica == step.requests_by_replica
+            ):
+                return cached
         pair = compile_base_and_record(step, kv_pool_num_blocks=self._kv_pool_num_blocks)
-        self._base_cache[step.resolved_digest] = pair
+        self._base_cache[cache_key] = pair
         return pair
 
     def prepare(self, baseline: BaselineContext, intervention: InterventionSpec) -> PreparedArm:

@@ -52,7 +52,7 @@ def _compile(model: str, sku: str, options: dict[str, object], *, tokens: int = 
     assert receipt.is_clean, receipt.violations
     nodes = list(compiled.verified_program.graph.nodes_by_rank[0][1])
     kernels = {k.occurrence_key[-1]: k for k in compiled.physical_plan.kernels_by_rank[0][1]}
-    return compiled.build_result.bridge.case, nodes, kernels
+    return compiled.build_result.deployment.as_case(), nodes, kernels
 
 
 def test_unit_offset_bf16_models_emit_deduped_gamma_shift_before_add_rmsnorm() -> None:

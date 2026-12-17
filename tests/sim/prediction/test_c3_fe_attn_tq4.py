@@ -37,19 +37,21 @@ def test_packed_sparse_attention_and_index_q_use_distinct_prolog_results(pin: St
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
         by_id = {k.occurrence_key[-1]: k for k in kernels}
-        attention = by_id["s0.l3.latent_attention_batch"]
+        attention = by_id["s0.l3.attn"]
         index_q = by_id["s0.l3.index_q"]
         prolog = by_id["s0.l3.mla_prolog.native"]
-        query, latent, cache, indices = attention.input_ports
+        query, query_rope, indices, *_ = attention.input_ports
         projection, scales, weight = index_q.input_ports
         assert indices.dtype == DTypeCode.INT32
         assert query.dtype == DTypeCode.BF16 and query.logical_shape == (1, 48, 512)
-        assert latent.logical_shape == (1, 512) and cache.dtype == DTypeCode.FP8_E4M3
-        assert projection.dtype == DTypeCode.FP8_E4M3 and projection.logical_shape == (1, 1536)
+        assert query_rope.dtype == DTypeCode.BF16 and query_rope.logical_shape == (1, 48, 64)
+        assert projection.dtype == weight.dtype == DTypeCode.FP8_E4M3
+        assert projection.logical_shape == (1, 1536)
+        assert scales.dtype == DTypeCode.FP8_E8M0 and scales.logical_shape == (1, 1536 // 32)
+        assert scales.producer_port_name == "activation_scales"
         assert weight.logical_shape[-1] == projection.logical_shape[-1]
-        assert scales.dtype == DTypeCode.FP8_E8M0 and scales.logical_shape == (1, 24, 2)
         published = {p.port_name: p for p in prolog.output_ports}
-        consumers = (projection, scales, query, latent, cache)
+        consumers = (projection, scales, query, query_rope)
         assert len({p.producer_port_name for p in consumers}) == len(consumers)
         for p in consumers:
             assert p.producer_op_id == prolog.occurrence_key[-1]
@@ -114,14 +116,16 @@ def test_static_sfa_publishes_five_native_values_and_two_distinct_caches(tp: int
         assert inputs[19].physical_shape == (2112,) and inputs[20].physical_shape == (heads * 192,)
         assert inputs[19].dtype == inputs[20].dtype == DTypeCode.FP32
         assert inputs[1].dtype == inputs[7].dtype == DTypeCode.BF16
+        kv_blocks = inputs[14].physical_shape[0]
+        assert inputs[14].physical_shape[1:] == (128, 1, 512)
         assert [p.physical_shape for p in outputs] == [
-            (rows, heads, 512), (rows, 1, 512), (rows, heads, 64), (rows, 1, 64), (rows, 1536),
+            (rows, heads, 512), (kv_blocks, 128, 1, 512), (rows, heads, 64), (kv_blocks, 128, 1, 64), (rows, 1536),
         ]
-        attn = by_id["s0.l0.latent_attention_batch"]
+        attn = by_id["s0.l0.attn"]
         assert {p.producer_port_name for p in attn.input_ports if p.producer_op_id == node.occurrence_key[-1]} == {
-            "q_out", "q_rope_out", "kv_cache_out", "kr_cache_out",
+            "q_out", "kv_cache_out",
         }
-        index_input = by_id["s0.l0.index_q.quantize"].input_ports[0]
+        index_input = by_id["s0.l0.index_q"].input_ports[0]
         assert index_input.producer_op_id == node.occurrence_key[-1]
         assert index_input.producer_port_name == "norm" and index_input.logical_shape == (rows, 1536)
         work = spine.lower_kernel(node, plan.hardware_env).source

@@ -15,8 +15,9 @@ from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.catalog.draft import draft_quant
 from mindie_agent.sim.frontend.driver import admit_and_compile_step
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import deployment_primitives, resolve_deployment
 from mindie_agent.sim.schema.step import OriginStepEvaluation
 from mindie_agent.sim.spec.requests import DecodeRequest, VerifyRequest
 from mindie_agent.sim.spec.types import (
@@ -66,22 +67,24 @@ def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None
         else DecodeRequest(bs=batch, ctx=PROMPT_TOKENS)
     )
     compiled = admit_and_compile_step(resolve_step(scenario, step_req))
-    bridge = compiled.build_result.bridge
-    case = bridge.case
+    built_graph = compiled.build_result
+    case = built_graph.deployment.as_case()
     result = CanonicalOriginSpine.project_origin_step(
         case,
-        bridge.request,
+        built_graph.request,
         compiled.environment,
         compiled.physical_plan,
         compiled.evaluated_origin.value,
-        primitive_table=bridge.primitive_table,
+        primitive_table=deployment_primitives(built_graph.step.scenario),
         logical_nodes=compiled.verified_program.graph.nodes_by_rank,
     )
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
 
     attention_suffix = "latent_attention_batch" if batch > 1 else "latent_attention0"
-    for _, kernels in result.physical_plan.kernels_by_rank:
+    nodes = dict(compiled.verified_program.graph.nodes_by_rank)
+    for rank, kernels in result.physical_plan.kernels_by_rank:
+        ops = {op.op_id: op for op in nodes[rank]}
         by_name = {op.occurrence_key[-1]: op for op in kernels}
         pool = by_name["s0.l3.cann_key_pool"]
         assert pool.abi_binding.aclnn_symbol == symbols.KeyPool
@@ -90,8 +93,8 @@ def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None
         assert hidden.dtype == "bf16"
         assert hidden.logical_shape == (query_tokens * batch, case.model.hidden_size)
         assert state.dtype == "fp32"
-        target = by_name[f"s0.l3.{attention_suffix}"]
-        assert target.abi_binding.aclnn_symbol == symbols.FusedInferAttentionScore
+        target = by_name["s0.l3.attn"]
+        assert target.abi_binding.aclnn_symbol == symbols.SparseFlashMla
         assert target.abi_binding.abi_verification_basis == "verified_shipping"
 
         draft_attention = {name: op for name, op in by_name.items()
@@ -99,9 +102,31 @@ def test_glm53_flash_decode_abis(quant: str, proposals: int, batch: int) -> None
         assert draft_attention.keys() == {
             f"draft{step}.s0.l0.{attention_suffix}" for step in range(proposals)
         }
-        for attention in draft_attention.values():
-            assert attention.abi_binding.aclnn_symbol == target.abi_binding.aclnn_symbol
-            assert attention.abi_binding.abi_verification_basis == "verified_shipping"
+        for step in range(proposals):
+            prefix = f"draft{step}.s0.l0."
+            attention = draft_attention[prefix + attention_suffix]
+            assert attention.abi_binding.aclnn_symbol == symbols.SparseFlashAttentionVllm
+            # The NoPE caller uses precisely four operands. The resolver explicitly
+            # classifies this tuple as range-inferred. K and V share the latent
+            # cache, so the physical read set must contain it only once.
+            assert attention.abi_binding.abi_verification_basis == "range_inferred_shipping"
+            assert attention.abi_binding.device_kernel_expansion == ("SparseFlashAttentionVllm",)
+            node = ops[prefix + attention_suffix]
+            rows = batch * (query_tokens if step == 0 else 1)
+            q, k, v, selected = node.ports.tensor_inputs
+            assert tuple(p.port.value for p in (q, k, v, selected)) == ("q", "k", "v", "topk_indices")
+            assert q.shape.value == (rows, 8, 512)
+            assert q.dtype.value == k.dtype.value == v.dtype.value == DTypeCode.BF16
+            assert k.shape.value == v.shape.value == (rows, 512)
+            assert k.producer.value.value == v.producer.value.value == prefix + "kv_cache_store"
+            assert selected.dtype.value == DTypeCode.INT32
+            assert selected.shape.value == (rows, 2048 + 4 - 1)
+            source = "draft1.s0.l0.compact_topk_indices" if step else prefix + "index_topk"
+            assert selected.producer.value.value == source
+            assert attention.data_deps.count(prefix + "kv_cache_store") == 1
+            assert len(node.port_geometries) == 1
+            assert [p.logical_shape for p in attention.input_ports] == [q.shape.value, k.shape.value, selected.shape.value]
+            assert attention.output_ports[0].logical_shape == q.shape.value
 
 
 def test_glm53_flash_mtp_draft_kv_is_bf16() -> None:
@@ -115,5 +140,5 @@ def test_glm53_flash_mtp_draft_kv_is_bf16() -> None:
         expert=ExpertOverrides(layers=16),
         admission_tier="structural_probe",
     )
-    case = bridge_scenario_to_contracts(resolve_scenario(spec, enforce_production_admission=False))[0]
+    case = resolve_deployment(resolve_scenario(spec, enforce_production_admission=False)).as_case()
     assert draft_quant(case.model, case.model.auxiliary.value.mtp.value).kv_dtype == "bf16"

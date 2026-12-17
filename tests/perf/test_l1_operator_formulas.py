@@ -12,6 +12,7 @@
 
 import csv
 from dataclasses import replace
+from math import pi, sqrt
 from statistics import median
 from time import perf_counter
 
@@ -37,31 +38,61 @@ def _decode_origin(workload):
     return case, receipt, bundle
 
 
-@pytest.mark.parametrize(("workload", "suffix", "work_metric", "expected"), [
+def _moe_up_flops():
+    # Two top-8 draws without replacement from 128 experts, split 64:64.
+    # For two ranks the slower receives the mean plus the absolute imbalance.
+    mean = 2 * 8 / 2
+    variance = 2 * 8 * 0.5 * 0.5 * (128 - 8) / (128 - 1)
+    rows = round(mean + sqrt(variance * 2 / pi))
+    # Each active expert occupies a 16-row cube tile. ETP=2 shards both projections.
+    return 2 * rows * 16 * 2048 * (2 * 768 // 2)
+
+
+def _gdn_decode_vector_ops():
+    # Two tokens, 32 value heads split across TP2, K=V=128.
+    heads, dk, dv = 2 * 16, 128, 128
+    dots = 2 * (2 * dk - 1)
+    state = (dots + 4 * dk + 3) * dv
+    transforms = 6 * dk + dv
+    # RecurrentGatedDeltaRuleV2 also normalizes Q/K and computes decay and beta.
+    normalization = 2 * dk * 5
+    gates = 10 + 5 + 3  # arithmetic, special functions, BF16 conversions
+    return heads * (state + transforms + normalization + gates)
+
+
+@pytest.mark.parametrize(("workload", "kind", "linear_role", "work_metric", "expected"), [
     # Ascend 16-row cube tile alignment: 2 * 16 * 5120 * 5120 = 838_860_800.
-    pytest.param(QWEN_DENSE_A3, "qkv", "flops", 2 * 16 * 5120 * 5120, id="a3-qkv-gemm"),
-    pytest.param(QWEN_DENSE_A3, "attn", "flops", 17_825_792, id="a3-fia"),
+    pytest.param(QWEN_DENSE_A3, "gemm", "gqa.qkv", "flops", 2 * 16 * 5120 * 5120, id="a3-qkv-gemm"),
+    pytest.param(QWEN_DENSE_A3, "gqa", None, "flops", 17_825_792, id="a3-fia"),
     # The two sequences each scan 272 physical KV rows after 16-row alignment.
-    pytest.param(DEEPSEEK, "attn", "flops", 2 * 2 * 272 * 32 * (576 + 512),
+    pytest.param(DEEPSEEK, "mla", None, "flops", 2 * 2 * 272 * 32 * (576 + 512),
                  id="a3-absorbed-mla"),
-    pytest.param(QWEN_MOE, "expert_up", "flops", 805_306_368, id="a3-moe-gmm"),
-    # FP32 state cast plus two dot products, decay/update/copy, and token transforms.
-    pytest.param(GDN, "gdn", "vector_ops", 4_227_072, id="a5-gdn-recurrent"),
+    pytest.param(QWEN_MOE, "grouped_gemm", "moe.expert.up", "flops", _moe_up_flops(), id="a3-moe-gmm"),
+    pytest.param(GDN, "gdn", None, "vector_ops", _gdn_decode_vector_ops(), id="a5-gdn-recurrent"),
 ])
-def test_decode_operator_work_formula(workload, suffix, work_metric, expected, perf):
+def test_decode_operator_work_formula(workload, kind, linear_role, work_metric, expected, perf):
     perf.scenario(workload)
-    op_id = f"s0.l0.{suffix}"
-    with perf.stage(f"decode/lower/{op_id}"):
-        _, _, bundle = _decode_origin(workload)
-        matches = [row for row in bundle.operators if row.occurrence.op_id == op_id]
-        perf.check("operator_count", 1, len(matches), culprit=f"topology: {op_id}")
+    with perf.stage(f"decode/lower/{linear_role or kind}"):
+        _, _, compiled, _, bundle = workload.evaluate_step(phase="decode", tokens=1)
+        candidates = [
+            node for node in dict(compiled.build_result.nodes_by_rank)[0]
+            if node.layer_idx == 0 and node.semantic_kind == kind
+            and (linear_role is None or (
+                node.logical_attrs.linear_role.present and node.logical_attrs.linear_role.value.value == linear_role
+            ))
+        ]
+        perf.check("logical_count", 1, len(candidates), culprit=f"topology: {linear_role or kind}")
+        node = candidates[0]
+        matches = [
+            row for row in bundle.operators
+            if (row.occurrence.replica, row.occurrence.stage, row.occurrence.rank, row.occurrence.op_id)
+            == (0, node.stage, Slot.of(0), node.op_id)
+        ]
+        perf.check("operator_count", 1, len(matches), culprit=f"topology: {node.op_id}")
         row = matches[0]
-        local_shape = (
-            row.logical_op.value.logical_outputs[0].shape
-            if row.logical_op.present and row.logical_op.value.logical_outputs else ()
-        )
+        local_shape = node.logical_outputs[0].shape
         perf.check(work_metric, expected, getattr(row, work_metric),
-                   culprit=f"compute: {op_id} ({row.recipe})", relation="close",
+                   culprit=f"compute: {node.op_id} ({row.recipe})", relation="close",
                    details={"local_shape": local_shape})
 
 

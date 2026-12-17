@@ -1576,7 +1576,9 @@ _CAUSAL_ROOTS = tuple(f"{SIM}.{ref}" for ref in (
     "ir.origin_receipt.EvaluatedOriginReceipt", "hub.spine.ResolvedStepEnvironment",
     "ir.conservation.SourceObligationLedger",
 ))
-_CAUSAL_DIRS = tuple(f"{SIM_PATH}/{name}" for name in ("ir", "hub", "modeling", "prediction"))
+_CAUSAL_DIRS = tuple(f"{SIM_PATH}/{name}" for name in (
+    "ir", "hub", "modeling", "prediction", "rewrite", "optimization",
+))
 _BAG_PATHS = (*_CAUSAL_DIRS, f"{SIM_PATH}/schema/operators.py", f"{SIM_PATH}/schema/operators.pyi")
 _DELETED_TYPES = {
     "OperatorField", "OperatorFields", "OperatorDeclaration", "LogicalAttrValue",
@@ -2744,6 +2746,144 @@ _EXTERNAL_RATCHET = ("mindie_agent/profiler/sim_export", "mindie_agent/integrati
 _EXTERNAL_REFLECTION = {"getattr", "hasattr"}
 
 
+# These are the modules that own JSON and canonical wire decoding. A file
+# named "wire.py" in a business package does not acquire an exemption.
+_DICT_CODECS = frozenset({
+    f"{SIM_PATH}/schema/json_wire.py",
+    f"{SIM_PATH}/schema/json_codec.py",
+    CANONICAL_WIRE_PATH,
+})
+_MAPPING_TYPES = _DICT_REFS | _MAPPING_REFS | {"Mapping", "MutableMapping"}
+
+
+def _static_tables(module: Scope, symbols: Symbols) -> set[str]:
+    """Only a single module-level declaration can establish a constant table."""
+    tables: set[str] = set()
+    for name, bindings in module.bindings.items():
+        if len(bindings) != 1 or not re.fullmatch(r"_*[A-Z][A-Z0-9_]*", name):
+            continue
+        value = bindings[0]
+        if isinstance(value, ast.Call) and "types.MappingProxyType" in symbols.resolve(value.func, module):
+            tables.add(name)
+            continue
+        annotation = module.annotations.get(name)
+        if annotation is None:
+            continue
+        base = alias_body(annotation)
+        if isinstance(base, ast.Subscript):
+            base = base.value
+        if symbols.resolve(base, module) & {"Final", "typing.Final", "typing_extensions.Final"} and (
+            isinstance(value, (ast.Dict, ast.DictComp))
+            or isinstance(value, ast.Call) and "builtins.dict" in symbols.resolve(value.func, module)
+        ):
+            tables.add(name)
+    return tables
+
+
+def string_dict_sites(path: str, source: str) -> list[Finding]:
+    """One finding per probe, preserving multiplicity and lexical ownership."""
+    tree = ast.parse(source, filename=path, feature_version=(3, 11))
+    if path in _DICT_CODECS:
+        return []
+    name = module_name(path)
+    package = name if PurePosixPath(path).stem == "__init__" else name.rpartition(".")[0]
+    module = Scope("", package, tree.body)
+    symbols = Symbols()
+    tables = _static_tables(module, symbols)
+    findings: list[Finding] = []
+
+    def mapping_type(node: ast.AST, scope: Scope) -> bool:
+        if isinstance(node, ast.Tuple):
+            return any(mapping_type(item, scope) for item in node.elts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return mapping_type(node.left, scope) or mapping_type(node.right, scope)
+        return bool(symbols.resolve(node, scope) & _MAPPING_TYPES)
+
+    def static_table(node: ast.expr, scope: Scope) -> bool:
+        if not isinstance(node, ast.Name) or node.id not in tables:
+            return False
+        while scope.parent is not None:
+            if node.id in scope.bindings or node.id in scope.value_aliases:
+                return False
+            scope = scope.parent
+        return True
+
+    def record(node: ast.Call, scope: Scope, rule: str) -> None:
+        owner = scope.prefix or "<module>"
+        expression = ast.unparse(node)
+        key = f"{path}|{owner}|{rule}|{expression}".encode()
+        stable_id = hashlib.sha256(key).hexdigest()[:16]
+        findings.append(Finding(rule, path, owner, node.lineno, node.col_offset + 1, expression, stable_id))
+
+    def visit(node: ast.AST, scope: Scope, fallback: bool = False) -> None:
+        if isinstance(node, (*DEFS, ast.Lambda)):
+            label = "<lambda>" if isinstance(node, ast.Lambda) else node.name
+            body = [] if isinstance(node, ast.Lambda) else node.body
+            scope = Scope(f"{scope.prefix}.{label}".lstrip("."), package, body, scope)
+            if not isinstance(node, ast.ClassDef):
+                for arg in ast.iter_child_nodes(node.args):
+                    if isinstance(arg, ast.arg):
+                        scope.bindings[arg.arg].append(arg)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            scope = Scope(scope.prefix, package, [], scope)
+            for generator in node.generators:
+                scope.bind_value(generator.target, generator.iter)
+        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            for operand in node.values[:-1]:
+                visit(operand, scope, True)
+            visit(node.values[-1], scope, fallback)
+            return
+        elif isinstance(node, ast.Call) and node.args:
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                    and not static_table(node.func.value, scope)):
+                record(node, scope, "STRING_DICT_OR" if fallback else "STRING_DICT_GET")
+            elif (len(node.args) == 2 and "builtins.isinstance" in symbols.resolve(node.func, scope)
+                  and mapping_type(node.args[1], scope)):
+                record(node, scope, "STRING_DICT_SHAPE")
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree, module)
+    return sorted(findings, key=lambda item: (item.line, item.col))
+
+
+def _string_dict_probing(
+    root: Path, git_root: Path, base_ref: str | None, target_ref: str | None,
+) -> tuple[list[Finding], int]:
+    """Audit all sources, or charge only new sites against a protected Git tree."""
+    base = git_commit(git_root, base_ref) if base_ref else None
+    target = git_commit(git_root, target_ref) if target_ref and target_ref.upper() != "WORKTREE" else None
+    old = git_inventory(git_root, base) if base else {}
+    current = git_inventory(git_root, target) if target else {
+        path.relative_to(root).as_posix(): "" for path in source_paths(root)
+    }
+    findings: list[Finding] = []
+    scanned = 0
+    for path, blob in sorted(current.items()):
+        if target and old.get(path) == blob:
+            continue
+        raw = git(git_root, "show", f"{target}:{path}") if target else (root / path).read_bytes()
+        if not target and path in old and old[path] == hashlib.sha1(
+            f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False,
+        ).hexdigest():
+            continue
+        scanned += 1
+        sites = string_dict_sites(path, raw.decode(tokenize.detect_encoding(io.BytesIO(raw).readline)[0]))
+        if sites and path in old:
+            prior = git(git_root, "show", f"{base}:{path}")
+            previous = prior.decode(tokenize.detect_encoding(io.BytesIO(prior).readline)[0])
+            remaining = Counter(item.stable_id for item in string_dict_sites(path, previous))
+            for item in sites:
+                if remaining[item.stable_id]:
+                    remaining[item.stable_id] -= 1
+                else:
+                    findings.append(item)
+        else:
+            findings.extend(sites)
+    return findings, scanned
+
+
 def _external_sites(path: str, source: str, ratchet: bool) -> list[tuple[Finding, int]]:
     tree = ast.parse(source, filename=path)
     nodes = list(ast.walk(tree))
@@ -2940,7 +3080,8 @@ def _emit_external(args: argparse.Namespace, findings: list[Finding], errors: li
             print(f"[{item.rule}] {item.path}:{item.line}:{item.col} {item.qualname}: {item.expression}")
         for error in errors:
             print(error)
-        print(f"external_typing: {status} ({scanned} files, {len(findings)} findings)")
+        mode = "string_dict_probing" if args.check_string_dict_probing else "external_typing"
+        print(f"{mode}: {status} ({scanned} files, {len(findings)} findings)")
     return int(status == "FAIL")
 
 
@@ -2952,6 +3093,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--check-external-typing", action="store_true",
                         help="Scan Stage-E typing outside Sim independently of the protected baseline.")
+    parser.add_argument("--check-string-dict-probing", action="store_true",
+                        help="Audit Sim literal-key get and mapping probes. With --base fail only on new sites.")
     parser.add_argument("--base", help="Protected Git commit containing the previous baseline")
     parser.add_argument("--check-locked-mypy", action="store_true")
     parser.add_argument("--require-mypy", action="store_true")
@@ -2960,8 +3103,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not (args.generate_baseline or args.verify or args.base or args.check_locked_mypy or args.require_mypy
-            or args.json or args.check_external_typing):
-        parser.error("choose --verify, --check-external-typing, --generate-baseline, --base, --check-locked-mypy or --json")
+            or args.json or args.check_external_typing or args.check_string_dict_probing):
+        parser.error("choose --verify, --check-external-typing, --check-string-dict-probing, "
+                     "--generate-baseline, --base, --check-locked-mypy or --json")
+    if args.check_string_dict_probing and (
+        args.verify or args.generate_baseline or args.baseline or args.check_locked_mypy
+        or args.require_mypy or args.check_external_typing
+    ):
+        parser.error("--check-string-dict-probing is independent of baseline, mypy and external modes")
     if args.check_external_typing and (
         args.verify or args.generate_baseline or args.baseline or args.check_locked_mypy or args.require_mypy
     ):
@@ -2970,9 +3119,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--generate-baseline cannot be combined with verification modes")
     root = args.repo.resolve()
     git_root = args.git_repo.resolve() if args.git_repo else root
-    if args.check_external_typing:
+    if args.check_external_typing or args.check_string_dict_probing:
         try:
-            findings, scanned = _external_typing(root, git_root, args.base, args.target)
+            check = _string_dict_probing if args.check_string_dict_probing else _external_typing
+            findings, scanned = check(root, git_root, args.base, args.target)
             return _emit_external(args, findings, [], scanned)
         except TimeoutError:
             raise

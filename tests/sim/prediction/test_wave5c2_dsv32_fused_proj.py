@@ -16,6 +16,7 @@ from mindie_agent.sim.frontend.driver import admit_and_compile_step
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.step import OriginStepEvaluation
 from mindie_agent.sim.spec.requests import DecodeRequest
 from mindie_agent.sim.spec.types import (
@@ -50,15 +51,15 @@ def test_sparse_mla_projections(
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=2 * dp, ctx=512)))
-    bridge = compiled.build_result.bridge
-    case = bridge.case
+    built_graph = compiled.build_result
+    case = built_graph.deployment.as_case()
     result = CanonicalOriginSpine.project_origin_step(
         case,
-        bridge.request,
+        built_graph.request,
         compiled.environment,
         compiled.physical_plan,
         compiled.evaluated_origin.value,
-        primitive_table=bridge.primitive_table,
+        primitive_table=deployment_primitives(built_graph.step.scenario),
         logical_nodes=compiled.verified_program.graph.nodes_by_rank,
     )
     assert isinstance(result, OriginStepEvaluation)
@@ -117,15 +118,15 @@ def test_dense_tp_collectives_respect_explicit_sp(sp: bool) -> None:
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=512)))
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     assert (scenario.parallel.sp or scenario.moe_comm.flashcomm1_enabled) is sp
     result = CanonicalOriginSpine.project_origin_step(
-        bridge.case,
-        bridge.request,
+        built_graph.deployment.as_case(),
+        built_graph.request,
         compiled.environment,
         compiled.physical_plan,
         compiled.evaluated_origin.value,
-        primitive_table=bridge.primitive_table,
+        primitive_table=deployment_primitives(built_graph.step.scenario),
         logical_nodes=compiled.verified_program.graph.nodes_by_rank,
     )
     assert isinstance(result, OriginStepEvaluation)

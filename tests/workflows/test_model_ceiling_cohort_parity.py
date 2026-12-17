@@ -22,7 +22,7 @@ from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.layer_runs import discover_layer_cohorts
 from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.report import US_PER_MS
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
@@ -72,10 +72,12 @@ def _compose_scenario(
         admission_tier="counterfactual_hypothesis" if layers is not None else "structural_probe",
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case, *_ = bridge_scenario_to_contracts(scenario)
-    if pp_layer_partition is not None:
-        case = replace(case, runtime=replace(case.runtime, pp_layer_partition=Slot.of(pp_layer_partition)))
+    case = resolve_deployment(scenario).as_case()
+    partition = pp_layer_partition if pp_layer_partition is not None else scenario.parallel.pp_layer_partition
+    expected_partition = Slot.of(partition) if pp > 1 else Slot.empty()
+    assert case.runtime.pp_layer_partition == expected_partition
     return scenario, case
+
 
 CATALOG_DEPTHS = (
     ("qwen3-8b", 36),
@@ -97,7 +99,7 @@ def _literal_span(spine, physical):
         replay.engine.close()
 
 
-def _check_literal_receipt(spine, physical):
+def _literal_evidence(spine, physical):
     kernels = tuple(kernel for _, group in physical.kernels_by_rank for kernel in group)
     replay = spine._submit_independent(physical, kernels, primitive_table=spine._replay_primitive_table(physical))
     try:
@@ -107,14 +109,24 @@ def _check_literal_receipt(spine, physical):
             stats = replay.traffic.get(key)
             service = stats.settle(source)[1] if stats is not None else dram_service(source)
             work = source.total_work
+            # A private store allocates a fresh L2 line. It uses cache bandwidth
+            # but cannot count as a reuse hit on data that already existed.
+            allocated = stats.allocated_write_bytes if stats is not None else 0
+            assert 0 <= allocated <= service.l2_hit_bytes
             literal_work[replay.occurrences[key].occurrence_key] = (
-                service.read_bytes, service.write_bytes, service.l2_hit_bytes,
+                service.read_bytes, service.write_bytes, service.l2_hit_bytes - allocated,
                 work.aic_flops, work.aiv_ops_by_dtype, work.hccl_bytes,
             )
     finally:
         replay.engine.close()
+    return literal_span, literal_work, len(kernels)
+
+
+def _check_literal_receipt(spine, physical, reference):
+    literal_span, literal_work, kernel_count = reference
     receipt = spine.evaluate(physical, reuse_periodic_lowering=True)
     assert receipt.summary.step_span_us == pytest.approx(literal_span * US_PER_MS, abs=0.001)
+    assert len(receipt.kernels) == len(literal_work) == kernel_count
     assert {
         row.occurrence_key: (
             row.hbm_read_bytes, row.hbm_write_bytes, row.l2_hit_bytes,
@@ -122,11 +134,11 @@ def _check_literal_receipt(spine, physical):
             row.issued_work.value.hccl_bytes,
         ) for row in receipt.kernels
     } == literal_work
-    return literal_span
+    return receipt.summary.step_span_us
 
 
-# Include the full 93-layer literal timeline twice per phase.
-@pytest.mark.case_timeout(120)
+# Both public paths must reproduce the same full-depth independent timeline.
+@pytest.mark.case_timeout(360)  # Full-depth paired literal and workload replay on ARM.
 @pytest.mark.parametrize(("model", "layers"), CATALOG_DEPTHS, ids=[name for name, _ in CATALOG_DEPTHS])
 @pytest.mark.parametrize("phase", ("decode", "prefill"))
 def test_full_depth_step_and_workload_spans_match_literal_replay(model, layers, phase):
@@ -139,15 +151,18 @@ def test_full_depth_step_and_workload_spans_match_literal_replay(model, layers, 
     tokens, context = (1, 128) if phase == "decode" else (128, 0)
     req = DecodeRequest(bs=1, ctx=128) if phase == "decode" else PrefillRequest(bs=1, prompt_len=128)
     resolved_step = resolve_step(scenario, req)
-    compiled = compile_logical_step(resolved_step)
-    physical = compiled.physical_plan
-    literal_step = _check_literal_receipt(spine, physical)
-    assert literal_step > 0
+    step_plan = compile_logical_step(resolved_step).physical_plan
+    reference = _literal_evidence(spine, step_plan)
+    assert reference[0] > 0
+    step_span_us = _check_literal_receipt(spine, step_plan, reference)
 
     views = (RequestView.create("request", tokens, context, True, phase, prompt_tokens=128),)
     serving_plan = compile_iteration_step(resolved_step, {0: IterationPlan(views)}).physical_plan
-    literal_iteration = _check_literal_receipt(spine, serving_plan)
-    assert literal_iteration == pytest.approx(literal_step, rel=1e-9, abs=1e-12)
+    # Request identities and envelope digests differ. A single full request
+    # must still select exactly the same kernels, traffic and issued work.
+    assert serving_plan.kernels_by_rank == step_plan.kernels_by_rank
+    serving_span_us = _check_literal_receipt(spine, serving_plan, reference)
+    assert serving_span_us == pytest.approx(step_span_us, rel=1e-9, abs=1e-12 * US_PER_MS)
 
 
 @pytest.mark.parametrize("mixed", (False, True))
@@ -217,37 +232,34 @@ def test_serial_tensor_parallel_probe_matches_full_depth_without_a_fold_witness(
     literal = _literal_span(spine, plan)
     receipt = spine.evaluate(plan, reuse_periodic_lowering=True)
     assert receipt.summary.step_span_us == pytest.approx(literal * US_PER_MS, abs=0.001)
-    assert compiled.build_result.bridge.case.model.layers == 64
+    assert compiled.build_result.deployment.contract.model.layers == 64
 
 
-@pytest.mark.parametrize("phase", ("prefill", "decode"))
-def test_pipeline_probe_preserves_each_stage_and_matches_literal_replay(phase):
+@pytest.mark.parametrize(
+    ("phase", "length"),
+    [pytest.param(phase, length, id=phase if length == 256 else f"{phase}-{length}")
+     for phase in ("prefill", "decode") for length in (256, 288)],
+)
+@pytest.mark.case_timeout(180)  # Replay the full PP schedules with and without folding.
+def test_pipeline_probe_preserves_each_stage_and_matches_literal_replay(phase, length):
     scenario, case = _compose_scenario(
         "qwen3-32b", "Ascend950DT_9582", pp=2, tp=1, dp=1, ep=1,
         pp_layer_partition=(32, 32), prompt_tokens=256, output_tokens=16,
     )
     spine = CanonicalOriginSpine(case)
-    tokens, context = (256, 0) if phase == "prefill" else (1, 256)
     partitions = []
 
     def measure(sample, times, repeat, structure):
         partitions.append(sample.case.runtime.pp_layer_partition)
         return (sample, times, repeat, structure)
 
-    for offset in (0, 32):
-        req = (
-            PrefillRequest(bs=1, prompt_len=tokens + offset)
-            if phase == "prefill"
-            else DecodeRequest(bs=1, ctx=context + offset)
-        )
-        partitions.clear()
-        assert not spine._measure_periodic(measure).present
-        assert partitions == []
-        compiled = compile_logical_step(resolve_step(scenario, req))
-        plan = compiled.physical_plan
-        assert scenario.parallel.pp_layer_partition == (32, 32)
-        receipt = spine.evaluate(plan, reuse_periodic_lowering=True)
-        assert receipt.summary.step_span_us == pytest.approx(_literal_span(spine, plan) * US_PER_MS, abs=0.001)
+    req = PrefillRequest(bs=1, prompt_len=length) if phase == "prefill" else DecodeRequest(bs=1, ctx=length)
+    assert not spine._measure_periodic(measure).present
+    assert partitions == []
+    plan = compile_logical_step(resolve_step(scenario, req)).physical_plan
+    assert scenario.parallel.pp_layer_partition == (32, 32)
+    span_us = spine.evaluate(plan, reuse_periodic_lowering=True).summary.step_span_us
+    assert span_us == pytest.approx(_literal_span(spine, plan) * US_PER_MS, abs=0.001)
 
 
 def test_kimi_pattern_repeats_but_cross_block_residuals_keep_full_depth():

@@ -18,12 +18,8 @@ import pytest
 from mindie_agent.exp.cli import build_parser as build_exp_parser
 from mindie_agent.exp.evaluator import parse_compare_trials, parse_pr_ab_trials
 from mindie_agent.exp.ledger import validate_screen_result_payload
-from mindie_agent.workflows.cli import (
-    _build_calibrate_stack_parser,
-    _build_model_advisor_parser,
-    _build_model_ceiling_parser,
-    _build_profile_capture_parser,
-)
+from mindie_agent.sim.cli import build_parser as build_sim_parser
+from mindie_agent.workflows.cli import _build_calibrate_stack_parser
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BANNED_INTERNAL_JARGON = (
@@ -123,23 +119,19 @@ def test_skills_and_cli_help_contain_zero_internal_jargon_and_valid_handoffs() -
     """Verify SKILL.md files, progressive guides, & CLI help contain zero internal spec jargon."""
     from mindie_agent.cli.guide import GUIDE_TOPICS, load_guide
 
-    opt_skill = (REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md").read_text(encoding="utf-8")
-    wf_skill = (REPO_ROOT / "skills" / "mindie-workflows" / "SKILL.md").read_text(encoding="utf-8")
+    swarm_skill = (REPO_ROOT / "skills" / "mindie-swarm" / "SKILL.md").read_text(encoding="utf-8")
 
-    # Verify lean coordinator handoff + progressive worker guide references in mindie-optimize/SKILL.md.
-    assert "mindie-agent guide show" in opt_skill
+    # Verify lean coordinator handoff + progressive worker guide references in mindie-swarm/SKILL.md.
+    assert "mindie-agent guide show" in swarm_skill
     for topic, _ in GUIDE_TOPICS:
-        assert topic in opt_skill
+        assert topic in swarm_skill
 
     help_corpus = [
-        ("skills/mindie-optimize/SKILL.md", opt_skill),
-        ("skills/mindie-workflows/SKILL.md", wf_skill),
+        ("skills/mindie-swarm/SKILL.md", swarm_skill),
         *[(f"guide:{topic}", load_guide(topic)) for topic, _ in GUIDE_TOPICS],
         ("exp --help", build_exp_parser().format_help()),
-        ("workflow profile-capture --help", _build_profile_capture_parser().format_help()),
+        ("sim --help", build_sim_parser().format_help()),
         ("workflow calibrate-stack --help", _build_calibrate_stack_parser().format_help()),
-        ("workflow model-advisor --help", _build_model_advisor_parser().format_help()),
-        ("workflow model-ceiling --help", _build_model_ceiling_parser().format_help()),
     ]
     for label, text in help_corpus:
         for token in BANNED_INTERNAL_JARGON:

@@ -25,7 +25,6 @@ from dataclasses import replace
 import mindie_agent.sim as sim
 import pytest
 from mindie_agent.sim.frontend.diffusion import (
-    RuntimeBridgeContext,
     build_diffusion_graph,
     compile_diffusion_step,
     plan_denoiser_schedule,
@@ -36,8 +35,8 @@ from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_semantics import AuxiliaryModelSemantics, RotaryPositionalSemantics
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
-from mindie_agent.sim.resolve.step import ResolvedStep
+from mindie_agent.sim.resolve.deployment import Deployment, resolve_deployment
+from mindie_agent.sim.resolve.step import ResolvedStep, resolve_step_request
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.spec.requests import DenoiseRequest, PrefillRequest
 
@@ -59,7 +58,7 @@ def _make_dit_step(
     total_steps: int = 20,
     providers: frozenset[str] = frozenset(),
     diffusion_options: tuple[tuple[str, str], ...] = (),
-) -> tuple[ResolvedStep, RuntimeBridgeContext]:
+) -> tuple[ResolvedStep, Deployment]:
     total_layers = dual_layers + single_layers
     spec = sim.SimulationSpec(
         model="hunyuan-video-dit",
@@ -79,21 +78,22 @@ def _make_dit_step(
             cfg_scale_factor=cfg_scale_factor,
         ),
     )
-    bridge = bridge_step_to_runtime(step)
-    dit = bridge.case.model.lowering_hints.dit_config.value
+    deployment = resolve_deployment(step.scenario)
+    dit = deployment.contract.model.lowering_hints.dit_config.value
     scoped_dit = replace(dit, double_stream_layers=dual_layers, single_stream_layers=single_layers)
     scoped_model = replace(
-        bridge.case.model,
-        lowering_hints=replace(bridge.case.model.lowering_hints, dit_config=Slot.of(scoped_dit)),
+        deployment.contract.model,
+        lowering_hints=replace(deployment.contract.model.lowering_hints, dit_config=Slot.of(scoped_dit)),
     )
     cleared_adm = replace(
-        bridge.case.runtime.admission,
+        deployment.runtime.admission,
         model_checkpoint_fingerprint="",
         effective_quant_class="",
     )
     scoped_bridge = replace(
-        bridge,
-        case=replace(bridge.case, model=scoped_model, runtime=replace(bridge.case.runtime, admission=cleared_adm)),
+        deployment,
+        contract=replace(deployment.contract, model=scoped_model),
+        runtime=replace(deployment.runtime, admission=cleared_adm),
     )
     return step, scoped_bridge
 
@@ -105,7 +105,7 @@ def _make_vision_step(
     tp: int = 1,
     prompt_len: int = 64,
     quant: str | None = None,
-) -> tuple[ResolvedStep, RuntimeBridgeContext]:
+) -> tuple[ResolvedStep, Deployment]:
     spec = sim.SimulationSpec(
         model=model_name,
         hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=num_devices),
@@ -114,13 +114,13 @@ def _make_vision_step(
     )
     scenario = sim.resolve_scenario(spec)
     step = sim.resolve_step(scenario, PrefillRequest(bs=1, prompt_len=prompt_len))
-    return step, bridge_step_to_runtime(step)
+    return step, resolve_deployment(step.scenario)
 
 
 def test_dit_single_card_mmdit_e2e_and_conservation() -> None:
     """MMDiT dual+single stream passes independent conservation and real Engine replay with 0 KV cache."""
-    step, bridge = _make_dit_step(dual_layers=2, single_layers=2, latent_tokens=256, cfg_scale_factor=2)
-    built = build_diffusion_graph(step, bridge)
+    step, deployment = _make_dit_step(dual_layers=2, single_layers=2, latent_tokens=256, cfg_scale_factor=2)
+    built = build_diffusion_graph(step, deployment, resolve_step_request(step))
     assert built.kv_pool_num_blocks == 0
     nodes = _flat_nodes(built.nodes_by_rank)
     op_ids = {n.op_id for n in nodes}
@@ -146,7 +146,7 @@ def test_dit_single_card_mmdit_e2e_and_conservation() -> None:
     ]
     assert len(rope_nodes) == 4
 
-    compiled = compile_diffusion_step(step, bridge, evaluate=True)
+    compiled = compile_diffusion_step(step, deployment, evaluate=True)
     assert compiled.source_ledger.state_transitions == ()
     assert compiled.evaluated_origin.present
     assert compiled.span_ns > 0
@@ -155,7 +155,7 @@ def test_dit_single_card_mmdit_e2e_and_conservation() -> None:
     assert kernel_count > 40
 
     # Deterministic execution digest across identical replays.
-    compiled_again = compile_diffusion_step(step, bridge, evaluate=False)
+    compiled_again = compile_diffusion_step(step, deployment, evaluate=False)
     assert compiled_again.realized_execution_sha256 == compiled.realized_execution_sha256
 
 
@@ -249,6 +249,24 @@ def test_dit_cfg_2x_batch_geometry_and_cfg_parallel_e2e() -> None:
     assert res_cfgp.span_ns < res2.span_ns
 
 
+@pytest.mark.parametrize("cfg", [1, 2])
+def test_dit_dp_replicates_implicit_request_once_and_publishes_only_noise(cfg: int) -> None:
+    spec = sim.SimulationSpec(
+        model="hunyuan-video-dit",
+        hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=2),
+        parallel=sim.ParallelSpec(dp=2),
+        expert=sim.ExpertOverrides(layers=1),
+    )
+    step = sim.resolve_step(sim.resolve_scenario(spec), DenoiseRequest(bs=2, latent_tokens=128, cfg_scale_factor=cfg))
+    compiled = compile_diffusion_step(step)
+    assert len(compiled.build_result.nodes_by_rank) == 2
+    for replica, nodes in compiled.build_result.nodes_by_rank:
+        assert len(dict(step.requests_by_replica)[replica]) == 2 * cfg
+        assert nodes[0].logical_outputs[0].shape[0] == 2 * cfg * 128
+        (noise,) = (node for node in nodes if node.is_component_exit)
+        assert noise.logical_outputs[0].shape[0] == 2 * 128
+
+
 def test_dit_cross_attention_multistage_schedule_and_sparse_e2e() -> None:
     """Single-stream Wan Cross-Attention, high/low-noise switching, step/TeaCache, and sparse attention."""
     step_wan, br_wan = _make_dit_step(
@@ -320,13 +338,13 @@ def test_vision_encoder_multimodal_architectures_e2e(
     quant: str | None,
 ) -> None:
     """Standalone Vision Encoder architectures pass ir/conservation.py and real Engine replay."""
-    step, bridge = _make_vision_step(model_name, prompt_len=64, quant=quant)
-    geom = resolve_vision_geometry(step, bridge)
+    step, deployment = _make_vision_step(model_name, prompt_len=64, quant=quant)
+    geom = resolve_vision_geometry(step, deployment, resolve_step_request(step))
     assert geom.uses_tpool is expected_tpool
     assert geom.patch_tokens >= 64
     assert geom.text_positions > 0
 
-    compiled = compile_diffusion_step(step, bridge, evaluate=True)
+    compiled = compile_diffusion_step(step, deployment, evaluate=True)
     assert compiled.build_result.kv_pool_num_blocks == 0
     assert compiled.source_ledger.state_transitions == ()
     op_ids = {n.op_id for n in _flat_nodes(compiled.build_result.nodes_by_rank)}
@@ -341,14 +359,14 @@ def test_vision_encoder_multimodal_architectures_e2e(
 
 def test_vision_encoder_explicit_grid_thw_and_tp2_e2e() -> None:
     """Explicit image_grid_thw geometry and vision TP=2 sharding execute cleanly end-to-end."""
-    step, bridge = _make_vision_step("qwen2.5-vl-72b", num_devices=2, tp=2, prompt_len=64)
-    geom = resolve_vision_geometry(step, bridge, image_grid_thw=((1, 16, 16),))
+    step, deployment = _make_vision_step("qwen2.5-vl-72b", num_devices=2, tp=2, prompt_len=64)
+    geom = resolve_vision_geometry(step, deployment, resolve_step_request(step), image_grid_thw=((1, 16, 16),))
     assert geom.patch_tokens == 256
     assert geom.text_positions == 64
     assert geom.vision_tp == 2
     assert geom.grid_thw == ((1, 16, 16),)
 
-    compiled = compile_diffusion_step(step, bridge, image_grid_thw=((1, 16, 16),), evaluate=True)
+    compiled = compile_diffusion_step(step, deployment, image_grid_thw=((1, 16, 16),), evaluate=True)
     nodes = _flat_nodes(compiled.build_result.nodes_by_rank)
     assert any(n.op_id == "s0.l0.vision_wo_allreduce" for n in nodes)
     assert any(n.op_id == "merger_allreduce" for n in nodes)
@@ -358,7 +376,7 @@ def test_vision_encoder_explicit_grid_thw_and_tp2_e2e() -> None:
 def test_detached_explain_trace_provenance_purity_and_error_guards() -> None:
     """All LogicalOpNodes keep EMPTY_PROVENANCE; explain trace holds full causality; invalid specs fail explicitly."""
     dit_step, dit_bridge = _make_dit_step(num_devices=2, pcp=2, dual_layers=1, single_layers=1, diffusion_options=(("ulysses_degree", "2"),))
-    dit_res = build_diffusion_graph(dit_step, dit_bridge)
+    dit_res = build_diffusion_graph(dit_step, dit_bridge, resolve_step_request(dit_step))
     assert all(n.provenance == EMPTY_PROVENANCE for n in _flat_nodes(dit_res.nodes_by_rank))
     dit_node_ids = {n.node_id for n in dit_res.explain_trace.nodes}
     assert "spec:diffusion.cfg" in dit_node_ids
@@ -368,7 +386,7 @@ def test_detached_explain_trace_provenance_purity_and_error_guards() -> None:
     assert any(link.relation == "emits_ulysses_exchange" for link in dit_res.explain_trace.links)
 
     vis_step, vis_bridge = _make_vision_step("qwen2.5-vl-72b")
-    vis_res = build_diffusion_graph(vis_step, vis_bridge)
+    vis_res = build_diffusion_graph(vis_step, vis_bridge, resolve_step_request(vis_step))
     assert all(n.provenance == EMPTY_PROVENANCE for n in _flat_nodes(vis_res.nodes_by_rank))
     vis_node_ids = {n.node_id for n in vis_res.explain_trace.nodes}
     assert "spec:vision.geometry" in vis_node_ids
@@ -384,7 +402,7 @@ def test_detached_explain_trace_provenance_purity_and_error_guards() -> None:
     )
     llm_step = sim.resolve_step(sim.resolve_scenario(llm_spec), PrefillRequest(bs=1, prompt_len=64))
     with pytest.raises(ModelingError, match="diffusion_frontend_requires_dit_or_vision_model"):
-        build_diffusion_graph(llm_step, bridge_step_to_runtime(llm_step))
+        build_diffusion_graph(llm_step, resolve_deployment(llm_step.scenario), resolve_step_request(llm_step))
 
     # Mismatched ulysses * ring * cfg_parallel vs pcp raises an explicit ModelingError.
     bad_step, bad_bridge = _make_dit_step(num_devices=2, pcp=2, diffusion_options=(("ulysses_degree", "1"),))

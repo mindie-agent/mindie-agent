@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import gc
 import json
 import logging
 import math
@@ -34,6 +35,7 @@ from concurrent.futures.process import (
     _SafeQueue,
 )
 from dataclasses import dataclass
+from enum import StrEnum
 from multiprocessing.connection import wait as wait_for_processes
 from multiprocessing.queues import SimpleQueue
 from multiprocessing.synchronize import Event
@@ -58,8 +60,14 @@ from mindie_agent.sim.schema.common import ModelingError
 GRANTED_WORKERS_ENV = "MINDIE_GRANTED_WORKERS"
 MIN_GRANTED_WORKERS = 1
 MAX_GRANTED_WORKERS = 64
-_PYTEST_GUARD_ENV_KEYS = ("PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER")
+_PYTEST_GUARD_ENV_KEYS = frozenset({"PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER"})
+_FORKSERVER_DIR_LIMIT = 64
+_MP_TEMPDIR_FINALIZER_PRIORITY = -100  # Match multiprocessing.util.get_temp_dir cleanup order.
+_MP_TEMP_LOCK = threading.Lock()
 _IS_MAPREDUCE_WORKER = False
+# A worker builds large, short-lived execution graphs. Avoid repeated full
+# collections while a graph is live. Process recycling bounds retained cycles.
+_WORKER_GC_THRESHOLDS = (50_000, 50, 50)
 _LOGGER = logging.getLogger(__name__)
 
 _PARENT_DEATH_EXIT_CODE = 137
@@ -109,6 +117,22 @@ _T = TypeVar("_T")
 _R = TypeVar("_R")
 PressureLevel = Literal["ok", "elevated", "critical"]
 
+
+class _Pressure(StrEnum):
+    OK = "ok"
+    ELEVATED = "elevated"
+    CRITICAL = "critical"
+
+
+class _SwapMetric(StrEnum):
+    SWAP = "swap"
+    COMMIT = "commit_charge"
+
+
+class _WorkerSelection(StrEnum):
+    AUTO = "auto"
+
+
 __all__ = [
     "DEFAULT_MAX_TASKS_PER_CHILD_LARGE_RAM",
     "DEFAULT_MAX_TASKS_PER_CHILD_SMALL_RAM",
@@ -130,6 +154,7 @@ __all__ = [
     "resolve_granted_workers",
     "resolve_jobs",
     "resolve_max_tasks_per_child",
+    "resolve_parallel_workers",
     "usable_cpu_count",
 ]
 
@@ -211,9 +236,21 @@ def _select_mp_context(use_recycling: bool) -> multiprocessing.context.BaseConte
         current = multiprocessing.current_process()
         if not isinstance(current, _ConfiguredProcess):
             raise RuntimeError("multiprocessing_process_config_missing")
-        mp_tempdir = current._config.get("tempdir") or tempfile.gettempdir()
-        if len(str(mp_tempdir).encode("utf-8", errors="surrogateescape")) <= 64:
-            return multiprocessing.get_context("forkserver")
+        with _MP_TEMP_LOCK:
+            mp_tempdir = tempfile.gettempdir()
+            if "tempdir" in current._config:
+                mp_tempdir = current._config["tempdir"] or mp_tempdir
+            if len(os.fsencode(mp_tempdir)) <= _FORKSERVER_DIR_LIMIT:
+                # CPython keeps one forkserver and one socket directory per interpreter.
+                # A pytest worker rotates TMPDIR after each test. Give the singleton
+                # its own private lifetime without changing the test's tempfile defaults.
+                if "tempdir" not in current._config and "pytest" in sys.modules and not _PYTEST_GUARD_ENV_KEYS.isdisjoint(os.environ):
+                    from multiprocessing.util import Finalize
+
+                    directory = tempfile.TemporaryDirectory(prefix="pymp-", dir="/tmp")
+                    Finalize(None, directory.cleanup, exitpriority=_MP_TEMPDIR_FINALIZER_PRIORITY)
+                    current._config["tempdir"] = directory.name
+                return multiprocessing.get_context("forkserver")
     return multiprocessing.get_context("spawn")
 
 
@@ -387,6 +424,7 @@ def install_parent_death_watchdog(parent_pid: int) -> None:
 def _mapreduce_worker_init(parent_pid: int, start_gate: Event | None = None) -> None:
     global _IS_MAPREDUCE_WORKER
     _IS_MAPREDUCE_WORKER = True
+    gc.set_threshold(*_WORKER_GC_THRESHOLDS)
     os.environ[GRANTED_WORKERS_ENV] = str(MIN_GRANTED_WORKERS)
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     install_parent_death_watchdog(parent_pid)
@@ -807,7 +845,7 @@ def _pressure_level(
     total_gib: float, available_gib: float, swap_used_gib: float, swap_used_pct: float,
     swap_metric_kind: platform.SwapMetricKind,
 ) -> PressureLevel:
-    swap_sensitive = swap_metric_kind == "swap" and total_gib <= _SWAP_SENSITIVE_HOST_GIB
+    swap_sensitive = swap_metric_kind == _SwapMetric.SWAP.value and total_gib <= _SWAP_SENSITIVE_HOST_GIB
     if (available_gib < _CRITICAL_AVAILABLE_GIB or swap_used_pct >= _CRITICAL_SWAP_USED_PCT
             or (swap_sensitive and swap_used_gib >= _CRITICAL_SWAP_USED_GIB)):
         return "critical"
@@ -830,7 +868,7 @@ def probe_host_memory_telemetry() -> HostMemoryTelemetry:
     if container is not None:
         total_gib = min(total_gib, container[0])
         available_gib = min(available_gib, container[1])
-    if ram.swap_metric_kind == "commit_charge":
+    if ram.swap_metric_kind == _SwapMetric.COMMIT.value:
         swap_total, swap_used, swap_pct = ram.commit_total_bytes, ram.commit_used_bytes, ram.commit_used_pct
     else:
         swap_total, swap_used, swap_pct = ram.swap_total_bytes, ram.swap_used_bytes, ram.swap_used_pct
@@ -848,7 +886,7 @@ def probe_memory_gib() -> tuple[float, float]:
 
 
 def resolve_max_tasks_per_child(telemetry: HostMemoryTelemetry) -> int:
-    if telemetry.total_gib <= _RECYCLE_SMALL_HOST_GIB or telemetry.pressure_level != "ok":
+    if telemetry.total_gib <= _RECYCLE_SMALL_HOST_GIB or telemetry.pressure_level != _Pressure.OK.value:
         return DEFAULT_MAX_TASKS_PER_CHILD_SMALL_RAM
     return DEFAULT_MAX_TASKS_PER_CHILD_LARGE_RAM
 
@@ -860,8 +898,8 @@ def _safe_worker_count(tasks: int, per_worker_ram_gib: float, c11_active: bool) 
         HOST_RESERVED_RAM_FLOOR_GIB, telemetry.total_gib * _HOST_RESERVED_RAM_FRACTION,
     ))
     worker_gib = per_worker_ram_gib * (1.0 if c11_active else NO_C11_WORKER_RAM_MULTIPLIER)
-    if (telemetry.pressure_level == "critical" or telemetry.available_gib < reserve_gib + worker_gib
-            or (small_host and (telemetry.pressure_level != "ok"
+    if (telemetry.pressure_level == _Pressure.CRITICAL.value or telemetry.available_gib < reserve_gib + worker_gib
+            or (small_host and (telemetry.pressure_level != _Pressure.OK.value
                                 or telemetry.available_gib < _ELEVATED_AVAILABLE_GIB or not c11_active))):
         return MIN_GRANTED_WORKERS
     ram_cap = max(1, int((telemetry.available_gib - reserve_gib) // worker_gib))
@@ -876,12 +914,13 @@ def resolve_jobs(
     per_worker_ram_gib: float = DEFAULT_WORKER_RAM_GIB,
     c11_active: bool = True,
     force_jobs: bool = False,
+    report_clamp: bool = True,
 ) -> int:
     """Resolve automatic or explicit jobs using CPU, RAM and swap admission."""
     tasks = max(1, int(task_count))
     text = "auto" if requested is None or requested == "" else str(requested).strip().lower()
     requested_jobs = None
-    if text != "auto":
+    if text != _WorkerSelection.AUTO:
         try:
             requested_jobs = max(1, int(text))
         except ValueError:
@@ -893,9 +932,58 @@ def resolve_jobs(
     safe_workers = _safe_worker_count(tasks, per_worker_ram_gib, c11_active)
     if requested_jobs is None:
         return safe_workers
-    if requested_jobs > safe_workers:
+    if report_clamp and requested_jobs > safe_workers:
         event: dict[str, str | int] = {
             "event": "sim_jobs_clamped", "requested_jobs": requested_jobs, "safe_workers": safe_workers,
         }
         print(json.dumps(event), file=sys.stderr, flush=True)
     return min(requested_jobs, safe_workers)
+
+
+def resolve_parallel_workers(
+    requested: int | str | None,
+    *,
+    task_count: int,
+    per_worker_ram_gib: float = DEFAULT_WORKER_RAM_GIB,
+    c11_active: bool = True,
+    report_clamp: bool = True,
+) -> int:
+    """Resolve safe parallel workers while honoring pytest guards and nested-worker clamps."""
+    tasks = max(1, int(task_count))
+    if tasks <= MIN_GRANTED_WORKERS or _IS_MAPREDUCE_WORKER:
+        return MIN_GRANTED_WORKERS
+    if isinstance(requested, bool):
+        raise ModelingError(f"invalid_jobs:{requested!r}")
+    if isinstance(requested, int):
+        if requested < MIN_GRANTED_WORKERS:
+            raise ModelingError(f"invalid_jobs:{requested!r}")
+        return resolve_jobs(
+            requested,
+            task_count=tasks,
+            per_worker_ram_gib=per_worker_ram_gib,
+            c11_active=c11_active,
+            report_clamp=report_clamp,
+        )
+    text = "auto" if requested is None or not str(requested).strip() else str(requested).strip().lower()
+    if text != _WorkerSelection.AUTO:
+        try:
+            parsed = int(text)
+        except ValueError as exc:
+            raise ModelingError(f"invalid_jobs:{requested!r}") from exc
+        if parsed < MIN_GRANTED_WORKERS:
+            raise ModelingError(f"invalid_jobs:{requested!r}")
+        return resolve_jobs(
+            parsed,
+            task_count=tasks,
+            per_worker_ram_gib=per_worker_ram_gib,
+            c11_active=c11_active,
+            report_clamp=report_clamp,
+        )
+    if any(os.environ.get(key) for key in _PYTEST_GUARD_ENV_KEYS):
+        return resolve_granted_workers(None, task_count=tasks)
+    return resolve_jobs(
+        "auto",
+        task_count=tasks,
+        per_worker_ram_gib=per_worker_ram_gib,
+        c11_active=c11_active,
+    )

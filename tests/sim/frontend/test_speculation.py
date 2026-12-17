@@ -23,13 +23,13 @@ from typing import Literal
 
 import mindie_agent.sim as sim
 import pytest
+from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS
 from mindie_agent.sim.frontend.common import (
     ExplainAccumulator,
     LayerBuildContext,
     ReplicaBuildContext,
     build_capture_declaration,
-    mark_structural_control_nodes_zero_kernel,
 )
 from mindie_agent.sim.frontend.speculation import (
     align_verify_capture_bucket,
@@ -45,6 +45,7 @@ from mindie_agent.sim.frontend.speculation import (
     should_emit_kv_verify_transaction,
     should_emit_verify_rollback,
 )
+from mindie_agent.sim.frontend.step_boundary import emit_vocab_embedding
 from mindie_agent.sim.ir.bindings import BufferName, DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.conservation import verify_state_and_event_invariants
 from mindie_agent.sim.ir.leaf_specs import CausalConvParams, GdnParams, KdaParams
@@ -58,12 +59,14 @@ from mindie_agent.sim.ir.logical_graph import (
     StateVersionRef,
     TransactionId,
 )
-from mindie_agent.sim.ir.op_contracts import SequenceLengthPair
+from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, SequenceLengthPair
 from mindie_agent.sim.ir.op_enums import StateObligationPlane
+from mindie_agent.sim.ir.op_semantics import LinearSemantics
 from mindie_agent.sim.ir.tensor_geometry import paged_kv_four_layer_geometry
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model_types import (
     REAL_CHECKPOINT_PROVENANCE,
@@ -89,7 +92,8 @@ def _build_replica_ctx(
 ) -> tuple[sim.ResolvedStep, ReplicaBuildContext]:
     step = sim.resolve_step(scenario, request)
     bridge_step = step if bridge_scenario is None else sim.resolve_step(bridge_scenario, request)
-    bridge = bridge_step_to_runtime(bridge_step)
+    deployment = resolve_deployment(bridge_step.scenario)
+    step_request = resolve_step_request(bridge_step)
     views = step.request_views
     q_lens = tuple(v.verify_query_len if step.phase == "verify" else v.q_len for v in views)
     ctx_lens = tuple(v.context for v in views)
@@ -98,7 +102,7 @@ def _build_replica_ctx(
     return step, ReplicaBuildContext(
         scenario=scenario,
         step=step,
-        bundle=bridge,
+        runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica),
         model=scenario.model_spec,
         replica=0,
         stage=0,
@@ -138,6 +142,36 @@ def _attach_companion(
     else:
         aux = AuxiliarySpec(dspark=Slot.of(bound))
     return replace(scenario, model_spec=replace(scenario.model_spec, auxiliary=Slot.of(aux)))
+
+
+@pytest.mark.parametrize("fine_grained", (False, True))
+def test_embedding_control_edges_belong_only_to_the_entry(fine_grained: bool) -> None:
+    scoped = (("embedding_tensor_parallel_size", 4), ("lmhead_tensor_parallel_size", 4)) if fine_grained else ()
+    spec = sim.SimulationSpec(
+        model="glm-5.3-flash",
+        hardware=sim.HardwareTarget(sku="Ascend910_9382", num_devices=4),
+        parallel=sim.ParallelSpec(tp=1, dp=4, ep=4, shared_expert_dp=True, scoped_tp=scoped),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="w8a8", graph_capture="full_decode_only", force_eplb=True),
+        workload=sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="structural_probe",
+    )
+    _, ctx = _build_replica_ctx(sim.resolve_scenario(spec), sim.DecodeRequest(bs=2, ctx=1024))
+    tokens, context = NodeId("token_ready"), NodeId("context_ready")
+    nodes, hidden = emit_vocab_embedding(
+        ctx, ExplainAccumulator(), control_deps=(tokens, context, tokens), prefix="draft0",
+    )
+    entry = nodes[0]
+    assert entry.op_id == ("draft0.embedding_pad" if fine_grained else "draft0.embedding")
+    assert entry.data_deps == ()
+    assert entry.control_deps == (tokens.value, context.value)
+    assert entry.ports.control_edges.value == (ControlEdgeRecord(tokens), ControlEdgeRecord(context))
+    assert all(not node.control_deps and not node.ports.control_edges.present for node in nodes[1:])
+    if fine_grained:
+        embedding = next(node for node in nodes if node.op_id == "draft0.embedding")
+        assert embedding.data_deps == ("draft0.embedding_vocab_gather",)
+    assert hidden.layout.shape == (2, ctx.model.hidden_size)
 
 
 def test_mtp_gdn_moe_verify_rollback_and_real_engine() -> None:
@@ -185,6 +219,89 @@ def test_mtp_gdn_moe_verify_rollback_and_real_engine() -> None:
     assert pred.span_ns > 0
     assert pred.span_ms == pytest.approx(pred.span_ns / 1_000_000.0)
     assert len(pred.realized_execution_sha256) == 64
+
+
+@pytest.mark.parametrize(
+    ("pool", "compress", "expected_planes"),
+    (
+        (4, True, ("kv_k", "kv_v", "dsa_index", "conv")),
+        (4, False, ("kv_k", "kv_v", "dsa_index")),
+        (1, True, ("kv_k", "kv_v", "dsa_index")),
+    ),
+)
+def test_draft_gqa_store_and_router_contracts_at_emission(
+    pool: int, compress: bool, expected_planes: tuple[StateObligationPlane, ...],
+) -> None:
+    """Exercise the direct producer across two visits to an owner and one to a sharing layer."""
+    spec = sim.SimulationSpec(
+        model="qwen3.5-35b-a3b",
+        hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+        parallel=sim.ParallelSpec(tp=1, ep=1),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="bf16", graph_capture="eager"),
+        speculation=sim.SpeculationSpec(method="mtp", proposal_tokens=3),
+        workload=sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=16),
+        expert=ExpertOverrides(layers=4),
+        admission_tier="counterfactual_hypothesis",
+    )
+    _, ctx = _build_replica_ctx(
+        sim.resolve_scenario(spec),
+        sim.VerifyRequest(bs=2, ctx=1024, proposal_tokens=3, accepted_tokens=2),
+    )
+    model = ctx.model
+    draft = model.auxiliary.value.mtp.value
+    owner = replace(
+        draft.layer_plans[0], indexer=True, indexer_type="full", owns_index_k=True, index_k_owner_layer_id=0,
+        index_kpool=pool, index_kpool_compress=compress, num_experts=8, top_k=2,
+    )
+    shared = replace(
+        owner, index=1, native_layer_id=1, kv_owner_layer_id=1, indexer_type="shared",
+        owns_index_k=False, num_experts=1, top_k=1,
+    )
+    draft = replace(
+        draft, layers=2, execution_mode="cyclic_nextn", activation_dtype="fp16",
+        layer_plans=LayerSequence.from_layers((owner, shared)),
+    )
+    model = replace(model, auxiliary=Slot.of(AuxiliarySpec(mtp=Slot.of(draft))))
+    scenario = replace(ctx.scenario, model_spec=model, quant=replace(ctx.scenario.quant, kv_cache_dtype="mxfp8"))
+    ctx = replace(ctx, model=model, scenario=scenario)
+    logits = LogicalGraphBuilder().input(
+        "logits", (ctx.logit_rows, model.vocab_size), ctx.act_dtype, producer=NodeId("lm_head"), port=PortName("logits"),
+    )
+    nodes = emit_speculative_accept_and_draft(ctx, logits, ExplainAccumulator())
+    by_id = {n.op_id: n for n in nodes}
+    stores = [n for n in nodes if n.semantic_kind == "cache_store"]
+    assert [n.layer_idx for n in stores] == [0, 1, 0]
+    assert [n.logical_attrs.state_obligation_planes for n in stores] == [expected_planes, ("kv_k", "kv_v"), expected_planes]
+    for step, store in enumerate(stores):
+        prefix = f"draft{step}.s0.l{store.layer_idx}"
+        assert store.op_id == f"{prefix}.kv_cache_store"
+        assert tuple(a.input_state.version for a in store.state_aliases) == (step // 2, step // 2)
+        assert tuple(g.port.value for g in store.ports.kv_ports) == ("key", "value")
+        assert all(g.dtype == DTypeCode.FP8_E4M3 for g in store.ports.kv_ports)
+        assert store.execution.memory.cache_source_residency.value == "unresolved"
+        assert store.ports.input_bindings.present
+        assert by_id[f"{prefix}.attn"].logical_attrs.fa_quant_mode.value == "mxfp8_qfa"
+        router = by_id[f"{prefix}.router"]
+        assert by_id[f"{prefix}.moe_gating_topk"].data_deps == (router.op_id,)
+        assert by_id[f"{prefix}.qkv"].semantic_kind == "gemm"
+        rows = ctx.logit_rows if step == 0 else len(ctx.views)
+        assert router.execution.token_work.expected_rows.value == rows
+        if store.layer_idx == 1:
+            assert router.semantic_kind == "gemm"
+            assert not router.logical_attrs.linear_role.present
+            continue
+        assert router.semantic_kind == router.execution.lowering.semantic_family.value.value == "router"
+        assert router.logical_attrs.linear_role.value.value == "moe.router"
+        assert router.logical_attrs.program_kind.value == router.execution.lowering.program_kind.value == "matmul"
+        assert router.quant.linear_method.value == "dense"
+        assert router.quant.weight_layout.value == "ND"
+        assert not router.ports.layout_b.present
+        assert router.quant.input_dtype.value == router.quant.weight_dtype.value == DTypeCode.FP16
+        assert router.quant.compute_dtype.value == router.logical_outputs[0].dtype == DTypeCode.FP16
+        assert router.logical_outputs[0].shape == (rows, owner.num_experts)
+        assert isinstance(router.semantics.value, LinearSemantics)
+        assert router.semantics.value.weight_quant.storage_dtype == DTypeCode.FP16
 
 
 def test_mtp_mla_dsa_observed_acceptance_and_bucket_alignment() -> None:
@@ -274,8 +391,14 @@ def test_eagle3_fc_d2t_vocab_expansion_and_draft_max_model_len() -> None:
     assert prop_node.logical_outputs[0].dtype is DTypeCode.FP32
     assert prop_node.logical_outputs[0].shape == (2, scenario.model_spec.vocab_size)
 
+    assert compiled.physical_plan is not None
+    kernels = {k.occurrence_key[-1]: k for k in dict(compiled.physical_plan.kernels_by_rank)[0]}
     for step_idx in range(3):
         attn_node = by_id[f"draft{step_idx}.s0.l0.attn"]
+        assert attn_node.execution.attention.kv_lora_rank.value_or(0) == 0
+        draft_kernel = kernels[attn_node.op_id]
+        assert draft_kernel.abi_binding.implementation_id == "fused_infer_attention_score"
+        assert not draft_kernel.logical_attrs.abi.value.is_mla.value_or(False)
         seqs = attn_node.execution.attention.sequences
         assert len(seqs) == 2
         assert all(pair.context <= 256 for pair in seqs)
@@ -370,8 +493,7 @@ def test_synthetic_eagle3_gqa_draft_tier_guard_and_counterfactual_compile() -> N
         sim.compile_step(sim.resolve_step(synth_scenario, sim.DecodeRequest(bs=2, ctx=512)))
 
 
-def test_dflash_and_dspark_parallel_block_draft_and_draft_enforce_eager() -> None:
-    """DFlash & DSpark emit parallel block head, Markov chain, and independent draft_enforce_eager."""
+def _dflash_scenario() -> sim.ResolvedScenario:
     dflash_key = "z-lab/qwen3.6-35b-a3b-dflash"
     dflash_spec = sim.SimulationSpec(
         model="qwen3.6-35b-a3b",
@@ -389,7 +511,27 @@ def test_dflash_and_dspark_parallel_block_draft_and_draft_enforce_eager() -> Non
         expert=ExpertOverrides(layers=4),
         admission_tier="counterfactual_hypothesis",
     )
-    dflash_sc = _attach_companion(sim.resolve_scenario(dflash_spec), dflash_key, "dflash")
+    return _attach_companion(sim.resolve_scenario(dflash_spec), dflash_key, "dflash")
+
+
+def test_dflash_prefill_prepares_context_without_proposing_a_query_block() -> None:
+    step = sim.resolve_step(_dflash_scenario(), sim.PrefillRequest(bs=2, prompt_len=16))
+    compiled = sim.compile_step(step)
+    assert compiled.verified_program is not None
+    graph = compiled.verified_program.graph
+    draft = [n for n in _collect_nodes(graph.nodes_by_rank) if n.role == "draft"]
+    assert draft and draft[0].logical_inputs[0].shape[0] == 32
+    assert all(n.semantic_kind not in {"embedding", "acceptance", "attention"} for n in draft)
+    assert draft[-1].logical_attrs.barrier_role == Slot.of("draft_ready")
+    assert draft[-1].control_deps == (draft[-2].op_id,)
+    assert (draft[-1].logical_outputs[0].shape, draft[-1].logical_outputs[0].logical_bytes) == ((0,), 0)
+    assert any(port == "draft_ready" for _, _, _, port, _ in graph.published_outputs)
+    assert sim.predict(compiled).span_ns > 0
+
+
+def test_dflash_and_dspark_parallel_block_draft_and_draft_enforce_eager() -> None:
+    """DFlash & DSpark emit parallel block head, Markov chain, and independent draft_enforce_eager."""
+    dflash_sc = _dflash_scenario()
     dflash_step = sim.resolve_step(dflash_sc, sim.DecodeRequest(bs=2, ctx=1024))
     dflash_compiled = sim.compile_step(dflash_step)
     assert dflash_compiled.verified_program is not None
@@ -405,7 +547,10 @@ def test_dflash_and_dspark_parallel_block_draft_and_draft_enforce_eager() -> Non
 
     dflash_by_id = {n.op_id: n for n in draft_nodes}
     assert "draft0.context_features" in dflash_by_id
-    assert "draft0.query_embedding" in dflash_by_id
+    assert "draft0.query_embedding" not in dflash_by_id
+    embedding = dflash_by_id["draft0.embedding"]
+    assert embedding.data_deps == ()
+    assert embedding.control_deps == ("draft0.main_norm",)
     assert "draft0.proposals" in dflash_by_id
     assert "draft1.proposals" not in dflash_by_id
     assert dflash_by_id["draft0.proposals"].logical_outputs[0].shape == (8, dflash_sc.model_spec.vocab_size)
@@ -553,7 +698,6 @@ def test_verify_state_transactions_kv_gdn_kda_conv_commit_and_rollback(
     nodes1 = list(b1.emit_logical_nodes(stage=0, requests=rctx.request_ids, layer_idx=1, phase="verify"))
 
     nodes = [*nodes0, *nodes1]
-    mark_structural_control_nodes_zero_kernel(nodes)
     graph = replace(base_graph, nodes_by_rank=((0, tuple(nodes)),))
     receipt = verify_state_and_event_invariants(graph)
     assert receipt.transactions_committed == expected_commits
@@ -883,7 +1027,17 @@ def test_w2e_mtp_eh_norm_gate_and_quantized_draft_parity() -> None:
     assert dsv32_syms["draft0.s0.l0.qkv_a_proj"] == "aclnnQuantMatmulV5"
     assert dsv32_syms["draft0.s0.l0.q_b"] == "aclnnQuantMatmulV5"
     assert dsv32_syms["draft0.s0.l0.o_proj"] == "aclnnQuantMatmulV5"
-    assert dsv32_syms["draft0.s0.l0.moe_dispatch"] == "aclnnMoeDistributeDispatchV2"
+    for step in range(3):
+        prefix = f"draft{step}.s0.l0."
+        # Dispatch supplies per-token scales. The fused first GMM quantizes
+        # SwiGLU's result directly for the second GMM in each MTP step.
+        chain = [symbol for name, symbol in dsv32_syms.items() if name.startswith(prefix)
+                 and symbol.startswith(("aclnnMoeDistribute", "aclnnGroupedMatmul"))]
+        assert chain == [
+            symbols.MoeDistributeDispatchV2, symbols.GroupedMatmulSwigluQuantV2,
+            symbols.GroupedMatmulV4, symbols.MoeDistributeCombineV2,
+        ]
+        assert prefix + "expert_up_quant" not in dsv32_syms
 
 
 def test_w2g_glm52_mtp1_captured_accept_and_a5_dsv32_fp8_spec3_qsfa() -> None:

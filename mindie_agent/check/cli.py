@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""CLI entrypoints for `mindie-agent check {checkpoint, comm, env, preflight}` on `core/cli_kit.py`.
+"""CLI entrypoints for `mindie-agent check {checkpoint, comm, env, fabric, preflight}` on `core/cli_kit.py`.
 
 [Role] Parse command-line options for zero-NPU checkpoint, environment, and combined preflight
 checks and emit canonical `mindie.result/1` JSON envelopes or compact human text.
@@ -38,7 +38,9 @@ from mindie_agent.check.api import (
 )
 from mindie_agent.check.checkpoint import check_checkpoint, parse_target_and_path
 from mindie_agent.check.env_check import ENV_VALIDATORS, check_comm, check_env
+from mindie_agent.check.fabric import DEFAULT_PORT, check_fabric
 from mindie_agent.check.hccl_shm import DEFAULT_SHM_DIR
+from mindie_agent.contracts.fabric import FabricPreflightResult
 from mindie_agent.core.cli_kit import (
     AgentArgumentParser,
     InputPayloadError,
@@ -65,6 +67,7 @@ __all__ = (
     "cmd_checkpoint",
     "cmd_comm",
     "cmd_env",
+    "cmd_fabric",
     "cmd_preflight",
     "main",
 )
@@ -72,7 +75,7 @@ __all__ = (
 
 def _format_checkpoint_text(report: CheckpointPreflightReport) -> str:
     lines = [
-        f"checkpoint: {report.model_dir} ({'VALID' if report.structurally_valid else 'INVALID'})",
+        f"checkpoint: {report.model_dir} ({'VALID' if report.valid else 'INVALID'})",
         f"  weight totals {'complete' if report.weight_totals_complete else 'incomplete'}",
         (
             f"  shards={report.shard_count} total={report.total_weight_gib:.2f} GiB "
@@ -80,6 +83,18 @@ def _format_checkpoint_text(report: CheckpointPreflightReport) -> str:
             f"(tp={report.tp_size}, ep={report.ep_size})"
         ),
     ]
+    if report.hardware_arch is not None or report.quantization_schemes:
+        schemes = ",".join(report.quantization_schemes[:4]) if report.quantization_schemes else "-"
+        arch_txt = (
+            f"{report.hardware_arch} ({report.hardware_arch_source})"
+            if report.hardware_arch is not None
+            else "auto-undetected"
+        )
+        compat = {True: "yes", False: "NO", None: "unchecked"}[report.hardware_compatible]
+        lines.append(
+            f"  quant_family={report.quantization_family} schemes=[{schemes}] "
+            f"hardware={arch_txt} compatible={compat}"
+        )
     if report.hbm_weight_limit_bytes is not None:
         fit = {True: "fits", False: "exceeds", None: "undetermined"}[report.fits_hbm]
         lines.append(f"  HBM fit {fit} (95% limit {report.hbm_weight_limit_bytes:,} B)")
@@ -100,6 +115,34 @@ def _format_env_text(report: EnvCheckReport) -> str:
     lines = [
         f"env ({report.framework} @ {target_label}): {report.status.upper()}",
     ]
+    if report.stack_inventory is not None:
+        stack = report.stack_inventory
+        lines.append(f"  python={stack.python_version} ({stack.python_executable})")
+        if stack.packages:
+            pkg_tokens = [
+                f"{p.name}=={p.version}"
+                + (f"[editable@{p.git_head}]" if p.editable and p.git_head else ("[editable]" if p.editable else (f"@{p.git_head}" if p.git_head else "")))
+                for p in stack.packages
+            ]
+            lines.append("  packages: " + ", ".join(pkg_tokens))
+        if stack.toolchains:
+            lines.append("  toolchains: " + ", ".join(name for name, _ in stack.toolchains))
+        if stack.pip_index_url:
+            lines.append(f"  pip_index: {stack.pip_index_url}")
+    if report.network_probe is not None:
+        net = report.network_probe
+        if net.offline:
+            lines.append("  network: OFFLINE (MINDIE_OFFLINE enabled)")
+        else:
+            lines.append(f"  network ({net.elapsed_ms} ms):")
+            for ep in net.endpoints:
+                lat = f" {ep.latency_ms}ms" if ep.latency_ms is not None else ""
+                lines.append(f"    {ep.name} ({ep.host}:{ep.port}): {ep.status}{lat}")
+            if net.recommended_mirrors:
+                lines.append(
+                    "  recommended_mirrors: "
+                    + ", ".join(f"{k}={v}" for k, v in net.recommended_mirrors)
+                )
     for issue in (*report.conflicts, *report.warnings):
         lines.append(f"  [{issue.severity.upper()}] {issue.code}: {issue.detail}")
         if issue.remediation:
@@ -141,6 +184,13 @@ def _build_checkpoint_parser(
         type=float,
         default=None,
         help="Per-die HBM capacity in decimal GB for the fit check.",
+    )
+    parser.add_argument(
+        "--arch",
+        "--hardware",
+        dest="hardware_arch",
+        default=None,
+        help="Override target Ascend family or SoC (e.g. A2, A3, A5, Ascend950DT; auto-detected via machines.json or npu-smi info).",
     )
     parser.add_argument(
         "--input-file",
@@ -198,6 +248,18 @@ def _build_env_parser(
         help="Mark dynamic-shape or MoE workload active.",
     )
     parser.add_argument(
+        "--network",
+        action="store_true",
+        dest="check_network",
+        help="Run fast bounded parallel reachability probe for git, model hubs, and pip mirrors.",
+    )
+    parser.add_argument(
+        "--network-timeout",
+        type=float,
+        default=1.5,
+        help="Per-endpoint timeout in seconds for --network (0.2-10.0, default 1.5).",
+    )
+    parser.add_argument(
         "--input-file",
         default=None,
         help="JSON input file (or '-') supplying option defaults.",
@@ -230,6 +292,20 @@ def _build_comm_parser(parser: AgentArgumentParser | None = None) -> AgentArgume
     return parser
 
 
+def _build_fabric_parser(parser: AgentArgumentParser | None = None) -> AgentArgumentParser:
+    if parser is None:
+        parser = AgentArgumentParser(prog="mindie-agent check fabric")
+    parser.description = "Inspect the local Ascend 950 fabric, host resources and TCP port pair."
+    parser.add_argument("--rootinfo", help="Explicit HCCL rootinfo v2 path. A missing file fails.")
+    parser.add_argument("--device-id", type=int, default=0, help="Physical device ID (default 0).")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT,
+                        help=f"Check local TCP port and port+2 (default {DEFAULT_PORT}).")
+    parser.add_argument("--input-file", help="JSON input file (or '-') supplying option defaults.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+    return parser
+
+
 def _build_preflight_parser(
     parser: AgentArgumentParser | None = None,
 ) -> AgentArgumentParser:
@@ -248,6 +324,13 @@ def _build_preflight_parser(
         type=float,
         default=None,
         help="Per-die HBM capacity in decimal GB for the fit check.",
+    )
+    parser.add_argument(
+        "--arch",
+        "--hardware",
+        dest="hardware_arch",
+        default=None,
+        help="Override target Ascend family or SoC (e.g. A2, A3, A5, Ascend950DT; auto-detected via machines.json or npu-smi info).",
     )
     parser.add_argument(
         "--framework",
@@ -280,6 +363,18 @@ def _build_preflight_parser(
         help="Mark dynamic-shape or MoE workload active.",
     )
     parser.add_argument(
+        "--network",
+        action="store_true",
+        dest="check_network",
+        help="Run fast bounded parallel reachability probe for git, model hubs, and pip mirrors.",
+    )
+    parser.add_argument(
+        "--network-timeout",
+        type=float,
+        default=1.5,
+        help="Per-endpoint timeout in seconds for --network (0.2-10.0, default 1.5).",
+    )
+    parser.add_argument(
         "--input-file",
         default=None,
         help="JSON input file (or '-') supplying option defaults.",
@@ -300,6 +395,7 @@ def _build_root_parser() -> AgentArgumentParser:
     _build_checkpoint_parser(sub.add_parser("checkpoint", help="8-byte safetensors header checkpoint preflight.", description="8-byte safetensors header checkpoint preflight."))
     _build_env_parser(sub.add_parser("env", help="Ascend runtime environment & /dev/shm/hccl* preflight.", description="Ascend runtime environment & /dev/shm/hccl* preflight."))
     _build_comm_parser(sub.add_parser("comm", help="Read-only communication readiness."))
+    _build_fabric_parser(sub.add_parser("fabric", help="Local Ascend 950 physical fabric preflight."))
     _build_preflight_parser(sub.add_parser("preflight", help="Combined environment + optional checkpoint preflight.", description="Combined environment + optional checkpoint preflight."))
     return parser
 
@@ -464,6 +560,7 @@ def _check_checkpoint(ns: argparse.Namespace, as_json: bool) -> int:
         ep_size=int(ns.ep),
         dtype=ns.dtype,
         per_die_hbm_gb=ns.per_die_hbm_gb,
+        hardware_arch=ns.hardware_arch,
     )
 
     res = ToolResult(
@@ -532,6 +629,50 @@ def _check_comm(ns: argparse.Namespace, as_json: bool) -> int:
     return emit_tool_result(result, as_json=as_json, text_renderer=_format_comm_text, read_only=True)
 
 
+def cmd_fabric(argv: Sequence[str] | None = None) -> int:
+    """Execute `mindie-agent check fabric`."""
+    return _run_check(_build_fabric_parser(), argv, _check_fabric)
+
+
+def _format_fabric_text(result: FabricPreflightResult) -> str:
+    evidence = result.topology.evidence
+    lines = [
+        f"fabric {result.topology.kind} {'READY' if result.valid else 'INVALID'}",
+        f"  physical_device={evidence.physical_device_id} board={evidence.dcmi_board_id or 'unknown'}"
+        f" graph={evidence.graph_kind} consensus={evidence.consensus}",
+        f"  dcmi_stage={evidence.dcmi_stage} dcmi_return_code={evidence.dcmi_return_code}",
+        f"  free_1g_hugepages={evidence.free_hugepages_1g} ports={result.port_pair}"
+        f" occupied={result.occupied_ports} unverified={result.unverified_ports}",
+        *(f"  {reason}" for reason in dict.fromkeys(evidence.reasons + result.reasons)),
+    ]
+    for advisory in result.advisories:
+        lines.append(f"  [ADVISORY] {advisory}")
+    if result.recommended_env:
+        lines.append("  recommended_env:")
+        for key, val in result.recommended_env:
+            lines.append(f"    export {key}={val}")
+    return "\n".join(lines)
+
+
+def _check_fabric(ns: argparse.Namespace, as_json: bool) -> int:
+    report = check_fabric(ns.rootinfo, port=ns.port, physical_device_id=ns.device_id)
+    result = ToolResult(
+        outcome=OutcomeState.SUCCEEDED if report.valid else OutcomeState.FAILED,
+        op_id=generate_op_id(),
+        payload=report,
+        submission=SubmissionState.COMMITTED,
+        is_error=not report.valid,
+        exit_code=ExitCode.OK if report.valid else ExitCode.DOMAIN_GATE_3,
+        error_code=None if report.valid else "FABRIC_PREFLIGHT_FAILED",
+        message=None if report.valid else (
+            ", ".join(report.reasons) if as_json else _format_fabric_text(report)
+        ),
+        reportable=False,
+        effect_state=EffectState.COMPLETED if report.valid else EffectState.FAILED,
+    )
+    return emit_tool_result(result, as_json=as_json, text_renderer=_format_fabric_text, read_only=True)
+
+
 def cmd_env(argv: Sequence[str] | None = None) -> int:
     """Execute `mindie-agent check env`."""
     return _run_check(_build_env_parser(), argv, _check_env)
@@ -552,6 +693,8 @@ def _check_env(ns: argparse.Namespace, as_json: bool) -> int:
         multi_node=bool(ns.multi_node),
         enable_sleep_mode=bool(ns.enable_sleep_mode),
         dynamic_shape_or_moe=bool(ns.dynamic_shape_or_moe),
+        check_network=bool(ns.check_network),
+        network_timeout_s=float(ns.network_timeout),
     )
 
     res = ToolResult(
@@ -565,7 +708,11 @@ def _check_env(ns: argparse.Namespace, as_json: bool) -> int:
         message=(
             None
             if report.valid
-            else f"Environment preflight found {len(report.conflicts)} conflict(s)."
+            else (
+                f"Environment preflight found {len(report.conflicts)} conflict(s)."
+                if as_json
+                else _format_env_text(report).rstrip()
+            )
         ),
         remediation=(
             report.conflicts[0].remediation
@@ -607,6 +754,8 @@ def _check_preflight(ns: argparse.Namespace, as_json: bool) -> int:
         multi_node=bool(ns.multi_node),
         enable_sleep_mode=bool(ns.enable_sleep_mode),
         dynamic_shape_or_moe=bool(ns.dynamic_shape_or_moe),
+        check_network=bool(ns.check_network),
+        network_timeout_s=float(ns.network_timeout),
     )
     ckpt_report: CheckpointPreflightReport | None = None
     if effective_model_spec is not None:
@@ -616,6 +765,7 @@ def _check_preflight(ns: argparse.Namespace, as_json: bool) -> int:
             ep_size=int(ns.ep),
             dtype=ns.dtype,
             per_die_hbm_gb=ns.per_die_hbm_gb,
+            hardware_arch=ns.hardware_arch,
         )
 
     valid = env_report.valid and (ckpt_report.valid if ckpt_report is not None else True)
@@ -634,7 +784,15 @@ def _check_preflight(ns: argparse.Namespace, as_json: bool) -> int:
         is_error=not valid,
         exit_code=ExitCode.OK if valid else ExitCode.DOMAIN_GATE_3,
         error_code=None if valid else "PREFLIGHT_FAILED",
-        message=None if valid else "Combined preflight checks reported blocking errors.",
+        message=(
+            None
+            if valid
+            else (
+                "Combined preflight checks reported blocking errors."
+                if as_json
+                else _format_preflight_text(combined).rstrip()
+            )
+        ),
         reportable=False,
         effect_state=EffectState.COMPLETED if valid else EffectState.FAILED,
     )
@@ -642,6 +800,7 @@ def _check_preflight(ns: argparse.Namespace, as_json: bool) -> int:
 
 
 _CHECK_HANDLERS = {
+    "fabric": _check_fabric,
     "checkpoint": _check_checkpoint, "comm": _check_comm, "env": _check_env, "preflight": _check_preflight,
 }
 
@@ -670,7 +829,7 @@ def _run_check(
                 parser.print_usage()
                 return 0
             raise InputPayloadError(
-                "Missing check subcommand (expected checkpoint, comm, env, or preflight).",
+                "Missing check subcommand (expected checkpoint, comm, env, fabric, or preflight).",
                 error_code="INVALID_ARGUMENTS",
                 remediation="Run 'mindie-agent check --schema'.",
             )

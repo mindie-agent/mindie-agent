@@ -21,13 +21,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, NotRequired, TypeAlias, TypedDict
 
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
+from mindie_agent.sim.ir.op_contracts import RetainedPortRecord
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixBackingDeclaration,
@@ -35,68 +35,18 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.op_semantics import AttentionSemantics
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.values.contracts import LoweringRole
+from mindie_agent.sim.prediction.values.contracts import LoweringValue as LoweringValue
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
-from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.operators import TensorPrecisionABI
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue, parse_tensor_binding_kind
 
-if TYPE_CHECKING:
-    from mindie_agent.sim.schema.tensors import TensorLayoutFields
-
-_WireValue: TypeAlias = "JsonValue | None | Sequence[_WireValue] | Mapping[str, _WireValue]"
 _NO_OUTPUT_KINDS = frozenset({"barrier", "token_commit", "recover_ssm_commit", "event", "iteration_input"})
 _ATTENTION_OUTPUT_KINDS = frozenset({"attention", "mla", "paged_mla", "flash_mla", "mqsmla", "dsa_sparse_mla", "sharedkv"})
 _NON_QUERY_OUTPUTS = frozenset({"kv_cache", "cache", "k_cache", "v_cache", "indices", "topk_ids", "metadata"})
 _NON_QUERY_DEP_SUFFIXES = (".cache", ".kv_store", ".kv_cache", ".topk", ".index", ".metadata", ".gbsa_metadata")
 _NO_OPERAND_DECLARATION = OperandExecutionDeclaration()
-
-
-class LoweringValue(TypedDict):
-    value_id: str
-    logical_shape: tuple[int, ...] | list[int]
-    storage_shape: tuple[int, ...] | list[int]
-    layout_kind: str
-    dtype: str
-    bytes: float
-    storage_bytes: float
-    role: _WireValue
-    producer: str
-    output: str | int
-    materialized: bool
-    layout_name: NotRequired[str]
-    consumer_field: NotRequired[str | int]
-    quant: NotRequired[str]
-    transposed: NotRequired[bool]
-    shape: NotRequired[list[int]]
-    layout: NotRequired[TensorLayoutFields]
-    storage: NotRequired[str]
-    alias_of: NotRequired[str]
-    state_version: NotRequired[int | None]
-    binding: NotRequired[str]
-    binding_name: NotRequired[str]
-    source: NotRequired[_WireValue]
-    contract: NotRequired[_WireValue]
-    semantic_producer: NotRequired[_WireValue]
-    semantic_output: NotRequired[_WireValue]
-    write_bytes: NotRequired[float]
-    declared_bytes: NotRequired[float]
-    semantic_layout: NotRequired[str]
-    source_format: NotRequired[str]
-    source_outputs: NotRequired[tuple[_WireValue, ...]]
-    source_layouts: NotRequired[tuple[_WireValue, ...]]
-    layout_gap: NotRequired[str]
-    access_shape: NotRequired[list[int]]
-    read_elements: NotRequired[int]
-    repeats: NotRequired[int]
-    base_read_bytes: NotRequired[float | None]
-    read_bytes: NotRequired[float]
-    consumer: NotRequired[str]
-
-
-if TYPE_CHECKING:
-    _OutputContract: TypeAlias = Sequence[Mapping[str, _WireValue | TensorLayout | None] | LoweringValue]
 
 
 def _strip_port_prefix(op_id: str, name: str) -> str:
@@ -122,36 +72,6 @@ def _node_mte3_bytes(node: LogicalOpNode) -> float:
     return float(work.value.mte3_bytes) if work.present and work.value.mte3_bytes > 0.0 else float(sum(s.logical_bytes for s in node.logical_outputs))
 
 
-def _field_items(value: _WireValue | None) -> Iterable[_WireValue]:
-    if isinstance(value, (list, tuple, str, dict, FrozenJsonMapping)):
-        return value
-    raise TypeError(f"'{type(value).__name__}' object is not iterable")
-
-
-def _int_field(value: _WireValue | None) -> int:
-    if isinstance(value, (int, float, str)):
-        return int(value)
-    raise TypeError(f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'")
-
-
-def _float_field(value: _WireValue | None) -> float:
-    if isinstance(value, (int, float, str)):
-        return float(value)
-    raise TypeError(f"float() argument must be a string or a real number, not '{type(value).__name__}'")
-
-
-def _string_field(value: _WireValue | None, name: str) -> str:
-    if isinstance(value, str):
-        return value
-    raise TypeError(f"tensor_value_{name}_requires_string")
-
-
-def _wire_field(value: _WireValue | TensorLayout | None) -> _WireValue | None:
-    if isinstance(value, TensorLayout):
-        raise TypeError("tensor layout is only valid in the layout field")
-    return value
-
-
 def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
     stride, strides = 1, []
     for size in reversed(shape):
@@ -161,79 +81,61 @@ def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
 
 
 def typed_value(
-    *, producer: str, dtype: _WireValue | None, shape: Iterable[_WireValue],
-    output: str | int, role: _WireValue, source: _WireValue, quant: str = "",
+    *, producer: str, dtype: str, shape: Iterable[int],
+    output: str | int, role: LoweringRole, source: str, quant: str = "",
     materialized: bool = True, layout_kind: str = "strided", storage: str = "",
     alias_of: str = "", state_version: int | None = None, binding: str = "static",
-    binding_name: str = "", storage_shape: Iterable[_WireValue] | None = None,
-    write_bytes: _WireValue | None = None, declared_bytes: _WireValue | None = None,
-    contract: _WireValue = "", layout: TensorLayout | str | Mapping[str, _WireValue] | None = None,
-    strides: Sequence[int] | None = None, offset: int = 0, semantic_producer: _WireValue = "",
-    semantic_output: _WireValue = "", layout_name: _WireValue = "", source_format: _WireValue = "",
+    binding_name: str = "", storage_shape: Iterable[int] | None = None,
+    write_bytes: float | None = None, declared_bytes: float | None = None,
+    contract: str = "", layout: TensorLayout | None = None,
+    strides: Sequence[int] | None = None, offset: int = 0, semantic_producer: str = "",
+    semantic_output: str | int = "", layout_name: str = "", source_format: str = "",
+    consumer_field: str = "",
 ) -> LoweringValue:
-    """One explicit value descriptor, independent of operator-level dtype."""
+    """Build a validated SSA descriptor with independent payload and storage extents."""
     if not isinstance(dtype, str) or not dtype:
         raise ModelingError(f"typed_value_dtype_required:{producer}:{output}")
-    logical = tuple(_int_field(size) for size in shape)
-    physical = tuple(_int_field(s) for s in storage_shape) if storage_shape and not (type(shape) is tuple and storage_shape is shape) else logical
+    logical = tuple(shape)
+    physical = tuple(storage_shape) if storage_shape else logical
     if any(s < 0 for s in logical) or (physical is not logical and any(s < 0 for s in physical)):
         raise ModelingError(f"typed_value_shape_negative:{producer}:{output}")
     if source == "physical_operand" and output == "prefix_out" and len(physical) == 2:
         physical = (math.prod(physical),)
     if len(physical) < len(logical) and math.prod(physical) != math.prod(logical):
         physical = logical
-    if isinstance(layout, str):
-        layout_name, layout = layout_name or layout, None
-    match layout:
-        case TensorLayout():
-            logical, strides, offset = tuple(int(s) for s in layout.shape), tuple(int(s) for s in layout.strides), int(layout.offset)
-            physical = tuple(int(s) for s in (layout.storage_shape or physical))
-        case Mapping():
-            if not layout_name:
-                layout_name = next((str(v) for k in ("layout_name", "semantic_layout", "name", "layout") if isinstance(v := layout.get(k), str) and v), "")
-            logical = tuple(_int_field(i) for i in _field_items(layout.get("shape") or logical))
-            strides = tuple(_int_field(i) for i in _field_items(layout.get("strides") or _contiguous_strides(logical)))
-            raw_off = layout.get("offset")
-            offset = _int_field(0 if raw_off is None else raw_off)
-            physical = tuple(_int_field(i) for i in _field_items(layout.get("storage_shape") or physical))
-    strides = _contiguous_strides(logical) if strides is None else strides
+    if layout is not None:
+        if any(s < 0 for s in layout.shape) or any(s < 0 for s in layout.storage_shape):
+            raise ModelingError(f"typed_value_shape_negative:{producer}:{output}")
+        logical, strides, offset = layout.shape, layout.strides, layout.offset
+        physical = layout.storage_shape or physical
+    strides = _contiguous_strides(logical) if strides is None else tuple(strides)
     if len(strides) != len(logical):
         raise ModelingError(f"typed_value_strides_rank_mismatch:{producer}:{output}")
     if not layout_kind:
         raise ValueError("tensor_value_layout_kind_requires_nonempty_string")
-    raw_dtype = dtype.value if isinstance(dtype, DTypeCode) else dtype
     value = TensorValue(
         producer=producer, dtype=parse_dtype_code(dtype),
-        layout=TensorLayout(logical, tuple(strides), int(offset), physical if len(physical) == len(logical) else logical),
+        layout=TensorLayout(logical, strides, offset, physical if len(physical) == len(logical) else logical),
         output=output, quant=quant, layout_kind=op_enums.parse_operand_layout_kind(layout_kind), storage=storage,
         alias_of=alias_of, state_version=Slot.of(state_version) if state_version is not None else EMPTY_SLOT,
         binding=parse_tensor_binding_kind(binding), binding_name=binding_name,
     )
-    item_bytes = dtype_bytes(dtype)
-    logical_bytes = float(math.prod(logical) * item_bytes)
-    storage_bytes = logical_bytes if physical is logical else float(math.prod(physical) * item_bytes)
-    descriptor: LoweringValue = {
-        "producer": value.producer, "dtype": raw_dtype, "layout": value.layout.to_dict(),
-        "output": output, "quant": value.quant, "layout_kind": value.layout_kind,
-        "storage": value.storage, "alias_of": value.alias_of,
-        "state_version": value.state_version.value if value.state_version.present else None,
-        "binding": value.binding, "binding_name": value.binding_name,
-        "shape": list(logical), "logical_shape": list(logical), "storage_shape": list(physical),
-        "role": role, "source": source, "materialized": bool(materialized), "contract": contract,
-        "value_id": f"{producer}.{output}", "semantic_producer": semantic_producer or producer,
-        "semantic_output": semantic_output or output, "bytes": logical_bytes, "storage_bytes": storage_bytes,
-    }
-    if write_bytes is not None:
-        descriptor["write_bytes"] = _float_field(write_bytes)
-    elif descriptor["materialized"]:
-        descriptor["write_bytes"] = logical_bytes
-    if declared_bytes is not None:
-        descriptor["declared_bytes"] = _float_field(declared_bytes)
-    if layout_name:
-        descriptor["layout_name"] = descriptor["semantic_layout"] = str(layout_name)
-    if source_format:
-        descriptor["source_format"] = str(source_format)
-    return descriptor
+    item_bytes = dtype_bytes(value.dtype)
+    logical_bytes = math.prod(logical) * item_bytes
+    storage_bytes = logical_bytes if physical is logical else math.prod(physical) * item_bytes
+    if write_bytes is None and materialized:
+        write_bytes = logical_bytes
+    return LoweringValue(
+        value_id=f"{producer}.{output}", producer=value.producer, output=value.output, dtype=value.dtype,
+        logical_shape=logical, storage_shape=physical, layout=value.layout, layout_kind=value.layout_kind,
+        bytes=logical_bytes, storage_bytes=storage_bytes, materialized=materialized, role=role, source=source,
+        semantic_producer=semantic_producer or producer, semantic_output=output if semantic_output == "" else semantic_output,
+        layout_name=layout_name, quant=value.quant, storage=value.storage, alias_of=value.alias_of,
+        state_version=value.state_version, binding=value.binding, binding_name=value.binding_name, contract=contract,
+        write_bytes=Slot.of(float(write_bytes)) if write_bytes is not None else EMPTY_SLOT,
+        declared_bytes=Slot.of(float(declared_bytes)) if declared_bytes is not None else EMPTY_SLOT,
+        source_format=source_format, consumer_field=consumer_field,
+    )
 
 
 def _row_shape_logical(node: LogicalOpNode, shape: Sequence[int], *, query_output: bool = False) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -246,6 +148,36 @@ def _row_shape_logical(node: LogicalOpNode, shape: Sequence[int], *, query_outpu
             and not node.quant.packed_layout.present and not segmented):
         return (active, *storage[1:]), storage
     return storage, storage
+
+
+def _captured_storage(
+    node: LogicalOpNode, logical: tuple[int, ...], storage: tuple[int, ...],
+) -> tuple[int, ...]:
+    """Allocate query-row buffers for a full replay without changing valid SSA rows."""
+    if not node.capture.present or not logical or storage != logical or node.ports.alias_of.present:
+        return storage
+    cap = node.capture.value
+    active, padded = cap.graph_active_query_rows.value_or(0), cap.graph_physical_query_rows.value_or(0)
+    if not cap.graph_captured.value_or(False) or not 0 < active == logical[0] < padded:
+        return storage
+    # Routed, segmented and packed tensors have their own, independent
+    # domains. A coincident number of rows does not make them queries.
+    ex = node.execution
+    if (ex.moe.routing_basis.present or ex.moe.routing_realization.present or node.quant.packed_layout.present
+            or ex.operands.present and ex.operands.value.activation_input_segments):
+        return storage
+    family = node.semantic_kind
+    query_rows = (
+        family == "gemm" and node.layer_idx >= 0 and not (ex.matrix.present and ex.matrix.value.grouped.present)
+        or family in {"gqa", "attention"} and len(logical) == 3
+        or family in {"rmsnorm", "add_rmsnorm", "swiglu"} and len(logical) == 2 and not ex.moe.ffn_category.present
+        or family in {"allreduce", "tp_allreduce"} and len(logical) >= 2 and node.sharding.group_axis.present and node.sharding.group_axis.value.value == "tp"
+        or family == "elementwise" and len(logical) >= 2 and node.sharding.quantized_allreduce.value_or(False)
+        or family == "tensor_copy" and ex.rewrite.present and ex.rewrite.value.owner_id.present
+        or family in {"quantize", "dequant_swiglu_quant", "router", "sigmoid", "mul"}
+        and ex.moe.ffn_category.present and ex.moe.ffn_category.value in {"dense_mlp", "shared_expert"}
+    )
+    return (padded, *logical[1:]) if query_rows else storage
 
 
 def _primary_output_name_logical(node: LogicalOpNode) -> str:
@@ -324,7 +256,7 @@ def _project_output_storage_logical(
 def index_selection_value_logical(node: LogicalOpNode, primary: LoweringValue) -> LoweringValue:
     """Expose the selected index tensor of a fused score-and-select LogicalOpNode."""
     selection = node.quant.selection_output_dtype
-    if not selection.present or selection.value.value == primary["dtype"]:
+    if not selection.present or selection.value == primary.dtype:
         return primary
     rows = node.execution.attention.query_rows.value_or(
         node.ports.tensor_outputs[0].shape.value[0]
@@ -336,7 +268,7 @@ def index_selection_value_logical(node: LogicalOpNode, primary: LoweringValue) -
         (r.tokens for r in node.execution.token_work.selected_tokens_by_request), default=0,
     )
     return typed_value(
-        producer=node.op_id, dtype=selection.value.value, shape=(rows, width), output=primary["output"],
+        producer=node.op_id, dtype=selection.value, shape=(rows, width), output=primary.output,
         role="selection_indices", source=f"{node.op_id}:selection_output_dtype",
         materialized=True, write_bytes=_node_mte3_bytes(node),
     )
@@ -359,11 +291,11 @@ def batched_matrix_weight_shape(node: LogicalOpNode) -> tuple[int, ...]:
     return next((v.shape.value for v in views if v.port.value == "weight" and v.shape.present and len(v.shape.value) == 3), ())
 
 
-def project_matmul_input_view_logical(node: LogicalOpNode, value: LoweringValue, storage: tuple[int, ...]) -> None:
+def project_matmul_input_view_logical(node: LogicalOpNode, value: LoweringValue, storage: tuple[int, ...]) -> LoweringValue:
     """Project primary matmul activation of a LogicalOpNode to its declared 3D/2D view."""
-    p_storage = tuple(value["storage_shape"])
-    if (p_numel := math.prod(p_storage) if p_storage else 0) <= 0:
-        return
+    p_storage = value.storage_shape
+    if not p_storage or (p_numel := math.prod(p_storage)) <= 0:
+        return value
     ni = node.execution.lowering.native_implementation
     for target in (
         node.ports.tensor_inputs[0].shape.value if node.ports.tensor_inputs and node.ports.tensor_inputs[0].shape.present else (),
@@ -371,9 +303,14 @@ def project_matmul_input_view_logical(node: LogicalOpNode, value: LoweringValue,
         storage,
     ):
         if target and math.prod(target) == p_numel:
-            if tuple(target) != p_storage:
-                value["storage_shape"] = list(target)
-            return
+            return replace(value, storage_shape=target) if target != p_storage else value
+    # A captured TND producer and the following 2D projection share the
+    # padded backing, while the projection consumes only live token rows.
+    if (len(p_storage) == 3 and len(storage) == 2 and p_storage[0] > storage[0]
+            and p_storage[1] * p_storage[2] == storage[1]
+            and _captured_storage(node, storage, storage)[0] == p_storage[0]):
+        return replace(value, storage_shape=(p_storage[0], storage[1]))
+    return value
 
 
 def _consumer_view_target_logical(
@@ -406,102 +343,54 @@ def _consumer_view_target_logical(
     return ()
 
 
-def project_consumer_input_views_logical(node: LogicalOpNode, values: list[LoweringValue], storage: tuple[int, ...]) -> None:
-    """Apply zero-copy consumer `.view()` shapes and CANN primary-input ordering on LogicalOpNode."""
+def project_consumer_input_views_logical(
+    node: LogicalOpNode, values: tuple[LoweringValue, ...], storage: tuple[int, ...],
+) -> tuple[LoweringValue, ...]:
+    """Return zero-copy consumer views without changing other uses of the producer."""
     if not values:
-        return
+        return values
     if node.semantic_kind == "attention":
         q_idx = next(
-            (i for i, v in enumerate(values) if v.get("consumer_field") == "query" or v.get("output") == "query"),
+            (i for i, v in enumerate(values) if v.consumer_field == "query" or v.output == "query"),
             next((i for i, v in enumerate(values)
-                  if v.get("output") not in _NON_QUERY_OUTPUTS and not str(v.get("producer") or "").endswith(_NON_QUERY_DEP_SUFFIXES)), 0),
+                  if v.output not in _NON_QUERY_OUTPUTS and not v.producer.endswith(_NON_QUERY_DEP_SUFFIXES)), 0),
         )
         if q_idx > 0:
-            values.insert(0, values.pop(q_idx))
+            values = (values[q_idx], *values[:q_idx], *values[q_idx + 1:])
         atv = node.execution.attention.attention_tensor_view
         if atv.present and atv.value.query.present and atv.value.query.value.shape.present:
-            qs, vs = atv.value.query.value.shape.value, values[0]["storage_shape"]
-            if qs and vs and (math.prod(qs) == math.prod(vs) or qs[0] == vs[0]):
-                values[0]["storage_shape"] = list(qs)
-        return
+            qs, vs = atv.value.query.value.shape.value, values[0].storage_shape
+            if qs and vs and qs != vs and (math.prod(qs) == math.prod(vs) or qs[0] == vs[0]):
+                return (replace(values[0], storage_shape=qs), *values[1:])
+        return values
+    p_storage = values[0].storage_shape
     if node.execution.moe.ffn_role == Slot.of("shared_gate") and len(values) >= 2:
-        if values[1]["storage_shape"][-1:] == [1] and (values[0]["storage_shape"][-1:] or [0])[0] > 1:
-            values[0], values[1] = values[1], values[0]
-        return
-    p_storage = tuple(values[0]["storage_shape"])
-    if (p_numel := math.prod(p_storage) if p_storage else 0) <= 0:
-        return
+        if values[1].storage_shape[-1:] == (1,) and p_storage and p_storage[-1] > 1:
+            return (values[1], values[0], *values[2:])
+        return values
+    if not p_storage or (p_numel := math.prod(p_storage)) <= 0:
+        return values
     if (node.semantic_kind in {"causal_conv", "short_convolution", "cast"}
             and len(storage) == 2 and len(p_storage) == 2 and storage[0] == p_storage[0] and 0 < storage[1] < p_storage[1]):
-        values[0]["storage_shape"] = list(storage)
-        return
+        return (replace(values[0], storage_shape=storage), *values[1:])
     target = _consumer_view_target_logical(node, p_storage, p_numel, storage)
-    if target and math.prod(target) == p_numel and tuple(target) != p_storage:
-        values[0]["storage_shape"] = list(target)
+    if target and target != p_storage and math.prod(target) == p_numel:
+        return (replace(values[0], storage_shape=target), *values[1:])
+    return values
 
 
-def _ordered_num(value: _WireValue) -> int | float:
-    if isinstance(value, (int, float)):
-        return value
-    raise TypeError(f"expected a number, got '{type(value).__name__}'")
-
-
-def _normalize_output_logical(
-    value: Mapping[str, _WireValue | TensorLayout | None],
-    node: LogicalOpNode, materialized: bool | None,
+def _retained_output_logical(
+    node: LogicalOpNode, port: RetainedPortRecord, materialized: bool,
 ) -> LoweringValue:
-    raw_layout = value.get("layout")
-    layout_name = _wire_field(value.get("layout_name")) or _wire_field(value.get("semantic_layout")) or ""
-    layout: TensorLayout | Mapping[str, _WireValue] | None = None
-    match raw_layout:
-        case str():
-            layout_name = layout_name or raw_layout
-        case Mapping():
-            layout = raw_layout
-            if not layout_name:
-                layout_name = next((v for k in ("layout_name", "semantic_layout", "name", "layout") if isinstance(v := raw_layout.get(k), str) and v), "")
-        case TensorLayout():
-            layout = raw_layout
-    logical = tuple(_field_items(_wire_field(value.get("logical_shape")) or _wire_field(value.get("shape")) or ()))
-    storage = tuple(_field_items(_wire_field(value.get("storage_shape")) or ())) or logical
-    if isinstance(layout, Mapping):
-        logical = tuple(_field_items(layout["shape"])) if layout.get("shape") else logical
-        storage = tuple(_field_items(layout["storage_shape"])) if layout.get("storage_shape") else storage
-    residual_shape = _node_local_shape(node)
-    if (node.semantic_kind in {"add_rmsnorm", "add_rmsnorm_quant"} and value.get("output") == "residual"
-            and len(logical) == 1 and len(residual_shape) > 1
-            and math.prod(_ordered_num(i) for i in logical) == math.prod(residual_shape) == math.prod(_ordered_num(i) for i in storage)):
-        logical, storage, layout = residual_shape, residual_shape, None
-    dtype = value.get("dtype")
-    if not isinstance(dtype, str) or not dtype:
-        raise ModelingError(f"typed_output_dtype_unresolved:{node.op_id}:{value.get('output')}")
-    producer = _string_field(_wire_field(value.get("producer")) or node.op_id, "producer")
-    output = _wire_field(value.get("output")) or "output"
-    if not isinstance(output, (str, int)) or isinstance(output, bool):
-        raise TypeError("tensor_value_output_requires_string_or_int")
-    sv_raw = _wire_field(value.get("state_version"))
-    sv = None if sv_raw is None or sv_raw is JsonNull.NULL else sv_raw
-    if sv is not None and not isinstance(sv, int):
-        raise ValueError("tensor_value_state_version_requires_nonnegative_int")
-    b_raw, bn_raw = _wire_field(value.get("binding")), _wire_field(value.get("binding_name"))
-    binding = "static" if b_raw is None or b_raw is JsonNull.NULL else (b_raw if isinstance(b_raw, (str, int, float, bool)) else str(b_raw))
-    bname = "" if bn_raw is None or bn_raw is JsonNull.NULL else (bn_raw if isinstance(bn_raw, (str, int, float, bool)) else str(bn_raw))
-    raw_mat = value.get("materialized")
-    is_mat = True if raw_mat is None else bool(raw_mat)
+    shape = port.shape
+    if node.semantic_kind in {"add_rmsnorm", "add_rmsnorm_quant"} and port.port_id.value == "residual" and len(shape) == 1:
+        residual = _node_local_shape(node)
+        if len(residual) > 1 and math.prod(residual) == math.prod(shape):
+            shape = residual
     return typed_value(
-        producer=producer, dtype=dtype, shape=logical, storage_shape=storage, output=output,
-        role=_wire_field(value.get("role")) or "declared_output", source=_wire_field(value.get("source")) or node.op_id,
-        quant=_string_field(_wire_field(value.get("quant")) or "", "quant"),
-        materialized=is_mat if materialized is None else materialized,
-        layout_kind=_string_field(_wire_field(value.get("layout_kind")) or "strided", "layout_kind"),
-        storage=_string_field(_wire_field(value.get("storage")) or "", "storage"),
-        alias_of=_string_field(_wire_field(value.get("alias_of")) or "", "alias_of"),
-        state_version=sv, binding=_string_field(binding, "binding"), binding_name=_string_field(bname, "binding_name"),
-        write_bytes=_wire_field(value.get("write_bytes")), declared_bytes=_wire_field(value.get("declared_bytes")),
-        contract=_wire_field(value.get("contract")) or "", layout=layout,
-        semantic_producer=_wire_field(value.get("semantic_producer")) or producer,
-        semantic_output=_wire_field(value.get("semantic_output")) or output,
-        layout_name=layout_name, source_format=_wire_field(value.get("source_format")) or "",
+        producer=node.op_id, output=port.port_id.value, dtype=port.dtype, shape=shape,
+        layout_name=port.layout, role="declared_output", source=node.op_id, materialized=materialized,
+        declared_bytes=port.storage_bytes.value if port.storage_bytes.present else None,
     )
 
 
@@ -513,6 +402,8 @@ def _geometry_output_logical(
     logical, storage = _row_shape_logical(node, shape) if lay is None else (lay.shape.value_or(shape), lay.storage_shape.value_or(lay.shape.value_or(shape)))
     if is_primary or geometry.port.value == _primary_output_name_logical(node):
         storage = _project_output_storage_logical(node, logical, storage, Slot.of(lay) if lay is not None else node.ports.output_layout)
+    if materialized and not geometry.data_version.present and not geometry.storage_bytes.present:
+        storage = _captured_storage(node, logical, storage)
     ver = geometry.data_version.value if geometry.data_version.present else None
     val = typed_value(
         producer=node.op_id, output=geometry.port.value,
@@ -524,7 +415,23 @@ def _geometry_output_logical(
         state_version=ver if isinstance(ver, int) else None,
     )
     if geometry.storage_bytes.present:
-        val["storage_bytes"] = float(geometry.storage_bytes.value)
+        val = replace(val, storage_bytes=float(geometry.storage_bytes.value))
+    if materialized and geometry.data_version.present:
+        # A versioned output can publish more initialized rows than it just wrote.
+        # Its accessible payload and its per-invocation write footprint are independent.
+        for binding in node.port_geometries:
+            if binding.port != geometry.port or binding.direction != "output":
+                continue
+            declared = binding.geometry
+            backing, access = declared.allocated_storage, declared.step_access_footprint
+            if backing.storage_scope != "transient_activation" or not backing.pool_id.present:
+                continue
+            if access.access_mode != "write" or declared.logical.dims != logical or backing.allocated_elements != math.prod(storage):
+                raise ModelingError(f"versioned_output_geometry_mismatch:{node.op_id}:{geometry.port.value}")
+            # Affine consumers use the allocation identity across all generations.
+            pool = backing.pool_id.value.value
+            written = math.ceil(access.accessed_elements * dtype_bytes(access.dtype)) * access.read_write_passes
+            val = replace(val, storage=pool, alias_of=pool if pool != val.value_id else "", write_bytes=Slot.of(float(written)))
     return val
 
 
@@ -558,7 +465,9 @@ def _native_ssa_outputs(node: LogicalOpNode, materialized: bool | None) -> tuple
             storage = _project_output_storage_logical(node, logical, storage, Slot.of(decl_lay) if decl_lay is not None else node.ports.output_layout)
             if decl_lay is not None:
                 logical, storage = decl_lay.shape.value_or(logical), decl_lay.storage_shape.value_or(storage)
-        role = "activation" if idx == 0 else ("scale" if pname in {"activation_scales", "index_scales"} else ("auxiliary" if pname in {"rstd", "lse"} else "declared_output"))
+        if is_mat:
+            storage = _captured_storage(node, logical, storage)
+        role: LoweringRole = "activation" if idx == 0 else ("scale" if pname in {"activation_scales", "index_scales"} else ("auxiliary" if pname in {"rstd", "lse"} else "declared_output"))
         wb = (
             (float(math.prod(storage) * dtype_bytes(spec.dtype.value)) if logical != spec.shape else float(spec.logical_bytes))
             if is_mat else None
@@ -642,14 +551,12 @@ def produced_values_logical(
     if ports.tensor_outputs:
         writes = ports.materialized.value_or(True) if materialized is None else materialized
         outputs = tuple(_geometry_output_logical(node, g, writes, is_primary=(i == 0)) for i, g in enumerate(ports.tensor_outputs))
-        if node.semantic_kind == "native_fusion" and len(outputs) >= 2 and outputs[0].get("output") == "norm" and outputs[1].get("output") == "output__0":
+        if node.semantic_kind == "native_fusion" and len(outputs) >= 2 and outputs[0].output == "norm" and outputs[1].output == "output__0":
             outputs = (outputs[1], outputs[0], *outputs[2:])
         return outputs
     if ports.retained_ports.present and ports.retained_ports.value:
-        return tuple(_normalize_output_logical(
-            {"output": rp.port_id.value, "value_id": rp.value_id.value, "dtype": rp.dtype.value, "shape": rp.shape, "layout": rp.layout, "public": rp.public, **({"declared_bytes": rp.storage_bytes.value} if rp.storage_bytes.present else {})},
-            node, materialized,
-        ) for rp in ports.retained_ports.value)
+        writes = True if materialized is None else materialized
+        return tuple(_retained_output_logical(node, port, writes) for port in ports.retained_ports.value)
     if node.logical_outputs:
         return _native_ssa_outputs(node, materialized)
     local_shape, node_dtype, mte3_bytes = _node_local_shape(node), _node_dtype(node), _node_mte3_bytes(node)
@@ -709,7 +616,7 @@ def produced_values_logical(
     ]
     if exhaustive:
         return tuple(secondary)
-    secondary_wb = sum(float(i["write_bytes"]) for i in secondary if i.get("write_bytes") is not None)
+    secondary_wb = sum(i.write_bytes.value_or(0.0) for i in secondary)
     write_bytes = next(iter(operands.primary_write_bytes.entries), None)
     if write_bytes is None and operands.write_bytes.present:
         raw = operands.write_bytes.value
@@ -732,15 +639,15 @@ def produced_values_logical(
         layout_name=layout_name, source_format=quant.input_format.text_or(""), contract="operator_output_contract",
     )
     if operands.source_outputs.present:
-        primary["source_outputs"] = operands.source_outputs.value
+        primary = replace(primary, source_outputs=operands.source_outputs)
     if node.semantic_kind == "tensor_copy" and not (ports.source_layout.present or ports.source_views or ports.target_layout.present or ports.output_layout.present):
-        primary["layout_gap"] = "missing_source_layout"
+        primary = replace(primary, layout_gap="missing_source_layout")
     return (primary, *secondary)
 
 
 def rebind_op_precision_logical(
     node: LogicalOpNode, precision_abi: TensorPrecisionABI, *, primary_output: str | None = None,
-    typed_outputs_contract: _OutputContract | None = None,
+    typed_outputs_contract: Sequence[LoweringValue] | None = None,
 ) -> LogicalOpNode:
     """Atomically rebind precision, quant, backing, and SSA output contracts on a LogicalOpNode."""
     if not isinstance(precision_abi, TensorPrecisionABI):
@@ -761,19 +668,17 @@ def rebind_op_precision_logical(
     next_outputs = node.logical_outputs
     if typed_outputs_contract is not None:
         geometries, specs = [], []
-        for raw in typed_outputs_contract:
-            fields: dict[str, _WireValue | TensorLayout] = {k: v if v is None or isinstance(v, TensorLayout) else project_json(v) for k, v in raw.items()}
-            val = _normalize_output_logical(fields, node, None)
-            sh, st, vl = tuple(val["logical_shape"]), tuple(val["storage_shape"]), val.get("layout")
+        for val in typed_outputs_contract:
             lay = TensorLayoutDeclaration(
-                shape=Slot.of(sh), strides=tuple(vl["strides"]) if vl is not None else (),
-                storage_shape=Slot.of(st),
-                format=op_enums.parse_tensor_layout(ln) if (ln := val.get("layout_name")) else "",
-                offset=vl["offset"] if vl is not None else 0,
+                shape=Slot.of(val.logical_shape), strides=val.layout.strides, storage_shape=Slot.of(val.storage_shape),
+                format=op_enums.parse_tensor_layout(val.layout_name) if val.layout_name else "", offset=val.layout.offset,
             )
-            ver, dt_code = val.get("state_version"), parse_dtype_code(val["dtype"])
-            geometries.append(TensorGeometry(PortName(str(val["output"])), Slot.of(dt_code), Slot.of(sh), layout=Slot.of(lay), storage_bytes=Slot.of(int(val["storage_bytes"])), producer=Slot.of(NodeId(val["producer"])) if val["producer"] else EMPTY_SLOT, data_version=Slot.of(ver) if ver is not None else EMPTY_SLOT))
-            specs.append(TensorSpec(str(val["output"]), sh, dt_code, int(round(val["bytes"]))))
+            geometries.append(TensorGeometry(
+                PortName(str(val.output)), Slot.of(val.dtype), Slot.of(val.logical_shape), layout=Slot.of(lay),
+                storage_bytes=Slot.of(int(val.storage_bytes)), producer=Slot.of(NodeId(val.producer)) if val.producer else EMPTY_SLOT,
+                data_version=val.state_version,
+            ))
+            specs.append(TensorSpec(str(val.output), val.logical_shape, val.dtype, round(val.bytes)))
         ports = replace(ports, tensor_outputs=tuple(geometries))
         next_outputs = tuple(specs)
     elif node.logical_outputs:

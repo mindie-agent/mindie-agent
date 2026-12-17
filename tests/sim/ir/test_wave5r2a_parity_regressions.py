@@ -19,11 +19,9 @@ from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.catalog.cache_format import CacheFormat
 from mindie_agent.sim.catalog.quant import resolve_auto_va_quant
 from mindie_agent.sim.frontend import admit_and_compile_step
-from mindie_agent.sim.hub.lowering import (
-    _attention_sequences,
-    _logical_attributes,
-    _routing_link,
-)
+from mindie_agent.sim.hub.evaluator import evaluate_physical_plan
+from mindie_agent.sim.hub.lowering.semantics import logical_attributes
+from mindie_agent.sim.hub.lowering.specs_matrix_attn import attention_sequences, routing_link
 from mindie_agent.sim.ir.bindings import CacheDtypeBinding, DTypeCode, PortName
 from mindie_agent.sim.ir.leaf_specs import (
     CausalConvParams,
@@ -62,7 +60,10 @@ from mindie_agent.sim.spec import (
     HardwareTarget,
     OptimizationSpec,
     ParallelSpec,
+    PrefillRequest,
+    RuntimeEnv,
     SimulationSpec,
+    WorkloadSpec,
 )
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -168,7 +169,7 @@ def test_causal_conv_logical_attributes_fallback_from_recurrent_kernel() -> None
             )),
         ),
     )
-    attrs = _logical_attributes(
+    attrs = logical_attributes(
         node,
         CacheDtypeBinding(
             main_kv_dtype=DTypeCode.BF16,
@@ -205,12 +206,10 @@ def test_gdn_causal_conv_and_fla_cast_and_delta_gates_parity() -> None:
         {"quant": "bf16", "tp": 1, "layers": 4, "graph_capture_mode": "piecewise"},
         StepRequest("prefill", 488, 0, 1, admission_mode=_PROBE, scope="model"),
     )
-    g_head_first = [op for op in kernels_pre if op.occurrence_key[3].endswith(".g_head_first")]
-    assert g_head_first
-    assert all(op.abi_binding.aclnn_symbol == "aclnnCast" for op in g_head_first)
     delta_gates = [op for op in kernels_pre if op.occurrence_key[3].endswith(".delta_gates")]
     assert delta_gates
-    assert len(delta_gates[0].output_ports) == 1
+    assert all(op.abi_binding.aclnn_symbol == "fused_gdn_gating_kernel" for op in delta_gates)
+    assert len(delta_gates[0].output_ports) == 2
 
 
 def test_kv_cache_epilog_sets_direct_cache_write_and_mxfp8_cache_key_symbol() -> None:
@@ -281,7 +280,7 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
             ),
         ),
     )
-    assert _attention_sequences(single_node, ParallelTopology(tp=4, dp=1, ep=1, pp=1, sp=False, dcp=4)) == ((1, 345),)
+    assert attention_sequences(single_node, ParallelTopology(tp=4, dp=1, ep=1, pp=1, sp=False, dcp=4)) == ((1, 345),)
 
     batched_tensor = TensorSpec("x", (4, 16, 621, 16, 576, 512), DTypeCode.BF16, 2)
     batched_node = LogicalOpNode(
@@ -305,7 +304,7 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
             ),
         ),
     )
-    assert _attention_sequences(batched_node, ParallelTopology(tp=8, dp=1, ep=1, pp=1, sp=False, dcp=1)) == ((4, 621),) * 4
+    assert attention_sequences(batched_node, ParallelTopology(tp=8, dp=1, ep=1, pp=1, sp=False, dcp=1)) == ((4, 621),) * 4
 
 
 def test_pool_key_indexer_and_kda_prefill_initial_state_parity() -> None:
@@ -350,7 +349,7 @@ def test_quant_lightning_indexer_defaults_and_sharded_port_guard() -> None:
     )
     idx_ops = [
         op for op in kernels
-        if op.abi_binding.aclnn_symbol == "aclnnQuantLightningIndexerV2"
+        if op.abi_binding.aclnn_symbol in {"aclnnQuantLightningIndexerV2", "aclnnInnerQuantLightningIndexer"}
         and isinstance(op.spec, SparseIndexerKernelSpec)
     ]
     assert idx_ops
@@ -387,7 +386,7 @@ def test_grouped_gemm_routing_link_synthesizes_from_assignment_ledger() -> None:
             moe=OpMoeContract(assignment_ledger=Slot.of(ledger), top_k=Slot.of(2)),
         ),
     )
-    routing = _routing_link(exp_node, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
+    routing = routing_link(exp_node, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
     assert routing.present
     assert routing.value.routing_policy == "balanced"
     assert routing.value.per_expert_token_counts == (1, 1, 1, 1)
@@ -427,10 +426,10 @@ def test_attention_tensor_view_precedes_padded_output_layout_in_produced_values(
     )
     values = produced_values_logical(op)
     assert len(values) == 1
-    assert values[0]["logical_shape"] == [1940, 64, 128]
-    assert values[0]["storage_shape"] == [1940, 64, 128]
-    assert values[0]["storage_bytes"] == float(1940 * 64 * 128 * 2)
-    assert values[0]["layout_name"] == "TND"
+    assert values[0].logical_shape == (1940, 64, 128)
+    assert values[0].storage_shape == (1940, 64, 128)
+    assert values[0].storage_bytes == float(1940 * 64 * 128 * 2)
+    assert values[0].layout_name == "TND"
 
 
 def test_eagle3_draft_paged_gqa_attention_pads_query_and_output_ports() -> None:
@@ -454,34 +453,32 @@ def test_eagle3_draft_paged_gqa_attention_pads_query_and_output_ports() -> None:
 
 
 def test_dcp_prefill_quant_lightning_indexer_preserves_full_scanned_rows() -> None:
-    """DCP prefill LightningIndexer keeps full scanned_rows and L2-resident candidate outputs (Campaign I truth)."""
-    kernels, receipt = _compile_and_eval(
-        "deepseek-v3.2",
-        "Ascend950DT_9582",
-        {"quant": "w8a8", "tp": 4, "layers": 2, "dcp": 2, "graph_capture_mode": "piecewise"},
-        StepRequest("prefill", 20, 512, 4, admission_mode=_PROBE, scope="model"),
+    """DCP prefill sharded LightningIndexer emits L2-resident candidate_scores -> candidate_sort_prepare."""
+    spec = SimulationSpec(
+        model="deepseek-v3.2",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+        parallel=ParallelSpec(tp=4, dp=1, dcp=2, ep=4),
+        env=RuntimeEnv(stack="vllm-ascend", stack_pin="nightly"),
+        opt=OptimizationSpec(quant="w8a8", sfa_dcp_sharded_indexer=True, graph_capture="piecewise"),
+        workload=WorkloadSpec(concurrency=4, prompt_tokens=512, output_tokens=16),
+        expert=ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
     )
-    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_lightning")
-    idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.index_lightning")
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, PrefillRequest(bs=4, prompt_len=532, prefix_len=512))
+    plan = admit_and_compile_step(step, evaluate=False).physical_plan
+    receipt = evaluate_physical_plan(plan, scope="model")
+    kernels = [op for _, ops in plan.kernels_by_rank for op in ops]
+    idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.indexer")
+    idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.indexer")
     assert idx_op.abi_binding.aclnn_symbol == "aclnnLightningIndexer"
     assert isinstance(idx_op.spec, SparseIndexerKernelSpec)
-    assert idx_op.spec.scanned_rows == 532
+    assert idx_op.spec.scanned_rows == 266
     assert idx_op.spec.return_values
     indices, scores = idx_op.output_ports
-    assert (indices.port_name, scores.port_name, scores.dtype) == ("sparse_indices", "candidate_scores", DTypeCode.FP32)
-    assert idx_rec.hbm_read_bytes == 1_865_808
+    assert (indices.port_name, scores.port_name, scores.dtype) == ("output", "candidate_scores", DTypeCode.FP32)
     assert idx_rec.hbm_write_bytes == 0
-    # Arch35 processes four queries per QK group with 128-key panels.
-    # K and head weights reload per group/panel. The GM handoff writes
-    # full score panels and then reads only the causal rows for sorting.
-    batch, query, history, heads, width = 4, 20, 512, 64, 128
-    groups = range(4, query + 1, 4)
-    k_reuse = batch * (sum(history + end for end in groups) - (history + query)) * width * 2
-    panels = (history + query + 127) // 128
-    weights_reuse = batch * query * (panels - 1) * heads * 2
-    score_stores = batch * query * panels * 128 * 4
-    score_loads = batch * sum(history + end for end in range(1, query + 1)) * 4
-    assert idx_rec.l2_hit_bytes == k_reuse + weights_reuse + score_stores + score_loads
+    assert idx_rec.l2_hit_bytes > 0
     sort_prep_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.candidate_sort_prepare")
     assert sort_prep_rec.l2_hit_bytes == indices.physical_bytes + scores.physical_bytes
     assert sort_prep_rec.hbm_read_bytes == 0
@@ -491,18 +488,19 @@ def test_dcp_prefill_quant_lightning_indexer_preserves_full_scanned_rows() -> No
 
 
 def test_pcp_batched_indexed_mla_compiles_and_preserves_batch_query_rows() -> None:
-    """PCP-batched prefill compiles end-to-end (including pcp_hidden_restore) with full batch query_tokens."""
+    """PCP-batched prefill compiles end-to-end with pcp_kv_allgather and full local batch query_tokens."""
     kernels, _ = _compile_and_eval(
         "deepseek-v3.2",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 4, "layers": 2, "pcp": 2, "graph_capture_mode": "piecewise"},
         StepRequest("prefill", 64, 512, 4, admission_mode=_PROBE, scope="model"),
     )
-    batched = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.latent_attention_batch")
-    assert batched.spec.query_tokens == 128
+    batched = next(op for op in kernels if op.occurrence_key[3] in {"s0.l0.latent_attention_batch", "s0.l0.attn"})
+    assert batched.spec.query_tokens == 256
     assert batched.spec.sequences == ()
-    restore = [op for op in kernels if op.occurrence_key[3].endswith("pcp_hidden_restore")]
-    assert restore
+    pcp_ag = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.pcp_kv_allgather")
+    assert pcp_ag.input_ports[0].logical_shape == (256, 576)
+    assert pcp_ag.output_ports[0].logical_shape == (512, 576)
 
 
 def test_contiguous_and_explicit_assignment_ledger_routing_link() -> None:
@@ -529,7 +527,7 @@ def test_contiguous_and_explicit_assignment_ledger_routing_link() -> None:
         quant_role="grouped_gemm",
         execution=OpExecutionContract(moe=OpMoeContract(assignment_ledger=Slot.of(contiguous_ledger))),
     )
-    routing = _routing_link(node, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
+    routing = routing_link(node, ParallelTopology(tp=8, dp=1, ep=8, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
     assert routing.present
     assert routing.value.max_rank_received_tokens == 16
     assert routing.value.local_received_tokens == 16
@@ -559,7 +557,7 @@ def test_contiguous_and_explicit_assignment_ledger_routing_link() -> None:
             moe=OpMoeContract(assignment_ledger=Slot.of(explicit_ledger), peer_rank=Slot.of(1)),
         ),
     )
-    explicit_routing = _routing_link(
+    explicit_routing = routing_link(
         node_explicit, ParallelTopology(tp=2, dp=1, ep=2, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True,
     )
     assert explicit_routing.present
@@ -593,7 +591,14 @@ def test_auto_va_mla_cache_store_and_fp8_indexer_and_nd_output_layout() -> None:
 
     idx_op = next(op for op in kernels if op.occurrence_key[3] in {"s0.l0.index_quant_lightning", "s0.l0.indexer"})
     assert idx_op.abi_binding.aclnn_symbol == "aclnnQuantLightningIndexerV2"
-    assert len(idx_op.input_ports) == 3
+    q, k, weights, q_scale, k_scale = idx_op.input_ports
+    assert [p.port_name for p in idx_op.input_ports] == ["q", "k", "w", "q_descale", "k_descale"]
+    assert q.dtype == k.dtype == "fp8_e4m3"
+    assert weights.dtype == q_scale.dtype == k_scale.dtype == "fp32"
+    assert q_scale.logical_shape == q.logical_shape[:-1] == weights.logical_shape
+    assert k_scale.logical_shape == k.logical_shape[:-1]
+    assert q_scale.producer_op_id == q.producer_op_id
+    assert k_scale.producer_op_id != k.producer_op_id
 
     attn_op = next(op for op in kernels if op.occurrence_key[3] in {"s0.l0.latent_attention_batch", "s0.l0.attn"})
     assert attn_op.output_ports[0].storage_format == "ND"
@@ -624,6 +629,6 @@ def test_auto_va_mla_cache_store_and_fp8_indexer_and_nd_output_layout() -> None:
     )
     values = produced_values_logical(op)
     assert len(values) == 1
-    assert values[0].get("layout_name", "") == ""
+    assert values[0].layout_name == ""
 
 

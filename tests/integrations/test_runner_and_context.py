@@ -66,20 +66,20 @@ def test_expired_typed_budget_fails_before_routing(monkeypatch: pytest.MonkeyPat
 @pytest.mark.tier1
 def test_t0_uses_local_interpreter_even_with_a_remote_host(monkeypatch: pytest.MonkeyPatch) -> None:
     def local_run(spec: ProcessSpec) -> ProcessOutcome:
-        assert spec.argv == (sys.executable, "-m", "mindie_agent.sim", "catalog", "--quant")
+        assert spec.argv == (sys.executable, "-m", "mindie_agent.sim", "catalog", "--quant", "--format", "json")
         assert dict(spec.env_overrides)["MINDIE_SIM_ZERO_DEVICE_CTX"] == "1"
         return run_owned(spec)
 
     monkeypatch.setattr(executor, "run_owned", local_run)
     outcome = run_typed(
-        IntegrationRequest("sim", ("catalog", "--quant")),
+        IntegrationRequest("sim", ("catalog", "--quant", "--format", "json")),
         placement_target("unused-test-host", force_local=False, tier="T0"),
         IntegrationBudget(Deadline.from_timeout(12)),
     )
     assert outcome.outcome is OutcomeState.SUCCEEDED, outcome
     assert outcome.exit_code == ExitCode.OK
     assert outcome.parsed_json is not None
-    assert outcome.parsed_json["schema"] == "mindie-sim.catalog/1"
+    assert outcome.parsed_json["schema"] == "mindie-sim.catalog/2"
     assert "bf16" in outcome.parsed_json["quant"]["presets"]
 
 
@@ -124,8 +124,12 @@ def test_t2_remote_python_executes_profiler_and_enforces_budget(
 
     def remote_run(host: str, command: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
         calls.append(host)
-        env, python_bin, *args = shlex.split(command)
-        assert env == "MINDIE_PROFILER_READONLY_SQLITE=1"
+        tokens = shlex.split(command)
+        env_tokens: list[str] = []
+        while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
+            env_tokens.append(tokens.pop(0))
+        python_bin, *args = tokens
+        assert "MINDIE_PROFILER_READONLY_SQLITE=1" in env_tokens
         assert (python_bin, *args) == ("python3", "-m", "mindie_agent.profiler", *argv)
         assert 0 < timeout_s <= 12
         result = run_owned(

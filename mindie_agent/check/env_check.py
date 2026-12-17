@@ -36,16 +36,22 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, TypeGuard, cast
 
 from mindie_agent.check.api import (
     CommCheckReport,
     CommObservation,
     EnvCheckReport,
     HostEnvProbe,
+    InstalledPackageInfo,
+    NetworkEndpointProbe,
+    NetworkEndpointRole,
+    NetworkEndpointStatus,
+    NetworkProbeReport,
     PreflightIssue,
+    StackInventory,
     StaleShmEntry,
 )
 from mindie_agent.check.hccl_shm import (
@@ -92,6 +98,10 @@ __all__ = (
 )
 
 MAX_PROC_ENVIRON_BYTES: int = 256 * 1024
+
+_CHECK_REMOTE_ENV_EXACT: frozenset[str] = ALLOWED_REMOTE_ENV_EXACT | frozenset(
+    {"FLA_NPU_OPP_PATH", "HF_ENDPOINT"}
+)
 
 _FALSY = frozenset({"0", "false", "no", "off", "none"})
 _SOCKET_IFNAME_KEYS: tuple[str, ...] = (
@@ -197,6 +207,40 @@ def _check_rule1_aclgraph_blocking(
         )
 
 
+def _posix_abs_parts(raw: str) -> tuple[str, ...] | None:
+    stripped = raw.strip()
+    if not stripped.startswith("/") or ":" in stripped or "\x00" in stripped:
+        return None
+    normalized = posixpath.normpath(stripped)
+    if not normalized.startswith("/"):
+        return None
+    return tuple(part for part in normalized.split("/") if part)
+
+
+def _is_self_loaded_custom_opp_vendor(vendor: str, env: Mapping[str, str]) -> bool:
+    """Return True for self-loaded wheel OPP vendors that load libcust_opapi.so by path.
+
+    `fla_npu` installs `fla_npu_opp_env.pth`, which injects its wheel vendor dir into
+    `ASCEND_CUSTOM_OPP_PATH` (and sets `FLA_NPU_OPP_PATH`) on every Python startup,
+    while `fla_npu` explicitly loads `<vendor>/op_api/lib/libcust_opapi.so` via
+    absolute-path `ctypes.CDLL` rather than `LD_LIBRARY_PATH`.
+    """
+    vendor_parts = _posix_abs_parts(vendor)
+    if not vendor_parts:
+        return False
+
+    fla_opp_parts = _posix_abs_parts(env.get("FLA_NPU_OPP_PATH", ""))
+    if (
+        fla_opp_parts
+        and len(vendor_parts) == len(fla_opp_parts) + 2
+        and vendor_parts[: len(fla_opp_parts)] == fla_opp_parts
+        and vendor_parts[-2] == "vendors"
+    ):
+        return True
+
+    return len(vendor_parts) >= 4 and vendor_parts[-4:-1] == ("fla_npu", "opp", "vendors")
+
+
 def _check_rule2_custom_ops_lib_path(
     env: Mapping[str, str],
     *,
@@ -247,6 +291,7 @@ def _check_rule2_custom_ops_lib_path(
         f"{vendor}/op_api/lib"
         for vendor in vendor_dirs
         if f"{vendor}/op_api/lib" not in ld_parts
+        and not _is_self_loaded_custom_opp_vendor(vendor, env)
     ]
     if missing_lib_dirs:
         joined = ":".join(missing_lib_dirs)
@@ -490,6 +535,14 @@ def read_proc_environ(
     return decode_proc_environ(raw, truncated=truncated), truncated
 
 
+def _parse_int_tuple(raw: Any) -> tuple[int, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    if any(type(item) is not int or item < 0 for item in raw):
+        return ()
+    return tuple(raw)
+
+
 def _parse_host_env_probe(raw: Any) -> HostEnvProbe | None:
     if not isinstance(raw, Mapping):
         return None
@@ -509,6 +562,10 @@ def _parse_host_env_probe(raw: Any) -> HostEnvProbe | None:
         not isinstance(dev, str) or match_davinci_device(dev) is None for dev in raw_devs
     ):
         return None
+    raw_rootinfo = raw.get("rootinfo_present")
+    rootinfo_present = raw_rootinfo if type(raw_rootinfo) is bool else None
+    raw_950 = raw.get("ascend_950_topo_present")
+    ascend_950 = raw_950 if type(raw_950) is bool else False
 
     return HostEnvProbe(
         is_container=raw["is_container"],
@@ -522,6 +579,10 @@ def _parse_host_env_probe(raw: Any) -> HostEnvProbe | None:
         shm_free_mb=raw["shm_free_mb"],
         ulimit_nofile_soft=raw["ulimit_nofile_soft"],
         ulimit_memlock_kb=raw["ulimit_memlock_kb"],
+        rootinfo_present=rootinfo_present,
+        ascend_950_topo_present=ascend_950,
+        fabric_active_net_layers=_parse_int_tuple(raw.get("fabric_active_net_layers")),
+        fabric_clos_net_layers=_parse_int_tuple(raw.get("fabric_clos_net_layers")),
     )
 
 
@@ -541,6 +602,8 @@ def _check_host_probe_rules(
     *,
     multi_node: bool,
     issues: list[PreflightIssue],
+    env: Mapping[str, str] | None = None,
+    recommended: dict[str, str] | None = None,
 ) -> None:
     if probe.cann_home and not probe.cann_env_sourced:
         set_env_hint = (
@@ -644,6 +707,56 @@ def _check_host_probe_rules(
                 )
             )
 
+    if probe.is_container and probe.ascend_950_topo_present and probe.rootinfo_present is False:
+        issues.append(
+            PreflightIssue(
+                code="hccl_rootinfo_missing_in_container",
+                severity="warning",
+                detail=(
+                    "Ascend 950 driver topology is present inside the container, "
+                    "but /etc/hccl_rootinfo.json is missing."
+                ),
+                remediation=(
+                    "Mount /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro into the container "
+                    "(automatic in `mindie-agent container create`) so `check fabric` and HCCL "
+                    "plane diagnostics can inspect active mesh/CLOS layers."
+                ),
+            )
+        )
+
+    unwired_clos = tuple(
+        layer
+        for layer in probe.fabric_clos_net_layers
+        if layer not in probe.fabric_active_net_layers
+    )
+    active_env = env if env is not None else {}
+    if (
+        probe.rootinfo_present is True
+        and 0 in probe.fabric_active_net_layers
+        and unwired_clos
+        and not multi_node
+        and not _norm(active_env.get("HCCL_USE_NET_LAYER"))
+    ):
+        issues.append(
+            PreflightIssue(
+                code="hccl_unwired_clos_plane",
+                severity="warning",
+                detail=(
+                    f"Ascend fabric topology declares CLOS net_layer(s) {list(unwired_clos)} "
+                    f"not active in /etc/hccl_rootinfo.json (active net_layer="
+                    f"{list(probe.fabric_active_net_layers)}), and HCCL_USE_NET_LAYER is unset; "
+                    "multi-rank collectives >=1 MiB may stall on the unwired CLOS plane (EI0006)."
+                ),
+                remediation=(
+                    "Export HCCL_USE_NET_LAYER=0 for intra-node multi-rank collectives on the "
+                    "active UB mesh plane."
+                ),
+                env_keys=("HCCL_USE_NET_LAYER",),
+            )
+        )
+        if recommended is not None:
+            recommended["HCCL_USE_NET_LAYER"] = "0"
+
 
 def _pid_unavailable(pid: int) -> PreconditionError:
     return PreconditionError(
@@ -708,6 +821,486 @@ def _resource_limits():
     }
 
 
+def _sanitize_endpoint_url(url):
+    import urllib.parse
+
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    host_port = parsed.netloc.rpartition("@")[2]
+    port = None
+    if host_port.startswith("["):
+        _, _, tail = host_port.partition("]")
+        port_raw = tail[1:] if tail.startswith(":") else ""
+    elif ":" in host_port:
+        _, _, port_raw = host_port.rpartition(":")
+    else:
+        port_raw = ""
+    if port_raw:
+        if not re.fullmatch(r"[0-9]{1,5}", port_raw):
+            return None
+        port_val = int(port_raw)
+        if not 1 <= port_val <= 65535:
+            return None
+        port = port_val
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port is not None else host
+    path = parsed.path or ""
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+def _read_pip_index_url(env):
+    import configparser
+    import urllib.parse
+
+    candidates = []
+    env_url = (env.get("PIP_INDEX_URL") or "").strip()
+    if env_url:
+        candidates.append(env_url)
+    home = env.get("HOME") or os.path.expanduser("~")
+    pip_conf_paths = (
+        os.path.join(home, ".config", "pip", "pip.conf"),
+        os.path.join(home, ".pip", "pip.conf"),
+        "/etc/pip.conf",
+    )
+    for conf_path in pip_conf_paths:
+        text = _read_host_text(conf_path, 8192)
+        if not text:
+            continue
+        parser = configparser.ConfigParser()
+        try:
+            parser.read_string(text)
+        except configparser.Error as exc:
+            print(f"Cannot parse pip config {conf_path}: {exc}", file=sys.stderr)
+            continue
+        if parser.has_section("global"):
+            idx = parser.get("global", "index-url", fallback="").strip()
+            if idx:
+                candidates.append(idx)
+    for raw in candidates:
+        sanitized = _sanitize_endpoint_url(raw)
+        if not sanitized:
+            continue
+        parsed = urllib.parse.urlsplit(sanitized)
+        host = parsed.hostname
+        if not host:
+            continue
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        return sanitized, host, port
+    return None, None, None
+
+
+def _read_git_head_sha(repo_dir):
+    dot_git = os.path.join(repo_dir, ".git")
+    git_dir = None
+    if os.path.isdir(dot_git):
+        git_dir = dot_git
+    elif os.path.isfile(dot_git):
+        pointer = _read_host_text(dot_git, 1024)
+        if pointer and pointer.strip().startswith("gitdir:"):
+            target = pointer.strip()[len("gitdir:"):].strip()
+            git_dir = target if os.path.isabs(target) else os.path.normpath(os.path.join(repo_dir, target))
+    if not git_dir or not os.path.isdir(git_dir):
+        return None
+    head_text = _read_host_text(os.path.join(git_dir, "HEAD"), 512)
+    if not head_text:
+        return None
+    head_line = head_text.strip()
+    if head_line.startswith("ref:"):
+        ref_name = head_line[4:].strip()
+        if not ref_name or ".." in ref_name or ref_name.startswith("/"):
+            return None
+        search_dirs = [git_dir]
+        commondir_text = _read_host_text(os.path.join(git_dir, "commondir"), 512)
+        if commondir_text and commondir_text.strip():
+            common_raw = commondir_text.strip()
+            common_dir = (
+                common_raw if os.path.isabs(common_raw) else os.path.normpath(os.path.join(git_dir, common_raw))
+            )
+            if os.path.isdir(common_dir):
+                search_dirs.append(common_dir)
+        for base in search_dirs:
+            loose = _read_host_text(os.path.join(base, ref_name), 128)
+            if loose and re.fullmatch(r"[0-9a-fA-F]{7,40}", loose.strip()):
+                return loose.strip().lower()[:12]
+            packed = _read_host_text(os.path.join(base, "packed-refs"), 262144)
+            if packed:
+                for line in packed.splitlines():
+                    if not line or line.startswith("#") or line.startswith("^"):
+                        continue
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1] == ref_name and re.fullmatch(r"[0-9a-fA-F]{7,40}", parts[0]):
+                        return parts[0].lower()[:12]
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", head_line):
+        return head_line.lower()[:12]
+    return None
+
+
+def _collect_fabric_layer_summary(
+    rootinfo_path="/etc/hccl_rootinfo.json",
+    topo_950_dir="/usr/local/Ascend/driver/topo/950",
+):
+    ascend_950_topo_present = os.path.isdir(topo_950_dir)
+    rootinfo_present = os.path.isfile(rootinfo_path)
+    active_layers = set()
+    clos_layers = set()
+    parse_errors = []
+    if rootinfo_present:
+        raw_root = _read_host_text(rootinfo_path, 2 * 1024 * 1024)
+        if raw_root:
+            try:
+                root_doc = json.loads(raw_root)
+            except ValueError as exc:
+                parse_errors.append(f"{rootinfo_path}: {exc}")
+                print(f"Cannot parse {rootinfo_path}: {exc}", file=sys.stderr)
+            else:
+                if isinstance(root_doc, dict):
+                    rank_list = root_doc.get("rank_list")
+                    if isinstance(rank_list, list):
+                        for rank in rank_list:
+                            if not isinstance(rank, dict):
+                                continue
+                            for level in rank.get("level_list") or ():
+                                if isinstance(level, dict):
+                                    layer = level.get("net_layer")
+                                    if type(layer) is int and layer >= 0:
+                                        active_layers.add(layer)
+                    topo_ref = root_doc.get("topo_file_path")
+                    if isinstance(topo_ref, str) and topo_ref.strip() and "\x00" not in topo_ref:
+                        topo_path = (
+                            topo_ref
+                            if os.path.isabs(topo_ref)
+                            else os.path.normpath(os.path.join(os.path.dirname(rootinfo_path), topo_ref))
+                        )
+                        raw_topo = _read_host_text(topo_path, 4 * 1024 * 1024)
+                        if raw_topo:
+                            try:
+                                topo_doc = json.loads(raw_topo)
+                            except ValueError as exc:
+                                parse_errors.append(f"{topo_path}: {exc}")
+                                print(f"Cannot parse {topo_path}: {exc}", file=sys.stderr)
+                            else:
+                                if isinstance(topo_doc, dict):
+                                    for edge in topo_doc.get("edge_list") or ():
+                                        if not isinstance(edge, dict):
+                                            continue
+                                        if edge.get("link_type") == "PEER2NET" and edge.get("topo_type") == "CLOS":
+                                            layer = edge.get("net_layer")
+                                            if type(layer) is int and layer >= 0:
+                                                clos_layers.add(layer)
+    return {
+        "rootinfo_present": rootinfo_present,
+        "ascend_950_topo_present": ascend_950_topo_present,
+        "fabric_active_net_layers": sorted(active_layers),
+        "fabric_clos_net_layers": sorted(clos_layers),
+        "fabric_parse_errors": parse_errors,
+    }
+
+
+def _collect_stack_inventory(env):
+    import importlib.metadata
+    import shutil
+    import urllib.parse
+
+    package_names = (
+        "vllm",
+        "vllm-ascend",
+        "torch",
+        "torch-npu",
+        "triton",
+        "triton-ascend",
+        "fla-npu",
+        "tile-kernels",
+        "deep-gemm",
+        "deep-ep",
+        "flash-mla",
+        "transformers",
+        "sglang",
+        "mindie-agent",
+    )
+    packages = []
+    for pkg in package_names:
+        try:
+            dist = importlib.metadata.distribution(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        editable = False
+        location = None
+        direct_raw = dist.read_text("direct_url.json")
+        if isinstance(direct_raw, str) and direct_raw.strip():
+            try:
+                direct_doc = json.loads(direct_raw)
+            except ValueError as exc:
+                print(f"Cannot parse direct_url.json for {pkg}: {exc}", file=sys.stderr)
+            else:
+                if isinstance(direct_doc, dict):
+                    dir_info = direct_doc.get("dir_info")
+                    if isinstance(dir_info, dict) and dir_info.get("editable") is True:
+                        editable = True
+                    url = direct_doc.get("url")
+                    if isinstance(url, str) and url.startswith("file://"):
+                        location = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+        if location is None:
+            located = str(dist.locate_file(""))
+            if located:
+                location = located
+        git_head = _read_git_head_sha(location) if location and os.path.isdir(location) else None
+        packages.append(
+            {
+                "name": pkg,
+                "version": str(dist.version),
+                "location": location,
+                "editable": editable,
+                "git_head": git_head,
+            }
+        )
+
+    toolchain_names = (
+        "bisheng",
+        "cmake",
+        "ninja",
+        "ld.lld",
+        "g++",
+        "ccache",
+        "msprof",
+        "mssanitizer",
+        "npu-smi",
+        "hccn_tool",
+        "git",
+    )
+    path_env = env.get("PATH")
+    toolchains = []
+    for tool_name in toolchain_names:
+        resolved = shutil.which(tool_name, path=path_env)
+        if resolved:
+            toolchains.append([tool_name, resolved])
+
+    pip_index_url, _, _ = _read_pip_index_url(env)
+    opp_vendors = [
+        item.rstrip("/")
+        for item in (env.get("ASCEND_CUSTOM_OPP_PATH") or "").split(":")
+        if item.strip()
+    ]
+    return {
+        "python_executable": sys.executable,
+        "python_version": ".".join(str(part) for part in sys.version_info[:3]),
+        "packages": packages,
+        "toolchains": toolchains,
+        "pip_index_url": pip_index_url,
+        "custom_opp_vendors": opp_vendors,
+    }
+
+
+def _host_matches_no_proxy(host, no_proxy_raw):
+    target = (host or "").strip().lower().rstrip(".")
+    if not target:
+        return False
+    if target in ("127.0.0.1", "localhost", "::1"):
+        return True
+    for raw_entry in (no_proxy_raw or "").split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if ":" in entry and not entry.startswith("["):
+            entry = entry.split(":", 1)[0]
+        entry = entry.lstrip(".").rstrip(".")
+        if entry and (target == entry or target.endswith("." + entry)):
+            return True
+    return False
+
+
+def _probe_network_endpoints(env, endpoints=None, timeout_s=1.5):
+    import concurrent.futures
+    import socket
+    import urllib.parse
+
+    t_start = time.monotonic()
+    offline = (env.get("MINDIE_OFFLINE") or "").strip().lower() in ("1", "true", "yes", "on")
+    proxy_env = []
+    for key in (
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+        "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "HF_ENDPOINT", "PIP_INDEX_URL",
+    ):
+        val = (env.get(key) or "").strip()
+        if not val:
+            continue
+        if key.lower() == "no_proxy":
+            proxy_env.append(f"{key}={val[:128]}")
+        else:
+            proxy_env.append(f"{key}={_sanitize_endpoint_url(val) or '<redacted>'}")
+
+    if offline:
+        return {
+            "offline": True,
+            "elapsed_ms": int((time.monotonic() - t_start) * 1000),
+            "proxy_env": proxy_env,
+            "endpoints": [],
+        }
+
+    if endpoints is None:
+        _, pip_host, pip_port = _read_pip_index_url(env)
+        targets = [
+            ("github", "git_upstream", "github.com", 443),
+            ("gitcode", "git_mirror", "gitcode.com", 443),
+            ("huggingface", "model_hub", "huggingface.co", 443),
+            ("hf_mirror", "model_mirror", "hf-mirror.com", 443),
+            ("modelscope", "model_mirror", "modelscope.cn", 443),
+            ("pip_index", "pip_index", pip_host or "pypi.org", pip_port or 443),
+        ]
+    else:
+        targets = [
+            (str(item[0]), str(item[1]), str(item[2]), int(item[3]))
+            for item in endpoints
+        ]
+
+    per_timeout = max(0.2, min(float(timeout_s), 10.0))
+    proxy_raw = (
+        env.get("HTTPS_PROXY")
+        or env.get("https_proxy")
+        or env.get("ALL_PROXY")
+        or env.get("all_proxy")
+        or ""
+    ).strip()
+    no_proxy_raw = env.get("NO_PROXY") or env.get("no_proxy") or ""
+
+    def _connect_bounded(target_host, target_port, deadline_mono):
+        rem = deadline_mono - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError("connect timed out")
+        try:
+            infos = socket.getaddrinfo(target_host, target_port, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror:
+            infos = socket.getaddrinfo(target_host, target_port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        errors = []  # type: list[OSError]
+        for af, socktype, proto, _, sa in infos[:2]:
+            rem = deadline_mono - time.monotonic()
+            if rem <= 0.05:
+                raise TimeoutError("connect timed out")
+            sock = socket.socket(af, socktype, proto)
+            try:
+                sock.settimeout(rem)
+                sock.connect(sa)
+                return sock
+            except TimeoutError as exc:
+                sock.close()
+                errors.append(exc)
+            except OSError as exc:
+                sock.close()
+                errors.append(exc)
+        if errors:
+            raise errors[-1]
+        raise TimeoutError("no address resolved")
+
+    def _probe_one(spec):
+        name, role, host, port = spec
+        t0 = time.monotonic()
+        deadline_mono = t0 + per_timeout
+        use_proxy = bool(proxy_raw) and not _host_matches_no_proxy(host, no_proxy_raw)
+        try:
+            if use_proxy:
+                parsed_proxy = urllib.parse.urlsplit(proxy_raw)
+                p_scheme = (parsed_proxy.scheme or "").lower()
+                p_host = parsed_proxy.hostname
+                p_port = parsed_proxy.port or (443 if p_scheme == "https" else 8080)
+                if not p_host:
+                    return {
+                        "name": name, "role": role, "host": host, "port": port,
+                        "reachable": False, "status": "unreachable",
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "detail": "invalid proxy URL",
+                    }
+                if p_scheme == "http" and not parsed_proxy.username:
+                    with _connect_bounded(p_host, p_port, deadline_mono) as sock:
+                        sock.settimeout(max(0.05, deadline_mono - time.monotonic()))
+                        req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii")
+                        sock.sendall(req)
+                        status_line = sock.recv(256).decode("iso-8859-1", errors="replace").splitlines()
+                        first = status_line[0].strip() if status_line else ""
+                    latency = int((time.monotonic() - t0) * 1000)
+                    if " 200 " in first:
+                        return {
+                            "name": name, "role": role, "host": host, "port": port,
+                            "reachable": True, "status": "ok",
+                            "latency_ms": latency, "detail": "via_http_proxy",
+                        }
+                    if " 407 " in first:
+                        return {
+                            "name": name, "role": role, "host": host, "port": port,
+                            "reachable": False, "status": "proxy_auth_required",
+                            "latency_ms": latency, "detail": first[:80],
+                        }
+                    return {
+                        "name": name, "role": role, "host": host, "port": port,
+                        "reachable": False, "status": "unreachable",
+                        "latency_ms": latency, "detail": first[:80] or "empty proxy response",
+                    }
+                with _connect_bounded(p_host, p_port, deadline_mono):
+                    pass
+                return {
+                    "name": name, "role": role, "host": host, "port": port,
+                    "reachable": True, "status": "via_proxy",
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "detail": f"proxy_tcp_ok:{p_scheme or 'proxy'}",
+                }
+            with _connect_bounded(host, port, deadline_mono):
+                pass
+            return {
+                "name": name, "role": role, "host": host, "port": port,
+                "reachable": True, "status": "ok",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "detail": "",
+            }
+        except TimeoutError as exc:
+            return {
+                "name": name, "role": role, "host": host, "port": port,
+                "reachable": False, "status": "timeout", "timed_out": True,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "detail": str(exc) or "connect timed out",
+            }
+        except socket.gaierror as exc:
+            return {
+                "name": name, "role": role, "host": host, "port": port,
+                "reachable": False, "status": "dns_failed",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "detail": str(exc),
+            }
+        except ConnectionRefusedError as exc:
+            return {
+                "name": name, "role": role, "host": host, "port": port,
+                "reachable": False, "status": "refused",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "detail": str(exc),
+            }
+        except OSError as exc:
+            return {
+                "name": name, "role": role, "host": host, "port": port,
+                "reachable": False, "status": "unreachable",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "detail": f"errno={exc.errno}: {exc}",
+            }
+
+    if not targets:
+        results = []
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            results = list(pool.map(_probe_one, targets))
+    return {
+        "offline": False,
+        "elapsed_ms": int((time.monotonic() - t_start) * 1000),
+        "proxy_env": proxy_env,
+        "endpoints": results,
+    }
+
+
 def _host_observations(env, shm_dir):
     paths = (
         env.get("ASCEND_TOOLKIT_HOME"),
@@ -766,6 +1359,7 @@ def _host_observations(env, shm_dir):
         "shm_statvfs": capacity,
         "shm_capacity_status": "ok" if capacity is not None else "failed",
         **_resource_limits(),
+        **_collect_fabric_layer_summary(),
     }
 
 
@@ -847,6 +1441,15 @@ def run(args):
             if pid is not None and args.get('observe_custom_ops') else []
         ),
         'host_probe': _host_observations(env, shm_dir if args.get('observe_shm_capacity', True) else None),
+        'stack_inventory': _collect_stack_inventory(raw) if args.get('collect_stack') else None,
+        'network_probe': (
+            _probe_network_endpoints(
+                raw,
+                endpoints=args.get('network_endpoints'),
+                timeout_s=args.get('network_timeout_s', 1.5),
+            )
+            if args.get('check_network_probe') else None
+        ),
         'network_inventory': _network_inventory() if args.get('check_network') else None,
         'shm_rows': rows,
         'shm_observed_at': observed_at,
@@ -864,14 +1467,17 @@ if __name__ == '__main__':
 def build_remote_env_script() -> str:
     """Build the stdlib-only remote collector with the local environment allowlist."""
     filter_constants = (
-        f"ALLOW_EXACT = {tuple(sorted(ALLOWED_REMOTE_ENV_EXACT))!r}\n"
+        f"ALLOW_EXACT = {tuple(sorted(_CHECK_REMOTE_ENV_EXACT))!r}\n"
         f"ALLOW_PREFIXES = {ALLOWED_REMOTE_ENV_PREFIXES!r}\n"
         f"DENY_KEY_PATTERN = {SECRET_ENV_KEY_RE.pattern!r}\n"
         f"DENY_FLAGS = {int(SECRET_ENV_KEY_RE.flags)}\n"
     )
     host_functions = (
         _read_host_text, _mapped_op_api_dirs, _version_lines,
-        _resource_limits, _host_observations, _network_inventory,
+        _resource_limits, _sanitize_endpoint_url, _read_pip_index_url,
+        _read_git_head_sha, _collect_fabric_layer_summary, _collect_stack_inventory,
+        _host_matches_no_proxy, _probe_network_endpoints,
+        _host_observations, _network_inventory,
     )
     source = "\n".join(inspect.getsource(fn) for fn in host_functions)
     return "import json, os, re, sys, time\n" + filter_constants + source + _REMOTE_ENV_COLLECTION_SOURCE
@@ -927,6 +1533,10 @@ def _normalize_remote_host_observations(raw: object, env: Mapping[str, str]) -> 
         "shm_free_mb": free_mb,
         "ulimit_nofile_soft": (-1 if nofile == infinity else nofile) if type(nofile) is int else None,
         "ulimit_memlock_kb": (-1 if memlock == infinity else memlock // 1024) if type(memlock) is int else None,
+        "rootinfo_present": raw.get("rootinfo_present") if type(raw.get("rootinfo_present")) is bool else None,
+        "ascend_950_topo_present": bool(raw.get("ascend_950_topo_present")) if type(raw.get("ascend_950_topo_present")) is bool else False,
+        "fabric_active_net_layers": list(_parse_int_tuple(raw.get("fabric_active_net_layers"))),
+        "fabric_clos_net_layers": list(_parse_int_tuple(raw.get("fabric_clos_net_layers"))),
     }
 
 
@@ -985,6 +1595,246 @@ def _remote_observations(target: str, runner: RemoteEnvRunner, payload: dict[str
     return data
 
 
+_VALID_NET_ROLES: frozenset[str] = frozenset(
+    {"git_upstream", "git_mirror", "model_hub", "model_mirror", "pip_index", "proxy"}
+)
+_VALID_NET_STATUSES: frozenset[str] = frozenset(
+    {"ok", "timeout", "dns_failed", "refused", "proxy_auth_required", "via_proxy", "unreachable", "skipped"}
+)
+
+
+def _parse_stack_inventory(raw: Any) -> StackInventory | None:
+    if not isinstance(raw, Mapping):
+        return None
+    py_exe = raw.get("python_executable")
+    py_ver = raw.get("python_version")
+    if not isinstance(py_exe, str) or not isinstance(py_ver, str):
+        return None
+    pkgs: list[InstalledPackageInfo] = []
+    raw_pkgs = raw.get("packages")
+    if isinstance(raw_pkgs, (list, tuple)):
+        for item in raw_pkgs:
+            if not isinstance(item, Mapping):
+                continue
+            name, ver = item.get("name"), item.get("version")
+            if not isinstance(name, str) or not isinstance(ver, str):
+                continue
+            loc = item.get("location")
+            git_head = item.get("git_head")
+            pkgs.append(
+                InstalledPackageInfo(
+                    name=name,
+                    version=ver,
+                    location=loc if isinstance(loc, str) else None,
+                    editable=bool(item.get("editable") is True),
+                    git_head=git_head if isinstance(git_head, str) else None,
+                )
+            )
+    toolchains: list[tuple[str, str]] = []
+    raw_tc = raw.get("toolchains")
+    if isinstance(raw_tc, (list, tuple)):
+        for item in raw_tc:
+            if (
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+            ):
+                toolchains.append((item[0], item[1]))
+    pip_idx = raw.get("pip_index_url")
+    raw_opp = raw.get("custom_opp_vendors")
+    opp_vendors = (
+        tuple(v for v in raw_opp if isinstance(v, str) and v)
+        if isinstance(raw_opp, (list, tuple))
+        else ()
+    )
+    return StackInventory(
+        python_executable=py_exe,
+        python_version=py_ver,
+        packages=tuple(pkgs),
+        toolchains=tuple(toolchains),
+        pip_index_url=pip_idx if isinstance(pip_idx, str) else None,
+        custom_opp_vendors=opp_vendors,
+    )
+
+
+def _parse_network_probe(raw: Any) -> NetworkProbeReport | None:
+    if not isinstance(raw, Mapping):
+        return None
+    offline = raw.get("offline")
+    elapsed = raw.get("elapsed_ms")
+    if type(offline) is not bool or type(elapsed) is not int or elapsed < 0:
+        return None
+    raw_proxy = raw.get("proxy_env")
+    proxy_env = (
+        tuple(item for item in raw_proxy if isinstance(item, str))
+        if isinstance(raw_proxy, (list, tuple))
+        else ()
+    )
+    endpoints: list[NetworkEndpointProbe] = []
+    raw_eps = raw.get("endpoints")
+    if isinstance(raw_eps, (list, tuple)):
+        for item in raw_eps:
+            if not isinstance(item, Mapping):
+                continue
+            name = item.get("name")
+            role = item.get("role")
+            host = item.get("host")
+            port = item.get("port")
+            reachable = item.get("reachable")
+            status = item.get("status")
+            latency = item.get("latency_ms")
+            detail = item.get("detail")
+            if (
+                not isinstance(name, str)
+                or not isinstance(role, str)
+                or role not in _VALID_NET_ROLES
+                or not isinstance(host, str)
+                or type(port) is not int
+                or not 1 <= port <= 65535
+                or type(reachable) is not bool
+                or not isinstance(status, str)
+                or status not in _VALID_NET_STATUSES
+                or (latency is not None and (type(latency) is not int or latency < 0))
+            ):
+                continue
+            endpoints.append(
+                NetworkEndpointProbe(
+                    name=name,
+                    role=cast(NetworkEndpointRole, role),
+                    host=host,
+                    port=port,
+                    reachable=reachable,
+                    status=cast(NetworkEndpointStatus, status),
+                    latency_ms=latency,
+                    detail=detail if isinstance(detail, str) else "",
+                )
+            )
+    return NetworkProbeReport(
+        offline=offline,
+        elapsed_ms=elapsed,
+        proxy_env=proxy_env,
+        endpoints=tuple(endpoints),
+    )
+
+
+def _evaluate_network_probe_recommendations(
+    probe: NetworkProbeReport,
+    *,
+    env: Mapping[str, str],
+    issues: list[PreflightIssue],
+    recommended: dict[str, str],
+) -> NetworkProbeReport:
+    if probe.offline:
+        return probe
+    by_name = {ep.name: ep for ep in probe.endpoints}
+    rec_mirrors: list[tuple[str, str]] = []
+
+    hf = by_name.get("huggingface")
+    hf_mirror = by_name.get("hf_mirror")
+    modelscope = by_name.get("modelscope")
+    if hf is not None and not hf.reachable:
+        if hf_mirror is not None and hf_mirror.reachable:
+            rec_mirrors.append(("huggingface", "https://hf-mirror.com"))
+            if not _norm(env.get("HF_ENDPOINT")):
+                recommended["HF_ENDPOINT"] = "https://hf-mirror.com"
+                issues.append(
+                    PreflightIssue(
+                        code="network_endpoint_unreachable",
+                        severity="warning",
+                        detail=(
+                            f"huggingface.co:{hf.port} is unreachable ({hf.status}), while "
+                            f"hf-mirror.com is reachable ({hf_mirror.latency_ms} ms)."
+                        ),
+                        remediation=(
+                            "Export HF_ENDPOINT=https://hf-mirror.com (or pull weights from "
+                            "modelscope.cn) instead of waiting on huggingface.co."
+                        ),
+                        env_keys=("HF_ENDPOINT",),
+                    )
+                )
+        elif modelscope is not None and modelscope.reachable:
+            rec_mirrors.append(("model_hub", "https://modelscope.cn"))
+            issues.append(
+                PreflightIssue(
+                    code="network_endpoint_unreachable",
+                    severity="warning",
+                    detail=(
+                        f"huggingface.co:{hf.port} is unreachable ({hf.status}), while "
+                        f"modelscope.cn is reachable ({modelscope.latency_ms} ms)."
+                    ),
+                    remediation="Pull model artifacts from modelscope.cn or stage them from the coordinator.",
+                )
+            )
+    elif hf is not None and hf.reachable:
+        rec_mirrors.append(("huggingface", "https://huggingface.co"))
+
+    gh = by_name.get("github")
+    gc = by_name.get("gitcode")
+    if gh is not None and not gh.reachable:
+        if gc is not None and gc.reachable:
+            rec_mirrors.append(("git", "https://gitcode.com"))
+            issues.append(
+                PreflightIssue(
+                    code="network_endpoint_unreachable",
+                    severity="warning",
+                    detail=(
+                        f"github.com:{gh.port} is unreachable ({gh.status}), while "
+                        f"gitcode.com is reachable ({gc.latency_ms} ms)."
+                    ),
+                    remediation=(
+                        "Use gitcode.com mirrors or transfer upstream patches from the "
+                        "coordinator instead of cloning github.com directly."
+                    ),
+                )
+            )
+        else:
+            issues.append(
+                PreflightIssue(
+                    code="network_endpoint_unreachable",
+                    severity="warning",
+                    detail=f"github.com:{gh.port} is unreachable ({gh.status}).",
+                    remediation="Stage upstream diffs or source archives from the coordinator workstation.",
+                )
+            )
+    elif gh is not None and gh.reachable:
+        rec_mirrors.append(("git", "https://github.com"))
+
+    pip_ep = by_name.get("pip_index")
+    if pip_ep is not None:
+        if not pip_ep.reachable:
+            issues.append(
+                PreflightIssue(
+                    code="pip_index_unreachable",
+                    severity="warning",
+                    detail=(
+                        f"Configured pip index {pip_ep.host}:{pip_ep.port} is unreachable "
+                        f"({pip_ep.status})."
+                    ),
+                    remediation=(
+                        "Reuse preinstalled container packages or stage wheels/diffs from the "
+                        "coordinator instead of running pip install."
+                    ),
+                )
+            )
+        else:
+            rec_mirrors.append(("pip_index", f"{pip_ep.host}:{pip_ep.port}"))
+
+    if any(ep.status == "proxy_auth_required" for ep in probe.endpoints):
+        issues.append(
+            PreflightIssue(
+                code="proxy_auth_required",
+                severity="warning",
+                detail="Configured HTTP proxy returned HTTP 407 Proxy Authentication Required.",
+                remediation=(
+                    "Configure an authenticated local proxy forwarder or stage artifacts "
+                    "offline from the coordinator."
+                ),
+            )
+        )
+    return replace(probe, recommended_mirrors=tuple(rec_mirrors))
+
+
 def check_env(
     *,
     env: Mapping[str, str] | None = None,
@@ -1000,6 +1850,9 @@ def check_env(
     multi_node: bool = False,
     enable_sleep_mode: bool = False,
     dynamic_shape_or_moe: bool = False,
+    check_network: bool = False,
+    network_timeout_s: float = 1.5,
+    network_endpoints: Sequence[tuple[str, str, str, int]] | None = None,
     proc_root: Path | str = "/proc",
     remote_runner: RemoteEnvRunner | None = None,
 ) -> EnvCheckReport:
@@ -1012,6 +1865,8 @@ def check_env(
     if framework not in ENV_VALIDATORS:
         supported = ", ".join(sorted(ENV_VALIDATORS))
         raise ValueError(f"Unsupported framework {framework!r}; supported: {supported}")
+    if not 0.2 <= float(network_timeout_s) <= 10.0:
+        raise ValueError("network_timeout_s must be between 0.2 and 10.0 seconds")
 
     executed_remotely = False
     collected_env: Mapping[str, str]
@@ -1021,6 +1876,8 @@ def check_env(
     shm_scanned = 0
     shm_truncated = False
     host_probe: HostEnvProbe | None = None
+    stack_inventory: StackInventory | None = None
+    network_probe: NetworkProbeReport | None = None
     extra_issues: list[PreflightIssue] = []
 
     if target is not None:
@@ -1059,6 +1916,14 @@ def check_env(
             "pid": pid,
             "observe_custom_ops": pid is not None,
             "check_shm": True,
+            "collect_stack": True,
+            "check_network_probe": check_network,
+            "network_timeout_s": float(network_timeout_s),
+            "network_endpoints": (
+                [list(item) for item in network_endpoints]
+                if network_endpoints is not None
+                else None
+            ),
             "shm_dir": str(shm_dir),
             "stale_after_sec": stale_after_sec,
             "max_shm_entries": max_shm_entries,
@@ -1087,6 +1952,9 @@ def check_env(
             collected_env = {}
         else:
             collected_env = filter_allowed_env(raw_env)
+            for extra_key in ("FLA_NPU_OPP_PATH", "HF_ENDPOINT"):
+                if (extra_val := raw_env.get(extra_key)) is not None:
+                    collected_env[extra_key] = extra_val
             env_truncated = remote_data["env_truncated"]
 
         raw_probe = remote_data.get("host_probe")
@@ -1164,6 +2032,18 @@ def check_env(
                 for item in raw_shm
             )
             shm_scanned = raw_scanned
+        stack_inventory = _parse_stack_inventory(remote_data.get("stack_inventory"))
+        if check_network:
+            network_probe = _parse_network_probe(remote_data.get("network_probe"))
+            if network_probe is None:
+                extra_issues.append(
+                    PreflightIssue(
+                        code="network_probe_unavailable",
+                        severity="warning",
+                        detail="Remote helper did not return a valid network reachability probe.",
+                        remediation="Run `mindie-agent check env --network` directly on the target.",
+                    )
+                )
     else:
         if pid is not None:
             collected_env, env_truncated = read_proc_environ(pid, proc_root=proc_root)
@@ -1190,6 +2070,7 @@ def check_env(
                 _host_observations(collected_env, str(shm_dir)), collected_env,
             )
             host_probe = _parse_host_env_probe(probe_data)
+            stack_inventory = _parse_stack_inventory(_collect_stack_inventory(collected_env))
             if check_shm and (host_probe is None or host_probe.shm_total_mb is None):
                 extra_issues.append(PreflightIssue(
                     code="shm_capacity_unavailable", severity="error",
@@ -1197,8 +2078,17 @@ def check_env(
                     remediation="Verify that the shared-memory mount is accessible.",
                 ))
 
+        if check_network:
+            network_probe = _parse_network_probe(
+                _probe_network_endpoints(
+                    collected_env,
+                    endpoints=network_endpoints,
+                    timeout_s=float(network_timeout_s),
+                )
+            )
+
     validator = ENV_VALIDATORS[framework]
-    rule_issues, recommended_env = validator(
+    rule_issues, base_recommended = validator(
         collected_env,
         enforce_eager=enforce_eager,
         enable_custom_ops=enable_custom_ops,
@@ -1207,6 +2097,7 @@ def check_env(
         enable_sleep_mode=enable_sleep_mode,
         dynamic_shape_or_moe=dynamic_shape_or_moe,
     )
+    recommended_map = dict(base_recommended)
 
     if env_truncated:
         extra_issues.append(
@@ -1219,7 +2110,23 @@ def check_env(
         )
 
     if host_probe is not None:
-        _check_host_probe_rules(host_probe, multi_node=multi_node, issues=extra_issues)
+        _check_host_probe_rules(
+            host_probe,
+            multi_node=multi_node,
+            issues=extra_issues,
+            env=collected_env,
+            recommended=recommended_map,
+        )
+
+    if network_probe is not None:
+        network_probe = _evaluate_network_probe_recommendations(
+            network_probe,
+            env=collected_env,
+            issues=extra_issues,
+            recommended=recommended_map,
+        )
+
+    recommended_env = tuple(sorted(recommended_map.items()))
 
     # Leave space in the inline result for conflicts, host facts and receipt metadata.
     shm_detail_budget = 4096
@@ -1280,6 +2187,8 @@ def check_env(
         shm_truncated=shm_truncated,
         deletion_authorized=False,
         host_probe=host_probe,
+        stack_inventory=stack_inventory,
+        network_probe=network_probe,
     )
 
 

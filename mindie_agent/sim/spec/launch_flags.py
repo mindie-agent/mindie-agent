@@ -858,7 +858,7 @@ def consume_cli_flag(state: LaunchBuildState, raw_flag: str, val: str, *, has_va
 
 
 _ASCEND_QUANT_DESC_MAP: Final[Mapping[str, str]] = MappingProxyType({
-    "w8a8": "w8a8", "w8a8s": "w8a8", "w8a8c8": "w8a8", "w8a8_dynamic": "w8a8_dynamic", "w8a8_pertoken": "w8a8_dynamic",
+    "w8a8": "w8a8", "w8a8s": "w8a8", "w8a8c8": "w8a8", **dict.fromkeys(("w8a8_dynamic", "w8a8_pertoken"), "w8a8_dynamic"),
     "w8a8_mxfp8": "w8a8_mxfp8", "mxfp8": "w8a8_mxfp8", "w4a8": "w4a8_dynamic", "w4a8_dynamic": "w4a8_dynamic",
     "w4a8c8": "w4a8_dynamic", "w4a8_mxfp": "w4a8_mxfp", "w4a4_mxfp4": "w4a4_mxfp4", "mxfp4": "w4a4_mxfp4",
     "w4a16": "w4a16", "w8a16": "w8a16", "fp8": "fp8", "fp8_dynamic": "fp8", "fp8_block": "fp8", "float": "bf16",

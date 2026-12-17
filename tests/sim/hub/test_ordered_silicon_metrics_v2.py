@@ -17,7 +17,7 @@ from typing import cast
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+from mindie_agent.sim.schema.step import StepRequest
 from scripts.dev.audit_stage_e_launch_parity import (
     Launch,
     aggregate_metrics_v2,
@@ -27,6 +27,7 @@ from scripts.dev.audit_stage_e_launch_parity import (
     plan_launches,
     read_device_types,
 )
+from tests.sim.hub._fixtures import HubStepEvaluation
 from tests.sim.hub._fixtures import compose_hub_case as compose_case
 from tests.sim.hub._fixtures import evaluate_hub_step as evaluate_step
 
@@ -297,7 +298,9 @@ def test_real_simulator_mso_open_until_join_and_suite_aggregation() -> None:
         },
     )
     ev = evaluate_step(case, StepRequest("decode", 1, 512, 2, scope="model", admission_mode=_PROBE))
-    assert isinstance(ev, OriginStepEvaluation)
+    assert isinstance(ev, HubStepEvaluation)
+    assert ev.evaluated_origin.physical_plan_sha256 == ev.physical_plan.physical_plan_sha256
+    assert ev.physical_plan.logical_graph_sha256 == ev.logical_graph.logical_graph_sha256
     launches = plan_launches(ev.physical_plan, ev.evaluated_origin, 0)
     assert any(row.signal_events for row in launches) and any(row.wait_events for row in launches)
     assert any(row.input_layouts is not None for row in launches)

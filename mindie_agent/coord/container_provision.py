@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import re
 import shlex
@@ -110,6 +111,7 @@ __all__ = (
     "render_ascend_env_profile",
     "run_remote_sh_via_ssh",
     "setup_host_mesh",
+    "unbind_container",
 )
 
 PREFLIGHT_SCRIPT_MAX_BYTES: int = 8192
@@ -127,6 +129,51 @@ DEFAULT_COMPILE_CACHE_CONTAINER_DIR: str = "/var/cache/mindie-compile"
 _JSON_SENTINEL = "__MINDIE_JSON__="
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SOC_LINE_RE = re.compile(r"(?i)chip\s+name\s*:\s*(\S+)")
+_SAFE_MOUNT_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
+
+
+def _validate_extra_mounts(mounts: Sequence[str]) -> tuple[str, ...]:
+    """Validate repeatable HOST:CONTAINER[:ro|rw] bind mount specs (fail-closed)."""
+    validated: list[str] = []
+    for raw in mounts:
+        item = raw.strip()
+        parts = item.split(":")
+        if len(parts) not in (2, 3):
+            raise ContainerProvisionError(
+                "invalid_mount_spec",
+                f"Invalid --mount specification {raw!r}: expected HOST:CONTAINER[:ro|rw].",
+                "Pass absolute paths such as `--mount /srv/work:/srv/work:rw`.",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        host_path, cont_path = parts[0], parts[1]
+        if not _SAFE_MOUNT_PATH_RE.match(host_path) or not _SAFE_MOUNT_PATH_RE.match(cont_path):
+            raise ContainerProvisionError(
+                "invalid_mount_spec",
+                f"Invalid --mount path in {raw!r}: host and container paths must be safe absolute paths.",
+                "Use absolute paths without whitespace or shell metacharacters.",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        if len(parts) == 3:
+            mode = parts[2].lower()
+            if mode not in ("ro", "rw"):
+                raise ContainerProvisionError(
+                    "invalid_mount_spec",
+                    f"Invalid --mount mode {parts[2]!r} in {raw!r}: expected 'ro' or 'rw'.",
+                    "Use `:ro`, `:rw`, or omit the mode suffix.",
+                    exit_code=ExitCode.USAGE_ERROR,
+                )
+            validated.append(f"{host_path}:{cont_path}:{mode}")
+        else:
+            validated.append(f"{host_path}:{cont_path}")
+    return tuple(validated)
+
+
+def _mounts_digest(mounts: Sequence[str]) -> str:
+    """Return deterministic 16-hex digest for requested extra_mounts, or empty string if none."""
+    if not mounts:
+        return ""
+    canonical = "\n".join(sorted(mounts))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 # Signature: (machine, script, timeout_s, cancel_token) -> (exit_code, stdout, stderr)
 CommandRunner = Callable[[MachineRecord, str, float, CancellationToken], tuple[int, str, str]]
@@ -275,6 +322,7 @@ def render_ascend_env_profile() -> str:
         '_mindie_prev_opts="$-"\n'
         "set +eu\n"
         "for _mindie_env in \\\n"
+        "  /usr/local/Ascend/cann/set_env.sh \\\n"
         "  /usr/local/Ascend/ascend-toolkit/set_env.sh \\\n"
         "  /usr/local/Ascend/nnal/atb/set_env.sh \\\n"
         "  /usr/local/Ascend/atb-models/set_env.sh \\\n"
@@ -313,7 +361,8 @@ def build_host_preflight_script() -> str:
         '[ -d /usr/local/Ascend/driver/lib64 ] && echo "DRIVER_LIB64=1" || echo "DRIVER_LIB64=0"\n'
         "ls /dev/davinci[0-9]* 2>/dev/null\n"
         'echo "===CANN_INFO==="\n'
-        "for f in /usr/local/Ascend/ascend-toolkit/latest/version.cfg "
+        "for f in /usr/local/Ascend/cann/version.cfg "
+        "/usr/local/Ascend/ascend-toolkit/latest/version.cfg "
         "/usr/local/Ascend/ascend-toolkit/latest/ascend_toolkit_install.info "
         "/etc/ascend_install.info; do\n"
         '  [ -r "$f" ] && head -n 5 "$f" && break\n'
@@ -417,7 +466,8 @@ def build_fast_reuse_probe_script(
         "'{{.Id}}|{{.State.Running}}|{{.Config.Image}}|{{.HostConfig.Privileged}}|"
         '{{index .Config.Labels "com.mindie.mode"}}|'
         '{{index .Config.Labels "com.mindie.machine_type"}}|'
-        '{{index .Config.Labels "com.mindie.owner"}}\' "$CNAME" 2>&1)\n'
+        '{{index .Config.Labels "com.mindie.owner"}}|'
+        '{{index .Config.Labels "com.mindie.mounts_sha"}}\' "$CNAME" 2>&1)\n'
         "RC=$?\n"
         'if [ "$RC" -ne 0 ]; then\n'
         '  case "$INSPECT_OUT" in\n'
@@ -509,6 +559,7 @@ def _parse_inspect_probe_output(
         return ("error", {"reason": f"malformed docker inspect output: {inspect_line!r}"})
 
     cid, running_s, image, priv_s, mode, mtype, owner = (p.strip() for p in parts[:7])
+    mounts_sha = parts[7].strip() if len(parts) >= 8 else ""
     return (
         "present",
         {
@@ -519,6 +570,7 @@ def _parse_inspect_probe_output(
             "mode": mode,
             "machine_type": mtype,
             "owner": owner,
+            "mounts_sha": mounts_sha,
             "exec_ok": exec_rc == 0,
             "python_ok": python_ok,
             "python_path": python_path_val,
@@ -536,6 +588,7 @@ def evaluate_fast_reuse(
     expected_mode: ContainerMode,
     expected_privileged: bool,
     expected_machine_type: ChipFamily,
+    expected_mounts_sha: str = "",
 ) -> FastReuseDecision:
     """Apply the fail-closed decision matrix to 1-RTT `docker inspect` fast reuse output."""
     kind, info = _parse_inspect_probe_output(probe_rc, stdout, stderr)
@@ -550,6 +603,7 @@ def evaluate_fast_reuse(
     mode = str(info["mode"])
     machine_type = str(info["machine_type"])
     owner = str(info["owner"])
+    mounts_sha = str(info.get("mounts_sha", ""))
     exec_ok = bool(info["exec_ok"])
     cid = str(info["container_id"])
 
@@ -571,6 +625,8 @@ def evaluate_fast_reuse(
         and machine_type != expected_machine_type
     ):
         mismatches.append(f"machine_type={machine_type!r} != expected={expected_machine_type!r}")
+    if expected_mounts_sha and mounts_sha != expected_mounts_sha:
+        mismatches.append(f"mounts_sha={mounts_sha!r} != expected={expected_mounts_sha!r}")
     if running and not exec_ok:
         mismatches.append("container provisioning readiness probe failed (EXEC_RC != 0)")
 
@@ -642,9 +698,11 @@ def build_provision_script(
             dev_flags.append("--device /dev/davinci0")
         priv_flags = " ".join(dev_flags)
 
+    validated_mounts = _validate_extra_mounts(spec.extra_mounts)
+    mounts_sha = _mounts_digest(validated_mounts)
     extra_mount_lines = ""
-    for mnt in spec.extra_mounts:
-        extra_mount_lines += f'MOUNT_ARGS="$MOUNT_ARGS -v "{shlex.quote(mnt)}\n'
+    for mnt in validated_mounts:
+        extra_mount_lines += f'MOUNT_ARGS="$MOUNT_ARGS -v {mnt}"\n'
 
     fresh_cache_line = (
         f'rm -rf {shlex.quote(host_compile_cache)}/* 2>/dev/null || true\n'
@@ -667,15 +725,19 @@ def build_provision_script(
         f"MODE={shlex.quote(spec.mode)}\n"
         f"CHIP={shlex.quote(machine_type)}\n"
         f"SHM={shlex.quote(spec.shm_size)}\n"
+        f"MOUNTS_SHA={shlex.quote(mounts_sha)}\n"
         f"HOST_CCACHE={shlex.quote(host_ccache)}\n"
         f"HOST_CCOMP={shlex.quote(host_compile_cache)}\n"
         'mkdir -p "$HOST_CCACHE" "$HOST_CCOMP"\n'
         'chmod 0755 "$HOST_CCACHE" "$HOST_CCOMP" 2>/dev/null || true\n'
         f"{fresh_cache_line}"
         'MOUNT_ARGS=""\n'
-        '[ -d /usr/local/Ascend/driver ] && MOUNT_ARGS="$MOUNT_ARGS -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro"\n'
-        '[ -e /usr/local/sbin/npu-smi ] && MOUNT_ARGS="$MOUNT_ARGS -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro"\n'
-        '[ -r /etc/ascend_install.info ] && MOUNT_ARGS="$MOUNT_ARGS -v /etc/ascend_install.info:/etc/ascend_install.info:ro"\n'
+        "for p in /usr/local/Ascend/driver /usr/local/Ascend/firmware /usr/local/dcmi"
+        " /usr/local/sbin/npu-smi /usr/local/bin/npu-smi /etc/ascend_install.info"
+        " /etc/ascend_driver.conf /etc/ascend_mode /etc/ascend_ub_mode /etc/hccn.conf"
+        " /etc/hccl_rootinfo.json /etc/hixlep;"
+        ' do [ -e "$p" ] && MOUNT_ARGS="$MOUNT_ARGS -v $p:$p:ro"; done\n'
+        '[ -d /opt/mindie-agent/mindie_agent ] && MOUNT_ARGS="$MOUNT_ARGS -v /opt/mindie-agent:/opt/mindie-agent:ro"\n'
         f"{extra_mount_lines}"
         # shellcheck: intentional word splitting on MOUNT_ARGS / priv_flags
         'CID=$(docker run --name "$CNAME" --detach --network host --shm-size "$SHM" '
@@ -687,6 +749,7 @@ def build_provision_script(
         '--label "com.mindie.owner=$OWNER" '
         '--label "com.mindie.machine_type=$CHIP" '
         '--label "com.mindie.image=$IMAGE" '
+        '--label "com.mindie.mounts_sha=$MOUNTS_SHA" '
         '"$IMAGE" tail -f /dev/null)\n'
         'trap \'docker rm -f "$CID" >/dev/null\' 0\n'
         "trap 'exit 1' HUP INT TERM\n"
@@ -700,13 +763,19 @@ def build_provision_script(
         "MINDIE_PYSEL_EOF\n"
         ")\n"
         # Generate /etc/mindie-pip-constraints.txt via importlib.metadata (zero import torch)
+        # and install /usr/local/bin/mindie-agent wrapper when host /opt/mindie-agent is mounted.
         'docker exec -i "$CNAME" "$PY_PATH" -I - <<\'MINDIE_PIP_EOF\'\n'
-        "import importlib.metadata as m\n"
+        "import importlib.metadata as m,os,shlex,sys\n"
         "lines=['# Auto-generated by mindie-agent container create to protect preinstalled Ascend stack']\n"
         "for p in ('torch','torch-npu','triton-ascend','triton'):\n"
         " try: lines.append(f'{p}=={m.version(p)}')\n"
         " except m.PackageNotFoundError: pass\n"
         f"open({PIP_CONSTRAINT_PATH!r},'w',encoding='utf-8').write('\\n'.join(lines)+'\\n')\n"
+        "if os.path.isdir('/opt/mindie-agent/mindie_agent') and not os.path.exists('/usr/local/bin/mindie-agent'):\n"
+        " os.makedirs('/usr/local/bin',exist_ok=True)\n"
+        " shim='#!/bin/sh\\nset -eu\\nexport PYTHONPATH=\"/opt/mindie-agent${PYTHONPATH:+:$PYTHONPATH}\"\\n'+f'exec {shlex.quote(sys.executable)} -B -P -m mindie_agent \"$@\"\\n'\n"
+        " open('/usr/local/bin/mindie-agent','w',encoding='utf-8').write(shim)\n"
+        " os.chmod('/usr/local/bin/mindie-agent',0o755)\n"
         "MINDIE_PIP_EOF\n"
         # Zero-NPU metadata smoke test (optional controlled device_test only when explicitly requested)
         f'SMOKE_OK=$(docker exec "$CNAME" "$PY_PATH" -I -c '
@@ -767,10 +836,17 @@ def _resolve_machine_for_container(
     )
     rec = reg.get(host_alias)
     if rec is None:
+        empty_reg = not reg.path.exists() or not reg.machines
+        remote_hint = (
+            " If you ran this inside `remote_Bash` on a target server, run `mindie-agent container create` "
+            "on the local coordinator workstation where `~/.mindie/machines.json` lives instead."
+            if empty_reg
+            else ""
+        )
         raise ContainerProvisionError(
             "MACHINE_NOT_FOUND",
             f"Host alias {host_alias!r} is not registered in {reg.path}.",
-            f"Register it first with `mindie-agent host add {host_alias} --host <ip>`.",
+            f"Register it first with `mindie-agent host add {host_alias} --host <ip>`.{remote_hint}",
             exit_code=ExitCode.USAGE_ERROR,
         )
     return (rec, reg)
@@ -842,6 +918,8 @@ def provision_container(
 ) -> ContainerProvisionReceipt:
     """[Cohesive-Pipeline] Provision or 1-RTT fast-reuse an Ascend container (default `docker_exec`, offline)."""
     _require_docker_provisioning(spec)
+    validated_mounts = _validate_extra_mounts(spec.extra_mounts)
+    mounts_sha = _mounts_digest(validated_mounts)
     rec, reg = _resolve_machine_for_container(
         spec.host_alias,
         registry=registry,
@@ -911,6 +989,7 @@ def provision_container(
         expected_mode=spec.mode,
         expected_privileged=spec.privileged,
         expected_machine_type=effective_chip,
+        expected_mounts_sha=mounts_sha,
     )
 
     if decision.action == "error":
@@ -947,18 +1026,21 @@ def provision_container(
             if (rec.container is not None and rec.container.name == container_name and rec.container.python)
             else "/usr/bin/python3"
         )
-        binding = ContainerBinding(
-            mode=spec.mode,
-            name=container_name,
-            image=resolved.image,
-            python=python_path,
-            privileged=spec.privileged,
-            ssh_port=None,
-            container_id=decision.container_id if _HEX64_RE.match(decision.container_id) else None,
-        )
-        unconfirmed, warning = _persist_binding_honestly(
-            rec.alias, binding, machines_path=effective_path, config_home=config_home
-        )
+        if spec.bind:
+            binding = ContainerBinding(
+                mode=spec.mode,
+                name=container_name,
+                image=resolved.image,
+                python=python_path,
+                privileged=spec.privileged,
+                ssh_port=None,
+                container_id=decision.container_id if _HEX64_RE.match(decision.container_id) else None,
+            )
+            unconfirmed, warning = _persist_binding_honestly(
+                rec.alias, binding, machines_path=effective_path, config_home=config_home
+            )
+        else:
+            unconfirmed, warning = (False, None)
         _persist_preflight_metadata_honestly(
             rec.alias, preflight, machines_path=effective_path, config_home=config_home
         )
@@ -981,6 +1063,7 @@ def provision_container(
             receipt_unconfirmed=unconfirmed,
             receipt_warning=warning,
             next=None,
+            bound=spec.bind,
         )
 
     if preflight is None and effective_chip == "unknown":
@@ -1053,18 +1136,21 @@ def provision_container(
     cid = str(payload.get("container_id", "")).strip()
     python_path = str(payload.get("python_path", "/usr/bin/python3")).strip() or "/usr/bin/python3"
     smoke_verified = bool(payload.get("smoke_verified", False))
-    binding = ContainerBinding(
-        mode=spec.mode,
-        name=container_name,
-        image=resolved.image,
-        python=python_path,
-        privileged=spec.privileged,
-        ssh_port=None,
-        container_id=cid if _HEX64_RE.match(cid) else None,
-    )
-    unconfirmed, warning = _persist_binding_honestly(
-        rec.alias, binding, machines_path=effective_path, config_home=config_home
-    )
+    if spec.bind:
+        binding = ContainerBinding(
+            mode=spec.mode,
+            name=container_name,
+            image=resolved.image,
+            python=python_path,
+            privileged=spec.privileged,
+            ssh_port=None,
+            container_id=cid if _HEX64_RE.match(cid) else None,
+        )
+        unconfirmed, warning = _persist_binding_honestly(
+            rec.alias, binding, machines_path=effective_path, config_home=config_home
+        )
+    else:
+        unconfirmed, warning = (False, None)
     _persist_preflight_metadata_honestly(
         rec.alias, preflight, machines_path=effective_path, config_home=config_home
     )
@@ -1087,6 +1173,7 @@ def provision_container(
         receipt_unconfirmed=unconfirmed,
         receipt_warning=warning,
         next=None,
+        bound=spec.bind,
     )
 
 
@@ -1349,6 +1436,41 @@ def remove_container(
         container_name=target_name,
         removed=True,
         binding_cleared=binding_cleared,
+        receipt_unconfirmed=unconfirmed,
+        receipt_warning=warning,
+    )
+
+
+def unbind_container(
+    host_alias: str,
+    *,
+    registry: MachinesRegistry | None = None,
+    machines_path: Path | None = None,
+    config_home: Path | None = None,
+) -> ContainerRemoveReceipt:
+    """Clear the default container binding in `machines.json` without touching any remote container."""
+    rec, reg = _resolve_machine_for_container(
+        host_alias, registry=registry, machines_path=machines_path, config_home=config_home
+    )
+    previous = rec.container.name if rec.container is not None else ""
+    if rec.container is None:
+        return ContainerRemoveReceipt(
+            host_alias=rec.alias,
+            container_name="",
+            removed=False,
+            binding_cleared=False,
+            receipt_unconfirmed=False,
+            receipt_warning=None,
+        )
+    effective_path = machines_path if machines_path is not None else reg.path
+    unconfirmed, warning = _persist_binding_honestly(
+        rec.alias, None, machines_path=effective_path, config_home=config_home
+    )
+    return ContainerRemoveReceipt(
+        host_alias=rec.alias,
+        container_name=previous,
+        removed=False,
+        binding_cleared=not unconfirmed,
         receipt_unconfirmed=unconfirmed,
         receipt_warning=warning,
     )

@@ -216,6 +216,7 @@ from mindie_agent.sim.reconciliation.contracts import ProfilerCapture
 from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
 from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.json_wire import encode_json
 from mindie_agent.sim.schema.model import ModelSpec, RequestSpec, WorkloadSpec
@@ -546,15 +547,15 @@ def _qwen_spine_and_plan(*, layers: int = 1, tp: int = 2, pp: int = 1):
         DecodeRequest(bs=1, ctx=_MODEL_STEP.context),
     )
     build_res = build_logical_graph(step)
-    bridge = build_res.bridge
+    built_graph = build_res
     # Bind explicit 2-plane KV ports if the GQA builder has not yet attached them.
     nodes_by_rank = []
     for rank, nodes in build_res.nodes_by_rank:
         patched = []
         for node in nodes:
             if node.semantic_kind == "cache_store" and not node.ports.kv_ports:
-                kv_heads = max(1, bridge.case.model.num_kv_heads // bridge.case.runtime.parallel.tp)
-                hdim = bridge.case.model.head_dim
+                kv_heads = max(1, built_graph.deployment.contract.model.num_kv_heads // built_graph.deployment.runtime.parallel.tp)
+                hdim = built_graph.deployment.contract.model.head_dim
                 dt = node.logical_inputs[0].dtype
                 kv_ports = (
                     KvPortGeometry(PortName("key"), kv_heads, hdim, dt),
@@ -571,16 +572,14 @@ def _qwen_spine_and_plan(*, layers: int = 1, tp: int = 2, pp: int = 1):
             patched.append(node)
         nodes_by_rank.append((rank, tuple(patched)))
     spine = spine_mod.CanonicalOriginSpine(
-        bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False,
+        built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False,
     )
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
-    req = bridge.request
+    env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
+    req = built_graph.request
     raw_graph = LogicalModelGraph(
-        model_id=bridge.case.model.name,
+        model_id=built_graph.deployment.contract.model.name,
         checkpoint_quant=env.checkpoint_quant,
-        parallel=_build_parallel_topology(bridge, env),
+        parallel=_build_parallel_topology(built_graph.deployment, env),
         phase="decode",
         role="colocated",
         batch_size=1,
@@ -593,15 +592,15 @@ def _qwen_spine_and_plan(*, layers: int = 1, tp: int = 2, pp: int = 1):
         )),
     )
     src_boundary = StepBoundary(req.phase, req.tokens, req.context, 1, req.scope)
-    src_ctx = ObligationDerivationContext.from_runtime(bridge.case.runtime)
-    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(bridge.request_views.items())))
+    src_ctx = ObligationDerivationContext.from_runtime(built_graph.deployment.runtime)
+    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(dict(built_graph.request.requests_by_replica).items())))
     source_ledger = derive_source_ledger(
-        bridge.case.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary,
+        built_graph.deployment.contract.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary,
     )
-    bound_graph = bind_logical_boundary(raw_graph, bridge.case.model, src_ctx, ledger_req, src_boundary)
+    bound_graph = bind_logical_boundary(raw_graph, built_graph.deployment.contract.model, src_ctx, ledger_req, src_boundary)
     verified = admit_logical_graph(bound_graph, source_ledger, materialized_boundary=True)
     plan = spine.compile_logical_program(
-        verified, environment=env, request=req, request_views=bridge.request_views, resource_fusion=False,
+        verified, environment=env, request=req, request_views=dict(built_graph.request.requests_by_replica), resource_fusion=False,
     )
     return spine, plan
 
@@ -902,8 +901,8 @@ def _full_decode_origin(case, view):
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     resolved = resolve_step(scenario, DecodeRequest(bs=1, ctx=max(1, view.context), request_views=(view,)))
     compiled = compile_logical_step(resolved, iteration_plans={0: IterationPlan((view,))})
-    bridge = compiled.build_result.bridge
-    spine = spine_mod.CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table))
+    built_graph = compiled.build_result
+    spine = spine_mod.CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)))
     return spine.evaluate(compiled.physical_plan, "model")
 
 
@@ -1400,7 +1399,7 @@ def test_inv_struct_feature_comp() -> None:
     ))
 
 
-def test_inv_reduced_homomorphism(routing_receipts) -> None:  # noqa: F811
+def test_inv_reduced_homomorphism(routing_receipts) -> None:
     observed, expected = {}, {}
     for name, stages, retained_stages, indices in _CERTIFIED_WORDS:
         model = load_model(name)
@@ -1521,7 +1520,7 @@ def test_inv_khop_offload_conservation() -> None:
     _assert_ratchet("INV-KHOP-OFFLOAD-CONSERVATION", observed, expected)
 
 
-def test_inv_disagg_resource_conservation(two_die_handoff) -> None:  # noqa: F811
+def test_inv_disagg_resource_conservation(two_die_handoff) -> None:
     engine, execution, ranks = two_die_handoff
     handoff = _handoff("request", 0, 1)
     flow, totals, _ = pd_serving._handoff_memory_work(handoff, "request", execution, ranks)

@@ -32,10 +32,13 @@ from mindie_agent.contracts.sim_screen import SimScreenResult as ScreenResultRec
 from mindie_agent.contracts.trace_structure import ProfileWindow
 
 __all__ = (
-    "AbGateVerdict", "AblationReceipt", "DISTILL_CANDIDATE_SCHEMA", "DistillCandidate",
+    "AbGateVerdict", "AblationReceipt", "CriticReview", "CriticVerdict",
+    "DISTILL_CANDIDATE_SCHEMA", "DistillCandidate",
     "ExperimentBudget", "ExperimentFingerprint", "ExperimentRecord", "ExperimentVerdict",
+    "IslandSummary", "JournalLayer", "JournalNodeStatus",
     "LoadedNativeLib", "MetricDirection", "OptimizationPlan", "OptimizationPoint", "OptimizationQueue",
-    "OptimizationTask", "PreSubmitGateDecision", "RunStatus", "TaskDispatch",
+    "OptimizationTask", "PreSubmitGateDecision", "PremiseInvalidationReceipt",
+    "RunStatus", "SearchFrontier", "SearchJournalNode", "TaskDispatch",
     "ScreenCandidateLike", "ScreenCandidateRecord", "ScreenCandidateStatus", "ScreenImportSummary",
     "ScreenLifecycleState", "ScreenResultLike", "ScreenResultRecord", "SimGateCalibration",
     "StagnationStatus", "StagnationVerdict", "TrialMeasurement",
@@ -48,6 +51,10 @@ DISTILL_CANDIDATE_SCHEMA: Literal["mindie-distill-candidate/1"] = "mindie-distil
 EXP_RECORD_SCHEMA: Literal["mindie-exp-record/1"] = "mindie-exp-record/1"
 
 ExperimentVerdict = Literal["supported", "subtarget_valid", "refuted", "inconclusive"]
+JournalLayer = Literal["framework", "kernel", "lower_layer"]
+JournalNodeStatus = Literal["open", "active", "supported", "pruned", "blocked", "reopened"]
+CriticVerdict = Literal["continue", "stop_converged", "stop_budget"]
+JOURNAL_LAYERS: tuple[JournalLayer, ...] = ("framework", "kernel", "lower_layer")
 ScreenLifecycleState = Literal["queued", "screened_out", "pending", "measured"]
 RunStatus = Literal[
     "completed",
@@ -429,3 +436,115 @@ class DistillCandidate:
     fix: str
     evidence_refs: tuple[str, ...] = field(default_factory=tuple)
     schema: Literal["mindie-distill-candidate/1"] = DISTILL_CANDIDATE_SCHEMA
+
+
+@dataclass(frozen=True, slots=True)
+class SearchJournalNode:
+    """One hypothesis node in a multi-island optimization search journal."""
+
+    campaign_id: str
+    node_id: str
+    island: str
+    layer: JournalLayer
+    hypothesis: str
+    status: JournalNodeStatus
+    parent_node_id: str | None = None
+    premises: tuple[str, ...] = field(default_factory=tuple)
+    invalidated_premises: tuple[str, ...] = field(default_factory=tuple)
+    metric_value: float | None = None
+    prune_reason: str | None = None
+    note: str = ""
+    created_at_utc: str = ""
+    updated_at_utc: str = ""
+
+    def __post_init__(self) -> None:
+        if self.layer not in JOURNAL_LAYERS:
+            raise ValueError(f"Unknown journal layer: {self.layer!r}")
+        if self.status not in ("open", "active", "supported", "pruned", "blocked", "reopened"):
+            raise ValueError(f"Unknown journal node status: {self.status!r}")
+        if not self.island.strip() or not self.hypothesis.strip():
+            raise ValueError("Journal node requires nonempty island and hypothesis")
+        if self.metric_value is not None and not math.isfinite(self.metric_value):
+            raise ValueError("Journal node metric_value must be finite")
+
+
+DEFAULT_CEILING_CONVERGENCE_RATIO: float = 0.65
+
+
+@dataclass(frozen=True, slots=True)
+class CriticReview:
+    """Recorded Red-Team Critic checkpoint evaluating search coverage and stopping readiness."""
+
+    campaign_id: str
+    review_id: str
+    verdict: CriticVerdict
+    summary: str
+    gaps: tuple[str, ...] = field(default_factory=tuple)
+    created_at_utc: str = ""
+    achieved_ceiling_ratio: float | None = None
+    profile_wave: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.verdict not in ("continue", "stop_converged", "stop_budget"):
+            raise ValueError(f"Unknown critic verdict: {self.verdict!r}")
+        if not self.summary.strip():
+            raise ValueError("Critic review requires a nonempty summary")
+        if self.achieved_ceiling_ratio is not None and (
+            not math.isfinite(self.achieved_ceiling_ratio)
+            or self.achieved_ceiling_ratio <= 0.0
+            or self.achieved_ceiling_ratio > 2.0
+        ):
+            raise ValueError("achieved_ceiling_ratio must be finite in (0, 2]")
+        if self.profile_wave is not None and (
+            type(self.profile_wave) is not int or self.profile_wave < 1
+        ):
+            raise ValueError("profile_wave must be an integer >= 1")
+
+
+@dataclass(frozen=True, slots=True)
+class IslandSummary:
+    """Per-island exploration summary for MAP-Elites / portfolio balance."""
+
+    island: str
+    total: int
+    open_count: int
+    active_count: int
+    supported_count: int
+    pruned_count: int
+    blocked_count: int
+    reopened_count: int
+    best_metric: float | None
+    best_node_id: str | None
+    layers: tuple[JournalLayer, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class PremiseInvalidationReceipt:
+    """Receipt returned when an empirical finding invalidates a prior pruning premise."""
+
+    campaign_id: str
+    premise_query: str
+    reason: str
+    reopened_nodes: tuple[SearchJournalNode, ...] = field(default_factory=tuple)
+    reopened_islands: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class SearchFrontier:
+    """Portfolio coverage, tunnel-vision, premise-invalidation, and stopping-readiness summary."""
+
+    campaign_id: str
+    direction: MetricDirection
+    total_nodes: int
+    islands: tuple[IslandSummary, ...]
+    layer_explored_counts: tuple[tuple[JournalLayer, int], ...]
+    untouched_layers: tuple[JournalLayer, ...]
+    reopened_node_ids: tuple[str, ...]
+    single_island_tunnel_vision: bool
+    tunnel_vision_island: str | None
+    latest_critic: CriticReview | None
+    ready_to_stop: bool
+    stop_blockers: tuple[str, ...]
+    ceiling_target_ratio: float = DEFAULT_CEILING_CONVERGENCE_RATIO
+    latest_ceiling_ratio: float | None = None
+    latest_profile_wave: int | None = None

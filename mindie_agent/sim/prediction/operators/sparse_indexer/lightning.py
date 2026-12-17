@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
-from math import log2
+from math import log2, prod
 
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.leaf_linkage import (
     StreamOverlapContract,
 )
@@ -30,6 +32,7 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafStageSpec,
     MemoryFootprintDelta,
     PipeCapTerm,
+    PipeName,
     PipePlacement,
     ResourceWorkTerms,
     StageRole,
@@ -38,8 +41,10 @@ from mindie_agent.sim.ir.leaf_specs import (
     QuantIndexerV2Reduction,
     SparseIndexerKernelSpec,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.op_enums import OperandName, TransferPipe
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalPort
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.operators.matrix.dense_leaf import matrix_load_cap
 from mindie_agent.sim.schema.common import align_up
 from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
 
@@ -278,18 +283,23 @@ def _a5_scale_rows(spec: SparseIndexerKernelSpec) -> tuple[int, int]:
 @dataclass(frozen=True, slots=True)
 class _Arch35Traffic:
     query_rows: int
-    query_uses: int
+    query_l0_rows: int
     key_rows: int
     key_scale_rows: int
-    key_uses: int
+    key_l0_rows: int
     weight_rows: int
+    page_entries: int
     issued_cells: int
     fixpipe_cells: int
+    cube_lanes: float
+    fixpipe_lanes: float
+    vector_lanes: float
+    vector_cells: int
     score_store: int
     score_load: int
     score_peak: int
     topk_ops: int
-    max_core_pairs: int
+    max_sorted_keys: int
     max_owner_tiles: int
 
 
@@ -297,7 +307,7 @@ def _arch35_traffic(
     spec: SparseIndexerKernelSpec, scan: _Scan, schedule: IndexSchedule, *, v2: bool, quantized: bool,
 ) -> _Arch35Traffic:
     """Separate GM loads from L0 refills and issued scores from their useful subset."""
-    query_rows = query_uses = key_rows = key_scale_rows = key_uses = weight_rows = 0
+    query_rows = query_l0 = key_rows = key_scale_rows = key_l0 = weight_rows = page_entries = 0
     cells = fix_cells = stores = loads = topk_ops = 0
     heads, panel = spec.index_heads, schedule.panel_rows
     slot = _QLI_SCORE_BYTES if quantized else _ACC_BYTES
@@ -306,9 +316,14 @@ def _arch35_traffic(
         # An owner caches two adjacent L0 panels in L1. A panel prefetched
         # beyond that owner's assigned interval is clipped at the KV tail.
         l1 *= _A5_QLI_K_REUSE
-    peak_per_owner: dict[int, int] = {}
-    owner_tiles: dict[int, int] = {}
-    lane_pairs: dict[int, int] = {}
+    # Segments use dense schedule ordinals, even on a noncontiguous core partition.
+    owners = len(schedule.aic)
+    peak_per_owner = [0] * owners
+    owner_tiles = [0] * owners
+    owner_cells = [0] * owners
+    owner_fix = [0] * owners
+    lane_cells = [0] * (owners * _PAIRED_AIV_PER_AIC)
+    lane_sorted = [0] * len(lane_cells)
     trunk = (_arch35_trunk_len(spec.topk_items) if not quantized else
              next((length for topk, length in QLI_TRUNKS_BY_TOPK if spec.topk_items <= topk),
                   QLI_TRUNKS_BY_TOPK[-1][1]))
@@ -318,14 +333,23 @@ def _arch35_traffic(
         split = len(group.segments) > 1
         subcores = min(rows, _PAIRED_AIV_PER_AIC)
         split_row = _ceil_div(rows, subcores)
+        # QLIV2Matmul aligns S1*G to 2*G for dual-destination Fixpipe
+        # before loading the query and issuing MMAD. Only the real rows
+        # pass through QueryNd2Nz and ProcessVec1.
+        fix_m = align_up(rows, _PAIRED_AIV_PER_AIC) * heads if quantized else rows * heads
+        cube_m = align_up(fix_m, _CUBE_ROW_ALIGNMENT)
         for owner, section in group.segments:
             full, tail = divmod(len(section), panel)
             tiles = full + bool(tail)
-            owner_tiles[owner] = owner_tiles.get(owner, 0) + tiles
+            owner_tiles[owner] += tiles
             query_rows += rows
-            query_uses += rows * tiles
-            key_rows += min(align_up(len(section), l1), group.widths[-1] - section.start)
-            key_uses += len(section)
+            query_l0 += cube_m * tiles
+            extent = min(align_up(len(section), l1), group.widths[-1] - section.start)
+            key_rows += extent
+            if spec.layout_key.startswith("PA_"):
+                page_entries += _ceil_div(section.start + extent, spec.page_size) - section.start // spec.page_size
+            key_n = full * panel + align_up(tail, _CUBE_ROW_ALIGNMENT)
+            key_l0 += key_n
             # Quantized Vec1 retains S1 weights through all S2 panels.
             # The vector K-scale cache prefetches 16 panels on each
             # participating subcore. MX scales instead follow K into L1.
@@ -333,26 +357,99 @@ def _arch35_traffic(
             if quantized and spec.query_dtype not in _A5_MX_TYPES:
                 scale_load = align_up(len(section), _A5_QLI_K_SCALE_PANELS * panel)
                 key_scale_rows += min(2, rows) * min(scale_load, group.widths[-1] - section.start)
-            cells += align_up(rows * heads, _CUBE_ROW_ALIGNMENT) * (full * panel + align_up(tail, _CUBE_ROW_ALIGNMENT))
-            fix_n = _qli_fixpipe_columns(tail) if quantized else align_up(tail, _FIXPIPE_N_ALIGNMENT)
-            fix_cells += rows * heads * (full * panel + fix_n)
+            cells += cube_m * key_n
+            owner_cells[owner] += cube_m * key_n
+            if spec.query_dtype in _A5_MX_PACKED and quantized:
+                # F322BF16 + ReLU writes the two halves separately, with
+                # a 32-byte N alignment, not the FP32 dual-destination bank.
+                fix_n = align_up(tail, _CUBE_ROW_ALIGNMENT)
+            else:
+                fix_n = _qli_fixpipe_columns(tail) if quantized else align_up(tail, _FIXPIPE_N_ALIGNMENT)
+            fixed = fix_m * (full * panel + fix_n)
+            fix_cells += fixed
+            owner_fix[owner] += fixed
             store = rows * tiles * panel * slot
             stores += store
-            peak_per_owner[owner] = max(peak_per_owner.get(owner, 0), store)
+            peak_per_owner[owner] = max(peak_per_owner[owner], store)
             for idx, width in enumerate(group.widths):
                 valid = max(0, min(width, section.stop) - section.start)
                 lane = _PAIRED_AIV_PER_AIC * owner + (idx >= split_row)
-                lane_pairs[lane] = lane_pairs.get(lane, 0) + valid
+                # Quantized ProcessVec1 consumes a full panel. Only the
+                # selector clips it to the causal length of this query.
+                lane_cells[lane] += (tiles * panel if quantized else valid)
+                sorted_keys = valid if valid >= spec.topk_items else 0
+                lane_sorted[lane] += sorted_keys
                 # Short rows return identity indices and fill missing slots.
                 # A split still has to export its partial values for merging.
                 if valid and (split or spec.return_values or valid >= spec.topk_items):
                     loads += valid * slot
                 if v2:
                     topk_ops += _radix_topk_ops(valid, spec.topk_items, trunk, radix_passes=passes)
+    vector_cells = sum(lane_cells)
     return _Arch35Traffic(
-        query_rows, query_uses, key_rows, key_scale_rows, key_uses, weight_rows, cells, fix_cells,
-        stores, loads, sum(peak_per_owner.values()), topk_ops,
-        max(lane_pairs.values(), default=0), max(owner_tiles.values(), default=0),
+        query_rows, query_l0, key_rows, key_scale_rows, key_l0, weight_rows, page_entries, cells, fix_cells,
+        cells / max(owner_cells), fix_cells / max(owner_fix),
+        vector_cells / max(lane_cells), vector_cells,
+        stores, loads, sum(peak_per_owner), topk_ops,
+        max(lane_sorted), max(owner_tiles),
+    )
+
+
+def _arch35_panel_ms(
+    hw: ResolvedHardwareEnv, arch: DieMicroarchSpec, traffic: _Arch35Traffic,
+    inputs: tuple[DirectionalHbmAccess, ...], caps: tuple[PipeCapTerm, ...],
+    *, precision: ComputePrecision, cube_ops: int, mte1: int, fixpipe: int, vector_ops: int,
+) -> float:
+    """Dependency bound for the pipelined score stage, excluding the final selection.
+
+    A single panel needs all five services in order. Subsequent panels
+    can overlap their distinct resources. Use the busiest owner depths
+    for the average panel, preserving total demand on every shared pipe.
+    The lowerer takes max(service, latency) on this same stage.
+    """
+    def rate(pipe: PipeName, nominal: float) -> float:
+        return min((nominal / MS_PER_SECOND, *(c.max_rate for c in caps if c.pipe == pipe)))
+
+    read = sum(a.dram_service_bytes for a in inputs)
+    copy = sum(a.aligned_bytes for a in inputs if a.copy_pipe == TransferPipe.MTE2_AIC.value)
+    hbm = rate("hbm_r", arch.hbm_read_gbps * 1e9)
+    mte2 = rate("mte2_aic", hw.pipe_rate_contract("mte2_aic").value.replay_rate)
+    fix_rate = rate("fixpipe", hw.pipe_rate_contract("fixpipe").value.replay_rate
+                    * traffic.fixpipe_lanes / arch.aic_count)
+    alu_rate = rate("aiv", hw.pipe_rate_contract("vector").value.replay_rate
+                    * traffic.vector_lanes / arch.aiv_count)
+    mte1_rate = hw.pipe_rate_contract("mte1").value.replay_rate * traffic.cube_lanes / arch.aic_count
+    cube_rate = hw.native_cube_peak_tflops(precision) * _FLOPS_PER_TERAFLOP * traffic.cube_lanes / arch.aic_count
+    services = (
+        max(read / hbm, copy / mte2),
+        mte1 / rate("mte1", mte1_rate),
+        cube_ops * MS_PER_SECOND / cube_rate, fixpipe / fix_rate, vector_ops / alu_rate,
+    )
+    steady = max(services)
+    return steady + (sum(services) - steady) / traffic.max_owner_tiles
+
+
+def _arch35_index_store(
+    op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec,
+    schedule: IndexSchedule, aiv: tuple[int, ...],
+) -> LeafStageSpec:
+    """Publish the selected indices, filling sentinel rows even for empty S1 groups."""
+    die, sector, rows = op.occurrence_key[2], arch.l2_sector_bytes, spec.query_tokens
+    score_port = next((p for p in op.output_ports if p.port_name in _SCORE_PORT_NAMES), None)
+    values = (_bytes(rows, spec.topk_items, score_port.dtype if score_port is not None else "fp32")
+              if spec.return_values or score_port is not None else 0)
+    output = _bytes(rows, spec.topk_items, spec.output_dtype) + values
+    # Entirely empty S1 groups do not issue a matrix tile. The selector
+    # still writes a complete sentinel row for each of their queries.
+    empty = rows - sum(len(group.widths) for group in schedule.groups)
+    fills = empty * spec.topk_items
+    return LeafStageSpec(
+        "store_index_output", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", fills),) if fills else ()),
+        hbm_accesses=_index_output(op, die, sector, output, fused=True, value_bytes=values),
+        placement=(PipePlacement("mte3", aiv[:rows]), *(
+            (PipePlacement("aiv", aiv[:empty]),) if fills else ()
+        )),
+        caps=_aiv_copy_caps(hw, arch, "write", min(rows, len(aiv))),
     )
 
 
@@ -370,24 +467,9 @@ def _arch35_lightning(
     aic, aiv = _index_cores(op, arch)
     schedule = index_schedule(spec, scan.spans, aic, aiv, arch35=True, v2=v2)
     precision = _precision(spec.query_dtype)
-    quantized = v2 and precision not in {"bf16", "fp16"}
+    quantized = v2 and precision not in {DTypeCode.BF16, DTypeCode.FP16}
     width, heads, rows = spec.index_dim, spec.index_heads, spec.query_tokens
-    score_port = next((p for p in op.output_ports if p.port_name in _SCORE_PORT_NAMES), None)
-    values = (_bytes(rows, spec.topk_items, score_port.dtype if score_port is not None else "fp32")
-              if spec.return_values or score_port is not None else 0)
-    output = _bytes(rows, spec.topk_items, spec.output_dtype) + values
-    # Entirely empty S1 groups do not issue a matrix tile. The selector
-    # still writes a complete sentinel row for each of their queries.
-    empty = rows - sum(len(group.widths) for group in schedule.groups)
-    fills = empty * spec.topk_items
-    store = LeafStageSpec(
-        "store_index_output", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", fills),) if fills else ()),
-        hbm_accesses=_index_output(op, die, sector, output, fused=True, value_bytes=values),
-        placement=(PipePlacement("mte3", aiv[:rows]), *(
-            (PipePlacement("aiv", aiv[:empty]),) if fills else ()
-        )),
-        caps=_aiv_copy_caps(hw, arch, "write", min(rows, len(aiv))),
-    )
+    store = _arch35_index_store(op, spec, hw, arch, schedule, aiv)
     if not schedule.groups:
         return (store,), MemoryFootprintDelta(), ()
     traffic = _arch35_traffic(spec, scan, schedule, v2=v2, quantized=quantized)
@@ -415,7 +497,8 @@ def _arch35_lightning(
     weight_hit = max(0, weights - rows * w_row) if hot else 0
     q_scale_hit = max(0, q_scales - rows * q_scale) if hot else 0
     k_scale_hit = max(0, k_scales - scan.key_bytes // key_row * k_scale) if hot else 0
-    page_bytes = scan.page_entries * _INDEX_BYTES if spec.layout_key.startswith("PA_") else 0
+    page_bytes = traffic.page_entries * _INDEX_BYTES if spec.layout_key.startswith("PA_") else 0
+    table_hit = max(0, page_bytes - scan.page_entries * _INDEX_BYTES) if hot else 0
     inputs = (
         *_access(die, "read", query_bytes, sector, cube=True, hit=query_hit,
                  operand_port=_operand_port(op.input_ports, "query", "q", "index_q")),
@@ -423,35 +506,53 @@ def _arch35_lightning(
                  operand_port=_operand_port(op.input_ports, "key", "k", "cache", "index_k")),
         *_access(die, "read", weights, sector, hit=weight_hit,
                  operand_port=_operand_port(op.input_ports, "weights", "w", "head_weights", "index_weights")),
-        *_access(die, "read", page_bytes, sector, operand_port=_operand_port(op.input_ports, "block_table", "page_table")),
+        *_access(die, "read", page_bytes, sector, hit=table_hit,
+                 operand_port=_operand_port(op.input_ports, "block_table", "page_table")),
         *_access(die, "read", q_scales, sector, cube=mx, hit=q_scale_hit,
                  operand_port=_operand_port(op.input_ports, "q_descale", "query_scale", "q_scale")),
         *_access(die, "read", k_scales, sector, cube=mx, hit=k_scale_hit,
                  operand_port=_operand_port(op.input_ports, "k_descale", "key_scale", "k_scale")),
     )
+    resident = {p.port_name for p in op.input_ports if p.onchip_ub_resident}
+    inputs = tuple(_index_bursts(a, arch) for a in inputs
+                   if not a.operand_port.present or a.operand_port.value.value not in resident)
     score_store = _access(die, "write", traffic.score_store, sector, hit=traffic.score_store if score_hot else 0)
     score_load = _access(die, "read", traffic.score_load, sector, hit=traffic.score_load if score_hot else 0)
     merge = _ld_work(op, spec, hw, arch, schedule, v2=v2, available=capacity - live)
     # MX scales are loaded by Load2DMX with the corresponding L1 operand.
-    mte1 = traffic.query_uses * (query_row + (q_scale if mx else 0)) + traffic.key_uses * (key_row + (k_scale if mx else 0))
     bytes_per_qk = _QLI_SCORE_BYTES if precision in _A5_MX_PACKED else _ACC_BYTES
-    k_tile = _INT8_CUBE_K_ALIGNMENT * (2 if precision in _A5_MX_PACKED else 1) if quantized else _CUBE_ROW_ALIGNMENT
-    cube = ((precision, 2 * traffic.issued_cells * align_up(width, k_tile)),)
-    vector_ops = scan.pairs * (heads * (2 + spec.has_head_weights) - 1)
+    k_tile = _INT8_CUBE_K_ALIGNMENT * (2 if mx else 1) if quantized else _CUBE_ROW_ALIGNMENT
+    issued_k = align_up(width, k_tile)
+    l0a = traffic.query_l0_rows * _payload_bytes(issued_k, spec.query_dtype)
+    l0b = traffic.key_l0_rows * _payload_bytes(issued_k, spec.cache_dtype)
+    l0scale = (traffic.query_l0_rows + traffic.key_l0_rows) * (issued_k // _A5_MX_GROUP) if mx else 0
+    mte1 = l0a + l0b + l0scale
+    cube = ((precision, 2 * traffic.issued_cells * issued_k),)
+    # ReLU is folded into F322BF16 Fixpipe for the MXFP4 template.
+    relu = precision not in _A5_MX_PACKED
+    vector_ops = traffic.vector_cells * (heads * (1 + relu + spec.has_head_weights) - 1)
     if quantized and not mx and k_scale:
-        vector_ops += scan.pairs * (heads + 1)
+        vector_ops += traffic.vector_cells * (heads + 1)
     placement = _score_placement(schedule)
     caps = _cube_read_caps(hw, len(schedule.aic))
+    mte = matrix_load_cap(hw, arch, len(schedule.aic), a_bytes=l0a, b_bytes=l0b, transpose_b=False,
+                          fp4=precision in _A5_MX_PACKED, native_mx=mx, scale_bytes=l0scale)
+    caps += (PipeCapTerm("aic", traffic.cube_lanes / arch.aic_count),
+             replace(mte, max_rate=mte.max_rate * traffic.cube_lanes / len(schedule.aic)))
     if spec.layout_key.startswith("PA_"):
         caps += _paged_gather_caps(hw, arch, key_row, len(schedule.aic))
-    fix_rate = _primitive_rate(hw, "P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
+    # P03's output bandwidth is for the narrowed result. FP32/i32 QK
+    # remains on the accumulator side all the way into the two UBs.
+    fix_rate = _primitive_rate(hw, "P03_fixpipe", "fixpipe_in_bytes_per_s_per_aic"
+                               if bytes_per_qk == _ACC_BYTES else "fixpipe_out_bytes_per_s_per_aic")
     if fix_rate > 0:
-        caps += (PipeCapTerm("fixpipe", fix_rate * len(schedule.aic) / MS_PER_SECOND),)
-    caps += _aiv_alu_caps(hw, arch, len(schedule.aiv))
+        caps += (PipeCapTerm("fixpipe", fix_rate * traffic.fixpipe_lanes / MS_PER_SECOND),)
+    caps += tuple(replace(c, max_rate=c.max_rate * traffic.vector_lanes / len(schedule.aiv))
+                  for c in _aiv_alu_caps(hw, arch, len(schedule.aiv)))
     stages: tuple[LeafStageSpec, ...]
     if v2:
         radix_passes = DSL_RADIX_PASSES if quantized else ARCH35_V1_RADIX_PASSES
-        sort_ms = _sort_latency_ms(traffic.max_core_pairs * radix_passes, hw, arch, 1)
+        sort_ms = _sort_latency_ms(traffic.max_sorted_keys * radix_passes, hw, arch, 1)
         fix_setup_ms = _primitive_rate(hw, "P03_fixpipe", "setup_ns") / NS_PER_MS
         mode4 = hw.primitive_band("P13_crosscore_sync", "mode4_intra_block_ns")
         paired = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns")
@@ -461,7 +562,11 @@ def _arch35_lightning(
             + hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0)
         )
         panel_overhead_ms = traffic.max_owner_tiles * (fix_setup_ms + (cv_sync_ns + flag_sync_ns) / NS_PER_MS)
-        score_select_ms = sort_ms + panel_overhead_ms + paired.value_or(0.0) / NS_PER_MS
+        panels = _arch35_panel_ms(
+            hw, arch, traffic, inputs, caps, precision=precision, cube_ops=cube[0][1],
+            mte1=mte1, fixpipe=traffic.fixpipe_cells * bytes_per_qk, vector_ops=vector_ops,
+        )
+        score_select_ms = panels + sort_ms + panel_overhead_ms + paired.value_or(0.0) / NS_PER_MS
         stages = (
             LeafStageSpec(
                 "quant_score_select" if quantized else "score_select",
@@ -492,7 +597,138 @@ def _arch35_lightning(
     return (*stages, store), MemoryFootprintDelta(
         workspace_peak_bytes=traffic.score_peak + merge.workspace,
         l2_working_set_bytes=(live if hot else 0) + merge.resident,
+        ub_peak_bytes=merge.ub,
     ), useful
+
+
+def _index_bursts(access: DirectionalHbmAccess, arch: DieMicroarchSpec) -> DirectionalHbmAccess:
+    """Round the data, table, head weights and descales independently.
+
+    An L2 replay can use the cold copy's final sector. Each copy still
+    occupies MTE2, while only the cold extent is charged to HBM.
+    """
+    cold = align_up(access.miss_bytes, access.sector_bytes)
+    replay = align_up(access.hit_bytes, access.sector_bytes)
+    return replace(access, aligned_bytes=cold + replay, hit_bytes=replay, miss_bytes=cold,
+                   dram_service_bytes=align_up(cold, arch.hbm_burst_granule_bytes))
+
+
+# ops/triton/glm5_next_lightning_indexer.py:11-19,61-142,282-327
+TRITON_POOL_SCORE = "_glm5_next_lightning_indexer_score_kernel"
+_TRITON_POOL_CHUNK = 128
+_TRITON_MAX_PROGRAMS = 256
+_TRITON_PREFILL_ROWS = 32
+_TRITON_PREFILL_TILE = 2048
+_INT32_ADDRESS_BITS = 31
+_POOL_SCORE_GUARD_OPS = 4  # NaN test, clamp low, clamp high, select
+
+
+def triton_pool_score(
+    op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec,
+) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta]:
+    """qbar is already reduced across heads. This kernel writes scores, before torch.topk."""
+    rows, cols, dim = spec.query_tokens, spec.scanned_rows, spec.index_dim
+    if min(rows, cols, dim, spec.batch_size, spec.compress_ratio) <= 0:
+        raise ValueError("triton_pool_score_invalid_extent")
+    ports = {p.port_name: p for p in op.input_ports}
+    required = {"qbar", "cache", "query_ends", "pool_lens", "positions"}
+    if len(ports) != len(op.input_ports) or not required.issubset(ports):
+        raise ValueError("triton_pool_score_input_contract")
+    requests = len(spec.request_spans) or spec.batch_size
+    cache, qbar = ports["cache"], ports["qbar"]
+    if qbar.dtype != DTypeCode.FP32 or qbar.logical_shape != (rows, dim):
+        raise ValueError("triton_pool_score_requires_fp32_qbar")
+    if (prod(ports["query_ends"].logical_shape) != requests or prod(ports["pool_lens"].logical_shape) < requests
+            or prod(ports["positions"].logical_shape) < rows):
+        raise ValueError("triton_pool_score_metadata_extent")
+    # The host still passes the original block table to PACKED_CACHE.
+    # That branch indexes [request, pool, 1, D] directly. In the ambiguous
+    # one-page case a PA layout plus a bound table declares paged addressing.
+    page_shape = cache.logical_shape[1:] == (spec.page_size, 1, dim)
+    paged = spec.layout_key.startswith("PA_") and OperandName.BLOCK_TABLE.value in ports and page_shape
+    if not paged and cache.logical_shape != (requests, cols, 1, dim):
+        raise ValueError("triton_pool_score_cache_layout")
+    extent = prod(cache.physical_shape)
+    index32 = extent <= 1 << _INT32_ADDRESS_BITS
+    if paged and (spec.page_size <= 0 or (not index32 and spec.page_size & (spec.page_size - 1))):
+        raise ValueError("triton_pool_score_invalid_page")
+    block = spec.page_size if paged and not index32 else _TRITON_POOL_CHUNK
+    panel = max(block, _TRITON_PREFILL_TILE) if rows >= _TRITON_PREFILL_ROWS else block
+    chunks = _ceil_div(cols, panel)
+    programs = min(rows * chunks, _TRITON_MAX_PROGRAMS)
+    vector = _index_cores(op, arch)[1][:programs]
+    active = len(vector)
+    key_dtype = cache.dtype
+    key_bytes = _bytes(1, dim, key_dtype)
+    l2 = _l2_residency_bytes(arch)
+    source = spec if paged else replace(spec, layout_key="TND")
+    scan = _scan(source, False, l2, key_bytes, arch.l2_sector_bytes, active, 0)
+    padded = 1 << (requests - 1).bit_length()
+    # query ends: compare and reduce, then clamp the request, intersect
+    # position with pool_lens, and test the last active token.
+    setup = 2 * padded - 1 + 1 + 2 + 1
+    score = dim * (2 + (key_dtype != DTypeCode.FP32)) - 1 + _POOL_SCORE_GUARD_OPS
+    work = [0] * active
+    pages = row = 0
+    for count, end in scan.spans:
+        for offset in range(count):
+            position = end - count + offset + 1 if spec.causal else end
+            valid = min(cols, max(position, 0) // spec.compress_ratio)
+            for chunk in range(chunks):
+                first = chunk * panel
+                length = min(panel, cols - first)
+                live = max(0, min(valid - first, length))
+                issued = align_up(live, block)
+                # A fully masked sub-tile only materializes LOWEST.
+                lane = ((row * chunks + chunk) % programs) % active
+                work[lane] += setup + issued * score + align_up(length, block) - issued
+                if paged:
+                    lookups = live if index32 else _ceil_div(live, block)
+                    pages += lookups
+                    work[lane] += 2 * lookups  # clamp page IDs
+            row += 1
+    die, sector = op.occurrence_key[2], arch.l2_sector_bytes
+    hot = scan.aligned_key_bytes + rows * dim * _ACC_BYTES + programs * panel * _ACC_BYTES <= l2
+    reads: list[DirectionalHbmAccess] = []
+
+    def load(name: str, elements: int, distinct: int) -> None:
+        port = ports[name]
+        if port.onchip_ub_resident:
+            return
+        size = _bytes(1, elements, port.dtype)
+        unique = _bytes(1, distinct, port.dtype)
+        reads.extend(_access(die, "read", size, sector, hit=max(0, size - unique) if hot else 0,
+                             operand_port=_operand_port(op.input_ports, name)))
+
+    tasks = rows * chunks
+    load("qbar", tasks * dim, rows * dim)
+    load("query_ends", tasks * (requests + 1), requests)
+    load("positions", tasks, rows)
+    load("pool_lens", tasks, requests)
+    if paged:
+        load("block_table", pages, scan.page_entries)
+    if not cache.onchip_ub_resident:
+        volume = scan.pairs * key_bytes
+        reads.extend(_access(die, "read", volume, sector, hit=max(0, volume - scan.key_bytes) if hot else 0,
+                             operand_port=_operand_port(op.input_ports, "cache")))
+    output = next((p for p in op.output_ports if p.port_name in {PhysicalPort.OUTPUT.value, OperandName.SCORES.value}), None)
+    if output is None or output.dtype != DTypeCode.FP32 or output.logical_shape != (rows, cols):
+        raise ValueError("triton_pool_score_requires_fp32_output")
+    writes = () if output.onchip_ub_resident else _access(
+        die, "write", rows * cols * _ACC_BYTES, sector, operand_port=_operand_port(op.output_ports, "output", "scores"),
+    )
+    total = sum(work)
+    fraction = total / (active * max(work))
+    caps = tuple(replace(c, max_rate=c.max_rate * fraction) for c in _aiv_alu_caps(hw, arch, active))
+    stages = (
+        LeafStageSpec("score_pooled_keys", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", total),)),
+                      hbm_accesses=tuple(_index_bursts(a, arch) for a in reads),
+                      placement=(PipePlacement("aiv", vector), PipePlacement("mte2_aiv", vector)),
+                      caps=(*caps, *_aiv_copy_caps(hw, arch, "read", active))),
+        LeafStageSpec("store_pool_scores", hbm_accesses=tuple(_index_bursts(a, arch) for a in writes),
+                      placement=(PipePlacement("mte3", vector),), caps=_aiv_copy_caps(hw, arch, "write", active)),
+    )
+    return stages, MemoryFootprintDelta()
 
 
 def _index_cores(
@@ -549,6 +785,47 @@ class _LdWork:
     stages: tuple[LeafStageSpec, ...]
     workspace: int
     resident: int
+    ub: int = 0
+
+
+# QLIV2Vector::InitLD: uint16 ranking keys, uint32 indices, BF16 values.
+# The first trunk also occupies the reserved prefix. Later trunks retain
+# this prefix and load only entire score/index fragments from the next set.
+_QLI_LD_LIMIT = 248 * 1024
+_QLI_LD_FIXED = ((3 * ARCH35_V1_RADIX_ALIGN + _RADIX_THRESHOLD_SLOTS) * _INDEX_BYTES
+                 + _RADIX_THRESHOLD_SLOTS * (_INDEX_BYTES + 2 * _QLI_SCORE_BYTES))
+_QLI_LD_RETAINED_BYTES = 2 * _INDEX_BYTES + 3 * _QLI_SCORE_BYTES + _INDEX_BYTES + _QLI_SCORE_BYTES
+_QLI_LD_TRUNK_BYTES = _INDEX_BYTES + 2 * _QLI_SCORE_BYTES
+
+
+@dataclass(frozen=True, slots=True)
+class _LdHistogram:
+    vector_ops: int
+    sorted_keys: int
+    ub_bytes: int
+
+
+def _qli_ld_histogram(topk: int, fragments: int, ub: int) -> _LdHistogram:
+    """Arch35 ProcessLD: histogram of padded scores, then gather global indices."""
+    stored = align_up(topk, _CUBE_ROW_ALIGNMENT)
+    kept = align_up(topk, ARCH35_V1_RADIX_ALIGN)
+    fixed = _QLI_LD_FIXED + kept * _QLI_LD_RETAINED_BYTES
+    remaining = min(ub, _QLI_LD_LIMIT) - fixed
+    trunk = remaining // (_QLI_LD_TRUNK_BYTES * ARCH35_V1_RADIX_ALIGN) * ARCH35_V1_RADIX_ALIGN
+    if trunk < 0 or (fragments * stored > trunk + kept and trunk < stored):
+        raise ValueError("quant_indexer_split_merge_exceeds_ub")
+    per_load = fragments if fragments * stored <= trunk + kept else trunk // stored
+    ops = sorted_keys = 0
+    for start in range(0, fragments, per_load):
+        prefix = kept if start else 0
+        count = min(per_load, fragments - start)
+        width = align_up(prefix + count * stored, ARCH35_V1_RADIX_ALIGN)
+        # Duplicate zero/invalid into the free score and index buffers.
+        ops += 2 * (trunk + kept - prefix)
+        ops += _radix_topk_ops(width, topk, width, radix_passes=DSL_RADIX_PASSES)
+        ops += topk  # LiTopKLDGatherVF maps the winning ranks to global indices.
+        sorted_keys += width * DSL_RADIX_PASSES
+    return _LdHistogram(ops, sorted_keys, fixed + trunk * _QLI_LD_TRUNK_BYTES)
 
 
 def _ld_work(
@@ -573,26 +850,51 @@ def _ld_work(
     descriptors = 0 if v2 else fragments * _V1_LD_METADATA_BYTES
     size = pairs + descriptors
     hot = size <= available
-    writes = tuple(access for amount in (pairs, descriptors)
+    histogram = quantized and arch.has_l0c_to_ub and v2
+    amounts = ((fragments * retained * _QLI_SCORE_BYTES, fragments * retained * _INDEX_BYTES)
+               if histogram else (pairs, descriptors))
+    writes = tuple(access for amount in amounts
                    for access in _access(die, "write", amount, sector, hit=amount if hot else 0))
     reads = tuple(replace(access, direction="read", copy_pipe="mte2_aiv") for access in writes)
-    merges = sum(
-        len(group.widths) * _arch22_merge_passes((retained,) * len(group.segments), retained)
-        for group in split
-    )
     _, vector = _index_cores(op, arch)
     owners = vector[:sum(len(g.widths) for g in split)]
+    ub = 0
+    caps: tuple[PipeCapTerm, ...] = ()
+    if histogram:
+        sorted_keys = [0] * len(owners)
+        work = [0] * len(owners)
+        row = 0
+        for group in split:
+            plan = _qli_ld_histogram(spec.topk_items, len(group.segments), arch.ub_bytes)
+            ub = max(ub, plan.ub_bytes)
+            for _ in group.widths:
+                owner = row % len(owners)
+                sorted_keys[owner] += plan.sorted_keys
+                work[owner] += plan.vector_ops
+                row += 1
+        operations = sum(work)
+        latency = _sort_latency_ms(max(sorted_keys), hw, arch, 1)
+        caps = (*_aiv_copy_caps(hw, arch, "read", len(owners)), *(
+            replace(c, max_rate=c.max_rate * operations / (max(work) * len(owners)))
+            for c in _aiv_alu_caps(hw, arch, len(owners))))
+    else:
+        merges = sum(
+            len(group.widths) * _arch22_merge_passes((retained,) * len(group.segments), retained)
+            for group in split
+        )
+        operations = merges * _SORT_MERGE_FAN_IN
+        latency = _sort_latency_ms(merges, hw, arch, len(owners))
     barrier_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns")
     stages = (
         LeafStageSpec("scores_ready", stage_role=StageRole.SYNC,
                       latency_ms=barrier_ns.value / NS_PER_MS if barrier_ns.found else 0.0),
         LeafStageSpec(
-            "merge_index_topk", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", merges * _SORT_MERGE_FAN_IN),)),
+            "merge_index_topk", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", operations),)),
             hbm_accesses=reads, placement=(PipePlacement("aiv", owners), PipePlacement("mte2_aiv", owners)),
-            latency_ms=_sort_latency_ms(merges, hw, arch, len(owners)), latency_from_first_service=True,
+            latency_ms=latency, latency_from_first_service=True, caps=caps,
         ),
     )
-    return _LdWork(writes, stages, size, size if hot else 0)
+    return _LdWork(writes, stages, size, size if hot else 0, ub)
 
 
 def _arch22_lightning(
@@ -706,6 +1008,39 @@ def _arch22_lightning(
     )
 
 
+def quant_v2_cube_reduction(
+    spec: SparseIndexerKernelSpec, *, pairs: int, active_rows: int, retained: int,
+) -> QuantIndexerV2Reduction:
+    """One query descale and one fractal of weights for each active query head."""
+    missing = spec.query_tokens * spec.topk_items - retained
+    compares = max(0, pairs - active_rows) if spec.topk_items == 1 else pairs * log2(spec.topk_items)
+    return QuantIndexerV2Reduction(
+        _CUBE_ROW_ALIGNMENT, active_rows, _CUBE_ROW_ALIGNMENT + 1, compares, missing,
+    )
+
+
+def _reduction_lane_work(schedule: IndexSchedule, topk: int) -> tuple[int, int, int]:
+    """Count complete panel, lane and merge loops on the busiest owners."""
+    aic_panels: Counter[int] = Counter()
+    aiv_groups: Counter[int] = Counter()
+    lane_sort_passes: Counter[int] = Counter()
+    for group in schedule.groups:
+        group_rows = len(group.widths)
+        subcores = min(group_rows, _PAIRED_AIV_PER_AIC)
+        split_row = _ceil_div(group_rows, subcores)
+        for owner, segment in group.segments:
+            aic_panels[owner] += _ceil_div(len(segment), schedule.panel_rows)
+            for subcore in range(subcores):
+                lane_id = _PAIRED_AIV_PER_AIC * owner + subcore
+                aiv_groups[lane_id] += 1
+            for idx, group_width in enumerate(group.widths):
+                valid = max(0, min(group_width, segment.stop) - segment.start)
+                if valid:
+                    lane_id = _PAIRED_AIV_PER_AIC * owner + (idx >= split_row)
+                    lane_sort_passes[lane_id] += _running_sort_passes(valid, schedule.panel_rows, topk)
+    return max(aic_panels.values(), default=1), max(aiv_groups.values(), default=1), max(lane_sort_passes.values(), default=0)
+
+
 def _quant_v2_reduction_score(
     op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHardwareEnv, arch: DieMicroarchSpec,
 ) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta, tuple[tuple[ComputePrecision, float], ...]]:
@@ -717,20 +1052,13 @@ def _quant_v2_reduction_score(
     aic_cores, aiv_cores = _index_cores(op, arch)
     schedule = index_schedule(spec, scan.spans, aic_cores, aiv_cores, arch35=False, v2=True)
     active_rows = sum(width > 0 for group in schedule.groups for width in group.widths)
+    retained = sum(min(count, spec.topk_items) for group in schedule.groups for count in group.widths)
+    reduction = quant_v2_cube_reduction(spec, pairs=pairs, active_rows=active_rows, retained=retained)
     if spec.quant_v2_reduction.present:
-        reduction = spec.quant_v2_reduction.value
-        if reduction.active_query_rows != active_rows:
+        if spec.quant_v2_reduction.value.active_query_rows != active_rows:
             raise ValueError("quant_indexer_active_rows_disagree_with_schedule")
-    else:
-        # CANN's two-stage Cube reduction expands the head weight across
-        # one 16-row fractal after multiplying by the query descale.
-        missing = tokens * spec.topk_items - sum(
-            min(count, spec.topk_items) for group in schedule.groups for count in group.widths
-        )
-        compares = max(0, pairs - active_rows) if spec.topk_items == 1 else pairs * log2(spec.topk_items)
-        reduction = QuantIndexerV2Reduction(
-            _CUBE_ROW_ALIGNMENT, active_rows, _CUBE_ROW_ALIGNMENT + 1, compares, missing,
-        )
+        if spec.quant_v2_reduction.value != reduction:
+            raise ValueError("quant_indexer_reduction_disagrees_with_schedule")
     cube_owners = schedule.aic
     vec_owners = schedule.aiv or aiv_cores[:tokens]
     active_aic, active_aiv = len(cube_owners), len(vec_owners)
@@ -794,33 +1122,7 @@ def _quant_v2_reduction_score(
     pages = scan.page_entries * _INDEX_BYTES if spec.layout_key.startswith("PA_") else 0
     aiv_read_caps, aiv_write_caps = _aiv_copy_caps(hw, arch, "read", active_aiv), _aiv_copy_caps(hw, arch, "write", active_aiv)
     aiv_alu_caps = _aiv_alu_caps(hw, arch, active_aiv)
-    aic_panels: dict[int, int] = {}
-    aiv_groups: dict[int, int] = {}
-    lane_sort_passes: dict[int, int] = {}
-    for group in schedule.groups:
-        group_rows = len(group.widths)
-        subcores = min(group_rows, _PAIRED_AIV_PER_AIC)
-        split_row = _ceil_div(group_rows, subcores)
-        for owner, segment in group.segments:
-            aic_panels[owner] = aic_panels.get(owner, 0) + _ceil_div(len(segment), schedule.panel_rows)
-            for subcore in range(subcores):
-                lane_id = _PAIRED_AIV_PER_AIC * owner + subcore
-                if lane_id in aiv_groups:
-                    aiv_groups[lane_id] += 1
-                else:
-                    aiv_groups[lane_id] = 1
-            for idx, group_width in enumerate(group.widths):
-                valid = max(0, min(group_width, segment.stop) - segment.start)
-                if valid:
-                    lane_id = _PAIRED_AIV_PER_AIC * owner + (idx >= split_row)
-                    sort_passes = _running_sort_passes(valid, schedule.panel_rows, spec.topk_items)
-                    if lane_id in lane_sort_passes:
-                        lane_sort_passes[lane_id] += sort_passes
-                    else:
-                        lane_sort_passes[lane_id] = sort_passes
-    max_aic_panels = max(aic_panels.values(), default=1)
-    max_aiv_groups = max(aiv_groups.values(), default=1)
-    max_lane_sort_passes = max(lane_sort_passes.values(), default=0)
+    max_aic_panels, max_aiv_groups, max_lane_sort_passes = _reduction_lane_work(schedule, spec.topk_items)
     paired_ms = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0) / NS_PER_MS
     sync_all_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / NS_PER_MS
     fix_setup_ms = _primitive_rate(hw, "P03_fixpipe", "setup_ns") / NS_PER_MS

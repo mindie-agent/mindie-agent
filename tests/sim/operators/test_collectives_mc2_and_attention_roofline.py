@@ -12,14 +12,12 @@
 
 from dataclasses import replace
 from math import prod
+from typing import Literal
 
 import pytest
-from _support.clean_step import compile_clean_step as compile_origin_step
-from _support.clean_step import compose_clean_case as compose_case
-from _support.clean_step import evaluate_clean_origin_step as evaluate_origin_step
-from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.modes import CommKind
 from mindie_agent.sim.hub.evaluator import build_typed_replay, submit_iteration_plan
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import (
@@ -31,6 +29,7 @@ from mindie_agent.sim.hub.roofline import (
     step_roofline,
 )
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import FabricTier, ResourceKey
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureEligibility,
     RoutingRealizationContract,
@@ -39,17 +38,22 @@ from mindie_agent.sim.ir.leaf_linkage import (
 )
 from mindie_agent.sim.ir.leaf_program import (
     DirectionalHbmAccess,
+    LeafExecutionProgram,
     LeafStageSpec,
     PipeCapTerm,
     ResourceWorkTerms,
+    StageRole,
 )
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     CollectiveKernelSpec,
+    LeafKernelSpec,
     MoeDispatchKernelSpec,
     VectorNormKernelSpec,
 )
+from mindie_agent.sim.ir.op_enums import DeviceArch, ExecutorMode, KernelFamily, LaunchInterface
 from mindie_agent.sim.ir.origin_receipt import (
+    BoundType,
     EvaluatedKernelReceipt,
     EvaluatedOriginReceipt,
     StepSummaryMetrics,
@@ -59,8 +63,13 @@ from mindie_agent.sim.ir.total_values import Metric, Slot
 from mindie_agent.sim.prediction.operators.collectives.leaf import CollectiveLeaf
 from mindie_agent.sim.prediction.operators.mc2.leaf import Mc2PhysicsKernel
 from mindie_agent.sim.prediction.runtime.host_submission import STARS_CREDITS_PER_DIE
-from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
+from mindie_agent.sim.prediction.runtime.leaf_lowering import LoweredLeafProgram, lower_leaf_program
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
+from tests.sim._support.clean_step import compile_clean_step as compile_origin_step
+from tests.sim._support.clean_step import compose_clean_case as compose_case
+from tests.sim._support.clean_step import evaluate_clean_origin_step as evaluate_origin_step
+from tests.sim._support.kernel_invocation import seal_kernel_probe
+from tests.sim._support.modes import ObservedOp, PhysicalTier
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -72,7 +81,7 @@ _A3_9382 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
 _A5_PR = "Ascend950PR_9579"
 _SKUS = (_A5, _A5_PR, _A3_9382, _A3_9362, _A2)
-_CAPTURE_MODES = ("aclgraph_full", "aclgraph_piecewise", "eager")
+_CAPTURE_MODES: tuple[Literal["aclgraph_full", "aclgraph_piecewise", "eager"], ...] = ("aclgraph_full", "aclgraph_piecewise", "eager")
 _DECODE4 = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=1024, scope="model")
 _COLLECTIVES = (
     ("allreduce", "HcclAllReduce"), ("allgather", "HcclAllGather"),
@@ -95,7 +104,10 @@ def _evaluate(
     return evaluate_origin_step(spine, plan, request, ReplayOptions())
 
 
-def _standalone(hw, family, symbol, spec, *, tier="d2d_intra_node", ranks=4, implementation=None):
+def _standalone(
+    hw: ResolvedHardwareEnv, family: KernelFamily, symbol: str, spec: LeafKernelSpec, *,
+    tier: FabricTier = "d2d_intra_node", ranks: int = 4, implementation: str | None = None,
+) -> PhysicalKernelOp:
     topology = hw.fabric.value.tier(tier).value
     group = HcclCommGroup(
         "tp:standalone", tuple(range(ranks)), "RoCE" if tier == "d2d_inter_node" else "HCCS",
@@ -113,22 +125,26 @@ def _standalone(hw, family, symbol, spec, *, tier="d2d_intra_node", ranks=4, imp
     )
 
 
-def _lower(op: PhysicalKernelOp, hw: ResolvedHardwareEnv):
+def _lower(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LoweredLeafProgram:
     builder = Mc2PhysicsKernel() if isinstance(op.spec, MoeDispatchKernelSpec) else CollectiveLeaf()
     return lower_leaf_program(builder.build_program(op, hw).bind_vector_service(dict(hw.vector_peaks_tflops)), hw)
 
 
-def _plan(hw, op):
+def _plan(hw: ResolvedHardwareEnv, op: PhysicalKernelOp) -> PhysicalKernelPlan:
     plan = PhysicalKernelPlan("", hw, "test", "", ((0, (op,)),), (), ())
     return seal_kernel_probe(plan)
 
 
-def _stage_times(hw, op, leaf):
-    floors = dict.fromkeys(("aic", "aiv", "hbm", "l2", "link", "launch"), 0.0)
+def _stage_times(
+    hw: ResolvedHardwareEnv, op: PhysicalKernelOp, leaf: LeafExecutionProgram,
+) -> dict[BoundType, float]:
+    floors: dict[BoundType, float] = dict.fromkeys(("aic", "aiv", "hbm", "l2", "link", "launch"), 0.0)
     return _scheduled_pipe_times_us(op, leaf, hw, floors, op.hccl_group.value, "link")
 
 
-def _assert_step_conservation(summary, kernels):
+def _assert_step_conservation(
+    summary: StepSummaryMetrics, kernels: tuple[EvaluatedKernelReceipt, ...],
+) -> None:
     assert 0 < summary.l_star_step_us <= summary.step_span_us
     rank_zero = sum(row.l_star_us for row in kernels if row.occurrence_key[2] == 0)
     assert summary.l_star_critical_path_us <= rank_zero + 1e-9
@@ -138,7 +154,7 @@ def _assert_step_conservation(summary, kernels):
         assert summary.l_star_step_us <= rank_zero + 1e-9
 
 
-def _check_single_kernel_step(hw, op):
+def _check_single_kernel_step(hw: ResolvedHardwareEnv, op: PhysicalKernelOp) -> EvaluatedKernelReceipt:
     replay = build_typed_replay(_plan(hw, op), (op,), _lower)
     (row,) = replay.kernels
     (work,) = replay.kernel_work
@@ -157,7 +173,9 @@ def _check_single_kernel_step(hw, op):
     ("allreduce", CollectiveKernelSpec()),
     ("allreduce", VectorNormKernelSpec()),
 ))
-def test_missing_compulsory_hbm_floor_preserves_physical_dram(family, spec):
+def test_missing_compulsory_hbm_floor_preserves_physical_dram(
+    family: KernelFamily, spec: LeafKernelSpec,
+) -> None:
     hw = resolve_hardware_env(_A5)
     op = _standalone(hw, "allreduce", "HcclAllReduce", CollectiveKernelSpec(payload_bytes=16_384))
     base = _lower(op, hw).source
@@ -171,7 +189,7 @@ def test_missing_compulsory_hbm_floor_preserves_physical_dram(family, spec):
     assert row.l_star_us > 0
 
 
-def test_vector_norm_allreduce_uses_the_collective_hbm_floor():
+def test_vector_norm_allreduce_uses_the_collective_hbm_floor() -> None:
     hw = resolve_hardware_env(_A3_9362)
     op = _standalone(hw, "allreduce", "HcclAllReduce", VectorNormKernelSpec(rows=4, width=4096))
     leaf = _lower(op, hw).source
@@ -192,7 +210,9 @@ def test_vector_norm_allreduce_uses_the_collective_hbm_floor():
         "dispatch_local_gm", ResourceWorkTerms(hbm_write_bytes=4096, mte3_bytes=4096), latency_ms=0.001,
     )),
 ))
-def test_communicator_does_not_make_local_stages_link_work(family, spec, stage):
+def test_communicator_does_not_make_local_stages_link_work(
+    family: KernelFamily, spec: LeafKernelSpec, stage: LeafStageSpec,
+) -> None:
     hw = resolve_hardware_env(_A3_9382)
     template = _standalone(hw, "allreduce", "HcclAllReduce", CollectiveKernelSpec(payload_bytes=16_384))
     base = _lower(template, hw).source
@@ -206,7 +226,7 @@ def test_communicator_does_not_make_local_stages_link_work(family, spec, stage):
         assert row.bound_type == "overlap_wait"
 
 
-def test_copy_pipe_l2_hits_contribute_service_without_dram_bytes():
+def test_copy_pipe_l2_hits_contribute_service_without_dram_bytes() -> None:
     hw = resolve_hardware_env(_A5)
     op = _standalone(hw, "allreduce", "HcclAllReduce", CollectiveKernelSpec(payload_bytes=16_384))
     base = _lower(op, hw).source
@@ -229,17 +249,33 @@ def test_copy_pipe_l2_hits_contribute_service_without_dram_bytes():
     (_A3_9382, "d2d_inter_node", 4, 1024**2),
 ))
 @pytest.mark.parametrize("collective,symbol", _COLLECTIVES)
-def test_collective_step_bound_and_capture_order(sku, tier, ranks, payload, collective, symbol):
+def test_collective_step_bound_and_capture_order(
+    sku: str, tier: FabricTier, ranks: int, payload: int, collective: Literal["allreduce", "allgather", "reduce_scatter", "alltoall"], symbol: str,
+) -> None:
     hw = resolve_hardware_env(sku)
     op = _standalone(hw, collective, symbol, CollectiveKernelSpec(collective=collective, payload_bytes=payload),
                      tier=tier, ranks=ranks)
-    full, piecewise, eager = (_check_single_kernel_step(hw, replace(op, capture_mode=mode)) for mode in _CAPTURE_MODES)
-    assert full.duration_us <= piecewise.duration_us + 1e-9 <= eager.duration_us + 2e-9
+    ops = tuple(replace(op, capture_mode=mode) for mode in _CAPTURE_MODES)
+    full, piecewise, eager = (_check_single_kernel_step(hw, kernel) for kernel in ops)
+    if hw.soc_arch == DeviceArch.A3.value and tier == PhysicalTier.D2D_INTRA_PACKAGE.value and collective == CommKind.ALLREDUCE.value:
+        # Two-shot AIV uses P blocks when captured and 2P in eager. Both
+        # paths wait for two last-byte arrivals with identical startup.
+        programs = [_lower(kernel, hw).source for kernel in ops]
+        assert full.duration_us == piecewise.duration_us >= eager.duration_us
+        assert len({tuple(s.latency_ms for s in p.stages) for p in programs}) == 1
+        for program, units in zip(programs, (ranks, ranks, 2 * ranks), strict=True):
+            assert program.total_work.hccl_bytes == 2 * (ranks - 1) * payload // ranks
+            wire = [s for s in program.stages if s.stage_role is StageRole.WIRE_EXCHANGE]
+            assert len(wire) == 2
+            assert {len(p.units) for s in wire for p in s.placement} == {units}
+            assert sum(s.stage_role is StageRole.PEER_ARRIVAL for s in program.stages) == 2
+    else:
+        assert full.duration_us <= piecewise.duration_us + 1e-9 <= eager.duration_us + 2e-9
     if collective in {"allreduce", "allgather"}:
         assert full.bound_type == piecewise.bound_type == eager.bound_type == "link"
 
 
-def test_step_fabric_cut_sums_compulsory_service_by_rank_and_tier():
+def test_step_fabric_cut_sums_compulsory_service_by_rank_and_tier() -> None:
     hw = resolve_hardware_env(_A3_9382)
     first = KernelResourceWork(0, DramService(), 0, 0, 0, 0, "d2d_intra_node", 2)
     rows = (
@@ -252,7 +288,9 @@ def test_step_fabric_cut_sums_compulsory_service_by_rank_and_tier():
 
 @pytest.mark.parametrize("sku", _SKUS)
 @pytest.mark.parametrize("tp,sp", ((2, False), (2, True), (4, False), (4, True)))
-def test_model_decode_capture_reduces_host_dispatch_and_preserves_step_bound(sku, tp, sp):
+def test_model_decode_capture_reduces_host_dispatch_and_preserves_step_bound(
+    sku: str, tp: int, sp: bool,
+) -> None:
     full, piecewise, eager = (
         _evaluate("qwen3-32b", sku, _DECODE4, tp=tp, sp=sp, capture=mode)
         for mode in ("full", "piecewise", "none")
@@ -287,7 +325,7 @@ def test_model_decode_capture_reduces_host_dispatch_and_preserves_step_bound(sku
 
 
 @pytest.mark.case_timeout(90)
-def test_full_depth_piecewise_decode_retires_graph_descriptors():
+def test_full_depth_piecewise_decode_retires_graph_descriptors() -> None:
     receipt = _evaluate("qwen3-32b", _A5_PR, _DECODE4, tp=4, sp=True, capture="piecewise", layers=None)
     rank_zero_segments = {row.capture_segment_key.value for row in receipt.kernels
                           if row.occurrence_key[2] == 0 and row.capture_segment_key.present}
@@ -295,8 +333,11 @@ def test_full_depth_piecewise_decode_retires_graph_descriptors():
     _assert_step_conservation(receipt.summary, receipt.kernels)
 
 
-def _mc2_op(hw, *, combine=False, tier="d2d_intra_node", ranks=4, peer_bytes=4096):
-    stage = "combine" if combine else "dispatch"
+def _mc2_op(
+    hw: ResolvedHardwareEnv, *, combine: bool = False, tier: FabricTier = "d2d_intra_node",
+    ranks: int = 4, peer_bytes: int = 4096,
+) -> PhysicalKernelOp:
+    stage: Literal["combine", "dispatch"] = "combine" if combine else "dispatch"
     arch = "arch35" if hw.soc_arch == "A5" else "arch22"
     symbol = (
         (symbols.MoeDistributeCombineV3 if combine else symbols.MoeDistributeDispatchV3)
@@ -318,7 +359,9 @@ def _mc2_op(hw, *, combine=False, tier="d2d_intra_node", ranks=4, peer_bytes=409
     (_A3_9382, "d2d_inter_node", 4),
 ))
 @pytest.mark.parametrize("combine", (False, True))
-def test_mc2_startup_is_nonzero_and_respects_capture(sku, tier, ranks, combine):
+def test_mc2_startup_is_nonzero_and_respects_capture(
+    sku: str, tier: FabricTier, ranks: int, combine: bool,
+) -> None:
     hw = resolve_hardware_env(sku)
     op = _mc2_op(hw, combine=combine, tier=tier, ranks=ranks)
     hop = hw.fabric.value.tier(tier).value.latency_us
@@ -353,7 +396,9 @@ def test_mc2_startup_is_nonzero_and_respects_capture(sku, tier, ranks, combine):
 @pytest.mark.parametrize(("logical_cap", "port_cap", "rate"), (
     ("hccl", None, 100.0), ("link", 10e6, 10.0), ("hccl", 200e6, 100.0),
 ))
-def test_mc2_fabric_port_caps_match_replay_service(logical_cap, port_cap, rate):
+def test_mc2_fabric_port_caps_match_replay_service(
+    logical_cap: Literal["hccl", "link"], port_cap: float | None, rate: float,
+) -> None:
     # Verify directional per_port tx/rx PipeCapTerm replay agreement on A3 HCCS.
     hw = resolve_hardware_env(_A3_9382)
     op = _mc2_op(hw, peer_bytes=4 * 1024**2)
@@ -364,7 +409,10 @@ def test_mc2_fabric_port_caps_match_replay_service(logical_cap, port_cap, rate):
     assert len(tx_terms) == 1 and len(rx_terms) == 1
     caps: tuple[PipeCapTerm, ...] = (PipeCapTerm(logical_cap, 100.0e6, rate_scope="chip_total"),)
     if port_cap is not None:
-        caps += tuple(PipeCapTerm(term.fabric.value.port.engine_resource_name, port_cap) for term in (*tx_terms, *rx_terms))
+        caps += tuple(
+            PipeCapTerm(ResourceKey(term.fabric.value.port.engine_resource_name), port_cap)
+            for term in (*tx_terms, *rx_terms)
+        )
     isolated = replace(transfer, caps=caps, latency_ms=0.0, latency_from_first_service=False,
                        work=ResourceWorkTerms(extended=transfer.work.extended))
     leaf = replace(base, stages=(isolated,), sync_edges=())
@@ -373,6 +421,7 @@ def test_mc2_fabric_port_caps_match_replay_service(logical_cap, port_cap, rate):
     submitted = submit_iteration_plan(_plan(hw, op), (op,), lambda _op, _hw: lower_leaf_program(leaf, hw))
     submitted.engine.advance()
     (ready, done, _), = submitted.events.values()
+    assert ready.time is not None and done.time is not None
     assert (done.time - ready.time) * 1000 == pytest.approx(expected)
 
     # Also verify A5 per_pair directional tx/rx ports match Engine service directly.
@@ -389,10 +438,11 @@ def test_mc2_fabric_port_caps_match_replay_service(logical_cap, port_cap, rate):
     sub_a5 = submit_iteration_plan(_plan(hw_a5, op_a5), (op_a5,), lambda _op, _hw: lower_leaf_program(leaf_a5, hw_a5))
     sub_a5.engine.advance()
     (ready_a5, done_a5, _), = sub_a5.events.values()
+    assert ready_a5.time is not None and done_a5.time is not None
     assert (done_a5.time - ready_a5.time) * 1000 == pytest.approx(_stage_times(hw_a5, op_a5, leaf_a5)["link"])
 
 
-def test_mc2_tp_pipeline_starts_once_and_uses_blocked_capture_startup():
+def test_mc2_tp_pipeline_starts_once_and_uses_blocked_capture_startup() -> None:
     hw = resolve_hardware_env(_A5)
     spec = MoeDispatchKernelSpec(variant="mc2_matmul_all_reduce", stage="mc2_gemm", internal_chunks=2,
                                  tokens=4, hidden_size=2048)
@@ -431,7 +481,9 @@ def test_mc2_tp_pipeline_starts_once_and_uses_blocked_capture_startup():
     ("cann_megamoe_fusion", "cann_megamoe_fusion", 2),
     ("dispatch_ffn_combine", "dispatch_ffn_combine", 1),
 ))
-def test_fused_mc2_charges_startup_once_across_routed_windows(implementation, symbol, mode):
+def test_fused_mc2_charges_startup_once_across_routed_windows(
+    implementation: str, symbol: str, mode: Literal[1, 2],
+) -> None:
     hw = resolve_hardware_env(_A3_9382)
     env = hw.runtime_env.value
     hw = replace(hw, runtime_env=Slot.of(replace(
@@ -439,6 +491,7 @@ def test_fused_mc2_charges_startup_once_across_routed_windows(implementation, sy
     )))
     op = _mc2_op(hw)
     routing = RoutingRealizationContract("test", "balanced", 4, 4, 4, 0, 1, 16, 4, 4, (4,), 1, 4, 4, 1)
+    assert isinstance(op.spec, MoeDispatchKernelSpec)
     spec = replace(op.spec, stage="fused_dispatch_ffn_combine", variant="dispatch_ffn_combine",
                    internal_chunks=3, intermediate_size=768, routing=Slot.of(routing),
                    native_combine_peer_bytes=op.spec.native_peer_bytes)
@@ -547,6 +600,11 @@ def test_mc2_dispatch_and_combine_full_graph_use_device_startup() -> None:
                     if op.abi_binding.aclnn_symbol == symbols.MoeDistributeDispatchV3)
     assert isinstance(dispatch.spec, MoeDispatchKernelSpec)
     hw = plan.hardware_env
+    assert hw.runtime_env.value.hccl_op_expansion_mode == ExecutorMode.AI_CPU.value
+    for op in dict(plan.kernels_by_rank)[0]:
+        if op.family == ObservedOp.MC2_PROTOCOL.value:
+            assert op.abi_binding.launch_path == LaunchInterface.CANN.value
+            assert spine.lower_kernel(op, hw).source.total_work.aicpu_ms == 0
     tier = hw.fabric.value.tier(dispatch.hccl_group.value.fabric_tier).value
     startup_ns = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=tier.tier).value
     barrier_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value

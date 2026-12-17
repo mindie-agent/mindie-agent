@@ -33,6 +33,7 @@ from mindie_agent.sim.ir import (
 from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, StageRole
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.op_enums import ExecutorMode
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
@@ -49,7 +50,7 @@ from mindie_agent.sim.primitives.schema import (
     parse_primitive_table,
 )
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
 from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.spec import UNSET
@@ -59,6 +60,7 @@ from mindie_agent.sim.spec.launch_flags import (
     apply_env_vars,
     parse_launch_hccl_mode,
 )
+from tests.sim._support.modes import ExpansionOrigin
 
 pytestmark = pytest.mark.tier0
 
@@ -178,7 +180,9 @@ def test_hardware_env_accessors_smooth_none_on_legacy_tables_and_read_sealed_a5(
         ng_entry = op_entry["npugraph_startup_ns"]
         assert isinstance(ng_entry, FrozenJsonMapping)
         assert ng_entry["source"] == "r2_950dt_pg4"
-        assert float(ng_entry["p50"]) == pytest.approx(expected_us * 1_000.0, rel=1e-4)
+        p50 = ng_entry["p50"]
+        assert isinstance(p50, (int, float))
+        assert p50 == pytest.approx(expected_us * 1_000.0, rel=1e-4)
 
     assert p19_status_sync_ns(sealed_table) == pytest.approx(_P19_STATUS_SYNC_NS)
 
@@ -210,7 +214,7 @@ def test_launch_codec_and_runtime_env_a5_aiv_passthrough_without_blind_switch() 
         ({"HCCL_OP_EXPANSION_MODE": "CCU_SCHED"}, "CCU_SCHED"),
     ):
         state = LaunchBuildState()
-        apply_env_vars(state, env_map, "launch")
+        apply_env_vars(state, env_map, "launch_env")
         assert state.env.hccl_op_expansion_mode == expected_mode
 
     spec_aiv, receipt_aiv = from_launch(
@@ -221,7 +225,7 @@ def test_launch_codec_and_runtime_env_a5_aiv_passthrough_without_blind_switch() 
     assert spec_aiv.env.hccl_op_expansion_mode == "AIV"
     assert receipt_aiv.unconsumed_flags == ()
     scen_aiv = resolve_scenario(spec_aiv, enforce_production_admission=False)
-    case_aiv, _, _, _ = bridge_scenario_to_contracts(scen_aiv)
+    case_aiv = resolve_deployment(scen_aiv).as_case()
     rt_aiv = resolve_runtime_env_semantics(case_aiv.runtime, "A5")
     assert (rt_aiv.hccl_op_expansion_mode, rt_aiv.hccl_op_expansion_origin) == ("AIV", "env_explicit")
 
@@ -233,11 +237,11 @@ def test_launch_codec_and_runtime_env_a5_aiv_passthrough_without_blind_switch() 
     assert spec_enum4.env.hccl_op_expansion_mode == "AIV"
     assert receipt_enum4.unconsumed_flags == ()
     scen_enum4 = resolve_scenario(spec_enum4, enforce_production_admission=False)
-    case_enum4, _, _, _ = bridge_scenario_to_contracts(scen_enum4)
+    case_enum4 = resolve_deployment(scen_enum4).as_case()
     rt_enum4 = resolve_runtime_env_semantics(case_enum4.runtime, "A5")
     assert (rt_enum4.hccl_op_expansion_mode, rt_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
 
-    # Default unrecorded A5 ALWAYS retains CCU_SCHED (no blind auto-switch even with sealed P18 AIV grid).
+    # A5 stack policy selects AICPU_TS. Bare hardware retains the architectural CCU default.
     spec_default, receipt_default = from_launch(
         "vllm serve qwen3-32b --tensor-parallel-size 8",
         hardware=_SKU_A5_950DT,
@@ -246,9 +250,9 @@ def test_launch_codec_and_runtime_env_a5_aiv_passthrough_without_blind_switch() 
     assert spec_default.env.hccl_op_expansion_mode is UNSET
     assert receipt_default.unconsumed_flags == ()
     scen_default = resolve_scenario(spec_default, enforce_production_admission=False)
-    case_default, _, _, _ = bridge_scenario_to_contracts(scen_default)
+    case_default = resolve_deployment(scen_default).as_case()
     rt_default = resolve_runtime_env_semantics(case_default.runtime, "A5")
-    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "stack_policy")
+    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == (ExecutorMode.AI_CPU.value, ExpansionOrigin.STACK_POLICY.value)
 
     hw_rt_default = resolve_runtime_env_semantics(Software(), "A5")
     assert (hw_rt_default.hccl_op_expansion_mode, hw_rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "arch_default")
@@ -264,7 +268,7 @@ def test_launch_codec_and_runtime_env_a5_aiv_passthrough_without_blind_switch() 
         admission_tier="structural_probe",
     )
     scen_ccu = resolve_scenario(spec_ccu, enforce_production_admission=False)
-    case_ccu, _, _, _ = bridge_scenario_to_contracts(scen_ccu)
+    case_ccu = resolve_deployment(scen_ccu).as_case()
     rt_ccu = resolve_runtime_env_semantics(case_ccu.runtime, "A5")
     assert (rt_ccu.hccl_op_expansion_mode, rt_ccu.hccl_op_expansion_origin) == ("CCU_SCHED", "env_explicit")
 

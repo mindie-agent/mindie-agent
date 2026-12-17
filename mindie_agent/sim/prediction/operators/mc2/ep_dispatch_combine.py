@@ -242,13 +242,18 @@ def resolve_peer_flows(
         if spec.tokens:
             raise ValueError("mc2_communication_requires_ordered_routes")
         return (), (), _Traffic()
-    if not routing.ordered_routes and not routing.uniform_source_assignments and (spec.tokens or routing.global_routed_tokens):
+    if (
+        not routing.ordered_routes
+        and not routing.peer_assignment_rows
+        and not routing.uniform_source_assignments
+        and (spec.tokens or routing.global_routed_tokens)
+    ):
         raise ValueError("mc2_communication_requires_ordered_routes")
     if routing.ep_world_size != world:
         raise ValueError("mc2_routing_group_size_mismatch")
     send_counts: Counter[int] = Counter()
     recv_counts: Counter[int] = Counter()
-    if not routing.ordered_routes and routing.uniform_source_assignments:
+    if not routing.ordered_routes and (routing.peer_assignment_rows or routing.uniform_source_assignments):
         out_cnt, in_cnt, _ = routing.uniform_rank_traffic(local)
         s_peers, r_peers = (in_cnt, out_cnt) if combine else (out_cnt, in_cnt)
         for peer, count in enumerate(s_peers):

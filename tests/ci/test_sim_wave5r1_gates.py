@@ -129,7 +129,7 @@ def test_purity_allows_read_only_tables_local_mutation_and_immutable_results():
     assert gates.PURITY in _rules(gates.SIM + "ir/example.py", "TABLE = {'x': 1}")
 
 
-@pytest.mark.parametrize("package", ("prediction", "hub", "rewrite", "optimization", "public", "export", "cli"))
+@pytest.mark.parametrize("package", ("prediction", "hub", "modeling", "export", "cli"))
 def test_both_gates_reject_transitive_frontend_imports(tmp_path, package):
     def write(path, code):
         target = tmp_path / path
@@ -195,14 +195,13 @@ def test_total_comparison_allows_fields_with_default_comparison():
             alias = record
             return replace(alias, summary=other)
     """),
-    (gates.SIM + "optimization/demo.py", """
+    (gates.SIM + "modeling/demo.py", """
         from dataclasses import replace as change
         def edit():
             verified = VerifiedLogicalProgram()
             return change(verified, graph=other)
     """),
-    (gates.SIM + "optimization/demo.py", "price = oracle._report(scenario)"),
-    (gates.ORACLE, "def finalize_plan(plan):\n    return _report(plan)"),
+    (gates.SIM + "modeling/demo.py", "price = oracle._report(scenario)"),
     (gates.SURFACES[0], "def verify_surface_projection(receipts, row): pass"),
     (gates.SURFACES[1], "from .verify import verify_surface_projection"),
 ))
@@ -218,7 +217,7 @@ def test_single_receipt_allows_projection_and_unrelated_replacements():
                 verify_surface_projection(receipts, bundle)
                 return r(bundle, title="summary")
         """)
-    assert not _rules(gates.ORACLE, "def screen(plan):\n    return _report(plan)")
+    assert not _rules(gates.EVALUATOR, "def screen(plan):\n    return _report(plan)")
 
 
 @pytest.mark.parametrize("code", (
@@ -232,7 +231,7 @@ def test_single_receipt_allows_only_the_evaluator_to_construct_receipts(tmp_path
     constructor_paths = (
         gates.EVALUATOR,
         gates.SIM + "public/reporting.py",
-        gates.ORACLE,
+        gates.SIM + "modeling/fusion_finder.py",
         gates.SIM + "cli/commands.py",
         "mindie_agent/mcp/tools.py",
         gates.SIM + "schema/example.py",
@@ -250,7 +249,7 @@ def test_single_receipt_allows_only_the_evaluator_to_construct_receipts(tmp_path
 
 
 def test_single_receipt_allows_type_references():
-    assert not _rules(gates.ORACLE, """
+    assert not _rules(gates.SIM + "modeling/fusion_finder.py", """
         from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt as R
 
         def project(receipt: R) -> R:

@@ -241,8 +241,8 @@ def test_compute_once_origin_and_six_projections(workload, tmp_path, perf):
     with perf.stage("decode/evaluate_at_origin", budget_ms=8000):
         case, request, compiled, receipt, raw_bundle = workload.evaluate_step(**options)
         bundle = _attach_model_traffic_kpis(raw_bundle, compiled, case, receipt, request)
-        perf.check("origin_graph_identity", compiled.physical_plan.logical_graph_sha256,
-                   compiled.physical_plan.logical_graph_sha256, culprit="serialization: evaluation receipt graph")
+        perf.check("origin_graph_identity", compiled.physical_plan.physical_plan_sha256,
+                   raw_bundle.graph_id, culprit="serialization: evaluation receipt graph")
         perf.check("origin_step_ns", receipt.summary.step_span_ns, bundle.step_span_ns,
                    culprit="compute: evaluation receipt")
         _check_physical_receipt_invariants(perf, receipt, bundle)
@@ -294,12 +294,20 @@ def test_qwen_serving_requests_and_study_cut(role, perf):
         spec = workload.to_spec(role=role)
     with perf.stage(f"predict/{role}"):
         service = agent_predict(spec, mode="service")
+        perf.check("deployment_mode", role, service.deployment_mode, culprit="serving/deployment")
+        assert service.prefill_step is not None and service.decode_step is not None
+        perf.check("service_phases", ("prefill", "decode"),
+                   (service.prefill_step.phase, service.decode_step.phase), culprit="serving/step_binding")
         perf.check("service_ttft_positive", 0.0, service.ttft_ms, relation="gt", culprit="prefill/service")
         perf.check("service_tpot_positive", 0.0, service.tpot_ms, relation="gt", culprit="decode/service")
         perf.check("service_throughput_positive", 0.0, service.throughput_tokens_per_s, relation="gt",
                    culprit="serving/throughput")
     with perf.stage("step/decode"):
-        step_pred = agent_predict(spec, request=DecodeRequest(bs=workload.batch, ctx=workload.seq_len), mode="step")
+        # A standalone decode runs on a concrete pool with the same TP and batch.
+        decode_spec = workload.to_spec(role="pd_decode") if role == "pd_disaggregated" else spec
+        step_pred = agent_predict(
+            decode_spec, request=DecodeRequest(bs=workload.batch, ctx=workload.seq_len), mode="step",
+        )
         perf.check("step_span_positive", 0.0, step_pred.span_ms, relation="gt", culprit="step/decode")
         perf.check("service_step_consistency", service.tpot_ms, step_pred.span_ms, relation="close", rel=0.25,
                    culprit="serving/step_consistency")
@@ -314,3 +322,99 @@ def test_law5_rotary_and_sparse_remap_builder_identity():
     )
     assert remap == ("vector_pack_indices", "_remap_sort")
     assert matrix_projection.resolve_abi_backend(*remap) == "triton"
+
+
+def _detached_plan(context: int, *, dp: int = 1):
+    from mindie_agent.sim.frontend import admit_and_compile_step
+    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+    from mindie_agent.sim.resolve.step import resolve_step_request
+
+    scenario = resolve_scenario(QWEN_DENSE_A3.to_spec(layers=1, tp=1, dp=dp, ep=1))
+    step = resolve_step(scenario, DecodeRequest(bs=1, ctx=context))
+    plan = admit_and_compile_step(step, evaluate=False).physical_plan
+    return plan, resolve_step_request(step)
+
+
+def test_bundle_replays_a_sealed_plan_without_case():
+    from mindie_agent.sim.export.bundle import project_sealed_winner
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.schema.step import OpOccurrence
+
+    plan, request = _detached_plan(128)
+    receipt, engine, _ = CanonicalOriginSpine.evaluate_recorded_plan(plan)
+    try:
+        bundle = project_sealed_winner(receipt, plan, request)
+    finally:
+        engine.close()
+    assert bundle.graph_id == plan.physical_plan_sha256 == receipt.physical_plan_sha256
+    assert bundle.winner_origin_sha256 == bundle.origin_receipt_sha256 == receipt.receipt_sha256
+    assert bundle.step_span_ns == receipt.summary.step_span_ns > 0
+    assert bundle.workload_binding_sha256 == plan.workload_binding_sha256
+    assert bundle.context_tokens == 128 and bundle.sequences == 1
+    assert bundle.operators
+    operators = {op.occurrence_key: op for _, group in plan.kernels_by_rank for op in group}
+    for row, kernel in zip(bundle.operators, receipt.kernels, strict=True):
+        assert row.occurrence == OpOccurrence.from_rank_key(kernel.occurrence_key)
+        assert row.dur_ns == kernel.duration_ns
+        assert row.abi_invocation == kernel.abi_invocation
+        op = operators[kernel.occurrence_key]
+        assert row.physical_kernel.value is op
+        expected = (op.output_ports[0].logical_shape, op.output_ports[0].dtype.value) if op.output_ports else ((), "")
+        assert (row.shape, row.dtype) == expected
+    other, other_request = _detached_plan(256)
+    for mismatch in (other_request, replace(request, tokens=2), replace(request, phase="prefill")):
+        with pytest.raises(ValueError, match="export_winner_request_geometry_mismatch"):
+            project_sealed_winner(receipt, plan, mismatch)
+    with pytest.raises(ValueError, match="export_winner_request_scope_or_admission_mismatch"):
+        project_sealed_winner(receipt, plan, replace(request, scope="body"))
+    with pytest.raises(ValueError, match="export_winner_physical_plan_mismatch"):
+        project_sealed_winner(receipt, other, request)
+    with pytest.raises(ValueError, match="export_winner_workload_mismatch"):
+        project_sealed_winner(replace(receipt, workload_binding_sha256=other.workload_binding_sha256), plan, request)
+    with pytest.raises(ValueError, match="export_winner_deployment_mismatch"):
+        project_sealed_winner(replace(receipt, resolved_deployment_sha256="0" * 64), plan, request)
+    with pytest.raises(ValueError, match="export_winner_missing_occurrence"):
+        project_sealed_winner(replace(receipt, kernels=receipt.kernels[1:]), plan, request)
+    duplicate = (receipt.kernels[1], *receipt.kernels[1:])
+    with pytest.raises(ValueError, match="export_winner_unmatched_occurrence"):
+        project_sealed_winner(replace(receipt, kernels=duplicate), plan, request)
+
+
+def test_detached_export_requires_the_original_replica_assignment():
+    from mindie_agent.sim.export.bundle import project_sealed_winner
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+
+    plan, request = _detached_plan(128, dp=2)
+    receipt, engine, _ = CanonicalOriginSpine.evaluate_recorded_plan(plan)
+    try:
+        bundle = project_sealed_winner(receipt, plan, request)
+    finally:
+        engine.close()
+    assert bundle.sequences == 2
+    assert request.sequences == (1, 1)
+    (left, first), (right, second) = request.requests_by_replica
+    swapped = replace(request, requests_by_replica=((left, second), (right, first)))
+    with pytest.raises(ValueError, match="export_winner_request_placement_mismatch"):
+        project_sealed_winner(receipt, plan, swapped)
+    with pytest.raises(ValueError, match="export_winner_replica_counts_mismatch"):
+        project_sealed_winner(receipt, plan, replace(request, sequences=(2, 0)))
+    changed = (replace(request.requests[0], context=64), *request.requests[1:])
+    with pytest.raises(ValueError, match="export_winner_request_views_mismatch"):
+        project_sealed_winner(receipt, plan, replace(request, requests=changed))
+
+
+def test_export_composes_inline_hf_config_without_case():
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+    from mindie_agent.sim.export.bundle import compose_export_case
+
+    config = {
+        "model_type": "llama", "torch_dtype": "bfloat16", "num_hidden_layers": 1, "hidden_size": 256, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "intermediate_size": 512, "vocab_size": 1024,
+    }
+    record, request = compose_export_case(
+        config, QWEN_DENSE_A3.chip, prompt_tokens=32, phase="decode",
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
+    assert record["model"] == "llama"
+    assert record["resolved_digest"]
+    assert request.context == 32

@@ -66,6 +66,7 @@ from mindie_agent.sim.ir.op_contracts import SequenceLengthPair
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.spec.types import DecodeRequest, PrefillRequest, VerifyRequest
 
@@ -107,11 +108,9 @@ def _kda_missing_l0_bindings(
     sc = sim.resolve_scenario(spec, enforce_production_admission=False)
     st = sim.resolve_step(sc, req)
     res = build_logical_graph(st)
-    bridge = res.bridge
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
+    built_graph = res
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False)
+    env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
     sp = st.scenario.speculation
     spec_contract = (
         SpeculativeContract("mtp", sp.proposal_tokens, sp.expected_acceptance_length)
@@ -119,31 +118,31 @@ def _kda_missing_l0_bindings(
         else SpeculativeContract("none", 0, 1.0)
     )
     g = LogicalModelGraph(
-        model_id=bridge.case.model.name,
+        model_id=built_graph.deployment.contract.model.name,
         checkpoint_quant=env.checkpoint_quant,
-        parallel=_build_parallel_topology(bridge, env),
+        parallel=_build_parallel_topology(built_graph.deployment, env),
         phase="prefill" if st.phase == "prefill" else "decode",
         role="colocated",
         batch_size=req.bs,
-        prompt_tokens=bridge.request.tokens,
-        context_tokens=bridge.request.context,
+        prompt_tokens=built_graph.request.tokens,
+        context_tokens=built_graph.request.context,
         speculative=spec_contract,
         nodes_by_rank=res.nodes_by_rank,
     )
     verify_state_and_event_invariants(g)
     src_boundary = StepBoundary(
-        bridge.request.phase, bridge.request.tokens, bridge.request.context, req.bs, bridge.request.scope,
+        built_graph.request.phase, built_graph.request.tokens, built_graph.request.context, req.bs, built_graph.request.scope,
     )
-    src_ctx = replace(ObligationDerivationContext.from_runtime(bridge.case.runtime), sample_prefill_logits=True)
-    ledger_req = replace(bridge.request, requests=(), requests_by_replica=tuple(sorted(bridge.request_views.items())))
-    ledger = derive_source_ledger(bridge.case.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary)
+    src_ctx = replace(ObligationDerivationContext.from_runtime(built_graph.deployment.runtime), sample_prefill_logits=True)
+    ledger_req = replace(built_graph.request, requests=(), requests_by_replica=tuple(sorted(dict(built_graph.request.requests_by_replica).items())))
+    ledger = derive_source_ledger(built_graph.deployment.contract.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary)
     packed = {
         (r, n.op_id): tuple(p.port for p in n.ports.packed_projection_slices)
         for r, ns in g.nodes_by_rank
         for n in ns
         if n.ports.packed_projection_slices
     }
-    bound = bind_logical_boundary(g, bridge.case.model, src_ctx, ledger_req, src_boundary, packed_projection_ports=packed)
+    bound = bind_logical_boundary(g, built_graph.deployment.contract.model, src_ctx, ledger_req, src_boundary, packed_projection_ports=packed)
     ext = [a.binding for _, rns in bound.nodes_by_rank for n in rns for a in n.source_bindings]
     miss_l0_linear = [
         f"{m.consumer_role}:{m.source_id}"
@@ -187,7 +186,10 @@ def test_linear_gdn_prefill_decode_verify_a5_and_a3_real_engine(sku: str) -> Non
     assert conv_pre.execution.kernels.value.recurrent.value.variant == "causal_conv_prefill"
     assert conv_pre.execution.kernels.value.recurrent.value.causal_conv.value.mode == "varlen"
     gdn_pre = _find_node(pre_nodes, "s0.l0.gdn")
-    assert gdn_pre.execution.kernels.value.recurrent.value.variant == "gdn_prefill_chunk64"
+    recurrent = gdn_pre.execution.kernels.value.recurrent.value
+    chunk = 64 if sku == "Ascend910_9362" else 32
+    assert recurrent.variant == f"gdn_prefill_chunk{chunk}"
+    assert recurrent.gdn.value.chunk_size == recurrent.gdn.value.bt == chunk
     if sku == "Ascend910_9362":
         op_ids = {n.op_id for n in pre_nodes}
         assert {
@@ -284,16 +286,16 @@ def test_linear_gdn_hybrid_traits_interleaved_and_unit_offset() -> None:
     assert _find_node(q4_l0, "s0.l1.gdn_qkvz").logical_inputs[0].shape[-1] == q4_sc.model_spec.hidden_size
 
     # Exercise interleaved gdn_layout via build_gdn_attention_layer directly (zero model-name branching).
-    bridge = q4_res.bridge
-    base_plan = bridge.case.model.layer_plans[0]
+    built_graph = q4_res
+    base_plan = built_graph.deployment.contract.model.layer_plans[0]
     interleaved_plan = replace(base_plan, gdn_layout="interleaved", norm_unit_offset=False)
-    views = bridge.request_views[0]
+    views = dict(built_graph.request.requests_by_replica)[0]
     q_lens = tuple(v.q_len for v in views)
     ctx_lens = tuple(v.context for v in views)
     seq_lens = tuple(v.q_len + v.context for v in views)
     active_tokens = sum(q_lens)
     rctx = ReplicaBuildContext(
-        scenario=q4_sc, step=q4_step, bundle=bridge, model=bridge.case.model, replica=0,
+        scenario=q4_sc, step=q4_step, runtime=built_graph.deployment.runtime, machine=built_graph.deployment.contract.hardware, request_views=dict(built_graph.request.requests_by_replica), model=built_graph.deployment.contract.model, replica=0,
         stage=0, role="decode", views=views, request_ids=tuple(v.request_id for v in views),
         active_tokens=active_tokens, padded_tokens=active_tokens, logit_rows=len(views),
         q_lens=q_lens, context_lens=ctx_lens, seq_lens=seq_lens,
@@ -415,14 +417,12 @@ def test_linear_kda_verify_recover_ssm_transaction_and_conservation() -> None:
         admission_tier="counterfactual_hypothesis", expert=sim.ExpertOverrides(layers=1),
     ), enforce_production_admission=False)
     res = build_logical_graph(sim.resolve_step(sc, sim.VerifyRequest(bs=4, ctx=512, proposal_tokens=3, accepted_tokens=2)))
-    bridge = res.bridge
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
+    built_graph = res
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False)
+    env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
     tampered_graph = LogicalModelGraph(
-        model_id=bridge.case.model.name, checkpoint_quant=env.checkpoint_quant,
-        parallel=_build_parallel_topology(bridge, env), phase="decode", role="colocated",
+        model_id=built_graph.deployment.contract.model.name, checkpoint_quant=env.checkpoint_quant,
+        parallel=_build_parallel_topology(built_graph.deployment, env), phase="decode", role="colocated",
         batch_size=4, prompt_tokens=16, context_tokens=512,
         speculative=SpeculativeContract("mtp", 3, 2.5),
         nodes_by_rank=((0, tampered_nodes),),

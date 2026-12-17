@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
@@ -22,7 +21,6 @@ from mindie_agent.sim.ir.leaf_specs import MatrixKernelSpec, VectorNormKernelSpe
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model_types import AuxiliarySpec
 from mindie_agent.sim.schema.step import StepRequest
 from tests.sim.prediction._helpers import (
     PredStepEvaluation,
@@ -106,14 +104,14 @@ def test_k31_a5_w4a8mxfp_gated_dsa_parity_dcp1_bf16_and_dcp2_c8kv() -> None:
     assert "k_weights_proj" in by_suffix_1
     assert isinstance(by_suffix_1["k_weights_proj"].spec, MatrixKernelSpec)
     assert by_suffix_1["k_weights_proj"].spec.dtype_b == "bf16"
-    assert isinstance(by_suffix_1["output_gate"].spec, MatrixKernelSpec)
-    assert by_suffix_1["output_gate"].spec.dtype_b == "bf16"
-    assert isinstance(by_suffix_1["output"].spec, MatrixKernelSpec)
-    assert by_suffix_1["output"].spec.dtype_b == "bf16"
-    assert not any(
-        op.occurrence_key[-1].endswith((".output_gate_quant", ".output_quant"))
-        for op in l3_dcp1
-    )
+    gate, mix, output = (by_suffix_1[name] for name in ("mla_g", "gated_output", "o_proj"))
+    for projection in (gate, output):
+        assert isinstance(projection.spec, MatrixKernelSpec)
+        assert projection.spec.dtype_a == projection.spec.dtype_b == "bf16"
+    gate_input, = (port for port in mix.input_ports if port.port_name == "gate")
+    assert gate_input.producer_op_id == gate.occurrence_key[-1]
+    assert output.input_ports[0].producer_op_id == mix.occurrence_key[-1]
+    assert not {"mla_g_quant", "o_proj_quant"}.intersection(by_suffix_1)
     _assert_flash_gate_ssa_preserved(kernels_dcp1)
 
     case_dcp2 = compose_pred_case(_CURATED_K31_MXFP, _A5, options={
@@ -249,21 +247,15 @@ def test_glm53_flash_nope_has_no_hadamard_and_stays_native_decomposed_on_a5() ->
     assert "index_key_hadamard" not in suffixes
 
 
-def _attach_dspark_swa(case):
-    companion = kimi_dspark_for_checkpoint(case.model, _SWA_DRAFT)
-    assert companion.present
-    aux = case.model.auxiliary.value if case.model.auxiliary.present else AuxiliarySpec()
-    return replace(case, model=replace(case.model, auxiliary=Slot.of(replace(aux, dspark=companion))))
-
-
 def test_paired_sfa_ngp19_allows_a3_bf16_dspark_swa2048_dcp4_and_rejects_true_ngps() -> None:
-    a3_swa_dcp4 = _attach_dspark_swa(compose_pred_case("kimi-k3.1", _A3, options={
+    a3_swa_dcp4 = compose_pred_case("kimi-k3.1", _A3, options={
         "admission_mode": _PROBE, "layers": 13, "tp": 4, "dp": 1, "ep": 4, "dcp": 4,
         "quant": "bf16", "kv_cache_dtype": "bf16", "indexer_kv_dtype": "int8",
         "spec_method": "dspark", "draft_model": _SWA_DRAFT,
         "mtp_proposal_tokens": 6, "mtp_acceptance_length": 3,
         "graph_capture_mode": "none", "prompt_tokens": 4096, "output_tokens": 8,
-    }))
+    })
+    assert a3_swa_dcp4.model.auxiliary.value.dspark.value.checkpoint_repo == _SWA_DRAFT
     _, plan, _ = _compile_rank0(a3_swa_dcp4, context=4096, sequences=4)
     assert plan.kernels_by_rank
 
@@ -274,13 +266,14 @@ def test_paired_sfa_ngp19_allows_a3_bf16_dspark_swa2048_dcp4_and_rejects_true_ng
     with pytest.raises(ModelingError, match=r"NGP#19:paired_sfa_dcp_requires_native_c8_or_fp8_kv"):
         validate_dcp_cache(a5_mxfp.model, 2, "bf16")
 
-    a3_swa_dcp1 = _attach_dspark_swa(compose_pred_case("kimi-k3.1", _A3, options={
+    a3_swa_dcp1 = compose_pred_case("kimi-k3.1", _A3, options={
         "admission_mode": _PROBE, "layers": 13, "tp": 4, "dp": 1, "ep": 4, "dcp": 1,
         "quant": "bf16", "kv_cache_dtype": "bf16", "indexer_kv_dtype": "int8",
         "spec_method": "dspark", "draft_model": _SWA_DRAFT,
         "mtp_proposal_tokens": 6, "mtp_acceptance_length": 3,
         "graph_capture_mode": "none", "prompt_tokens": 4096, "output_tokens": 8,
-    }))
+    })
+    assert a3_swa_dcp1.model.auxiliary.value.dspark.value.checkpoint_repo == _SWA_DRAFT
     with pytest.raises(ModelingError, match="paired_sfa_draft_swa_requires_separate_unsharded_cache"):
         resolve_pred_environment(
             a3_swa_dcp1,

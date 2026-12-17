@@ -668,15 +668,25 @@ class AssignmentCounts:
 class ExpertAssignmentLedger:
     """Integer source and destination counts before transport costing."""
 
-    basis: Literal["forced_balanced_integer_counts", "source_force_eplb_masked_integer_counts",
-                   "explicit_token_routing_integer"]
+    basis: Literal[
+        "forced_balanced_integer_counts",
+        "source_force_eplb_masked_integer_counts",
+        "continuous_balanced_integer_counts",
+        "grouped_balanced_integer_counts",
+        "explicit_token_routing_integer",
+    ]
     global_tokens: int
     global_expert_rows: tuple[int, ...]
     local_expert_rows: tuple[int, ...]
     rank_assignment_rows: tuple[int, ...]
     expert_placement: Literal["strided_ep", "contiguous_ep", "explicit"]
-    communication_assumption: Literal["uniform_peer_payload", "source_cursor_and_active_mask_exact_integer_matrix",
-                                     "integer_token_source_to_physical_ep_destination"]
+    communication_assumption: Literal[
+        "uniform_peer_payload",
+        "source_cursor_and_active_mask_exact_integer_matrix",
+        "continuous_cursor_exact_integer_matrix",
+        "grouped_token_destination_exact_matrix",
+        "integer_token_source_to_physical_ep_destination",
+    ]
     shortcut_expert_rows: tuple[int, ...] = ()
     rank_expert_rows: tuple[tuple[int, ...], ...] = ()
     peer_assignment_rows: tuple[tuple[int, ...], ...] = ()

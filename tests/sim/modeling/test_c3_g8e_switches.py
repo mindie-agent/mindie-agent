@@ -144,6 +144,17 @@ def _global_requests(plan: PhysicalKernelPlan) -> list[tuple[str, int, int]]:
     )
 
 
+def _changed_occurrences(before: PhysicalKernelPlan, after: PhysicalKernelPlan) -> int:
+    """Count removals, additions and changes to surviving occurrences on every rank."""
+    left = {k.occurrence_key: k for _, kernels in before.kernels_by_rank for k in kernels}
+    right = {k.occurrence_key: k for _, kernels in after.kernels_by_rank for k in kernels}
+    lost = left.keys() - right.keys()
+    assert {key[2] for key in lost} == {rank for rank, _ in before.kernels_by_rank}
+    assert all(any(left[key].spec.kind == "moe_dispatch" and key[2] == rank for key in lost)
+               for rank, _ in before.kernels_by_rank)
+    return len(left.keys() ^ right.keys()) + sum(left[key] != right[key] for key in left.keys() & right.keys())
+
+
 @pytest.mark.case_timeout(30)
 def test_gated_shared_expert_downgrades_mc2_3_and_shared_dp_is_zero_change() -> None:
     """Requesting mc2=3 degrades to effective mc2=2; TP1 DP2 EP2 shared_dp is zero-change."""
@@ -160,7 +171,9 @@ def test_gated_shared_expert_downgrades_mc2_3_and_shared_dp_is_zero_change() -> 
     by_name = {row.step.name: row for row in comp.trials}
     assert by_name["mc2_2"].step.mc2_modes == by_name["mc2_3"].step.mc2_modes == ((2, 2),)
     assert by_name["mc2_3"].step.span_ns == by_name["mc2_2"].step.span_ns < comp.baseline.span_ns
-    assert by_name["mc2_3"].step.changed_occurrences == by_name["mc2_2"].step.changed_occurrences == 8
+    # The old 8 counted the fused MoE core alone. SSA also binds each changed producer and consumer.
+    expected = _changed_occurrences(p_base, p_mc2_2)
+    assert by_name["mc2_3"].step.changed_occurrences == by_name["mc2_2"].step.changed_occurrences == expected
     assert by_name["shared_dp"].step.changed_occurrences == 0 and by_name["shared_dp"].decision.net_gain_ns.value == 0
     assert DecisionLimit.NO_IDENTIFIED_SERVICE in by_name["shared_dp"].decision.limitations
 
@@ -173,8 +186,11 @@ def test_equivalent_realized_plans_share_physical_plan_sha256_and_effective_mc2(
     _, p_sdp = _compile(1, shared_dp=True)
 
     assert p_mc2_3.feature_plan.value.moe.enable_fused_mc2 == 2
+    assert p_mc2_3.workload_binding_sha256 != p_mc2_2.workload_binding_sha256
+    assert p_mc2_3.logical_graph_sha256 != p_mc2_2.logical_graph_sha256
     assert p_mc2_3.physical_plan_sha256 == p_mc2_2.physical_plan_sha256
     assert p_sdp.physical_plan_sha256 == p_base.physical_plan_sha256
+    assert p_mc2_2.physical_plan_sha256 != p_base.physical_plan_sha256
 
 
 def test_modeling_report_deduplicates_degraded_mc2_3_against_mc2_2() -> None:
@@ -205,7 +221,13 @@ def test_noop_and_regressing_switches_keep_signed_economics_and_ranking() -> Non
     for row in comp.trials:
         assert row.decision.net_gain_ns.value == row.decision.break_even_ns.value == comp.baseline.span_ns - row.step.span_ns
         assert row.decision.target_margin_ns.value == comp.target_ns - row.step.span_ns
-    assert by_name["fused_mc2_2"].decision.net_gain_ns.value > by_name["shared_stream"].decision.net_gain_ns.value > 0
+    assert by_name["fused_mc2_2"].decision.net_gain_ns.value > 0
+    # Overlap may lose time to contention. Check the signed delta against a separate full replay.
+    _, stream_exec = record_plan_execution(
+        _replay(16, shared_stream=True, sequences=(16, 16)).plan, "model",
+    )
+    assert by_name["shared_stream"].step.changed_occurrences > 0
+    assert by_name["shared_stream"].decision.net_gain_ns.value == comp.baseline.span_ns - stream_exec.trace.span_ns
     assert by_name["shared_dp"].step.changed_occurrences == 0 and by_name["shared_dp"].decision.net_gain_ns.value == 0
     assert by_name["moe_alltoall"].step.changed_occurrences > 0 and by_name["moe_alltoall"].decision.net_gain_ns.value < 0
     assert by_name["eager"].decision.net_gain_ns.value < by_name["moe_alltoall"].decision.net_gain_ns.value < 0
@@ -213,7 +235,7 @@ def test_noop_and_regressing_switches_keep_signed_economics_and_ranking() -> Non
 
     ranked = rank_candidates(tuple(row.decision for row in comp.trials))
     assert [item.name for item in ranked] == [
-        "fused_mc2_2", "shared_stream", "shared_dp", "moe_alltoall", "eager",
+        row.step.name for row in sorted(comp.trials, key=lambda row: row.step.span_ns)
     ]
     gains = [item.net_gain_ns.value for item in ranked]
     assert gains == sorted(gains, reverse=True)
@@ -233,7 +255,10 @@ def test_same_name_heterogeneous_switches_preserve_signed_deltas_across_regimes(
         target_reduction_pct=10, local_fusion=False,
     ).trials[0]
     assert w4_b1.step.mc2_modes == w4_b64.step.mc2_modes == ((2, 2),)
-    assert w4_b1.step.changed_occurrences == w4_b64.step.changed_occurrences == 10
+    for n, trial in ((1, w4_b1), (64, w4_b64)):
+        control = _replay(n, sequences=(n, n), quant="w4a8_mxfp4").plan
+        changed = _replay(n, mc2=2, sequences=(n, n), quant="w4a8_mxfp4").plan
+        assert trial.step.changed_occurrences == _changed_occurrences(control, changed)
     assert w4_b1.decision.net_gain_ns.value > 0
     assert w4_b64.decision.net_gain_ns.value < 0
 

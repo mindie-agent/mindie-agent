@@ -27,6 +27,9 @@ from typing import Literal
 
 from mindie_agent.sim.catalog.cache_sizes import (
     LINEAR_ATTENTION_KINDS,
+    MX_GROUP_SIZE,
+    MXFP4_DTYPES,
+    MXFP8_DTYPES,
     _ceil_div,
     exact_element_bytes,
 )
@@ -507,6 +510,22 @@ def _lookup_region_decl(
     return EMPTY_SLOT
 
 
+def index_storage_format(dtype: str, scale: str, width: int) -> CacheFormat:
+    """Split MX transport types into payload containers and group scales exactly once."""
+    dtype, scale = dtype.strip().lower(), scale.strip().lower()
+    if dtype in MXFP4_DTYPES or dtype in MXFP8_DTYPES:
+        if scale not in {"", "none", "e8m0", "fp8_e8m0", "uint8"}:
+            raise ModelingError(f"index_mx_scale_must_be_e8m0:{dtype}:{scale}")
+        # quantize_mxfp4_indexer packs two E2M1 values in each uint8.
+        # exact_element_bytes(MX*) already includes the E8M0 bytes.
+        if dtype in MXFP4_DTYPES:
+            return CacheFormat("uint8", MX_GROUP_SIZE, MXFP_KV_SCALE_DTYPE, packed_elements=2)
+        return CacheFormat(MXFP_KV_PAYLOAD_DTYPE, MX_GROUP_SIZE, MXFP_KV_SCALE_DTYPE)
+    if scale and scale != "none" and width > 0:
+        return CacheFormat(dtype, width, scale)
+    return CacheFormat(dtype)
+
+
 def _parse_format_dict(raw: JsonObject, region: str) -> CacheFormat:
     if set(raw) - ALLOWED_CACHE_REPR_FIELDS:
         raise ModelingError("cache_representation_fields_unknown:" + region)
@@ -535,6 +554,13 @@ def _parse_format_dict(raw: JsonObject, region: str) -> CacheFormat:
     alignment = raw.get("alignment", 1)
     if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment < 1:
         raise ModelingError("cache_representation_alignment_invalid:" + region)
+    if region == "index_k" and (dtype.lower() in MXFP4_DTYPES or dtype.lower() in MXFP8_DTYPES):
+        if group not in {0, MX_GROUP_SIZE} or packed != 1:
+            raise ModelingError(f"index_mx_group_or_packing_invalid:{dtype}:{group}:{packed}")
+        return replace(
+            index_storage_format(dtype, scale, group),
+            suffix_elements=suffix, suffix_dtype=suffix_dtype, alignment=alignment,
+        )
     return CacheFormat(dtype, group, scale, suffix, suffix_dtype, packed, alignment)
 
 
@@ -926,6 +952,7 @@ def _layer_checkpoint_for_cache(
     custom_index = (
         _lookup_region_decl(model, "index_k", plan=Slot.of(plan), phase=phase).present
         or (bool(idx_raw) and idx_raw not in _SCHEMA_CACHE_TAGS)
+        or (idx_fmt.present and idx_fmt.value.scale_dtype == MXFP_KV_SCALE_DTYPE)
         or (idx_raw in {"FP32", "FLOAT32"} and native_dtype != "fp32")
     )
     if not idx_fmt.present:
@@ -1163,9 +1190,7 @@ def _resolve_index_cache_format(model: ModelSpec, plan: LayerPlan, *, phase: str
             raise ModelingError(f"cache_index_dtype_required:layer={plan.index}")
         return EMPTY_SLOT
     idx_scale = str((quant.index_scale_dtype if quant is not None else "") or "none").strip().lower()
-    if idx_scale and idx_scale != "none" and int(plan.index_dim) > 0:
-        return Slot.of(CacheFormat(idx_dtype, int(plan.index_dim), idx_scale))
-    return Slot.of(CacheFormat(idx_dtype))
+    return Slot.of(index_storage_format(idx_dtype, idx_scale, int(plan.index_dim)))
 
 
 _DRAFT_CACHE_SCOPES = frozenset({"draft", "mtp", "dspark", "standalone_draft"})

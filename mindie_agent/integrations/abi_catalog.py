@@ -11,9 +11,13 @@
 """Read-only eligibility projection of the sealed Sim CANN matrices."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.cann_abi import parse_cann_version
+
+_UnavailableReason: TypeAlias = Literal[
+    "symbol_uncatalogued", "release_outside_abi_window", "optional_provider_missing", "device_unavailable",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,10 +26,7 @@ class AbiEligibilityView:
     min_version: str | None = None
     verified_versions: tuple[str, ...] = ()
     device_kernel_expansion: tuple[str, ...] = ()
-    fallback_reason: Literal[
-        "symbol_uncatalogued", "release_outside_abi_window", "optional_provider_missing",
-        "device_unavailable",
-    ] | None = None
+    fallback_reason: _UnavailableReason | None = None
     verification_basis: Literal[
         "verified_shipping", "range_inferred_shipping", "unverified"
     ] = "unverified"
@@ -48,7 +49,7 @@ def resolve_abi_eligibility(
     available = tuple(entry for entry in device_entries if not entry.optional_provider_pkg.present
                       or entry.optional_provider_pkg.value in installed_providers)
     basis = {entry.verification_basis(version).value for entry in available}
-    reason = (
+    reason: _UnavailableReason | None = (
         None if available else "optional_provider_missing" if device_entries
         else "device_unavailable" if window else "release_outside_abi_window"
     )

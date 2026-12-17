@@ -20,6 +20,7 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 )
 from mindie_agent.sim.catalog.ops import packed_weight_bytes
 from mindie_agent.sim.frontend.ffn_moe_comm import balanced_expert_rows
+from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.sim.prediction.call_builders import build_native_call
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.graph_analysis import analysis_view
@@ -28,6 +29,7 @@ from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_token
 from mindie_agent.sim.prediction.scheduler.progress import Progress
 from mindie_agent.sim.primitives import load_primitives, load_tilelang_calibration
 from mindie_agent.sim.resolve.stack_solvers import mega_moe_model_eligible
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 from tests.subgraph_guards._helpers import (
     SKU_A2,
@@ -98,18 +100,22 @@ def test_a6_forced_eplb_topologies() -> None:
     ):
         label = f"{model} DP{dp}/TP{tp}/EP{ep}"
         spec = build_spec(model, DT, dp=dp, tp=tp, ep=ep, sp=False, graph_capture="eager", fused_mc2=0, moe_comm_mode="alltoall", layers=4)
-        built = build_clean_graph(spec, DecodeRequest(bs=batch, ctx=1024))
-        parallel = built.bridge.case.runtime.parallel
+        built = build_clean_graph(spec, DecodeRequest(bs=batch // dp, ctx=1024))
+        parallel = built.deployment.runtime.parallel
         assert (parallel.dp, parallel.tp, parallel.ep) == (dp, tp, ep), label
         assert len(built.nodes_by_rank) == dp, label
         for replica, nodes in built.nodes_by_rank:
-            assert len(built.bridge.request_views[replica]) == batch // dp, label
-            reductions = [n for n in nodes if n.semantic_kind == "allreduce" and n.op_id.endswith(".attn_allreduce")]
-            assert bool(reductions) == (tp > 1), label
+            assert len(dict(built.request.requests_by_replica)[replica]) == batch // dp, label
+            reductions = [
+                n for n in nodes if (n.semantic_kind == "allreduce" and n.op_id.endswith(".attn_allreduce"))
+                or (n.semantic_kind == "reduce_scatter" and n.op_id.endswith(".sp_post_attn_reduce_scatter"))
+            ]
+            assert [n.layer_idx for n in reductions] == (list(range(4)) if tp > 1 else []), label
+            assert all(n.sharding.comm_group_size.value == tp for n in reductions), label
             if tp == 1:
                 assert not any(n.semantic_kind == "allreduce" for n in nodes), label
-            assert find_op_suffix(nodes, ".moe_dispatch", layer=1).semantic_kind == "alltoall", label
-            assert find_op_suffix(nodes, ".moe_combine", layer=1).semantic_kind == "alltoall", label
+            assert find_op_suffix(nodes, ".dispatch", layer=1).semantic_kind == "alltoall", label
+            assert find_op_suffix(nodes, ".combine", layer=1).semantic_kind == "alltoall", label
         rows = balanced_expert_rows(batch * top_k // ep, experts // ep)
         assert sum(rows) * ep == batch * top_k, label
 
@@ -137,14 +143,17 @@ def test_a6_kda_speculation_and_dspark_companions() -> None:
                     spec_method="dspark", proposal_tokens=proposals, acceptance_length=float(accepted),
                     recover_ssm=True, layers=4, stack_pin="nightly",
                 ),
-                VerifyRequest(bs=16, ctx=1024, proposal_tokens=proposals, accepted_tokens=accepted - 1),
+                VerifyRequest(bs=4, ctx=1024, proposal_tokens=proposals, accepted_tokens=accepted - 1),
             )
-            assert {(v.q_len, v.draft_proposal_tokens, v.draft_advanced_tokens) for v in built.bridge.request_views[0]} == {
-                (1, proposals, accepted),
+            assert {(v.q_len, v.draft_proposal_tokens, v.draft_advanced_tokens) for v in dict(built.request.requests_by_replica)[0]} == {
+                (1 + proposals, proposals, accepted),
             }, label
             nodes = rank_nodes(built.nodes_by_rank, 0)
-            assert any(n.semantic_kind == "kda" and n.layer_idx == 0 for n in nodes), label
-            assert any(n.semantic_kind == "recover_ssm" for n in nodes), label
+            # RecoverSSM fuses the KDA recurrence and speculative state
+            # verification. A second standalone scan would double-charge it.
+            scan, = (n for n in nodes if n.semantic_kind == "recover_ssm" and n.layer_idx == 0)
+            assert scan.execution.lowering.native_kind.value.value == "_kda_recoverssm_verify_kernel", label
+            assert not any(n.semantic_kind == "kda" and n.layer_idx == 0 for n in nodes), label
             assert any(n.semantic_kind == "acceptance" for n in nodes), label
 
             active = Memory(parsed).cache_pool_breakdown(1024, padded=True)
@@ -165,12 +174,13 @@ def test_a6_kda_speculation_and_dspark_companions() -> None:
 def test_a6_dspark_standalone_and_context_prepare() -> None:
     for draft, kind in (("kimi-k3-dspark", "gqa"), ("kimi-k3-dspark-block5", "mla")):
         spec = build_spec(draft, DT, dp=2, tp=2, ep=1)
-        model = resolve_contracts(spec).case.model
+        with pytest.raises(ModelingError, match=f"model_standalone_draft_unsupported:{draft}"):
+            resolve_contracts(spec)
+        model = load_model(draft)
         assert model.is_standalone_draft and model.layers == 5, draft
         assert {plan.attention for plan in model.layer_plans} == {kind}, draft
-        nodes = rank_nodes(build_clean_graph(spec, DecodeRequest(bs=2, ctx=1024)).nodes_by_rank, 0)
-        assert {n.layer_idx for n in nodes if n.semantic_kind == kind} == set(range(5)), draft
-        assert not any(n.semantic_kind == "grouped_gemm" for n in nodes), draft
+        assert {i for i, layer in enumerate(model.layer_plans) if layer.attention == kind} == set(range(5)), draft
+        assert not any(layer.num_experts for layer in model.layer_plans), draft
 
 
 def test_a6_kda_pcp_and_mla_dcp_collectives() -> None:
@@ -214,7 +224,7 @@ def test_a6_aclgraph_sequence_parallel_and_mc2() -> None:
         assert (built.step.scenario.capture.capture_mode == "full") == (mode == "full")
         nodes = rank_nodes(built.nodes_by_rank, 0)
         expected_comm = "mc2_protocol" if mc2 else "alltoall"
-        assert find_op_suffix(nodes, ".moe_dispatch", layer=1).semantic_kind == expected_comm
+        assert find_op_suffix(nodes, ".dispatch", layer=1).semantic_kind == expected_comm
 
 
 def test_a6_mxfp4_megamoe_eligibility() -> None:

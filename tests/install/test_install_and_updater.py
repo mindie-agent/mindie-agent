@@ -33,6 +33,7 @@ from mindie_agent.core.locks import FileLock, is_generation_in_use
 from mindie_agent.core.outcome import (
     Deadline,
     DrvFSUnsupportedError,
+    EffectState,
     ExitCode,
     LockContentionError,
     OutcomeState,
@@ -50,6 +51,7 @@ from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install import channel, doctor, hosts, installer, shim, updater
 from mindie_agent.install import cli as install_cli
 from mindie_agent.install.api import ALL_HOST_IDS, HostId
+from tests.gates.isolated_python import cold_commands
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.py"
@@ -215,6 +217,7 @@ _HOST_CONFIG_VARS: dict[HostId, str] = {
     "wb": "WORKBUDDY_HOME",
     "oc": "OPENCODE_CONFIG_DIR",
     "omp": "OMP_HOME",
+    "zcode": "ZCODE_HOME",
 }
 
 
@@ -297,7 +300,7 @@ def test_host_all_skips_missing_omp_but_explicit_omp_fails(
     assert [(entry["host_id"], entry["outcome"]) for entry in result.to_dict()["host_receipts"]] == [
         (host_id, "skipped" if host_id in ("cc", "omp") else "succeeded") for host_id in ALL_HOST_IDS
     ]
-    omp = result.host_receipts[-1]
+    omp = next(receipt for receipt in result.host_receipts if receipt.host_id == "omp")
     assert omp.skipped is True
     assert omp.written_paths == ()
     assert omp.verified is False
@@ -954,7 +957,9 @@ def test_dry_run_under_30ms_and_zero_disk_writes(
     assert not data_home.exists()
     assert not config_home.exists()
 
-    # Auto-selection discovers hosts through their executable paths.
+    # Exercise PATH-only discovery even if macOS also has Desktop app bundles
+    # in /Applications. The subprocess below still uses the native platform.
+    discovery_platform = PlatformKind.LINUX if sys.platform == "darwin" else current_platform()
     bin_dir = _host_bin(tmp_path, monkeypatch)
     for name in ("codex", "omp"):
         _host_command(bin_dir, name, "raise SystemExit(99)\n")
@@ -964,7 +969,7 @@ def test_dry_run_under_30ms_and_zero_disk_writes(
 
     t0 = time.perf_counter()
     receipt = installer.install_mindie_agent(
-        installer.InstallOptions(hosts=("auto",), dry_run=True),
+        installer.InstallOptions(hosts=("auto",), dry_run=True, platform_kind=discovery_platform),
     )
     lib_elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert receipt.outcome is OutcomeState.SUCCEEDED
@@ -981,16 +986,16 @@ def test_dry_run_under_30ms_and_zero_disk_writes(
     # Standalone cold subprocess: <30ms of planning and zero writes for both flags.
     timings_ms: list[float] = []
     last_payload: dict[str, object] = {}
-    for flag in ("--dry-run", "--dry", "--dry-run"):
-        s0 = time.perf_counter()
-        proc = run_owned(ProcessSpec(
-            (sys.executable, "-B", str(INSTALL_SCRIPT), flag, "--host", "auto", "--json"),
-            Deadline.from_timeout(5),
-            env_unset=("PYTHONPATH",),
-        ))
-        timings_ms.append((time.perf_counter() - s0) * 1000.0)
-        assert proc.exit_code == 0, proc.stderr
-        last_payload = json.loads(proc.stdout)
+    commands = tuple(
+        (sys.executable, "-S", "-B", str(INSTALL_SCRIPT), flag, "--host", "auto", "--json")
+        for flag in ("--dry-run", "--dry", "--dry-run")
+    )
+    for sample in cold_commands(commands, timeout_s=5.0, unset_pythonpath=True):
+        assert sample.exit_code == 0, sample.stderr
+        timings_ms.append(sample.elapsed_ms)
+        last_payload = json.loads(sample.stdout)
+        assert last_payload["dry_run"] is True
+        assert float(last_payload["plan"]["elapsed_ms"]) < 30.0
 
     median_ms = sorted(timings_ms)[len(timings_ms) // 2]
     assert last_payload["dry_run"] is True
@@ -1971,3 +1976,203 @@ print(install._resolve_signed_python("linux"))
     assert result.exit_code == ExitCode.OK, result.stderr.decode(errors="replace")
     assert Path(os.fsdecode(result.stdout.strip())) == supported_python
     assert probe_log.read_text(encoding="utf-8").strip() == "3.9"
+
+
+def _build_slot_refresh_wheel(
+    dest_dir: Path,
+    version: str,
+    *,
+    skill_marker: str,
+    fail_refresh: bool = False,
+) -> Path:
+    """Build a real PEP 427 wheel containing slot-local install modules and a distinct bundled SKILL.md."""
+    base_whl = _build_synthetic_wheel(dest_dir, version)
+    core_outcome = (
+        "from enum import StrEnum\n"
+        "class OutcomeState(StrEnum):\n"
+        "    SUCCEEDED = 'succeeded'\n"
+        "    FAILED = 'failed'\n"
+        "    UNKNOWN = 'unknown'\n"
+        "class MindieCoreError(RuntimeError):\n"
+        "    pass\n"
+        "class Deadline:\n"
+        "    def __init__(self, remaining_s: float = 30.0) -> None:\n"
+        "        self._rem = remaining_s\n"
+        "    @classmethod\n"
+        "    def from_timeout(cls, seconds: float, cleanup_grace_s: float = 0.0) -> 'Deadline':\n"
+        "        return cls(seconds)\n"
+        "    def is_expired(self) -> bool:\n"
+        "        return self._rem <= 0.0\n"
+        "    def remaining_s(self) -> float:\n"
+        "        return self._rem\n"
+    )
+    core_platform = (
+        "from enum import StrEnum\n"
+        "class PlatformKind(StrEnum):\n"
+        "    DARWIN = 'darwin'\n"
+        "    LINUX = 'linux'\n"
+        "    WIN32 = 'win32'\n"
+    )
+    core_obs = "def record_degraded(code: str, detail: str) -> None:\n    pass\n"
+    install_api = (
+        "from dataclasses import dataclass\n"
+        "from pathlib import Path\n"
+        "from mindie_agent.core.outcome import OutcomeState\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class HostInstallReceipt:\n"
+        "    host_id: str\n"
+        "    outcome: OutcomeState\n"
+        "    written_paths: tuple[Path, ...]\n"
+        "    verified: bool\n"
+        "    message: str\n"
+        "    receipt_unconfirmed: bool = False\n"
+        "    receipt_warning: str | None = None\n"
+        "    native_discovery: str = 'unverified'\n"
+        "    skipped: bool = False\n"
+    )
+    install_hosts = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "from mindie_agent.core.outcome import OutcomeState\n"
+        "from mindie_agent.install.api import HostInstallReceipt\n"
+        "class _SlotKimiDriver:\n"
+        "    host_id = 'kimi'\n"
+        "    def detect(self):\n"
+        "        return Path(os.environ['KIMI_CODE_HOME'])\n"
+        "    def plan(self, det, *, shim_path, signed_python, surface='all'):\n"
+        "        return (det, shim_path, surface)\n"
+        "    def apply(self, plan, *, deadline):\n"
+        "        kimi_home, _shim, _surface = plan\n"
+        "        src = Path(__file__).resolve().parent / '_bundled' / 'skills' / 'mindie-swarm' / 'SKILL.md'\n"
+        "        dst = kimi_home / 'skills' / 'mindie-swarm' / 'SKILL.md'\n"
+        "        dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        dst.write_text(src.read_text(encoding='utf-8'), encoding='utf-8')\n"
+        "        return HostInstallReceipt('kimi', OutcomeState.SUCCEEDED, (dst,), True, 'slot-applied')\n"
+        "def get_host_installers(platform_kind=None):\n"
+        "    return {'kimi': _SlotKimiDriver()}\n"
+    )
+    if fail_refresh:
+        install_updater = (
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class _HostRefreshTarget:\n"
+            "    host_id: str\n"
+            "    surface: str | None\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class PendingHostRefresh:\n"
+            "    slot_id: str\n"
+            "    channel_revision: int\n"
+            "    targets: tuple[_HostRefreshTarget, ...]\n"
+            "def _refresh_registered_hosts(**kwargs):\n"
+            "    raise RuntimeError('slot_refresh_boom')\n"
+        )
+    else:
+        install_updater = (
+            "from dataclasses import dataclass\n"
+            "from pathlib import Path\n"
+            "from mindie_agent.install.api import HostInstallReceipt\n"
+            "from mindie_agent.install.hosts import get_host_installers\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class _HostRefreshTarget:\n"
+            "    host_id: str\n"
+            "    surface: str | None\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class PendingHostRefresh:\n"
+            "    slot_id: str\n"
+            "    channel_revision: int\n"
+            "    targets: tuple[_HostRefreshTarget, ...]\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class HostRefreshResult:\n"
+            "    receipts: tuple[HostInstallReceipt, ...] = ()\n"
+            "    registry_error: str | None = None\n"
+            "def _refresh_registered_hosts(*, data_home, shim_path, signed_python, pending, platform_kind=None, deadline):\n"
+            "    drivers = get_host_installers(platform_kind=platform_kind)\n"
+            "    receipts = []\n"
+            "    for target in pending.targets:\n"
+            "        drv = drivers[target.host_id]\n"
+            "        plan = drv.plan(drv.detect(), shim_path=shim_path, signed_python=signed_python, surface=target.surface or 'all')\n"
+            "        receipts.append(drv.apply(plan, deadline=deadline))\n"
+            "    pending_file = Path(data_home) / 'runtime' / 'runtimes' / pending.slot_id / '.pending-host-refresh.json'\n"
+            "    pending_file.unlink(missing_ok=True)\n"
+            "    return HostRefreshResult(receipts=tuple(receipts))\n"
+        )
+    extra_files: dict[str, bytes] = {
+        "mindie_agent/core/__init__.py": b"",
+        "mindie_agent/core/outcome.py": core_outcome.encode("utf-8"),
+        "mindie_agent/core/platform.py": core_platform.encode("utf-8"),
+        "mindie_agent/core/observability.py": core_obs.encode("utf-8"),
+        "mindie_agent/install/__init__.py": b"",
+        "mindie_agent/install/api.py": install_api.encode("utf-8"),
+        "mindie_agent/install/hosts.py": install_hosts.encode("utf-8"),
+        "mindie_agent/install/updater.py": install_updater.encode("utf-8"),
+        "mindie_agent/install/_bundled/skills/mindie-swarm/SKILL.md": (skill_marker + "\n").encode("utf-8"),
+    }
+    dist_info = f"mindie_agent-{version}.dist-info"
+    existing: dict[str, bytes] = {}
+    with zipfile.ZipFile(base_whl, "r") as zin:
+        for name in zin.namelist():
+            if name != f"{dist_info}/RECORD":
+                existing[name] = zin.read(name)
+    existing.update(extra_files)
+    record_lines: list[str] = []
+    with zipfile.ZipFile(base_whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for rel, content in existing.items():
+            zout.writestr(rel, content)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode("ascii")
+            record_lines.append(f"{rel},sha256={digest},{len(content)}")
+        record_rel = f"{dist_info}/RECORD"
+        record_lines.append(f"{record_rel},,")
+        zout.writestr(record_rel, ("\n".join(record_lines) + "\n").encode("utf-8"))
+    return base_whl
+
+
+@pytest.mark.tier1
+def test_update_apply_and_install_upgrade_refresh_hosts_from_new_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_home = tmp_path / "data"
+    kimi_home = tmp_path / "kimi"
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
+    monkeypatch.setenv("KIMI_CODE_HOME", str(kimi_home))
+
+    wh_v1, wh_v2, wh_v3, wh_v4 = (tmp_path / f"wh_v{i}" for i in (1, 2, 3, 4))
+    _build_synthetic_wheel(wh_v1, "0.2.0")
+    _build_slot_refresh_wheel(wh_v2, "0.2.1", skill_marker="SLOT_B_SKILL_V2")
+    _build_slot_refresh_wheel(wh_v3, "0.2.2", skill_marker="SLOT_C_SKILL_V3")
+    _build_slot_refresh_wheel(wh_v4, "0.2.3", skill_marker="SLOT_D_NEVER_USED", fail_refresh=True)
+
+    installed = installer.install_mindie_agent(installer.InstallOptions(
+        hosts=("kimi",), data_home=data_home, wheelhouse_dir=wh_v1,
+        skip_corpora=True, no_uv=True,
+    ))
+    assert installed.outcome is OutcomeState.SUCCEEDED
+    swarm_skill = kimi_home / "skills" / "mindie-swarm" / "SKILL.md"
+    assert swarm_skill.is_file()
+    assert "SLOT_B_SKILL_V2" not in swarm_skill.read_text(encoding="utf-8")
+
+    # 1. `update apply` delegates host refresh to the newly activated slot (Slot B), not the stale caller!
+    updated = updater.apply_update(
+        data_home=data_home, wheelhouse_dir=wh_v2, skip_corpora=True, no_uv=True,
+    )
+    assert updated.outcome is OutcomeState.SUCCEEDED, updated.message
+    assert updated.host_refresh is not None and updated.host_refresh.ok
+    assert swarm_skill.read_text(encoding="utf-8").strip() == "SLOT_B_SKILL_V2"
+    assert updater.read_pending_host_refresh(data_home, updated.pointers) is None
+
+    # 2. `install --upgrade` also delegates host registration to the newly activated slot (Slot C)!
+    upgraded = installer.install_mindie_agent(installer.InstallOptions(
+        hosts=("kimi",), data_home=data_home, wheelhouse_dir=wh_v3,
+        upgrade=True, skip_corpora=True, no_uv=True,
+    ))
+    assert upgraded.outcome is OutcomeState.SUCCEEDED, upgraded.message
+    assert swarm_skill.read_text(encoding="utf-8").strip() == "SLOT_C_SKILL_V3"
+
+    # 3. Failed delegated slot refresh surfaces UPDATE_HOST_REFRESH_FAILED without silently falling back to stale caller!
+    failed = updater.apply_update(
+        data_home=data_home, wheelhouse_dir=wh_v4, skip_corpora=True, no_uv=True,
+    )
+    assert failed.outcome is OutcomeState.FAILED
+    assert failed.error_code == "UPDATE_HOST_REFRESH_FAILED"
+    assert failed.runtime_switch is EffectState.COMPLETED
+    assert swarm_skill.read_text(encoding="utf-8").strip() == "SLOT_C_SKILL_V3"
+    assert updater.read_pending_host_refresh(data_home, failed.pointers) is not None

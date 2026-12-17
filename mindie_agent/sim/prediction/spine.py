@@ -38,6 +38,10 @@ from mindie_agent.sim.prediction.fusion_regions import (
     node_primary_dtype,
     node_primary_shape,
 )
+from mindie_agent.sim.prediction.values.iteration_work import (
+    is_structural_iteration_node,
+    iteration_resource_work,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 from mindie_agent.sim.schema.json_wire import JsonObject as WireJsonObject
@@ -545,22 +549,21 @@ def _append_resource_work_items(items: list[WorkItem], extra: ResourceWorkTerms,
 
 
 def _work_items_logical(node: LogicalOpNode) -> tuple[WorkItem, ...]:
+    if is_structural_iteration_node(node):
+        return ()
     items: list[WorkItem] = []
     dt = node_primary_dtype(node).value
     dtype_slot = Slot.of(dt) if dt else EMPTY_SLOT
-    if node.execution.lowering.resource_work.present:
-        extra = node.execution.lowering.resource_work.value
-        items.extend(WorkItem("cube", "flop", float(amt), Slot.of(d)) for d, amt in extra.aic_flops if amt)
-        _append_work_scalars(items, (
-            ("hbm", "bytes", extra.hbm_read_bytes + extra.hbm_write_bytes),
-            ("mte2", "bytes", extra.mte2_aic_bytes + extra.mte2_aiv_bytes),
-            ("mte3", "bytes", extra.mte3_bytes),
-            ("vector", "op", extra.aiv_ops + sum(a for _, a in extra.aiv_ops_by_dtype)),
-            ("link", "bytes", node.sharding.wire_bytes.value_or(extra.hccl_bytes)),
-        ), dtype_slot)
-        _append_resource_work_items(items, extra, dtype_slot)
-    elif node.sharding.wire_bytes.present and node.sharding.wire_bytes.value > 0.0:
-        items.append(WorkItem("link", "bytes", float(node.sharding.wire_bytes.value), dtype_slot))
+    extra = iteration_resource_work(node)
+    items.extend(WorkItem("cube", "flop", float(amt), Slot.of(d)) for d, amt in extra.aic_flops if amt)
+    _append_work_scalars(items, (
+        ("hbm", "bytes", extra.total_hbm_bytes),
+        ("mte2", "bytes", extra.mte2_aic_bytes + extra.mte2_aiv_bytes),
+        ("mte3", "bytes", extra.mte3_bytes),
+        ("vector", "op", extra.total_aiv_ops),
+        ("link", "bytes", node.sharding.wire_bytes.value_or(extra.hccl_bytes)),
+    ), dtype_slot)
+    _append_resource_work_items(items, extra, dtype_slot)
     return tuple(items)
 
 

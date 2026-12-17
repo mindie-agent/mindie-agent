@@ -42,6 +42,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "HOST_QUEUE_SCHEMA_VERSION": ("mindie_agent.coord.api", "HOST_QUEUE_SCHEMA_VERSION"),
     "LEASE_RECEIPT_SCHEMA_VERSION": ("mindie_agent.coord.api", "LEASE_RECEIPT_SCHEMA_VERSION"),
     "MACHINES_SCHEMA_VERSION": ("mindie_agent.coord.api", "MACHINES_SCHEMA_VERSION"),
+    "MAX_HEARTBEAT_TTL_S": ("mindie_agent.coord.api", "MAX_HEARTBEAT_TTL_S"),
     "OUTPUT_SPILL_THRESHOLD_BYTES": ("mindie_agent.coord.api", "OUTPUT_SPILL_THRESHOLD_BYTES"),
     "PROBE_CACHE_TTL_S": ("mindie_agent.coord.api", "PROBE_CACHE_TTL_S"),
     "PROBE_GLOBAL_DEADLINE_S": ("mindie_agent.coord.api", "PROBE_GLOBAL_DEADLINE_S"),
@@ -124,6 +125,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "remove_container": ("mindie_agent.coord.container_provision", "remove_container"),
     "render_ascend_env_profile": ("mindie_agent.coord.container_provision", "render_ascend_env_profile"),
     "setup_host_mesh": ("mindie_agent.coord.container_provision", "setup_host_mesh"),
+    "unbind_container": ("mindie_agent.coord.container_provision", "unbind_container"),
     # continuation.py
     "CoordTelemetryKind": ("mindie_agent.coord.continuation", "CoordTelemetryKind"),
     "build_native_ssh_cmd": ("mindie_agent.coord.continuation", "build_native_ssh_cmd"),

@@ -90,6 +90,7 @@ def test_canonical_observed_contracts_single_owner_and_magic_gate() -> None:
 
 
 @pytest.mark.tier1
+@pytest.mark.case_timeout(190)  # Allow the strict subprocess its declared 180 s budget.
 def test_sim_arch_governance_strict_zero_violations() -> None:
     """Full strict mindie_sim architecture governance (AG001..AG020, AG012, AG015) passes with 0 violations."""
     proc = subprocess.run(

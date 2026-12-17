@@ -694,6 +694,7 @@ def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts
             "wb": "WORKBUDDY_HOME",
             "oc": "OPENCODE_CONFIG_DIR",
             "omp": "OMP_HOME",
+            "zcode": "ZCODE_HOME",
         }
         # Seed real owned paths or registry entries that each driver unregisters.
         managed_paths = {
@@ -705,6 +706,7 @@ def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts
             "wb": ("plugins/mindie-agent/manifest.json", None),
             "oc": ("plugins/mindie-agent/manifest.json", None),
             "omp": ("plugins/omp-plugins.lock.json", {"plugins": {"mindie-agent": {"path": "managed"}, "user": {}}}),
+            "zcode": ("cli/config.json", {"mcp": {"servers": {"mindie-agent": {"command": "mindie"}, "user": {}}}}),
         }
         for hid, (relative, registry) in managed_paths.items():
             hdir = hosts_root / hid
@@ -757,6 +759,8 @@ def test_pbt_p1_1_scoped_host_uninstall_preserves_shared_runtime_and_other_hosts
                 managed = hosts_root / hid / relative
                 if registry is None:
                     assert not managed.exists()
+                elif hid == "zcode":
+                    assert json.loads(managed.read_text(encoding="utf-8")) == {"mcp": {"servers": {"user": {}}}}
                 else:
                     field = next(iter(registry))
                     assert json.loads(managed.read_text(encoding="utf-8")) == {field: {"user": {}}}

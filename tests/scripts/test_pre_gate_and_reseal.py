@@ -1083,8 +1083,8 @@ def test_pre_gate_sfg_only_uses_delta_and_green_receipt_uses_committed_snapshot(
         ("mindie_agent/profiler/sim_export/sim_bridge_observed.py", "_build_case"),
         ("mindie_agent/sim/prediction/runtime/accel_loader.py", "load_library"),
         ("mindie_agent/sim/prediction/runtime/accel_loader.py", "load_accel_cdll"),
-        ("mindie_agent/sim/public/api_support.py", "project_origin_step"),
-        ("mindie_agent/sim/public/origin.py", "finalize_evaluation"),
+        ("mindie_agent/sim/hub/spine.py", "project_origin_step"),
+        ("mindie_agent/sim/hub/evaluator.py", "evaluate_physical_plan"),
     ],
 )
 def test_release_audit_subjects_exist_in_current_sources(path, symbol):
@@ -1107,10 +1107,12 @@ def test_efficiency_and_phase_validation():
         sequences=4,
         admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
     )
-    assert efficiency["schema"] == "mindie-sim.efficiency-4d/1"
-    assert efficiency["roofline"]["realized_ms"] > 0
-    for dimension in ("compute_eff", "memory_bw_eff", "comm_overlap_eff", "sched_batch_bubble_eff"):
-        assert 0.0 <= efficiency["efficiency_4d"][dimension] <= 1.0
+    assert efficiency["schema"] == "mindie-sim.efficiency-4d/2"
+    assert efficiency["span_ms"] > 0
+    shares = efficiency["bottleneck_shares_pct"]
+    assert all(0.0 <= share <= 100.0 for share in shares.values())
+    assert sum(shares.values()) == pytest.approx(100.0)
+    assert shares[efficiency["dominant_bottleneck"]] == max(shares.values())
     # A ceiling request for a phase the solver cannot supply must surface its diagnostic.
     for mode, phase in (
         ("pd_decode", "prefill"),
@@ -1139,7 +1141,7 @@ def test_mr2_inherited_placed_worker_document_validation(tmp_path: Path, monkeyp
         json.loads(capsys.readouterr().out),
     )
     assert rc == 0, result
-    assert result["payload"]["schema"] == "mindie-sim.catalog/1"
+    assert result["payload"]["schema"] == "mindie-sim.catalog/2"
     assert "Ascend910_9392" in {row["sku"] for row in result["payload"]["hardware"]}
 
     # 2. Malformed child worker documents over the real subprocess pipe fail closed with SIM_RESULT_MISSING.
@@ -1167,7 +1169,7 @@ def test_mr2_inherited_placed_worker_document_validation(tmp_path: Path, monkeyp
 
     for invalid_raw in (
         "not-json\n",
-        json.dumps({"schema": "mindie-sim.catalog/1"}) + "\n",
+        json.dumps({"schema": "mindie-sim.catalog/2"}) + "\n",
         json.dumps(
             {
                 "schema": "mindie.result/1",
@@ -1185,46 +1187,6 @@ def test_mr2_inherited_placed_worker_document_validation(tmp_path: Path, monkeyp
         )
         res_bad = json.loads(capsys.readouterr().out)
         assert rc_bad != 0 and res_bad["error_code"] == "SIM_RESULT_MISSING"
-
-
-@pytest.mark.tier0
-@pytest.mark.parametrize(
-    ("role", "field", "invalid"),
-    [
-        ("pd_prefill", "ttft", None),
-        ("pd_prefill", "prefill", 0),
-        ("pd_decode", "tpot", float("nan")),
-        ("pd_decode", "output", float("inf")),
-        ("colocated", "output", -1),
-        ("colocated", "batch", 0),
-        ("colocated", "batch", 1.5),
-        ("pd_disaggregated", "batch", True),
-    ],
-)
-def test_mr4_rejects_unconfirmed_role_metrics(role, field, invalid):
-    from mindie_agent.workflows.model_ceiling import (
-        CeilingGridCell,
-        CeilingUsageError,
-        _require_cell_metrics,
-    )
-
-    cell = CeilingGridCell("Ascend910_9392", "single", 1, role, 128, 16, None, None)
-    metrics = {"ttft": 1.0, "tpot": 1.0, "prefill": 1.0, "output": 1.0, "batch": 1}
-    _require_cell_metrics(cell, feasible=True, **metrics)
-    metrics[field] = invalid
-    with pytest.raises(CeilingUsageError) as exc:
-        _require_cell_metrics(cell, feasible=True, **metrics)
-    assert exc.value.error_code == "CEILING_METRICS_UNCONFIRMED"
-
-
-@pytest.mark.tier0
-def test_mr4_prefill_only_accepts_absent_decode_metrics():
-    from mindie_agent.workflows.model_ceiling import CeilingGridCell, _require_cell_metrics
-
-    prefill = CeilingGridCell("Ascend910_9392", "single", 1, "pd_prefill", 128, 16, None, None)
-    _require_cell_metrics(
-        prefill, feasible=True, ttft=1.25, prefill=10, batch=1, tpot=None, output=None
-    )
 
 
 @pytest.mark.tier0

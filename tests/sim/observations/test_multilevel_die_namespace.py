@@ -185,7 +185,7 @@ def test_cohort_prediction_reports_normalized_resources_from_both_replay_paths(k
     )
     step = resolve_step(resolve_scenario(spec), PrefillRequest(bs=2, prompt_len=4))
     build = build_logical_graph(step)
-    case = build.bridge.case
+    case = build.deployment.as_case()
     placement = case.machine.validate_placement(case.runtime.parallel)
     ops = dict(build.nodes_by_rank)[replica]
     op = next(op for op in ops if op.op_id.endswith(".qkv"))
@@ -226,7 +226,7 @@ def test_cohort_prediction_accepts_pure_logical_op_node_and_backfills_work(kind:
     )
     step = resolve_step(resolve_scenario(spec), PrefillRequest(bs=2, prompt_len=4))
     build = build_logical_graph(step)
-    case = build.bridge.case
+    case = build.deployment.as_case()
     placement = case.machine.validate_placement(case.runtime.parallel)
     rank0_nodes = build.nodes_by_rank[0][1]
     base_node = next(

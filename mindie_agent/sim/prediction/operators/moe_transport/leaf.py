@@ -16,13 +16,15 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from itertools import pairwise
 from math import ceil
 from types import MappingProxyType
-from typing import Final, Generic, Protocol, TypeVar
+from typing import Final, Generic, TypeVar, get_args
 
 from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import FabricPortKey, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -47,10 +49,16 @@ from mindie_agent.sim.ir.leaf_program import (
     fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_domain_contracts import MoeTransportGeometry, TensorGeometry
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
-from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
+from mindie_agent.sim.ir.physical_plan import (
+    HcclCommGroup,
+    MoeStage,
+    PhysicalFamily,
+    PhysicalKernelOp,
+    PhysicalPort,
+    PlanCaptureMode,
+)
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     CollectiveKind,
@@ -67,6 +75,70 @@ from mindie_agent.sim.schema.abi import OperandPortSig, SocArch, validate_soc_ar
 from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.scenario_contracts import ResolvedLayerGeometry
+
+
+class _EpBufferCall(StrEnum):
+    DISPATCH = "EPBuffer.dispatch"
+    COMBINE = "EPBuffer.combine"
+
+
+class _AbiPrecision(StrEnum):
+    FP8_E4M3FN = "fp8_e4m3fn"
+    NONE = "none"
+
+
+class _FabricTier(StrEnum):
+    INFER = "infer"
+
+
+class _Collective(StrEnum):
+    ALLGATHER = "allgather"
+
+
+class _Executor(StrEnum):
+    AIV = "aiv"
+    CCU_MS = "ccu_ms"
+    CCU_SCHED = "ccu_sched"
+
+
+class _Scope(StrEnum):
+    NODE = "node"
+    PACKAGE = "package"
+
+
+class _RoutingPolicy(StrEnum):
+    BALANCED = "balanced"
+    SOURCE_FORCE_EPLB = "source_force_eplb"
+
+
+class _Padding(StrEnum):
+    DROPLESS = "dropless"
+    DROP_PAD = "drop_pad"
+
+
+class _Transport(StrEnum):
+    URMA = "URMA"
+
+
+class _LinkSemantics(StrEnum):
+    PER_PAIR = "per_pair"
+
+
+class _Protocol(StrEnum):
+    URMA_PEER = "urma_peer"
+
+
+class _Dispatch(StrEnum):
+    MOE_ALLGATHER_DISPATCH = "moe_allgather_dispatch"
+    MOE_REDUCESCATTER_COMBINE = "moe_reducescatter_combine"
+    MOE_ALLTOALL = "moe_alltoall"
+    MOE_ALLTOALLV = "moe_alltoallv"
+
+
+class _Pipe(StrEnum):
+    HCCL_TX = "hccl_tx"
+    HCCL_RX = "hccl_rx"
+
 
 _MX_GROUP_SIZE: Final = 32
 _URMA_ROWS_PER_WQE: Final = 6
@@ -98,39 +170,26 @@ def _scale_shape(rows: int, width: int, *, group: int, pack: int) -> tuple[int, 
 
 def _norm_abi_dtype(raw: str, default: str = "") -> str:
     tok = str(raw or "").strip().lower().replace("-", "_")
-    return _ABI_DTYPE_ALIASES.get(tok, tok) if tok else default
-
-
-class _PrecisionAbiView(Protocol):
-    input_dtype: str
-    output_dtype: str
-    act_scale_dtype: str
-
-
-class _DispatchPortSource(Protocol):
-    op_id: str
-    dtype: str
-    ports: OpPortContract
-    precision_abi: Slot[_PrecisionAbiView]
-    quant: OpQuantContract
-    execution: OpExecutionContract
+    if tok in _ABI_DTYPE_ALIASES:
+        return _ABI_DTYPE_ALIASES[tok]
+    return tok or default
 
 
 def _resolve_dispatch_quant_inputs(
-    op: _DispatchPortSource, route: MoeTransportGeometry, x: TensorGeometry | None,
+    op: LogicalOpNode, route: MoeTransportGeometry, x: TensorGeometry | None,
     scales: TensorGeometry | None, payload: TensorGeometry | None,
 ) -> tuple[str, str, str, bool, str, int, int]:
     """Resolve activation, payload, and scale representation for the native call."""
-    abi = op.precision_abi.value if op.precision_abi.present else None
     quant = op.quant
+    activation = next((p for p in op.ports.tensor_inputs if p.port.value == PhysicalPort.X.value and p.dtype.present), None)
     in_dt = _norm_abi_dtype(
         (x.dtype.value.value if x is not None and x.dtype.present else "")
+        or (activation.dtype.value.value if activation is not None else "")
         or quant.input_format.text_or()
         or (quant.input_dtype.value.value if quant.input_dtype.present else "")
         or (quant.source_dtype.value.value if quant.source_dtype.present else "")
-        or (abi.input_dtype if abi is not None else "")
         or (quant.activation_format.value.value if quant.activation_format.present else "")
-        or op.dtype
+        or (op.logical_inputs[0].dtype.value if op.logical_inputs else "")
     )
     if not in_dt:
         raise ModelingError(f"moe_transport_dispatch_input_dtype_required:{op.op_id}")
@@ -140,7 +199,6 @@ def _resolve_dispatch_quant_inputs(
         or (quant.output_format.value if quant.output_format.present else "")
         or (quant.payload_dtype.value.value if quant.payload_dtype.present else "")
         or (quant.dispatch_dtype.value.value if quant.dispatch_dtype.present else "")
-        or (abi.output_dtype if abi is not None else "")
         or in_dt,
         in_dt,
     )
@@ -150,15 +208,14 @@ def _resolve_dispatch_quant_inputs(
     mx_pack = scale_shape[-1] if len(scale_shape) >= 3 else _MX_SCALE_PACK
     if scales is not None and scales.dtype.present:
         scale_dtype = _norm_abi_dtype(scales.dtype.value.value)
-    elif in_dt == "fp8_e4m3fn":
+    elif in_dt == _AbiPrecision.FP8_E4M3FN.value:
         scale_dtype = _norm_abi_dtype(
             quant.activation_scale_format.text_or()
             or (quant.scale_dtype.value.value if quant.scale_dtype.present else "")
-            or (abi.act_scale_dtype if abi is not None else "")
         )
     else:
         scale_dtype = ""
-    if scale_dtype == "none":
+    if scale_dtype == _AbiPrecision.NONE.value:
         scale_dtype = ""
     has_scales = scales is not None or bool(scale_dtype)
     return in_dt, out_dt, qmode, has_scales, (scale_dtype or "fp8_e8m0") if has_scales else "", mx_group, max(1, mx_pack)
@@ -175,7 +232,7 @@ def _dispatch_port(
 
 
 def project_native_dispatch_ports(
-    op: _DispatchPortSource,
+    op: LogicalOpNode,
     *,
     geom: ResolvedLayerGeometry,
     world_size: int,
@@ -187,12 +244,13 @@ def project_native_dispatch_ports(
     moe, token_work = op.execution.moe, op.execution.token_work
     route = moe.moe_route.value_or(MoeTransportGeometry())
     native_call = op.execution.lowering.native_call
-    native = native_call.value if native_call.present else None
-    inputs_by_name = {item.port.value: item for item in native.inputs} if native is not None else {}
-    outputs_by_name = {item.port.value: item for item in native.outputs} if native is not None else {}
-    x = inputs_by_name.get("x")
-    scales = inputs_by_name.get("scales")
-    payload = outputs_by_name.get("expand_x")
+    native_inputs = native_call.value.inputs if native_call.present else ()
+    native_outputs = native_call.value.outputs if native_call.present else ()
+    x = next((p for p in native_inputs if p.port.value == PhysicalPort.X.value), None)
+    if x is None:
+        x = next((p for p in op.ports.tensor_inputs if p.port.value == PhysicalPort.X.value), None)
+    scales = next((p for p in native_inputs if p.port.value == PhysicalPort.SCALES.value), None)
+    payload = next((p for p in native_outputs if p.port.value == PhysicalPort.EXPAND_X.value), None)
     x_shape = x.shape.value_or(()) if x is not None else ()
     port_in_shape = (
         op.ports.tensor_inputs[0].shape.value_or(())
@@ -228,7 +286,7 @@ def project_native_dispatch_ports(
     out_mx_scale_shape = _scale_shape(cap, hidden, group=mx_group, pack=mx_pack)
     expert_ids = _dispatch_port("expert_ids", "int32", (m, top_k))
     dispatch_quant_mode = _DISPATCH_QUANT_PASSTHROUGH
-    if in_dt == "fp8_e4m3fn":
+    if in_dt == _AbiPrecision.FP8_E4M3FN.value:
         dyn_scale_dt = in_scale_dt if has_in_scales else "fp8_e8m0"
         x_port = _dispatch_port("x", in_dt, (m, hidden), "mx_fp8", (mx_group,),
                                 in_scale_dt if has_in_scales else "none", in_scale_shape if has_in_scales else ())
@@ -241,13 +299,13 @@ def project_native_dispatch_ports(
     else:
         inputs = (_dispatch_port("x", in_dt, (m, hidden), "dense"), expert_ids)
         dyn_scales_shape = (cap,)
-        if qmode_tok in _MX_QUANT_TOKENS or (in_dt in _DENSE_FLOAT_DTYPES and out_dt == "fp8_e4m3fn"):
+        if qmode_tok in _MX_QUANT_TOKENS or (in_dt in _DENSE_FLOAT_DTYPES and out_dt == _AbiPrecision.FP8_E4M3FN.value):
             dispatch_quant_mode = _DISPATCH_QUANT_MXFP8
             dyn_scale_dt = "fp8_e8m0"
             dyn_scales_shape = out_mx_scale_shape
             expand_x = _dispatch_port("expand_x", "fp8_e4m3fn", (cap, hidden), "mx_fp8",
                                       (mx_group,), dyn_scale_dt, dyn_scales_shape)
-        elif qmode_tok in _INT8_QUANT_TOKENS or out_dt == "int8":
+        elif qmode_tok in _INT8_QUANT_TOKENS or out_dt == DTypeCode.INT8:
             dispatch_quant_mode = _DISPATCH_QUANT_INT8
             dyn_scale_dt = "fp32"
             expand_x = _dispatch_port("expand_x", "int8", (cap, hidden), "per_token",
@@ -284,11 +342,12 @@ _COLLECTIVES = MappingProxyType({
 _TRANSPORT_COLLECTIVES = MappingProxyType({
     f"moe_transport_{implementation}": variant for implementation, variant in _COLLECTIVES.items()
 })
+_EP_BUFFER_CALLS = frozenset(_EpBufferCall)
 _EP_EXCHANGE_STAGES = MappingProxyType({
-    "ep_alltoall_dispatch": "dispatch",
-    "ep_alltoall_combine": "combine",
-    "EPBuffer.dispatch": "dispatch",
-    "EPBuffer.combine": "combine",
+    "ep_alltoall_dispatch": MoeStage.DISPATCH.value,
+    "ep_alltoall_combine": MoeStage.COMBINE.value,
+    _EpBufferCall.DISPATCH.value: MoeStage.DISPATCH.value,
+    _EpBufferCall.COMBINE.value: MoeStage.COMBINE.value,
 })
 _MX4 = frozenset({"mxfp4", "mx_fp4", "mxfp4_e2m1"})
 _MX4_BLOCK_BYTES = 16
@@ -318,10 +377,10 @@ _VARIANT_COLLECTIVES: Mapping[str, CollectiveKind] = MappingProxyType({
 def _payload_row(spec: MoeDispatchKernelSpec, dtype: str, local_tokens: float) -> tuple[int, int]:
     if dtype in _MX4 | _MX8:
         blocks = ceil(spec.hidden_size / _MX_GROUP_SIZE)
-        return blocks * (_MX4_BLOCK_BYTES if dtype in _MX4 else _MX8_BLOCK_BYTES), (align_up(blocks, 2) if spec.stage == "dispatch" else 0)
-    if spec.stage == "dispatch" and spec.activation_scale_bytes_per_row.present:
+        return blocks * (_MX4_BLOCK_BYTES if dtype in _MX4 else _MX8_BLOCK_BYTES), (align_up(blocks, 2) if spec.stage == MoeStage.DISPATCH.value else 0)
+    if spec.stage == MoeStage.DISPATCH.value and spec.activation_scale_bytes_per_row.present:
         return ceil(spec.hidden_size * dtype_bytes(dtype)), spec.activation_scale_bytes_per_row.value
-    scales = spec.activation_scale_bytes if spec.stage == "dispatch" else 0
+    scales = spec.activation_scale_bytes if spec.stage == MoeStage.DISPATCH.value else 0
     if scales and (not local_tokens or scales % local_tokens):
         raise ValueError("moe_transport_non_integral_scale_row")
     return ceil(spec.hidden_size * dtype_bytes(dtype)), int(scales // local_tokens) if scales else 0
@@ -341,7 +400,7 @@ class _RankTraffic(Generic[_RowCount]):
 def _resolve_route(
     hw: ResolvedHardwareEnv, group: HcclCommGroup | None, local_die: int,
 ) -> FabricRouteBinding | None:
-    if group is None or group.fabric_tier == "infer":
+    if group is None or group.fabric_tier == _FabricTier.INFER.value:
         return None
     if not hw.fabric.present:
         raise ValueError(f"moe_transport_unknown_fabric_tier:{group.fabric_tier}")
@@ -370,12 +429,12 @@ def _hccl_exchange_stages(
     incoming = tuple(DirectedPeerFlow(peer, round(cnt * row_bytes)) for peer, cnt in enumerate(traffic.received) if cnt)
     tx_total, rx_total = sum(f.byte_count for f in outgoing), sum(f.byte_count for f in incoming)
     max_peer = round(max(max(traffic.sent, default=0), max(traffic.received, default=0)) * row_bytes)
-    exec_payload = round(local_bytes) if (collective == "allgather" and local_bytes > 0) else (max_peer if collective == "allgather" else max(tx_total, rx_total))
+    exec_payload = round(local_bytes) if (collective == _Collective.ALLGATHER.value and local_bytes > 0) else (max_peer if collective == _Collective.ALLGATHER.value else max(tx_total, rx_total))
     executor = resolve_hccl_executor(op, hw, route, collective=collective, payload_bytes=exec_payload, dtype=dtype)
-    is_aiv, is_ccu, captured = executor == "aiv", executor in ("ccu_ms", "ccu_sched"), op.capture_mode == "aclgraph_full"
+    is_aiv, is_ccu, captured = executor == _Executor.AIV.value, executor in (_Executor.CCU_MS.value, _Executor.CCU_SCHED.value), op.capture_mode == PlanCaptureMode.ACLGRAPH_FULL.value
     has_blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=route.tier.tier).found
     has_eager = hw.primitive_band("P18_hccl_collective_band", "startup_ns", mode=route.tier.tier).found
-    aiv_local_tier = is_aiv and route.tier.scope in {"node", "package"}
+    aiv_local_tier = is_aiv and route.tier.scope in {_Scope.NODE.value, _Scope.PACKAGE.value}
     charge_startup = True if is_ccu else (False if aiv_local_tier else (has_blocked if captured else has_eager))
     rd = WireRoundTraffic(
         stage_prefix=name, outgoing=outgoing, incoming=incoming, reduced_bytes=reduced_bytes,
@@ -421,8 +480,12 @@ def _hccl_exchange_stages(
 def _routed_traffic(spec: MoeDispatchKernelSpec, rank: int, peers: int) -> _RankTraffic[int]:
     routing = spec.routing.value if spec.routing.present else None
     deep = spec.variant in _EP_TRANSPORT_VARIANTS
-    combine = spec.stage == "combine"
-    if routing and not routing.ordered_routes and routing.uniform_source_assignments:
+    combine = spec.stage == MoeStage.COMBINE.value
+    if routing and not routing.ordered_routes and (
+        (deep and routing.deduplicated_peer_rows)
+        or (not deep and routing.peer_assignment_rows)
+        or routing.uniform_source_assignments
+    ):
         if peers != routing.ep_world_size:
             raise ValueError("moe_transport_routing_group_size_mismatch")
         outgoing, incoming, reductions = routing.uniform_rank_traffic(rank, deduplicate=deep)
@@ -436,7 +499,7 @@ def _routed_traffic(spec: MoeDispatchKernelSpec, rank: int, peers: int) -> _Rank
         # A balanced aggregate can describe the full exchange alongside a partial
         # route witness. Complete its pair counts from the uniform split.
         choices = routing.local_input_tokens * routing.top_k
-        if (routing.routing_policy == "balanced" and routing.drop_pad_mode == "dropless"
+        if (routing.routing_policy == _RoutingPolicy.BALANCED.value and routing.drop_pad_mode == _Padding.DROPLESS.value
                 and routing.global_routed_tokens == choices * peers
                 and routing.local_received_tokens == routing.max_rank_received_tokens == choices):
             per_peer, remainder = divmod(choices, peers)
@@ -524,11 +587,11 @@ def _local_ep_stages(
     groups = routing.local_token_groups()
     tokens = sum(groups.values())
     if not tokens:
-        role = StageRole.DISPATCH_PAYLOAD if spec.stage == "dispatch" else StageRole.WORK
+        role = StageRole.DISPATCH_PAYLOAD if spec.stage == MoeStage.DISPATCH.value else StageRole.WORK
         return (LeafStageSpec(spec.stage, keep_empty=True, stage_role=role),)
     expanded = sum(choices * count for choices, count in groups.items())
     top_k = routing.top_k
-    full_call = op.abi_binding.implementation_id.startswith("EPBuffer.")
+    full_call = op.abi_binding.implementation_id in _EP_BUFFER_CALLS
     sync = _EpSync.from_hardware(hw)
     barrier_ms, flag_ms, simt_ms = sync.barrier_ms, sync.flag_ms, sync.simt_ms
     # STARS issues each device task once at the runtime boundary. Only the
@@ -538,7 +601,7 @@ def _local_ep_stages(
     )
     weight_row = top_k * _WEIGHT_BYTES
     source_metadata_row = (top_k + _EP_SLOT_FIELDS) * _INDEX_BYTES
-    if spec.stage == "combine":
+    if spec.stage == MoeStage.COMBINE.value:
         # combine.hpp loads every expert slot and stores one reduced BF16 row
         # in the local receive window. combine_utils.hpp uses BF16 for two
         # contiguous slots and FP32 accumulation for longer lists.
@@ -565,7 +628,7 @@ def _local_ep_stages(
         )
         return prologue, reduce, drain, join, epilogue
 
-    cached = any(port.port_name == "cached_handle" for port in op.input_ports)
+    cached = any(port.port_name == PhysicalPort.CACHED_HANDLE.value for port in op.input_ports)
     route_row = top_k * _EXPERT_ID_BYTES if not cached else 0
     metadata_row = weight_row + (
         align_up(route_row, _EP_ALIGNMENT_BYTES) + _INDEX_BYTES if not cached else 0
@@ -609,7 +672,7 @@ def _local_ep_stages(
     if not full_call:
         return prologue, metadata, copy, drain
     join = LeafStageSpec("local_epilogue_ready", latency_ms=barrier_ms + barrier_ms + flag_ms)
-    permuted_rows = routing.dispatch_capacity_rows if routing.drop_pad_mode == "drop_pad" else expanded
+    permuted_rows = routing.dispatch_capacity_rows if routing.drop_pad_mode == _Padding.DROP_PAD.value else expanded
     epilogue = _aiv_stage(
         "local_permute", tokens * (payload + scratch_row),
         max(expanded, permuted_rows) * (payload + scales + _WEIGHT_BYTES)
@@ -624,7 +687,7 @@ def _deep_queue(
 ) -> NativePeerProtocolSpec:
     # URMA WQEs reserve four 64 B blocks and encode up to six 32 B data descriptors.
     # UBMEM peer copies bypass SQ/CQ submission.
-    urma = group.transport == "URMA"
+    urma = group.transport == _Transport.URMA.value
     submissions = []
     drains = []
     for peer_index, count in enumerate(traffic.sent):
@@ -678,7 +741,7 @@ def _deep_exchange_demands(
     p19_bw = hw.primitive_band("P19_direct_peer_window", "peer_bytes_per_s", mode=route.tier.tier)
     single_bw = min(route.service_bw_gbps, p19_bw.value / 1_000_000_000.0) if p19_bw.found else route.service_bw_gbps
     endpoint_bw = min(route.endpoint_peak_gbps, route.endpoint_peak_gbps * (single_bw / route.tier.physical_peak_gbps))
-    pair_bw = single_bw * route.tier.rails if route.tier.semantics == "per_pair" else 0.0
+    pair_bw = single_bw * route.tier.rails if route.tier.semantics == _LinkSemantics.PER_PAIR.value else 0.0
     eff_bw = min(endpoint_bw, wire * pair_bw / max_peer) if (pair_bw > 0.0 and max_peer > 0) else endpoint_bw
     startup_ms = max(route.physical_hop_us, route.status_sync_us) / 1_000.0
     link_floor_us = wire / (route.endpoint_peak_gbps * 1_000.0)
@@ -692,10 +755,10 @@ def _deep_stages(
     if not spec.routing.present:
         raise ValueError("ep_alltoall_requires_routing_realization")
     top_k = spec.routing.value.top_k
-    cached = any(port.port_name == "cached_handle" for port in op.input_ports)
-    if spec.stage == "combine":
+    cached = any(port.port_name == PhysicalPort.CACHED_HANDLE.value for port in op.input_ports)
+    if spec.stage == MoeStage.COMBINE.value:
         row = 2 * spec.hidden_size + align_up(4 * top_k, 32)
-        if group and group.transport == "URMA":
+        if group and group.transport == _Transport.URMA.value:
             peer_batches = (len(group.ranks) - 1) * ceil(spec.tokens / _URMA_SQ_TOKENS_PER_BATCH)
             required_blocks = _URMA_SQ_BLOCKS_PER_PEER_BATCH * peer_batches + _URMA_SQ_RESERVED_BLOCKS
             if required_blocks > _URMA_SQ_CAPACITY_BLOCKS:
@@ -708,7 +771,7 @@ def _deep_stages(
     read_bytes = (sum(traffic.sent) + traffic.local) * row
     write_bytes = (sum(traffic.received) + traffic.local) * row
     native = _deep_queue(op, spec, group, traffic, row, startup_ms) if group and demands else None
-    submissions = native.queue_trace.value.submissions if native and native.protocol_kind == "urma_peer" else ()
+    submissions = native.queue_trace.value.submissions if native and native.protocol_kind == _Protocol.URMA_PEER.value else ()
     sync = _EpSync.from_hardware(hw)
     prologue = sync.barrier_ms + sync.barrier_ms + (sync.peer_barrier_ms(route) if group else 0.0)
     # Dispatch runs the persistent routing VF. Combine loads its peer table
@@ -724,9 +787,9 @@ def _deep_stages(
     # The separate epilogues join the peer barrier after the incoming writes.
     # Dispatch sets kSyncAtStart, while combine starts at the store fence.
     finish = sync.flag_ms
-    if op.abi_binding.implementation_id.startswith("EPBuffer."):
+    if op.abi_binding.implementation_id in _EP_BUFFER_CALLS:
         finish += sync.barrier_ms + (sync.peer_barrier_ms(route) if group else 0.0)
-        if spec.stage == "dispatch":
+        if spec.stage == MoeStage.DISPATCH.value:
             finish += sync.barrier_ms
         if submissions:
             finish += sync.barrier_ms
@@ -738,16 +801,18 @@ def _deep_stages(
     return (ready, issue, arrival, drain, consumer), native, link_floor_us
 
 
+_COMPUTE_PRECISIONS: Final[tuple[ComputePrecision, ...]] = get_args(ComputePrecision)
+_REDUCTION_PRECISIONS: Final[Mapping[str, ComputePrecision]] = MappingProxyType({
+    **{precision: precision for precision in _COMPUTE_PRECISIONS},
+    "bfloat16": DTypeCode.BF16.value,
+    "float16": DTypeCode.FP16.value,
+})
+
+
 def _reduction_precision(dtype: str) -> ComputePrecision:
-    match dtype:
-        case "bfloat16":
-            return "bf16"
-        case "float16":
-            return "fp16"
-        case ("bf16" | "fp16" | "fp32" | "hf32" | "int8" | "int4" | "fp8_e4m3"
-              | "fp8_e5m2" | "hifloat8" | "mxfp8" | "mxfp4" | "fp4_e2m1") as precision:
-            return precision
-    raise ValueError(f"moe_transport_reduction_dtype_unsupported:{dtype}")
+    if dtype not in _REDUCTION_PRECISIONS:
+        raise ValueError(f"moe_transport_reduction_dtype_unsupported:{dtype}")
+    return _REDUCTION_PRECISIONS[dtype]
 
 
 def _stages(
@@ -759,18 +824,18 @@ def _stages(
     rank = group.ranks.index(op.occurrence_key[2]) if group else 0
     if routing and peers != routing.ep_world_size:
         raise ValueError("moe_transport_ep_group_mismatch")
-    if routing and (spec.is_draft_model or routing.is_draft_layer) and routing.routing_policy == "source_force_eplb":
+    if routing and (spec.is_draft_model or routing.is_draft_layer) and routing.routing_policy == _RoutingPolicy.SOURCE_FORCE_EPLB.value:
         raise ValueError("moe_transport_draft_force_eplb_realization")
     deep = spec.variant in _EP_TRANSPORT_VARIANTS
     route = _resolve_route(hw, group, op.occurrence_key[2])
-    combining = spec.stage == "combine"
+    combining = spec.stage == MoeStage.COMBINE.value
     dtype = spec.combine_dtype if combining else spec.dispatch_dtype
     payload, scales = _payload_row(spec, dtype, routing.local_input_tokens if routing else spec.tokens)
     if combining:
         scales = scales if dtype in _MX4 | _MX8 else 0
     if deep and peers == 1 and routing:
         return _local_ep_stages(op, spec, routing, hw, payload, scales), None, 0.0
-    if spec.variant in {"moe_allgather_dispatch", "moe_reducescatter_combine"}:
+    if spec.variant in {_Dispatch.MOE_ALLGATHER_DISPATCH.value, _Dispatch.MOE_REDUCESCATTER_COMBINE.value}:
         rows = tuple(0 if index == rank else spec.tokens for index in range(peers))
         gather_traffic = _RankTraffic(rows, rows, spec.tokens)
         nreduce = sum(rows) * spec.hidden_size if combining else 0
@@ -794,17 +859,21 @@ def _stages(
         return _deep_stages(op, spec, group, traffic, payload, scales, route, hw)
     abi = op.abi_binding
     leaf_only = abi.aclnn_symbol == abi.implementation_id
-    collective: CollectiveKind = "alltoall" if spec.variant == "moe_alltoall" else "alltoallv"
-    if spec.variant == "moe_alltoallv" and not combining and routing and peers > 1:
+    collective: CollectiveKind = "alltoall" if spec.variant == _Dispatch.MOE_ALLTOALL.value else "alltoallv"
+    if spec.variant == _Dispatch.MOE_ALLTOALLV.value and not combining and routing and peers > 1:
         values, val_floor = _hccl_exchange_stages(op, hw, route, traffic, "values_alltoallv", payload, "alltoallv", dtype)
         if leaf_only:
             return values, None, val_floor
-        counts = tuple(int(peer != rank) for peer in range(peers))
-        count_row = _EXPERT_COUNT_BYTES * routing.num_physical_experts
-        hist, hist_floor = _hccl_exchange_stages(
-            op, hw, route, _RankTraffic(counts, counts, 1), "expert_counts_allgather", count_row,
-            "allgather", "int32", read_override=float(count_row),
-        )
+        has_external_counts_gather = any(port.port_name in {PhysicalPort.SEND_COUNTS.value, PhysicalPort.RECV_COUNTS.value} for port in op.input_ports)
+        hist: tuple[LeafStageSpec, ...] = ()
+        hist_floor = 0.0
+        if not has_external_counts_gather:
+            counts = tuple(int(peer != rank) for peer in range(peers))
+            count_row = _EXPERT_COUNT_BYTES * routing.num_physical_experts
+            hist, hist_floor = _hccl_exchange_stages(
+                op, hw, route, _RankTraffic(counts, counts, 1), "expert_counts_allgather", count_row,
+                "allgather", "int32", read_override=float(count_row),
+            )
         scale_stages, scale_floor = (
             _hccl_exchange_stages(
                 op, hw, route, traffic, "scales_alltoallv", scales, "alltoallv", "fp32",
@@ -813,7 +882,7 @@ def _stages(
             if scales else ((), 0.0)
         )
         return (*hist, *scale_stages, *values), None, hist_floor + scale_floor + val_floor
-    stage_role = StageRole.DISPATCH_PAYLOAD if spec.stage == "dispatch" else StageRole.WORK
+    stage_role = StageRole.DISPATCH_PAYLOAD if spec.stage == MoeStage.DISPATCH.value else StageRole.WORK
     stages, floor_us = _hccl_exchange_stages(
         op, hw, route, traffic, spec.stage, payload + scales, collective, dtype, exchange_role=stage_role,
     )
@@ -823,21 +892,21 @@ def _stages(
 class MoeTransportLeaf:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
         abi = op.validate_executable_abi()
-        if op.spec.kind != "moe_dispatch":
+        if not isinstance(op.spec, MoeDispatchKernelSpec):
             raise ValueError("moe_transport_requires_dispatch_spec")
         spec = op.spec
         impl = abi.implementation_id
-        if spec.variant in _EP_TRANSPORT_VARIANTS and op.family == "moe_transport":
+        if spec.variant in _EP_TRANSPORT_VARIANTS and op.family == PhysicalFamily.MOE_TRANSPORT.value:
             matches = impl in _EP_EXCHANGE_STAGES and _EP_EXCHANGE_STAGES[impl] == spec.stage
         else:
-            collectives = _COLLECTIVES if op.family == "collectives" else _TRANSPORT_COLLECTIVES
-            matches = impl in collectives and collectives[impl] == spec.variant and spec.stage in {"dispatch", "combine"}
+            collectives = _COLLECTIVES if op.family == PhysicalFamily.COLLECTIVES.value else _TRANSPORT_COLLECTIVES
+            matches = impl in collectives and collectives[impl] == spec.variant and spec.stage in {MoeStage.DISPATCH.value, MoeStage.COMBINE.value}
         if not matches:
             raise ValueError(f"moe_transport_unsupported_binding:{impl}:{spec.variant}:{spec.stage}")
         stages, native, wire_floor_us = _stages(op, spec, hw)
         edges = tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(stages))
-        hccl_bytes = sum(max(sum(t.amount for t in s.work.extended if t.pipe == "hccl_tx"),
-                             sum(t.amount for t in s.work.extended if t.pipe == "hccl_rx")) for s in stages)
+        hccl_bytes = sum(max(sum(t.amount for t in s.work.extended if t.pipe == _Pipe.HCCL_TX.value),
+                             sum(t.amount for t in s.work.extended if t.pipe == _Pipe.HCCL_RX.value)) for s in stages)
         work = ResourceWorkTerms(
             aicpu_ms=sum(s.work.aicpu_ms for s in stages),
             aiv_ops_by_dtype=tuple(t for s in stages for t in s.work.aiv_ops_by_dtype),
@@ -853,8 +922,8 @@ class MoeTransportLeaf:
         hbm = hbm_service_time(read, write, alpha)
         vector = work.vector_time_us(dict(hw.vector_peaks_tflops))
         capture = op.capture_eligibility.value_or(CaptureEligibility(
-            op.capture_mode != "eager", op.capture_mode,
-            "aclgraph_replay" if op.capture_mode != "eager" else "eager_host_dispatch",
+            op.capture_mode != PlanCaptureMode.EAGER.value, op.capture_mode,
+            "aclgraph_replay" if op.capture_mode != PlanCaptureMode.EAGER.value else "eager_host_dispatch",
         ))
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,

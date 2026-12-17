@@ -56,6 +56,7 @@ from mindie_agent.sim.ir.logical_graph import (
     TransactionId,
 )
 from mindie_agent.sim.ir.op_contracts import (
+    ControlEdgeRecord,
     OpPortContract,
     OpQuantContract,
     OpShardingContract,
@@ -77,12 +78,9 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 from mindie_agent.sim.ir.op_extended_contracts import LogicalAbiDeclaration
 from mindie_agent.sim.ir.op_semantics import SpeculationSamplingSemantics, VectorTermBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.sharding.local_tp import (
-    publish_logits_logical,
-    resolve_vocab_parallel_plan,
-)
+from mindie_agent.sim.prediction.sharding.local_tp import resolve_vocab_parallel_plan
 from mindie_agent.sim.prediction.ssa.infer import build_affine_realization
-from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder, SsaNodeContractSpec
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.runtime_contracts import Software
@@ -90,11 +88,13 @@ from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 from .common import (
     ExplainAccumulator,
+    LayerBuildContext,
     ReplicaBuildContext,
     make_op_family,
-    mark_structural_control_nodes_zero_kernel,
     tensor_bytes,
 )
+from .modes import BarrierKind, BoundaryMode, CollapseMode, CommKind, OpKind, TransactionAction
+from .norm_residual import emit_mhc_head, emit_scalar_norm, emit_tgr_head, make_norm_context
 
 StepBoundaryOwnership = Literal["data_producer", "state_effect", "sync_control"]
 
@@ -180,10 +180,9 @@ class CrossStreamHandoffNodes:
 
 def lookup_triton_boundary_template(abi_id: str) -> AbiSignatureTemplate:
     """Return the canonical ``triton_kv_mtp.py`` ABI template or fail loudly."""
-    template = TRITON_BOUNDARY_TEMPLATES.get(abi_id)
-    if template is None:
+    if abi_id not in TRITON_BOUNDARY_TEMPLATES:
         raise ModelingError(f"step_boundary_unknown_triton_abi:{abi_id}")
-    return template
+    return TRITON_BOUNDARY_TEMPLATES[abi_id]
 
 
 def _new_boundary_builder(ctx: ReplicaBuildContext, *, prefix: str = "") -> LogicalGraphBuilder:
@@ -243,7 +242,7 @@ def _emit_vocab_mask_node(ctx: ReplicaBuildContext, embedding: LogicalOpNode) ->
     caller = "AscendVocabParallelEmbedding." + (
         "_forward_with_token_exchange" if embedding.sharding.local_tp_width.present else "_forward_standard"
     )
-    b.vector_ssa(
+    masked = b.vector_ssa(
         (
             VectorTermBinding("predicate", "broadcast", "expand", ("mask",), shape, DTypeCode.BOOL),
             VectorTermBinding("result", "select", "where", ("predicate", 0, "self"), shape, dtype),
@@ -260,30 +259,44 @@ def _emit_vocab_mask_node(ctx: ReplicaBuildContext, embedding: LogicalOpNode) ->
         )),
         name=f"{embedding.op_id}.mask",
     )
-    (emitted,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
     fmt = Slot.of(op_enums.parse_numeric_format(dtype.value))
-    return replace(
-        emitted, quant=OpQuantContract(input_format=fmt, output_format=fmt), capture=ctx.capture_decl,
-        execution=replace(emitted.execution, pointwise=OpPointwiseContract(vocab_mask=Slot.of(True))),
+    b.configure_node(
+        masked,
+        SsaNodeContractSpec(
+            quant_override=Slot.of(OpQuantContract(input_format=fmt, output_format=fmt)),
+            capture=ctx.capture_decl,
+            pointwise_override=Slot.of(OpPointwiseContract(vocab_mask=Slot.of(True))),
+        ),
     )
+    return b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
 
 
 def _emit_vocab_tp_allreduce(ctx: ReplicaBuildContext, src_node: LogicalOpNode, *, tp: int, op_id: str) -> LogicalOpNode:
     shape, dtype = src_node.logical_outputs[0].shape, src_node.logical_outputs[0].dtype
     b = _new_boundary_builder(ctx)
     src = b.input("x", shape, dtype, producer=NodeId(src_node.op_id))
-    b.collective(src, kind="allreduce", axis="tp", group_size=tp, name=op_id, capture=ctx.capture_decl)
-    (red,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
+    coll = b.collective(src, kind="allreduce", axis="tp", group_size=tp, name=op_id, capture=ctx.capture_decl)
     steps = 2 * (tp - 1)
-    return replace(red, sharding=replace(
-        red.sharding, steps=Slot.of(steps),
-        wire_bytes=Slot.of(steps / tp * src.layout.elements * dtype_bytes(dtype.value)),
-    ))
+    b.configure_node(
+        coll,
+        SsaNodeContractSpec(
+            sharding=Slot.of(OpShardingContract(
+                group_axis=Slot.of(AxisName("tp")),
+                comm_axis=Slot.of(AxisName("tp")),
+                collective=Slot.of("allreduce"),
+                comm_group_size=Slot.of(tp),
+                steps=Slot.of(steps),
+                wire_bytes=Slot.of(steps / tp * src.layout.elements * dtype_bytes(dtype.value)),
+            )),
+        ),
+    )
+    return b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
 
 
 def _emit_local_tp_collective(
     ctx: ReplicaBuildContext, *, op_id: str, dep: str, dtype: DTypeCode,
     ranks: int, rows: int, width: int, family: Literal["allgather", "reduce_scatter", "alltoall"], stride: int,
+    extra_contract: SsaNodeContractSpec | None = None,
 ) -> LogicalOpNode:
     shard, full = (rows, width), (rows * ranks, width)
     shard_bytes = float(rows * width * dtype_bytes(dtype.value))
@@ -291,35 +304,51 @@ def _emit_local_tp_collective(
         group_axis=Slot.of(AxisName("local_tp")), comm_axis=Slot.of(AxisName("tp")),
         collective=Slot.of(family), comm_group_size=Slot.of(ranks), steps=Slot.of(ranks - 1),
         wire_bytes=Slot.of(float(ranks - 1) * shard_bytes), local_tp_width=Slot.of(ranks),
-        local_tp_stride=Slot.of(stride), local_tp_applied=Slot.of(True) if family == "alltoall" else EMPTY_SLOT,
+        local_tp_stride=Slot.of(stride), local_tp_applied=Slot.of(True) if family == CommKind.ALLTOALL.value else EMPTY_SLOT,
     )
     b = _new_boundary_builder(ctx)
-    x = b.input("x", shard if family == "allgather" else full, dtype, producer=NodeId(dep) if dep else None)
-    if family == "alltoall":
-        b.collective(x, kind="alltoall", axis="local_tp", group_size=ranks, dim=0, received_extent=Slot.of(rows), name=op_id)
-        (emitted,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
+    x = b.input("x", shard if family == CommKind.ALLGATHER.value else full, dtype, producer=NodeId(dep) if dep else None)
+    if family == CommKind.ALLTOALL.value:
+        coll = b.collective(x, kind="alltoall", axis="local_tp", group_size=ranks, dim=0, received_extent=Slot.of(rows), name=op_id)
         out_shape = (rows, width * ranks)
         out_layout = TensorLayoutDeclaration(shape=Slot.of(out_shape), storage_shape=Slot.of(out_shape))
+        out_geom = TensorGeometry(port=PortName("output"), dtype=Slot.of(dtype), shape=Slot.of(out_shape), layout=Slot.of(out_layout))
         ports = OpPortContract(
             output_layout=Slot.of(out_layout),
             tensor_inputs=(_tensor_geom("x", full, dtype),),
-            tensor_outputs=(replace(_tensor_geom("output", out_shape, dtype), layout=Slot.of(out_layout)),),
+            tensor_outputs=(out_geom,),
         )
-        return replace(emitted, data_deps=(dep,) if dep else (), logical_outputs=(TensorSpec("output", out_shape, dtype, tensor_bytes(out_shape, dtype)),), sharding=sharding, ports=ports)
-    b.collective(x, kind=family, axis="local_tp", group_size=ranks, dim=0, name=op_id)
-    (emitted,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
-    out_shape = full if family == "allgather" else shard
-    out_layout = TensorLayoutDeclaration(shape=Slot.of(out_shape), storage_shape=Slot.of(out_shape))
-    out_geoms = tuple(replace(g, layout=Slot.of(out_layout)) for g in emitted.ports.tensor_outputs) if emitted.ports.tensor_outputs else (replace(_tensor_geom("output", out_shape, dtype), layout=Slot.of(out_layout)),)
-    return replace(
-        emitted, data_deps=(dep,) if dep else (), sharding=sharding,
-        ports=replace(emitted.ports, output_layout=Slot.of(out_layout), tensor_outputs=out_geoms, input_bindings=EMPTY_SLOT),
-    )
+        b.configure_node(
+            coll,
+            SsaNodeContractSpec(
+                data_deps_override=Slot.of((dep,) if dep else ()),
+                outputs_override=(TensorSpec("output", out_shape, dtype, tensor_bytes(out_shape, dtype)),),
+                sharding_override=Slot.of(sharding),
+                ports_override=Slot.of(ports),
+            ),
+        )
+    else:
+        coll = b.collective(x, kind=family, axis="local_tp", group_size=ranks, dim=0, name=op_id)
+        out_shape = full if family == CommKind.ALLGATHER.value else shard
+        out_layout = TensorLayoutDeclaration(shape=Slot.of(out_shape), storage_shape=Slot.of(out_shape))
+        out_geom = TensorGeometry(port=PortName("output"), dtype=Slot.of(dtype), shape=Slot.of(out_shape), layout=Slot.of(out_layout))
+        b.configure_node(
+            coll,
+            SsaNodeContractSpec(
+                data_deps_override=Slot.of((dep,) if dep else ()),
+                sharding_override=Slot.of(sharding),
+                clear_input_bindings=True,
+                ports=Slot.of(OpPortContract(output_layout=Slot.of(out_layout), tensor_outputs=(out_geom,))),
+            ),
+        )
+    if extra_contract is not None:
+        b.configure_node(coll, extra_contract)
+    return b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
 
 
 def _runtime_with_scoped_vocab_tp(ctx: ReplicaBuildContext) -> Software:
     """Project canonical ``scoped_tp`` embedding/lmhead widths onto ``RuntimeShardingOverrides``."""
-    rt = ctx.bundle.case.runtime
+    rt = ctx.runtime
     scoped_pairs = ctx.step.scenario.parallel.scoped_tp
     if not scoped_pairs:
         return rt
@@ -341,19 +370,23 @@ def emit_vocab_embedding(
     explain: ExplainAccumulator,
     *,
     control_deps: Sequence[NodeId] = (),
+    prefix: str = "",
 ) -> tuple[tuple[LogicalOpNode, ...], TensorValue]:
     """Emit vocabulary-parallel embedding lookup, row masking, and TP/local-TP reduction."""
+    predecessors = tuple(dict.fromkeys((dep for dep in control_deps if dep.value), True))
+    edges = Slot.of(tuple(ControlEdgeRecord(dep) for dep in predecessors)) if predecessors else EMPTY_SLOT
     hidden, vocab = ctx.model.hidden_size, ctx.model.vocab_size
+    pfx = f"{prefix}." if prefix else ""
     rt = _runtime_with_scoped_vocab_tp(ctx)
     emb_plan = resolve_vocab_parallel_plan(
-        rt, scope="embedding", module_prefix="model.embed_tokens", model=ctx.model, machine=ctx.bundle.case.machine,
+        rt, scope="embedding", module_prefix="model.embed_tokens", model=ctx.model, machine=ctx.machine,
     )
     is_full_cap = ctx.capture_decl.present and ctx.capture_decl.value.graph_captured.value_or(False)
-    rows = ctx.padded_tokens if (is_full_cap and emb_plan.mode != "fine_grained" and ctx.padded_tokens > ctx.active_tokens) else ctx.active_tokens
+    rows = ctx.padded_tokens if (is_full_cap and emb_plan.mode != BoundaryMode.FINE_GRAINED.value and ctx.padded_tokens > ctx.active_tokens) else ctx.active_tokens
     fmt = Slot.of(op_enums.parse_numeric_format(ctx.act_dtype.value))
     nodes: list[LogicalOpNode] = []
 
-    if emb_plan.mode == "fine_grained":
+    if emb_plan.mode == BoundaryMode.FINE_GRAINED.value:
         fg, stride = emb_plan.fg_factor, emb_plan.stride
         padded_rows = max(rows, int(rt.max_num_batched_tokens or 0), 1)
         pad_in, pad_out = (rows, 1), (padded_rows, 1)
@@ -366,12 +399,13 @@ def emit_vocab_embedding(
             if padded_rows > rows else EMPTY_SLOT
         )
         pad = LogicalOpNode(
-            "embedding_pad", "tensor_materialization", -1, ctx.role,
+            f"{pfx}embedding_pad", "tensor_materialization", -1, ctx.role,
             (TensorSpec("output", pad_in, DTypeCode.INT32, tensor_bytes(pad_in, DTypeCode.INT32)),),
             (TensorSpec("output", pad_out, DTypeCode.INT32, tensor_bytes(pad_out, DTypeCode.INT32)),),
-            (), tuple(dep.value for dep in control_deps if dep.value), "tensor_materialization",
+            (), tuple(dep.value for dep in predecessors), "tensor_materialization",
             logical_attrs=LogicalOpAttributes(elements=Slot.of(padded_rows)),
             ports=OpPortContract(
+                control_edges=edges,
                 source_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(pad_in), storage_shape=Slot.of(pad_in))),
                 output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(pad_out), storage_shape=Slot.of(pad_out))),
                 tensor_inputs=(_tensor_geom("output", pad_in, DTypeCode.INT32),),
@@ -382,73 +416,95 @@ def emit_vocab_embedding(
             stage=ctx.stage, requests=ctx.request_ids, padding_plan=pad_plan, capture_intent=Slot.of(ctx.capture_intent),
         )
         gathered = _emit_local_tp_collective(
-            ctx, op_id="embedding_vocab_gather", dep=pad.op_id, dtype=DTypeCode.INT32,
+            ctx, op_id=f"{pfx}embedding_vocab_gather", dep=pad.op_id, dtype=DTypeCode.INT32,
             ranks=fg, rows=padded_rows, width=1, family="allgather", stride=stride,
         )
         lookup_rows = gathered.logical_outputs[0].shape[0]
-        b = _new_boundary_builder(ctx)
+        b = _new_boundary_builder(ctx, prefix=prefix)
         idx_val = b.input("indices", gathered.logical_outputs[0].shape, DTypeCode.INT32, producer=NodeId(gathered.op_id))
         ids = b.reshape(idx_val, (lookup_rows,))
         index_port = build_affine_realization(ids, PortName("indices"), required_dtype=Slot.of(DTypeCode.INT64))
-        b.native_vector(
+        emb_val = b.native_vector(
             ((PortName("indices"), idx_val),), family=OpFamilyId("embedding"), output_dtype=Slot.of(ctx.act_dtype),
             native_call=Slot.of(NativeCallDeclaration(outputs=(_tensor_geom("output", (lookup_rows, hidden), ctx.act_dtype),))),
             name="embedding",
-        )
-        (raw_emb,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
-        lookup = replace(
-            raw_emb, ports=replace(raw_emb.ports, affine_realizations=(index_port,)),
-            sharding=OpShardingContract(local_tp_width=Slot.of(fg), local_tp_stride=Slot.of(stride)),
-            quant=OpQuantContract(input_format=fmt, output_format=fmt), capture=ctx.capture_decl,
-            logical_attrs=_with_capture_abi(replace(raw_emb.logical_attrs, linear_role=Slot.of(OpFamilyId("embedding")), vocab_size=Slot.of(vocab), hidden_size=Slot.of(hidden), num_tokens=Slot.of(lookup_rows)), ctx.capture_decl),
-            execution=OpExecutionContract(
-                lowering=OpLoweringContract(
+        )[0]
+        b.configure_node(
+            emb_val,
+            SsaNodeContractSpec(
+                clear_native_implementation=True,
+                ports=Slot.of(OpPortContract(affine_realizations=(index_port,))),
+                sharding_override=Slot.of(OpShardingContract(local_tp_width=Slot.of(fg), local_tp_stride=Slot.of(stride))),
+                quant_override=Slot.of(OpQuantContract(input_format=fmt, output_format=fmt)),
+                capture=ctx.capture_decl,
+                logical_attrs=Slot.of(_with_capture_abi(LogicalOpAttributes(
+                    linear_role=Slot.of(OpFamilyId("embedding")), vocab_size=Slot.of(vocab),
+                    hidden_size=Slot.of(hidden), num_tokens=Slot.of(lookup_rows),
+                ), ctx.capture_decl)),
+                lowering=Slot.of(OpLoweringContract(
                     native_kind=Slot.of(SymbolName("GatherV2")),
                     semantic_family=Slot.of(OpFamilyId("embedding")),
-                ),
-                token_work=_vocab_token_work(vocab, fg * stride),
+                )),
+                token_work=Slot.of(_vocab_token_work(vocab, fg * stride)),
             ),
         )
+        (lookup,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
         masked = _emit_vocab_mask_node(ctx, lookup)
         scatter = _emit_local_tp_collective(
-            ctx, op_id="embedding_vocab_scatter", dep=masked.op_id, dtype=ctx.act_dtype,
+            ctx, op_id=f"{pfx}embedding_vocab_scatter", dep=masked.op_id, dtype=ctx.act_dtype,
             ranks=fg, rows=padded_rows, width=hidden, family="reduce_scatter", stride=stride,
         )
-        lb = _new_boundary_builder(ctx)
+        lb = _new_boundary_builder(ctx, prefix=prefix)
         sv = lb.input("x", scatter.logical_outputs[0].shape, ctx.act_dtype, producer=NodeId(scatter.op_id))
-        lb.materialize_view(lb.narrow(sv, axis=0, start=0, length=rows), name="embedding_local_rows")
-        (local,) = lb.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
-        local = replace(local, ports=replace(local.ports, materialization=Slot.of("view"), materialized=EMPTY_SLOT, input_bindings=EMPTY_SLOT))
-        nodes.extend((pad, gathered, lookup, masked, scatter, local))
-        if stride > 1 and rows > 0:
-            nodes.append(_emit_vocab_tp_allreduce(ctx, local, tp=stride, op_id="embedding_allreduce"))
-    else:
-        tp = emb_plan.tp_width
-        b = _new_boundary_builder(ctx)
-        indices = b.input("token_ids", (rows,), DTypeCode.INT64)
-        b.native_vector(
-            ((PortName("indices"), indices),), family=OpFamilyId("embedding"), output_dtype=Slot.of(ctx.act_dtype),
-            native_call=Slot.of(NativeCallDeclaration(outputs=(_tensor_geom("output", (rows, hidden), ctx.act_dtype),))),
-            extra_deps=control_deps, name="embedding",
-        )
-        (raw_emb,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
-        lookup = replace(
-            raw_emb, quant=OpQuantContract(input_format=fmt, output_format=fmt), capture=ctx.capture_decl,
-            logical_attrs=_with_capture_abi(replace(raw_emb.logical_attrs, linear_role=Slot.of(OpFamilyId("embedding")), vocab_size=Slot.of(vocab), hidden_size=Slot.of(hidden), num_tokens=Slot.of(rows)), ctx.capture_decl),
-            execution=OpExecutionContract(
-                lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId("embedding"))),
-                token_work=_vocab_token_work(vocab, tp),
+        local_val = lb.materialize_view(lb.narrow(sv, axis=0, start=0, length=rows), name="embedding_local_rows")
+        lb.configure_node(
+            local_val,
+            SsaNodeContractSpec(
+                clear_materialized=True,
+                clear_input_bindings=True,
+                ports=Slot.of(OpPortContract(materialization=Slot.of("view"))),
             ),
         )
+        (local,) = lb.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
+        nodes.extend((pad, gathered, lookup, masked, scatter, local))
+        if stride > 1 and rows > 0:
+            nodes.append(_emit_vocab_tp_allreduce(ctx, local, tp=stride, op_id=f"{pfx}embedding_allreduce"))
+    else:
+        tp = emb_plan.tp_width
+        b = _new_boundary_builder(ctx, prefix=prefix)
+        indices = b.input("token_ids", (rows,), DTypeCode.INT64)
+        emb_val = b.native_vector(
+            ((PortName("indices"), indices),), family=OpFamilyId("embedding"), output_dtype=Slot.of(ctx.act_dtype),
+            native_call=Slot.of(NativeCallDeclaration(outputs=(_tensor_geom("output", (rows, hidden), ctx.act_dtype),))),
+            name="embedding",
+        )[0]
+        for predecessor in predecessors:
+            b.add_control_dep(emb_val, predecessor)
+        b.configure_node(
+            emb_val,
+            SsaNodeContractSpec(
+                clear_native_implementation=True,
+                ports=Slot.of(OpPortContract(control_edges=edges)),
+                quant_override=Slot.of(OpQuantContract(input_format=fmt, output_format=fmt)),
+                capture=ctx.capture_decl,
+                logical_attrs=Slot.of(_with_capture_abi(LogicalOpAttributes(
+                    linear_role=Slot.of(OpFamilyId("embedding")), vocab_size=Slot.of(vocab),
+                    hidden_size=Slot.of(hidden), num_tokens=Slot.of(rows),
+                ), ctx.capture_decl)),
+                lowering=Slot.of(OpLoweringContract(semantic_family=Slot.of(OpFamilyId("embedding")))),
+                token_work=Slot.of(_vocab_token_work(vocab, tp)),
+            ),
+        )
+        (lookup,) = b.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
         nodes.append(lookup)
         if tp > 1 and rows > 0:
             masked = _emit_vocab_mask_node(ctx, lookup)
-            nodes.extend((masked, _emit_vocab_tp_allreduce(ctx, masked, tp=tp, op_id="embedding_allreduce")))
+            nodes.extend((masked, _emit_vocab_tp_allreduce(ctx, masked, tp=tp, op_id=f"{pfx}embedding_allreduce")))
 
     last = nodes[-1]
     out_shape = (ctx.active_tokens, hidden) if last.logical_outputs[0].shape[0] != ctx.active_tokens and is_full_cap else last.logical_outputs[0].shape
-    explain.add_node("op:embedding", "logical_op", "embedding", (("ownership", "data_producer"), ("tokens", str(rows)), ("hidden_size", str(hidden))))
-    explain.link("policy:model_structure", "op:embedding", "emits_entry")
+    explain.add_node(f"op:{pfx}embedding", "logical_op", f"{pfx}embedding", (("ownership", "data_producer"), ("tokens", str(rows)), ("hidden_size", str(hidden))))
+    explain.link("policy:model_structure", f"op:{pfx}embedding", "emits_entry")
     return tuple(nodes), TensorValue(producer=last.op_id, dtype=ctx.act_dtype, layout=TensorLayout.contiguous(out_shape), output=last.logical_outputs[0].name, layout_kind="ND")
 
 
@@ -619,44 +675,84 @@ def _emit_categorical_sampling_nodes(
     return nodes, sampled_val
 
 
+def _exit_logits_contract(
+    ctx: ReplicaBuildContext, *, rows: int, vocab: int, storage_vocab: int,
+    token_work: OpTokenWorkContract, sharding_override: Slot[OpShardingContract] = EMPTY_SLOT,
+    lowering: OpLoweringContract | None = None, attrs: LogicalOpAttributes | None = None,
+    reset_ports: bool = False,
+) -> SsaNodeContractSpec:
+    shape, storage = (rows, vocab), (rows, storage_vocab)
+    layout = TensorLayoutDeclaration(shape=Slot.of(shape), storage_shape=Slot.of(storage), strides=(storage_vocab, 1), offset=0)
+    view = TensorGeometry(PortName("logits"), Slot.of(ctx.act_dtype), Slot.of(shape), Slot.of(layout))
+    out_spec = TensorSpec("logits", shape, ctx.act_dtype, tensor_bytes(shape, ctx.act_dtype))
+    base_low = OpLoweringContract(linear_role=Slot.of(OpFamilyId("logits")))
+    eff_low = (
+        replace(lowering, linear_role=Slot.of(OpFamilyId("logits")))
+        if lowering is not None
+        else base_low
+    )
+    eff_attrs = replace(attrs, projection_role=Slot.of(OpFamilyId("logits")), source_views=(*attrs.source_views, view)) if attrs is not None else LogicalOpAttributes(projection_role=Slot.of(OpFamilyId("logits")), source_views=(view,))
+    exit_ports = OpPortContract(
+        primary_output=Slot.of(PortName("logits")),
+        component_exit=Slot.of(True),
+        output_layout=Slot.of(layout),
+        tensor_outputs=(view,),
+        source_views=(view,),
+    )
+    eff_tw = replace(token_work, selected_token_rows=Slot.of(float(rows)), vocab_size=Slot.of(vocab), vocab_padded_size=Slot.of(storage_vocab))
+    return SsaNodeContractSpec(
+        outputs_override=(out_spec,),
+        is_component_exit=Slot.of(True),
+        lowering=Slot.of(eff_low),
+        token_work=Slot.of(eff_tw),
+        sharding_override=sharding_override,
+        ports_override=Slot.of(exit_ports) if reset_ports else EMPTY_SLOT,
+        ports=EMPTY_SLOT if reset_ports else Slot.of(exit_ports),
+        logical_attrs=Slot.of(eff_attrs),
+    )
+
+
+def _emit_exit_norm(
+    builder: LogicalGraphBuilder, ctx: ReplicaBuildContext, hidden_in: TensorValue,
+    explain: ExplainAccumulator, control_deps: Sequence[NodeId],
+) -> TensorValue:
+    """Normalize the final residual after any TGR or hyper-connection reduction."""
+    hc_plans = [p for p in ctx.model.layer_plans if p.hyper_connections and p.hc_mult > 1]
+    tgr = next((p for p in hc_plans if p.hc_lowrank > 0), None)
+    if tgr is not None:
+        normed = emit_tgr_head(
+            builder, ctx, hidden_in,
+            hc_mult=max(p.hc_mult for p in hc_plans if p.hc_lowrank > 0), lowrank=tgr.hc_lowrank,
+        )
+    else:
+        cur = hidden_in
+        if hc_plans and all((p.hc_final_collapse or CollapseMode.LEARNED).strip().lower() == CollapseMode.LEARNED for p in hc_plans):
+            cur = emit_mhc_head(builder, ctx, hidden_in, hc_mult=max(p.hc_mult for p in hc_plans))
+        layer = LayerBuildContext(ctx, -1, ctx.model.layer_plans[-1], ctx.stage, "")
+        normed = emit_scalar_norm(
+            make_norm_context(builder, layer, explain), cur, stem="final_norm", prefix="", residual=None, role="final",
+        )
+    builder.configure_node(
+        normed,
+        SsaNodeContractSpec(
+            capture=ctx.capture_decl if tgr is None else EMPTY_SLOT,
+            logical_attrs=Slot.of(_with_capture_abi(LogicalOpAttributes(), ctx.capture_decl)),
+        ),
+    )
+    for dep in control_deps:
+        builder.add_control_dep(normed, dep)
+    return normed
+
+
 def emit_logits_and_sampling_exit(
     ctx: ReplicaBuildContext, hidden_in: TensorValue, explain: ExplainAccumulator,
     *, emit_sampling_index: bool = False, control_deps: Sequence[NodeId] = (),
 ) -> LogitsBoundaryOutputs:
-    """Emit global residual collapse -> ``final_norm`` -> TP-sharded ``lm_head`` -> exit."""
+    """Consume the final hidden state, including any completed AttnRes or SP handoff."""
     builder = _new_boundary_builder(ctx)
-    cur = hidden_in
-    plans = ctx.model.layer_plans
-    has_attn_res = any(p.residual_block_size > 0 for p in plans)
-    hc_plans = [p for p in plans if p.hyper_connections and p.hc_mult > 1]
-    hc_lowrank = next((p.hc_lowrank for p in hc_plans if p.hc_lowrank > 0), 0)
-    hc_mult = max((p.hc_mult for p in hc_plans), default=0)
-    hc_modes = {(p.hc_final_collapse or "learned").strip().lower() for p in hc_plans}
-    hc_collapse = "none" if "none" in hc_modes else ("mean" if "mean" in hc_modes else "learned")
-    if has_attn_res:
-        cur = builder.norm(cur, kind="rmsnorm", eps=Slot.of(ctx.model.norm_eps), has_weight=True, name="final.attn_res_fwd").normed
-    hc_pw_patches: dict[str, OpPointwiseContract] = {}
-    if hc_lowrank > 0:
-        hc_in_w = cur.layout.shape[-1]
-        hc_n = builder.norm(cur, kind="rmsnorm", eps=Slot.of(ctx.model.norm_eps), has_weight=True, name="final.hc_head_norm").normed
-        hc_d = builder.matmul(hc_n, weight_shape=(hc_lowrank, hc_in_w), transpose_b=True, name="final.hc_head_down")
-        hc_u = builder.matmul(hc_d, weight_shape=(hc_in_w, hc_lowrank), transpose_b=True, name="final.hc_head_up")
-        (normed,) = builder.native_vector(((PortName("norm"), hc_n), (PortName("up"), hc_u)), family=make_op_family("mhc"), output_dtype=Slot.of(ctx.act_dtype), native_call=Slot.of(NativeCallDeclaration(outputs=(_tensor_geom("output", (cur.layout.shape[0], ctx.model.hidden_size), ctx.act_dtype),))), name="final.hc_head_mix")
-        hc_pw_patches[normed.producer] = OpPointwiseContract(hc_role=Slot.of("final_collapse_mix"), hc_mult=Slot.of(max(1, hc_mult)), hidden_size=Slot.of(ctx.model.hidden_size))
-    else:
-        if hc_mult > 1 and hc_collapse == "learned":
-            hc_k = cur.layout.shape[-1]
-            hc_p = builder.matmul(cur, weight_shape=(hc_mult, hc_k), transpose_b=True, output_dtype=Slot.of(DTypeCode.FP32), weight_dtype=Slot.of(DTypeCode.FP32), compute_dtype=Slot.of(DTypeCode.FP32), name="hc_head_proj")
-            hc_s = builder.vector_ssa(terms=(VectorTermBinding("head_sig", "unary", "sigmoid", ("x",), (cur.layout.shape[0], hc_mult), DTypeCode.FP32),), inputs=((PortName("x"), hc_p),), family=make_op_family("sigmoid"), name="hc_head_sigmoid")
-            (cur,) = builder.native_vector(((PortName("x"), cur), (PortName("weights"), hc_s)), family=make_op_family("mhc"), output_dtype=Slot.of(ctx.act_dtype), native_call=Slot.of(NativeCallDeclaration(outputs=(_tensor_geom("output", (cur.layout.shape[0], ctx.model.hidden_size), ctx.act_dtype),))), name="hc_head_mix")
-            hc_pw_patches[hc_p.producer] = OpPointwiseContract(hc_mult=Slot.of(hc_mult))
-            hc_pw_patches[hc_s.producer] = OpPointwiseContract(hc_role=Slot.of("final_collapse_sigmoid"))
-            hc_pw_patches[cur.producer] = OpPointwiseContract(hc_role=Slot.of("final_collapse_mix"), hc_mult=Slot.of(hc_mult), hidden_size=Slot.of(ctx.model.hidden_size))
-        normed = builder.norm(cur, kind="rmsnorm", eps=Slot.of(ctx.model.norm_eps), has_weight=True, name="final_norm").normed
-    for dep in control_deps:
-        builder.add_control_dep(normed, dep)
+    normed = _emit_exit_norm(builder, ctx, hidden_in, explain, control_deps)
     rows, hidden, vocab = ctx.logit_rows, ctx.model.hidden_size, ctx.model.vocab_size
-    lm_plan = resolve_vocab_parallel_plan(_runtime_with_scoped_vocab_tp(ctx), scope="lmhead", module_prefix="lm_head", model=ctx.model, machine=ctx.bundle.case.machine)
+    lm_plan = resolve_vocab_parallel_plan(_runtime_with_scoped_vocab_tp(ctx), scope="lmhead", module_prefix="lm_head", model=ctx.model, machine=ctx.machine)
     fg, tp, head_tp = lm_plan.fg_factor, lm_plan.tp_width, lm_plan.shard_world_size
     if normed.layout.shape[0] == rows:
         logits_in = normed
@@ -667,83 +763,113 @@ def emit_logits_and_sampling_exit(
     cols_per_rank = vocab_parallel_rows(vocab, head_tp) if head_tp > 1 else vocab
     eff_vocab = head_tp * cols_per_rank if head_tp > 1 else vocab
     gather_tp = tp > 1 and (fg > 1 or not emit_sampling_index)
+    logits_shape, storage_vocab = (rows, vocab), (eff_vocab if (gather_tp or fg > 1) else vocab)
+    token_work = OpTokenWorkContract(vocab_size=Slot.of(vocab), vocab_padded_size=Slot.of(eff_vocab), vocab_cols_per_rank=Slot.of(cols_per_rank), selected_token_rows=Slot.of(float(rows)))
+    lm_attrs = _with_capture_abi(LogicalOpAttributes(
+        linear_role=Slot.of(OpFamilyId("lm_head")), projection_role=Slot.of(OpFamilyId("logits")),
+        vocab_size=Slot.of(vocab), hidden_size=Slot.of(hidden), num_tokens=Slot.of(rows),
+    ), ctx.capture_decl)
     if fg > 1:
         emitted = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
         h_gather = _emit_local_tp_collective(ctx, op_id="logits_hidden_gather", dep=logits_in.producer, dtype=ctx.act_dtype, ranks=fg, rows=rows, width=hidden, family="allgather", stride=tp)
         hb = _new_boundary_builder(ctx)
         lm_out = hb.matmul(hb.input("x", (rows * fg, hidden), ctx.act_dtype, producer=NodeId(h_gather.op_id)), weight_shape=(cols_per_rank, hidden), transpose_b=True, name="lm_head", capture=ctx.capture_decl)
+        hb.configure_node(
+            lm_out,
+            SsaNodeContractSpec(
+                sharding=Slot.of(OpShardingContract(local_tp_applied=Slot.of(True), local_tp_width=Slot.of(fg), local_tp_stride=Slot.of(tp))),
+                lowering=Slot.of(OpLoweringContract(semantic_family=Slot.of(OpFamilyId("logits")))),
+                token_work=Slot.of(token_work),
+                logical_attrs=Slot.of(lm_attrs),
+            ),
+        )
         (lm_node,) = hb.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
-        v_gather = _emit_local_tp_collective(ctx, op_id="logits_vocab_gather", dep=lm_node.op_id, dtype=ctx.act_dtype, ranks=fg, rows=rows, width=cols_per_rank, family="alltoall", stride=tp)
-        emitted.extend((h_gather, replace(lm_node, sharding=replace(lm_node.sharding, local_tp_applied=Slot.of(True), local_tp_width=Slot.of(fg), local_tp_stride=Slot.of(tp))), v_gather))
+        v_exit = None if gather_tp else _exit_logits_contract(ctx, rows=rows, vocab=vocab, storage_vocab=storage_vocab, token_work=token_work)
+        v_gather = _emit_local_tp_collective(ctx, op_id="logits_vocab_gather", dep=lm_node.op_id, dtype=ctx.act_dtype, ranks=fg, rows=rows, width=cols_per_rank, family="alltoall", stride=tp, extra_contract=v_exit)
+        emitted.extend((h_gather, lm_node, v_gather))
         exit_op_id = v_gather.op_id
         if gather_tp:
             gb = _new_boundary_builder(ctx)
             g_val = gb.collective(gb.input("x", (rows, fg * cols_per_rank), ctx.act_dtype, producer=NodeId(v_gather.op_id)), kind="allgather", axis="tp", group_size=tp, dim=1, name="logits_gather")
+            shard_cols = fg * cols_per_rank
+            shard_bytes = float(tensor_bytes((rows, shard_cols), ctx.act_dtype))
+            g_low = OpLoweringContract(
+                native_implementation=Slot.of(NativeCallDeclaration(
+                    abi_id=Slot.of("hcom_allGather"),
+                    inputs=(_tensor_geom("x", (rows, shard_cols), ctx.act_dtype),),
+                    outputs=(_tensor_geom("y", (rows, storage_vocab), ctx.act_dtype),),
+                )),
+            ) if storage_vocab > vocab else None
+            gb.configure_node(
+                g_val,
+                _exit_logits_contract(
+                    ctx, rows=rows, vocab=vocab, storage_vocab=storage_vocab, token_work=token_work,
+                    sharding_override=Slot.of(OpShardingContract(
+                        group_axis=Slot.of(AxisName("tp")), comm_axis=Slot.of(AxisName("tp")),
+                        collective=Slot.of("allgather"), comm_group_size=Slot.of(tp),
+                        steps=Slot.of(tp - 1), wire_bytes=Slot.of(float(tp - 1) * shard_bytes),
+                    )),
+                    lowering=g_low,
+                    reset_ports=True,
+                ),
+            )
             emitted.extend(gb.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
             exit_op_id = g_val.producer
     else:
         lm_out = builder.matmul(logits_in, weight_shape=(cols_per_rank, hidden), transpose_b=True, name="lm_head", capture=ctx.capture_decl)
-        exit_op_id = lm_out.producer
+        lm_low = OpLoweringContract(semantic_family=Slot.of(OpFamilyId("logits")))
         if gather_tp:
-            exit_op_id = builder.collective(lm_out, kind="allgather", axis="tp", group_size=tp, dim=1, name="logits_gather").producer
-        emitted = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
-    logits_shape, storage_vocab = (rows, vocab), (eff_vocab if (gather_tp or fg > 1) else vocab)
-    token_work = OpTokenWorkContract(vocab_size=Slot.of(vocab), vocab_padded_size=Slot.of(eff_vocab), vocab_cols_per_rank=Slot.of(cols_per_rank), selected_token_rows=Slot.of(float(rows)))
-    for idx, node in enumerate(emitted):
-        if node.op_id in hc_pw_patches:
-            node = replace(node, execution=replace(node.execution, pointwise=hc_pw_patches[node.op_id]))
-        if node.op_id == normed.producer:
-            node = replace(node, capture=ctx.capture_decl, logical_attrs=_with_capture_abi(node.logical_attrs, ctx.capture_decl))
-        if node.op_id == lm_out.producer:
-            updated_exec = replace(node.execution, lowering=replace(node.execution.lowering, semantic_family=Slot.of(OpFamilyId("logits"))), token_work=token_work)
-            node = replace(node, execution=updated_exec, logical_attrs=_with_capture_abi(replace(node.logical_attrs, linear_role=Slot.of(OpFamilyId("lm_head")), projection_role=Slot.of(OpFamilyId("logits")), vocab_size=Slot.of(vocab), hidden_size=Slot.of(hidden), num_tokens=Slot.of(rows)), ctx.capture_decl))
-        if node.op_id == exit_op_id:
-            if node.op_id == "logits_gather":
-                shard_rows, shard_cols = rows, fg * cols_per_rank
-                shard_bytes = float(tensor_bytes((shard_rows, shard_cols), ctx.act_dtype))
-                gather_low = node.execution.lowering
-                if storage_vocab > vocab:
-                    gather_low = replace(
-                        gather_low,
-                        native_implementation=Slot.of(NativeCallDeclaration(
-                            abi_id=Slot.of("hcom_allGather"),
-                            inputs=(_tensor_geom("x", (shard_rows, shard_cols), ctx.act_dtype),),
-                            outputs=(_tensor_geom("y", (rows, storage_vocab), ctx.act_dtype),),
-                        )),
-                    )
-                node = replace(
-                    node,
-                    ports=OpPortContract(),
-                    execution=replace(node.execution, lowering=gather_low),
-                    sharding=OpShardingContract(
+            builder.configure_node(
+                lm_out,
+                SsaNodeContractSpec(
+                    lowering=Slot.of(lm_low),
+                    token_work=Slot.of(token_work),
+                    logical_attrs=Slot.of(lm_attrs),
+                ),
+            )
+            g_val = builder.collective(lm_out, kind="allgather", axis="tp", group_size=tp, dim=1, name="logits_gather")
+            shard_cols = fg * cols_per_rank
+            shard_bytes = float(tensor_bytes((rows, shard_cols), ctx.act_dtype))
+            g_low = OpLoweringContract(
+                native_implementation=Slot.of(NativeCallDeclaration(
+                    abi_id=Slot.of("hcom_allGather"),
+                    inputs=(_tensor_geom("x", (rows, shard_cols), ctx.act_dtype),),
+                    outputs=(_tensor_geom("y", (rows, storage_vocab), ctx.act_dtype),),
+                )),
+            ) if storage_vocab > vocab else None
+            builder.configure_node(
+                g_val,
+                _exit_logits_contract(
+                    ctx, rows=rows, vocab=vocab, storage_vocab=storage_vocab, token_work=token_work,
+                    sharding_override=Slot.of(OpShardingContract(
                         group_axis=Slot.of(AxisName("tp")), comm_axis=Slot.of(AxisName("tp")),
                         collective=Slot.of("allgather"), comm_group_size=Slot.of(tp),
                         steps=Slot.of(tp - 1), wire_bytes=Slot.of(float(tp - 1) * shard_bytes),
-                    ),
-                )
-            node = publish_logits_logical(node, rows=rows, vocab=vocab, storage_rows=rows, storage_vocab=storage_vocab)
-            logits_view = node.ports.tensor_outputs[0]
-            out_spec = TensorSpec("logits", logits_shape, ctx.act_dtype, tensor_bytes(logits_shape, ctx.act_dtype))
-            node = replace(
-                node,
-                logical_outputs=(out_spec,),
-                execution=replace(node.execution, token_work=token_work),
-                logical_attrs=replace(
-                    node.logical_attrs,
-                    projection_role=Slot.of(OpFamilyId("logits")),
-                    source_views=(*(s for s in node.logical_attrs.source_views if s.port != PortName("logits")), logits_view),
+                    )),
+                    lowering=g_low,
+                    reset_ports=True,
                 ),
             )
-        emitted[idx] = node
+            exit_op_id = g_val.producer
+        else:
+            builder.configure_node(
+                lm_out,
+                _exit_logits_contract(
+                    ctx, rows=rows, vocab=vocab, storage_vocab=storage_vocab, token_work=token_work,
+                    lowering=lm_low, attrs=lm_attrs,
+                ),
+            )
+            exit_op_id = lm_out.producer
+        emitted = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
     logits_val = TensorValue(producer=exit_op_id, dtype=ctx.act_dtype, layout=TensorLayout.contiguous(logits_shape), output="logits", layout_kind="ND")
     sampled_slot: Slot[TensorValue] = EMPTY_SLOT
     if emit_sampling_index:
         samp_nodes, sampled_val = _emit_categorical_sampling_nodes(ctx, logits_val, rows, vocab, explain)
         emitted.extend(samp_nodes)
         sampled_slot = Slot.of(sampled_val)
-    explain.add_node("op:final_norm", "logical_op", "final_norm", (("ownership", "data_producer"),))
+    explain.add_node(f"op:{normed.producer}", "logical_op", normed.producer, (("ownership", "data_producer"),))
     explain.add_node("op:lm_head", "logical_op", "lm_head", (("ownership", "data_producer"), ("logit_rows", str(rows)), ("vocab_size", str(vocab))))
-    explain.link("policy:model_structure", "op:final_norm", "emits_exit")
+    explain.link("policy:model_structure", f"op:{normed.producer}", "emits_exit")
     explain.link("policy:model_structure", "op:lm_head", "emits_exit")
     return LogitsBoundaryOutputs(nodes=tuple(emitted), logits=logits_val, sampled_tokens=sampled_slot)
 
@@ -765,12 +891,18 @@ def emit_explicit_buffer_fill(
         raise ModelingError(f"forbidden_frontend_abi_companion:{name}")
     builder = _new_boundary_builder(ctx)
     fill_id = builder.inplace_fill(target_shape, dtype, control_deps=control_deps, name=name, stream=stream)
-    node = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
     if state_id is not None:
         if plane is None:
             raise ModelingError(f"explicit_fill_state_plane_required:{state_id.value}")
         ver = StateVersionRef(state_id, plane, initial_version, replica=ctx.replica)
-        node = replace(node, state_aliases=(StateAliasSpec(input_state=ver, output_state=ver.next_version(), alias_kind=alias_kind, backing_pool_id=backing_pool_id, transaction_id=transaction_id),))
+        builder.configure_node(
+            fill_id,
+            SsaNodeContractSpec(state_aliases=(StateAliasSpec(
+                input_state=ver, output_state=ver.next_version(), alias_kind=alias_kind,
+                backing_pool_id=backing_pool_id, transaction_id=transaction_id,
+            ),)),
+        )
+    node = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
     if explain is not None:
         explain.add_node(f"op:{node.op_id}", "logical_op", f"Explicit buffer fill {node.op_id}",
                          (("ownership", "state_effect"), ("shape", str(tuple(target_shape))), ("dtype", dtype.value)))
@@ -819,9 +951,7 @@ def emit_boundary_state_prepare(
     if transaction_id is None:
         return BoundaryStateHandle(state_id=state_id, plane=plane, initial_version=ver_ref)
     node_id = builder.begin_state_transaction(transaction_id, state_id, control_deps=control_deps, name=name or f"{state_id.value}.tx_begin", stream=stream)
-    nodes = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
-    mark_structural_control_nodes_zero_kernel(nodes)
-    begin_node = nodes[0]
+    begin_node = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
     if explain is not None:
         explain.add_node(f"op:{begin_node.op_id}", "logical_op", f"State boundary begin ({plane})",
                          (("ownership", "state_effect"), ("state_id", state_id.value), ("transaction_id", transaction_id.value)))
@@ -847,13 +977,11 @@ def emit_boundary_state_commit(
     for _ in range(cur_ver - ckpt_ver):
         builder.advance_state_alias(handle.state_id, alias_kind="inplace_update", transaction_id=Slot.of(tx_id))
     tx_action: StateTransactionAction = action
-    if tx_action == "commit":
+    if tx_action == TransactionAction.COMMIT.value:
         node_id = builder.commit_state_transaction(tx_id, handle.state_id, accepted_tokens=accepted_tokens, control_deps=control_deps, name=name or f"{handle.state_id.value}.tx_commit", stream=stream)
     else:
         node_id = builder.rollback_state_transaction(tx_id, handle.state_id, accepted_tokens=accepted_tokens, control_deps=control_deps, name=name or f"{handle.state_id.value}.tx_rollback", stream=stream)
-    nodes = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
-    mark_structural_control_nodes_zero_kernel(nodes)
-    close_node = nodes[-1]
+    close_node = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[-1]
     if explain is not None:
         explain.add_node(f"op:{close_node.op_id}", "logical_op", f"State boundary {tx_action} ({handle.plane})",
                          (("ownership", "state_effect"), ("state_id", handle.state_id.value), ("transaction_id", tx_id.value)))
@@ -868,9 +996,11 @@ def emit_step_sync_barrier(
     """Emit a pure zero-tensor step-boundary synchronization barrier."""
     builder = _new_boundary_builder(ctx)
     bar_id = builder.sync_barrier(barrier_role=barrier_role, control_deps=control_deps, name=name or f"barrier_{barrier_role}", stream=stream)
-    nodes = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
-    mark_structural_control_nodes_zero_kernel(nodes)
-    bar_node = nodes[0]
+    if barrier_role == BarrierKind.REPLICA_COMPLETE.value:
+        builder.configure_node(bar_id, SsaNodeContractSpec(
+            is_component_exit=Slot.of(True), lowering=Slot.of(OpLoweringContract(launch_count=Slot.of(0))),
+        ))
+    bar_node = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)[0]
     if explain is not None:
         explain.add_node(f"op:{bar_node.op_id}", "logical_op", f"Step sync barrier ({barrier_role})", (("ownership", "sync_control"), ("barrier_role", barrier_role)))
         explain.link("policy:parallel", f"op:{bar_node.op_id}", "synchronizes_step_boundary")
@@ -888,8 +1018,7 @@ def emit_cross_stream_handoff(
     builder = _new_boundary_builder(ctx, prefix=name_prefix)
     rec_id = builder.record_event(event_id, stream_id=src_stream, peer_stream_id=Slot.of(dst_stream), control_deps=src_control_deps, name=f"record_{event_id.value}")
     wait_id = builder.wait_event(event_id, stream_id=dst_stream, peer_stream_id=Slot.of(src_stream), control_deps=(rec_id, *dst_control_deps), name=f"wait_{event_id.value}")
-    nodes = list(builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1))
-    mark_structural_control_nodes_zero_kernel(nodes)
+    nodes = builder.emit_logical_nodes(stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
     rec_node, wait_node = nodes[0], nodes[1]
     if explain is not None:
         explain.add_node(f"op:{rec_node.op_id}", "logical_op", f"Record cross-stream event {event_id.value}",
@@ -906,7 +1035,7 @@ def verify_step_boundary_ownership(nodes: Sequence[LogicalOpNode]) -> None:
     for node in nodes:
         if node.source_bindings:
             raise ModelingError(f"step_boundary_self_certified_obligations:{node.op_id}")
-        if node.semantic_kind in {"event", "barrier"} and (node.logical_inputs or node.logical_outputs):
+        if node.semantic_kind in {OpKind.EVENT, OpKind.BARRIER} and (node.logical_inputs or node.logical_outputs):
             raise ModelingError(f"step_boundary_sync_disguised_as_tensor:{node.op_id}")
         low = node.execution.lowering
         candidates: list[str] = [node.op_id, node.semantic_kind]

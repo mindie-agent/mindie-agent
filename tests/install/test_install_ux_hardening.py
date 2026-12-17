@@ -289,7 +289,7 @@ def test_doctor_exposes_diagnostics_status_and_remediation(corrupt_outbox, tmp_p
 def test_skill_manifest_paths_are_relative_components(host_id, manifest):
     bundle = plugins_gen.compile_host_plugin(host_id)
     paths = json.loads(bundle[manifest])["skills"]
-    assert paths == ["./skills/mindie-agent", "./skills/mindie-optimize", "./skills/mindie-workflows"]
+    assert paths == ["./skills/mindie-agent", "./skills/mindie-swarm"]
 
 @pytest.mark.tier0
 def test_packaged_host_selector_is_shared_and_rejects_unknown_before_install(

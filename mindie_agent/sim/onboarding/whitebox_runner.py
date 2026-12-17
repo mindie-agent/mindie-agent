@@ -237,9 +237,13 @@ def _verify_attention_binding(
     aspec = kernel.spec if kernel is not None and isinstance(kernel.spec, AttentionKernelSpec) else None
     lowered_rec = node.execution.lowering.implementation.text_or("") or (aspec.variant if aspec is not None else "")
     _assert_bind_eq(cid, "recipe", str(nb["recipe"]) if nb.get("recipe") else None, lowered_rec)
-    is_paged_or_mla = ((aspec is not None and (aspec.paged.present or aspec.mla.present))
+    is_paged_or_mla = (
+        (aspec is not None and (aspec.paged.present or aspec.mla.present))
         or (node.execution.attention.attention_contract.present and node.execution.attention.attention_contract.value.geometry.paged.present)
-        or "paged" in node.op_id)
+        or node.semantic_kind in {"paged_mla", "mla", "dsa_sparse_mla"}
+        or node.execution.attention.page_size.present
+        or node.execution.attention.kv_layout.text_or("").startswith("PA_")
+    )
     if nb.get("paged") is False and is_paged_or_mla:
         raise ModelingError(f"whitebox_measured_binding_mismatch:{cid}:layout:measured_unpaged_vs_lowered_paged")
     meas_seqs, bt = _opt_pos_int(actual.get("sequences"), actual.get("batch_size"), actual.get("actual_sequences")), actual.get("block_table")

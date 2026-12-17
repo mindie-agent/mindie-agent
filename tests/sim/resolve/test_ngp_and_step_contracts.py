@@ -11,10 +11,13 @@
 """Targeted regression tests for spec/resolve/NGP/ABI/step contracts."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from mindie_agent.sim.agent import compile_step
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.spec import (
     DecodeRequest,
@@ -228,9 +231,9 @@ def test_explicit_capture_sizes_dp_replica_batch_and_eagle3_companion() -> None:
     assert step1.padded_tokens == 2 and step1.capture_bucket == 2
 
     step4 = resolve_step(scen, DecodeRequest(bs=4, ctx=4096))
-    bundle = bridge_step_to_runtime(step4)
-    assert {r: len(vs) for r, vs in bundle.request_views.items()} == {0: 4, 1: 4}
-    assert bundle.request.sequences == (4, 4)
+    step_request = resolve_step_request(step4)
+    assert {r: len(vs) for r, vs in dict(step_request.requests_by_replica).items()} == {0: 4, 1: 4}
+    assert step_request.sequences == (4, 4)
 
     mm = resolve_scenario(
         SimulationSpec(
@@ -245,3 +248,111 @@ def test_explicit_capture_sizes_dp_replica_batch_and_eagle3_companion() -> None:
     mm_compiled = compile_step(resolve_step(mm, DecodeRequest(bs=1, ctx=1024)))
     assert mm_compiled.physical_plan is not None
     assert len(mm_compiled.physical_plan.kernels_by_rank[0][1]) > 0
+
+
+def test_b6_unified_model_resolution_and_unsupported_combinations(tmp_path: Path) -> None:
+    """Builtin, HF path/dir, with_model(dict), builtin+with_model_config, and ExpertOverrides share one entry point."""
+    hf_cfg: dict[str, object] = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "moe_intermediate_size": 768,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "num_experts": 128,
+        "num_experts_per_tok": 4,
+        "num_hidden_layers": 2,
+        "decoder_sparse_step": 1,
+        "norm_topk_prob": True,
+        "rms_norm_eps": 1e-6,
+        "vocab_size": 151936,
+        "max_position_embeddings": 40960,
+        "torch_dtype": "bfloat16",
+    }
+    model_dir = tmp_path / "qwen3_custom"
+    model_dir.mkdir()
+    cfg_path = model_dir / "config.json"
+    cfg_path.write_text(json.dumps(hf_cfg), encoding="utf-8")
+
+    base = SimulationSpec(
+        model="qwen3-30b-a3b",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+        parallel=ParallelSpec(tp=4, ep=4),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        workload=WorkloadSpec(block_size=128, max_num_seqs=64),
+        admission_tier="structural_probe",
+    )
+    for label, spec in (
+        ("with_model_config", base.with_model_config(hf_cfg)),
+        ("with_model_config_ascend_quant", base.with_model_config(hf_cfg).with_opt(quant="ascend")),
+        ("with_model_dict", base.with_model(hf_cfg)),
+        ("hf_file_path", base.with_model(str(cfg_path))),
+        ("hf_dir_path", base.with_model(str(model_dir))),
+        ("expert_overrides", base.with_expert(layers=2, num_experts_per_tok=4)),
+    ):
+        sc = resolve_scenario(spec)
+        assert sc.model_spec.layers == 2, label
+        assert sc.model_spec.top_k == 4, label
+        assert all(lp.top_k == 4 for lp in sc.model_spec.layer_plans), label
+
+    # Inline model_config + ExpertOverrides compose authoritatively.
+    inline_exp = resolve_scenario(base.with_model(hf_cfg).with_expert(layers=3, num_experts_per_tok=2))
+    assert inline_exp.model_spec.layers == 3
+    assert inline_exp.model_spec.top_k == 2
+    from mindie_agent.sim.resolve.deployment import resolve_deployment
+
+    kv_abis = resolve_deployment(inline_exp).contract.quant_plan.kv_cache_abi
+    assert [entry.native_layer for entry in kv_abis] == [0, 1, 2]
+    assert len({entry.producer_key for entry in kv_abis}) == 3
+
+    # Dense -> MoE promotion via ExpertOverrides works when n_routed_experts & num_experts_per_tok are provided.
+    dense_base = SimulationSpec(
+        model="qwen3-32b",
+        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=4),
+        parallel=ParallelSpec(tp=4, ep=4),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        admission_tier="structural_probe",
+    )
+    promoted = resolve_scenario(
+        dense_base.with_expert(layers=2, promote_dense_to_moe=True, n_routed_experts=16, num_experts_per_tok=2)
+    )
+    assert promoted.model_traits.is_moe is True
+    assert promoted.model_spec.num_experts == 16
+    assert promoted.model_spec.top_k == 2
+
+    # Identical HF path + inline model_config succeeds; conflicting combinations raise SimDiagnosticError.
+    same_path_inline = resolve_scenario(base.with_model(str(cfg_path)).with_model_config(hf_cfg))
+    assert same_path_inline.model_spec.layers == 2
+    assert same_path_inline.model_spec.top_k == 4
+
+    with pytest.raises(SimDiagnosticError) as conflict_exc:
+        resolve_scenario(
+            base.with_model(str(cfg_path)).with_model_config({**hf_cfg, "num_hidden_layers": 99})
+        )
+    assert conflict_exc.value.code == "SIM_RESOLVE_MODEL_CONFLICT"
+
+    with pytest.raises(SimDiagnosticError) as dense_moe_exc:
+        resolve_scenario(dense_base.with_expert(n_routed_experts=8))
+    assert dense_moe_exc.value.code == "SIM_RESOLVE_EXPERT_OVERRIDE_UNSUPPORTED"
+
+    with pytest.raises(SimDiagnosticError) as promote_missing_exc:
+        resolve_scenario(dense_base.with_expert(promote_dense_to_moe=True))
+    assert promote_missing_exc.value.code == "SIM_RESOLVE_EXPERT_OVERRIDE_UNSUPPORTED"
+
+    with pytest.raises(SimDiagnosticError) as moe_promote_exc:
+        resolve_scenario(base.with_expert(promote_dense_to_moe=True, n_routed_experts=64, num_experts_per_tok=4))
+    assert moe_promote_exc.value.code == "SIM_RESOLVE_EXPERT_OVERRIDE_UNSUPPORTED"
+
+    with pytest.raises(SimDiagnosticError) as topk_exc:
+        resolve_scenario(base.with_expert(n_routed_experts=4))
+    assert topk_exc.value.code == "SIM_RESOLVE_EXPERT_OVERRIDE_INVALID"
+
+    with pytest.raises(SimDiagnosticError) as bad_inline_exc:
+        resolve_scenario(base.with_model({"model_type": "unknown_arch_xyz", "hidden_size": 1024}))
+    assert bad_inline_exc.value.code == "SIM_RESOLVE_MODEL_CONFIG_INVALID"
+
+    with pytest.raises(SimDiagnosticError) as unknown_str_exc:
+        resolve_scenario(base.with_model("qwen3_moe"))
+    assert unknown_str_exc.value.code == "SIM_RESOLVE_MODEL_UNKNOWN"

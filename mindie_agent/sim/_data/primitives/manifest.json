@@ -52,7 +52,7 @@
         "Ascend910_9362"
       ],
       "coverage_summary": {
-        "calibrated_metrics": 53,
+        "calibrated_metrics": 54,
         "calibrated_modes": [
           "bf16",
           "fp16",
@@ -73,10 +73,10 @@
           "mxfp4"
         ]
       },
-      "envelope_sha256": "5cc30c5947e7db956938954d10734d23130eba50e1ca99a3ed3755ba043528fc",
+      "envelope_sha256": "3504b60a9d8f752068ad95622507e8b9e734d39a4ead71922ab95df06a0c5f6e",
       "file": "arch22_a3_9362.json",
       "ini_sha256": "c070a85dd8063e034e772b178caf798b3f8fae4c4024f2afdf983eb4117a9fa3",
-      "sha256": "814d4e7ec506ac10a8f62a405376b34dd58a1f17b1751079b8789df4e2f8e31d",
+      "sha256": "ae5ca50aa3920dcf1e7000232a2ce5093a8df4900b0fa88bafcd305485fd7788",
       "sku": "Ascend910_9362",
       "supplemental_driver_version": "26.2.rc1",
       "total_primitives": 20,
@@ -133,9 +133,9 @@
       "compatible_skus": [
         "Ascend950DT_9582"
       ],
-      "envelope_sha256": "84209397835254e62ea7c50fc8eb27224863e70d465ccd21a364ac4159e4e2cf",
+      "envelope_sha256": "3e46717cb69829c97983e66d88fb64bfa516f929e4ff478f7ddd17c8eb4d82b7",
       "file": "arch35_a5_950dt.json",
-      "sha256": "4f2f01a0127f0d816f029ab2a6df265f1c65526e0a08cecf8d21e403c1d3000d",
+      "sha256": "016186f2fc4032aff475759bb858b7938afff9e10c5dc4175f64565ad2d10aee",
       "sku": "Ascend950DT_9582",
       "total_primitives": 20
     },

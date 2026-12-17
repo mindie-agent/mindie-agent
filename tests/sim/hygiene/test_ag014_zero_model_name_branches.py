@@ -28,7 +28,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 import scripts.ci.sim.check_arch_governance as arch_gov
 
 pytestmark = pytest.mark.tier0

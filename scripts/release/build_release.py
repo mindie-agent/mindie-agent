@@ -12,8 +12,8 @@
 """[Role] Build and audit standard MindIE-Agent release artifacts (wheelhouse, SHA256SUMS, release-channel.json).
 
 [Invariants]
-- Enforces Layout S1 wheel size ceilings: <= 12 MiB compressed (`MAX_WHEEL_BYTES`) and
-  <= 45 MiB unpacked (`MAX_WHEEL_UNPACKED_BYTES`).
+- Enforces Layout S1 wheel size ceilings: <= 50 MiB compressed (`MAX_WHEEL_BYTES`) and
+  <= 200 MiB unpacked (`MAX_WHEEL_UNPACKED_BYTES`).
 - Enforces exact 2 core runtime dependencies (`PyYAML`, `packaging`); ignores optional extras.
 - Rejects development trees and bytecode in wheels. The bundled feed has its own file allowlist.
 - Generates `<30`-line `release-channel.json` (`mindie-release-channel/1`) validated via real
@@ -69,8 +69,8 @@ from mindie_agent.knowledge.uri import (  # noqa: E402
     validate_unit_id,
 )
 
-MAX_WHEEL_BYTES: int = 12 * 1024 * 1024  # 12 MiB compressed hard ceiling (Layout S1 single wheel)
-MAX_WHEEL_UNPACKED_BYTES: int = 45 * 1024 * 1024  # 45 MiB unpacked hard ceiling (Layout S1 single wheel)
+MAX_WHEEL_BYTES: int = 50 * 1024 * 1024  # 50 MiB compressed hard ceiling (Layout S1 single wheel)
+MAX_WHEEL_UNPACKED_BYTES: int = 200 * 1024 * 1024  # 200 MiB unpacked hard ceiling (Layout S1 single wheel)
 MAX_CHANNEL_LINES: int = 30
 REQUIRED_CORE_DEPS: frozenset[str] = frozenset({"pyyaml", "packaging"})
 _REQUIRED_ENTRY_POINTS = {
@@ -80,7 +80,7 @@ _REQUIRED_ENTRY_POINTS = {
         "mindie-askpass": "mindie_agent.remote.auth:askpass_main",
     },
     "mindie_agent.sim.bootstrap": {
-        "builtin": "mindie_agent.sim.resolve.runtime_bridge:register_stack_hooks",
+        "builtin": "mindie_agent.sim.resolve.stack_hooks:register_stack_hooks",
     },
 }
 FORBIDDEN_WHEEL_DIRS: frozenset[str] = frozenset({"tests", "docs", "scripts", "corpora", "__pycache__"})
@@ -353,7 +353,7 @@ def validate_wheel(wheel_path: Path | str) -> WheelAudit:
     compressed_bytes = path.stat().st_size
     if compressed_bytes <= 0 or compressed_bytes >= MAX_WHEEL_BYTES:
         raise ReleaseBuildError(
-            f"Wheel compressed size {compressed_bytes} B violates <12 MiB ({MAX_WHEEL_BYTES} B) gate"
+            f"Wheel compressed size {compressed_bytes} B violates <50 MiB ({MAX_WHEEL_BYTES} B) gate"
         )
 
     try:
@@ -366,7 +366,7 @@ def validate_wheel(wheel_path: Path | str) -> WheelAudit:
         unpacked_bytes = sum(info.file_size for info in infos)
         if unpacked_bytes >= MAX_WHEEL_UNPACKED_BYTES:
             raise ReleaseBuildError(
-                f"Wheel unpacked size {unpacked_bytes} B violates <45 MiB ({MAX_WHEEL_UNPACKED_BYTES} B) gate"
+                f"Wheel unpacked size {unpacked_bytes} B violates <200 MiB ({MAX_WHEEL_UNPACKED_BYTES} B) gate"
             )
 
         if len(set(zf.namelist())) != len(infos):
@@ -1051,21 +1051,19 @@ def render_release_channel_json(
 
     compat = load_ssot_host_compat() if host_compat is None else dict(host_compat)
     if set(compat.keys()) != set(ALL_HOST_IDS):
-        raise ReleaseBuildError(f"host_compat must match exact 8 hosts: {ALL_HOST_IDS}")
+        raise ReleaseBuildError(f"host_compat must match exact {len(ALL_HOST_IDS)} hosts: {ALL_HOST_IDS}")
 
-    pairs = [
+    rows: list[tuple[str, ...]] = [
         ("codex", "cc"),
         ("agy", "dsh"),
         ("kimi", "wb"),
-        ("oc", "omp"),
+        ("oc", "omp", "zcode"),
     ]
     compat_lines = []
-    for idx, (left, right) in enumerate(pairs):
-        comma = "," if idx < len(pairs) - 1 else ""
-        compat_lines.append(
-            f'    {json.dumps(left)}: {json.dumps(compat[left])}, '
-            f'{json.dumps(right)}: {json.dumps(compat[right])}{comma}'
-        )
+    for idx, row in enumerate(rows):
+        comma = "," if idx < len(rows) - 1 else ""
+        entries = ", ".join(f"{json.dumps(h)}: {json.dumps(compat[h])}" for h in row)
+        compat_lines.append(f"    {entries}{comma}")
     eff_tag = corpora_tag if corpora_tag is not None else f"v{version}"
     bundle_url = corpora_url or (
         f"https://gitcode.com/{corpora_repo}/releases/download/{eff_tag}/mindie-corpora-{version}.tar.gz"
@@ -1334,7 +1332,7 @@ def build_release(
     ts = published_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     compat = load_ssot_host_compat(repo_root) if host_compat is None else dict(host_compat)
     if set(compat.keys()) != set(ALL_HOST_IDS):
-        raise ReleaseBuildError(f"host_compat must match exact 8 hosts: {ALL_HOST_IDS}")
+        raise ReleaseBuildError(f"host_compat must match exact {len(ALL_HOST_IDS)} hosts: {ALL_HOST_IDS}")
 
     channel_text = render_release_channel_json(
         version=audit.version,

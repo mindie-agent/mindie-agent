@@ -485,7 +485,14 @@ def _quant_w4a8_mxfp() -> QuantSpec:
         activation_scale_format="fp8_e8m0",
         activation_scale_pack=MX_EXPERT_SCALE_PACK,
         kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
-        category_overrides=_MXFP8_LINEAR_MXFP4_EXPERTS,
+        # Q-B and the index-query projection consume the same normalized
+        # latent. Both use the requested linear recipe even when the base
+        # checkpoint only quantizes routed experts.
+        category_overrides=tuple(sorted((
+            *_MXFP8_LINEAR_MXFP4_EXPERTS,
+            ("mla.q_b", _MXFP8_LINEAR_OVERRIDE),
+            ("indexer.wq", _MXFP8_LINEAR_OVERRIDE),
+        ))),
         exclusions=_STANDARD_MXFP4_EXCLUSIONS,
         source=merge_source({
             "quant_method": "w4a8_mxfp",
@@ -614,8 +621,10 @@ _RECIPE_ALIASES = MappingProxyType({
     "quarot_mxfp8_mxfp4": "mxfp8_mxfp4",
     "w4a8_mxfp4": "w4a8_mxfp",
     "mxfp4_w4a8": "w4a8_mxfp",
+    "w8a8_mxfp8+w4a8_mxfp": "w4a8_mxfp",
     "w4a4_flatquant_dynamic": "w4a4",
 })
+QUANT_RECIPE_ALIASES = _RECIPE_ALIASES
 _MX_RECIPES: Mapping[str, tuple[QuantNumericFamily, Callable[[], QuantSpec]]] = MappingProxyType({
     "mxfp8": ("mxfp8", _quant_mxfp8),
     "mxfp8_mxfp4": ("mxfp8_mxfp4", _quant_mxfp8_mxfp4),

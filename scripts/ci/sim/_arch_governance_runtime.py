@@ -222,7 +222,9 @@ _AG011_DISPATCH_ROOTS = frozenset({
     'mindie_agent.sim.prediction.call_builders',
     'mindie_agent.sim.prediction.operators',
     'mindie_agent.sim.prediction.runtime.engine',
-    'mindie_agent.sim.resolve.runtime_bridge',
+    'mindie_agent.sim.resolve.deployment',
+    'mindie_agent.sim.resolve.quantization',
+    'mindie_agent.sim.resolve.stack_hooks',
     'mindie_agent.sim.resolve.stack_rules',
     'mindie_agent.sim.agent.evaluator',
     'mindie_agent.sim.feature_mechanisms',
@@ -2038,7 +2040,7 @@ def _gdn_decode_probe(registry: DefaultLeafFamilyRegistry):
     step = resolve_step(resolve_scenario(spec), DecodeRequest(bs=1, ctx=1024))
     compiled = compile_logical_step(step)
     spine = CanonicalOriginSpine(
-        compiled.build_result.bridge.case, resource_fusion=False, leaf_registry=Slot.of(registry),
+        compiled.build_result.deployment.as_case(), resource_fusion=False, leaf_registry=Slot.of(registry),
     )
     environment = compiled.environment
     plan = compiled.physical_plan
@@ -2232,7 +2234,7 @@ def _indexer_query_probe() -> Callable[[int, int], float]:
         admission_tier="structural_probe",
     )
     compiled = compile_logical_step(resolve_step(resolve_scenario(spec), DecodeRequest(bs=1, ctx=1024)))
-    spine = CanonicalOriginSpine(compiled.build_result.bridge.case, resource_fusion=False)
+    spine = CanonicalOriginSpine(compiled.build_result.deployment.as_case(), resource_fusion=False)
     environment = compiled.environment
 
     def physical_flops(query_tokens: int, context_tokens: int) -> float:

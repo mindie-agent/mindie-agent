@@ -29,7 +29,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard, Unpack
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeGuard
 
 from mindie_agent.contracts.abi_registry.symbols import (
     CANN_CALL_NAMESPACE,
@@ -78,27 +78,33 @@ _NativeValue: TypeAlias = (
 
 
 def _is_record(value: _NativeValue) -> TypeGuard[Mapping[str, _NativeValue]]:
-    return isinstance(value, Mapping)
+    # The recursive wire union has a single record arm. Arrays and scalars
+    # (including source and capture tokens) are never coerced to a record.
+    match value:
+        case Mapping():
+            return True
+        case _:
+            return False
 
 
 def _record(value: _NativeValue) -> dict[str, _NativeValue]:
-    if _is_record(value):
-        return {key: None if item is JsonNull.NULL else item for key, item in value.items()}
-    return {}
-
-
-def _is_array(value: _NativeValue) -> TypeGuard[Sequence[_NativeValue]]:
-    return isinstance(value, (tuple, list))
+    if value is None or value is JsonNull.NULL:
+        return {}
+    if not _is_record(value):
+        raise ModelingError("native_call_record_expected")
+    return {key: None if item is JsonNull.NULL else item for key, item in value.items()}
 
 
 def _array(value: _NativeValue) -> Sequence[_NativeValue]:
+    if value is None or value is JsonNull.NULL:
+        return ()
     if isinstance(value, (list, tuple)):
         return value
-    return ()
+    raise ModelingError("native_call_array_expected")
 
 
 def _records(value: _NativeValue) -> tuple[dict[str, _NativeValue], ...]:
-    return tuple(_record(row) for row in _array(value) if _is_record(row))
+    return tuple(_record(row) for row in _array(value))
 
 
 class _OperatorFamily(Protocol):
@@ -152,9 +158,45 @@ def _is_sha256_hex(value: _NativeValue) -> bool:
     return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
 
 
+@dataclass(frozen=True, slots=True)
+class _Evidence:
+    entry: str
+    aclnn_symbol: str
+    kernels: str
+    source: str
+    core: str
+
+    @classmethod
+    def from_wire(
+        cls, *, entry: _NativeValue = None, aclnn_symbol: _NativeValue = None,
+        kernels: _NativeValue = None, source: _NativeValue = None, core: _NativeValue = None,
+        **extensions: _NativeValue,
+    ) -> _Evidence:
+        return cls(str(entry), str(aclnn_symbol), str(kernels), str(source), str(core))
+
+    @property
+    def callable_resolved(self) -> bool:
+        return self.entry in _POSITIVE_EVIDENCE or self.aclnn_symbol in _POSITIVE_EVIDENCE
+
+    def validate(self, derived: _Evidence) -> None:
+        for name, value, proof in (
+            ("api_entry", self.entry, derived.entry),
+            ("aclnn_symbol", self.aclnn_symbol, derived.aclnn_symbol),
+            ("kernels", self.kernels, derived.kernels),
+        ):
+            if value in _POSITIVE_EVIDENCE and proof not in _POSITIVE_EVIDENCE:
+                raise ModelingError(f"native_call_metadata_evidence_contradicts_{name}")
+            if name != "kernels" and value == "established" and proof != "established":
+                raise ModelingError("native_call_metadata_evidence_unverified_established")
+
+    def to_wire(self) -> dict[str, _NativeValue]:
+        return {"entry": self.entry, "aclnn_symbol": self.aclnn_symbol,
+                "kernels": self.kernels, "source": self.source,
+                "typed_args": "source_declared", "core": self.core}
+
+
 def _positive_callable(evidence: Mapping[str, _NativeValue]) -> bool:
-    return (evidence.get("entry") in _POSITIVE_EVIDENCE
-            or evidence.get("aclnn_symbol") in _POSITIVE_EVIDENCE)
+    return _Evidence.from_wire(**evidence).callable_resolved
 
 
 def _bound_state(
@@ -163,27 +205,20 @@ def _bound_state(
     typed: Mapping[str, _NativeValue],
     kernels: Sequence[Mapping[str, _NativeValue]] | None = None,
 ) -> tuple[bool, list[str]]:
-    """True bound = callable/entry OR resolved kernel, plus source and typed ABI."""
-    has_callable = _positive_callable(evidence)
-    has_resolved_kernel = (
-        any(
-            isinstance(kernel, dict)
-            and bool((_text(kernel.get("name")) or "").strip())
-            and kernel.get("evidence") in _POSITIVE_EVIDENCE
-            for kernel in kernels
-        ) if kernels is not None
-        else evidence.get("kernels") in _POSITIVE_EVIDENCE)
-    has_kernels = (evidence.get("kernels") in (_POSITIVE_EVIDENCE | {"partial"})
-                   and has_resolved_kernel)
-    has_call = has_callable or has_kernels
+    """Compatibility entry for the structure report's native-call wire records."""
+    proof = _Evidence.from_wire(**evidence)
+    resolved = proof.kernels in _POSITIVE_EVIDENCE if kernels is None else any(
+        kernel.name.strip() and kernel.evidence in _POSITIVE_EVIDENCE
+        for kernel in (_DeclaredKernel.from_wire(**row) for row in kernels)
+    )
     reasons = []
-    if not has_call:
+    if not proof.callable_resolved and not (proof.kernels in (_POSITIVE_EVIDENCE | {"partial"}) and resolved):
         reasons.append("no_bound_entry_or_kernel")
     if not _is_sha256_hex(source_sha256):
         reasons.append("source_sha256_unresolved")
-    if not isinstance(typed, dict) or not _is_sha256_hex(typed.get("signature_hash")):
+    if not _is_sha256_hex(_Arguments.from_wire(**typed).signature_hash):
         reasons.append("typed_abi_unresolved")
-    return has_call and not reasons, reasons
+    return not reasons, reasons
 
 
 def _jsonable(value: _NativeValue) -> PlainJsonValue:
@@ -207,57 +242,109 @@ def _text(value: _NativeValue) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _source_record(raw: _NativeValue) -> dict[str, _NativeValue] | None:
-    raw = raw.to_dict() if isinstance(raw, SourceRef) else _record(raw)
-    if not raw:
-        return None
-    record: dict[str, _NativeValue] = {"repository": _text(raw.get("repository")),
-              "path": _text(raw.get("path") or raw.get("relative_path")),
-              "sha256": _text(raw.get("sha256") or raw.get("source_sha256")),
-              "symbol": _text(raw.get("symbol")),
-              "revision": _text(raw.get("revision") or raw.get("base_revision")),
-              "state": _text(raw.get("source_state") or raw.get("state")) or "unknown"}
-    return record if record["path"] or record["sha256"] else None
+@dataclass(frozen=True, slots=True)
+class _CallSource:
+    repository: str | None
+    path: str | None
+    sha256: str | None
+    symbol: str | None
+    revision: str | None
+    state: str
+
+    @classmethod
+    def from_wire(
+        cls, *, repository: _NativeValue = None, path: _NativeValue = None, relative_path: _NativeValue = None,
+        sha256: _NativeValue = None, source_sha256: _NativeValue = None, symbol: _NativeValue = None,
+        revision: _NativeValue = None, base_revision: _NativeValue = None, source_state: _NativeValue = None,
+        state: _NativeValue = None, **extensions: _NativeValue,
+    ) -> _CallSource:
+        return cls(
+            _text(repository), _text(relative_path if path is None else path),
+            _text(source_sha256 if sha256 is None else sha256), _text(symbol),
+            _text(base_revision if revision is None else revision),
+            _text(state if source_state is None else source_state) or "unknown",
+        )
+
+    def to_wire(self) -> dict[str, _NativeValue]:
+        return {"repository": self.repository, "path": self.path, "sha256": self.sha256,
+                "symbol": self.symbol, "revision": self.revision, "state": self.state}
 
 
-def _lowering_source(lowering: OpLoweringContract) -> dict[str, _NativeValue] | None:
+def _lowering_source(lowering: OpLoweringContract) -> Slot[_CallSource]:
     source = lowering.source if lowering.source.present else lowering.native_source
     if not source.present and lowering.native_call.present:
         source = lowering.native_call.value.source
-    if not source.present:
-        return None
+    if not source.present or not (source.value.path or source.value.sha256):
+        return EMPTY_SLOT
     value = source.value
-    return _source_record({
-        "repository": value.repository, "relative_path": value.path,
-        "source_sha256": value.sha256, "revision": value.revision, "symbol": value.symbol,
-        "source_state": (
-            lowering.native_call.value.source_state if lowering.native_call.present
-            and isinstance(lowering.native_call.value, _CallEvidenceDeclaration) else None
-        ),
-    })
+    state = (lowering.native_call.value.source_state if lowering.native_call.present
+             and isinstance(lowering.native_call.value, _CallEvidenceDeclaration) else None)
+    return Slot.of(_CallSource(
+        _text(value.repository), _text(value.path), _text(value.sha256), _text(value.symbol),
+        _text(value.revision), state or "unknown",
+    ))
 
 
-def _first_source_logical(op: _SourceOp) -> dict[str, _NativeValue] | None:
-    if isinstance(op, PhysicalKernelOp):
-        ref = op.abi_binding.upstream_source_ref
-        if not ref:
-            return None
-        return _source_record({"path": ref, "symbol": op.abi_binding.aclnn_symbol or op.abi_binding.abi_id})
-    return _lowering_source(op.execution.lowering)
+@dataclass(frozen=True, slots=True)
+class _CallApi:
+    namespace: str | None
+    entry: str | None
+    aclnn_symbol: str | None
+    version: str | int | None
+    candidates: tuple[str, ...] = ()
+    verified: bool = False
+
+    @classmethod
+    def from_wire(
+        cls, *, namespace: _NativeValue = None, entry: _NativeValue = None,
+        aclnn_symbol: _NativeValue = None, version: _NativeValue = None,
+        verified: _NativeValue = None, candidates: _NativeValue = None, **extensions: _NativeValue,
+    ) -> _CallApi:
+        return cls(_text(namespace), _text(entry), _text(aclnn_symbol), _identifier(version),
+                   tuple(str(kind) for kind in _array(candidates)), verified is True)
+
+    def to_wire(self) -> dict[str, _NativeValue]:
+        return {"namespace": self.namespace, "entry": self.entry, "aclnn_symbol": self.aclnn_symbol,
+                "version": self.version, "candidates": list(self.candidates)}
+
+
+@dataclass(frozen=True, slots=True)
+class _Arguments:
+    dtype: str | None
+    layout: str | None
+    shapes: tuple[NativeField, ...]
+    attrs: tuple[NativeField, ...]
+    rank_width: int
+    signature_hash: str | None = None
+
+    @classmethod
+    def from_wire(
+        cls, *, dtype: _NativeValue = None, layout: _NativeValue = None,
+        shapes: _NativeValue = None, attrs: _NativeValue = None, rank_width: _NativeValue = 0,
+        signature_hash: _NativeValue = None, **extensions: _NativeValue,
+    ) -> _Arguments:
+        return cls(_text(dtype), _text(layout), freeze_native_fields(_record(shapes)),
+                   freeze_native_fields(_record(attrs)), _shape_extent(rank_width), _text(signature_hash))
+
+    def to_wire(self) -> dict[str, _NativeValue]:
+        fields: dict[str, _NativeValue] = {
+            "dtype": self.dtype, "layout": self.layout, "shapes": native_fields(self.shapes),
+            "attrs": native_fields(self.attrs), "rank_width": self.rank_width,
+        }
+        if self.signature_hash is not None:
+            fields.update(signature_hash=self.signature_hash)
+        return fields
 
 
 def _typed_payload_logical(
-    op: _BindingOp, *, include_launch: bool = True, declared_layout: str = "",
-) -> dict[str, _NativeValue]:
-    """Declared call fields; a fused grid belongs to each selected kernel."""
+    op: _BindingOp, evidence: _CallEvidenceDeclaration, *, include_launch: bool, declared_layout: str,
+) -> _Arguments:
+    """Join tensor declarations before hashing; each selected kernel owns its grid."""
     primary = node_matrix_shape(op) or node_primary_shape(op)
-    dtype_str: str | None = node_primary_dtype(op).value
-    layout_str = declared_layout or ("strided" if op.logical_attrs.view.value_or(False) else "contiguous")
-    terms = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
-    mflops: _NativeValue = tuple((str(dt), float(amt)) for dt, amt in terms.aic_flops)
+    layout = declared_layout or ("strided" if op.logical_attrs.view.value_or(False) else "contiguous")
     shapes: dict[str, _NativeValue] = {"local": list(primary), "padded": list(primary)}
     if include_launch:
-        shapes["launch"] = list(primary)
+        shapes.update(launch=list(primary))
     attrs: dict[str, _NativeValue] = {}
     view = op.execution.attention.attention_tensor_view
     if view.present:
@@ -268,41 +355,47 @@ def _typed_payload_logical(
         ):
             if tensor.present:
                 shapes[name] = list(tensor.value.shape.value_or(()))
-        attrs["query_layout"] = view.value.query_layout.text_or("")
-        attrs["kv_layout"] = view.value.kv_layout.text_or("")
+        attrs.update(query_layout=view.value.query_layout.text_or(""), kv_layout=view.value.kv_layout.text_or(""))
     operands = op.execution.operands
     if operands.present:
         if operands.value.group_list_shape.present:
-            shapes["group_list"] = operands.value.group_list_shape.value
+            shapes.update(group_list=operands.value.group_list_shape.value)
         if operands.value.group_list_dtype.present:
-            attrs["group_list_dtype"] = operands.value.group_list_dtype.value
-    typed: dict[str, _NativeValue] = {
-        "dtype": dtype_str, "layout": layout_str,
-        "shapes": {key: shapes[key] for key in sorted(shapes) if shapes[key]},
-        "attrs": {key: attrs[key] for key in sorted(attrs)},
-        "rank_width": max((len(_array(value)) for value in shapes.values()), default=0),
-    }
-    payload = {**typed, "matrix_flops": _jsonable(mflops)} if include_launch else dict(typed)
-    typed["signature_hash"] = _digest(payload)
-    return typed
+            attrs.update(group_list_dtype=operands.value.group_list_dtype.value)
+    width = max((len(_array(value)) for value in shapes.values()), default=0)
+    shapes = {key: shapes[key] for key in sorted(shapes) if shapes[key]}
+    attrs = {key: attrs[key] for key in sorted(attrs)}
+    symbol = op.execution.lowering.aclnn_symbol
+    declared_attrs = {key: value for key, value in (
+        (CANN_NATIVE_KIND_KEY, evidence.native_kind),
+        ("aclnn_symbol", symbol.value.value if evidence.native_kind and symbol.present else None),
+        ("query_layout", evidence.query_layout), ("kv_layout", evidence.kv_layout),
+        ("group_list_dtype", evidence.group_list_dtype),
+    ) if value is not None}
+    declared_shapes = {tensor.port.value: tensor.shape.value for tensor in evidence.inputs if tensor.shape.present}
+    args = _Arguments(
+        evidence.dtype or node_primary_dtype(op).value, evidence.layout or layout,
+        freeze_native_fields({**shapes, **declared_shapes}), freeze_native_fields({**attrs, **declared_attrs}), width,
+    )
+    signature = args.to_wire()
+    if include_launch and not (evidence.dtype or evidence.layout or declared_attrs or declared_shapes):
+        terms = op.execution.lowering.resource_work.value_or(ResourceWorkTerms())
+        signature.update(matrix_flops=tuple((str(dt), float(amt)) for dt, amt in terms.aic_flops))
+    return replace(args, signature_hash=_digest(signature))
 
 
-def _api_payload_logical(op: _BindingOp) -> dict[str, _NativeValue]:
+def _api_payload_logical(op: _BindingOp, evidence: _CallEvidenceDeclaration) -> _CallApi:
     lowering = op.execution.lowering
     call = lowering.native_call.value_or(NativeCallDeclaration())
     symbol = lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else None
     entry = symbol or call.abi_id.value_or("") or lowering.api.value_or("") or None
-    collective = family_is_hccl(op)
-    if collective and symbol is not None:
+    namespace = evidence.namespace or ("hccl" if family_is_hccl(op) else CANN_CALL_NAMESPACE if symbol else None)
+    if symbol is not None and (family_is_hccl(op) or namespace == "hccl"):
         raise ModelingError("hccl_call_cannot_carry_aclnn_symbol")
     kinds = (*call.native_kinds, *(kind.value for kind in lowering.native_kinds))
     if lowering.native_kind.present:
         kinds = (*kinds, lowering.native_kind.value.value)
-    return {
-        "namespace": "hccl" if collective else CANN_CALL_NAMESPACE if symbol else None,
-        "entry": entry, "aclnn_symbol": symbol, "version": None,
-        "candidates": sorted(set(kinds)) if entry is None else [],
-    }
+    return _CallApi(namespace, entry, symbol, evidence.version, tuple(sorted(set(kinds))) if entry is None else ())
 
 
 def family_is_hccl(
@@ -314,20 +407,14 @@ def family_is_hccl(
     return fam in _HCCL_FAMILIES or "hccl_selection" in meta or "hccl_phase" in meta
 
 
-def _normalize_kernels(items: Iterable[_NativeValue]) -> tuple[dict[str, _NativeValue], ...]:
+def _normalize_kernels(items: Iterable[_NativeValue]) -> tuple[_DeclaredKernel, ...]:
     """Normalize declared kernel rows, keeping the first row for each name."""
-    unique: dict[str, dict[str, _NativeValue]] = {}
+    unique: dict[str, _DeclaredKernel] = {}
     for raw in items:
-        if _is_record(raw) and raw.get("name"):
-            name = str(raw["name"])
-            record: dict[str, _NativeValue] = {"name": name, "role": _text(raw.get("role")) or "unknown",
-                      "source_path": _text(raw.get("source_path")),
-                      "source_sha256": _text(raw.get("source_sha256")),
-                      "evidence": _text(raw.get("evidence")) or "source_declared"}
-            for key in ("launch_shape", "source_stages", "variant", "count"):
-                if raw.get(key) is not None:
-                    record[key] = _jsonable(raw[key])
-            unique.setdefault(name, record)
+        kernel = _DeclaredKernel.from_wire(**{"evidence": "source_declared", **_record(raw)})
+        if not kernel.name:
+            raise ModelingError("native_call_kernel_name_required")
+        unique.setdefault(kernel.name, kernel)
     return tuple(unique.values())
 
 
@@ -339,27 +426,24 @@ def _op_launch_shape(op: _BindingOp) -> tuple[int, ...]:
     return node_matrix_shape(op) or node_primary_shape(op)
 
 
-def _kernel_records_logical(op: _BindingOp, children: Sequence[_BindingOp]) -> tuple[dict[str, _NativeValue], ...]:
-    records: list[_NativeValue] = []
+def _kernel_records_logical(op: _BindingOp, children: Sequence[_BindingOp]) -> tuple[_DeclaredKernel, ...]:
+    records: dict[str, _DeclaredKernel] = {}
     for child in (op, *children):
-        child_family, _ = _op_family_and_label(child)
-        if child is not op and child.op_id == op.op_id and child_family == "barrier":
-            continue
         lowering = child.execution.lowering
         native = lowering.native_call.value_or(NativeCallDeclaration())
         implementation = lowering.native_implementation.value_or(NativeCallDeclaration())
         names = native.native_kinds or implementation.native_kinds or tuple(kind.value for kind in lowering.native_kinds)
         if not names and lowering.native_kind.present:
             names = (lowering.native_kind.value.value,)
-        source = _first_source_logical(child) or {}
+        source = _lowering_source(lowering)
         launch = _op_launch_shape(child)
-        records.extend({
-            "name": name, "role": lowering.structure_role.text_or("unknown"),
-            "source_path": source.get("path"), "source_sha256": source.get("sha256"),
-            "launch_shape": list(launch) if launch else None,
-            "evidence": "source_declared",
-        } for name in names)
-    return _normalize_kernels(records)
+        for name in names:
+            records.setdefault(name, _DeclaredKernel(
+                name, lowering.structure_role.text_or("unknown"), "source_declared",
+                source.value.path if source.present else None, source.value.sha256 if source.present else None,
+                launch, (), None, None,
+            ))
+    return tuple(records.values())
 
 
 def _explicit_core_logical(op: _BindingOp) -> str | None:
@@ -370,43 +454,6 @@ def _explicit_core_logical(op: _BindingOp) -> str | None:
         program.value.execution_class.text_or("") if program.present else "",
     )
     return next((value for value in candidates if value in PROVED_CORES), None)
-
-
-def _merges(
-    explicit: Mapping[str, _NativeValue],
-    derived: Mapping[str, _NativeValue],
-) -> dict[str, _NativeValue]:
-    """Explicit producer fields win; missing keys still derive from the op."""
-    result = dict(derived)
-    api = _record(derived.get("api"))
-    api.update({key: value for key, value in _record(explicit.get("api")).items()
-                if value is not None})
-    result["api"] = api
-    typed = _record(derived.get("typed"))
-    declared_typed = _record(explicit.get("typed"))
-    if declared_typed:
-        typed.update({key: value for key, value in declared_typed.items()
-                      if key not in {"shapes", "attrs"}})
-        for key in ("shapes", "attrs"):
-            if isinstance(declared_typed.get(key), dict):
-                typed[key] = {**_record(typed.get(key)), **_record(declared_typed.get(key))}
-        typed["signature_hash"] = _digest({
-            key: typed[key] for key in
-            ("dtype", "layout", "shapes", "attrs", "occurrence_attrs", "rank_width")
-            if key in typed})
-    result["typed"] = typed
-    for key in ("source", "execution_core", "unresolved", "non_claims"):
-        if explicit.get(key) not in (None, (), [], {}):
-            result[key] = explicit[key]
-    if normalized := _normalize_kernels(_array(explicit.get("kernels"))):
-        result["kernels"] = normalized
-    if explicit.get("members"):
-        result["members"] = explicit["members"]
-    if explicit.get("occurrence"):
-        result["occurrence"] = _jsonable(explicit["occurrence"])
-    if explicit.get("observed_aliases"):
-        result["observed_aliases"] = _jsonable(explicit["observed_aliases"])
-    return result
 
 
 _NativeFieldValue: TypeAlias = (
@@ -429,6 +476,19 @@ class _NativeObject:
 @dataclass(frozen=True, slots=True)
 class _NativeArray:
     values: tuple[_NativeFieldValue, ...]
+
+
+def _binding_from_entries(
+    source: Mapping[str, _NativeValue | NativeCallBinding] | Sequence[tuple[str, _NativeValue | NativeCallBinding]],
+) -> _NativeValue | NativeCallBinding:
+    """Read the declared binding key, respecting last-write order in the pair ABI."""
+    if isinstance(source, Sequence):
+        for name, entry in reversed(source):
+            if name == NATIVE_CALL_METADATA_KEY:
+                return entry
+    elif NATIVE_CALL_METADATA_KEY in source:
+        return source[NATIVE_CALL_METADATA_KEY]
+    raise ModelingError("native_call_binding_metadata_missing")
 
 
 def _freeze_native_value(value: _NativeValue) -> _NativeFieldValue:
@@ -559,10 +619,10 @@ class NativeCallBinding(_NativeBindingFields):
 
     def prepare_args(self) -> dict[str, _NativeValue]:
         """Complete typed invocation arguments for a prepare-only caller."""
+        args = _Arguments.from_wire(**self.typed)
         return {
-            "dtype": self.typed.get("dtype"), "layout": self.typed.get("layout"),
-            "shapes": _jsonable(self.typed.get("shapes") or {}),
-            "attrs": _jsonable({**_record(self.typed.get("attrs")), **(self.occurrence or {})}),
+            "dtype": args.dtype, "layout": args.layout, "shapes": _jsonable(native_fields(args.shapes)),
+            "attrs": _jsonable({**native_fields(args.attrs), **self.occurrence}),
         }
 
     def forward(self) -> dict[str, _NativeValue]:
@@ -571,21 +631,33 @@ class NativeCallBinding(_NativeBindingFields):
                 "source": self.source, "physical": self.physical, "timing_owner": self.timing_owner}
 
     @property
-    def bound(self) -> bool: return _bound_state(self.evidence, (self.source or {}).get("sha256"), self.typed, self.kernels)[0]
+    def bound(self) -> bool:
+        fields = self.source
+        source = _CallSource.from_wire(**fields) if fields is not None else None
+        return _bound_state(self.evidence, source.sha256 if source else None, self.typed, self.kernels)[0]
+
     @property
-    def symbol(self) -> str: return str(self.api.get("aclnn_symbol") or self.api.get("entry") or "")
+    def symbol(self) -> str:
+        api = _CallApi.from_wire(**self.api)
+        return api.aclnn_symbol or api.entry or ""
 
     @property
     def backend_kind(self) -> str:
-        ns = str(self.api.get("namespace") or "")
+        api = _CallApi.from_wire(**self.api)
+        ns = api.namespace or ""
         if ns == "cann_kernel":
-            return _CANN_BACKEND if self.api.get("aclnn_symbol") else "cann_kernel"
+            return _CANN_BACKEND if api.aclnn_symbol else "cann_kernel"
         return _NAMESPACE_TO_ABI_BACKEND.get(ns, ns)
 
     @property
-    def owner_repo(self) -> str: return str((self.source or {}).get("repository") or "")
+    def owner_repo(self) -> str:
+        source = self.source
+        return (_CallSource.from_wire(**source).repository or "") if source is not None else ""
+
     @property
-    def device_kernels(self) -> tuple[str, ...]: return tuple(str(row["name"]) for row in self.kernels if row.get("name"))
+    def device_kernels(self) -> tuple[str, ...]:
+        return tuple(name for row in self.kernels if (name := _DeclaredKernel.from_wire(**row).name))
+
     def to_metadata(self) -> tuple[tuple[str, dict[str, _NativeValue]], ...]: return ((NATIVE_CALL_METADATA_KEY, self.to_dict()),)
 
     @classmethod
@@ -599,124 +671,89 @@ class NativeCallBinding(_NativeBindingFields):
             raw = raw.to_dict()
         if not _is_record(raw):
             raise ModelingError("native_call_binding_metadata_missing")
-        raw = _record(raw)
-        schema = raw.get("schema")
+        return cls._decode(**_record(raw))
+
+    @classmethod
+    def _decode(
+        cls, *, schema: _NativeValue = None, call_id: _NativeValue = None, op_id: _NativeValue = None,
+        family: _NativeValue = None, recipe: _NativeValue = None, source_boundary: _NativeValue = None,
+        api: _NativeValue = None, typed: _NativeValue = None, source: _NativeValue = None,
+        occurrence: _NativeValue = None, kernels: _NativeValue = None, observed_aliases: _NativeValue = None,
+        execution_core: _NativeValue = None, evidence: _NativeValue = None, timing_owner: _NativeValue = None,
+        members: _NativeValue = None, member_op_ids: _NativeValue = None, unresolved: _NativeValue = None,
+        physical: _NativeValue = None, non_claims: _NativeValue = None, **extensions: _NativeValue,
+    ) -> NativeCallBinding:
         if schema is not None and schema != SCHEMA:
             raise ModelingError(f"native_call_metadata_schema_invalid:{schema!r}")
-        for required in ("call_id", "op_id", "family", "recipe", "source_boundary", "api", "typed"):
-            if raw.get(required) is None:
-                raise ModelingError(f"native_call_metadata_missing_field:{required}")
-        if not isinstance(raw["api"], Mapping) or not isinstance(raw["typed"], Mapping):
+        for field, value in (
+            ("call_id", call_id), ("op_id", op_id), ("family", family), ("recipe", recipe),
+            ("source_boundary", source_boundary), ("api", api), ("typed", typed),
+        ):
+            if value is None:
+                raise ModelingError(f"native_call_metadata_missing_field:{field}")
+        if not _is_record(api) or not _is_record(typed):
             raise ModelingError("native_call_metadata_api_or_typed_invalid")
-        api_dict = _record(raw["api"])
-        typed_dict = _record(raw["typed"])
-        namespace = api_dict.get("namespace")
-        if namespace is not None and namespace not in _NAMESPACES:
-            raise ModelingError(f"native_call_namespace_unknown:{namespace}")
-        kernels_tuple = _records(raw.get("kernels"))
-        has_api_call = bool(
-            namespace
-            and (
-                (_text(api_dict.get("entry")) or "").strip()
-                or (_text(api_dict.get("aclnn_symbol")) or "").strip()
-            )
-        )
-        has_named_kernel = any((_text(row.get("name")) or "").strip() for row in kernels_tuple)
-        if not has_api_call and not has_named_kernel:
+        api_dict, typed_dict = _record(api), _record(typed)
+        selected = _CallApi.from_wire(**api_dict)
+        if selected.namespace is not None and selected.namespace not in _NAMESPACES:
+            raise ModelingError(f"native_call_namespace_unknown:{selected.namespace}")
+        kernel_rows = _records(kernels)
+        declared = tuple(_DeclaredKernel.from_wire(**row) for row in kernel_rows)
+        if not (selected.namespace and ((selected.entry or "").strip() or (selected.aclnn_symbol or "").strip())
+                or any(kernel.name.strip() for kernel in declared)):
             raise ModelingError("native_call_metadata_missing_callable_or_kernel")
-        source_dict = _record(raw["source"]) if isinstance(raw.get("source"), Mapping) else None
-        if source_dict is not None and "sha256" in source_dict and source_dict["sha256"] is not None:
-            src_sha = source_dict["sha256"]
-            if not isinstance(src_sha, str) or not _SHA256_HEX_RE.fullmatch(src_sha):
-                raise ModelingError("native_call_metadata_source_sha256_invalid")
-        if "signature_hash" in typed_dict and typed_dict["signature_hash"] is not None:
-            sig_sha = typed_dict["signature_hash"]
-            if not isinstance(sig_sha, str) or not _SHA256_HEX_RE.fullmatch(sig_sha):
-                raise ModelingError("native_call_metadata_signature_hash_invalid")
-        exec_core = str(raw["execution_core"]) if raw.get("execution_core") is not None else None
-        raw_ev = _record(raw["evidence"]) if isinstance(raw.get("evidence"), Mapping) else {}
-        if raw_ev:
-            derived_ev = _evidence(api_dict, source_dict, kernels_tuple, exec_core)
-            if raw_ev.get("entry") in _POSITIVE_EVIDENCE and derived_ev["entry"] not in _POSITIVE_EVIDENCE:
-                raise ModelingError("native_call_metadata_evidence_contradicts_api_entry")
-            if raw_ev.get("entry") == "established" and derived_ev["entry"] != "established":
-                raise ModelingError("native_call_metadata_evidence_unverified_established")
-            if raw_ev.get("aclnn_symbol") in _POSITIVE_EVIDENCE and derived_ev["aclnn_symbol"] not in _POSITIVE_EVIDENCE:
-                raise ModelingError("native_call_metadata_evidence_contradicts_aclnn_symbol")
-            if raw_ev.get("aclnn_symbol") == "established" and derived_ev["aclnn_symbol"] != "established":
-                raise ModelingError("native_call_metadata_evidence_unverified_established")
-            if raw_ev.get("kernels") in _POSITIVE_EVIDENCE and derived_ev["kernels"] not in _POSITIVE_EVIDENCE:
-                raise ModelingError("native_call_metadata_evidence_contradicts_kernels")
-        raw_members = raw.get("members")
-        member_ids = (
-            tuple(str(x) for x in _array(raw_members.get("op_ids")))
-            if _is_record(raw_members)
-            else tuple(str(x) for x in _array(raw.get("member_op_ids")))
-        )
+        source_dict = _record(source) if source is not None else None
+        if source_dict is not None:
+            _validate_digest(source_dict, "sha256", "source_sha256")
+        _validate_digest(typed_dict, "signature_hash", "signature_hash")
+        core = str(execution_core) if execution_core is not None else None
+        proof = _record(evidence)
+        if proof:
+            _Evidence.from_wire(**proof).validate(_evidence(selected, bool(source_dict), declared, core))
         return cls(
-            call_id=str(raw["call_id"]),
-            op_id=str(raw["op_id"]),
-            family=str(raw["family"]),
-            recipe=str(raw["recipe"]),
-            source_boundary=str(raw["source_boundary"]),
-            api=api_dict,
-            source=source_dict,
-            typed=typed_dict,
-            occurrence=_record(raw.get("occurrence")),
-            observed_aliases=_records(raw.get("observed_aliases")),
-            kernels=kernels_tuple,
-            member_op_ids=member_ids,
-            execution_core=exec_core,
-            timing_owner=_record(raw.get("timing_owner")),
-            evidence=raw_ev,
-            unresolved=tuple(str(x) for x in _array(raw.get("unresolved"))),
-            physical=_record(raw["physical"]) if isinstance(raw.get("physical"), Mapping) else None,
-            non_claims=tuple(str(x) for x in (_array(raw.get("non_claims")) or self_non_claims())),
+            call_id=str(call_id), op_id=str(op_id), family=str(family), recipe=str(recipe),
+            source_boundary=str(source_boundary), api=api_dict, source=source_dict, typed=typed_dict,
+            occurrence=_record(occurrence), observed_aliases=_records(observed_aliases), kernels=kernel_rows,
+            member_op_ids=_member_ids(members if members is not None else member_op_ids),
+            execution_core=core, timing_owner=_record(timing_owner), evidence=proof,
+            unresolved=tuple(str(x) for x in _array(unresolved)),
+            physical=_record(physical) if physical is not None else None,
+            non_claims=self_non_claims() if non_claims is None else tuple(str(x) for x in _array(non_claims)),
         )
 
 
-def _binding_from_entries(
-    source: Mapping[str, _NativeValue | NativeCallBinding]
-    | Sequence[tuple[str, _NativeValue | NativeCallBinding]],
-) -> _NativeValue | NativeCallBinding:
-    if isinstance(source, Mapping):
-        return source.get(NATIVE_CALL_METADATA_KEY)
-    for key, value in reversed(source):
-        if key == NATIVE_CALL_METADATA_KEY:
-            return value
-    return None
+def _validate_digest(
+    fields: Mapping[str, _NativeValue], key: Literal["sha256", "signature_hash"], label: str,
+) -> None:
+    if key in fields and fields[key] is not None and not _is_sha256_hex(fields[key]):
+        raise ModelingError(f"native_call_metadata_{label}_invalid")
 
 
-def _kernel_evidence(kernels: Sequence[Mapping[str, _NativeValue]]) -> str:
+def _member_ids(members: _NativeValue) -> tuple[str, ...]:
+    if _is_record(members):
+        if "op_ids" not in members:
+            raise ModelingError("native_call_members_missing_op_ids")
+        members = members["op_ids"]
+    return tuple(str(item) for item in _array(members))
+
+
+def _kernel_evidence(kernels: Sequence[_DeclaredKernel]) -> str:
     """Zero evidenced kernels stay unresolved; mixed or binary-only is partial."""
-    if not kernels:
+    if all(kernel.evidence in ("", "unresolved") for kernel in kernels):
         return "unresolved"
-    evidences = [row.get("evidence") for row in kernels]
-    if all(ev in (None, "", "unresolved") for ev in evidences):
-        return "unresolved"
-    if all(ev in _POSITIVE_EVIDENCE for ev in evidences):
-        return "established" if all(ev == "established" for ev in evidences) else "source_declared"
+    if all(kernel.evidence in _POSITIVE_EVIDENCE for kernel in kernels):
+        return "established" if all(kernel.evidence == "established" for kernel in kernels) else "source_declared"
     return "partial"
 
 
-def _evidence(
-    api: Mapping[str, _NativeValue],
-    source: Mapping[str, _NativeValue] | None,
-    kernels: Sequence[Mapping[str, _NativeValue]],
-    core: str | None,
-) -> dict[str, str]:
-    # "established" stays reserved for a verified symbol/entry; a declared
-    # source identity is source_declared even when the entry string is exact.
-    verified = api.get("verified") is True
-    entry = ("established" if api.get("entry") and verified else
-             "source_declared" if api.get("entry") else "unresolved")
-    symbol = ("not_applicable" if api.get("namespace") == "hccl" else
-              "established" if api.get("aclnn_symbol") and verified else
-              "source_declared" if api.get("aclnn_symbol") else "unresolved")
-    return {"entry": entry, "aclnn_symbol": symbol,
-            "source": "source_declared" if source else "unresolved",
-            "typed_args": "source_declared", "kernels": _kernel_evidence(kernels),
-            "core": "proved" if core else "not_declared"}
+def _evidence(api: _CallApi, sourced: bool, kernels: Sequence[_DeclaredKernel], core: str | None) -> _Evidence:
+    positive = "established" if api.verified else "source_declared"
+    return _Evidence(
+        positive if api.entry else "unresolved",
+        "not_applicable" if api.namespace == "hccl" else positive if api.aclnn_symbol else "unresolved",
+        _kernel_evidence(kernels), "source_declared" if sourced else "unresolved",
+        "proved" if core else "not_declared",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -740,24 +777,28 @@ class _DeclaredKernel:
         }
 
     @classmethod
-    def from_wire(cls, row: Mapping[str, _NativeValue]) -> _DeclaredKernel:
-        variant, count = row.get("variant"), row.get("count")
+    def from_wire(
+        cls, *, name: _NativeValue = None, role: _NativeValue = None, evidence: _NativeValue = None,
+        source_path: _NativeValue = None, source_sha256: _NativeValue = None, launch_shape: _NativeValue = None,
+        source_stages: _NativeValue = None, variant: _NativeValue = None, count: _NativeValue = None,
+        **extensions: _NativeValue,
+    ) -> _DeclaredKernel:
         return cls(
-            str(row["name"]), str(row["role"]), str(row["evidence"]),
-            _text(row.get("source_path")), _text(row.get("source_sha256")),
-            _shape(row.get("launch_shape")),
-            tuple(item for item in _array(row.get("source_stages")) if isinstance(item, (int, str))),
-            variant if isinstance(variant, (int, str)) else None,
-            count if isinstance(count, int) else None,
+            _text(name) or "", _text(role) or "unknown", _text(evidence) or "unresolved",
+            _text(source_path), _text(source_sha256), _shape(launch_shape),
+            tuple(item for item in _array(source_stages) if isinstance(item, (int, str))),
+            _identifier(variant), count if isinstance(count, int) else None,
         )
 
     def to_wire(self) -> dict[str, _NativeValue]:
-        return {key: value for key, value in (
-            ("name", self.name), ("role", self.role), ("evidence", self.evidence),
-            ("source_path", self.source_path), ("source_sha256", self.source_sha256),
-            ("launch_shape", self.launch_shape), ("source_stages", self.source_stages),
-            ("variant", self.variant), ("count", self.count),
-        ) if value not in (None, ())}
+        return {
+            "name": self.name, "role": self.role, "source_path": self.source_path,
+            "source_sha256": self.source_sha256, "evidence": self.evidence,
+            **{key: _jsonable(value) for key, value in (
+                ("launch_shape", self.launch_shape), ("source_stages", self.source_stages),
+                ("variant", self.variant), ("count", self.count),
+            ) if value not in (None, ())},
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,13 +825,18 @@ class _ObservedAlias:
         }
 
     @classmethod
-    def from_wire(cls, row: Mapping[str, _NativeValue]) -> _ObservedAlias:
+    def from_wire(
+        cls, *,
+        rank_id: _NativeValue = None, logical_rank: _NativeValue = None, global_task_id: _NativeValue = None,
+        stream_id: _NativeValue = None, task_id: _NativeValue = None, connection_id: _NativeValue = None,
+        device_id: _NativeValue = None, start_ns: _NativeValue = None, end_ns: _NativeValue = None,
+        compute_name: _NativeValue = None, comm_name: _NativeValue = None, **extensions: _NativeValue,
+    ) -> _ObservedAlias:
         return cls(
-            _identifier(row.get("rank_id")), _identifier(row.get("logical_rank")),
-            _identifier(row.get("global_task_id")), _identifier(row.get("stream_id")),
-            _identifier(row.get("task_id")), _identifier(row.get("connection_id")),
-            _identifier(row.get("device_id")), _identifier(row.get("start_ns")), _identifier(row.get("end_ns")),
-            _identifier(row.get("compute_name")), _identifier(row.get("comm_name")),
+            _identifier(rank_id), _identifier(logical_rank), _identifier(global_task_id),
+            _identifier(stream_id), _identifier(task_id), _identifier(connection_id),
+            _identifier(device_id), _identifier(start_ns), _identifier(end_ns),
+            _identifier(compute_name), _identifier(comm_name),
         )
 
     def to_wire(self) -> dict[str, _NativeValue]:
@@ -854,89 +900,83 @@ class _CallEvidenceDeclaration(NativeCallDeclaration):
             abi_id=self.abi_id, source=self.source, native_kinds=self.native_kinds,
         )
 
-    def receipt_fields(self, symbol: str | None) -> dict[str, _NativeValue]:
-        attrs = {
-            key: value for key, value in (
-                (CANN_NATIVE_KIND_KEY, self.native_kind), ("aclnn_symbol", symbol if self.native_kind else None),
-                ("query_layout", self.query_layout), ("kv_layout", self.kv_layout),
-                ("group_list_dtype", self.group_list_dtype),
-            ) if value is not None
-        }
-        typed = {
-            key: value for key, value in (
-                ("dtype", self.dtype), ("layout", self.layout), ("attrs", attrs),
-                ("shapes", {tensor.port.value: tensor.shape.value for tensor in self.inputs if tensor.shape.present}),
-            ) if value
-        }
-        occurrence = {key: value for key, value in (
+    def occurrence_wire(self) -> dict[str, _NativeValue]:
+        return {key: _jsonable(value) for key, value in (
             ("block_table", self.block_table), ("context_lengths", self.context_lengths),
             ("seq_lengths", self.seq_lengths),
         ) if value}
-        return {
-            "api": {"namespace": self.namespace, "version": self.version},
-            "typed": typed or None, "kernels": [kernel.to_wire() for kernel in self.kernels],
-            "observed_aliases": [alias.to_wire() for alias in self.aliases],
-            "members": self.members, "unresolved": self.unresolved_reasons, "occurrence": occurrence,
-        }
 
 
-class _NativeCallOptions(TypedDict, total=False):
-    api: Mapping[str, _NativeValue] | None
-    source: Mapping[str, _NativeValue] | None
-    typed: Mapping[str, _NativeValue] | None
-    kernels: Sequence[_NativeValue] | None
-    execution_core: str | None
-    unresolved: Sequence[str]
-    members: Mapping[str, _NativeValue] | Sequence[str] | None
-    occurrence: Mapping[str, _NativeValue] | None
-    observed_aliases: Sequence[Mapping[str, _NativeValue]] | None
+@dataclass(frozen=True, slots=True)
+class _DeclaredAttributes:
+    native_kind: str | None
+    query_layout: str | None
+    kv_layout: str | None
+    group_list_dtype: str | None
+
+    @classmethod
+    def from_wire(
+        cls, *, query_layout: _NativeValue = None, kv_layout: _NativeValue = None,
+        group_list_dtype: _NativeValue = None, **extensions: _NativeValue,
+    ) -> _DeclaredAttributes:
+        kind = None
+        if CANN_NATIVE_KIND_KEY in extensions:
+            kind = extensions[CANN_NATIVE_KIND_KEY]
+        return cls(_text(kind), _text(query_layout), _text(kv_layout), _text(group_list_dtype))
 
 
-def _build_native_call_declaration(
-    **opts: Unpack[_NativeCallOptions],
-) -> tuple[_CallEvidenceDeclaration, str | None, str | None]:
-    api, source, typed = opts.get("api"), opts.get("source"), opts.get("typed")
-    kernels, execution_core = opts.get("kernels"), opts.get("execution_core")
-    unresolved, members = opts.get("unresolved") or (), opts.get("members")
-    occurrence, observed_aliases = opts.get("occurrence"), opts.get("observed_aliases")
+@dataclass(frozen=True, slots=True)
+class _DeclaredOccurrence:
+    block_table: tuple[tuple[int, ...], ...]
+    context_lengths: tuple[int, ...]
+    seq_lengths: tuple[int, ...]
+
+    @classmethod
+    def from_wire(
+        cls, *, block_table: _NativeValue = None, context_lengths: _NativeValue = None,
+        seq_lengths: _NativeValue = None, **extensions: _NativeValue,
+    ) -> _DeclaredOccurrence:
+        return cls(tuple(_shape(row) for row in _array(block_table)), _shape(context_lengths), _shape(seq_lengths))
+
+
+def declare_native_call(
+    op: _BindingOp, *, api: Mapping[str, _NativeValue] | None = None,
+    source: Mapping[str, _NativeValue] | None = None, typed: Mapping[str, _NativeValue] | None = None,
+    kernels: Sequence[_NativeValue] | None = None, execution_core: str | None = None,
+    unresolved: Sequence[str] = (), members: Mapping[str, _NativeValue] | Sequence[str] | None = None,
+    occurrence: Mapping[str, _NativeValue] | None = None,
+    observed_aliases: Sequence[Mapping[str, _NativeValue]] | None = None,
+) -> _BindingOp:
+    """Decode the public producer declaration once, preserving zero-valued identities."""
     if not any((api, source, typed, kernels, execution_core, unresolved, members, occurrence, observed_aliases)):
         raise ModelingError("native_call_declaration_empty")
-    api = api or {}
-    source_values = _source_record(source)
-    symbol = _text(api.get("aclnn_symbol"))
-    entry = _text(api.get("entry")) or symbol
-    source_slot: Slot[DeclarationSource] = EMPTY_SLOT if source_values is None else Slot.of(DeclarationSource(
-        name=str(source_values["symbol"] or entry or ""), repository=str(source_values["repository"] or ""),
-        path=str(source_values["path"] or ""), revision=str(source_values["revision"] or ""),
-        sha256=str(source_values["sha256"] or ""), symbol=str(source_values["symbol"] or ""),
-    ))
-    typed = typed or {}
-    attrs, occurrence = _record(typed.get("attrs")), occurrence or {}
-    declared_kernels = tuple(map(_DeclaredKernel.from_wire, _normalize_kernels(kernels or ())))
-    declared_members = members.get("op_ids") if _is_record(members) else members
+    selected = _CallApi.from_wire(**(api or {}))
+    location = _CallSource.from_wire(**(source or {}))
+    symbol = selected.aclnn_symbol
+    entry = selected.entry or symbol
+    source_slot: Slot[DeclarationSource] = EMPTY_SLOT
+    if location.path or location.sha256:
+        source_slot = Slot.of(DeclarationSource(
+            name=location.symbol or entry or "", repository=location.repository or "",
+            path=location.path or "", revision=location.revision or "",
+            sha256=location.sha256 or "", symbol=location.symbol or "",
+        ))
+    args = _Arguments.from_wire(**(typed or {}))
+    attrs = _DeclaredAttributes.from_wire(**native_fields(args.attrs))
+    instance = _DeclaredOccurrence.from_wire(**(occurrence or {}))
+    declared_kernels = _normalize_kernels(kernels or ())
     declaration = _CallEvidenceDeclaration(
         abi_id=Slot.of(entry) if entry else EMPTY_SLOT,
         source=source_slot, native_kinds=tuple(kernel.name for kernel in declared_kernels),
-        namespace=_text(api.get("namespace")), version=_identifier(api.get("version")),
-        source_state=_text(source_values.get("state")) if source_values else None,
-        dtype=_text(typed.get("dtype")), layout=_text(typed.get("layout")),
-        native_kind=_text(attrs.get(CANN_NATIVE_KIND_KEY)), query_layout=_text(attrs.get("query_layout")),
-        kv_layout=_text(attrs.get("kv_layout")), group_list_dtype=_text(attrs.get("group_list_dtype")),
-        inputs=tuple(TensorGeometry(PortName(name), shape=Slot.of(_shape(shape)))
-                     for name, shape in _record(typed.get("shapes")).items()),
-        block_table=tuple(_shape(row) for row in _array(occurrence.get("block_table"))),
-        context_lengths=_shape(occurrence.get("context_lengths")),
-        seq_lengths=_shape(occurrence.get("seq_lengths")),
-        kernels=declared_kernels, aliases=tuple(map(_ObservedAlias.from_wire, observed_aliases or ())),
-        members=tuple(str(member) for member in _array(declared_members)),
-        unresolved_reasons=tuple(unresolved),
+        namespace=selected.namespace, version=selected.version, source_state=location.state if source_slot.present else None,
+        dtype=args.dtype, layout=args.layout, native_kind=attrs.native_kind, query_layout=attrs.query_layout,
+        kv_layout=attrs.kv_layout, group_list_dtype=attrs.group_list_dtype,
+        inputs=tuple(TensorGeometry(PortName(field.name), shape=Slot.of(_shape(_native_value(field.value))))
+                     for field in args.shapes),
+        block_table=instance.block_table, context_lengths=instance.context_lengths, seq_lengths=instance.seq_lengths,
+        kernels=declared_kernels, aliases=tuple(_ObservedAlias.from_wire(**row) for row in observed_aliases or ()),
+        members=_member_ids(members), unresolved_reasons=tuple(unresolved),
     )
-    return declaration, symbol, execution_core
-
-
-def declare_native_call(op: _BindingOp, **opts: Unpack[_NativeCallOptions]) -> _BindingOp:
-    """Attach a producer's provable fields; an empty declaration is rejected."""
-    declaration, symbol, execution_core = _build_native_call_declaration(**opts)
     lowering = op.execution.lowering
     return replace(op, execution=replace(op.execution, lowering=replace(
         lowering, native_call=Slot.of(declaration),
@@ -969,13 +1009,9 @@ def _project_native_call_logical(
 ) -> NativeCallBinding | None:
     lowering = op.execution.lowering
     declaration = lowering.native_call.value_or(NativeCallDeclaration())
-    if isinstance(declaration, _CallEvidenceDeclaration):
-        symbol = lowering.aclnn_symbol.value.value if lowering.aclnn_symbol.present else None
-        explicit = declaration.receipt_fields(symbol)
-    else:
-        explicit = {}
+    explicit = declaration if isinstance(declaration, _CallEvidenceDeclaration) else _CallEvidenceDeclaration()
     family, label = _op_family_and_label(op)
-    if not explicit and not lowering.native_call.present:
+    if not lowering.native_call.present:
         if family in {"hccl_local", "barrier"}:
             return None
         if family == "hccl_boundary":
@@ -984,39 +1020,25 @@ def _project_native_call_logical(
                 return None
     declared = tuple(
         child for child in children
-        if child is not op and not (child.op_id == op.op_id and _op_family_and_label(child)[0] == "barrier")
+        if child is not op and not (child.op_id == op.op_id and child.semantic_kind == "barrier")
     )
-    kernels = _kernel_records_logical(op, declared)
-    derived: dict[str, _NativeValue] = {
-        "api": _api_payload_logical(op),
-        "source": _first_source_logical(op),
-        "typed": _typed_payload_logical(
-            op, include_launch=len(declared) <= 1 and len(kernels) <= 1, declared_layout=declared_layout,
-        ),
-        "kernels": kernels,
-        "execution_core": _explicit_core_logical(op),
-    }
-    merged = _merges(explicit, derived)
-    api = _record(merged.get("api"))
-    raw_source = merged.get("source")
-    source = _record(raw_source) if _is_record(raw_source) else None
-    typed, occurrence = _record(merged.get("typed")), _record(merged.get("occurrence"))
-    observed_aliases = _records(merged.get("observed_aliases"))
-    kernels, core = _records(merged.get("kernels")), merged.get("execution_core")
-    if core is not None and (not isinstance(core, str) or core not in PROVED_CORES):
-        raise ModelingError(f"native_call_core_not_proved:{core}")
-    if api.get("namespace") == "hccl" and api.get("aclnn_symbol"):
-        raise ModelingError("hccl_call_cannot_carry_aclnn_symbol")
-    raw_members = merged.get("members")
-    raw_ids = _array(raw_members.get("op_ids") if _is_record(raw_members) else raw_members)
-    member_ids = tuple(str(value) for value in raw_ids) or tuple(child.op_id for child in declared) or (op.op_id,)
-    identity = {
-        "namespace": api.get("namespace"), "entry": api.get("entry"),
-        "aclnn_symbol": api.get("aclnn_symbol"), "source_path": (source or {}).get("path"),
-        "source_sha256": (source or {}).get("sha256"), "source_symbol": (source or {}).get("symbol"),
-        "typed": typed, "kernels": [row["name"] for row in kernels],
-    }
-    call_id = _digest(identity)
+    derived = _kernel_records_logical(op, declared)
+    kernels = explicit.kernels or derived
+    api = _api_payload_logical(op, explicit)
+    source = _lowering_source(lowering)
+    args = _typed_payload_logical(
+        op, explicit, include_launch=len(declared) <= 1 and len(derived) <= 1, declared_layout=declared_layout,
+    )
+    core = _explicit_core_logical(op)
+    typed = args.to_wire()
+    member_ids = explicit.members or tuple(child.op_id for child in declared) or (op.op_id,)
+    call_id = _digest({
+        "namespace": api.namespace, "entry": api.entry, "aclnn_symbol": api.aclnn_symbol,
+        "source_path": source.value.path if source.present else None,
+        "source_sha256": source.value.sha256 if source.present else None,
+        "source_symbol": source.value.symbol if source.present else None,
+        "typed": typed, "kernels": [kernel.name for kernel in kernels],
+    })
     physical: dict[str, _NativeValue] | None = None
     if plan is not None:
         work = plan.work
@@ -1025,36 +1047,42 @@ def _project_native_call_logical(
             "resources": _jsonable(work.resources), "charged": "once_at_timing_owner",
         }
         if prepared is not None:
-            physical["prepared_flops"] = _prepared_flops(prepared)
-    unresolved = [str(value) for value in _array(merged.get("unresolved"))]
-    if not api.get("entry"):
-        unresolved.append("exact_native_entry_not_selected" if api.get("candidates") else "exact_native_entry_unresolved")
-    if api.get("namespace") != "hccl" and not api.get("aclnn_symbol"):
+            physical.update(prepared_flops=_prepared_flops(prepared))
+    unresolved = list(explicit.unresolved_reasons)
+    if not api.entry:
+        unresolved.append("exact_native_entry_not_selected" if api.candidates else "exact_native_entry_unresolved")
+    if api.namespace != "hccl" and not api.aclnn_symbol:
         unresolved.append(CANN_ERROR_SYMBOL_UNRESOLVED)
-    if api.get("namespace") == "hccl":
-        unresolved.append("hccl_native_c_symbol_unresolved" if not api.get("entry") else "hccl_native_c_symbol_not_claimed")
-    if source is None:
+    if api.namespace == "hccl":
+        unresolved.append("hccl_native_c_symbol_unresolved" if not api.entry else "hccl_native_c_symbol_not_claimed")
+    if not source.present:
         unresolved.append("attributable_source_reference_unresolved")
-    elif not source.get("sha256"):
+    elif not source.value.sha256:
         unresolved.append("source_sha256_unresolved")
     if not kernels:
         unresolved.append("declared_child_kernels_unresolved")
     if core is None:
         unresolved.append("execution_core_not_declared")
-    owner = _record(explicit.get("timing_owner"))
-    if not owner.get("op_id"):
-        owner = {"op_id": op.op_id, "scope": "call"}
-    binding = NativeCallBinding(
-        call_id=call_id, op_id=op.op_id, family=family, recipe=label,
-        source_boundary=op.source_boundary, api=api, source=source, typed=typed,
-        occurrence=occurrence, observed_aliases=observed_aliases, kernels=kernels,
-        member_op_ids=member_ids, execution_core=core, timing_owner=owner,
-        evidence={**_evidence(api, source, kernels, core)}, unresolved=tuple({note: None for note in unresolved}),
-        physical=physical,
-        non_claims=tuple(str(value) for value in (_array(merged.get("non_claims")) or self_non_claims())),
+    occurrence = explicit.occurrence_wire()
+    delivery = _selection(op)
+    if delivery.present:
+        selection = delivery.value
+        payload = selection.to_wire(flatten=True)
+        typed.update(selection=payload)
+        occurrence.update(selection=payload)
+        physical = {
+            **(physical or {}), "selection_program": selection.program(), "selection_public_roots": [],
+            "input_handles": None, "output_handles": None,
+        }
+    return NativeCallBinding(
+        call_id=call_id, op_id=op.op_id, family=family, recipe=label, source_boundary=op.source_boundary,
+        api=api.to_wire(), source=source.value.to_wire() if source.present else None, typed=typed,
+        occurrence=occurrence, observed_aliases=tuple(alias.to_wire() for alias in explicit.aliases),
+        kernels=tuple(kernel.to_wire() for kernel in kernels), member_op_ids=member_ids, execution_core=core,
+        timing_owner={"op_id": op.op_id, "scope": "call"},
+        evidence=_evidence(api, source.present, kernels, core).to_wire(),
+        unresolved=tuple({note: None for note in unresolved}), physical=physical,
     )
-    selection = selection_delivery_for_op(op)
-    return _attach_selection(binding, selection) if selection else binding
 
 
 def project_native_call(
@@ -1086,7 +1114,7 @@ def member_physical_view(
         "resources": _jsonable(work.resources), "charged": "never_separately; shared call owner",
     }
     if prepared is not None:
-        physical["prepared_flops"] = _prepared_flops(prepared)
+        physical.update(prepared_flops=_prepared_flops(prepared))
     return binding.with_payload(physical=physical)
 
 
@@ -1097,7 +1125,7 @@ def _capture_flag_logical(op: _BindingOp) -> bool | None:
     return flag.value if flag.present else None
 
 
-def _selection_occurrences_logical(
+def selection_occurrences(
     matched: Sequence[_BindingOp],
 ) -> tuple[tuple[dict[str, _NativeValue], ...], tuple[dict[str, _NativeValue], ...]]:
     from .program.implementation_audit import capture_segment_key
@@ -1111,12 +1139,13 @@ def _selection_occurrences_logical(
         returns = tuple(spec.name for spec in op.logical_outputs[1:])
         for value in vals:
             outputs.append({
-                "producer": value.get("producer") or op.op_id, "output": value.get("output"),
-                "dtype": value.get("dtype"), "role": value.get("role"),
-                "logical_shape": value.get("logical_shape"), "storage_shape": value.get("storage_shape"),
-                "materialized": value.get("materialized"), "alias_of": value.get("alias_of"),
-                "write_bytes": value.get("write_bytes"), "state_version": value.get("state_version"),
-                "binding": value.get("binding"),
+                "producer": value.producer or op.op_id, "output": value.output,
+                "dtype": value.dtype.value, "role": value.role,
+                "logical_shape": list(value.logical_shape), "storage_shape": list(value.storage_shape),
+                "materialized": value.materialized, "alias_of": value.alias_of or None,
+                "write_bytes": value.write_bytes.value if value.write_bytes.present else None,
+                "state_version": value.state_version.value if value.state_version.present else None,
+                "binding": value.binding,
             })
         family, label = _op_family_and_label(op)
         executions_list.append({
@@ -1127,10 +1156,39 @@ def _selection_occurrences_logical(
     return tuple(outputs), tuple(executions_list)
 
 
-def selection_occurrences(
-    matched: Sequence[_BindingOp],
-) -> tuple[tuple[dict[str, _NativeValue], ...], tuple[dict[str, _NativeValue], ...]]:
-    return _selection_occurrences_logical(matched)
+@dataclass(frozen=True, slots=True)
+class _SelectionDelivery:
+    selector: str
+    implementation: str
+    kind: str
+    reason: str
+    recipe: str
+    op: _BindingOp
+
+    def program(self) -> dict[str, _NativeValue]:
+        return {"recipes": (self.recipe,)}
+
+    def to_wire(self, *, flatten: bool = False) -> dict[str, _NativeValue]:
+        outputs, executions = selection_occurrences((self.op,))
+        selected = {"implementation": self.implementation, "kind": self.kind, "reason": self.reason}
+        program = self.program()
+        delivery: dict[str, _NativeValue] = {
+            "selector": self.selector, "selected": selected, "program": program,
+            "producer_outputs": outputs, "executions": executions, "public_roots": (),
+        }
+        return {"selector": self.selector, "selected": selected, "plan": program,
+                "delivery": delivery, **(delivery if flatten else {})}
+
+
+def _selection(op: _BindingOp) -> Slot[_SelectionDelivery]:
+    selection = op.execution.lowering.selection
+    if not selection.present or not selection.value.pass_id or not selection.value.implementation:
+        return EMPTY_SLOT
+    value = selection.value
+    _, recipe = _op_family_and_label(op)
+    return Slot.of(_SelectionDelivery(
+        value.pass_id, value.implementation, value.selector_label, value.reason, recipe, op,
+    ))
 
 
 def selection_delivery_for_op(
@@ -1138,52 +1196,19 @@ def selection_delivery_for_op(
 ) -> dict[str, _NativeValue] | None:
     """Return T11's actual selection delivery for this operator, if any."""
     if selections is None:
-        selection = op.execution.lowering.selection
-        if not selection.present or not selection.value.pass_id or not selection.value.implementation:
-            return None
-        value = selection.value
-        selected = {"implementation": value.implementation, "kind": value.selector_label, "reason": value.reason}
-        _, label = _op_family_and_label(op)
-        plan = {"recipes": (label,)}
-        outputs, executions = _selection_occurrences_logical((op,))
-        return {
-            "selector": value.pass_id, "selected": selected, "plan": plan,
-            "delivery": {
-                "selector": value.pass_id, "selected": selected, "program": plan,
-                "producer_outputs": outputs, "executions": executions, "public_roots": (),
-            },
-        }
+        selected = _selection(op)
+        return selected.value.to_wire() if selected.present else None
     for record in selections:
-        delivery = record.get("delivery")
-        if not _is_record(delivery):
+        if "delivery" not in record:
             continue
-        executions = _records(delivery.get("executions"))
-        producers = {str(item.get("producer")) for item in executions if isinstance(item, dict)}
-        outputs = _records(delivery.get("producer_outputs"))
-        producers.update(str(item.get("producer")) for item in outputs if isinstance(item, dict))
+        delivery = _record(record["delivery"])
+        producers = {
+            str(row["producer"]) for group in ("executions", "producer_outputs") if group in delivery
+            for row in _records(delivery[group])
+        }
         if op.op_id in producers or not producers:
-            return {**record, "delivery": delivery}
+            return dict(record)
     return None
-
-
-def _attach_selection(
-    binding: NativeCallBinding, selection: Mapping[str, _NativeValue],
-) -> NativeCallBinding:
-    delivery = _record(selection.get("delivery"))
-    payload: dict[str, _NativeValue] = {**selection, **delivery}
-    for key in ("selector", "selected", "program"):
-        if selection.get(key) is not None and key not in payload:
-            payload[key] = selection[key]
-    if selection.get("plan") is not None and "program" not in payload:
-        payload["program"] = selection["plan"]
-    typed = {**binding.typed, "selection": payload}
-    occurrence = {**binding.occurrence, "selection": payload}
-    physical = dict(binding.physical or {})
-    physical["selection_program"] = payload.get("program")
-    physical["selection_public_roots"] = list(_array(payload.get("public_roots")))
-    physical["input_handles"] = payload.get("input_handles")
-    physical["output_handles"] = payload.get("output_handles")
-    return binding.with_payload(typed=typed, occurrence=occurrence, physical=physical)
 
 
 __all__ = (

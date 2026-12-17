@@ -19,6 +19,10 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import NotRequired, Protocol, TypedDict
 
 from mindie_agent.sim.catalog.cache import (
@@ -52,12 +56,12 @@ from mindie_agent.sim.catalog.context_parallel import (
 from mindie_agent.sim.ir import CacheDtypeBinding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
-from mindie_agent.sim.schema.json_wire import wire_array, wire_mapping
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec, LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.runtime_receipt import SparseKvOffloadOptions
 
-from .residency import _MemoryWorkspaceMixin, _wire_int, memfabric_shared_host_bytes
+from .residency import _MemoryWorkspaceMixin, memfabric_shared_host_bytes
 
 _DCP_KV_SHARDED_COMPONENTS = frozenset({
     "gqa_kv", "mla_kv", "window", "compressed_kv",
@@ -84,32 +88,65 @@ _COMPONENT_POOL_MAP = {
 }
 
 
-class _CachePart(TypedDict):
-    payload: float
-    scale: float
-    total: float
+@dataclass(frozen=True, slots=True)
+class _CohortBytes:
+    kv: float = 0.0
+    index: float = 0.0
+    draft: float = 0.0
+
+    @property
+    def total(self) -> float:
+        return self.kv + self.index + self.draft
 
 
-class _CacheStageParts(_CachePart):
-    components: dict[str, _CachePart]
+@dataclass(frozen=True, slots=True)
+class _CachePart:
+    payload: float = 0.0
+    scale: float = 0.0
+    total: float = 0.0
+
+    def __add__(self, other: _CachePart) -> _CachePart:
+        return _CachePart(self.payload + other.payload, self.scale + other.scale, self.total + other.total)
+
+    def to_wire(self) -> dict[str, float]:
+        return {"payload": self.payload, "scale": self.scale, "total": self.total}
 
 
-class _PagePart(TypedDict):
-    alloc_payload: float
-    alloc_scale: float
-    valid_payload: float
-    valid_scale: float
+@dataclass(frozen=True, slots=True)
+class _PagePart:
+    alloc_payload: float = 0.0
+    alloc_scale: float = 0.0
+    valid_payload: float = 0.0
+    valid_scale: float = 0.0
+
+    def __add__(self, other: _PagePart) -> _PagePart:
+        return _PagePart(
+            self.alloc_payload + other.alloc_payload, self.alloc_scale + other.alloc_scale,
+            self.valid_payload + other.valid_payload, self.valid_scale + other.valid_scale,
+        )
+
+    def to_wire(self) -> dict[str, float]:
+        return {"alloc_payload": self.alloc_payload, "alloc_scale": self.alloc_scale,
+                "valid_payload": self.valid_payload, "valid_scale": self.valid_scale}
 
 
-class _PageStageParts(_PagePart):
-    components: dict[str, _PagePart]
+@dataclass(frozen=True, slots=True)
+class _CacheStageParts:
+    totals: _CachePart
+    components: Mapping[str, _CachePart]
+
+
+@dataclass(frozen=True, slots=True)
+class _PageStageParts:
+    totals: _PagePart
+    components: Mapping[str, _PagePart]
 
 
 class _CacheComponents(TypedDict):
     stage: int
-    allocated: dict[str, _CachePart]
-    group_allocated: dict[str, _PagePart]
-    valid: dict[str, _CachePart]
+    allocated: dict[str, dict[str, float]]
+    group_allocated: dict[str, dict[str, float]]
+    valid: dict[str, dict[str, float]]
 
 
 class _AllocationView(TypedDict):
@@ -123,6 +160,114 @@ class _AllocationView(TypedDict):
     page_groups: dict[str, list[float]]
     physical_rank: NotRequired[int]
     physical_ranks: NotRequired[list[_AllocationView]]
+
+
+@dataclass(frozen=True, slots=True)
+class _StageAllocation:
+    allocated: _CacheStageParts
+    valid: _CacheStageParts
+    pages: _PageStageParts
+    group_payload: float
+    metadata: float
+    access_metadata: float
+    reserve: float
+
+    @property
+    def allocated_payload(self) -> float:
+        return self.allocated.totals.payload + self.pages.totals.alloc_payload
+
+    @property
+    def allocated_scale(self) -> float:
+        return self.allocated.totals.scale + self.pages.totals.alloc_scale
+
+    @property
+    def allocated_total(self) -> float:
+        return self.allocated_payload + self.allocated_scale + self.reserve + self.metadata
+
+    @property
+    def valid_payload(self) -> float:
+        return self.valid.totals.payload + self.pages.totals.valid_payload
+
+    @property
+    def valid_scale(self) -> float:
+        return self.valid.totals.scale + self.pages.totals.valid_scale
+
+    @property
+    def valid_total(self) -> float:
+        return self.valid_payload + self.valid_scale
+
+    @property
+    def tail_payload(self) -> float:
+        return max(0.0, self.allocated_payload - self.valid_payload)
+
+    @property
+    def tail_scale(self) -> float:
+        return max(0.0, self.allocated_scale - self.valid_scale)
+
+    def components_wire(self, index: int) -> _CacheComponents:
+        return {
+            "stage": index,
+            "allocated": {key: part.to_wire() for key, part in self.allocated.components.items()},
+            "valid": {key: part.to_wire() for key, part in self.valid.components.items()},
+            "group_allocated": {key: part.to_wire() for key, part in self.pages.components.items()},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _CacheAllocation:
+    sequence_tokens: int
+    physical_rank: Slot[int]
+    stages: tuple[_StageAllocation, ...]
+    physical_ranks: tuple[_CacheAllocation, ...] = ()
+
+    def to_wire(self, *, include_components: bool = True) -> _AllocationView:
+        stages = self.stages
+        result: _AllocationView = {
+            "sequence_tokens": self.sequence_tokens,
+            "basis": "padded_cache_pages_separate_from_valid_access",
+            "allocated": {
+                "payload_bytes_per_stage_rank": [row.allocated_payload for row in stages],
+                "scale_bytes_per_stage_rank": [row.allocated_scale for row in stages],
+                "reserve_bytes_per_stage_rank": [row.reserve for row in stages],
+                "metadata_bytes_per_stage_rank": [row.metadata for row in stages],
+                "total_bytes_per_stage_rank": [row.allocated_total for row in stages],
+            },
+            "valid": {
+                "payload_bytes_per_stage_rank": [row.valid_payload for row in stages],
+                "scale_bytes_per_stage_rank": [row.valid_scale for row in stages],
+                "total_bytes_per_stage_rank": [row.valid_total for row in stages],
+            },
+            "page_tail": {
+                "payload_bytes_per_stage_rank": [row.tail_payload for row in stages],
+                "scale_bytes_per_stage_rank": [row.tail_scale for row in stages],
+                "reserve_bytes_per_stage_rank": [row.reserve for row in stages],
+                "metadata_bytes_per_stage_rank": [max(0.0, row.metadata - row.access_metadata) for row in stages],
+                "total_bytes_per_stage_rank": [row.tail_payload + row.tail_scale + row.reserve for row in stages],
+            },
+            "access": {
+                "payload_bytes_per_stage_rank": [row.valid_payload for row in stages],
+                "scale_bytes_per_stage_rank": [row.valid_scale for row in stages],
+                "metadata_bytes_per_stage_rank": [row.access_metadata for row in stages],
+                "total_bytes_per_stage_rank": [row.valid_total + row.access_metadata for row in stages],
+            },
+            "components": [row.components_wire(i) for i, row in enumerate(stages)] if include_components else [],
+            "page_groups": {
+                "payload_bytes_per_stage_rank": [row.group_payload for row in stages],
+                "metadata_bytes_per_stage_rank": [row.metadata for row in stages],
+                "access_metadata_bytes_per_stage_rank": [row.access_metadata for row in stages],
+                "component_payload_bytes_per_stage_rank": [row.pages.totals.alloc_payload for row in stages],
+                "component_scale_bytes_per_stage_rank": [row.pages.totals.alloc_scale for row in stages],
+                "valid_component_payload_bytes_per_stage_rank": [row.pages.totals.valid_payload for row in stages],
+                "valid_component_scale_bytes_per_stage_rank": [row.pages.totals.valid_scale for row in stages],
+            },
+        }
+        if self.physical_rank.present:
+            result["physical_rank"] = self.physical_rank.value
+        if self.physical_ranks:
+            result["physical_ranks"] = [
+                row.to_wire(include_components=include_components) for row in self.physical_ranks
+            ]
+        return result
 
 
 class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
@@ -207,16 +352,15 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         c8_dt = self._dspark_c8_mla_kv_dtype(model)
         if c8_dt is None:
             return model
-        from dataclasses import replace as _replace
         auxiliary = model.auxiliary.value
         dspark = auxiliary.dspark.value
         src = dict(dspark.source or ())
-        if str(src.get("kv_dtype") or "").strip():
+        if "kv_dtype" in src and src["kv_dtype"] is not None and str(src["kv_dtype"]).strip():
             return model
-        src["kv_dtype"] = c8_dt
-        return _replace(
+        src.update(kv_dtype=c8_dt)
+        return replace(
             model,
-            auxiliary=Slot.of(_replace(auxiliary, dspark=Slot.of(_replace(dspark, source=tuple(src.items()))))),
+            auxiliary=Slot.of(replace(auxiliary, dspark=Slot.of(replace(dspark, source=tuple(src.items()))))),
         )
 
     def _effective_draft_row_bytes(self, model: ModelSpec, draft: DraftSpec, *, tp: int) -> int:
@@ -272,10 +416,10 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         query_tokens: int | None = None,
         phase: str = "decode",
         peer_count_override: int | None = None,
-    ) -> list[dict[str, float]]:
+    ) -> list[_CohortBytes]:
         """Per-stage DP-cohort extra bytes split into ``(kv, index, draft)``."""
         p = self.case.runtime.parallel
-        parts = [{"kv": 0.0, "index": 0.0, "draft": 0.0} for _ in range(p.pp)]
+        parts = [_CohortBytes() for _ in range(p.pp)]
         dp_width = int(p.dcp_dp_width or 1)
         if dp_width <= 1 or not self.case.model.layer_plans:
             return parts
@@ -301,9 +445,9 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                 if name in covered:
                     continue
                 if name in _DCP_KV_SHARDED_COMPONENTS:
-                    parts[stage]["kv"] += float(value) * scale
+                    parts[stage] = replace(parts[stage], kv=parts[stage].kv + float(value) * scale)
                 elif name == "index_k" and sharded_idx:
-                    parts[stage]["index"] += float(value) * scale
+                    parts[stage] = replace(parts[stage], index=parts[stage].index + float(value) * scale)
         if self.draft_kind and model.auxiliary.present and not self.paired_sfa:
             if self._uses_inherited_draft_cache(model):
                 from mindie_agent.sim.catalog.draft import optional_draft_spec
@@ -326,7 +470,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                     )
                     for name, value in d_comps.items():
                         if name in _DCP_KV_SHARDED_COMPONENTS or (name == "index_k" and sharded_idx):
-                            parts[-1]["draft"] += float(value) * d_scale
+                            parts[-1] = replace(parts[-1], draft=parts[-1].draft + float(value) * d_scale)
             else:
                 draft_kv, draft_sharded = self._non_inherited_draft_cache_bytes(
                     model, tokens, padded=padded, rank=rank,
@@ -335,7 +479,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                     d_scale = float(
                         peer_count_override if peer_count_override is not None else (dp_width - 1)
                     )
-                    parts[-1]["draft"] += draft_kv * d_scale
+                    parts[-1] = replace(parts[-1], draft=parts[-1].draft + draft_kv * d_scale)
         return parts
 
     def _dp_cohort_extra_by_stage(
@@ -353,7 +497,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             tokens, padded=padded, rank=rank, query_tokens=query_tokens,
             phase=phase, peer_count_override=peer_count_override,
         )
-        return [float(st["kv"] + st["index"] + st["draft"]) for st in parts]
+        return [st.total for st in parts]
 
     def _rank_dp_cohort_cache_bytes(
         self,
@@ -591,7 +735,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             owner_spans=Slot.of(owners) if owners is not None else EMPTY_SLOT,
             query_tokens=Slot.of(q_tok), phase=phase,
         )
-        return float(values.get("draft_kv", 0.0)), float(values.get("draft_state", 0.0))
+        return values["draft_kv"], values["draft_state"]
 
     def _inherited_draft_cache_bytes(
         self, model: ModelSpec, tokens: int, *, padded: bool, rank: int | None = None,
@@ -616,11 +760,8 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         allocated page slots.
         """
         case, model, p = self.case, self.case.model, self.case.runtime.parallel
-        stages: list[_PageStageParts] = [
-            {"alloc_payload": 0.0, "alloc_scale": 0.0,
-             "valid_payload": 0.0, "valid_scale": 0.0, "components": {}}
-            for _ in range(p.pp)
-        ]
+        totals = [_PagePart() for _ in range(p.pp)]
+        by_name: list[dict[str, _PagePart]] = [defaultdict(_PagePart) for _ in range(p.pp)]
         is_prefill = str(phase or "decode").strip().lower() == "prefill"
         q_tok = 1 if is_prefill else self._effective_cache_query_tokens(query_tokens)
         by_index = {plan.index: plan for plan in model.layer_plans}
@@ -647,7 +788,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                     rank=Slot.of(rank) if rank is not None else EMPTY_SLOT, owner_spans=Slot.of(self.rank_token_owners) if self.rank_token_owners is not None else EMPTY_SLOT,
                     runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
                 )
-                stage = stages[self.layer_stage[layer.index]]
+                stage = self.layer_stage[layer.index]
                 for name in owned.get(layer_index, ()):
                     part = None
                     if not self.paired_sfa and name in {"gqa_kv", "mla_kv", "window"}:
@@ -669,29 +810,17 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                         alloc_scale = valid_scale = scale
                     else:
                         alloc_payload, alloc_scale, valid_payload, valid_scale = part
-                    stage["alloc_payload"] += alloc_payload
-                    stage["alloc_scale"] += alloc_scale
-                    stage["valid_payload"] += valid_payload
-                    stage["valid_scale"] += valid_scale
-                    detail = stage["components"].setdefault(name, {
-                        "alloc_payload": 0.0, "alloc_scale": 0.0,
-                        "valid_payload": 0.0, "valid_scale": 0.0,
-                    })
-                    detail["alloc_payload"] += alloc_payload
-                    detail["alloc_scale"] += alloc_scale
-                    detail["valid_payload"] += valid_payload
-                    detail["valid_scale"] += valid_scale
+                    contribution = _PagePart(alloc_payload, alloc_scale, valid_payload, valid_scale)
+                    totals[stage] += contribution
+                    by_name[stage][name] += contribution
         if self.paired_sfa and self.draft_kind:
             alloc_draft = self._paired_draft_bytes(capacity, rank=rank, padded=True)
             valid_draft = self._paired_draft_bytes(tokens, rank=rank, padded=False)
-            stage = stages[-1]
-            stage["alloc_payload"] += alloc_draft
-            stage["valid_payload"] += valid_draft
-            stage["components"]["draft_kv"] = {
-                "alloc_payload": alloc_draft, "alloc_scale": 0.0,
-                "valid_payload": valid_draft, "valid_scale": 0.0,
-            }
-        return stages
+            draft = _PagePart(alloc_payload=alloc_draft, valid_payload=valid_draft)
+            totals[-1] += draft
+            by_name[-1].update(draft_kv=draft)
+        return [_PageStageParts(total, MappingProxyType(dict(parts)))
+                for total, parts in zip(totals, by_name, strict=True)]
 
     def _paired_group_token_component(
         self, model: ModelSpec, layer: LayerPlan, parallel: ParallelSpec, name: str, alloc_local_rows: int,
@@ -868,10 +997,8 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                     owned_positions(0, tokens - 1, contract.context_shards, contract.normalized_block_size, cp_rank)
                     if tokens > 0 else 0
                 )
-        stages: list[_CacheStageParts] = [
-            {"payload": 0.0, "scale": 0.0, "total": 0.0, "components": {}}
-            for _ in range(p.pp)
-        ]
+        totals = [_CachePart() for _ in range(p.pp)]
+        by_name: list[dict[str, _CachePart]] = [defaultdict(_CachePart) for _ in range(p.pp)]
         for layer in model.layer_plans:
             qsa = shard_qsa and layer.attention == "gqa" and layer.indexer
             components = layer_cache_components(
@@ -882,20 +1009,15 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
                 runtime=Slot.of(case.runtime), query_tokens=Slot.of(q_tok) if q_tok is not None else EMPTY_SLOT, phase=phase,
             )
             covered = self.pages.covered.get(layer.index, ()) if skip_covered else ()
-            stage = stages[self.layer_stage[layer.index]]
+            stage = self.layer_stage[layer.index]
             for name, value in components.items():
                 if name in covered:
                     continue
                 payload, scale = cache_component_split(
                     model, layer, p, name, value, phase=phase)
-                stage["payload"] += payload
-                stage["scale"] += scale
-                stage["total"] += float(value)
-                detail = stage["components"].setdefault(
-                    name, {"payload": 0.0, "scale": 0.0, "total": 0.0})
-                detail["payload"] += payload
-                detail["scale"] += scale
-                detail["total"] += float(value)
+                contribution = _CachePart(payload, scale, float(value))
+                totals[stage] += contribution
+                by_name[stage][name] += contribution
         mode = self.draft_kind
         if mode and model.auxiliary.present and not self.paired_sfa:
             draft_state = 0.0
@@ -907,19 +1029,14 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             else:
                 value, _ = self._non_inherited_draft_cache_bytes(
                     model, tokens, padded=padded, rank=rank)
-            stage = stages[-1]
-            stage["payload"] += float(value) + float(draft_state)
-            stage["total"] += float(value) + float(draft_state)
-            detail = stage["components"].setdefault(
-                "draft_kv", {"payload": 0.0, "scale": 0.0, "total": 0.0})
-            detail["payload"] += float(value)
-            detail["total"] += float(value)
-            if draft_state > 0.0:
-                s_detail = stage["components"].setdefault(
-                    "draft_state", {"payload": 0.0, "scale": 0.0, "total": 0.0})
-                s_detail["payload"] += float(draft_state)
-                s_detail["total"] += float(draft_state)
-        return stages
+            for key, amount in (("draft_kv", value), ("draft_state", draft_state)):
+                if key == "draft_state" and amount <= 0.0:
+                    continue
+                contribution = _CachePart(float(amount), 0.0, float(amount))
+                totals[-1] += contribution
+                by_name[-1][key] += contribution
+        return [_CacheStageParts(total, MappingProxyType(dict(parts)))
+                for total, parts in zip(totals, by_name, strict=True)]
 
     def _rank_cache_bytes(
         self, tokens: int, *, padded: bool, rank: int,
@@ -1054,8 +1171,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
 
     def _allocation_view(
         self, tokens: int, *, rank: int | None = None,
-        include_components: bool = True,
-    ) -> _AllocationView:
+    ) -> _CacheAllocation:
         """One physical rank's (or the legacy stage's) cache allocation view."""
         case, p = self.case, self.case.runtime.parallel
         hybrid = self._hybrid_pool_receipt(tokens, num_requests=1)
@@ -1079,101 +1195,22 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             [float(v) for v in hybrid.stride_reserve_by_stage]
             if hybrid is not None else [0.0] * p.pp
         )
-        result: _AllocationView = {
-            "sequence_tokens": int(tokens),
-            "basis": "padded_cache_pages_separate_from_valid_access",
-            "allocated": {
-                "payload_bytes_per_stage_rank": [],
-                "scale_bytes_per_stage_rank": [],
-                "reserve_bytes_per_stage_rank": [],
-                "metadata_bytes_per_stage_rank": [],
-                "total_bytes_per_stage_rank": [],
-            },
-            "valid": {
-                "payload_bytes_per_stage_rank": [],
-                "scale_bytes_per_stage_rank": [],
-                "total_bytes_per_stage_rank": [],
-            },
-            "page_tail": {
-                "payload_bytes_per_stage_rank": [],
-                "scale_bytes_per_stage_rank": [],
-                "reserve_bytes_per_stage_rank": [],
-                "metadata_bytes_per_stage_rank": [],
-                "total_bytes_per_stage_rank": [],
-            },
-            "access": {
-                "payload_bytes_per_stage_rank": [],
-                "scale_bytes_per_stage_rank": [],
-                "metadata_bytes_per_stage_rank": [],
-                "total_bytes_per_stage_rank": [],
-            },
-            "components": [],
-            "page_groups": {
-                "payload_bytes_per_stage_rank": list(group_payload),
-                "metadata_bytes_per_stage_rank": list(group_metadata),
-                "access_metadata_bytes_per_stage_rank": list(group_access_metadata),
-                "component_payload_bytes_per_stage_rank":
-                    [stage["alloc_payload"] for stage in group_parts],
-                "component_scale_bytes_per_stage_rank":
-                    [stage["alloc_scale"] for stage in group_parts],
-                "valid_component_payload_bytes_per_stage_rank":
-                    [stage["valid_payload"] for stage in group_parts],
-                "valid_component_scale_bytes_per_stage_rank":
-                    [stage["valid_scale"] for stage in group_parts],
-            },
-        }
-        if rank is not None:
-            result["physical_rank"] = int(rank)
-        for index in range(p.pp):
-            known_payload = group_parts[index]["alloc_payload"]
-            known_scale = group_parts[index]["alloc_scale"]
-            reserve = (
-                max(0.0, group_payload[index] - known_payload - known_scale)
-                + hybrid_reserve[index]
+        stages = tuple(
+            _StageAllocation(
+                alloc, used, pages, payload, metadata, access,
+                max(0.0, payload - pages.totals.alloc_payload - pages.totals.alloc_scale) + extra,
+            ) for alloc, used, pages, (payload, metadata, access), extra in zip(
+                allocated, valid, group_parts,
+                zip(group_payload, group_metadata, group_access_metadata, strict=True),
+                hybrid_reserve, strict=True,
             )
-            alloc_payload = allocated[index]["payload"] + known_payload
-            alloc_scale = allocated[index]["scale"] + known_scale
-            metadata = group_metadata[index]
-            access_metadata = group_access_metadata[index]
-            alloc_total = alloc_payload + alloc_scale + reserve + metadata
-            valid_payload = valid[index]["payload"] + group_parts[index]["valid_payload"]
-            valid_scale = valid[index]["scale"] + group_parts[index]["valid_scale"]
-            valid_total = valid_payload + valid_scale
-            tail_payload = max(0.0, alloc_payload - valid_payload)
-            tail_scale = max(0.0, alloc_scale - valid_scale)
-            tail_metadata = max(0.0, metadata - access_metadata)
-            result["allocated"]["payload_bytes_per_stage_rank"].append(alloc_payload)
-            result["allocated"]["scale_bytes_per_stage_rank"].append(alloc_scale)
-            result["allocated"]["reserve_bytes_per_stage_rank"].append(reserve)
-            result["allocated"]["metadata_bytes_per_stage_rank"].append(metadata)
-            result["allocated"]["total_bytes_per_stage_rank"].append(alloc_total)
-            result["valid"]["payload_bytes_per_stage_rank"].append(valid_payload)
-            result["valid"]["scale_bytes_per_stage_rank"].append(valid_scale)
-            result["valid"]["total_bytes_per_stage_rank"].append(valid_total)
-            result["page_tail"]["payload_bytes_per_stage_rank"].append(tail_payload)
-            result["page_tail"]["scale_bytes_per_stage_rank"].append(tail_scale)
-            result["page_tail"]["reserve_bytes_per_stage_rank"].append(reserve)
-            result["page_tail"]["metadata_bytes_per_stage_rank"].append(tail_metadata)
-            result["page_tail"]["total_bytes_per_stage_rank"].append(
-                tail_payload + tail_scale + reserve)
-            result["access"]["payload_bytes_per_stage_rank"].append(valid_payload)
-            result["access"]["scale_bytes_per_stage_rank"].append(valid_scale)
-            result["access"]["metadata_bytes_per_stage_rank"].append(access_metadata)
-            result["access"]["total_bytes_per_stage_rank"].append(
-                valid_payload + valid_scale + access_metadata)
-            if include_components:
-                result["components"].append({
-                    "stage": index,
-                    "allocated": allocated[index]["components"],
-                    "group_allocated": group_parts[index]["components"],
-                    "valid": valid[index]["components"],
-                })
+        )
         expected = (list(self.cache_bytes(tokens)) if rank is None else
                     self._rank_cache_bytes(tokens, padded=True, rank=rank))
-        if any(abs(left - right) > max(1.0, abs(right) * 1e-9) for left, right in zip(
-                result["allocated"]["total_bytes_per_stage_rank"], expected, strict=True)):
+        if any(abs(row.allocated_total - amount) > max(1.0, abs(amount) * 1e-9)
+               for row, amount in zip(stages, expected, strict=True)):
             raise ValueError("memory_cache_allocation_not_conserved")
-        return result
+        return _CacheAllocation(int(tokens), Slot.of(rank) if rank is not None else EMPTY_SLOT, stages)
 
     def rank_cache_allocation(self, tokens: int) -> tuple[_AllocationView, ...]:
         """Per-physical-rank allocated/valid/page-tail view (same ledger basis)."""
@@ -1182,20 +1219,22 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         spans_dp = self.rank_token_owners is None and bool(p.cp_spans_dp)
         rank_count = max(self.width, stage_world) if spans_dp else self.width
         if self.rank_token_owners is None and int(p.cp) <= 1:
-            view = self._allocation_view(tokens, rank=None)
-            return tuple(view.copy() for _ in range(rank_count))
-        if spans_dp:
-            return tuple(
-                self._allocation_view(
-                    tokens,
-                    rank=(rank // self.width) * int(p.pp) * self.width + (rank % self.width),
-                )
-                for rank in range(rank_count)
-            )
+            view = self._allocation_view(tokens)
+            return tuple(view.to_wire() for _ in range(rank_count))
         return tuple(
-            self._allocation_view(tokens, rank=rank)
+            self._allocation_view(
+                tokens, rank=(rank // self.width) * int(p.pp) * self.width + rank % self.width if spans_dp else rank,
+            ).to_wire()
             for rank in range(rank_count)
         )
+
+    def _cache_allocation(self, tokens: int) -> _CacheAllocation:
+        result = self._allocation_view(tokens)
+        if self.rank_token_owners is None:
+            return result
+        return replace(result, physical_ranks=tuple(
+            self._allocation_view(tokens, rank=rank) for rank in range(self.width)
+        ))
 
     def cache_allocation(self, tokens: int, *, include_components: bool = True) -> _AllocationView:
         """Physical cache allocation versus valid logical access.
@@ -1207,15 +1246,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         ring's declared touched page.  ``physical_ranks`` carries each rank's
         exact allocated/valid/tail view when a T05 owner partition is supplied.
         """
-        result = self._allocation_view(
-            tokens, rank=None, include_components=include_components)
-        if self.rank_token_owners is not None:
-            result["physical_ranks"] = [
-                self._allocation_view(tokens, rank=rank,
-                                      include_components=include_components)
-                for rank in range(self.width)
-            ]
-        return result
+        return self._cache_allocation(tokens).to_wire(include_components=include_components)
 
     def cache_pool_breakdown(
         self, tokens: int, *, padded: bool = True, query_tokens: int | None = None,
@@ -1258,17 +1289,17 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         }
         for index in range(p.pp):
             stage_sum = 0.0
-            merged: dict[str, float] = {}
-            for name, detail in stages[index]["components"].items():
-                merged[name] = merged.get(name, 0.0) + float(detail["total"])
+            merged: dict[str, float] = defaultdict(float)
+            for name, detail in stages[index].components.items():
+                merged[name] += detail.total
             if group_parts is not None:
                 gp = group_parts[index]
-                for name, page_part in gp["components"].items():
-                    amount = page_part["alloc_payload"] + page_part["alloc_scale"]
-                    merged[name] = merged.get(name, 0.0) + amount
+                for name, page_part in gp.components.items():
+                    amount = page_part.alloc_payload + page_part.alloc_scale
+                    merged[name] += amount
                 reserve = max(
                     0.0,
-                    float(group_payload[index]) - float(gp["alloc_payload"]) - float(gp["alloc_scale"]),
+                    float(group_payload[index]) - gp.totals.alloc_payload - gp.totals.alloc_scale,
                 )
             else:
                 reserve = (float(group_payload[index]) if padded else 0.0) + hybrid_reserve[index]
@@ -1276,7 +1307,7 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
             if self.paired_sfa and self.draft_kind and not padded:
                 draft_val = float(self._paired_draft_bytes(tokens))
                 if index == p.pp - 1:
-                    merged["draft_kv"] = merged.get("draft_kv", 0.0) + draft_val
+                    merged["draft_kv"] += draft_val
             for name, val in merged.items():
                 by_component[name] = by_component.get(name, 0.0) + val
                 stage_sum += val
@@ -1328,15 +1359,14 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         phase: str = "decode",
     ) -> float:
         total = 0.0
-        if self.sparse_offload:
-            block_size = _wire_int(self.sparse_offload["block_size"])
-            eff_tokens = block_round(tokens, block_size) if padded else tokens
+        if self.sparse_budget.present:
+            budget = self.sparse_budget.value
+            eff_tokens = block_round(tokens, budget.block_size) if padded else tokens
             row_bytes = sum(self._memfabric_host_rows)
             if not row_bytes:
-                offload_layers = wire_array(self.sparse_offload["offload_layers"], "memory_sparse_offload_layers")
-                row_bytes = _wire_int(self.sparse_offload["kv_row_bytes"]) * len(offload_layers)
+                row_bytes = budget.kv_row_bytes * len(budget.offload_layers)
             total += float(eff_tokens * row_bytes)
-        ddr_ratio = self.offload["kvc_ddr_ratio"]
+        ddr_ratio = self.offload_ratios.kvc_ddr_ratio
         if ddr_ratio > 0.0:
             p = self.case.runtime.parallel
             dp_width = max(1, int(p.dcp_dp_width or 1))
@@ -1372,18 +1402,15 @@ class _MemoryCacheMixin(_MemoryWorkspaceMixin, Protocol):
         """Compute SfaRemoteD2HConnector wire volume (D2D index_k + 1x RD2H mla_kv) and stage HBM write."""
         p = self.case.runtime.parallel
         cohort_width = p.tp * p.pcp * max(1, int(p.dcp_dp_width or 1))
-        options = (
-            wire_mapping(self.sparse_offload["options"], "memory_sparse_offload_options")
-            if self.sparse_offload else {}
-        )
-        if not self.sparse_offload or options.get("keep_device_kv_cache"):
+        options = (self.sparse_budget.value.options.value_or(SparseKvOffloadOptions())
+                   if self.sparse_budget.present else SparseKvOffloadOptions())
+        if not self.sparse_budget.present or options.keep_device_kv_cache.value_or(False):
             local = self.cache_bytes(tokens, padded=False, query_tokens=1)
             return sum(local) * cohort_width, local
-        offload_set = {_wire_int(index) for index in wire_array(
-            self.sparse_offload["offload_layers"], "memory_sparse_offload_layers",
-        )}
-        topk_buf = _wire_int(self.sparse_offload["topk_buffer_size"])
-        use_copy_sfa = bool(options.get("use_fused_copy_sfa", True))
+        budget = self.sparse_budget.value
+        offload_set = set(budget.offload_layers)
+        topk_buf = budget.topk_buffer_size
+        use_copy_sfa = options.use_fused_copy_sfa.value_or(True)
         hot_tokens = min(tokens, topk_buf) if use_copy_sfa else 0
         stage_hbm = [0.0] * p.pp
         rd2h_bytes = 0.0

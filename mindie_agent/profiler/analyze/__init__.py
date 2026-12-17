@@ -9,3 +9,42 @@
 # See the Mulan PSL v2 for more details.
 
 """Offline Ascend profiling analysis, segmentation, ACLGraph DAG, PMU supply, structure mapping, and reporting."""
+
+from __future__ import annotations
+
+from mindie_agent import profiler
+
+__all__ = (
+    "ABBAArm",
+    "ABBAWorst",
+    "CallerRun",
+    "DeviceSample",
+    "EventSliceError",
+    "EventSliceSpec",
+    "KernelExpectation",
+    "MaxRankSample",
+    "confirm_abba",
+    "max_rank_samples",
+    "slice_event_records",
+    "CYCLE_RING_SCHEMA",
+    "CycleRing",
+    "CycleLane",
+    "CycleRecord",
+    "CycleRingError",
+    "TraceOverflowError",
+    "CycleSpan",
+    "LaneTiming",
+    "CycleAnalysis",
+    "decode_cycle_ring",
+    "lane_id",
+    "cycle_delta",
+    "analyze_cycle_ring",
+    "export_cycle_trace",
+)
+
+
+def __getattr__(name: str) -> object:
+    """Reuse the public lazy registry without importing analysis engines eagerly."""
+    if name not in __all__:
+        raise AttributeError(name)
+    return getattr(profiler, name)

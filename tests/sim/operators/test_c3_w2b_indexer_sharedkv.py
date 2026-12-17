@@ -23,7 +23,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.leaf_linkage import StorageFormat, TensorPortContract
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, StageRole
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, LeafStageSpec, StageRole
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
     CompressionPoolParams,
@@ -32,6 +32,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     SparseIndexerKernelSpec,
     VectorNormKernelSpec,
 )
+from mindie_agent.sim.ir.op_enums import AccessDirection, TransferPipe
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalTensorLayout
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.sharedkv import SHAREDKV_DESCRIPTOR
@@ -173,8 +174,28 @@ def test_a5_v2_pa_bbnd_gather_cap_radix_passes_sync_and_setup() -> None:
     # 16384 rows across 32 AICs = 512 rows (4 panels of 128) on the busiest lane.
     expected_quant_ms = (512 * DSL_RADIX_PASSES * 1000.0 / sort_rate) + 4 * (fix_setup_ms + mode4_ms + flag_ms) + paired_ms
     expected_bf16_ms = (512 * ARCH35_V1_RADIX_PASSES * 1000.0 / sort_rate) + 4 * (fix_setup_ms + mode4_ms + flag_ms) + paired_ms
-    assert paged_score.latency_ms == pytest.approx(expected_quant_ms)
-    assert bf16_score.latency_ms == pytest.approx(expected_bf16_ms)
+    # All four panels have the same shape. Replay the load -> L0 -> MMAD
+    # -> Fixpipe -> Vec1 dependencies before the final per-row selection.
+    def score_pipeline(stage: LeafStageSpec, score_ops: int) -> float:
+        rates = dict(hw.rate_overlay.value.rates)
+        dtype, flops = stage.work.aic_flops[0]
+        reads = sum(a.dram_service_bytes for a in stage.hbm_accesses if a.direction == AccessDirection.READ.value)
+        service = (
+            reads / min(c.max_rate for c in stage.caps if c.pipe == TransferPipe.HBM_R.value),
+            stage.work.mte1_bytes * 1000 / rates["mte1"],
+            flops / (hw.native_cube_peak_tflops(dtype) * 1e9),
+            stage.work.fixpipe_bytes * 1000 / rates["fixpipe"],
+            score_ops * 2 * 1000 / rates["vector"],  # one live subcore per AIC
+        )
+        idle = [0.0] * len(service)
+        for _ in range(4):
+            ready = 0.0
+            for idx, ms in enumerate(service):
+                ready = idle[idx] = max(ready, idle[idx]) + ms / 4
+        return idle[-1]
+
+    assert paged_score.latency_ms == pytest.approx(expected_quant_ms + score_pipeline(paged_score, 16384 * 4 * 64))
+    assert bf16_score.latency_ms == pytest.approx(expected_bf16_ms + score_pipeline(bf16_score, 16384 * (3 * 64 - 1)))
     assert bf16_score.latency_ms > paged_score.latency_ms
 
     # Skewed request spans must price the critical lane rather than uniform mean.

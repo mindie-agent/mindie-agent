@@ -74,6 +74,7 @@ _JOB_CALLS = (
     ("kimi", "kimi", "remote_Bash", "remote_Task", "action", "task_id"),
     ("oc", "canonical", "remote_bash", "remote_job", "action", "job_id"),
     ("omp", "canonical", "remote_bash", "remote_job", "action", "job_id"),
+    ("zcode", "claude_wb", "remote_Bash", "remote_Task", "action", "task_id"),
 )
 
 
@@ -522,16 +523,10 @@ def test_dialect_timeout_and_compact_descriptions() -> None:
 def test_cli_workflow_dispatch_rejects_missing_fields_and_runs_dry_run(tmp_path, monkeypatch) -> None:
     data_home = tmp_path / "data"
     monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
-    model = tmp_path / "config.json"
-    model.write_text(json.dumps({
-        "model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32,
-        "num_attention_heads": 32, "num_key_value_heads": 8,
-        "intermediate_size": 11008, "vocab_size": 32000,
-    }), encoding="utf-8")
     stream = (
         _call(1, "mindie_workflow", action="start") + _call(2, "mindie_workflow", action="resume")
-        + _call(3, "mindie_workflow", action="start", workflow="model-advisor",
-                params={"model": str(model), "dry_run": True, "analytical_only": True})
+        + _call(3, "mindie_workflow", action="start", workflow="calibrate-stack",
+                params={"profile": "quick", "dry_run": True})
     )
     spec = SpawnSpec(
         argv=(sys.executable, "-B", "-m", "mindie_agent", "mcp", "serve", "--surface", "workflow"),
@@ -557,7 +552,7 @@ def test_cli_workflow_dispatch_rejects_missing_fields_and_runs_dry_run(tmp_path,
     assert _result(replies[2]["result"])["input_repair"]["field"] == "campaign_id"
     body = _result(replies[3]["result"])
     assert replies[3]["result"]["isError"] is False, body
-    assert (body["workflow"], body["mode"], body["exit_code"]) == ("model-advisor", "sync", 0)
+    assert (body["workflow"], body["mode"], body["exit_code"]) == ("calibrate-stack", "sync", 0)
     assert body["campaign_id"] is None and body["persisted"] is False
     assert body["payload"]["ephemeral_dry_run"] is True
     assert not (data_home / "campaigns").exists()
@@ -580,7 +575,7 @@ def test_large_workflow_observations_stay_in_memory(tmp_path, monkeypatch) -> No
     spill_dir.mkdir()
     kernel = CampaignKernel(tmp_path / "campaigns")
     spec = CampaignSpec(
-        workflow_type=WorkflowType.MODEL_ADVISOR,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="large-campaign",
         stages=(StageSpec(stage_id="plan", stage_order=0),),
         units=tuple(

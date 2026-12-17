@@ -34,8 +34,10 @@ from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    bridge_scenario_to_contracts,
+from mindie_agent.sim.resolve.deployment import (
+    Deployment,
+    deployment_primitives,
+    resolve_deployment,
 )
 from mindie_agent.sim.schema.model import ModelSpec, RequestSpec
 from mindie_agent.sim.schema.model import WorkloadSpec as SchemaWorkloadSpec
@@ -408,7 +410,7 @@ def compose_pred_case(
 
     spec, admission_mode = build_pred_spec(model, hardware, options=merged)
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case = bridge_scenario_to_contracts(scenario)[0]
+    case = resolve_deployment(scenario).as_case()
 
     layers = _opt_int(merged, "layers")
     if layers is not None and case.model.layers != layers:
@@ -619,33 +621,29 @@ def _compile_pred_bundle(
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     resolved_step = resolve_step(scenario, _dynamic_request_from_step(case, request))
     compiled = compile_logical_step(resolved_step)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     spine = CanonicalOriginSpine(
         case,
-        primitive_table=Slot.of(bridge.primitive_table),
+        primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)),
         feature_options=feature_options,
         resource_fusion=False,
     )
-    if not feature_options.present and case == bridge.case and request.scope == bridge.request.scope:
+    if not feature_options.present and case == built_graph.deployment.as_case() and request.scope == built_graph.request.scope:
         return spine, compiled.environment, compiled, compiled.physical_plan
-    environment = spine.resolve_environment_from_contracts(
-        request,
-        bridge.scenario_contract,
-        bridge.quant_plan,
-        bridge.lowering_plan,
-    )
+    environment = spine.resolve_environment(request, scenario=built_graph.deployment.contract)
     raw_plan = spine.compile_logical_program(
         compiled.verified_program,
         environment=environment,
         request=request,
-        request_views=bridge.request_views,
+        request_views=dict(built_graph.request.requests_by_replica),
         resource_fusion=False,
     )
     physical_plan, _ = audit_post_lowering_capture(
         capture_intent=compiled.build_result.capture_intent,
         verified_program=compiled.verified_program,
         physical_plan=raw_plan,
-        bridge=replace(bridge, case=case),
+        deployment=Deployment(replace(built_graph.deployment.contract, hardware=case.machine, model=case.model), case.runtime),
+        request_views=dict(built_graph.request.requests_by_replica),
         env=environment,
     )
     return spine, environment, compiled, physical_plan
@@ -661,21 +659,15 @@ def resolve_pred_environment(
     spec = _spec_from_case(case)
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     resolved_step = resolve_step(scenario, _dynamic_request_from_step(case, request))
-    from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
 
-    bridge = bridge_step_to_runtime(resolved_step)
+    deployment = resolve_deployment(resolved_step.scenario)
     spine = CanonicalOriginSpine(
         case,
-        primitive_table=Slot.of(bridge.primitive_table),
+        primitive_table=Slot.of(deployment_primitives(resolved_step.scenario)),
         feature_options=feature_options,
         resource_fusion=False,
     )
-    return spine.resolve_environment_from_contracts(
-        request,
-        bridge.scenario_contract,
-        bridge.quant_plan,
-        bridge.lowering_plan,
-    )
+    return spine.resolve_environment(request, scenario=deployment.contract)
 
 
 def resolve_pred_invocation(
@@ -690,15 +682,13 @@ def resolve_pred_invocation(
         request,
         feature_options=feature_options,
     )
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     return spine.resolve_invocation(
         request,
         environment=environment,
         program=compiled.verified_program,
-        request_views=bridge.request_views,
-        scenario=bridge.scenario_contract,
-        quant_plan=bridge.quant_plan,
-        lowering=bridge.lowering_plan,
+        request_views=dict(built_graph.request.requests_by_replica),
+        scenario=built_graph.deployment.contract,
     )
 
 
@@ -729,15 +719,13 @@ def evaluate_pred_step(
         request,
         feature_options=feature_options,
     )
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     invocation = spine.resolve_invocation(
         request,
         environment=environment,
         program=compiled.verified_program,
-        request_views=bridge.request_views,
-        scenario=bridge.scenario_contract,
-        quant_plan=bridge.quant_plan,
-        lowering=bridge.lowering_plan,
+        request_views=dict(built_graph.request.requests_by_replica),
+        scenario=built_graph.deployment.contract,
     )
     origin = spine.evaluate(physical_plan)
     return PredStepEvaluation(
@@ -768,7 +756,7 @@ def resolve_pred_quant_plan(case: Case) -> RuntimeQuantPlan:
     """Derive a clean-sheet ``RuntimeQuantPlan`` from a ``Case`` via L2 Resolve."""
     spec = _spec_from_case(case)
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    return bridge_scenario_to_contracts(scenario)[2]
+    return resolve_deployment(scenario).contract.quant_plan
 
 
 def rank_nodes_of(graph: LogicalModelGraph, rank: int = 0) -> Sequence:

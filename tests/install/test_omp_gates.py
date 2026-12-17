@@ -238,7 +238,7 @@ def test_omp_gate_g4_detect_under_10ms_dry_run_link_and_rollback(
         t0 = time.perf_counter()
         dets = {hid: drv.detect() for hid, drv in drivers.items()}
         samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        assert len(dets) == 8
+        assert len(dets) == len(ALL_HOST_IDS)
     median_ms = sorted(samples_ms)[len(samples_ms) // 2]
     assert median_ms < 10.0, f"8-host detect median {median_ms:.2f}ms >= 10ms"
 
@@ -445,10 +445,10 @@ def test_zero_hook_7_hosts_codex_1_hook_skill_purity_and_zero_drift(tmp_path: Pa
         else:
             assert hook_files == [], f"Host {hid} must have 0 hooks.json files"
 
-        # All 3 skills (mindie-agent + on-demand mindie-optimize & mindie-workflows) compiled per host.
+        # Both skills (resident mindie-agent + manual-only mindie-swarm) compiled per host.
         skill_files = sorted(host_dir.rglob("SKILL.md"))
         skill_names = {p.parent.name for p in skill_files}
-        assert skill_names == {"mindie-agent", "mindie-optimize", "mindie-workflows"}, (
+        assert skill_names == {"mindie-agent", "mindie-swarm"}, (
             f"{hid} missing required skills: got {skill_names}"
         )
         resident_skill = next(p for p in skill_files if p.parent.name == "mindie-agent")
@@ -464,6 +464,25 @@ def test_zero_hook_7_hosts_codex_1_hook_skill_purity_and_zero_drift(tmp_path: Pa
             assert "user-invocable: false" in skill_text
         if hid == "agy":
             assert "disable-slash-command: true" in skill_text
+
+        swarm_skill = next(p for p in skill_files if p.parent.name == "mindie-swarm")
+        swarm_text = swarm_skill.read_text(encoding="utf-8")
+        swarm_fm = yaml.safe_load(swarm_text.split("---\n", 2)[1])
+        assert swarm_fm["name"] == "mindie-swarm"
+        assert "Manual-invocation only" in swarm_fm["description"]
+        if hid in ("agy", "cc", "wb", "dsh", "zcode", "omp"):
+            assert swarm_fm.get("disable-model-invocation") is True, (
+                f"{hid} mindie-swarm must set disable-model-invocation: true"
+            )
+        else:
+            assert "disable-model-invocation" not in swarm_fm
+        if hid == "codex":
+            swarm_openai = yaml.safe_load(
+                (host_dir / "plugins/mindie-agent/skills/mindie-swarm/agents/openai.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert swarm_openai["policy"]["allow_implicit_invocation"] is False
 
         family = ssot.hosts[hid].family
         expected_tools = [s["name"] for s in build_tool_schemas(family, surface="all")]
@@ -1007,7 +1026,7 @@ def test_cli_end_to_end_install_update_sharing_and_lazy_exports(
     assert cli_main(["doctor", "--json"]) == 0
     doc_out = json.loads(capsys.readouterr().out)
     assert doc_out["ok"] is True
-    assert len(doc_out["hosts"]) == 8
+    assert len(doc_out["hosts"]) == len(ALL_HOST_IDS)
     assert {h["host_id"] for h in doc_out["hosts"]} == set(ALL_HOST_IDS)
 
 

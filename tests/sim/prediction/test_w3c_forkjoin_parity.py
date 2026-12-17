@@ -15,6 +15,7 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.prediction.transforms import insert_representations_logical
@@ -38,9 +39,8 @@ pytestmark = pytest.mark.tier0
 def _compile(
     model: str, sku: str, options: dict[str, object], *, tokens: int = 4,
 ) -> tuple[Case, dict[str, LogicalOpNode], dict[str, PhysicalKernelOp]]:
-    tp = int(options.get("tp", 1)) if isinstance(options.get("tp"), int) else 1
-    dp = int(options.get("dp", 1)) if isinstance(options.get("dp"), int) else 1
-    ep = int(options.get("ep", 1)) if isinstance(options.get("ep"), int) else 1
+    tp, dp, ep = options.get("tp", 1), options.get("dp", 1), options.get("ep", 1)
+    assert isinstance(tp, int) and isinstance(dp, int) and isinstance(ep, int)
     pcp = options.get("pcp")
     dcp = options.get("dcp")
     layers = options.get("layers")
@@ -77,7 +77,7 @@ def _compile(
     assert receipt.is_clean, receipt.violations
     ops = {node.op_id: node for _, rank_nodes in comp.verified_program.graph.nodes_by_rank for node in rank_nodes}
     ks = {k.occurrence_key[-1]: k for _, rank in comp.physical_plan.kernels_by_rank for k in rank}
-    return comp.build_result.bridge.case, ops, ks
+    return comp.build_result.deployment.as_case(), ops, ks
 
 
 def test_window_mla_dsa_kv_stream_and_pcp_gating() -> None:
@@ -106,6 +106,24 @@ def test_kimi_k31_dcp_pack_indexer_aux_and_a5_quant_reuse() -> None:
     assert not any(oid.endswith((".index_q.quantize", ".index_q_quant")) for oid in ops_a5)
     assert k_a5["s0.l3.q_norm"].abi_binding.device_kernel_expansion == ("RmsNormDynamicMxQuant",)
     assert "s0.l3.q_norm" in {e.event_id.split(":")[-1] for e in k_a5["s0.l3.index_q"].stream_overlap.value.wait_events}
+    query, index = k_a5["s0.l3.q_b"], k_a5["s0.l3.index_q"]
+    assert query.stream_id != index.stream_id
+    assert query.input_ports[:2] == index.input_ports[:2]
+    payload, scales = query.input_ports[:2]
+    assert payload.producer_op_id == scales.producer_op_id == k_a5["s0.l3.q_norm"].occurrence_key[-1]
+    assert payload.dtype == DTypeCode.FP8_E4M3 and payload.logical_shape == (4, 1536)
+    assert payload.scale_dtype == scales.dtype == DTypeCode.FP8_E8M0
+    assert scales.physical_shape == (4, 1536 // 64, 2)
+    assert scales.physical_bytes == payload.scale_bytes == 4 * 1536 // 32
+    # The native routed-only checkpoint keeps both projections floating.
+    _, _, native = _compile("kimi-k3.1", _A5, {
+        "layers": 5, "tp": 2, "ep": 2, "dp": 1, "dcp": 2, "stack_version": "nightly",
+    })
+    assert native["s0.l3.q_norm"].abi_binding.device_kernel_expansion == ("RmsNorm",)
+    for name in ("q_b", "index_q"):
+        activation, weight = native[f"s0.l3.{name}"].input_ports
+        assert activation.dtype == weight.dtype == DTypeCode.BF16
+        assert activation.producer_op_id == native["s0.l3.q_norm"].occurrence_key[-1]
 
 
 def test_draft_phase_clears_shared_stream() -> None:

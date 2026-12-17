@@ -23,7 +23,8 @@ from mindie_agent.sim.frontend import compile_logical_step
 from mindie_agent.sim.frontend.spmd import plan_spmd_sharding
 from mindie_agent.sim.hub.evaluator import _l1_backend_overheads
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.lowering import _kernel_companions, companion_parent_id
+from mindie_agent.sim.hub.lowering import companion_parent_id
+from mindie_agent.sim.hub.lowering.seal import kernel_companions
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
@@ -40,12 +41,13 @@ from mindie_agent.sim.ir.leaf_linkage import (
     TensorPortContract,
     TokenRouteWitness,
 )
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, StageRole
 from mindie_agent.sim.ir.leaf_specs import (
     AicpuCommKernelSpec,
     CollectiveKernelSpec,
     MoeDispatchKernelSpec,
 )
-from mindie_agent.sim.ir.op_enums import KernelFamily
+from mindie_agent.sim.ir.op_enums import CollectiveAlgorithm, KernelFamily
 from mindie_agent.sim.ir.physical_plan import (
     HcclCommGroup,
     PhysicalKernelOp,
@@ -71,6 +73,7 @@ from mindie_agent.sim.prediction.operators.mc2 import MC2_LEAF_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.moe_transport import MoeTransportLeaf
 from mindie_agent.sim.reconciliation.projection import project_expected_step_plan
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.spec import (
     UNSET,
     DecodeRequest,
@@ -82,6 +85,7 @@ from mindie_agent.sim.spec import (
     RuntimeEnv,
     SimulationSpec,
 )
+from tests.sim._support.modes import AttentionComm, ObservedKernel, ObservedOp, PhysicalTier
 
 pytestmark = pytest.mark.tier0
 
@@ -113,7 +117,7 @@ _A3_COMPANIONS: dict[WireCollectiveKind, str] = {
 
 def _group(hw: ResolvedHardwareEnv, ranks: tuple[int, ...], tier_name: str = "d2d_intra_node") -> HcclCommGroup:
     tier = hw.fabric.value.tier(tier_name).value
-    transport = "RoCE" if tier_name in {"d2d_inter_node", "d2d_inter_pod"} else "HCCS"
+    transport: Literal["RoCE", "HCCS"] = "RoCE" if tier_name in {PhysicalTier.D2D_INTER_NODE.value, PhysicalTier.D2D_INTER_POD.value} else "HCCS"
     return HcclCommGroup(
         f"g:{tier_name}",
         ranks,
@@ -358,7 +362,7 @@ def test_zero_double_charging_and_exact_aicpu_ms_conservation_equivalence(
 
     leaf = CollectiveLeaf()
     solo_prog = leaf.build_program(op, hw)
-    emitted = tuple(_kernel_companions(op, hw, uses_1d_text_rope=True))
+    emitted = tuple(kernel_companions(op, hw, uses_1d_text_rope=True))
     assert len(emitted) == 2
     companion, primary = emitted
 
@@ -420,9 +424,9 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
     assert r0_a5_small["s0.l0.attn_allreduce"].abi_binding.device_kernel_expansion == ("hcom_allReduce_",)
     assert isinstance(r0_a5_small["s0.l0.attn_allreduce"].spec, CollectiveKernelSpec)
     assert not r0_a5_small["s0.l0.attn_allreduce"].spec.aicpu_launch_externalized
-    bridge_a5_small = comp_a5_small.build_result.bridge
+    graph_a5_small = comp_a5_small.build_result
     spine_a5_small = CanonicalOriginSpine(
-        bridge_a5_small.case, primitive_table=Slot.of(bridge_a5_small.primitive_table), resource_fusion=False,
+        graph_a5_small.deployment, primitive_table=Slot.of(deployment_primitives(graph_a5_small.step.scenario)), resource_fusion=False,
     )
     receipt_a5_small = spine_a5_small.evaluate(plan_a5_small, "model")
     assert all(row.occurrence_key[-1] != "s0.l0.attn_allreduce.aicpu_comm" for row in receipt_a5_small.kernels)
@@ -438,9 +442,9 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
     assert isinstance(r0_a5_large["s0.l0.attn_allreduce"].spec, CollectiveKernelSpec)
     assert r0_a5_large["s0.l0.attn_allreduce"].spec.payload_bytes > 4 * 4 * 1024 * 1024
     assert r0_a5_large["s0.l0.attn_allreduce"].spec.aicpu_launch_externalized is True
-    bridge_a5_large = comp_a5_large.build_result.bridge
+    graph_a5_large = comp_a5_large.build_result
     spine_a5_large = CanonicalOriginSpine(
-        bridge_a5_large.case, primitive_table=Slot.of(bridge_a5_large.primitive_table), resource_fusion=False,
+        graph_a5_large.deployment, primitive_table=Slot.of(deployment_primitives(graph_a5_large.step.scenario)), resource_fusion=False,
     )
     receipt_a5_large = spine_a5_large.evaluate(plan_a5_large, "model")
     assert next(row for row in receipt_a5_large.kernels if row.occurrence_key == (0, 0, 0, "s0.l0.attn_allreduce.aicpu_comm")).duration_us > 0.0
@@ -467,9 +471,9 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
     r0_a3 = {op.occurrence_key[-1]: op for op in dict(plan_a3.kernels_by_rank)[0]}
     assert r0_a3["s0.l0.attn_allreduce.aicpu_comm"].abi_binding.device_kernel_expansion == ("allreduceAicpuKernel",)
     assert r0_a3["s0.l0.attn_allreduce"].abi_binding.device_kernel_expansion == ("hcom_allReduce_",)
-    bridge_a3 = comp_a3_aicpu.build_result.bridge
+    graph_a3 = comp_a3_aicpu.build_result
     spine_a3 = CanonicalOriginSpine(
-        bridge_a3.case, primitive_table=Slot.of(bridge_a3.primitive_table), resource_fusion=False,
+        graph_a3.deployment, primitive_table=Slot.of(deployment_primitives(graph_a3.step.scenario)), resource_fusion=False,
     )
     receipt_a3 = spine_a3.evaluate(plan_a3, "model")
     assert next(row for row in receipt_a3.kernels if row.occurrence_key == (0, 0, 0, "s0.l0.attn_allreduce.aicpu_comm")).duration_us > 0.0
@@ -483,6 +487,11 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
     r0_a3_aiv = {op.occurrence_key[-1]: op for op in dict(comp_a3_aiv.physical_plan.kernels_by_rank)[0]}
     assert "s0.l0.attn_allreduce.aicpu_comm" not in r0_a3_aiv
 
+    _assert_pp_companion_projection()
+    _assert_dcp_device_expansion()
+
+
+def _assert_pp_companion_projection() -> None:
     # 3. A3 & A5 PP2: s0_to_s1.pp_send_mb0_s0_to_s1 triggers sendAicpuKernel (A3) and HcclLaunchAicpuKernel + hcom_send_AicpuKernel (A5).
     pp_op_id = "s0_to_s1.pp_send_mb0_s0_to_s1"
     for sku, exp_comp, exp_prim in (
@@ -505,15 +514,17 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
         r0 = {op.occurrence_key[-1]: op for op in dict(pp_plan.kernels_by_rank)[0]}
         assert r0[f"{pp_op_id}.aicpu_comm"].abi_binding.device_kernel_expansion == (exp_comp,)
         assert r0[pp_op_id].abi_binding.device_kernel_expansion == (exp_prim,)
-        pp_bridge = pp_comp.build_result.bridge
+        pp_graph = pp_comp.build_result
         pp_spine = CanonicalOriginSpine(
-            pp_bridge.case, primitive_table=Slot.of(pp_bridge.primitive_table), resource_fusion=False,
+            pp_graph.deployment, primitive_table=Slot.of(deployment_primitives(pp_graph.step.scenario)), resource_fusion=False,
         )
         pp_receipt = pp_spine.evaluate(pp_plan, "model")
         assert pp_receipt.summary.step_span_ns > 0
         pp_projected = project_expected_step_plan(pp_receipt, pp_plan, rank=0, scope="model")
         assert all(k.occurrence_key[-1] != f"{pp_op_id}.aicpu_comm" for k in pp_projected.kernels)
 
+
+def _assert_dcp_device_expansion() -> None:
     # 4. A3 (AIV) & A5 (CCU_MS / CCU_SCHED) DeepSeek-V3.2 DCP4 BS24: ~3 MiB dcp_output_alltoall stays
     #    on AIV / CCU with primary hcom_alltoall_ and zero phantom AICPU companion.
     dcp_leaf = CollectiveLeaf()
@@ -549,7 +560,7 @@ def test_e2e_compiled_plans_a5_and_a3_companions_evaluator_floor_and_projection(
             runtime_env=Slot.of(replace(dcp_hw.runtime_env.value, hccl_op_expansion_mode=mode_override)),
         )
         a2a_op = _make_collective_op(dcp_hw, "alltoall", mode=mode_override, ranks=(0, 1, 2, 3), payload_bytes=dcp_payload_bytes)
-        assert tuple(_kernel_companions(a2a_op, dcp_hw, uses_1d_text_rope=True)) == (a2a_op,)
+        assert tuple(kernel_companions(a2a_op, dcp_hw, uses_1d_text_rope=True)) == (a2a_op,)
         a2a_exp = resolve_aicpu_kernel_expansion(a2a_op, dcp_hw)
         assert (a2a_exp.executor, a2a_exp.substitute_primary_kernel, a2a_exp.companion_kernel) == (expected_exec, "", "")
         a2a_prog = dcp_leaf.build_program(a2a_op, dcp_hw)
@@ -561,7 +572,8 @@ def test_b1_allgather_shard_not_wire_inflated_in_tp_mc2_and_moe_transport() -> N
     # 8-rank 128 KiB per-rank shard -> 1 MiB total (<= 2 MiB CCU cap, 128 KiB <= 512 KiB AIV cap).
     # Passing (R - 1) * shard = 896 KiB would falsely inflate total to 7 MiB and trigger aicpu_sdma.
     ranks8 = tuple(range(8))
-    for sku, mode in ((_A5, "CCU_SCHED"), (_A3, "AIV")):
+    modes: tuple[tuple[str, HcclOpExpansionMode], ...] = ((_A5, "CCU_SCHED"), (_A3, "AIV"))
+    for sku, mode in modes:
         hw = resolve_hardware_env(sku)
         group = _group(hw, ranks8)
 
@@ -650,7 +662,7 @@ def test_b2_companion_no_comm_fabric_offload_and_single_wait_event_edge() -> Non
         control_deps=(),
         stream_overlap=Slot.of(overlap),
     )
-    companion, primary = tuple(_kernel_companions(op, hw, uses_1d_text_rope=True))
+    companion, primary = tuple(kernel_companions(op, hw, uses_1d_text_rope=True))
 
     # 1. Zero COMM_FABRIC_OFFLOAD double-charging on zero-transfer schedule companion.
     assert companion.abi_binding.l1_backend == L1BackendKind.CANN_ACLNN
@@ -683,9 +695,9 @@ def test_b2_companion_no_comm_fabric_offload_and_single_wait_event_edge() -> Non
     )
     ds_plan = ds_comp.physical_plan
     assert ds_plan.verify_work_conservation().value.is_clean is True
-    ds_bridge = ds_comp.build_result.bridge
+    ds_graph = ds_comp.build_result
     ds_spine = CanonicalOriginSpine(
-        ds_bridge.case, primitive_table=Slot.of(ds_bridge.primitive_table), resource_fusion=False,
+        ds_graph.deployment, primitive_table=Slot.of(deployment_primitives(ds_graph.step.scenario)), resource_fusion=False,
     )
     ds_receipt = ds_spine.evaluate(ds_plan, "model")
     r0 = {kernel.occurrence_key[-1]: kernel for kernel in dict(ds_plan.kernels_by_rank)[0]}
@@ -738,7 +750,7 @@ def test_b3_alltoallv_matrix_precedence_cross_rank_and_diagonal_only() -> None:
         )
         diag_plan = resolve_aicpu_kernel_expansion(diag_op, hw)
         assert (diag_plan.substitute_primary_kernel, diag_plan.companion_kernel) == ("", "")
-        assert tuple(_kernel_companions(diag_op, hw, uses_1d_text_rope=True)) == (diag_op,)
+        assert tuple(kernel_companions(diag_op, hw, uses_1d_text_rope=True)) == (diag_op,)
         assert leaf.build_program(diag_op, hw).total_work.aicpu_ms == 0.0
 
         # With remote_signal_enabled=True, wire round exists -> companion IS emitted.
@@ -746,3 +758,145 @@ def test_b3_alltoallv_matrix_precedence_cross_rank_and_diagonal_only() -> None:
         sig_op = replace(diag_op, spec=replace(diag_op.spec, remote_signal_enabled=True))
         sig_plan = resolve_aicpu_kernel_expansion(sig_op, hw)
         assert sig_plan.companion_kernel != ""
+
+
+def _arrival_delays(program: LeafExecutionProgram) -> tuple[float, ...]:
+    wire = [stage for stage in program.stages if stage.stage_role is StageRole.WIRE_EXCHANGE]
+    arrival = [stage for stage in program.stages if stage.stage_role is StageRole.PEER_ARRIVAL]
+    assert len(wire) == len(arrival) > 0
+    edges = {(edge.src_stage, edge.dst_stage) for edge in program.sync_edges}
+    for transfer, received in zip(wire, arrival, strict=True):
+        assert transfer.latency_ms == 0
+        assert (transfer.stage_id, received.stage_id) in edges
+        assert all(dst == received.stage_id for src, dst in edges if src == transfer.stage_id)
+        assert received.latency_ms > 0
+        assert not received.deliveries and not received.work.extended
+    return tuple(stage.latency_ms * 1000 for stage in arrival)
+
+
+@pytest.mark.parametrize("ranks", [(0, 1, 2, 3), (0, 2, 1, 3), tuple(range(8)), (0, 2, 4, 6)])
+def test_a3_recursive_doubling_routes_each_xor_peer(ranks: tuple[int, ...]) -> None:
+    hw = resolve_hardware_env(_A3)
+    op = _make_collective_op(hw, "allreduce", mode="AI_CPU", ranks=ranks)
+    assert isinstance(op.spec, CollectiveKernelSpec)
+    program = CollectiveLeaf().build_program(op, hw)
+    wire = [stage for stage in program.stages if stage.stage_role is StageRole.WIRE_EXCHANGE]
+    assert len(wire) == len(ranks).bit_length() - 1
+    assert program.total_work.hccl_bytes == op.spec.payload_bytes * len(wire)
+    package = hw.fabric.value.dies_per_package
+    expected = []
+    for step, exchange in enumerate(wire):
+        peer = ranks[1 << step]
+        local = ranks[0] // package == peer // package
+        tier = "d2d_intra_package" if local else "d2d_intra_node"
+        ports = {t.fabric.value.port.resource_kind for t in exchange.work.extended if t.fabric.present}
+        assert ports == {"sio_link" if local else "hccs_port"}
+        expected.append(resolve_fabric_route(hw, _group(hw, ranks, tier), local_die=ranks[0]).physical_hop_us)
+    assert _arrival_delays(program) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("ranks", [(0, 1, 2, 3), (0, 2, 1, 3), (0, 2, 4, 6)])
+def test_explicit_halving_doubling_reverses_physical_hops(ranks: tuple[int, ...]) -> None:
+    hw = resolve_hardware_env(_A3)
+    op = _make_collective_op(hw, "allreduce", mode="AI_CPU", ranks=ranks)
+    assert isinstance(op.spec, CollectiveKernelSpec)
+    program = CollectiveLeaf().build_program(replace(op, spec=replace(op.spec, algorithm="hd")), hw)
+    package = hw.fabric.value.dies_per_package
+    expected = []
+    for index in (2, 1, 1, 2):
+        tier = "d2d_intra_package" if ranks[index] // package == ranks[0] // package else "d2d_intra_node"
+        expected.append(resolve_fabric_route(hw, _group(hw, ranks, tier), local_die=ranks[0]).physical_hop_us)
+    assert _arrival_delays(program) == pytest.approx(expected)
+    assert program.total_work.hccl_bytes == 2 * (len(ranks) - 1) * op.spec.payload_bytes // len(ranks)
+
+
+@pytest.mark.parametrize("count", [4, 8])
+@pytest.mark.parametrize("algorithm", ["ring", "fullmesh"])
+def test_hccl_allreduce_traffic_and_causal_rounds(count: int, algorithm: Literal["ring", "fullmesh"]) -> None:
+    hw = resolve_hardware_env(_A5)
+    payload = 1024 * 1024
+    op = _make_collective_op(hw, "allreduce", mode="AI_CPU", ranks=tuple(range(count)), payload_bytes=payload)
+    assert isinstance(op.spec, CollectiveKernelSpec)
+    program = CollectiveLeaf().build_program(replace(op, spec=replace(op.spec, algorithm=algorithm)), hw)
+    route = resolve_fabric_route(hw, op.hccl_group.value, local_die=0)
+    steps = 2 * (count - 1) if algorithm == CollectiveAlgorithm.RING.value else 2
+    assert program.total_work.hccl_bytes == 2 * (count - 1) * payload // count
+    assert _arrival_delays(program) == pytest.approx([route.physical_hop_us] * steps)
+    assert sum(s.stage_role is StageRole.WIRE_STARTUP for s in program.stages) == 1
+    assert sum(s.stage_role is StageRole.WIRE_LAUNCH for s in program.stages) == 1
+
+
+@pytest.mark.parametrize("collective", ["send", "recv"])
+def test_pp_slices_wait_for_last_byte_before_reusing_the_slot(collective: Literal["send", "recv"]) -> None:
+    hw = resolve_hardware_env(_A5)
+    op = _make_collective_op(hw, collective, mode="AI_CPU", ranks=(0, 1), comm_axis="pp")
+    assert isinstance(op.spec, CollectiveKernelSpec)
+    spec = replace(op.spec, chunk_bytes=op.spec.payload_bytes // 2)
+    program = CollectiveLeaf().build_program(replace(op, spec=spec), hw)
+    route = resolve_fabric_route(hw, op.hccl_group.value, local_die=0)
+    assert _arrival_delays(program) == pytest.approx([route.physical_hop_us] * 2)
+    assert program.total_work.hccl_bytes == spec.payload_bytes
+    counter = "hccl_tx_bytes" if collective == ObservedOp.SEND.value else "hccl_rx_bytes"
+    assert {term.counter_id for s in program.stages for term in s.deliveries} == {counter}
+    order = [s.stage_id for s in program.stages]
+    arrivals = [s.stage_id for s in program.stages if s.stage_role is StageRole.PEER_ARRIVAL]
+    for i, arrival in enumerate(arrivals):
+        assert order.index(f"wait_receive_slot.{i}") < order.index(arrival) < order.index(f"wait_data_ready.{i}")
+    assert order.index("signal_slot_consumed.0") < order.index("wait_receive_slot.1")
+
+
+@pytest.mark.parametrize("sku", [_A3, _A5])
+@pytest.mark.parametrize("tp", [4, 8])
+def test_pp_stage_gather_consumes_only_arrived_tp_fragments(sku: str, tp: int) -> None:
+    # worker.py passes one sharded tensor per TP lane to the next stage.
+    # The default frontend represents the shared wire once, then gathers
+    # the missing lanes on the receiving stage.
+    batch = 2
+    spec = SimulationSpec(
+        model="qwen3-32b", hardware=HardwareTarget(sku=sku, num_devices=2 * tp),
+        parallel=ParallelSpec(tp=tp, pp=2, pp_layer_partition=(1, 1)),
+        env=RuntimeEnv(stack="vllm_ascend", stack_pin="nightly" if sku == _A5 else "rc1"),
+        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
+        expert=ExpertOverrides(layers=2), admission_tier="counterfactual_hypothesis",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=batch, ctx=256)))
+    plan = compiled.physical_plan
+    assert plan.verify_work_conservation().value.is_clean
+    stages = dict(plan.kernels_by_rank)
+    send, = (op for op in stages[0] if op.abi_binding.aclnn_symbol == ObservedKernel.SEND.value)
+    gather, = (
+        op for op in stages[tp]
+        if op.abi_binding.aclnn_symbol == ObservedKernel.ALL_GATHER.value and send.occurrence_key[-1] in op.data_deps
+    )
+    fragment = batch * scenario.model_spec.hidden_size * 2 // tp
+    assert isinstance(send.spec, CollectiveKernelSpec) and send.spec.payload_bytes == fragment
+    assert isinstance(gather.spec, CollectiveKernelSpec) and gather.spec.payload_bytes == (tp - 1) * fragment
+    wire = CollectiveLeaf().build_program(send, plan.hardware_env)
+    route = resolve_fabric_route(plan.hardware_env, send.hccl_group.value, local_die=0)
+    assert wire.total_work.hccl_bytes == fragment
+    assert _arrival_delays(wire) == pytest.approx([route.physical_hop_us])
+    spine = CanonicalOriginSpine(
+        compiled.build_result.deployment, primitive_table=Slot.of(deployment_primitives(scenario)), resource_fusion=False,
+    )
+    times = {op.occurrence_key: op for op in spine.evaluate(plan, "model").kernels}
+    assert times[gather.occurrence_key].start_ns >= times[send.occurrence_key].end_ns > 0
+
+
+def test_a5_default_emits_one_descriptor_companion_for_tp_allreduce() -> None:
+    spec = SimulationSpec(
+        model="deepseek-v3.2", hardware=HardwareTarget(sku=_A5, num_devices=4),
+        parallel=ParallelSpec(tp=4, ep=4, sp=False), opt=OptimizationSpec(quant="bf16"),
+        expert=ExpertOverrides(layers=1), admission_tier="structural_probe",
+    )
+    plan = compile_logical_step(resolve_step(resolve_scenario(spec), DecodeRequest(bs=4, ctx=512))).physical_plan
+    assert plan.verify_work_conservation().value.is_clean
+    ops = dict(plan.kernels_by_rank)[0]
+    ar = next(op for op in ops if op.occurrence_key[-1] == AttentionComm.REDUCE.value)
+    companions = [op for op in ops if op.occurrence_key[-1] == AttentionComm.AICPU.value]
+    assert len(companions) == 1 and companions[0].occurrence_key[-1] in ar.control_deps
+    assert ar.abi_binding.device_kernel_expansion == (ObservedKernel.ALL_REDUCE_AICPU.value,)
+    assert companions[0].abi_binding.device_kernel_expansion == (A5_AICPU_LAUNCH_COMPANION_KERNEL,)
+    assert isinstance(ar.spec, CollectiveKernelSpec) and ar.spec.aicpu_launch_externalized
+    assert CollectiveLeaf().build_program(ar, plan.hardware_env).total_work.aicpu_ms == 0
+    assert CollectiveLeaf().build_program(companions[0], plan.hardware_env).total_work.aicpu_ms > 0

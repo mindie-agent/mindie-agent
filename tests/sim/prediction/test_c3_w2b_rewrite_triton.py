@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.hub import graph_rewrite
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import op_contracts
-from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_specs import (
     TritonDot,
     TritonProgramSpec,
@@ -165,8 +167,18 @@ def test_nightly_rotary_small_d2d_clones_accounted_without_double_counting(hw_a5
     assert isinstance(rope_4.spec, VectorNormKernelSpec) and rope_4.spec.triton_program.present
     prog_4 = evaluate_triton_program(rope_4.spec.triton_program.value, hw_a5, op=rope_4)
     no_clone_4 = evaluate_triton_program(profile_triton_kernel(TritonKernel.ROPE, RopeGeometry(4, 32, 4, 128, 128)).program, hw_a5)
-    assert prog_4.total_work.hbm_read_bytes >= no_clone_4.total_work.hbm_read_bytes + 32_768 + 4_096
-    assert prog_4.total_work.hbm_write_bytes >= no_clone_4.total_work.hbm_write_bytes + 32_768 + 4_096
+    assert prog_4.total_work.hbm_read_bytes == no_clone_4.total_work.hbm_read_bytes + 32_768 + 4_096
+    assert prog_4.total_work.hbm_write_bytes == no_clone_4.total_work.hbm_write_bytes + 32_768 + 4_096
+    assert prog_4.total_work.aiv_ops == no_clone_4.total_work.aiv_ops
+    program = rope_4.spec.triton_program.value
+    copies = tuple(transfer for transfer in program.work.reads if transfer.pattern == "contiguous")
+    assert [(copy.rows, copy.row_bytes) for copy in copies] == [(1, 32 * 128 * 2), (1, 4 * 128 * 2)]
+    assert program.work.writes[:2] == copies
+    assert replace(rope_4) == rope_4  # Replaying the sealed invocation must not clone twice.
+    for incorrect in (copies[:1], (*copies, *copies)):
+        wrong = replace(program.work, reads=(*incorrect, *program.work.reads[2:]), writes=(*incorrect, *program.work.writes[2:]))
+        with pytest.raises(ModelingError, match="rotary_clone_transfer_mismatch"):
+            replace(rope_4, spec=replace(rope_4.spec, triton_program=Slot.of(replace(program, work=wrong))))
 
     # rows=60: Q=491_520 B > 400_000 B (TensorMove), K=61_440 B <= 400_000 B (CopyNpuToNpu only for K).
     by_60, rope_60 = _compile_rope(60)

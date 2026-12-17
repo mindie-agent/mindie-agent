@@ -143,54 +143,47 @@ def _release_workflow_child(release: Path, pid_file: Path, handler: WorkflowTool
 
 @pytest.mark.tier1
 def test_async_workflow_start_rejects_missing_model_and_invalid_args_immediately(tmp_path: Path) -> None:
-    """Async start for model-advisor without model (and other invalid args) returns isError=True, NEVER RUNNING."""
+    """Async start for calibrate-stack with invalid args (and retired workflows) returns isError=True, NEVER RUNNING."""
     data_home = tmp_path / "mcp_invalid_args"
     cases: list[tuple[int, dict[str, Any], str]] = [
-        (1, {"action": "start", "workflow": "model-advisor"}, "INVALID_ARGUMENTS"),
-        (2, {"action": "start", "workflow": "model-advisor", "params": {"model": "   "}}, "INVALID_ARGUMENTS"),
+        (1, {"action": "start", "workflow": "calibrate-stack", "params": {"from_stage": "../bad"}}, "INVALID_ARGUMENTS"),
+        (2, {"action": "start", "workflow": "calibrate-stack", "params": {"from_stage": "   "}}, "INVALID_ARGUMENTS"),
+        (3, {"action": "start", "workflow": "calibrate-stack", "params": {"max_failures": 0}}, "INVALID_ARGUMENTS"),
+        (4, {"action": "start", "workflow": "calibrate-stack", "params": {"max_failures": -8}}, "INVALID_ARGUMENTS"),
         (
-            3,
-            {"action": "start", "workflow": "model-advisor", "params": {"model": "demo", "num_cards": 0}},
-            "INVALID_ARGUMENTS",
-        ),
-        (
-            4,
-            {"action": "start", "workflow": "model-advisor", "params": {"model": "demo", "sku_memory_gb": -8}},
-            "INVALID_ARGUMENTS",
-        ),
-        (5, {"action": "start", "workflow": "model-ceiling"}, "INVALID_ARGUMENTS"),
-        (
-            6,
-            {"action": "start", "workflow": "model-ceiling", "params": {"model": "demo", "deployment_mode": "auto"}},
-            "INVALID_DEPLOYMENT_MODE",
-        ),
-        (
-            7,
+            5,
             {"action": "start", "workflow": "calibrate-stack", "params": {"profile": "nonexistent_profile"}},
             "INVALID_ARGUMENTS",
         ),
-        (
-            8,
-            {"action": "start", "workflow": "profile-capture", "params": {"mode": "unsupported_mode"}},
-            "INVALID_ARGUMENTS",
-        ),
     ]
-    reqs = [
-        {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": args}}
-        for req_id, args, _ in cases
+    retired_cases: list[tuple[int, dict[str, Any]]] = [
+        (11, {"action": "start", "workflow": "model-advisor"}),
+        (12, {"action": "start", "workflow": "model-ceiling"}),
+        (13, {"action": "start", "workflow": "profile-capture"}),
     ]
-    resps = _rpc_roundtrip(reqs, data_home=data_home)
-    by_id = {r["id"]: r["result"] for r in resps}
-
-    for req_id, _args, expected_code in cases:
-        res = by_id[req_id]
+    for req_id, args, expected_code in cases:
+        [reply] = _rpc_roundtrip(
+            [{"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": args}}],
+            data_home=data_home,
+        )
+        res = reply["result"]
         assert res["isError"] is True, f"case {req_id} must fail immediately: {res}"
         body = json.loads(res["content"][0]["text"])
-        assert body["ok"] is False
+        assert body.get("ok") is False, f"case {req_id} unexpected body={body!r}"
         assert body["state"] == "FAILED"
         assert body["persisted"] is False
         assert body["campaign_id"] is None
         assert body["error_code"] == expected_code
+
+    for req_id, args in retired_cases:
+        [reply] = _rpc_roundtrip(
+            [{"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "mindie_workflow", "arguments": args}}],
+            data_home=data_home,
+        )
+        res = reply["result"]
+        assert res["isError"] is True, f"retired case {req_id} must fail: {res}"
+        body = json.loads(res["content"][0]["text"])
+        assert body["error_code"] == "invalid_argument"
 
     campaigns_dir = data_home / "campaigns"
     assert not campaigns_dir.exists() or list(campaigns_dir.iterdir()) == []
@@ -222,10 +215,11 @@ def test_async_workflow_start_captures_immediate_child_failure_redacts_and_reaps
         from pathlib import Path
 
         assert sys.argv[1] == 'workflow'
-        workflow = sys.argv[2]
-        assert workflow in ('model-advisor', 'calibrate-stack')
-        (Path({str(tmp_path)!r}) / (workflow + '.pid')).write_text(str(os.getpid()), encoding='utf-8')
-        if workflow == 'model-advisor':
+        assert sys.argv[2] == 'calibrate-stack'
+        profile = sys.argv[sys.argv.index('--profile') + 1]
+        assert profile in ('quick', 'standard')
+        (Path({str(tmp_path)!r}) / (profile + '.pid')).write_text(str(os.getpid()), encoding='utf-8')
+        if profile == 'standard':
             print({child_error!r})
             sys.exit(2)
         print('fatal bootstrap error on rack08 ({message_ip})', file=sys.stderr)
@@ -242,9 +236,9 @@ def test_async_workflow_start_captures_immediate_child_failure_redacts_and_reaps
                     "name": "mindie_workflow",
                     "arguments": {
                         "action": "start",
-                        "workflow": "model-advisor",
+                        "workflow": "calibrate-stack",
                         "campaign_id": "camp-fail-json",
-                        "params": {"model": "/tmp/demo"},
+                        "params": {"profile": "standard"},
                     },
                 },
             }
@@ -310,8 +304,8 @@ def test_async_workflow_start_captures_immediate_child_failure_redacts_and_reaps
     assert "[REDACTED:" in wire2
 
     # 3. Both exited children were cleanly reaped (zero zombies / leaked processes).
-    for workflow in ("model-advisor", "calibrate-stack"):
-        _assert_child_reaped(int((tmp_path / f"{workflow}.pid").read_text(encoding="utf-8")))
+    for profile in ("standard", "quick"):
+        _assert_child_reaped(int((tmp_path / f"{profile}.pid").read_text(encoding="utf-8")))
 
 
 @pytest.mark.tier1
@@ -320,46 +314,38 @@ def test_async_workflow_start_real_cli_startup_error_redacts_and_fails(tmp_path:
     private_ip = "10." + "20.30.40"
     data_home = tmp_path / "mcp_real_child_fail"
     handler = build_default_workflow_handler(data_home=data_home)
-    spec = tmp_path / "rack06" / private_ip / "spec.json"
-    spec.parent.mkdir(parents=True)
-    spec.write_text("[]\n", encoding="utf-8")
+    bad_stage = f"/tmp/rack06/{private_ip}/bad"
 
     def start(sync: bool) -> tuple[dict[str, Any], str, dict[str, Any]]:
         [reply] = _rpc_roundtrip([{
             "jsonrpc": "2.0", "id": 150, "method": "tools/call",
             "params": {"name": "mindie_workflow", "arguments": {
-                "action": "start", "workflow": "profile-capture", "campaign_id": "invalid-profile-spec",
-                "params": {"spec": str(spec), "sync": sync},
+                "action": "start", "workflow": "calibrate-stack", "campaign_id": "invalid-stage-spec",
+                "params": {"from_stage": bad_stage, "sync": sync},
             }},
         }], data_home=data_home, workflow_handler=handler)
         result = reply["result"]
         wire = result["content"][0]["text"]
         return result, wire, json.loads(wire)
 
-    res, wire, body = start(sync=False)
-    if body["state"] == "START_UNCONFIRMED":
-        assert res["isError"] is True and body["error_code"] == "WORKFLOW_START_UNCONFIRMED"
-        assert body["persisted"] is False and body["effect_state"] == "unknown"
-        # The CLI can outlive the startup window on a busy worker. Reap it before checking its error synchronously.
-        pid = int(body["pid"])
-        deadline = time.monotonic() + 10.0
-        while pid_is_alive(pid) and time.monotonic() < deadline:
-            time.sleep(0.025)
-        listed = handler({"action": "list"}, "op_profile_failure")
-        _assert_child_reaped(pid)
-        assert listed["total"] == 0
-        res, wire, body = start(sync=True)
+    res, wire, body = start(sync=True)
     assert res["isError"] is True
     assert body["ok"] is False
     assert body["state"] == "FAILED", body
     assert body["persisted"] is False
     assert body["campaign_id"] is None
     assert body["exit_code"] != 0
-    assert body["error_code"] == "VALIDATION_ERROR", body
+    assert body["error_code"] == "INVALID_ARGUMENTS", body
     assert "rack06" not in wire
     assert private_ip not in wire
     assert "[REDACTED:INTERNAL_HOST]" in wire
     assert "[REDACTED:PRIVATE_IP]" in wire
+
+    res_async, wire_async, body_async = start(sync=False)
+    assert res_async["isError"] is True and body_async["persisted"] is False
+    assert body_async["error_code"] == "INVALID_ARGUMENTS", body_async
+    assert "rack06" not in wire_async and private_ip not in wire_async
+    assert "[REDACTED:INTERNAL_HOST]" in wire_async and "[REDACTED:PRIVATE_IP]" in wire_async
 
 
 @pytest.mark.tier1
@@ -379,7 +365,7 @@ def test_async_workflow_start_valid_long_running_returns_running_trackable_and_n
         import time
         from pathlib import Path
 
-        assert sys.argv[1:3] == ['workflow', 'model-advisor']
+        assert sys.argv[1:3] == ['workflow', 'calibrate-stack']
         assert Path(sys.prefix) == Path({sys.prefix!r})
         Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')
         from mindie_agent.workflows.api import (
@@ -390,7 +376,7 @@ def test_async_workflow_start_valid_long_running_returns_running_trackable_and_n
         cid = sys.argv[sys.argv.index('--campaign-id') + 1]
         state_dir = Path(sys.argv[sys.argv.index('--state-dir') + 1])
         spec = CampaignSpec(
-            workflow_type=WorkflowType.MODEL_ADVISOR,
+            workflow_type=WorkflowType.CALIBRATE_STACK,
             campaign_id=cid,
             stages=(StageSpec(stage_id='S1', stage_order=0),),
             units=(WorkUnitSpec(unit_id='u1', stage_id='S1', unit_order=0, params={{'k': 1}}),),
@@ -418,8 +404,8 @@ def test_async_workflow_start_valid_long_running_returns_running_trackable_and_n
         [start] = _rpc_roundtrip([{
             "jsonrpc": "2.0", "id": 201, "method": "tools/call",
             "params": {"name": "mindie_workflow", "arguments": {
-                "action": "start", "workflow": "model-advisor", "campaign_id": cid,
-                "params": {"model": "demo_model"},
+                "action": "start", "workflow": "calibrate-stack", "campaign_id": cid,
+                "params": {"profile": "quick"},
             }},
         }], data_home=data_home, workflow_handler=handler)
         elapsed_s = time.monotonic() - t0
@@ -467,28 +453,10 @@ def test_async_workflow_start_valid_long_running_returns_running_trackable_and_n
 @pytest.mark.tier1
 @pytest.mark.case_timeout(60)
 @pytest.mark.parametrize("sync", [False, True])
-def test_real_workflow_start_persists_model_advisor(tmp_path: Path, sync: bool) -> None:
-    """Verify the live advisor's persisted receipts and its admission failure on pressured hosts."""
-    data_home = tmp_path / "mcp_real_advisor"
-    model_dir = tmp_path / "tiny_llama"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(
-        json.dumps(
-            {
-                "model_type": "llama",
-                "hidden_size": 512,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 8,
-                "num_key_value_heads": 4,
-                "intermediate_size": 1024,
-                "vocab_size": 1024,
-                "torch_dtype": "bfloat16",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    cid = "camp-real-advisor"
+def test_real_workflow_start_persists_calibrate_stack(tmp_path: Path, sync: bool) -> None:
+    """Verify live calibrate-stack persisted SQLite ledger receipts, async polling, and resume."""
+    data_home = tmp_path / "mcp_real_calibrate_stack"
+    cid = "camp-real-calibrate"
     ledger = data_home / "campaigns" / cid / "campaign.sqlite3"
     handler = build_default_workflow_handler(data_home=data_home)
 
@@ -500,55 +468,41 @@ def test_real_workflow_start_persists_model_advisor(tmp_path: Path, sync: bool) 
         result = reply["result"]
         return result, json.loads(result["content"][0]["text"])
 
-    def assert_admission_denied(result: dict[str, Any], receipt: dict[str, Any]) -> None:
-        assert result["isError"] is True
-        assert receipt["error_code"] == "LOCAL_RAM_CIRCUIT_BREAKER", json.dumps(receipt)
-        assert (receipt["state"], receipt["campaign_id"], receipt["persisted"]) == ("FAILED", None, False)
-        assert receipt["exit_code"] != 0
-        assert not ledger.exists()
-
-    params = {
-        "model": str(model_dir), "num_cards": 1, "max_model_len": 128,
-        "max_num_seqs": 1, "analytical_only": True,
-    }
-    arguments = {"action": "start", "workflow": "model-advisor", "params": {**params, "sync": sync}}
+    params = {"framework": "vllm-ascend@0.11", "sku": "Ascend910B4", "profile": "quick", "max_failures": 1}
+    arguments = {"action": "start", "workflow": "calibrate-stack", "params": {**params, "sync": sync}}
     res, body = call(301, arguments)
-    if body.get("error_code") == "LOCAL_RAM_CIRCUIT_BREAKER":
-        assert_admission_denied(res, body)
-        return
     assert body["campaign_id"] == cid, json.dumps(body)
     if sync:
-        assert res["isError"] is False and body["persisted"] is True
-        assert (body["mode"], body["state"], body["effect_state"]) == ("sync", "SUCCEEDED", "completed")
-        assert body["payload"]["campaign_id"] == cid
+        assert body["persisted"] is True
+        assert body["mode"] == "sync"
+        assert body["state"] in ("SUCCEEDED", "PARTIAL", "FAILED")
         assert ledger.is_file()
         return
     if body["state"] == "START_UNCONFIRMED":
         assert res["isError"] is True and body["effect_state"] == "unknown"
+        child_pid: int | None = int(body["pid"])
+    elif body["state"] in ("PARTIAL", "FAILED"):
+        assert res["isError"] is True and body["persisted"] is True
+        assert body["error_code"] == "TORCH_NPU_UNAVAILABLE"
+        child_pid = None
     else:
         assert res["isError"] is False and body["persisted"] is True
         assert body["state"] in ("RUNNING", "SUCCEEDED")
-    assert body["handle"] == cid
-    child_pid = int(body["pid"])
+        assert body["handle"] == cid
+        child_pid = int(body["pid"])
 
-    # Wait for the causal advisor workflow to finish and exit cleanly.
-    deadline = time.monotonic() + 25.0
-    while time.monotonic() < deadline:
-        if not pid_is_alive(child_pid):
-            break
-        time.sleep(0.05)
+    if child_pid is not None:
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            if not pid_is_alive(child_pid):
+                break
+            time.sleep(0.05)
 
-    status_result, st_doc = call(302, {"action": "status", "campaign_id": body["handle"]})
-    _assert_child_reaped(child_pid)
-    if status_result["isError"]:
-        assert body["state"] == "START_UNCONFIRMED"
-        assert st_doc["error_code"] == "CAMPAIGN_NOT_FOUND", st_doc
-        assert not ledger.exists()
-        # A late pre-campaign failure has no status receipt. Recheck admission synchronously.
-        result, receipt = call(304, {**arguments, "params": {**params, "sync": True}})
-        assert_admission_denied(result, receipt)
-        return
-    assert st_doc["state"] == "SUCCEEDED", st_doc
+    status_result, st_doc = call(302, {"action": "status", "campaign_id": cid})
+    if child_pid is not None:
+        _assert_child_reaped(child_pid)
+    assert status_result["isError"] is False, st_doc
+    assert st_doc["state"] in ("SUCCEEDED", "PARTIAL", "FAILED"), st_doc
     assert ledger.is_file()
 
     result, resumed = call(303, {"action": "resume", "params": {"retry_failed": True}})
@@ -556,15 +510,24 @@ def test_real_workflow_start_persists_model_advisor(tmp_path: Path, sync: bool) 
     assert resumed["persisted"] is True
     if resumed["state"] == "START_UNCONFIRMED":
         assert result["isError"] is True and resumed["probe_status"] == "existing_campaign"
+        resume_pid: int | None = int(resumed["pid"])
+        assert resumed["handle"] == cid
+    elif resumed["state"] in ("PARTIAL", "FAILED"):
+        assert result["isError"] is True
+        assert resumed["error_code"] == "TORCH_NPU_UNAVAILABLE"
+        resume_pid = None
     else:
         assert result["isError"] is False and resumed["state"] in ("RUNNING", "SUCCEEDED")
-    assert resumed["handle"] == cid
-    deadline = time.monotonic() + 25.0
-    while pid_is_alive(int(resumed["pid"])) and time.monotonic() < deadline:
-        time.sleep(0.05)
+        resume_pid = int(resumed["pid"])
+        assert resumed["handle"] == cid
+    if resume_pid is not None:
+        deadline = time.monotonic() + 25.0
+        while pid_is_alive(resume_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
     result, status = call(305, {"action": "status"})
-    assert result["isError"] is False and status["state"] == "SUCCEEDED"
-    _assert_child_reaped(int(resumed["pid"]))
+    if resume_pid is not None:
+        _assert_child_reaped(resume_pid)
+    assert result["isError"] is False and status["state"] in ("SUCCEEDED", "PARTIAL", "FAILED")
 
 
 @pytest.mark.tier0
@@ -615,7 +578,7 @@ def test_sync_workflow_rejects_exit_zero_without_expected_receipt(
     if stdout is None:
         summary = {
             "schema": "mindie-workflow-summary/1", "campaign_id": "lost-receipt",
-            "workflow_type": "model-advisor", "state": "SUCCEEDED", "exit_code": 0,
+            "workflow_type": "calibrate-stack", "state": "SUCCEEDED", "exit_code": 0,
             "dry_run": False, "persisted": True, "corrupt": False, "counts": {"SUCCEEDED": 1},
         }
         original = json.dumps({**summary, "large_field": "x" * 10_000})
@@ -635,7 +598,7 @@ def test_sync_workflow_rejects_exit_zero_without_expected_receipt(
         import sys
         from pathlib import Path
 
-        assert sys.argv[1:3] == ['workflow', 'model-advisor']
+        assert sys.argv[1:3] == ['workflow', 'calibrate-stack']
         assert sys.argv[-1] == '--json'
         Path({str(effect)!r}).touch()
         sys.stdout.write({stdout!r})
@@ -643,8 +606,8 @@ def test_sync_workflow_rejects_exit_zero_without_expected_receipt(
     [reply] = _rpc_roundtrip([{
         "jsonrpc": "2.0", "id": 401, "method": "tools/call",
         "params": {"name": "mindie_workflow", "arguments": {
-            "action": "start", "workflow": "model-advisor", "campaign_id": "lost-receipt",
-            "params": {"model": "demo", "sync": True},
+            "action": "start", "workflow": "calibrate-stack", "campaign_id": "lost-receipt",
+            "params": {"profile": "quick", "sync": True},
         }},
     }], data_home=tmp_path)
     result = reply["result"]
@@ -670,7 +633,7 @@ def test_live_child_without_usable_campaign_reports_start_unconfirmed(
         import time
         from pathlib import Path
 
-        assert sys.argv[1:3] == ['workflow', 'model-advisor']
+        assert sys.argv[1:3] == ['workflow', 'calibrate-stack']
         if {corrupt!r}:
             cid = sys.argv[sys.argv.index('--campaign-id') + 1]
             state_dir = Path(sys.argv[sys.argv.index('--state-dir') + 1])
@@ -688,8 +651,8 @@ def test_live_child_without_usable_campaign_reports_start_unconfirmed(
         [reply] = _rpc_roundtrip([{
             "jsonrpc": "2.0", "id": 402, "method": "tools/call",
             "params": {"name": "mindie_workflow", "arguments": {
-                "action": "start", "workflow": "model-advisor", "campaign_id": cid,
-                "params": {"model": "demo"},
+                "action": "start", "workflow": "calibrate-stack", "campaign_id": cid,
+                "params": {"profile": "quick"},
             }},
         }], data_home=tmp_path, workflow_handler=handler)
         result = reply["result"]

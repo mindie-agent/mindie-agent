@@ -20,8 +20,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, TypedDict, TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 from mindie_agent.contracts.abi_registry import resolve_captured_signature
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY, AbiSignatureRegistry
@@ -31,8 +33,9 @@ from mindie_agent.contracts.fusion import (
 )
 from mindie_agent.sim.backends.abi_registry import registered_soc_archs
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
-from mindie_agent.sim.ir.total_values import JsonNull, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.schema.abi import (
     CANN_PACKAGE_ABI_BACKENDS,
     OPERAND_LAYOUTS,
@@ -41,6 +44,19 @@ from mindie_agent.sim.schema.abi import (
     OperandPortSig,
 )
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import (
+    JsonTree,
+    JsonValue,
+    WireFields,
+    is_json_object,
+    is_json_record,
+    is_wire_null,
+    wire_array,
+    wire_flag,
+    wire_mapping,
+    wire_text,
+)
+from mindie_agent.sim.schema.json_wire import is_json_tree_object as _is_dict
 
 if TYPE_CHECKING:
     from typing import TypeAlias
@@ -55,22 +71,49 @@ if TYPE_CHECKING:
     )
     from mindie_agent.sim.schema.structure_native import WireValue
 
-    _Wire: TypeAlias = (
-        None | JsonNull | bool | int | float | str | Sequence["_Wire"] | Mapping[str, "_Wire"]
-    )
+    _Wire: TypeAlias = JsonTree
     _Fields: TypeAlias = Mapping[str, _Wire]
     _GroupKey: TypeAlias = tuple[int, str]
 
 
-class _AbiContract(TypedDict):
+class StructurePhase(StrEnum):
+    PREFILL = "prefill"
+    DECODE = "decode"
+    MIXED = "mixed"
+    IDLE = "idle"
+    DRAFT = "draft"
+    DRAFT_PREFILL = "draft_prefill"
+    DENOISE_STEP = "denoise_step"
+    DENOISE = "denoise"
+    VISION = "vision_encode"
+
+
+class StructureScope(StrEnum):
+    BODY = "body"
+    TARGET = "target"
+    DRAFT = "draft"
+
+
+class SpeculativeRole(StrEnum):
+    DRAFT_STEP = "draft_step"
+    CACHE_COMMIT = "cache_commit"
+
+
+class SourceBoundary(StrEnum):
+    KERNEL = "kernel"
+    CALL = "call"
+
+
+@dataclass(frozen=True, slots=True)
+class _AbiContract:
     role: str
     in_dt: str
     wt_dt: str
     out_dt: str
     state_dt: str
-    in_layout: _Wire
-    wt_layout: _Wire
-    out_layout: _Wire
+    in_layout: str
+    wt_layout: str
+    out_layout: str
     in_qmode: str
     in_grp: tuple[int, ...]
     in_sc: str
@@ -93,12 +136,8 @@ class _AbiContract(TypedDict):
     stack_or_cann_version: str
 
 
-def _is_dict(value: _Wire) -> TypeGuard[dict[str, _Wire]]:
-    return isinstance(value, dict)
-
-
 def _fields(value: _Wire) -> _Fields:
-    if isinstance(value, Mapping):
+    if is_json_record(value):
         return value
     raise AttributeError(f"{type(value).__name__!r} object has no attribute 'get'")
 
@@ -149,17 +188,54 @@ def _native_wire(value: _Wire) -> WireValue:
         return JsonNull.NULL
     if isinstance(value, (JsonNull, bool, int, float, str)):
         return value
-    if isinstance(value, Mapping):
-        return {key: _native_wire(item) for key, item in value.items()}
-    return tuple(_native_wire(item) for item in value)
+    if isinstance(value, Sequence):
+        return tuple(_native_wire(item) for item in value)
+    return {key: _native_wire(item) for key, item in value.items()}
 
 
-VALID_FUSION_STATUSES = frozenset({
-    "fused_existing",
-    "fused_framework_enable",
-    "fused_new_kernel_required",
-    "unfused_decomposed",
-})
+class _FusionStatus(StrEnum):
+    EXISTING = "fused_existing"
+    ENABLE = "fused_framework_enable"
+    NEW_KERNEL = "fused_new_kernel_required"
+    DECOMPOSED = "unfused_decomposed"
+
+
+class _Tier(StrEnum):
+    SHIPPING = "shipping"
+    PROPOSED = "proposed"
+    UNSHIPPED = "unshipped"
+
+
+class _Admission(StrEnum):
+    SHIPPING = "admitted_shipping"
+
+
+class _Role(StrEnum):
+    HC_PRE = "hc_pre"
+    HC_POST = "hc_post"
+    ROUTER = "router_selection"
+    PROLOG = "mla_prolog"
+    GROUPED_GATE_UP = "grouped_gate_up_activation_quant"
+
+
+class _Port(StrEnum):
+    WEIGHT = "weight"
+    SCALE = "scale"
+    WEIGHT_SCALE = "weight_scale"
+    GROUP_LIST = "group_list"
+    Y = "y"
+    OUT = "out"
+    SOFTMAX = "softmax_result"
+    QUERY_NORM = "query_norm_out"
+
+
+class _AbiDType(StrEnum):
+    NONE = "none"
+    FP8 = "fp8_e4m3fn"
+    E8M0 = "e8m0"
+
+
+VALID_FUSION_STATUSES = frozenset(item.value for item in _FusionStatus)
 _CANN_SIGNATURES = AbiSignatureRegistry(
     entry for entry in DEFAULT_ABI_REGISTRY.all_templates() if entry.ecosystem in CANN_PACKAGE_ABI_BACKENDS
 )
@@ -220,51 +296,250 @@ _MULTI_OP_FUSION_ROLES = frozenset({
 })
 
 
-def _subgraph_arch(declaration: _Fields, ordered_nodes: Sequence[_Fields], explicit_arch: str | None) -> str | None:
-    candidates: list[_Wire] = [explicit_arch, declaration.get("arch_family")]
-    impl = declaration.get("implementation") or {}
-    if _is_dict(impl):
-        candidates.append(impl.get("arch_family"))
-    for node in ordered_nodes:
-        operator_fields = _fields(node.get("operator") or {}).get("metadata") or {}
-        if _is_dict(operator_fields):
-            candidates.append(operator_fields.get("arch_family"))
-    for item in candidates:
-        raw = str(item or "").strip()
+def _count(value: JsonValue, path: str) -> Slot[int]:
+    if is_wire_null(value) or value == "":
+        return EMPTY_SLOT
+    return Slot.of(_int_value(value))
+
+
+def _activation(value: JsonValue, path: str) -> str:
+    if _is_dict(value):
+        row = WireFields.from_tree(value, path)
+        return row.optional("activation_kind", wire_text).text_or("") or row.optional("kind", wire_text).text_or("")
+    return wire_text(value, path)
+
+
+def _strings(value: JsonValue, path: str) -> tuple[str, ...]:
+    return tuple(wire_text(token, path) for token in wire_array(value, path) if token and not is_wire_null(token))
+
+
+def _first_count(*values: Slot[int]) -> Slot[int]:
+    return next((value for value in values if value.present), EMPTY_SLOT)
+
+
+@dataclass(frozen=True, slots=True)
+class _Ports:
+    """One source of ABI declarations. Zero sizes take precedence over later sources."""
+
+    dtype: str
+    input_dtype: str
+    activation_dtype: str
+    activation_format: str
+    input_format: str
+    weight_dtype: str
+    weight_format: str
+    output_dtype: str
+    output_format: str
+    state_dtype: str
+    layout: str
+    weight_layout: str
+    output_layout: str
+    scale_dtype: str
+    activation_scale_format: str
+    weight_scale_format: str
+    weight_scale_dtype: str
+    output_scale_dtype: str
+    quant_mode: str
+    activation: str
+    activation_kind: str
+    ffn_activation: str
+    has_bias: bool
+    group_size: Slot[int]
+    activation_group_size: Slot[int]
+    weight_group_size: Slot[int]
+    weight_scale_group_size: Slot[int]
+    experts: Slot[int]
+    local_experts: Slot[int]
+    top_k: Slot[int]
+    world_size: Slot[int]
+    rank_placement: str
+    sku_id: str
+    stack_or_cann_version: str
+
+    @classmethod
+    def decode(cls, row: WireFields) -> _Ports:
+        return cls(
+            dtype=row.optional("dtype", wire_text).text_or(""),
+            input_dtype=row.optional("input_dtype", wire_text).text_or(""),
+            activation_dtype=row.optional("activation_dtype", wire_text).text_or(""),
+            activation_format=row.optional("activation_format", wire_text).text_or(""),
+            input_format=row.optional("input_format", wire_text).text_or(""),
+            weight_dtype=row.optional("weight_dtype", wire_text).text_or(""),
+            weight_format=row.optional("weight_format", wire_text).text_or(""),
+            output_dtype=row.optional("output_dtype", wire_text).text_or(""),
+            output_format=row.optional("output_format", wire_text).text_or(""),
+            state_dtype=row.optional("state_dtype", wire_text).text_or(""),
+            layout=row.optional("layout", wire_text).text_or(""),
+            weight_layout=row.optional("weight_layout", wire_text).text_or(""),
+            output_layout=row.optional("output_layout", wire_text).text_or(""),
+            scale_dtype=row.optional("scale_dtype", wire_text).text_or(""),
+            activation_scale_format=row.optional("activation_scale_format", wire_text).text_or(""),
+            weight_scale_format=row.optional("weight_scale_format", wire_text).text_or(""),
+            weight_scale_dtype=row.optional("weight_scale_dtype", wire_text).text_or(""),
+            output_scale_dtype=row.optional("output_scale_dtype", wire_text).text_or(""),
+            quant_mode=row.optional("quant_mode", wire_text).text_or(""),
+            activation=row.optional("activation", _activation).text_or(""),
+            activation_kind=row.optional("activation_kind", wire_text).text_or(""),
+            ffn_activation=row.optional("ffn_activation", wire_text).text_or(""),
+            has_bias=row.optional("has_bias", wire_flag).value_or(False),
+            group_size=row.field("group_size", _count, EMPTY_SLOT),
+            activation_group_size=row.field("activation_group_size", _count, EMPTY_SLOT),
+            weight_group_size=row.field("weight_group_size", _count, EMPTY_SLOT),
+            weight_scale_group_size=row.field("weight_scale_group_size", _count, EMPTY_SLOT),
+            experts=row.field("experts", _count, EMPTY_SLOT),
+            local_experts=row.field("local_experts", _count, EMPTY_SLOT),
+            top_k=_first_count(row.field("topk", _count, EMPTY_SLOT), row.field("top_k", _count, EMPTY_SLOT)),
+            world_size=row.field("world_size", _count, EMPTY_SLOT),
+            rank_placement=row.optional("rank_placement", wire_text).text_or(""),
+            sku_id=row.optional("sku_id", wire_text).text_or(""),
+            stack_or_cann_version=row.optional("stack_or_cann_version", wire_text).text_or(""),
+        )
+
+
+def _draft_scope(phase: str, meta: WireFields) -> bool:
+    return (phase in {StructurePhase.DRAFT, StructurePhase.DRAFT_PREFILL}
+            or any(meta.optional(name, wire_text).text_or("") == StructureScope.DRAFT
+                   for name in ("layer_scope", "structure_model_scope", "producer_scope", "model_scope"))
+            or meta.optional("speculative_role", wire_text).text_or("") in {SpeculativeRole.DRAFT_STEP, SpeculativeRole.CACHE_COMMIT})
+
+
+def _operator_rows(node: _Fields) -> tuple[WireFields, WireFields, WireFields]:
+    row = WireFields.from_tree(node, "node", fields=("phase", "boundary", "operator"))
+    operator = WireFields(row.optional("operator", wire_mapping).value_or({}), "operator")
+    meta = WireFields(operator.optional("metadata", wire_mapping).value_or({}), "metadata")
+    return row, operator, meta
+
+
+def _dimensions(value: JsonValue, path: str) -> tuple[int, ...]:
+    return tuple(_int_value(item) for item in wire_array(value, path))
+
+
+def _member_shape(operator: WireFields) -> tuple[int, ...]:
+    shape = (operator.optional("shape", _dimensions).value_or(())
+             or operator.optional("local_shape", _dimensions).value_or(()))
+    if shape:
+        return shape
+    outputs = operator.optional("logical_outputs", wire_array).value_or(())
+    if outputs and is_json_object(first := outputs[0]):
+        return WireFields(first, "output").optional("shape", _dimensions).value_or(())
+    return ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Member:
+    ports: _Ports
+    dtype: str
+    shape: tuple[int, ...]
+    arch: str
+    native_kind: str
+    symbol: str
+    entry: str
+    draft: bool
+    kernel: bool
+
+    @classmethod
+    def decode(cls, node: _Fields) -> _Member:
+        row, operator, meta = _operator_rows(node)
+        native = WireFields(meta.optional("native_call", wire_mapping).value_or({}), "native_call")
+        api = WireFields(native.optional("api", wire_mapping).value_or({}), "api")
+        return cls(
+            _Ports.decode(meta), operator.optional("dtype", wire_text).text_or(""), _member_shape(operator),
+            meta.optional("arch_family", wire_text).text_or(""), meta.optional("native_kind", wire_text).text_or(""),
+            api.optional("aclnn_symbol", wire_text).text_or(""), api.optional("entry", wire_text).text_or(""),
+            _draft_scope(row.optional("phase", wire_text).text_or(""), meta),
+            row.optional("boundary", wire_text).text_or("") == SourceBoundary.KERNEL,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Subgraph:
+    role: str
+    ports: _Ports
+    view: _Ports
+    implementation: _Ports
+    members: tuple[_Member, ...]
+    architectures: tuple[str, ...]
+    native_kinds: tuple[str, ...]
+    low_rank: bool
+    fused: bool
+    selected: bool
+    eligible: bool
+    draft: bool
+    passes: frozenset[str]
+    tokens: Slot[int]
+    input_width: Slot[int]
+    output_width: Slot[int]
+    input_layout: str
+    input_scale_dtype: str
+    input_group_size: Slot[int]
+
+    @classmethod
+    def decode(cls, row: WireFields, ordered_nodes: Sequence[_Fields]) -> _Subgraph:
+        view = WireFields(row.optional("tensor_view", wire_mapping).value_or({}), "tensor_view")
+        impl = WireFields(row.optional("implementation", wire_mapping).value_or({}), "implementation")
+        members = tuple(map(_Member.decode, ordered_nodes))
+        view_ports = _Ports.decode(view)
+        native = impl.optional("native_kind", wire_text).text_or("")
+        kinds = impl.optional("native_kinds", _strings).value_or(())
+        return cls(
+            role=row.optional("role", wire_text).text_or(""), ports=_Ports.decode(row), view=view_ports,
+            implementation=_Ports.decode(impl), members=members,
+            architectures=(row.optional("arch_family", wire_text).text_or(""),
+                           impl.optional("arch_family", wire_text).text_or(""), *(m.arch for m in members)),
+            native_kinds=(native, *kinds) if native else kinds,
+            low_rank=view.declared("hc_lowrank").present,
+            fused=impl.optional("fused", wire_flag).value_or(False),
+            selected=bool(impl.optional("selection", wire_mapping).value_or({})),
+            eligible=row.optional("native_fusion_eligible", wire_flag).value_or(True),
+            draft=row.optional("model_scope", wire_text).text_or("") == StructureScope.DRAFT or any(m.draft for m in members),
+            passes=frozenset(row.optional("enabled_stack_passes", _strings).value_or(())),
+            tokens=view.field("tokens", _count, EMPTY_SLOT),
+            input_width=_first_count(view.field("input_width", _count, EMPTY_SLOT), view.field("hidden", _count, EMPTY_SLOT),
+                                     view_ports.experts, view.field("width", _count, EMPTY_SLOT)),
+            output_width=_first_count(view.field("intermediate_width", _count, EMPTY_SLOT),
+                                      view.field("output_width", _count, EMPTY_SLOT), view_ports.top_k),
+            input_layout=view.optional("input_layout", wire_text).text_or(""),
+            input_scale_dtype=view.optional("input_scale_dtype", wire_text).text_or(""),
+            input_group_size=view.field("input_scale_group_size", _count, EMPTY_SLOT),
+        )
+
+    @property
+    def single_kernel(self) -> bool:
+        return len(self.members) == 1 and (self.members[0].kernel or bool(self.members[0].native_kind))
+
+    def symbols(self) -> tuple[str, ...]:
+        if self.role in {_Role.HC_PRE, _Role.HC_POST} and self.low_rank:
+            return _LOWRANK_HC_TRITON_ABIS
+        raw = list(self.native_kinds)
+        if len(self.members) == 1:
+            member = self.members[0]
+            raw.extend(name for name in (member.native_kind, member.symbol, member.entry) if name)
+        if not raw and self.role in _ROLE_DEFAULT_ABIS:
+            raw.extend(_ROLE_DEFAULT_ABIS[self.role])
+        mapped = []
+        for name in raw:
+            if name in _NATIVE_KIND_ALIASES:
+                name = _NATIVE_KIND_ALIASES[name]
+            mapped.append(name)
+        return tuple(dict.fromkeys(mapped, False))
+
+
+def _architecture(explicit: str | None, candidates: Iterable[str]) -> str | None:
+    for item in (explicit or "", *candidates):
+        raw = item.strip()
         if raw:
             upper = raw.upper()
             return upper if upper in registered_soc_archs() else raw
     return None
 
 
-def _candidate_abi_symbols(declaration: _Fields, ordered_nodes: Sequence[_Fields]) -> tuple[str, ...]:
-    role = str(declaration.get("role") or "")
-    impl = declaration.get("implementation") or {}
-    view = declaration.get("tensor_view") or {}
-    if role in {"hc_pre", "hc_post"} and "hc_lowrank" in _items(view):
-        return _LOWRANK_HC_TRITON_ABIS
-    raw: list[str] = []
-    if _is_dict(impl):
-        if impl.get("native_kind"):
-            raw.append(str(impl["native_kind"]))
-        for item in _items(impl.get("native_kinds") or ()):
-            if item:
-                raw.append(str(item))
-    if len(ordered_nodes) == 1:
-        operator_fields = _fields(ordered_nodes[0].get("operator") or {}).get("metadata") or {}
-        if _is_dict(operator_fields):
-            if operator_fields.get("native_kind"):
-                raw.append(str(operator_fields["native_kind"]))
-            native_call = operator_fields.get("native_call") or {}
-            api = native_call.get("api") if _is_dict(native_call) else None
-            if _is_dict(api):
-                for key in ("aclnn_symbol", "entry"):
-                    if api.get(key):
-                        raw.append(str(api[key]))
-    if not raw and role in _ROLE_DEFAULT_ABIS:
-        raw.extend(_ROLE_DEFAULT_ABIS[role])
-    mapped = [_NATIVE_KIND_ALIASES.get(symbol) or symbol for symbol in raw if symbol]
-    return tuple({symbol: None for symbol in mapped})
+def _subgraph_arch(declaration: _Fields, ordered_nodes: Sequence[_Fields], explicit_arch: str | None) -> str | None:
+    row = WireFields.from_tree(declaration, "declaration", fields=("arch_family", "implementation"))
+    impl = WireFields(row.optional("implementation", wire_mapping).value_or({}), "implementation")
+    return _architecture(explicit_arch, (
+        row.optional("arch_family", wire_text).text_or(""), impl.optional("arch_family", wire_text).text_or(""),
+        *(_operator_rows(node)[2].optional("arch_family", wire_text).text_or("") for node in ordered_nodes),
+    ))
 
 
 _SUBGRAPH_DTYPE_ALIASES: Mapping[str, str] = MappingProxyType({
@@ -312,139 +587,97 @@ _SUBGRAPH_DEFAULT_DIM = 128
 
 def _norm_subgraph_dtype(raw: _Wire) -> str:
     low = str(raw or "").strip().lower()
-    return _SUBGRAPH_DTYPE_ALIASES.get(low) or low
-
-
-def _first_present(*values: _Wire) -> _Wire:
-    for val in values:
-        if val is not None and val != "":
-            return val
-    return None
+    if low in _SUBGRAPH_DTYPE_ALIASES:
+        return _SUBGRAPH_DTYPE_ALIASES[low]
+    return low
 
 
 def _derive_port_quant(dtype: str, *, is_weight: bool, group_size: int,
-                       scale_dtype: str, explicit_qmode: str | None) -> tuple[str, tuple[int, ...], str]:
+                       scale_dtype: str, explicit_qmode: str) -> tuple[str, tuple[int, ...], str]:
     if explicit_qmode:
         grp = (group_size,) if group_size > 0 else ()
         return explicit_qmode, grp, scale_dtype or "none"
     if dtype in _SUBGRAPH_DENSE_DTYPES:
         return "dense", (), "none"
-    if dtype == "fp4_e2m1" or (
-        dtype == "fp8_e4m3fn"
-        and (group_size == _SUBGRAPH_MX_GROUP or scale_dtype in {"fp8_e8m0", "e8m0", "uint8"})
+    if dtype == DTypeCode.FP4_E2M1 or (
+        dtype == _AbiDType.FP8
+        and (group_size == _SUBGRAPH_MX_GROUP or scale_dtype in {DTypeCode.FP8_E8M0, _AbiDType.E8M0, DTypeCode.UINT8})
     ):
-        return ("mx_fp4" if dtype == "fp4_e2m1" else "mx_fp8"), (group_size or _SUBGRAPH_MX_GROUP,), scale_dtype or "fp8_e8m0"
-    if dtype in {"int4", "int8", "fp8_e4m3fn"}:
-        if not scale_dtype or scale_dtype == "none":
+        return ("mx_fp4" if dtype == DTypeCode.FP4_E2M1 else "mx_fp8"), (group_size or _SUBGRAPH_MX_GROUP,), scale_dtype or "fp8_e8m0"
+    if dtype in {DTypeCode.INT4, DTypeCode.INT8, _AbiDType.FP8}:
+        if not scale_dtype or scale_dtype == _AbiDType.NONE:
             operand = "weight" if is_weight else "activation"
             raise ModelingError(f"subgraph_scale_dtype_required:{operand}:{dtype}")
-        if dtype == "int4":
+        if dtype == DTypeCode.INT4:
             return "w4a8_int", (), scale_dtype
         granularity = "per_channel" if is_weight else "per_token"
-        if dtype == "int8":
+        if dtype == DTypeCode.INT8:
             return f"{granularity}_int8", (), scale_dtype
         return f"{granularity}_fp8", (), scale_dtype
     return "dense", (), scale_dtype or "none"
 
 
-def _pick(sources: Sequence[_Fields], *keys: str) -> _Wire:
-    for src in sources:
-        for key in keys:
-            if (val := src.get(key)) is not None and val != "":
-                return val
-    return None
-
-
-def _wire_node_shape(op_fields: _Fields) -> Sequence[_Wire]:
-    for key in ("shape", "local_shape"):
-        if (raw := op_fields.get(key)):
-            return _sequence(raw)
-    outs = op_fields.get("logical_outputs")
-    return _sequence(outs[0]["shape"]) if isinstance(outs, Sequence) and outs and _is_dict(outs[0]) and outs[0].get("shape") else ()
-
-
-def _extract_subgraph_contract(declaration: _Fields, ordered_nodes: Sequence[_Fields]) -> _AbiContract:
-    view, impl, role = _fields(declaration.get("tensor_view") or {}), _fields(declaration.get("implementation") or {}), str(declaration.get("role") or "")
-    node_ops = [_fields(node.get("operator") or {}) for node in ordered_nodes]
-    node_metas = [_fields(op.get("metadata") or {}) for op in node_ops]
-    first_meta, last_meta = (node_metas[0], node_metas[-1]) if node_metas else ({}, {})
-    decl_sources = (view, declaration, impl)
-    in_raw = _first_present(
-        _pick(decl_sources, "input_dtype", "activation_dtype", "dtype"),
-        _pick((first_meta,), "activation_format", "input_dtype", "input_format", "dtype"),
-        node_ops[0].get("dtype") if node_ops else None,
-    )
-    wt_raw = _first_present(
-        _pick(decl_sources, "weight_dtype"),
-        *(m.get("weight_format") for m in node_metas), *(m.get("weight_dtype") for m in node_metas),
-    )
-    out_raw = _first_present(
-        _pick(decl_sources, "output_dtype"), view.get("dtype") if role == "router_selection" else None,
-        _pick((last_meta,), "output_format", "output_dtype"), node_ops[-1].get("dtype") if node_ops else None, in_raw,
-    )
-    in_dt, wt_dt, out_dt = _norm_subgraph_dtype(in_raw), _norm_subgraph_dtype(wt_raw if wt_raw is not None else in_raw), _norm_subgraph_dtype(out_raw)
-    state_dt = _norm_subgraph_dtype(_pick((view, first_meta), "state_dtype"))
-    group_raw = _first_present(
-        _pick((view,), "input_scale_group_size", "group_size", "activation_group_size"),
-        _pick((declaration, impl), "group_size"), _pick((first_meta,), "activation_group_size", "group_size"),
-    )
-    group_size = _int_value(group_raw) if group_raw is not None else 0
-    in_scale = _norm_subgraph_dtype(_first_present(
-        _pick((view,), "input_scale_dtype", "scale_dtype", "activation_scale_format"),
-        _pick((declaration, impl), "scale_dtype"), _pick((first_meta,), "activation_scale_format", "scale_dtype"),
-    ))
-    out_scale = _norm_subgraph_dtype(_first_present(
-        _pick((view, declaration), "output_scale_dtype"), _pick((last_meta,), "output_scale_dtype", "activation_scale_format"),
-    ))
-    qmode_raw = _pick((*decl_sources, first_meta), "quant_mode")
+def _extract_subgraph_contract(group: _Subgraph) -> _AbiContract:
+    view, declaration, impl = group.view, group.ports, group.implementation
+    sources = (view, declaration, impl)
+    members = group.members
+    metas = tuple(m.ports for m in members)
+    first = metas[0] if metas else _Ports.decode(WireFields({}, "metadata"))
+    last = metas[-1] if metas else first
+    first_dtype = members[0].dtype if members else ""
+    last_dtype = members[-1].dtype if members else ""
+    in_raw = (next((p.input_dtype or p.activation_dtype or p.dtype for p in sources
+                    if p.input_dtype or p.activation_dtype or p.dtype), "")
+              or first.activation_format or first.input_dtype or first.input_format or first.dtype or first_dtype)
+    wt_raw = (next((p.weight_dtype for p in sources if p.weight_dtype), "")
+              or next((m.weight_format for m in metas if m.weight_format), "")
+              or next((m.weight_dtype for m in metas if m.weight_dtype), "") or in_raw)
+    out_raw = (next((p.output_dtype for p in sources if p.output_dtype), "")
+               or (view.dtype if group.role == _Role.ROUTER else "")
+               or last.output_format or last.output_dtype or last_dtype or in_raw)
+    in_dt, wt_dt, out_dt = map(_norm_subgraph_dtype, (in_raw, wt_raw, out_raw))
+    group_size = _first_count(group.input_group_size, view.group_size, view.activation_group_size,
+                              declaration.group_size, impl.group_size, first.activation_group_size, first.group_size).value_or(0)
+    in_scale = _norm_subgraph_dtype(group.input_scale_dtype or view.scale_dtype or view.activation_scale_format
+                                    or declaration.scale_dtype or impl.scale_dtype or first.activation_scale_format or first.scale_dtype)
+    out_scale = _norm_subgraph_dtype(view.output_scale_dtype or declaration.output_scale_dtype
+                                     or last.output_scale_dtype or last.activation_scale_format)
+    qmode = next((p.quant_mode for p in (*sources, first) if p.quant_mode), "")
     in_qmode, in_grp, in_sc = _derive_port_quant(
-        in_dt, is_weight=False, group_size=group_size, scale_dtype=in_scale, explicit_qmode=str(qmode_raw) if qmode_raw else None,
+        in_dt, is_weight=False, group_size=group_size, scale_dtype=in_scale, explicit_qmode=qmode,
     )
-    wt_group = _int_value(_first_present(
-        view.get("weight_scale_group_size"), *(m.get("weight_group_size") for m in node_metas),
-        *(m.get("weight_scale_group_size") for m in node_metas), group_size,
-    ))
-    wt_scale = _norm_subgraph_dtype(_first_present(
-        view.get("weight_scale_dtype"), *(m.get("weight_scale_format") for m in node_metas),
-        *(m.get("weight_scale_dtype") for m in node_metas), in_scale,
-    ))
+    wt_group = _first_count(view.weight_scale_group_size, *(m.weight_group_size for m in metas),
+                            *(m.weight_scale_group_size for m in metas)).value_or(group_size)
+    wt_scale = _norm_subgraph_dtype(view.weight_scale_dtype
+                                    or next((m.weight_scale_format for m in metas if m.weight_scale_format), "")
+                                    or next((m.weight_scale_dtype for m in metas if m.weight_scale_dtype), "") or in_scale)
     wt_qmode, wt_grp, wt_sc = _derive_port_quant(
-        wt_dt, is_weight=True, group_size=wt_group, scale_dtype=wt_scale, explicit_qmode=None,
+        wt_dt, is_weight=True, group_size=wt_group, scale_dtype=wt_scale, explicit_qmode="",
     )
-    act_raw = _first_present(
-        _pick(decl_sources, "activation", "activation_kind"),
-        _pick((first_meta,), "activation", "ffn_activation"), _SUBGRAPH_ROLE_ACTIVATION.get(role),
+    activation = (next((p.activation or p.activation_kind for p in sources if p.activation or p.activation_kind), "")
+                  or first.activation or first.ffn_activation)
+    if not activation and group.role in _SUBGRAPH_ROLE_ACTIVATION:
+        activation = _SUBGRAPH_ROLE_ACTIVATION[group.role]
+    shape = members[0].shape if members else ()
+    rows = group.tokens.value_or(shape[0] if len(shape) >= 2 else _SUBGRAPH_DEFAULT_ROWS)
+    in_w = group.input_width.value_or(shape[-1] if len(shape) >= 2 else _SUBGRAPH_DEFAULT_DIM)
+    experts = _first_count(view.experts, view.local_experts, first.experts, first.local_experts).value_or(1)
+    return _AbiContract(
+        role=group.role, in_dt=in_dt, wt_dt=wt_dt, out_dt=out_dt,
+        state_dt=_norm_subgraph_dtype(view.state_dtype or first.state_dtype),
+        in_layout=group.input_layout or view.layout or declaration.layout or impl.layout,
+        wt_layout=view.weight_layout or declaration.weight_layout or impl.weight_layout,
+        out_layout=view.output_layout or declaration.output_layout,
+        in_qmode=in_qmode, in_grp=in_grp, in_sc=in_sc, wt_qmode=wt_qmode, wt_grp=wt_grp, wt_sc=wt_sc,
+        out_scale=out_scale, act_kind=(activation or "none").strip().lower(), has_bias=any(p.has_bias for p in (*sources, *metas)),
+        rows=rows, in_w=in_w, out_w=group.output_width.value_or(in_w), experts=max(1, experts),
+        top_k=max(0, _first_count(view.top_k, first.top_k).value_or(0)),
+        world_size=max(1, _first_count(view.world_size, declaration.world_size, first.world_size).value_or(1)),
+        rank_placement=view.rank_placement or declaration.rank_placement or "local",
+        model_scope=StructureScope.DRAFT.value if group.draft else StructureScope.TARGET.value,
+        enabled_passes=group.passes, sku_id=(declaration.sku_id or view.sku_id or first.sku_id).strip(),
+        stack_or_cann_version=(declaration.stack_or_cann_version or view.stack_or_cann_version or first.stack_or_cann_version).strip(),
     )
-    if _is_dict(act_raw):
-        act_raw = act_raw.get("activation_kind") or act_raw.get("kind")
-    act_kind = str(act_raw or "none").strip().lower()
-    has_bias = bool(any(src.get("has_bias") for src in (*decl_sources, *node_metas)))
-    shape0 = _wire_node_shape(node_ops[0]) if node_ops else ()
-    rows_raw = _first_present(view.get("tokens"), shape0[0] if len(shape0) >= 2 else None)
-    in_w_raw = _first_present(_pick((view,), "input_width", "hidden", "experts", "width"), shape0[-1] if len(shape0) >= 2 else None)
-    out_w_raw = _first_present(_pick((view,), "intermediate_width", "output_width", "topk", "top_k"), in_w_raw)
-    rows = _int_value(rows_raw) if rows_raw is not None else _SUBGRAPH_DEFAULT_ROWS
-    in_w = _int_value(in_w_raw) if in_w_raw is not None else _SUBGRAPH_DEFAULT_DIM
-    out_w = _int_value(out_w_raw) if out_w_raw is not None else in_w
-    experts = max(1, _int_value(_first_present(_pick((view, first_meta), "experts", "local_experts"), 1)))
-    top_k = max(0, _int_value(_first_present(_pick((view, first_meta), "topk", "top_k"), 0)))
-    world_size = max(1, _int_value(_first_present(_pick((view, declaration, first_meta), "world_size"), 1)))
-    is_draft = declaration.get("model_scope") == "draft" or any(_is_draft_node(n) for n in ordered_nodes)
-    declared_passes = frozenset(_items(declaration.get("enabled_stack_passes") or ()))
-    return {
-        "role": role, "in_dt": in_dt, "wt_dt": wt_dt, "out_dt": out_dt, "state_dt": state_dt,
-        "in_layout": _first_present(view.get("input_layout"), _pick(decl_sources, "layout")),
-        "wt_layout": _pick(decl_sources, "weight_layout"),
-        "out_layout": _pick((view, declaration), "output_layout"),
-        "in_qmode": in_qmode, "in_grp": in_grp, "in_sc": in_sc, "wt_qmode": wt_qmode, "wt_grp": wt_grp, "wt_sc": wt_sc,
-        "out_scale": out_scale, "act_kind": act_kind, "has_bias": has_bias,
-        "rows": rows, "in_w": in_w, "out_w": out_w, "experts": experts, "top_k": top_k, "world_size": world_size,
-        "rank_placement": str(_first_present(_pick((view, declaration), "rank_placement"), "local")),
-        "model_scope": "draft" if is_draft else "target",
-        "enabled_passes": frozenset(str(item) for item in declared_passes),
-        "sku_id": str(_first_present(_pick((declaration, view, first_meta), "sku_id"), "") or "").strip(),
-        "stack_or_cann_version": str(_first_present(_pick((declaration, view, first_meta), "stack_or_cann_version"), "") or "").strip(),
-    }
 
 
 def _parse_port_template(token: str) -> tuple[str, str, str, str, tuple[int, ...], str]:
@@ -464,64 +697,64 @@ def _build_subgraph_abi_query(
 ) -> AbiQueryKey:
     in_template = entry.dtype_tuple[0] if entry.dtype_tuple else ()
     out_template = entry.allowed_output_tuples[0] if entry.allowed_output_tuples else ()
-    rows, in_w, out_w = contract["rows"], contract["in_w"], contract["out_w"]
+    rows, in_w, out_w = contract.rows, contract.in_w, contract.out_w
     operands: list[OperandPortSig] = []
     shape: tuple[int, ...]
     for token in in_template:
         role, tpl_dt, tpl_lay, tpl_qm, tpl_grp, tpl_sc = _parse_port_template(token)
         low_role = role.lower()
         is_weight = low_role in _SUBGRAPH_WEIGHT_ROLES or (
-            low_role.startswith("weight") and "scale" not in low_role
+            low_role.startswith(_Port.WEIGHT) and _Port.SCALE not in low_role
         )
         if is_weight:
-            dt = contract["wt_dt"] or tpl_dt
-            lay = str(contract["wt_layout"] or tpl_lay or "FRACTAL_NZ")
-            qm = contract["wt_qmode"] if contract["wt_dt"] else tpl_qm
-            grp = contract["wt_grp"] if contract["wt_dt"] else tpl_grp
-            sc = contract["wt_sc"] if contract["wt_dt"] else tpl_sc
-            columns = 2 * out_w if contract["role"] == "grouped_gate_up_activation_quant" else out_w
+            dt = contract.wt_dt or tpl_dt
+            lay = str(contract.wt_layout or tpl_lay or "FRACTAL_NZ")
+            qm = contract.wt_qmode if contract.wt_dt else tpl_qm
+            grp = contract.wt_grp if contract.wt_dt else tpl_grp
+            sc = contract.wt_sc if contract.wt_dt else tpl_sc
+            columns = 2 * out_w if contract.role == _Role.GROUPED_GATE_UP else out_w
             shape = (in_w, columns)
-            sc_shape = (columns,) if sc != "none" else ()
+            sc_shape = (columns,) if sc != _AbiDType.NONE else ()
         elif low_role in _SUBGRAPH_INPUT_ACT_ROLES:
-            dt = contract["in_dt"] or tpl_dt
-            lay = str(contract["in_layout"] or tpl_lay or "ND")
-            qm = contract["in_qmode"] if contract["in_dt"] else tpl_qm
-            grp = contract["in_grp"] if contract["in_dt"] else tpl_grp
-            sc = contract["in_sc"] if contract["in_dt"] else tpl_sc
+            dt = contract.in_dt or tpl_dt
+            lay = str(contract.in_layout or tpl_lay or "ND")
+            qm = contract.in_qmode if contract.in_dt else tpl_qm
+            grp = contract.in_grp if contract.in_dt else tpl_grp
+            sc = contract.in_sc if contract.in_dt else tpl_sc
             shape = (rows, in_w)
-            sc_shape = (rows,) if sc != "none" else ()
-        elif low_role == "weight_scale" and contract["wt_dt"] == "int4":
+            sc_shape = (rows,) if sc != _AbiDType.NONE else ()
+        elif low_role == _Port.WEIGHT_SCALE and contract.wt_dt == DTypeCode.INT4:
             dt, lay, qm, grp, sc = "uint64", tpl_lay, "none", (), "none"
             shape, sc_shape = (out_w,), ()
-        elif low_role in _SUBGRAPH_STATE_ROLES and contract["state_dt"]:
-            dt, lay, qm, grp, sc = contract["state_dt"], tpl_lay, "dense", (), "none"
+        elif low_role in _SUBGRAPH_STATE_ROLES and contract.state_dt:
+            dt, lay, qm, grp, sc = contract.state_dt, tpl_lay, "dense", (), "none"
             shape, sc_shape = (rows, in_w), ()
         else:
             dt, lay, qm, grp, sc = tpl_dt, tpl_lay, tpl_qm, tpl_grp, tpl_sc
-            shape = (contract["experts"],) if low_role == "group_list" else (rows,)
+            shape = (contract.experts,) if low_role == _Port.GROUP_LIST else (rows,)
             sc_shape = ()
         operands.append(OperandPortSig.create(
             role=role, dtype=dt, layout=_layout(lay), transposed=False, shape=shape,
             quant_mode=qm, group_shape=grp, scale_dtype=sc, scale_shape=sc_shape,
         ))
     outputs: list[OperandPortSig] = []
-    has_y_out = any(_parse_port_template(tok)[0].lower() == "y" for tok in out_template)
+    has_y_out = any(_parse_port_template(tok)[0].lower() == _Port.Y for tok in out_template)
     for token in out_template:
         role, tpl_dt, tpl_lay, _, _, _ = _parse_port_template(token)
         low_role = role.lower()
-        if low_role == "softmax_result" or (low_role == "out" and has_y_out):
+        if low_role == _Port.SOFTMAX or (low_role == _Port.OUT and has_y_out):
             dt, lay, shape = tpl_dt, tpl_lay, (rows, in_w)
         elif low_role in _SUBGRAPH_PRIMARY_OUT_ROLES:
-            dt = contract["out_dt"] or tpl_dt
-            lay = str(contract["out_layout"] or tpl_lay or "ND")
+            dt = contract.out_dt or tpl_dt
+            lay = str(contract.out_layout or tpl_lay or "ND")
             shape = (rows, out_w)
-        elif low_role == "query_norm_out" and contract["out_dt"]:
-            dt, lay, shape = contract["out_dt"], str(contract["out_layout"] or tpl_lay or "ND"), (rows, out_w)
+        elif low_role == _Port.QUERY_NORM and contract.out_dt:
+            dt, lay, shape = contract.out_dt, str(contract.out_layout or tpl_lay or "ND"), (rows, out_w)
         elif low_role in _SUBGRAPH_SCALE_OUT_ROLES:
-            dt = contract["out_scale"] or tpl_dt
+            dt = contract.out_scale or tpl_dt
             lay, shape = tpl_lay, (rows,)
-        elif low_role in _SUBGRAPH_STATE_ROLES and contract["state_dt"]:
-            dt, lay, shape = contract["state_dt"], tpl_lay, (rows, in_w)
+        elif low_role in _SUBGRAPH_STATE_ROLES and contract.state_dt:
+            dt, lay, shape = contract.state_dt, tpl_lay, (rows, in_w)
         else:
             dt, lay, shape = tpl_dt, tpl_lay, (rows, out_w)
         outputs.append(OperandPortSig.create(
@@ -529,21 +762,21 @@ def _build_subgraph_abi_query(
             quant_mode="dense" if dt in _SUBGRAPH_DENSE_DTYPES else "none",
             group_shape=(), scale_dtype="none", scale_shape=(),
         ))
-    act_kind = contract["act_kind"]
-    eff_sku = str(sku_id or contract.get("sku_id") or catalog.sku_id).strip()
-    eff_ver = str(stack_or_cann_version or contract.get("stack_or_cann_version") or catalog.stack_or_cann_version).strip()
+    act_kind = contract.act_kind
+    eff_sku = str(sku_id or contract.sku_id or catalog.sku_id).strip()
+    eff_ver = str(stack_or_cann_version or contract.stack_or_cann_version or catalog.stack_or_cann_version).strip()
     return AbiQueryKey.create(
         soc_arch=catalog.device_arch, sku_id=eff_sku, abi_id=entry.abi_id,
-        graph_motif=contract["role"] or "subgraph", model_scope=contract["model_scope"],
+        graph_motif=contract.role or "subgraph", model_scope=contract.model_scope,
         draft_quant_mode="none", pr_track="shipping", operands=tuple(operands), outputs=tuple(outputs),
-        rank_placement=_rank_placement(contract["rank_placement"]), world_size=contract["world_size"],
+        rank_placement=_rank_placement(contract.rank_placement), world_size=contract.world_size,
         comm_group_id="local", comm_domain_width=1, comm_dtype="none", reduction_kind="none",
-        activation_kind=act_kind, activation_params=(), has_bias=contract["has_bias"],
+        activation_kind=act_kind, activation_params=(), has_bias=contract.has_bias,
         has_active_mask=False, dispatch_quant_mode=0, shared_experts_per_rank=0,
-        top_k=contract["top_k"], moe_expert_num=contract["experts"], qk_rope_head_dim=0,
+        top_k=contract.top_k, moe_expert_num=contract.experts, qk_rope_head_dim=0,
         mla_variant="none", sfa_dcp_active=False, pcp_size=1, kv_cache_dtype="none",
         has_kpool_indexer=False, dcp_size=1, is_act_and_mul=True,
-        enabled_stack_passes=contract["enabled_passes"], stack_or_cann_version=eff_ver,
+        enabled_stack_passes=contract.enabled_passes, stack_or_cann_version=eff_ver,
     )
 
 
@@ -556,20 +789,29 @@ def _probe_subgraph_abi(
     sku_id: str | None = None,
     stack_or_cann_version: str | None = None,
 ) -> tuple[str, str]:
-    """Verify candidate symbols against sealed ``ProbedAbiRegistry.verify()``."""
+    """Verify a standalone wire declaration against the sealed registry."""
+    row = WireFields.from_tree(declaration if declaration is not None else {}, "declaration")
+    tier, reason = _probe(symbols, arch, _Subgraph.decode(row, ordered_nodes), sku_id, stack_or_cann_version)
+    return tier.value, reason
+
+
+def _probe(
+    symbols: tuple[str, ...], arch: str | None, group: _Subgraph,
+    sku_id: str | None, stack_or_cann_version: str | None,
+) -> tuple[_Tier, str]:
     if not symbols:
-        return "unshipped", ""
+        return _Tier.UNSHIPPED, ""
     registry = resolve_abi_registry()
     if arch is not None and str(arch).strip():
         norm_arch = str(arch).strip().upper()
         if norm_arch not in registry.archs:
-            return "unshipped", f"non_ascend_arch:{str(arch).strip()}"
+            return _Tier.UNSHIPPED, f"non_ascend_arch:{str(arch).strip()}"
         archs: tuple[SocArch, ...] = (norm_arch,)
     else:
         legacy_order = ("A5", "A3", "A2")
         archs = (*(arch for arch in legacy_order if arch in registry.archs),
                  *sorted(registry.archs.difference(legacy_order)))
-    contract = _extract_subgraph_contract(declaration or {}, ordered_nodes or ())
+    contract = _extract_subgraph_contract(group)
     last_rejection = ""
     for sym in symbols:
         for target_arch in archs:
@@ -577,24 +819,24 @@ def _probe_subgraph_abi(
             for entry in entries:
                 if (
                     entry.allowed_activations
-                    and contract["act_kind"] not in entry.allowed_activations
+                    and contract.act_kind not in entry.allowed_activations
                 ):
-                    last_rejection = f"rejected_dtype:activation={contract['act_kind']}"
+                    last_rejection = f"rejected_dtype:activation={contract.act_kind}"
                     continue
                 query = _build_subgraph_abi_query(
                     entry, registry.get_snapshot(target_arch), contract,
                     sku_id=sku_id, stack_or_cann_version=stack_or_cann_version,
                 )
                 verdict = registry.verify(query)
-                if verdict.status == "admitted_shipping":
-                    return "shipping", verdict.matched_entry_id or entry.abi_id
+                if verdict.status == _Admission.SHIPPING.value:
+                    return _Tier.SHIPPING, verdict.matched_entry_id or entry.abi_id
                 if verdict.rejection_reason.startswith("rejected_unmerged_pr:"):
                     # Preserve the failure of the legacy proposed-track probe,
                     # which used an unsupported StackTrackSpec keyword.
                     raise TypeError("StackTrackSpec.__init__() got an unexpected keyword argument 'enabled_passes'")
                 if verdict.rejection_reason:
                     last_rejection = verdict.rejection_reason
-    return "unshipped", last_rejection or symbols[0]
+    return _Tier.UNSHIPPED, last_rejection or symbols[0]
 
 
 def resolve_subgraph_fusion_status(
@@ -602,62 +844,44 @@ def resolve_subgraph_fusion_status(
     arch: str | None = None, sku_id: str | None = None, stack_or_cann_version: str | None = None,
 ) -> tuple[str, _Wire]:
     """Return canonical ``(fusion_status, fusion_reason)`` via ``ProbedAbiRegistry``."""
-    role = str(declaration.get("role") or "")
-    impl = declaration.get("implementation") or {}
-    declared_status = declaration.get("fusion_status")
-    declared_reason = declaration.get("fusion_reason")
-    if resource_bound and declared_status in {
-        "fused_existing", "fused_framework_enable", "fused_new_kernel_required",
-    }:
-        return _text(declared_status), declared_reason or "selected_native_fusion_resource_boundary"
-    if not resource_bound and declared_status in VALID_FUSION_STATUSES:
-        return _text(declared_status), declared_reason or "declared_subgraph_fusion_status"
+    row = WireFields.from_tree(declaration, "declaration")
+    status = row.optional("fusion_status", wire_text).text_or("")
+    if status in VALID_FUSION_STATUSES:
+        declared = _FusionStatus(status)
+        if not resource_bound or declared is not _FusionStatus.DECOMPOSED:
+            reason = row.declared("fusion_reason").value_or(JsonNull.NULL)
+            if is_wire_null(reason) or not reason:
+                reason = "selected_native_fusion_resource_boundary" if resource_bound else "declared_subgraph_fusion_status"
+            return declared.value, reason
+    group = _Subgraph.decode(row, ordered_nodes)
+    tier, matched = _probe(group.symbols(), _architecture(arch, group.architectures), group, sku_id, stack_or_cann_version)
+    if resource_bound or group.single_kernel or group.fused:
+        if tier is _Tier.SHIPPING:
+            return _FusionStatus.EXISTING.value, f"probed_abi_shipping:{matched}"
+        if tier is _Tier.PROPOSED:
+            return _FusionStatus.ENABLE.value, f"probed_abi_proposed:{matched}"
+        return _FusionStatus.NEW_KERNEL.value, f"probed_abi_unshipped:{matched or group.role}"
+    if not group.eligible:
+        return _FusionStatus.DECOMPOSED.value, f"native_fusion_ineligible:{group.role}"
+    if (group.role == _Role.PROLOG and group.selected) or group.role in _MULTI_OP_FUSION_ROLES:
+        if tier in {_Tier.SHIPPING, _Tier.PROPOSED}:
+            return _FusionStatus.ENABLE.value, f"probed_abi_eligible:{matched}"
+        return _FusionStatus.NEW_KERNEL.value, f"probed_abi_unshipped:{matched or group.role}"
+    return _FusionStatus.DECOMPOSED.value, f"decomposed_{len(group.members)}_member_operators"
 
-    resolved_arch = _subgraph_arch(declaration, ordered_nodes, arch)
-    symbols = _candidate_abi_symbols(declaration, ordered_nodes)
-    tier, matched = _probe_subgraph_abi(
-        symbols, resolved_arch, declaration, ordered_nodes,
-        sku_id=sku_id, stack_or_cann_version=stack_or_cann_version,
-    )
-    single_kernel = (
-        len(ordered_nodes) == 1
-        and (
-            ordered_nodes[0].get("boundary") == "kernel"
-            or _fields(_fields(ordered_nodes[0].get("operator") or {}).get("metadata") or {}).get("native_kind")
-            or _fields(impl).get("fused") is True
-        )
-    )
-    if resource_bound or single_kernel or _fields(impl).get("fused") is True:
-        if tier == "shipping":
-            return "fused_existing", f"probed_abi_shipping:{matched}"
-        if tier == "proposed":
-            return "fused_framework_enable", f"probed_abi_proposed:{matched}"
-        return "fused_new_kernel_required", f"probed_abi_unshipped:{matched or role}"
 
-    if declaration.get("native_fusion_eligible") is False:
-        return "unfused_decomposed", f"native_fusion_ineligible:{role}"
-    eligible_prolog = role == "mla_prolog" and bool(_fields(impl).get("selection"))
-    if eligible_prolog or role in _MULTI_OP_FUSION_ROLES:
-        if tier in {"shipping", "proposed"}:
-            return "fused_framework_enable", f"probed_abi_eligible:{matched}"
-        return "fused_new_kernel_required", f"probed_abi_unshipped:{matched or role}"
-    return "unfused_decomposed", f"decomposed_{len(ordered_nodes)}_member_operators"
 def _is_draft_scope_op(op: LogicalOpNode) -> bool:
     rewrite = op.execution.rewrite
-    is_draft_rewrite = rewrite.present and rewrite.value.model_scope.text_or("") == "draft"
-    if is_draft_rewrite or op.op_id.startswith(("draft", "draft_prefill.")):
-        return True
-    return op.role == "draft" or op.speculative_role == Slot.of("draft_step")
+    return ((rewrite.present and rewrite.value.model_scope.text_or("") == StructureScope.DRAFT)
+            or (op.capture.present and op.capture.value.producer_scope == StructureScope.DRAFT.value)
+            or op.role == StructurePhase.DRAFT.value
+            or op.speculative_role.text_or("") in {SpeculativeRole.DRAFT_STEP, SpeculativeRole.CACHE_COMMIT})
 
 
 def _is_draft_node(node: _Fields) -> bool:
-    operator_fields = _fields(_fields(node.get("operator") or {}).get("metadata") or {})
-    return bool(
-        operator_fields.get("layer_scope") == "draft"
-        or operator_fields.get("structure_model_scope") == "draft"
-        or node.get("phase") in {"draft", "draft_prefill"}
-        or str(node.get("op_id") or "").startswith(("draft", "draft_prefill."))
-    )
+    row, _, meta = _operator_rows(node)
+    return _draft_scope(row.optional("phase", wire_text).text_or(""), meta)
+
 
 def _text(value: _Wire) -> str:
     if isinstance(value, str):
@@ -667,4 +891,3 @@ def _text(value: _Wire) -> str:
 
 def _optional_text(value: _Wire) -> str | None:
     return None if value is None else _text(value)
-

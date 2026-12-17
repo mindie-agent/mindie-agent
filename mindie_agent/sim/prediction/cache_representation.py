@@ -33,12 +33,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Unpack, runtime_checkable
 
 from mindie_agent.sim.catalog.cache import cache_row_parts
-from mindie_agent.sim.catalog.cache_format import (
-    CacheFormat,
-    _lookup_region_decl,
-    cache_format,
-)
-from mindie_agent.sim.catalog.cache_index import index_row_parts
+from mindie_agent.sim.catalog.cache_format import CacheFormat, cache_format
+from mindie_agent.sim.catalog.cache_index import index_cache_format
 from mindie_agent.sim.catalog.cache_pools import exact_element_bytes
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode
@@ -310,24 +306,8 @@ def _region_format_and_parts(
     owner = Slot.of(plan) if plan is not None else EMPTY_SLOT
     cache_phase = phase or ""
     if region == "index_k":
-        if _lookup_region_decl(model, "index_k", plan=owner, phase=cache_phase).present:
-            fmt = cache_format(model, "index_k", plan=owner, phase=cache_phase)
-            return fmt, fmt.row_parts(int(width))
-        quant = model.quant.value if model.quant.present else None
-        declared_dtype = quant.index_dtype if quant is not None else None
-        # Match index_row_parts for models whose index is unquantized.
-        idx_dtype = str(declared_dtype).strip().lower() if declared_dtype else "bf16"
-        idx_scale = str(
-            (quant.index_scale_dtype if quant is not None else "") or "none"
-        ).strip().lower()
-        has_scale = bool(idx_scale and idx_scale != "none")
-        if int(width) <= 0:
-            return CacheFormat(idx_dtype), (0, 0, 0)
-        fmt = (
-            CacheFormat(idx_dtype, int(width), idx_scale)
-            if has_scale else CacheFormat(idx_dtype)
-        )
-        return fmt, index_row_parts(model, int(width), plan=owner, phase=cache_phase)
+        fmt = index_cache_format(model, width, plan=owner, phase=cache_phase)
+        return fmt, fmt.row_parts(width)
     fmt = cache_format(model, region, plan=owner, phase=cache_phase)
     return fmt, cache_row_parts(model, region, int(width), plan=owner, phase=cache_phase)
 

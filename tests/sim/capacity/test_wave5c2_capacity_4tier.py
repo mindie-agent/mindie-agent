@@ -30,6 +30,8 @@ from mindie_agent.sim.prediction.capacity import (
 from mindie_agent.sim.prediction.runtime.state import RuntimeState
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.memory import ResidentGrantEntry
+from mindie_agent.sim.schema.runtime_execution import LayerIntEntry, SparseKvOffloadBudgetSpec
+from mindie_agent.sim.schema.runtime_receipt import SparseKvOffloadOptions
 
 pytestmark = pytest.mark.tier0
 
@@ -115,11 +117,24 @@ def test_policy_bounce_backing_counts_aligned_slots():
 
 def test_memfabric_bills_one_aligned_shared_backing_per_replica():
     assert memfabric_shared_host_bytes(_ALIGNMENT + 1, 1) == 4 * _ALIGNMENT
-    raw = sparse_mla_case(offloading={"implementation": "ascend_sparse_kv_offload", "options": {"use_fused_copy_sfa": True}}, tp=2)
+    raw = sparse_mla_case(tp=2)
     raw["machine"]["sku"] = "Ascend910_9362"
     parsed = parse_case(raw)
-    memory = Memory(parsed)
-    assert memory.host_dram_cache_bytes(1) > 0
+    # Both layers have their own 512 + 64 BF16 latent cache. The second
+    # layer shares the first layer's indexer, and TP shares one host pool.
+    row_bytes = (512 + 64) * 2
+    budget = SparseKvOffloadBudgetSpec(
+        options=Slot.of(SparseKvOffloadOptions(use_fused_copy_sfa=Slot.of(True))),
+        tp=2, tp_groups=((0, 1),), offload_layers=(0, 1), offload_layers_by_stage=((0, 1),),
+        full_indexer_layers=(0,), shared_indexer_layers=(1,),
+        kv_row_bytes=row_bytes, kv_row_bytes_by_layer=(LayerIntEntry(0, row_bytes), LayerIntEntry(1, row_bytes)),
+        block_size=128, topk_buffer_size=2048, dram_pool_bytes_per_dp=64 * _ALIGNMENT,
+    )
+    overrides = replace(
+        parsed.runtime.execution_overrides, sparse_kv_offload=True, sparse_kv_offload_budget=Slot.of(budget),
+    )
+    memory = Memory(replace(parsed, runtime=replace(parsed.runtime, execution_overrides=overrides)))
+    assert memory.host_dram_cache_bytes(1) == 128 * 2 * row_bytes
     assert memory.resize(0, "r", 1)
     rows = [row for row in memory.storage_pool_residency() if row.pool == HOST_DRAM]
     assert len(rows) == 1

@@ -35,12 +35,9 @@ from mindie_agent.sim.hub.evaluator import (
     lower_physical_kernel,
 )
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import (
-    SuperKernelTransaction,
-    _abi_dtype,
-    _declared_abi_port,
-    seal_superkernel_region,
-)
+from mindie_agent.sim.hub.lowering import SuperKernelTransaction, seal_superkernel_region
+from mindie_agent.sim.hub.lowering.types import abi_dtype
+from mindie_agent.sim.hub.lowering.types import port as _declared_abi_port
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import InvocationFloorEntry, ValidatedDomainId
 from mindie_agent.sim.ir.domain_types import ResourceKey
@@ -83,7 +80,7 @@ def a5_step():
 
 def _query(op, hw, symbol):
     def ports(items):
-        return tuple(_declared_abi_port(p.port_name, _abi_dtype(p.dtype), p.logical_shape, p.storage_format)
+        return tuple(_declared_abi_port(p.port_name, abi_dtype(p.dtype), p.logical_shape, p.storage_format)
                      for p in items)
 
     return AbiQueryKey.create(
@@ -310,28 +307,23 @@ def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
         return compile_logical_step(resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=128)))
 
     def _compile_on_machine(compiled_base, target_machine):
-        bridge = compiled_base.build_result.bridge
-        case_4th = replace(bridge.case, machine=target_machine)
+        built = compiled_base.build_result
+        case_4th = replace(built.deployment.as_case(), machine=target_machine)
         spine_4th = CanonicalOriginSpine(
             case_4th, leaf_registry=Slot.of(DefaultLeafFamilyRegistry()), resource_fusion=False,
         )
-        env_4th = spine_4th.resolve_environment_from_contracts(
-            _STEP,
-            replace(bridge.scenario_contract, hardware=target_machine),
-            bridge.quant_plan,
-            bridge.lowering_plan,
-        )
+        env_4th = spine_4th.resolve_environment(_STEP, scenario=replace(built.deployment.contract, hardware=target_machine))
         plan_4th = spine_4th.compile_logical_program(
             compiled_base.verified_program,
             environment=env_4th,
             request=_STEP,
-            request_views=bridge.request_views,
+            request_views=dict(built.request.requests_by_replica),
             resource_fusion=False,
         )
         return spine_4th, env_4th, compiled_base.verified_program.graph, plan_4th
 
     compiled_a2 = _compile_base_a2("qwen3-32b")
-    case = compiled_a2.build_result.bridge.case
+    case = compiled_a2.build_result.deployment.as_case()
     a2 = compiled_a2.environment
     base = resolve_abi_registry().get_snapshot("A2")
     a3_embedding = next(row for row in resolve_abi_registry().get_snapshot("A3").entries if row.abi_id == "aclnnEmbedding")

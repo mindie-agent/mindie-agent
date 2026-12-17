@@ -285,7 +285,8 @@ def device_properties(
         raise
     except Exception as exc:
         properties = None
-        facts["missing"] = [f"device_properties:{_bounded_text(exc)}"]
+        facts["error"] = _bounded_text(exc)
+        facts["missing"] = [f"device_properties:{facts['error']}"]
     facts["name"] = _bounded_text(getattr(properties, "name", "") or "", _NAME_MAX_CHARS) or None
     for key, aliases in _PROPERTY_ALIASES.items():
         value = _property_value(properties, aliases)
@@ -833,8 +834,9 @@ def build_abi_receipt(
     operators = inspect_operator_schemas(namespaces)
     abi_errors.extend(operators["abi_errors"])
     device = _device_receipt(torch_npu, binding["ordinal"], torch=torch)
-    if (memory_error := device["memory"].get("error")) is not None:
-        abi_errors.append({"target": "mem_get_info", "stage": "device", "reason": memory_error})
+    for target, facts in (("mem_get_info", device["memory"]), ("get_device_properties", device["properties"])):
+        if "error" in facts:
+            abi_errors.append({"target": target, "stage": "device", "reason": facts["error"]})
     canaries = _canaries(torch, operators, binding["ordinal"])
     for canary in canaries:
         if canary["status"] not in {"ok", "unavailable"} and not canary["name"].startswith("schema:"):

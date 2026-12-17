@@ -20,7 +20,7 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.frontend.ffn_moe import _emit_split_gated_activation, _unfused_gelu_terms
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.ir.affine_legalize import AliasZeroCopyWitness, MaterializeGlueOpWitness
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
@@ -72,6 +72,7 @@ def _compose_moe_case(
     quant: str = "bf16",
     activation: str | None = None,
     tp: int = 4,
+    dp: int = 1,
     ep: int = 4,
     moe_comm_mode: str | None = None,
     situ_beta: float | None = None,
@@ -82,6 +83,7 @@ def _compose_moe_case(
         "language_model_only": True,
         "layers": 1,
         "tp": tp,
+        "dp": dp,
         "ep": ep,
         "quant": quant,
         "sp": False,
@@ -158,7 +160,7 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     mul_term = product.semantics.value.terms[0]
     assert (mul_term.kind, mul_term.operation, mul_term.operands) == ("binary", "mul", ("g", "u"))
 
-    prepared = _rank_inputs(0, nodes)
+    prepared = prepare_rank_inputs(0, nodes)
     gate_verdict = prepared.affine.verdicts[(gelu.op_id, "x")]
     up_verdict = prepared.affine.verdicts[(u_view.op_id, "output")]
     assert isinstance(gate_verdict, MaterializeGlueOpWitness)
@@ -213,7 +215,7 @@ def test_unfused_geglu_storage_alias_offsets_dual_mul_and_dtype_byte_conservatio
     s_by_id = {n.op_id: n for n in single_nodes}
     s_gelu = s_by_id["s0.l0.expert_act_gelu"]
     s_u_view = s_by_id["s0.l0.expert_act.u_view"]
-    single_prepared = _rank_inputs(0, single_nodes)
+    single_prepared = prepare_rank_inputs(0, single_nodes)
     assert not single_prepared.affine.transfers
     sg_v = single_prepared.affine.verdicts[(s_gelu.op_id, "x")]
     su_v = single_prepared.affine.verdicts[(s_u_view.op_id, "output")]
@@ -270,7 +272,7 @@ def test_mc2_w8a8_gemma_tp4_rejects_misaligned_dequant_swiglu_quant_lastdim(mach
 
 def test_allgather_unfused_gelu_publishes_producer_capacity_without_affine_rejection() -> None:
     """AllGather full-buffer dispatch compiles MoE grouped projections cleanly without affine rejection."""
-    case = _compose_moe_case("qwen3-30b-a3b", _A3, quant="bf16", moe_comm_mode="allgather")
+    case = _compose_moe_case("qwen3-30b-a3b", _A3, quant="bf16", tp=1, dp=4, ep=4, moe_comm_mode="allgather")
     req = StepRequest("decode", tokens=1, context=512, sequences=4, scope="model", admission_mode=_PROBE)
     ev = evaluate_clean_step(case, req)
     kernels = _rank0_kernels(ev)
@@ -412,10 +414,10 @@ def test_end_to_end_mc2_capacity_scales_unfused_act_but_not_gmm_work() -> None:
     small_rows = small_act.input_ports[0].logical_shape[0]
     large_rows = large_act.input_ports[0].logical_shape[0]
     assert small_rows <= small_cap and large_rows <= large_cap
-    for kernels, rows in ((small_k, small_rows), (large_k, large_rows)):
+    for kernels, rows, cap in ((small_k, small_rows, small_cap), (large_k, large_rows, large_cap)):
         up_k = kernels["s0.l0.expert_up"]
         assert up_k.spec.m == rows
-        assert up_k.spec.grouped.value.allocated_rows == rows
+        assert up_k.spec.grouped.value.allocated_rows == cap
     sp = vec_leaf.build_program(small_act, hw)
     lp = vec_leaf.build_program(large_act, hw)
     # Per-active-row work is invariant: compute and reads scale with routed rows.
@@ -428,3 +430,28 @@ def test_end_to_end_mc2_capacity_scales_unfused_act_but_not_gmm_work() -> None:
     # The output plane is materialized at the published dispatch capacity.
     assert sp.total_work.hbm_write_bytes == small_cap * (width // 2) * elem
     assert lp.total_work.hbm_write_bytes == 4 * sp.total_work.hbm_write_bytes
+
+
+def test_a5_mxfp_mc2_swiglu_group_quant_preserves_payload_capacity() -> None:
+    """A5 MXFP MC2 fused SwigluGroupQuant must publish capacity-sized payload output and downstream input."""
+    import mindie_agent.sim as sim
+
+    spec = sim.SimulationSpec(
+        model="qwen3.6-35b-a3b",
+        hardware=sim.HardwareTarget(sku=_A5, num_devices=16),
+        parallel=sim.ParallelSpec(tp=1, dp=16, ep=16, sp=False),
+        env=sim.RuntimeEnv(stack="vllm_ascend", stack_pin="nightly"),
+        opt=sim.OptimizationSpec(quant="mxfp8_mxfp4"),
+        expert=sim.ExpertOverrides(layers=2),
+        admission_tier="structural_probe",
+    )
+    compiled = sim.compile_step(sim.resolve_step(sim.resolve_scenario(spec, enforce_production_admission=False), sim.DecodeRequest(bs=1, ctx=1024)))
+    assert compiled.physical_plan is not None
+    by_op = {k.occurrence_key[-1]: k for k in compiled.physical_plan.kernels_by_rank[0][1]}
+    up_k, act_k, down_k = by_op["s0.l0.expert_up"], by_op["s0.l0.expert_down_quant"], by_op["s0.l0.expert_down"]
+    cap_rows = up_k.output_ports[0].physical_shape[0]
+    assert cap_rows > up_k.output_ports[0].logical_shape[0]
+    pay_out = next(p for p in act_k.output_ports if p.port_name == "payload")
+    pay_in = next(p for p in down_k.input_ports if p.port_name == "payload")
+    assert pay_out.physical_shape == (cap_rows, pay_out.logical_shape[1])
+    assert pay_in.physical_shape == (cap_rows, pay_in.logical_shape[1])

@@ -18,6 +18,7 @@ import struct
 from dataclasses import fields, replace
 from fractions import Fraction
 from importlib import import_module
+from math import prod
 from pathlib import Path
 
 import pytest
@@ -36,8 +37,9 @@ from mindie_agent.sim.export.xlsx_summary import (
     TamperedSurfaceProjectionError,
     populate_summary_sheet,
 )
-from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.frontend.driver import compile_iteration_step, compile_logical_step
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, evaluate_physical_plan
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.total_values import Metric, Slot
 from mindie_agent.sim.model_catalog import BUILTIN_MODEL_KEYS, CATALOG_MODEL_KEYS
@@ -52,7 +54,7 @@ from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import encode_json
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 from mindie_agent.sim.spec import DecodeRequest, PrefillRequest, VerifyRequest
 from scripts.ci.check_sim_wave5r1_gates import SINGLE_RECEIPT, TOTAL_CMP, check_source
 
@@ -237,6 +239,7 @@ def test_source_ledger_is_invariant_to_frontend_omission(model, phase, options, 
     spec = build_clean_spec(model, "A5", options={"admission_mode": _PROBE, "layers": 2, **options})
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     proposals = scenario.speculation.proposal_tokens
+    wreq: VerifyRequest | DecodeRequest | PrefillRequest
     if phase == "decode" and proposals > 0:
         wreq = VerifyRequest(bs=1, ctx=16, proposal_tokens=proposals)
     elif phase == "decode":
@@ -264,16 +267,16 @@ def test_source_ledger_is_invariant_to_frontend_omission(model, phase, options, 
         state_effects=tuple(row for row in complete.graph.state_effects if row[0][1] not in removed),
         published_outputs=tuple(row for row in complete.graph.published_outputs if row[0][1] not in removed),
     )
-    bridge = compiled.build_result.bridge
-    source_case = bridge.case
+    built_graph = compiled.build_result
+    source_case = built_graph.deployment.as_case()
     source_context = replace(
         ObligationDerivationContext.from_runtime(source_case.runtime),
         folded_mqsmla=compiled.environment.feature_plan.fusions.mqsmla_dsl_544_320,
         sample_prefill_logits=True,
     )
     source_request = replace(
-        bridge.request, requests=(),
-        requests_by_replica=tuple(sorted(bridge.request_views.items())),
+        built_graph.request, requests=(),
+        requests_by_replica=tuple(sorted(dict(built_graph.request.requests_by_replica).items())),
     )
     ledger = derive_source_ledger(
         source_case.model, compiled.environment.checkpoint_quant, source_context,
@@ -332,12 +335,83 @@ def test_scheduled_mtp_keeps_draft_cache_versions_and_output(phase):
         if prefill
         else VerifyRequest(bs=1, ctx=32, proposal_tokens=2, request_views=(view,))
     )
-    program = compile_logical_step(resolve_step(scenario, wreq)).verified_program
+    # A plain PrefillRequest prepares the cache once. Only an explicit
+    # serving iteration also issues the second launch for two proposals.
+    step = resolve_step(scenario, wreq)
+    direct = compile_logical_step(step).verified_program
+    direct_effects = tuple((before, after) for key, _, _, _, _, before, after in direct.graph.state_effects
+                           if key[1].startswith("draft"))
+    assert direct_effects == (((0, 1),) if prefill else ((0, 1), (1, 2)))
+    program = compile_iteration_step(step, {0: IterationPlan((view,), 0)}).verified_program
     effects = tuple((before, after) for key, _, _, _, _, before, after in program.graph.state_effects
                     if key[1].startswith("draft"))
     assert effects == ((0, 1), (1, 2))
     port = "draft_ready" if prefill else "proposals"
     assert any(row.exit_port.value == port for row in program.ledger.published_exits)
+
+
+@pytest.mark.parametrize("prepare", (False, True))
+def test_prompt_chunk_draft_state_is_independent_of_sampling(prepare: bool) -> None:
+    spec = build_clean_spec("deepseek-v3", "A5", options={
+        "admission_mode": _PROBE, "layers": 2, "spec_method": "mtp",
+        "mtp_proposal_tokens": 2, "mtp_acceptance_length": 2.0,
+    })
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    view = RequestView.create("chunk", 8, 4, False, "prefill", draft_prepare=prepare)
+    step = resolve_step(scenario, PrefillRequest(bs=1, prompt_len=32, request_views=(view,)))
+    compiled = compile_iteration_step(step, {0: IterationPlan((view,), 1)})
+    graph = compiled.verified_program.graph
+    draft_ids = {n.op_id for _, nodes in graph.nodes_by_rank for n in nodes if n.role == "draft"}
+    published = {port for _, _, _, port, _ in graph.published_outputs}
+    assert bool(draft_ids) == prepare
+    assert any(key[1] in draft_ids for key, *_ in graph.state_effects) == prepare
+    assert ("draft_ready" in published) == prepare
+    assert not published.intersection({"proposals", "acceptance", "logits"})
+    assert evaluate_physical_plan(compiled.physical_plan).summary.step_span_ns > 0
+
+
+def test_gdn_chunk32_gate_and_caller_plane_conservation() -> None:
+    spec = build_clean_spec("qwen3.6-27b", "A5", options={
+        "admission_mode": _PROBE, "layers": 1, "tp": 2, "num_devices": 2, "graph_capture_mode": "eager",
+    })
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    compiled = compile_logical_step(resolve_step(scenario, PrefillRequest(bs=2, prompt_len=33)))
+    assert compiled.environment.feature_plan.fusions.gdn_prefill_chunk_size == 32
+    graph = compiled.verified_program.graph
+    for replica, nodes in graph.nodes_by_rank:
+        scan, = (node for node in nodes if node.semantic_kind == "gdn")
+        gates, = (node for node in nodes if node.semantic_kind == "gdn_gating")
+        assert [(p.name, p.dtype) for p in gates.logical_outputs] == [
+            ("fp32_decay", DTypeCode.FP32), ("bf16_beta", DTypeCode.BF16),
+        ]
+        assert scan.input_producers[-1][1:] == (gates.op_id, "fp32_decay")
+        assert scan.input_producers[-2][1] != gates.op_id
+        assert [p.dtype for p in scan.logical_inputs[-2:]] == [DTypeCode.BF16, DTypeCode.FP32]
+        assert scan.execution.recurrent.chunks.value == 4  # Each sequence owns its own tail.
+        rec = scan.execution.kernels.value.recurrent.value
+        assert rec.variant == "gdn_prefill_chunk32" and rec.gdn.value.chunk_size == rec.gdn.value.bt == 32
+        k, h, width = rec.gdn.value.hk, rec.gdn.value.hv, rec.gdn.value.dk
+        t = 2 * 33
+        expected = {
+            "q_hat": ((1, t, k, width), DTypeCode.BF16), "k_hat": ((1, t, k, width), DTypeCode.BF16),
+            "q_rstd": ((1, k, t), DTypeCode.FP32), "k_rstd": ((1, k, t), DTypeCode.FP32),
+            "A": ((1, h, t, 32), DTypeCode.BF16), "g_cumsum": ((1, t, h), DTypeCode.FP32),
+        }
+        assert {p.name: (p.shape, p.dtype) for p in scan.logical_outputs[1:]} == expected
+        copies = [n for n in nodes if n.published_call_output_port.present]
+        assert len(copies) == len(expected)
+        for copy in copies:
+            name = copy.published_call_output_port.value
+            shape, dtype = expected[name]
+            assert copy.input_producers == ((0, scan.op_id, name),)
+            assert any(key == (replica, copy.op_id) and port == name and declared == shape
+                       for key, _, _, port, declared in graph.published_outputs)
+            size = prod(shape) * (4 if dtype == DTypeCode.FP32 else 2)
+            assert copy.logical_inputs[0].logical_bytes == copy.logical_outputs[0].logical_bytes == size
+            work = copy.execution.lowering.resource_work.value
+            assert work.hbm_read_bytes == work.hbm_write_bytes == work.mte2_aiv_bytes == work.mte3_bytes == size
+            assert work.aiv_ops == 0
+    assert evaluate_physical_plan(compiled.physical_plan).summary.step_span_ns > 0
 
 
 @pytest.mark.parametrize("phase", ("prefill", "decode"))
@@ -389,7 +463,7 @@ def test_local_tp_logits_publishes_restored_vocab():
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=16)))
     graph = compiled.verified_program.graph
-    vocab_size = compiled.build_result.bridge.case.model.vocab_size
+    vocab_size = compiled.build_result.deployment.contract.model.vocab_size
     assert {(key, port, shape) for key, _, _, port, shape in graph.published_outputs} == {
         ((replica, "logits_vocab_gather"), "logits", (1, vocab_size)) for replica in range(4)
     }

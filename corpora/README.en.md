@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · **English** · [Documentation Portal](../docs/README.en.md) · [Back to Project Home](../README.en.md)
 
-`corpora/` houses the unified Ascend AI infrastructure engineering corpus bundled with **MindIE-Agent** (schema `mindie-corpus/3`, version `0.2.0`, licensed under `MulanPSL-2.0`). It distills hard-won Ascend production lessons, commit-pinned source insights, and benchmarked optimizations into **535 Four-Tier Graded Knowledge Units** backed by **117 structured empirical evidence records**—giving AI coding agents verifiable Ascend intuition instead of CUDA guesswork.
+`corpora/` houses the unified Ascend AI infrastructure engineering corpus bundled with **MindIE-Agent** (schema `mindie-corpus/3`, version `0.2.0`, licensed under `MulanPSL-2.0`). It distills hard-won Ascend production lessons, commit-pinned source insights, and benchmarked optimizations into **542 Four-Tier Graded Knowledge Units** backed by **117 structured empirical evidence records**—giving AI coding agents verifiable Ascend intuition instead of CUDA guesswork.
 
 ---
 
@@ -12,8 +12,8 @@ Rather than mixing immutable silicon constraints with workload-specific tuning t
 
 | Knowledge Tier | Unit Category (`category`) | Count | Role & AI-Agent Consumption Rule |
 | --- | :---: | :---: | --- |
-| **1. Hardware & Software Axioms (`L1`)** | `axiom` / `measurement` | **66** | Silicon architecture specs (`Ascend 910B (A2)` / `910C (A3)` / `950DT (A5)`), Unified Buffer alignment invariants, CANN operator ABI contracts, and reproduced baseline measurements—inherited automatically by higher-tier units |
-| **2. Troubleshooting SOPs (`L2`)** | `sop` | **322** | Condition-gated diagnostic checklists, build/deployment runbooks, and step-by-step error/accuracy fixes matched against specific CANN and framework versions |
+| **1. Hardware & Software Axioms (`L1`)** | `axiom` / `measurement` | **69** | Silicon architecture specs (`Ascend 910B (A2)` / `910C (A3)` / `950DT (A5)`), Unified Buffer alignment invariants, CANN operator ABI contracts, and reproduced baseline measurements—inherited automatically by higher-tier units |
+| **2. Troubleshooting SOPs (`L2`)** | `sop` | **325** | Condition-gated diagnostic checklists, build/deployment runbooks, and step-by-step error/accuracy fixes matched against specific CANN and framework versions |
 | **3. Engineering Workflows (`L3`)** | `workflow` | **115** | End-to-end multi-stage playbooks covering 0-day model bring-up, multi-node collective validation, profiling campaigns, and stack calibration |
 | **4. Verified Optimization Patterns (`L4`)** | `mutator` | **32** | Empirically benchmarked kernel fusions, graph rewrites, speculative decoding setups, and parallelism recipes—including `rejected_history` records so agents avoid repeating dead-end experiments |
 
@@ -21,16 +21,16 @@ Each unit declares machine-checked `conditions` (hardware SKUs, CANN version ran
 
 ---
 
-## 🗺️ Nine Ascend Engineering Domains (535 Units)
+## 🗺️ Nine Ascend Engineering Domains (542 Units)
 
 The corpus spans the full Huawei Ascend AI infrastructure stack across nine domain subtrees:
 
 | Domain Subtree (`nodes/<domain>/`) | Units | Coverage & Representative Topics |
 | --- | :---: | --- |
-| **`operators/`** | **134** | **Ascend Kernel Engineering**: `AscendC`, `Triton-Ascend`, `TileLang`, `PyPTO`, `Catlass`, FlashAttention/MLA, Matmul/MoE fusion, and cross-generation memory alignment constraints |
+| **`operators/`** | **139** | **Ascend Kernel Engineering**: `AscendC`, `Triton-Ascend`, `TileLang`, `PyPTO`, `Catlass`, FlashAttention/MLA, Matmul/MoE fusion, and cross-generation memory alignment constraints |
 | **`infer-core/`** | **105** | **Serving Engines & Model Acceleration**: Optimization recipes across 26 model families, multimodal DiT sparse attention & caching modules, quantization strategies, and accuracy diagnostics |
 | **`vllm-ascend/`** | **101** | **`vLLM-Ascend` & Omni-Modality Serving**: 0-day model bring-up, Prefill-Decode (`PD`) disaggregation, MoE expert parallelism (`EP`/`MC2`), speculative decoding, and `ACLGraph` capture tuning |
-| **`infer-observability/`** | **41** | **Profiling, Diagnostics & Quality Gates**: In-place `msprof` bottleneck attribution, CANN/`plog` fault triage, HBM accounting, Roofline validation, and paired A/B performance & accuracy gates |
+| **`infer-observability/`** | **43** | **Profiling, Diagnostics & Quality Gates**: In-place `msprof` bottleneck attribution, CANN/`plog` fault triage, HBM accounting, Roofline validation, and paired A/B performance & accuracy gates |
 | **`infer-distributed/`** | **40** | **Distributed Serving & Collectives**: `HCCL` timeout/deadlock triage, `HCCS`/`RoCE` fabric topology, `SHMEM`, Mooncake/Yuanrong KV transport, hybrid parallelism, and power-cap mitigation |
 | **`infer-ops-compat/`** | **34** | **Graph Compilation & Ecosystem Migration**: `TorchAir`/`ACLGraph` capture, `torch_npu` custom op registration, Inductor fusion passes, and CUDA-to-Ascend migration playbooks |
 | **`agent-engineering/`** | **32** | **Agentic Engineering & Corpus Governance**: Multi-agent NPU lease coordination, scientific optimization loops, automated Git bisect, corpus linting, and dual-layer privacy redaction |
@@ -45,7 +45,7 @@ The corpus spans the full Huawei Ascend AI infrastructure stack across nine doma
 corpora/
 ├── corpus-manifest.json                  # Top-level corpus manifest (schema: mindie-corpus/3)
 ├── LICENSE                               # Mulan Permissive Software License, Version 2 (MulanPSL-2.0)
-├── nodes/<domain>/<topic>/unit-*.md      # 535 structured Four-Tier Graded Knowledge Units
+├── nodes/<domain>/<topic>/unit-*.md      # 542 structured Four-Tier Graded Knowledge Units
 ├── evidence/<domain>/*.json              # 117 source-pinned and empirical verification records
 ├── vocab/                                # Bilingual CJK-English aliases & Ascend compound vocabulary
 ├── docs/migration-disambiguation-map.json # Cross-corpus unit ID disambiguation ledger

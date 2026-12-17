@@ -394,8 +394,8 @@ def _probe(
         media_tokens_per_sequence=(EMPTY_SLOT if is_wire_null(media) else
                                    Slot.of(wire_integer(media, "study_probe_media_tokens_invalid"))),
     )
-    from .frontend.common import case_request_to_resolved_step
     from .frontend.driver import compile_logical_step
+    from .resolve.case_input import case_request_to_resolved_step
 
     del primitives
     step = case_request_to_resolved_step(case, request)
@@ -403,10 +403,11 @@ def _probe(
     plan = compiled.physical_plan
     if tracker is not None:
         tracker.stage("evaluate_cases", carry_items=True)
-    bridge = compiled.build_result.bridge
-    table_slot = Slot.of(bridge.primitive_table) if bridge.primitive_table.sku == bridge.case.machine.sku else EMPTY_SLOT
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=table_slot, resource_fusion=False)
-    receipt = spine.evaluate(plan, scope=bridge.request.scope)
+    from .resolve.deployment import deployment_primitives
+
+    built = compiled.build_result
+    spine = CanonicalOriginSpine.from_deployment(built.deployment, deployment_primitives(step.scenario), resource_fusion=False)
+    receipt = spine.evaluate(plan, scope=built.request.scope)
     replicas = tuple(replica for replica, _ in compiled.verified_program.graph.nodes_by_rank)
     cal_mode = receipt.hardware_env.primitive_binding.mode
     operator_rows: list[JsonValue] = [
@@ -720,12 +721,12 @@ def study(
                     if case.runtime.stack_context.deployment_role == "pd_disaggregated":
                         raise ModelingError("study_pd_serving_requires_pool_and_connector_declarations")
                     raise ModelingError("study_serving_requires_sim_frontend")
-                from .resolve.runtime_bridge import bridge_case_to_contracts
+                from .resolve.deployment import read_case_contract
 
-                _, _, lowering = bridge_case_to_contracts(
+                contract = read_case_contract(
                     pd_prefill, StepRequest("prefill", 1, 1, 1, scope="model", admission_mode=admission_mode),
                 )
-                transfer = lowering.scheduling.pd_kv_transfer
+                transfer = contract.lowering_plan.scheduling.pd_kv_transfer
                 result = wire_mapping(project_json(CanonicalOriginSpine.predict_pd(
                     pd_input, primitives=primitives, admission_mode=admission_mode,
                     transfer_spec=transfer.value if transfer.present else None,

@@ -35,7 +35,10 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, ParamSpec, Protocol, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast, overload
+
+if TYPE_CHECKING:
+    from typing import ParamSpec
 
 from mindie_agent.core.outcome import Deadline, DrvFSUnsupportedError, PreconditionError
 from mindie_agent.core.platform import is_wsl_drvfs, sqlite_file_uri
@@ -90,7 +93,8 @@ def readonly_snapshot_policy(
     )
 
 
-_P = ParamSpec("_P")
+if TYPE_CHECKING:
+    _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _CursorT = TypeVar("_CursorT", bound=sqlite3.Cursor)
 

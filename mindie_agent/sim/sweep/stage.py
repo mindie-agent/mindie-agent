@@ -18,7 +18,6 @@
 [Side-Effect Policy] Writes checkpoints only to caller-supplied paths."""
 from __future__ import annotations
 
-import json
 import os
 import pickle
 import sys
@@ -26,10 +25,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol, TypedDict
 
+from mindie_agent.contracts.ir.spine import Phase
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
@@ -45,7 +46,11 @@ from mindie_agent.sim.schema.common import (
 from mindie_agent.sim.schema.json_wire import (
     JsonObject,
     JsonTree,
+    decode_json_object,
+    encode_json,
     normalize_json_object,
+    plain_json_object,
+    wire_number,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
@@ -62,8 +67,8 @@ from mindie_agent.sim.sweep.engine import (
     SweepEvaluationCache,
     SweepProbe,
     SweepRow,
+    SweepScope,
     _sweep_integer,
-    _sweep_number,
     finalist_rank_key,
     parallel_report,
     resume_key,
@@ -73,6 +78,7 @@ from mindie_agent.sim.sweep.engine import (
     timeout_row,
 )
 from mindie_agent.sim.sweep.mapreduce import install_parent_death_watchdog
+from mindie_agent.sim.sweep.wire import SweepFields
 
 Memory = CanonicalOriginSpine.Memory
 _resolve_speculative_tokens = CanonicalOriginSpine.resolve_speculative_tokens
@@ -80,9 +86,15 @@ capacity_window = CanonicalOriginSpine.capacity_window
 
 MAX_CHECKPOINT_ROW_BYTES = 4 * 1024 * 1024
 CHECKPOINT_INDEX_LIMIT = 100000
-STAGE_SCREEN = "screen"
-STAGE_FULL = "full"
-STAGES = frozenset({STAGE_SCREEN, STAGE_FULL})
+
+
+class SearchStage(StrEnum):
+    SCREEN = "screen"
+    FULL = "full"
+
+
+STAGE_SCREEN = SearchStage.SCREEN
+STAGE_FULL = SearchStage.FULL
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,14 +102,15 @@ class CheckpointRef:
     """One committed row position and the evaluation stage it records."""
 
     offset: int
-    stage: str
+    stage: SearchStage
 
 
-def _stage_of(row: Mapping[str, JsonTree]) -> str:
-    stage = row.get("search_stage")
-    if isinstance(stage, str) and stage in STAGES:
-        return str(stage)
-    return STAGE_SCREEN if row.get("evaluation_stage") == B1_STAGE else STAGE_FULL
+def _stage_of(row: Mapping[str, JsonTree]) -> SearchStage:
+    if "search_stage" in row:
+        return SearchStage(str(row["search_stage"]))
+    if "evaluation_stage" in row and row["evaluation_stage"] == B1_STAGE:
+        return STAGE_SCREEN
+    return STAGE_FULL
 
 
 def checkpoint_stage_index(stream: BinaryIO | None) -> tuple[dict[str, CheckpointRef], dict[str, CheckpointRef]]:
@@ -137,10 +150,10 @@ def checkpoint_index(stream: BinaryIO | None) -> dict[str, CheckpointRef]:
 
 
 def _decode_checkpoint_row(line: bytes) -> SweepRow:
-    value: JsonTree = json.loads(line)
-    if not isinstance(value, Mapping):
-        raise ValueError("invalid_sweep_checkpoint_row")
-    return dict(value)
+    try:
+        return dict(plain_json_object(decode_json_object(line.decode("utf-8"))))
+    except ValueError as exc:
+        raise ValueError("invalid_sweep_checkpoint_row") from exc
 
 
 def read_checkpoint_row(
@@ -149,9 +162,10 @@ def read_checkpoint_row(
     """Read an indexed row only if it matches the current workload and admission."""
     stream.seek(ref.offset)
     row = _decode_checkpoint_row(stream.readline(MAX_CHECKPOINT_ROW_BYTES))
-    if (row.get(CANDIDATE_ID_KEY) != candidate_id
-            or row.get("admission_mode") != cache.admission_mode.value
-            or row.get("ledger_sha256") != cache.ledger_sha256
+    fields = SweepFields(normalize_json_object(row), "checkpoint")
+    if (fields.text(CANDIDATE_ID_KEY) != candidate_id
+            or fields.text("admission_mode") != cache.admission_mode.value
+            or fields.text("ledger_sha256") != cache.ledger_sha256
             or cache.ledger_sha256 != load_five_tuple_ledger().ledger_sha256):
         return None
     row["resumed_from_checkpoint"] = True
@@ -163,9 +177,7 @@ def write_checkpoint_row(stream: BinaryIO | None, row: Mapping[str, JsonTree]) -
     """Append one compact row and return its committed position."""
     if stream is None:
         return CheckpointRef(0, _stage_of(dict(row)))
-    wire_row: SweepRow = dict(row)
-    payload = (json.dumps(wire_row, sort_keys=True, separators=(",", ":"),
-                          ensure_ascii=False) + "\n").encode("utf-8")
+    payload = (encode_json(normalize_json_object(row)) + "\n").encode("utf-8")
     if len(payload) >= MAX_CHECKPOINT_ROW_BYTES:
         raise ValueError("checkpoint_row_too_large")
     stream.seek(0, os.SEEK_END)
@@ -243,19 +255,20 @@ def prepare_locked_plan(parsed: CaseSpec, *, sla_ms: float, context: int,
         max_sequences_per_dp=max_sequences_per_dp, scenarios=BASELINE_SCENARIO,
         evaluate_step=partial(_evaluate_sweep_step, admission_mode=admission_mode))
     scenario = result["scenarios"][0]
-    candidate = scenario["feasible_candidate"]
-    baseline_status = str(scenario["feasibility_status"])
-    if not isinstance(candidate, Mapping):
-        raise ModelingError(f"lock_parallel_baseline_infeasible:{baseline_status}")
-    if (phase != "prefill" and phase != "decode") or (scope != "body" and scope != "model"):
-        raise ValueError(f"locked_plan_invalid_phase_or_scope:{phase}:{scope}")
+    if scenario["feasible_candidate"] is None:
+        raise ModelingError(f"lock_parallel_baseline_infeasible:{scenario['feasibility_status']}")
+    candidate = normalize_json_object(scenario["feasible_candidate"], path="feasible_candidate")
+    try:
+        selected_phase, selected_scope = Phase(phase), SweepScope(scope)
+    except ValueError as exc:
+        raise ValueError(f"locked_plan_invalid_phase_or_scope:{phase}:{scope}") from exc
     batch, tokens = candidate["b"], result["tokens_per_seq"]
     if not isinstance(batch, int):
         raise ModelingError("lock_parallel_baseline_batch_invalid")
     geometry: _LockedGeometry = {
-        "phase": "prefill" if phase == "prefill" else "decode",
+        "phase": "prefill" if selected_phase is Phase.PREFILL else "decode",
         "tokens": tokens, "context": context, "sequences": batch,
-        "scope": "model" if scope == "model" else "body",
+        "scope": "model" if selected_scope is SweepScope.MODEL else "body",
     }
     request = StepRequest(**geometry, admission_mode=admission_mode)
     spine = CanonicalOriginSpine(parsed)
@@ -269,7 +282,7 @@ def prepare_locked_plan(parsed: CaseSpec, *, sla_ms: float, context: int,
         "b": batch, "tokens": tokens,
         "emitted": result["emitted_tokens_per_seq"], "plan": plan,
         "plan_identity": locked_plan_identity(plan),
-        "baseline_status": baseline_status,
+        "baseline_status": str(scenario["feasibility_status"]),
     }
 
 
@@ -325,7 +338,7 @@ def locked_row(cand_case: CaseSpec, locked: _LockedPlan, *,
     )
     sla_ok = step <= sla_ms
     lifecycle_fits = True
-    if geometry["phase"] == "prefill":
+    if geometry["phase"] == Phase.PREFILL.value:
         decode_q, decode_emit = _resolve_speculative_tokens(
             cand_case, output_budget=output_budget, tokens_per_seq=None,
             emitted_tokens_per_seq=None, phase="decode")
@@ -502,7 +515,7 @@ def evaluate_sweep_job(
 
 def main() -> None:
     """Worker entry point: one request in, one reply out."""
-    install_parent_death_watchdog(int(os.environ.get("MINDIE_PARENT_PID", "0")) or os.getppid())
+    install_parent_death_watchdog(int(os.getenv("MINDIE_PARENT_PID", "0")) or os.getppid())
     stdin: BinaryIO = sys.stdin.buffer
     stdout: BinaryIO = sys.stdout.buffer
     request: tuple[_IsolatedJob, str, SimulationAdmissionMode] = pickle.load(stdin)
@@ -541,7 +554,7 @@ class SweepFinalist:
 
 def retain_finalist(sink: list[SweepFinalist], item: SweepFinalist, top_k: int) -> None:
     """Keep the best screened candidates, independent of visit order."""
-    if item.row.get("step_ms_at_b1") is not None:
+    if "step_ms_at_b1" in item.row and item.row["step_ms_at_b1"] is not None:
         sink.append(item)
         sink.sort(key=SweepFinalist.rank_key)
         del sink[top_k:]
@@ -558,9 +571,9 @@ def pareto_screen(rows: list[SweepRow]) -> list[SweepRow]:
 def screen_row_meta(row: SweepRow, cache: SweepEvaluationCache,
                     sweep_info: Mapping[str, JsonTree]) -> SweepRow:
     """Attach the sweep metadata and derived-hardware fields to one row."""
-    fields = sweep_info.get("derived_row_fields")
-    if isinstance(fields, Mapping):
-        row.update(fields)
+    if "derived_row_fields" in sweep_info:
+        fields = normalize_json_object(sweep_info["derived_row_fields"], path="derived_row_fields")
+        row.update(plain_json_object(fields))
     context = {key: value for key, value in sweep_info.items() if key != "derived_row_fields"}
     context["cache_stats"] = cache.stats()
     row["sweep_meta"] = context
@@ -608,11 +621,12 @@ class _FullRowEvaluator(Protocol):
 
 
 def finalist_capacity(row: SweepRow) -> CandidateCapacity:
-    weight = row.get("weight_bytes_per_die")
-    kv_bytes = row.get("kv_bytes_per_token_per_die")
+    fields = SweepFields(normalize_json_object(row), "finalist")
+    weight = fields.optional("weight_bytes_per_die", wire_number)
+    kv_bytes = fields.optional("kv_bytes_per_token_per_die", wire_number)
     return {
-        "weight_bytes": None if weight is None else _sweep_number(weight),
-        "kv_bytes_per_token": None if kv_bytes is None else _sweep_number(kv_bytes),
+        "weight_bytes": weight.value if weight.present else None,
+        "kv_bytes_per_token": kv_bytes.value if kv_bytes.present else None,
     }
 
 

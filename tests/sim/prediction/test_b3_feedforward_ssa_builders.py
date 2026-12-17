@@ -31,11 +31,11 @@ pytestmark = pytest.mark.tier0
 def test_feedforward_facade_reexports_moe_transport_core() -> None:
     """Keep feedforward re-export facade synchronized with collectives.moe_transport."""
     exported = vars(feedforward)
+    assert "reorder_overlapped_shared_logical" not in exported
     for symbol in (
         "SourceTrafficView",
         "TokenPartitionView",
         "bind_moe_transport_logical",
-        "reorder_overlapped_shared_logical",
         "source_issuance",
     ):
         assert symbol in exported, f"missing export: {symbol}"

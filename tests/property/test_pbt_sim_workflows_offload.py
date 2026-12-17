@@ -8,10 +8,11 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Property-based invariants for `mindie_sim`, workflows (`model-advisor`/`model-ceiling`), and `offload`."""
+"""Property-based invariants for `mindie_sim`, `calibrate-stack` workflows, and `offload`."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -20,7 +21,7 @@ import re
 import shlex
 import sys
 import typing
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -32,13 +33,12 @@ from mindie_agent.contracts.calibration_custody import (
 )
 from mindie_agent.coord.api import MachineRecord
 from mindie_agent.coord.machines import upsert_machine
-from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState
+from mindie_agent.core.outcome import ExitCode, OutcomeState
 from mindie_agent.core.platform import (
     LocalRamCheckResult,
     PlatformKind,
     check_local_ram_circuit_breaker,
 )
-from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.integrations.sim_adapter import (
     load_sim_calibration_bundle,
@@ -58,30 +58,25 @@ from mindie_agent.remote.api import JobAction, RemoteJobRequest
 from mindie_agent.remote.artifact_stream import ArtifactPushResult
 from mindie_agent.remote.ops_exec import remote_job
 from mindie_agent.remote.target import get_job_state, machines_json_path
+from mindie_agent.sim.cli import main as sim_cli_main
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.spec.launch import from_launch
 from mindie_agent.sim.spec.overrides import UNSET
-from mindie_agent.workflows import cli as wf_cli
-from mindie_agent.workflows.api import CampaignState, WorkflowRunOptions
+from mindie_agent.workflows.api import (
+    CampaignSpec,
+    CampaignState,
+    StageSpec,
+    UnitContext,
+    UnitExecutionResult,
+    UnitState,
+    WorkflowRunOptions,
+    WorkflowType,
+    WorkUnitSpec,
+)
 from mindie_agent.workflows.calibrate_stack import discover_calibration_bundle
-from mindie_agent.workflows.kernel import validate_workflow_model_target
-from mindie_agent.workflows.model_advisor import (
-    AdvisorUsageError,
-    build_model_advisor_campaign_spec,
-    run_model_advisor,
-)
-from mindie_agent.workflows.model_ceiling import (
-    AnalyticalCellOutcome,
-    CeilingGridCell,
-    CeilingUsageError,
-    ResolvedModelTarget,
-    build_model_ceiling_campaign_spec,
-    resume_model_ceiling,
-    run_model_ceiling,
-    validate_calibration_overlay,
-)
+from mindie_agent.workflows.kernel import CampaignKernel
 
 from remote.test_remote_ops import isolated_env as isolated_env
 from remote.test_remote_ops import loopback_ssh as loopback_ssh
@@ -261,19 +256,20 @@ def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus(tmp_p
         bogus_path = _write_sealed(tmp_path / "bogus.json", bogus_sku)
 
         for bad_path in (mismatch_path, bogus_path):
-            with pytest.raises(ValueError, match="calibration_bundle_sku_mismatch"):
+            with pytest.raises(ValueError, match="CALIBRATION_SKU_MISMATCH"):
                 load_sim_calibration_bundle(bad_path, target_sku=target_sku)
 
             overridden = load_sim_calibration_bundle(
                 bad_path, target_sku=target_sku, allow_cross_sku_overlay=True
             )
             assert overridden["cross_sku_overlay"] is True
-            assert overridden["applied"] is True
+            assert overridden["warnings"]
+            assert overridden["primitives_overlay_dir"] is None and overridden["fabric_profile"] is None
 
-        with pytest.raises(ValueError, match="CALIBRATION_ENVIRONMENT_UNAVAILABLE:sku"):
+        with pytest.raises(ValueError, match="CALIBRATION_SKU_MISMATCH"):
             load_sim_calibration_bundle(missing_path, target_sku=target_sku)
 
-        with pytest.raises(ValueError, match="calibration_bundle_sku_mismatch"):
+        with pytest.raises(ValueError, match="CALIBRATION_SKU_MISMATCH"):
             solve_sim_deployment(
                 "qwen3-8b",
                 sku=target_sku,
@@ -326,11 +322,13 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty(tmp_path: Pat
         bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
 
         rec = reconcile_sim_calibration_bundle(bundle_path, sku=sku)
-        assert rec["schema"] == "mindie-sim.calibration-reconcile/2"
+        assert rec["schema"] == "mindie-sim.calibration-reconciliation/1"
         assert rec["sku"] == sku
         assert rec["bundle_sha256"] == bundle["bundle_sha256"]
-        assert rec["observed_subgraph_count"] == 0
-        assert rec["status"] == "reconciled"
+        assert rec["sim_alignment"]["sample_count"] == 0
+        assert rec["sim_alignment"]["present"] is False
+        assert rec["sim_alignment"]["holdout_comparisons"] == []
+        assert "sim_alignment_zero_matched_samples" in rec["warnings"]
 
         hw = resolve_hardware_env(sku, calibration_bundle=Slot.of(bundle_path))
         receipt = hw.calibration_receipt.value
@@ -352,9 +350,35 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty(tmp_path: Pat
 # ---------------------------------------------------------------------------
 
 
+def _render_axes(
+    path: str, tp: int, dp: int, *, ep: int = 1, pp: int = 1,
+    length: int = 4096, runtime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    # The public solver wire requires an admitted winner. Exercise the
+    # renderer's typed process contract for the randomized codec inputs.
+    from mindie_agent.integrations.sim_launch import (
+        _Axes,
+        _colocated_process,
+        _validated_winner,
+        render_launch_winner,
+    )
+
+    process = _colocated_process("A3", _Axes(tp, dp, pp, ep, 1, 1), 32)
+    winner = _validated_winner(
+        "vllm-ascend", {"model_path": path, **(runtime or {})}, context=length, proposals=0,
+        quant="", kv_dtype="", processes=(process,),
+    )
+    return render_launch_winner(winner)
+
+
 @pytest.mark.tier0
 def test_pbt_p1_5_pd_placement_disjoint_devices_and_distinct_ports() -> None:
     """Rendered PD launch configurations assign disjoint ranks, exact parallelism, and round-trip via from_launch."""
+    with pytest.raises(ValueError, match="launch_feasible_winner_required"):
+        render_sim_launch_config({"model": "/models/synthetic-llama", "tp": 1, "dp": 1})
+    with pytest.raises(ValueError, match="launch_pool_placement_mismatch"):
+        _render_axes("/models/synthetic-llama", 2, 1, runtime={"ASCEND_RT_VISIBLE_DEVICES": "0,0"})
+
     def _check(topo: dict[str, Any]) -> None:
         ranks = int(topo["ranks_per_node"])
         tp_p = int(topo["tp_p"])
@@ -364,16 +388,22 @@ def test_pbt_p1_5_pd_placement_disjoint_devices_and_distinct_ports() -> None:
         p_devices = tp_p * dp_p
         d_devices = tp_d * dp_d
 
-        prefill_cfg = render_sim_launch_config(
-            {"model": "/models/synthetic-llama", "tp": tp_p, "dp": dp_p, "ep": 1, "pp": 1},
-            runtime_binding={"ASCEND_RT_VISIBLE_DEVICES": ",".join(str(i) for i in range(p_devices))},
-        )
-        decode_cfg = render_sim_launch_config(
-            {"model": "/models/synthetic-llama", "tp": tp_d, "dp": dp_d, "ep": 1, "pp": 1},
-            runtime_binding={
-                "ASCEND_RT_VISIBLE_DEVICES": ",".join(str(i) for i in range(p_devices, p_devices + d_devices)),
+        base_port = topo["base_port"]
+        prefill_cfg = _render_axes(
+            "/models/synthetic-llama", tp_p, dp_p, runtime={
+                "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, range(p_devices))), "port": base_port,
             },
         )
+        decode_cfg = _render_axes(
+            "/models/synthetic-llama", tp_d, dp_d, runtime={
+                "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, range(p_devices, p_devices + d_devices))),
+                "port": base_port + 1,
+            },
+        )
+        for cfg, port in ((prefill_cfg, base_port), (decode_cfg, base_port + 1)):
+            args = cfg["argv"]
+            assert args[args.index("--port") + 1] == str(port)
+            assert cfg["codec_verified"]
         assert prefill_cfg["schema"] == "mindie-sim.launch-config/2"
         assert decode_cfg["schema"] == "mindie-sim.launch-config/2"
         p_ranks = {int(tok) for tok in prefill_cfg["env"]["ASCEND_RT_VISIBLE_DEVICES"].split(",")}
@@ -411,8 +441,8 @@ def test_pbt_p1_5_pd_placement_disjoint_devices_and_distinct_ports() -> None:
 
 
 @pytest.mark.tier1
-def test_pbt_p1_6_single_role_sla_normalization_and_resume_roundtrip(tmp_path: Path) -> None:
-    """Arbitrary empty/None SLA values for the irrelevant PD role normalize and survive resume round-trip."""
+def test_pbt_p1_6_campaign_metadata_resume_roundtrip(tmp_path: Path) -> None:
+    """Arbitrary empty/None legacy metadata variants survive SQLite serialize -> resume round-trip."""
     irrelevant_variants: tuple[Any, ...] = (
         None,
         [],
@@ -442,45 +472,28 @@ def test_pbt_p1_6_single_role_sla_normalization_and_resume_roundtrip(tmp_path: P
         cid = f"pbt_sla_{counter['n']:03d}_{sample['idx']}"
         state_dir = tmp_path / cid / "state"
         eval_calls = {"count": 0}
-
-        def _fake_eval(
-            cell: CeilingGridCell,
-            _model: ResolvedModelTarget,
-            _overlay: Mapping[str, Any] | None,
-            *,
-            allow_cross_sku_overlay: bool,
-            solve_kwargs: Mapping[str, Any],
-        ) -> AnalyticalCellOutcome:
-            del allow_cross_sku_overlay, solve_kwargs
-            eval_calls["count"] += 1
-            return AnalyticalCellOutcome(
-                feasible=True, provenance="sim-builtin-baseline",
-                metrics={
-                    "ttft_ms": 100.0 if cell.deployment_mode != "pd_decode" else None,
-                    "tpot_ms": 20.0 if cell.deployment_mode != "pd_prefill" else None,
-                    "goodput_output_tps_per_die": 80.0,
-                    "goodput_prefill_tps_per_die": 600.0,
-                    "max_batch_feasible": 16,
-                    "hbm_used_gib_per_die": 24.0, "hbm_capacity_gib_per_die": 64.0,
-                    "hbm_utilization": 0.375, "hbm_usable_gib_per_die": 64.0,
-                },
-            )
-
-        sla_kwargs: dict[str, Any] = (
-            {"ttft_sla_ms": relevant, "tpot_sla_ms": irrelevant}
-            if mode == "pd_prefill"
-            else {"ttft_sla_ms": irrelevant, "tpot_sla_ms": relevant}
+        meta = {
+            "deployment_mode": mode,
+            "ttft_sla_ms": relevant if mode == "pd_prefill" else irrelevant,
+            "tpot_sla_ms": irrelevant if mode == "pd_prefill" else relevant,
+        }
+        spec = CampaignSpec(
+            workflow_type=WorkflowType.CALIBRATE_STACK,
+            campaign_id=cid,
+            stages=(StageSpec(stage_id="S1", stage_order=0),),
+            units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0),),
+            metadata=meta,
         )
-        summary = run_model_ceiling(
-            model=_TINY_DENSE_MODEL,
-            sku="Ascend910_9392",
-            deployment_mode=mode,
-            num_devices=2,
-            contexts="512:64",
-            mode="modeling",
+
+        def _fake_eval(_ctx: UnitContext) -> UnitExecutionResult:
+            eval_calls["count"] += 1
+            return UnitExecutionResult(state=UnitState.SUCCEEDED, summary={"deployment_mode": mode})
+
+        summary = CampaignKernel(state_dir=state_dir).run(
+            spec,
+            _fake_eval,
             options=WorkflowRunOptions(state_dir=state_dir, campaign_id=cid),
-            cell_evaluator=_fake_eval,
-            **sla_kwargs,
+            install_signal_handlers=False,
         )
         assert summary.state is CampaignState.SUCCEEDED
         assert eval_calls["count"] == 1
@@ -505,36 +518,20 @@ def test_pbt_p1_6_single_role_sla_normalization_and_resume_roundtrip(tmp_path: P
             finally:
                 conn.close()
 
-        resumed = resume_model_ceiling(
-            cid,
-            options=WorkflowRunOptions(state_dir=state_dir),
-            cell_evaluator=_fake_eval,
+        resumed = CampaignKernel(state_dir=state_dir).run(
+            spec,
+            _fake_eval,
+            options=WorkflowRunOptions(state_dir=state_dir, campaign_id=cid, resume=True),
+            install_signal_handlers=False,
         )
         assert resumed.state is CampaignState.SUCCEEDED
-        assert eval_calls["count"] == 1, "Resume must skip already-succeeded cells with 0 duplicate evals"
-
-        # Negative boundary: positive SLA on the irrelevant role must still raise INVALID_SLA_FOR_MODE.
-        bad_kwargs = (
-            {"ttft_sla_ms": relevant, "tpot_sla_ms": 50.0}
-            if mode == "pd_prefill"
-            else {"ttft_sla_ms": 500.0, "tpot_sla_ms": relevant}
-        )
-        with pytest.raises(CeilingUsageError) as exc_info:
-            build_model_ceiling_campaign_spec(
-                model=_TINY_DENSE_MODEL,
-                sku="Ascend910_9392",
-                deployment_mode=mode,
-                num_devices=2,
-                contexts="512:64",
-                **bad_kwargs,
-            )
-        assert exc_info.value.error_code == "INVALID_SLA_FOR_MODE"
+        assert eval_calls["count"] == 1, "Resume must skip already-succeeded units with 0 duplicate evals"
 
     for_all(
         _gen,
         _check,
         examples=12,
-        name="p1_6_single_role_sla_resume_roundtrip",
+        name="p1_6_campaign_metadata_resume_roundtrip",
         shrink=_no_shrink,
     )
 
@@ -597,8 +594,8 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
         assert spec.workload.role == (UNSET if expected_mode == "colocated" else expected_mode)
         assert spec.parallel.tp == expected_tp
         assert spec.parallel.dp == expected_dp
-        assert spec.parallel.pp == (UNSET if expected_pp == 1 else expected_pp)
-        assert spec.parallel.ep == (UNSET if expected_ep == 1 else expected_ep)
+        assert spec.parallel.pp == expected_pp
+        assert spec.parallel.ep == expected_ep
         assert spec.workload.max_model_len == expected_max_model_len
 
     def _check(sample: dict[str, Any]) -> None:
@@ -607,19 +604,11 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
         dp = int(sample["dp"])
         pp = int(sample["pp"])
         ep = int(sample["ep"])
-        base = render_sim_launch_config({
-            "model": "/models/synthetic-model",
-            "tp": tp,
-            "dp": dp,
-            "pp": pp,
-            "ep": ep,
-        })
+        base = _render_axes("/models/synthetic-model", tp, dp, pp=pp, ep=ep, length=sample["max_model_len"])
         roles = ("pd_prefill", "pd_decode") if role == "pd_disaggregated" else (role,)
         for actual_role in roles:
             extra = [
                 "--port", str(sample["port"]),
-                "--max-model-len", str(sample["max_model_len"]),
-                "--max-num-seqs", "32",
             ]
             if actual_role in kv_role_by_mode:
                 kv_json = json.dumps({
@@ -779,89 +768,6 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.tier1
-@pytest.mark.case_timeout(120)  # Ten campaigns each run a checkpoint scanner and a solver subprocess.
-def test_pbt_codex25_model_advisor_host_prefix_stripped_pending_merge(tmp_path: Path) -> None:
-    """Codex #25: `model-advisor --model alias:/models/...` launch scripts MUST NOT contain `alias:/` prefix."""
-    base_ckpt = _make_tiny_checkpoint(tmp_path, "remote_template_ckpt")
-    width = _TINY_DENSE_MODEL["hidden_size"]
-    weight_bytes = 2 * width
-    header = json.dumps({
-        "model.layers.0.input_layernorm.weight": {
-            "dtype": "BF16", "shape": [width], "data_offsets": [0, weight_bytes],
-        },
-    }).encode("utf-8")
-    (base_ckpt / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + bytes(weight_bytes))
-    scan_worker = tmp_path / "checkpoint_scan.py"
-
-    def _gen(rng: random.Random) -> dict[str, str]:
-        alias = gen_host_alias(rng)
-        model_slug = rng.choice(("qwen3-32b", "deepseek-v3", "llama3-70b", "glm4-9b"))
-        sub_id = rng.randint(1, 999)
-        return {"alias": alias, "remote_path": f"/models/{model_slug}-{sub_id}"}
-
-    counter = {"n": 0}
-
-    def _check(sample: dict[str, str]) -> None:
-        counter["n"] += 1
-        alias = sample["alias"]
-        remote_path = sample["remote_path"]
-        model_spec = f"{alias}:{remote_path}"
-        cid = f"pbt_codex25_{counter['n']:03d}"
-        state_dir = tmp_path / cid / "state"
-        out_dir = tmp_path / cid / "out"
-
-        def _run_checkpoint_worker(
-            target_host: str, script: str, payload: dict[str, Any]
-        ) -> Mapping[str, Any]:
-            assert target_host == alias
-            assert payload["model_path"] == remote_path
-            scan_worker.write_text(script, encoding="utf-8")
-            result = run_owned(ProcessSpec(
-                argv=(sys.executable, "-I", "-B", str(scan_worker)),
-                deadline=Deadline.from_timeout(5),
-                stdin_bytes=json.dumps({**payload, "model_path": str(base_ckpt)}).encode("utf-8"),
-            ))
-            assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode("utf-8")
-            return {**json.loads(result.stdout), "model_path": remote_path}
-
-        summary = run_model_advisor(
-            model=model_spec,
-            sku="Ascend910_9392",
-            num_cards=1,
-            num_nodes=1,
-            max_model_len=128,
-            max_num_seqs=1,
-            use_sim=False,
-            out_dir=out_dir,
-            options=WorkflowRunOptions(state_dir=state_dir, campaign_id=cid),
-            remote_runner=_run_checkpoint_worker,
-        )
-        assert summary.state is CampaignState.SUCCEEDED, summary.to_dict()
-        report = json.loads((out_dir / "advisor_report.v1.json").read_text(encoding="utf-8"))
-        assert report["checkpoint_verified"] is True
-        assert report["model"]["host"] == alias
-        assert report["model"]["model_path"] == remote_path
-        sheets = report["launch_sheets"]
-        host_prefix = f"{alias}:"
-
-        vllm_script = str(sheets["vllm-ascend"]["script"])
-        assert host_prefix not in vllm_script, (
-            f"vllm-ascend launch script leaked host prefix {host_prefix!r}: {vllm_script}"
-        )
-        assert remote_path not in vllm_script
-        assert ': "${MODEL_DIR:?}"' in vllm_script
-        assert 'vllm serve "$MODEL_DIR"' in vllm_script
-
-    for_all(
-        _gen,
-        _check,
-        examples=10,
-        name="codex25_model_advisor_host_prefix_stripped",
-        shrink=_no_shrink,
-    )
-
-
 @pytest.mark.tier0
 def test_pbt_rt_live_011_swap_pressure_circuit_breaker_pending_merge(tmp_path: Path) -> None:
     """RT-LIVE-011: Saturated Linux swap trips the circuit breaker when physical RAM lacks headroom."""
@@ -937,7 +843,7 @@ def test_pbt_rt_live_011_workflow_offload_domain_pending_merge() -> None:
         policy = OffloadPolicy(
             tier=WorkloadTier.T2,
             command_domain="workflow",  # type: ignore[arg-type]
-            command_name="model-ceiling",
+            command_name="calibrate-stack",
             target="auto",
             work_units=16,
         )
@@ -984,8 +890,8 @@ def test_pbt_p2_4_space_containing_interpreter_paths_preserved_verbatim() -> Non
             (
                 "mindie_sim",
                 "mindie_profiler",
-                "mindie_agent.workflows.model_advisor",
-                "mindie_agent.workflows.model_ceiling",
+                "mindie_agent.sim.cli.ceiling",
+                "mindie_agent.workflows.calibrate_stack",
             )
         )
         arg_with_space = f"/data/{rng.choice(dir_words)}/cfg {rng.randint(1, 50)}.json"
@@ -1092,8 +998,8 @@ def test_p1_7_background_promotion_keeps_remote_job_receipt(tmp_path: Path, exit
 def test_pbt_p1_6_exact_digest_staging_and_worker_entry_point(tmp_path: Path) -> None:
     """Reject a stale build at the same version and smoke-test the staged worker entry point."""
     entry_points = (
-        ("mindie-agent", "mindie_agent.workflows.model_advisor"),
-        ("mindie-agent", "mindie_agent.workflows.model_ceiling"),
+        ("mindie-agent", "mindie_agent.workflows.calibrate_stack"),
+        ("mindie-agent", "mindie_agent.sim.cli.ceiling"),
         ("mindie-sim", "mindie_sim"),
         ("mindie-profiler", "mindie_profiler"),
     )
@@ -1128,8 +1034,7 @@ def test_pbt_p1_6_exact_digest_staging_and_worker_entry_point(tmp_path: Path) ->
         wf_dir = src_dir / "mindie_agent" / "workflows"
         wf_dir.mkdir(parents=True, exist_ok=True)
         (wf_dir / "__init__.py").write_text("", encoding="utf-8")
-        (wf_dir / "model_advisor.py").write_text(f"SALT = {sample['salt']}\n", encoding="utf-8")
-        (wf_dir / "model_ceiling.py").write_text(f"SALT = {sample['salt']}\n", encoding="utf-8")
+        (wf_dir / "calibrate_stack.py").write_text(f"SALT = {sample['salt']}\n", encoding="utf-8")
 
         pkg_name = sample["pkg_name"]
         ep_mod = str(sample["ep_mod"])
@@ -1197,37 +1102,32 @@ def test_pbt_p1_6_exact_digest_staging_and_worker_entry_point(tmp_path: Path) ->
 
 @pytest.mark.tier1
 def test_pbt_rt_p2_011_unknown_bare_model_ids_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """RT-P2-011: random unknown bare model IDs always fail rc=2 INVALID_ARGUMENTS across ceiling & advisor."""
+    """RT-P2-011: random unknown bare model IDs always fail rc=2 INVALID_ARGUMENTS on `sim ceiling`."""
     monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.delenv("MINDIE_OUTPUT_FORMAT", raising=False)
-    alpha, counter = "abcdefghijklmnopqrstuvwxyz0123456789", {"n": 0}
+    alpha = "abcdefghijklmnopqrstuvwxyz0123456789"
     def _gen(rng: random.Random) -> str:
         return f"bogus{rng.choice(('_', '-', '.'))}{''.join(rng.choices(alpha, k=rng.randint(6, 12)))}_{rng.randint(100, 9999)}"
     def _check(bad_id: str) -> None:
-        counter["n"] += 1
-        st = tmp_path / f"st_{counter['n']}"
-        with pytest.raises(CeilingUsageError) as exc_c:
-            run_model_ceiling(model=bad_id, sku="Ascend910B4-1", options=WorkflowRunOptions(state_dir=st, dry_run=True))
-        with pytest.raises(AdvisorUsageError) as exc_a:
-            run_model_advisor(model=bad_id, sku="Ascend910B4-1", use_sim=False, options=WorkflowRunOptions(state_dir=st, dry_run=True))
-        assert exc_c.value.error_code == "INVALID_ARGUMENTS" and exc_a.value.error_code == "INVALID_ARGUMENTS"
-        for argv in (
-            ["model-ceiling", "--model", bad_id, "--sku", "Ascend910B4-1", "--solve-mode", "modeling", "--dry-run", "--json"],
-            ["model-advisor", "--model", bad_id, "--sku", "Ascend910B4-1", "--analytical-only", "--dry-run", "--json"],
-        ):
-            out = io.StringIO()
-            assert wf_cli.main(argv, stdout=out, stderr=io.StringIO()) == int(ExitCode.USAGE_ERROR)
-            assert json.loads(out.getvalue())["error_code"] == "INVALID_ARGUMENTS"
-        assert not st.exists() and validate_workflow_model_target(bad_id, allow_unverified_model=True).source_kind == "unverified_identifier"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = sim_cli_main([
+                "ceiling", "--model", bad_id, "--skus", "Ascend910B4-1", "--devices-grid", "1",
+                "--contexts", "128:16", "--layers", "1", "--json", "--stdout-only",
+            ])
+        assert rc == int(ExitCode.USAGE_ERROR)
+        err_doc = json.loads(out.getvalue())
+        assert err_doc["error_code"] == "INVALID_ARGUMENTS"
+        assert bad_id in err_doc["message"]
     for_all(_gen, _check, examples=16, name="rt_p2_011_unknown_bare_model_ids_rejected", shrink=_no_shrink)
 
 
 @pytest.mark.tier1
+@pytest.mark.case_timeout(240)  # Twelve real, independent one-die ceiling evaluations.
 def test_pbt_rt_p2_012_calibration_autodiscovery_flat_and_nested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """RT-P2-012: random valid SKU-matching bundles (flat/nested) auto-discover; invalid/mismatched ignored."""
-    ckpt, skus, counter = tmp_path / "tiny_ckpt", ("Ascend910B4-1", "Ascend910_9392", "Ascend950DT_9582"), {"n": 0}
-    ckpt.mkdir()
-    (ckpt / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 512, "intermediate_size": 1024, "num_hidden_layers": 1, "num_attention_heads": 8, "num_key_value_heads": 4, "vocab_size": 8192, "torch_dtype": "bfloat16"}), encoding="utf-8")
+    ckpt = _make_tiny_checkpoint(tmp_path, "tiny_ckpt")
+    skus, counter = ("Ascend910B4-1", "Ascend910_9392", "Ascend950DT_9582"), {"n": 0}
     def _mk(sku: str, ts: str) -> str:
         bundle = {
             "schema_version": "mindie-calibration-bundle/1", "phase": "phase_b_sim_aligned",
@@ -1255,13 +1155,17 @@ def test_pbt_rt_p2_012_calibration_autodiscovery_flat_and_nested(tmp_path: Path,
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(_mk(s["sku"], "2026-11-30T12:00:00Z"), encoding="utf-8")
         assert discover_calibration_bundle(s["sku"], data_home=data_home) == target
+        sim_cal = load_sim_calibration_bundle(target, target_sku=s["sku"])
+        assert sim_cal["sku_id"] == s["sku"]
         out = io.StringIO()
-        assert wf_cli.main(["model-ceiling", "--model", str(ckpt), "--sku", s["sku"], "--solve-mode", "modeling", "--dry-run", "--json"], stdout=out, stderr=io.StringIO()) == 0
-        assert json.loads(out.getvalue())["payload"]["ephemeral_dry_run"] is True
-        c_ov = validate_calibration_overlay(None, skus=(s["sku"],), auto_calibration=True)[s["sku"]]
-        assert c_ov["auto_discovered"] is True
-        assert Path(c_ov["bundle_path"]).resolve() == target.resolve()
-        advisor = build_model_advisor_campaign_spec(model=ckpt, sku=s["sku"])
-        assert advisor.metadata["auto_discovered_calibration"] is True
-        assert Path(advisor.metadata["calibration_bundle"]).resolve() == target.resolve()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = sim_cli_main([
+                "ceiling", "--model", str(ckpt), "--skus", s["sku"], "--devices-grid", "1",
+                "--contexts", "128:16", "--layers", "1", "--max-num-seqs", "4",
+                "--calibration-bundle", str(target), "--json", "--stdout-only",
+            ])
+        assert rc == 0
+        payload = json.loads(out.getvalue())["payload"]
+        assert payload["calibration_overlay"]["applied"] is True
+        assert payload["calibration_overlay"]["bundle_sku"] == s["sku"]
     for_all(_gen, _check, examples=12, name="rt_p2_012_calibration_autodiscovery_flat_and_nested", shrink=_no_shrink)

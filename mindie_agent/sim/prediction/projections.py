@@ -30,7 +30,7 @@ from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
 from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS, profiles
 from mindie_agent.sim.catalog.ops import precision_abi_for_gemm, weight_block_slot
 from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import OpPortContract, PackedProjectionSlice
 from mindie_agent.sim.ir.op_domain_contracts import (
@@ -117,13 +117,13 @@ def _packed_slice_realization_logical(
     outputs = produced_values_logical(node)
     if not outputs:
         return None
-    source_dtype = parse_dtype_code(str(outputs[0]["dtype"]))
+    source = outputs[0]
     layout = TensorLayout.contiguous((rows, total_width)).narrow(1, start, offset - start)
     realization = AffinePortRealization(
-        str(outputs[0]["output"]), Slot.of(affine_index(layout, source_dtype.value)),
+        str(source.output), Slot.of(affine_index(layout, source.dtype)),
         required_dtype=required_dtype, accepts_strided=accepts_strided, materialize_as_strided=materialize_as_strided,
     )
-    return layout, source_dtype, realization
+    return layout, source.dtype, realization
 
 
 def packed_slice_realization_logical(
@@ -207,7 +207,7 @@ def kda_nonmixed_affine_realizations_logical(
             beta_node = next((item for item in reversed(nodes) if item.op_id == beta), None)
             beta_out = produced_values_logical(beta_node) if beta_node is not None else ()
             beta_realization = (
-                (AffinePortRealization(str(beta_out[0]["output"]), required_dtype=DTypeCode.FP32, accepts_strided=False),)
+                (AffinePortRealization(str(beta_out[0].output), required_dtype=DTypeCode.FP32, accepts_strided=False),)
                 if beta_out else ()
             )
         fp32_bytes = tokens * heads * dtype_bytes("fp32")

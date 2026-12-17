@@ -98,5 +98,9 @@ def test_grouped_dequant_swiglu_quant_uses_group_rows_and_int32_transition() -> 
     act = next(k for _, ops in plan.kernels_by_rank for k in ops if k.occurrence_key[-1] == "s0.l3.expert_swiglu")
     assert act.spec.grouped.present and act.spec.grouped.value.group_rows
     budget = _kernel_work_budget(act)
-    assert budget.work[("vector_sfu", "fp32")] == act.spec.m * act.spec.n
+    rows = act.spec.grouped.value.group_rows
+    scales, = (p for p in act.input_ports if p.port_name == "weight_scale")
+    assert scales.dtype == DTypeCode.FP32 and scales.logical_shape == (len(rows), act.spec.n)
+    assert act.output_ports[0].logical_shape == (sum(rows), act.spec.n // 2)
+    assert budget.work[("vector_sfu", "fp32")] == sum(rows) * act.spec.n // 2
     assert PrecisionTransition(DTypeCode.INT32, DTypeCode.INT8) in budget.transitions

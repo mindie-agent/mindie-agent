@@ -30,11 +30,12 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO, TypeAlias, TypedDict, TypeVar, Unpack
 
+from mindie_agent.contracts.ir.spine import Phase
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import SimHeartbeatEmitter
 from mindie_agent.core.outcome import Deadline
@@ -50,11 +51,13 @@ from mindie_agent.sim.schema.common import (
 )
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_wire import (
+    JsonObject,
     JsonTree,
     PlainJsonValue,
     normalize_json_object,
     plain_json_object,
     plain_json_value,
+    wire_mapping,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
@@ -69,14 +72,16 @@ from mindie_agent.sim.sweep.engine import (
     STATIC_STAGE,
     CandidateCapacity,
     CandidateTask,
+    EvaluationStage,
     ScreenStep,
     StaticCandidate,
+    StaticKind,
     SweepEvaluationCache,
     SweepProbe,
     SweepRow,
+    SweepScope,
     _parallel_short,
     _sweep_integer,
-    _sweep_number,
     b1_screen,
     c11_backend_active,
     compute_pareto_frontier,
@@ -157,6 +162,7 @@ from mindie_agent.sim.sweep.stage import (
 from mindie_agent.sim.sweep.stage import (
     validate_locked_arguments as _validate_locked_arguments,
 )
+from mindie_agent.sim.sweep.wire import SweepFields
 
 Memory = CanonicalOriginSpine.Memory
 DEFAULT_SLA_SCENARIOS = CanonicalOriginSpine.DEFAULT_SLA_SCENARIOS
@@ -196,8 +202,11 @@ def _validate_sweep_arguments(*, sla_ms: float, context: int, output_budget: int
     check_pos_int("context", context, minimum=0)
     check_pos_int("output_budget", output_budget, minimum=0)
     check_pos_int("max_sequences_per_dp", max_sequences_per_dp, minimum=1)
-    if phase not in {"prefill", "decode"} or scope not in {"body", "model"}:
-        raise ValueError(f"invalid_phase_or_scope:{phase}:{scope}")
+    try:
+        Phase(phase)
+        SweepScope(scope)
+    except ValueError as exc:
+        raise ValueError(f"invalid_phase_or_scope:{phase}:{scope}") from exc
     if tokens_per_seq is not None:
         check_pos_int("tokens_per_seq", tokens_per_seq, minimum=1)
     if candidate_timeout_s is not None:
@@ -274,7 +283,7 @@ def _resolve_sweep_scenario_inputs(
             resolved_output = int(reqs[0].output_tokens)
     resolved_sla = sla_ms
     if resolved_sla is None:
-        if phase == "prefill":
+        if phase == Phase.PREFILL:
             resolved_sla = parsed.slo.ttft_ms.value if parsed.slo.ttft_ms.present else None
         elif parsed.slo.tpot_ms.present:
             _, emit_tokens = _resolve_speculative_tokens(
@@ -370,9 +379,9 @@ class _SweepReportOptions(_SweepInputs, total=False):
 def _sweep_hardware_derivations(
     base: CaseSpec, derivations: Sequence[Mapping[str, JsonTree]], **sweep_options: Unpack[_SweepOptions],
 ) -> Iterator[SweepRow]:
-    output_jsonl = sweep_options.get("output_jsonl")
-    resume = sweep_options.get("resume", False)
-    raw_case = sweep_options.get("_raw_case", base)
+    output_jsonl = sweep_options.setdefault("output_jsonl", None)
+    resume = sweep_options.setdefault("resume", False)
+    raw_case = sweep_options.setdefault("_raw_case", base)
     for derivation_index, derivation in enumerate(derivations):
         from mindie_agent.sim.hardware_derivation import derived_machine
         declare = dict(derivation)
@@ -594,6 +603,16 @@ def _candidate_parallel_spec(raw_candidate: Mapping[str, JsonTree]) -> ParallelS
     return ParallelSpec.from_mapping(normalize_json_object(payload))
 
 
+def _candidate_device_count(
+    candidate: Mapping[str, JsonTree], parallel: ParallelSpec, devices: int, pinned: bool,
+) -> int:
+    if pinned:
+        return int(devices)
+    if "num_devices" in candidate and candidate["num_devices"]:
+        return _sweep_integer(candidate["num_devices"])
+    return parallel.world_size
+
+
 def _parallel_batch_eval(
     parsed: CaseSpec, cache: SweepEvaluationCache, *, cand_list: Sequence[Mapping[str, JsonTree]],
     devices: int, pinned_devices: bool, phase: str, scope: str, context: int, base_q: int,
@@ -606,11 +625,8 @@ def _parallel_batch_eval(
     """Evaluate independent candidates in parallel using pickle-safe plain dicts."""
     from mindie_agent.sim.ir.bindings import canonical_json_value
 
-    raw_val = canonical_json_value(parsed)
-    case_dict = raw_val if isinstance(raw_val, dict) else {}
-    raw_case_payload = (
-        dict(raw_case) if isinstance(raw_case, Mapping) else None
-    )
+    case_dict = wire_mapping(canonical_json_value(parsed), "invalid_sweep_case")
+    raw_case_payload = None if raw_case is None or isinstance(raw_case, CaseSpec) else dict(raw_case)
     probe: SweepProbe = {
         "phase": phase, "scope": scope, "context": int(context),
         "q_tokens": int(base_q), "emit_tokens": float(base_emit),
@@ -624,11 +640,7 @@ def _parallel_batch_eval(
         cand_p = _candidate_parallel_spec(raw_candidate)
         part = (parsed.runtime.pp_layer_partition.value_or(())
                 if len(parsed.runtime.pp_layer_partition.value_or(())) == cand_p.pp else ())
-        cand_devices = (
-            int(devices) if pinned_devices
-            else _sweep_integer(raw_candidate["num_devices"]) if raw_candidate.get("num_devices")
-            else cand_p.world_size
-        )
+        cand_devices = _candidate_device_count(raw_candidate, cand_p, devices, pinned_devices)
         ranks = resolve_ranks_per_node(parsed, cand_devices, raw_case=raw_case)
         cand_id = compute_sweep_candidate_id(
             parsed, cand_p, cand_devices=cand_devices, ranks_per_node=ranks,
@@ -682,11 +694,7 @@ def _parallel_batch_eval(
         def checkpoint_result(index: int, row: SweepRow) -> None:
             if completed:
                 cache.model_spec_reuses += 1
-            if row.get("evaluation_stage") == STATIC_STAGE:
-                if row.get("feasibility_status") == "capacity_infeasible":
-                    cache.static_capacity_rejections += 1
-                else:
-                    cache.static_topology_rejections += 1
+            cache.record_static_rejection(row)
             original_index = pending_indices[index]
             _screen_row_meta(row, cache, prepared[original_index][1])
             write_checkpoint_row(stream, row)
@@ -731,12 +739,7 @@ def _sweep_candidate_description(
         part = (parsed.runtime.pp_layer_partition.value_or(())
                 if len(parsed.runtime.pp_layer_partition.value_or(())) == cand_p.pp
                 else ())
-        if pinned_devices:
-            cand_devices = int(devices)
-        elif raw_candidate.get("num_devices"):
-            cand_devices = _sweep_integer(raw_candidate["num_devices"])
-        else:
-            cand_devices = cand_p.world_size
+        cand_devices = _candidate_device_count(raw_candidate, cand_p, devices, pinned_devices)
     else:
         cand_p = locked["parallel"]
         cand_devices = cand_p.world_size
@@ -775,7 +778,7 @@ def _evaluate_validated_sweep_candidate(
     ranks: int, cand_id: str, started: float,
 ) -> SweepRow:
     if not static["ok"]:
-        if static["kind"] == "capacity":
+        if static["kind"] == StaticKind.CAPACITY:
             cache.static_capacity_rejections += 1
         else:
             cache.static_topology_rejections += 1
@@ -881,12 +884,7 @@ def _run_sweep_candidate(
                 timeout_s=candidate_timeout_s,
                 deadline_monotonic=deadline_monotonic,
                 raw_case=raw_case, admission_mode=cache.admission_mode)
-            if row.get("evaluation_stage") == STATIC_STAGE:
-                if row.get("feasibility_status") == "capacity_infeasible":
-                    cache.static_capacity_rejections += 1
-                else:
-                    cache.static_topology_rejections += 1
-            elif two_stage and row["b1_screen_eligible"]:
+            if not cache.record_static_rejection(row) and two_stage and row["b1_screen_eligible"]:
                 promoted.append(SweepFinalist(
                     dict(row), parsed, part=tuple(part or ()), raw_case=raw_case, sweep_info=sweep_info,
                 ))
@@ -972,7 +970,7 @@ def _run_pareto_finalists(
     _b1_pareto([item.row for item in promoted if item.row["b1_screen_eligible"]])
     for finalist in promoted:
         item = finalist.row
-        if not item.get("b1_pareto_optimal"):
+        if not item["b1_pareto_optimal"]:
             continue
         common = {key: item[key] for key in
                   (CANDIDATE_ID_KEY, "parallel", "parallel_spec",
@@ -1161,76 +1159,62 @@ def num_devices_grid_hint(raw: Mapping[str, JsonTree]) -> bool:
     return "num_devices" in raw
 
 
+@dataclass(frozen=True, slots=True)
+class _StreamedResult:
+    stage: EvaluationStage
+    eligible: bool
+    sla_rejected: bool
+    row: SweepRow
+
+    @classmethod
+    def decode(cls, fields: SweepFields, candidate_id: str) -> _StreamedResult:
+        stage = EvaluationStage(fields.text("evaluation_stage"))
+        row: SweepRow = dict(plain_json_object(fields.data))
+        row.pop("sweep_meta", None)
+        row[CANDIDATE_ID_KEY] = candidate_id
+        row.setdefault("elapsed_ms", None)
+        return cls(stage, fields.flag("b1_screen_eligible"), not fields.flag("b1_sla_pass", True), row)
+
+
 def reconstruct_sweep_summary(rows: Iterable[Mapping[str, JsonTree]]) -> _PlainRow:
     """Reconstruct the exact aggregate report from streamed/checkpoint rows."""
-    compacted: dict[str, SweepRow] = {}
-    screened_b1: dict[str, SweepRow] = {}
-    order: list[str] = []
-    screened_order: list[str] = []
-    sweep_info: Mapping[str, JsonTree] = {}
-    latest_info: Mapping[str, JsonTree] = {}
+    compacted: dict[str, _StreamedResult] = {}
+    screened: dict[str, _StreamedResult] = {}
+    initial: JsonObject = {}
+    latest: JsonObject = {}
     for raw in rows:
-        row = dict(raw)
-        info = row.get("sweep_meta")
-        if isinstance(info, Mapping):
-            if not sweep_info:
-                sweep_info = info
-            latest_info = info
-        candidate_id = resume_key(row)
-        if not candidate_id:
-            candidate_id = f"row{len(order)}"
-            row[CANDIDATE_ID_KEY] = candidate_id
-        if candidate_id not in compacted:
-            order.append(candidate_id)
-        if row.get("evaluation_stage") == B1_STAGE:
-            if candidate_id not in screened_b1:
-                screened_order.append(candidate_id)
-            screened_b1[candidate_id] = dict(row)
-        compacted[candidate_id] = row
-    final_rows = []
-    for candidate_id in order:
-        row = dict(compacted[candidate_id])
-        row.pop("sweep_meta", None)
-        row.setdefault("elapsed_ms", None)
-        final_rows.append(row)
+        fields = SweepFields(normalize_json_object(raw), "sweep_row")
+        if "sweep_meta" in fields.data:
+            latest = fields.section("sweep_meta")
+            if not initial:
+                initial = latest
+        candidate_id = resume_key(raw) or f"row{len(compacted)}"
+        result = _StreamedResult.decode(fields, candidate_id)
+        if result.stage is B1_STAGE:
+            screened[candidate_id] = result
+        compacted[candidate_id] = result
+    final_rows = [item.row for item in compacted.values()]
     pareto = compute_pareto_frontier(final_rows)
-    two_stage = bool(sweep_info.get("two_stage", False))
-    b1_rows = []
-    for candidate_id in screened_order:
-        b1_row = dict(screened_b1[candidate_id])
-        b1_row.pop("sweep_meta", None)
-        b1_row.setdefault("elapsed_ms", None)
-        b1_rows.append(b1_row)
-    b1_front = _b1_pareto([row for row in b1_rows if row.get("b1_screen_eligible")]) if two_stage else []
-    static_rejected = sum(1 for row in final_rows
-                          if row.get("evaluation_stage") == STATIC_STAGE)
-    promoted = sum(1 for row in final_rows
-                   if row.get("evaluation_stage") == FULL_STAGE)
-    b1_evaluated = (
-        len(b1_rows) if b1_rows
-        else sum(1 for row in final_rows
-                 if row.get("evaluation_stage") == B1_STAGE) + promoted
-    )
-    b1_rejected = sum(1 for row in b1_rows
-                      if row.get("b1_sla_pass") is False)
-    locked = any(row.get("evaluation_stage") == LOCKED_STAGE
-                 for row in final_rows)
+    info = SweepFields(initial, "sweep_meta")
+    two_stage = info.flag("two_stage")
+    eligible = [dict(item.row) for item in screened.values() if item.eligible]
+    b1_front = _b1_pareto(eligible) if two_stage else []
+    static_rejected = sum(item.stage is STATIC_STAGE for item in compacted.values())
+    promoted = sum(item.stage is FULL_STAGE for item in compacted.values())
+    b1_evaluated = len(screened) or promoted
+    b1_rejected = sum(item.sla_rejected for item in screened.values())
+    locked = any(item.stage is LOCKED_STAGE for item in compacted.values())
     report = _sweep_report(
-        final_rows, num_devices=_sweep_integer(sweep_info.get("num_devices") or 0),
-        sla_ms=_sweep_number(sweep_info.get("sla_ms") or 0.0),
-        context=_sweep_integer(sweep_info.get("context") or 0),
-        phase=str(sweep_info.get("phase", "decode")),
-        scope=str(sweep_info.get("scope", "body")),
-        allow_dp=bool(sweep_info.get("allow_dp", True)),
-        allow_ep=bool(sweep_info.get("allow_ep", True)),
-        allow_pp=bool(sweep_info.get("allow_pp", False)),
-        allow_pcp=bool(sweep_info.get("allow_pcp", False)),
-        locked=True if locked else None,
-        parallel_signature=str(sweep_info.get("parallel_signature", "")))
+        final_rows, num_devices=info.integer("num_devices"), sla_ms=info.number("sla_ms"),
+        context=info.integer("context"), phase=Phase(info.text("phase", Phase.DECODE.value)).value,
+        scope=SweepScope(info.text("scope", SweepScope.BODY)).value,
+        allow_dp=info.flag("allow_dp", True), allow_ep=info.flag("allow_ep", True),
+        allow_pp=info.flag("allow_pp"), allow_pcp=info.flag("allow_pcp"),
+        locked=True if locked else None, parallel_signature=info.text("parallel_signature"))
     report["pareto_frontier"] = pareto
-    stats = latest_info.get("cache_stats")
-    if isinstance(stats, Mapping) and stats:
-        report["cache_stats"] = dict(stats)
+    stats = SweepFields(latest, "sweep_meta").section("cache_stats")
+    if stats:
+        report["cache_stats"] = plain_json_object(stats)
     if two_stage:
         report["b1_pareto_frontier"] = b1_front
         report["screening_summary"] = {

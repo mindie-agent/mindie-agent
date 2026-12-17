@@ -11,32 +11,34 @@
 """Kimi checkpoint, cache placement and executed device ABI regressions."""
 
 import os
-from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
-from mindie_agent.sim.catalog.kimi import kimi_dspark_for_checkpoint
 from mindie_agent.sim.catalog.paired_sfa import paired_sfa_group_descriptors
 from mindie_agent.sim.catalog.parameter_obligations import native_layer_id
+from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.hub.abi.types import release_for
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, resolve_abi_registry
 from mindie_agent.sim.hub.evaluator import _typed_engine, leaf_occurrence
-from mindie_agent.sim.hub.lowering import _compile_rank, _rank_inputs
+from mindie_agent.sim.hub.lowering.compile import compile_rank
 from mindie_agent.sim.hub.lowering.ssa_ops import _paired_mla_cache_layouts
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, VectorSemantics
 from mindie_agent.sim.ir.total_values import Slot
-from mindie_agent.sim.prediction.fusion_regions import resolve_subgraph_groups_logical
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.topology import Topology
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
+from mindie_agent.sim.spec.requests import DecodeRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
 from tests.sim.prediction._helpers import (
+    build_pred_spec,
     compile_pred_step,
     compose_pred_case,
     resolve_pred_environment,
     resolve_pred_invocation,
-    resolve_pred_scenario,
 )
 
 _A5 = "Ascend950DT_9582"
@@ -62,11 +64,7 @@ def _draft_case(checkpoint, **options):
         spec_method="dspark", draft_model=checkpoint,
         mtp_proposal_tokens=6, mtp_acceptance_length=3, **options,
     )
-    companion = kimi_dspark_for_checkpoint(built.model, checkpoint)
-    if companion.present and not built.model.auxiliary.present:
-        from mindie_agent.sim.schema.model_types import AuxiliarySpec
-
-        built = replace(built, model=replace(built.model, auxiliary=Slot.of(AuxiliarySpec(dspark=companion))))
+    assert built.model.auxiliary.value.dspark.value.checkpoint_repo == checkpoint
     return built
 
 
@@ -82,23 +80,23 @@ def _compile_subset(spine, invocation, ops):
     bound = invocation.base.case
     graph = invocation.logical_graph
     items = tuple(ops)
-    return tuple(_compile_rank(
+    return tuple(compile_rank(
         0, graph.nodes_by_rank[0][1], environment.hardware, environment.stack_policy,
         environment.abi_snapshot, DefaultAbiCapabilityResolver(leaf_registry=spine.leaf_registry), graph,
-        Topology(bound.machine, bound.runtime.parallel), Slot.of(environment.feature_plan), bound,
-        invocation.logical_graphs.request_views[0], prepared=_rank_inputs(0, items), prepared_replica=0,
+        Topology(bound.machine, bound.runtime.parallel), Slot.of(environment.feature_plan), bound.model, bound.runtime,
+        invocation.request_views[0], prepared=prepare_rank_inputs(0, items), prepared_replica=0,
     ))
 
 
 def test_ngp19_nightly_paired_sfa_rejects_non_c8_dcp():
-    with pytest.raises((ModelingError, SimDiagnosticError)):
-        resolve_pred_scenario(
-            "kimi-k3.1", _A5, options={
-                "admission_mode": _PROBE, "layers": 13, "tp": 4, "ep": 4, "dcp": 2,
-                "quant": _QUANT, "kv_cache_dtype": "bf16",
-                "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
-            },
-        )
+    # NGP#19 is a shipping gate. The probe tier permits structural exploration.
+    spec, _ = build_pred_spec(
+        "kimi-k3.1", _A5, admission_mode=SimulationAdmissionMode.CERTIFIED_SHIPPING,
+        tp=4, ep=4, dcp=2, quant=_QUANT, kv_cache_dtype="bf16",
+        stack_version=StackReleasePin.ASCEND_NIGHTLY.value,
+    )
+    with pytest.raises(ModelingError, match=r"^NGP#19:paired_sfa_dcp_requires_native_c8_or_fp8_kv:bf16:dcp=2$"):
+        resolve_scenario(spec, enforce_production_admission=True)
 
 
 def test_swa_draft_rejects_shared_full_attention_cache():
@@ -110,8 +108,16 @@ def test_swa_draft_rejects_shared_full_attention_cache():
 
 
 def test_swa_draft_dcp4_separate_admission_and_native_fia():
-    case = _draft_case(_SWA, layers=13, dcp=4, kv_cache_dtype="fp8_e4m3", max_model_len=131072)
+    spec, _ = build_pred_spec(
+        "kimi-k3.1", _A5, admission_mode=_PROBE, layers=13, tp=4, ep=4, dcp=4,
+        enable_force_eplb=False, quant=_QUANT, graph_capture_mode="none",
+        prompt_tokens=4096, output_tokens=8, max_model_len=131072, kv_cache_dtype="fp8_e4m3",
+        spec_method="dspark", draft_model=_SWA, mtp_proposal_tokens=6, mtp_acceptance_length=3,
+    )
+    scenario = resolve_scenario(spec)
+    case = resolve_deployment(scenario).as_case()
     draft = case.model.auxiliary.value.dspark.value
+    assert draft.checkpoint_repo == _SWA
     assert (draft.num_heads, draft.num_kv_heads, draft.head_dim, draft.sliding_window) == (96, 16, 64, _WINDOW)
     assert (draft.block_size, draft.markov_rank, draft.causal, draft.sample_from_anchor.value) == (7, 512, True, True)
     assert draft.aux_hidden_state_layer_ids == (9, 10, 11, 12, 13)
@@ -122,28 +128,30 @@ def test_swa_draft_dcp4_separate_admission_and_native_fia():
     assert drafter.draft_cp == 1 and drafter.resident_tokens.value == _WINDOW
     contracts = []
     for context in (4096, 32768, 131072):
-        spine, invocation, _, _ = _compile(case, context=context)
-        environment = invocation.environment
-        feature_plan = environment.feature_plan
+        compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=context)))
+        plan = compiled.physical_plan
+        plan.validate_executable_abis()
+        assert plan.verify_work_conservation().value.is_clean
+        feature_plan = compiled.environment.feature_plan
         assert not feature_plan.speculative.recover_ssm_enabled
         assert not any(feature.feature_id == "kda_recoverssm_shipping" for feature in feature_plan.rejected_features)
-        ops = spine.expand_source_calls_logical(invocation.logical_graphs[0])
-        kernels = _compile_subset(spine, invocation, (op for op in ops if op.op_id.startswith("draft0.")))
-        calls = [kernel for kernel in kernels if kernel.spec.kind == "attention"]
+        calls = [
+            k for k in plan.kernels_by_rank[0][1]
+            if k.occurrence_key[-1].startswith("draft0.") and k.spec.kind == "attention"
+        ]
         assert len(calls) == draft.layers
         assert all(call.abi_binding.device_kernel_expansion == ("FusedInferAttentionScore",) for call in calls)
-        assert all(call.spec.window_size == _WINDOW for call in calls)
-        contracts.append(tuple((call.spec.sequences, call.spec) for call in calls))
+        assert all(call.spec.kind == "attention" and call.spec.window_size == _WINDOW for call in calls)
+        contracts.append(tuple((call.spec.sequences, call.spec) for call in calls if call.spec.kind == "attention"))
     assert contracts[0] == contracts[1] == contracts[2]
-    replay_case = replace(case, runtime=replace(case.runtime, recover_ssm=True))
-    with pytest.raises((ModelingError, SimDiagnosticError)):
-        resolve_pred_environment(replay_case, StepRequest("decode", context=4096, scope="model", admission_mode=_PROBE))
+    with pytest.raises(ModelingError, match="MX-10:recover_ssm_method_or_topology"):
+        resolve_scenario(spec.with_speculation(recover_ssm=True))
 
 
 def test_dcp2_c8_recurrent_scan_publishes_value_geometry():
     case = _draft_case(_SWA, layers=4, dcp=2, kv_cache_dtype="int8")
     spine, invocation, _, _ = _compile(case, context=4096)
-    ops = spine.expand_source_calls_logical(invocation.logical_graphs[0])
+    ops = spine.expand_source_calls_logical(dict(invocation.logical_graph.nodes_by_rank)[0])
     first_scan = next(index for index, op in enumerate(ops) if op.op_id == "s0.l0.recurrent_scan0")
     kernels = _compile_subset(spine, invocation, ops[:first_scan + 1])
     scan, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "s0.l0.recurrent_scan0")
@@ -160,6 +168,7 @@ def test_mc05_flashcomm1_preview_prolog_conserves_work():
     assert plan.verify_work_conservation().value.is_clean
     prolog, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "draft0.context_kv0.mla_prolog_v3")
     assert prolog.abi_binding.device_kernel_expansion == ("MlaPrologV3",)
+    assert prolog.spec.kind == "attention"
     assert prolog.spec.num_q_heads == 32
     norm, = (kernel for kernel in kernels if kernel.occurrence_key[-1] == "draft0.s0.l0.norm1")
     assert norm.abi_binding.device_kernel_expansion == ("RmsNorm",)
@@ -181,25 +190,47 @@ def test_native_gate_output_and_dense_tp_widths_stay_independent(gate_tp_key):
 @pytest.mark.parametrize("model", ["kimi-k3", "kimi-k3.1"])
 def test_kimi_mx_checkpoint_declares_probed_grouped_situ_contract(model):
     case = _case(model)
-    invocation = resolve_pred_invocation(case, StepRequest("decode", context=4096, admission_mode=_PROBE))
+    _, env, graph, plan = compile_pred_step(case, StepRequest("decode", context=4096, admission_mode=_PROBE))
+    registry = resolve_abi_registry()
+    row, = registry.lookup("GroupedMatmulSituQuant", "A5")
+    version = release_for(env.abi_snapshot)
+    assert row.available_on_device and row.upstream_track == "merged" and row.supports_cann_version(version)
+    # The A5 manifest has a supported version range without an exact CANN
+    # verification pin for this caller. Never elevate range evidence to verified.
+    basis = "verified_shipping" if version in row.verified_cann_versions else "range_inferred_shipping"
+    kernels = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
     groups = [
-        (group, members)
-        for group, _anchor, members in resolve_subgraph_groups_logical(invocation.logical_graph.nodes_by_rank[0][1])
-        if group.role.value_or("") == "grouped_gate_up_situ_quant"
+        op for op in graph.nodes_by_rank[0][1]
+        if op.semantic_kind == "grouped_gemm" and op.execution.fusion.member_recipes == ("grouped_gemm", "situ", "quantize")
     ]
-    assert groups and all(
-        group.selection.present
-        and group.selection.value.reason == "probed_abi_shipping:a5_csrc_grouped_matmul_situ_quant"
-        for group, _ in groups
-    )
-    for _, members in groups:
-        gate = next(member for member in members if member.semantic_kind == "grouped_gemm")
-        situ = next(member.semantics.value for member in members if member.semantic_kind == "situ")
+    assert groups
+    for gate in groups:
+        binding = kernels[gate.op_id].abi_binding
+        assert binding.aclnn_symbol == "_C_ascend.grouped_matmul_situ_quant_weight_nz"
+        assert binding.abi_id == row.abi_id and binding.aclnn_symbol == row.symbol_or_kernel
+        assert binding.abi_verification_basis == basis == row.verification_basis(version).value
+        assert binding.upstream_source_ref == f"{row.source_ref.repository}@{row.source_ref.revision}:{row.source_ref.relative_path}"
+        assert binding.device_kernel_expansion == ("GroupedMatmulSituQuant",)
+        situ = gate.semantics.value
         assert isinstance(situ, VectorSemantics) and situ.situ.present
         assert (situ.situ.value.beta, situ.situ.value.linear_beta.value) == (4, 25)
-        assert gate.quant.activation_group_size.value == 32
-        assert gate.quant.activation_scale_format.text_or("") == "fp8_e8m0"
-    registry = resolve_abi_registry()
+        mx = gate.execution.matrix.value.mx_quant.value
+        assert mx.epilogue_activation == "situ" and mx.activation_scale_group_size == 32
+        assert mx.epilogue_scale_plane == "e8m0_block1x32"
+        # The SSA term names (mx_payload, mx_scales) differ from the caller
+        # port names. Check both bindings through to the actual two device outputs.
+        payload, scales = (output for _, output in situ.outputs)
+        assert (payload.port_name, scales.port_name) == ("payload", "activation_scales")
+        assert (payload.dtype, scales.dtype) == ("fp8_e4m3", "fp8_e8m0")
+        rows, cols = payload.logical_shape
+        assert scales.logical_shape == (rows, cols // (2 * mx.activation_scale_group_size), 2)
+        assert scales.payload_bytes == rows * cols // mx.activation_scale_group_size
+        for sem, declared, physical in zip(
+            (payload, scales), gate.ports.tensor_outputs, kernels[gate.op_id].output_ports, strict=True,
+        ):
+            assert sem.port_name == declared.port.value == physical.port_name
+            assert sem.logical_shape == declared.shape.value == physical.logical_shape
+            assert sem.dtype == declared.dtype.value == physical.dtype
     for abi, kernel in (
         ("GroupedMatmulSituQuant", "GroupedMatmulSituQuant"),
         ("SituMxQuant", "SituMxQuant"),
@@ -208,8 +239,9 @@ def test_kimi_mx_checkpoint_declares_probed_grouped_situ_contract(model):
         assert any(row.device_kernel_expansion == (kernel,) for row in registry.lookup(abi, "A5"))
 
 
-def test_kimi_tp8_split_kda_projections_bind_checkpoint_weights():
-    case = _case(tp=8, ep=8, quant=None)
+@pytest.mark.parametrize(("model", "scaled_qkv"), [("kimi-k3.1", False), ("kimi-k3.1-pro-w4a8-mxfp", True)])
+def test_kimi_tp8_split_kda_projections_bind_checkpoint_weights(model, scaled_qkv):
+    case = _case(model, tp=8, ep=8, quant=None)
     invocation = resolve_pred_invocation(
         case, StepRequest("decode", 1, 4096, 1, scope="model", admission_mode=_PROBE),
     )
@@ -219,10 +251,15 @@ def test_kimi_tp8_split_kda_projections_bind_checkpoint_weights():
         (source.binding.consumer_role, source.binding.consumer_port.value): source.binding.source_id.value
         for node in nodes if node.layer_idx == 0 for source in node.source_bindings
     }
-    for role in ("kda_q", "kda_k", "kda_v", "kda_b", "kda_f_a", "kda_f_b", "kda_g"):
+    qkv = ("kda_q", "kda_k", "kda_v")
+    # K3.1's routed-only MXFP4 leaves KDA unquantized. The W4A8 MX
+    # checkpoint scales Q/K/V while the B/F/G projections remain BF16.
+    for role in (*qkv, "kda_b", "kda_f_a", "kda_f_b", "kda_g"):
         assert bindings[role, "weight"] == f"model.layers.{native_layer}.{role}.weight"
-    for role in ("kda_q", "kda_k", "kda_v"):
-        assert bindings[role, "weight_scale"] == f"model.layers.{native_layer}.{role}.weight_scale"
+        if scaled_qkv and role in qkv:
+            assert bindings[role, "weight_scale"] == f"model.layers.{native_layer}.{role}.weight_scale"
+        else:
+            assert (role, "weight_scale") not in bindings
 
 
 def test_k31_a5_vector_calls_lower_and_replay_with_typed_terms():
@@ -240,6 +277,7 @@ def test_k31_a5_vector_calls_lower_and_replay_with_typed_terms():
         engine = _typed_engine(hw, (physical,))
         done = lower_leaf_program(leaf, hw).start(engine, symbol, engine.submit("ready"))
         engine.advance()
+        assert done.time is not None
         assert 0 < leaf.lineage.theoretical_bound.l_star_us <= done.time * 1000
         assert leaf.memory_delta.ub_peak_bytes <= hw.microarch.value.ub_bytes
         if "Situ" in symbol:
@@ -280,7 +318,7 @@ def test_live_k31_situ_separate_slice_casts_match_fp32_reference():
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-@pytest.mark.parametrize(("dtype", "width"), [("bf16", 576), ("int8", 656)])
+@pytest.mark.parametrize(("dtype", "width"), [("bf16", 576), ("int8", 656), ("fp8_e4m3", 656)])
 def test_paired_mla_pool_layout_uses_the_resolved_manager_blocks(dtype, width):
     case = _case(kv_cache_dtype=dtype)
     environment = resolve_pred_environment(
@@ -298,6 +336,14 @@ def test_paired_mla_pool_layout_uses_the_resolved_manager_blocks(dtype, width):
         assert rope.value.offset_bits - key.offset_bits == abi.effective_kernel_block_size * 512 * 16
     else:
         assert backing == key and not rope.present
+        payload, rotary, scales = abi.planes
+        assert payload.layout == "packed_row" and payload.dtype == dtype
+        assert [p.plane_kind for p in abi.planes] == ["payload", "suffix", "scale"]
+        assert [p.exact_bytes() for p in abi.planes] == [512, 64 * 2, (512 // 128) * 4]
+        assert rotary.dtype == "bf16" and scales.dtype == "fp32"
+        assert [p.offset_in_page for p in abi.planes] == [0, 512, 512 + 64 * 2]
+        assert all(p.page_pitch == width for p in abi.planes)
+        assert abi.manager_page_bytes() == width * abi.kv_block_size
 
 
 @pytest.mark.live_npu

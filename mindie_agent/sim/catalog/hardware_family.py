@@ -12,14 +12,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 
+from mindie_agent.sim.backends.ascend import ascend_base_sku
+from mindie_agent.sim.backends.ascend import profile_spec as ascend_profile_spec
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
-from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json, wire_number
-from mindie_agent.sim.schema.hardware import Hardware
-from mindie_agent.sim.backends.ascend import ascend_base_sku, profile_spec as ascend_profile_spec
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json, wire_number
 
 _SUPPORTED_HW_FAMILIES = frozenset({"a2", "a3", "a5"})
 
@@ -67,7 +68,12 @@ def _read_p20_metrics(sku: str) -> dict[str, float]:
     """Read calibrated L0 ``P20_host_dma_sync`` rates for one SKU if registered."""
     if not sku:
         return {}
-    from mindie_agent.sim.primitives.loader import _manifest_entries, _sku_entries, load_manifest, load_primitives
+    from mindie_agent.sim.primitives.loader import (
+        _manifest_entries,
+        _sku_entries,
+        load_manifest,
+        load_primitives,
+    )
 
     primitive_id = "P20_host_dma_sync"
     try:

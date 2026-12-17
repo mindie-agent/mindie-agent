@@ -35,6 +35,7 @@ from mindie_agent.sim.ir.leaf_program import (
     WavePhaseSpec,
 )
 from mindie_agent.sim.ir.memory_ledger import LeafCapacityError as _IrLeafCapacityError
+from mindie_agent.sim.ir.op_enums import BusPolicy
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.schema.common import ModelingError
@@ -616,14 +617,16 @@ class _WaveProgram:
             break_t = event.started + passive.latency
             if not isfinite(break_t):
                 return "wave_shared_frontier"
-        if any(task is not passive and (task.event.started is not None or not task.waiting)
-               for task in engine._tasks.values()):
-            return "wave_shared_frontier"
         if repeats not in plans:
             plans[repeats] = self.pack(engine, repeats)
         packed = plans[repeats]
         if not packed.present:
             return "wave_plan_ineligible"
+        # Inspect the live frontier only for an executable wave. Packing is pure
+        # and cached, whereas the blocked queue can hold the entire layer stack.
+        if any(task is not passive and (task.event.started is not None or not task.waiting)
+               for task in engine._tasks.values()):
+            return "wave_shared_frontier"
         plan = packed.value
         result = run_native_periodic_waves(engine, plan, break_t=break_t)
         if not result.present:
@@ -920,6 +923,14 @@ def _bind_native_status(program: Program, status: LeafNativeStatus) -> Program:
 
 
 @dataclass(frozen=True, slots=True)
+class _ScalarHbmBinding:
+    """Original transfers retained until the physical rank declares its buses."""
+
+    lowering: _StageLowering
+    buses: tuple[HbmBusSpec, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class LoweredLeafProgram:
     """Engine executable with its exact L0 source, buses and stream linkage."""
 
@@ -929,6 +940,7 @@ class LoweredLeafProgram:
     stream_event_ms: float
     dispatch_ms: float = 0.0
     _resource_lowering: Slot[_StageLowering] = EMPTY_SLOT
+    _scalar_binding: Slot[_ScalarHbmBinding] = EMPTY_SLOT
 
     def bind_resources(self, resources: Mapping[str, Resource]) -> LoweredLeafProgram:
         if not self._resource_lowering.present:
@@ -938,7 +950,18 @@ class LoweredLeafProgram:
 
     def bind_rank(self, binding: LeafResourceBinding) -> LoweredLeafProgram:
         """Bind all finite stage declarations before they enter the shared engine."""
-        leaf = self.bind_resources(binding.resources)
+        leaf = self
+        if self._scalar_binding.present:
+            # A scalar replay and a directional peer on one die must debit
+            # the same controller. Re-lower the typed read/write split and
+            # physical caps only when the rank explicitly binds a bus.
+            scalar = self._scalar_binding.value
+            if any(row in binding.resource_names for bus in scalar.buses for row in (bus.row_r, bus.row_w)):
+                leaf = replace(
+                    self, buses=scalar.buses, _scalar_binding=EMPTY_SLOT,
+                    _resource_lowering=Slot.of(replace(scalar.lowering, hbm_policy="coupled_directional")),
+                )
+        leaf = leaf.bind_resources(binding.resources)
         if not _is_engine_program(leaf.program):
             raise ModelingError("leaf_native_peer_requires_cohort_launch")
         return replace(
@@ -1231,10 +1254,14 @@ def lower_leaf_program(
     dies = {access.die for stage in stages for access in stage.hbm_accesses if access.dram_service_bytes}
     if any(stage.work.total_hbm_bytes and not stage.hbm_accesses for stage in stages):
         dies.add(die)
-    buses = tuple(lowering.bus(key) for key in sorted(dies)) if leaf.hbm_bus_policy != "legacy_scalar" else ()
+    buses = tuple(lowering.bus(key) for key in sorted(dies))
+    scalar_binding: Slot[_ScalarHbmBinding] = EMPTY_SLOT
+    if leaf.hbm_bus_policy == BusPolicy.LEGACY_SCALAR.value and buses:
+        scalar_binding = Slot.of(_ScalarHbmBinding(lowering, buses))
+        buses = ()
     env = (hw.dispatch_envelope.value if hw.dispatch_envelope.present else None)
     return LoweredLeafProgram(
         leaf, program, buses, env.stream_event_ms if env is not None else 0.0,
         invocation_dispatch_ms(hw, leaf.lineage.capture) if include_dispatch else 0.0,
-        resource_lowering,
+        resource_lowering, scalar_binding,
     )

@@ -17,7 +17,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.subgraph_obligations import project_subgraph_demand
 from mindie_agent.sim.hub.evaluator import _directed_cuts, build_typed_replay
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.lowering import _kernel_spec
+from mindie_agent.sim.hub.lowering.kernel_spec import build_kernel_spec
 from mindie_agent.sim.hub.roofline import _vector_time
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode
@@ -108,7 +108,7 @@ def pipeline():
     return _pipeline()
 
 
-def _spec(graph, pipeline, family, shape, *, phase="decode", recipe="", case=EMPTY_SLOT, **declarations):
+def _spec(graph, pipeline, family, shape, *, phase="decode", recipe="", runtime=EMPTY_SLOT, **declarations):
     _, _, plan, _ = pipeline
     abi = plan.kernels_by_rank[0][1][0].abi_binding
     tensor = TensorSpec("x", shape, DTypeCode.BF16, 2)
@@ -123,7 +123,7 @@ def _spec(graph, pipeline, family, shape, *, phase="decode", recipe="", case=EMP
     node = LogicalOpNode(
         family, family, 0, phase, (tensor,), (tensor,), (), (), family, logical_attrs=attrs, **declarations,
     )
-    return _kernel_spec(node, graph, abi, (), case)
+    return build_kernel_spec(node, graph, abi, (), runtime)
 
 
 def _native_attention(symbol, **geometry):
@@ -238,7 +238,7 @@ def test_recurrent_sequence_slots_and_distinct_state_dtypes(pipeline):
     kda_params = kda.kda.value
     assert (kda.variant, kda_params.key_heads, kda_params.dv, kda_params.wy_cube_verify) == ("kda_recurrent_decode", 4, 96, True)
     case = replace(spine.case, runtime=replace(spine.case.runtime, max_num_seqs=32))
-    recover = _spec(graph, pipeline, "recover_ssm", (2, 512), phase="verify", case=Slot.of(case))
+    recover = _spec(graph, pipeline, "recover_ssm", (2, 512), phase="verify", runtime=Slot.of(case.runtime))
     assert (recover.variant, recover.recover_ssm.value.max_num_seqs, recover.recover_ssm.value.align_mode) == (
         "recover_ssm_verify", 32, "mrv2_aligned")
 

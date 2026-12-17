@@ -13,10 +13,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
-from mindie_agent.contracts.signatures import observed_contract, observed_contract_scope
 from mindie_agent.contracts.attention import fia_block_table_slot
+from mindie_agent.contracts.signatures import observed_contract, observed_contract_scope
+from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.profiler.sources.normalized import kernel_rows
 
 FIXTURE = Path(__file__).parent / 'fixtures/attention_cache_contracts'
@@ -83,7 +82,6 @@ def test_real_gqa_compact_seven_slot_contract_still_uses_slot_six():
 @pytest.mark.skipif(not _EXAMPLES_DIR.is_dir(), reason="stripped Tier-3 examples/ archive")
 def test_real_a5_full31_mla_uses_table14_and_recovers_b1_b32_geometry():
     from examples.structure.decode_segmentation import _query_geometry, _Row
-
     from mindie_agent.profiler.sources.normalized import shapes
     rows = list(kernel_rows(FIXTURE / 'a5_kimi_mla31.csv'))
     compact = list(kernel_rows(FIXTURE / 'a3_kimi_four_layer_mla.csv'))[0]

@@ -38,6 +38,7 @@ import concurrent.futures
 import json
 import shlex
 import threading
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
@@ -140,6 +141,24 @@ _JOB_LIST_PAGE_SIZE = 25
 
 _SEEDED_SUBREAPER_LOCK = threading.Lock()
 _SEEDED_SUBREAPER_KEYS: set[str] = set()
+
+
+def _background_wakeup_fields(job_id: str, target: str | None) -> dict[str, Any]:
+    wait_cmd = f"mindie-agent remote job wait --job-id {shlex.quote(job_id)}"
+    if target:
+        wait_cmd += f" --target {shlex.quote(target)}"
+    wait_cmd += " --json"
+    return {
+        "automatic_notification": False,
+        "host_wakeup": False,
+        "wait_command": wait_cmd,
+        "wakeup_note": (
+            "Remote background jobs do NOT auto-wake an ended agent turn. "
+            "Await completion via action='wait' inside this turn, or run wait_command "
+            "(or launch 'mindie-agent remote bash'/'lease run'/'lease compile' directly) "
+            "inside your host's native background shell for automatic host wakeup."
+        ),
+    }
 
 
 def _resolve_target_arg(target: str | TargetSpec | None) -> TargetSpec:
@@ -412,6 +431,9 @@ def remote_bash(
         res = dict(resp.result)
         res.setdefault("target_key", ep_key)
         mode = str(res.get("mode") or "fast_done")
+        if mode == "background":
+            job_state = _parse_job_state(res, default_target_key=ep_key)
+            res.update(_background_wakeup_fields(job_state.job_id, req.target))
 
         # INV-REM-04: Non-zero command exit code is NOT a tool transport error!
         tool_res = ToolResult(
@@ -424,7 +446,6 @@ def remote_bash(
             effect_state=EffectState.COMPLETED,
         )
         if mode == "background":
-            job_state = _parse_job_state(res, default_target_key=ep_key)
             return _upsert_job_with_honesty(tool_res, job_state, target=spec, state_dir=state_dir)
         return tool_res
 
@@ -766,11 +787,13 @@ def remote_job(
     """[Cohesive-Pipeline] Send job control over the subreaper RPC and project its receipt."""
     grace_ms = int(req.grace_ms) if req.grace_ms is not None else int(SUBREAPER_STOP_GRACE_S * 1000)
     drain_ms = max(int(SUBREAPER_STOP_DRAIN_S * 1000), grace_ms + 3000)
-    default_timeout_s = (
-        (drain_ms + SUBREAPER_EXIT_HOOK_TIMEOUT_MS) / 1000 + 10.0
-        if req.action is JobAction.STOP
-        else max(45.0, req.wait_ms / 1000 + 20.0)
-    )
+    if req.action is JobAction.STOP:
+        default_timeout_s = (drain_ms + SUBREAPER_EXIT_HOOK_TIMEOUT_MS) / 1000 + 10.0
+    elif req.action is JobAction.WAIT:
+        wait_total_s = (req.wait_ms / 1000.0) if req.wait_ms > 0 else 3600.0
+        default_timeout_s = wait_total_s + 30.0
+    else:
+        default_timeout_s = max(45.0, req.wait_ms / 1000 + 20.0)
     budget = deadline if deadline is not None else Deadline.from_timeout(default_timeout_s)
 
     with start_span(f"remote.job.{req.action}") as span:
@@ -880,6 +903,129 @@ def remote_job(
                     is_error=False,
                     exit_code=ExitCode.OK,
                     effect_state=EffectState.COMPLETED,
+                )
+
+            if req.action is JobAction.WAIT:
+                wait_budget_s = (
+                    (req.wait_ms / 1000.0)
+                    if req.wait_ms > 0
+                    else min(3600.0, max(1.0, budget.remaining_s() - 5.0))
+                )
+                wait_deadline = min(
+                    time.monotonic() + wait_budget_s,
+                    time.monotonic() + max(0.5, budget.remaining_s() - 2.0),
+                )
+                cur_out = req.cursor
+                cur_err = req.stderr_cursor
+                eff_tail = req.tail_lines if req.tail_lines is not None else 80
+                last_chunk: JobOutputChunk | None = None
+                stdout_parts: list[str] = []
+                stderr_parts: list[str] = []
+                stdout_chars = 0
+                stderr_chars = 0
+                max_accum_chars = 1_048_576
+                while True:
+                    rem_s = wait_deadline - time.monotonic()
+                    if (cancel_token is not None and cancel_token.is_cancelled) or (
+                        last_chunk is not None and rem_s <= 0.0
+                    ):
+                        break
+                    slice_ms = min(30_000, max(100, int(max(0.1, rem_s) * 1000)))
+                    slice_budget = Deadline.from_timeout(
+                        min(max(15.0, slice_ms / 1000.0 + 15.0), max(5.0, budget.remaining_s()))
+                    )
+                    params = {
+                        "job_id": req.job_id,
+                        "wait_ms": slice_ms,
+                        "cursor": cur_out,
+                        "stderr_cursor": cur_err,
+                        "tail_lines": eff_tail,
+                        "filter": req.filter,
+                        "full": req.full,
+                        "until_exit": True,
+                    }
+                    resp = _call_subreaper(
+                        rpc_pool,
+                        spec,
+                        "wait_event",
+                        params,
+                        lane_control=True,
+                        deadline=slice_budget,
+                        cancel_token=cancel_token,
+                        subreaper_run_dir=subreaper_run_dir,
+                        subreaper_jobs_dir=subreaper_jobs_dir,
+                    )
+                    if not resp.ok:
+                        return result_from_rpc_failure(op_id, resp, "job_wait_failed")
+                    chunk = _parse_output_chunk(resp.result)
+                    if chunk.stdout:
+                        stdout_parts.append(chunk.stdout)
+                        stdout_chars += len(chunk.stdout)
+                        while stdout_chars > max_accum_chars and len(stdout_parts) > 1:
+                            stdout_chars -= len(stdout_parts.pop(0))
+                    if chunk.stderr:
+                        stderr_parts.append(chunk.stderr)
+                        stderr_chars += len(chunk.stderr)
+                        while stderr_chars > max_accum_chars and len(stderr_parts) > 1:
+                            stderr_chars -= len(stderr_parts.pop(0))
+                    last_chunk = chunk
+                    if chunk.state in _TERMINAL_STATES:
+                        job_state = RemoteJobState(
+                            job_id=chunk.job_id,
+                            target_key=ep_key,
+                            state=chunk.state,
+                            exit_code=chunk.exit_code,
+                            drained_clean=chunk.drained_clean,
+                            exit_hooks_receipt=chunk.exit_hooks_receipt,
+                        )
+                        merged_out = "".join(stdout_parts)
+                        merged_err = "".join(stderr_parts)
+                        tool_res = ToolResult(
+                            outcome=OutcomeState.SUCCEEDED,
+                            op_id=op_id,
+                            payload={
+                                **asdict(chunk),
+                                "stdout": merged_out[-max_accum_chars:] if len(merged_out) > max_accum_chars else merged_out,
+                                "stderr": merged_err[-max_accum_chars:] if len(merged_err) > max_accum_chars else merged_err,
+                                "timed_out": False,
+                                "target_key": ep_key,
+                            },
+                            submission=SubmissionState.COMMITTED,
+                            is_error=False,
+                            exit_code=ExitCode.OK,
+                            effect_state=EffectState.COMPLETED,
+                        )
+                        return _upsert_job_with_honesty(tool_res, job_state, target=spec, state_dir=state_dir)
+                    cur_out = chunk.cursor
+                    cur_err = chunk.stderr_cursor
+                wakeup = _background_wakeup_fields(
+                    req.job_id, req.target if isinstance(req.target, str) else None
+                )
+                merged_out = "".join(stdout_parts)
+                merged_err = "".join(stderr_parts)
+                timeout_payload: dict[str, Any] = {
+                    **(asdict(last_chunk) if last_chunk is not None else {"job_id": req.job_id, "state": JobLifecycleState.RUNNING.value}),
+                    "stdout": merged_out[-max_accum_chars:] if len(merged_out) > max_accum_chars else merged_out,
+                    "stderr": merged_err[-max_accum_chars:] if len(merged_err) > max_accum_chars else merged_err,
+                    "timed_out": True,
+                    "target_key": ep_key,
+                    **wakeup,
+                }
+                return ToolResult(
+                    outcome=OutcomeState.FAILED,
+                    op_id=op_id,
+                    payload=timeout_payload,
+                    submission=SubmissionState.COMMITTED,
+                    is_error=True,
+                    exit_code=ExitCode.UNCERTAIN,
+                    error_code="job_wait_timeout",
+                    message=(
+                        f"Timed out waiting for remote job {req.job_id!r} "
+                        f"(still {timeout_payload.get('state', 'running')})."
+                    ),
+                    reportable=False,
+                    effect_state=EffectState.UNKNOWN,
+                    reconcile_command=str(wakeup["wait_command"]),
                 )
 
             if req.action is JobAction.STDIN:

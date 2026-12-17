@@ -26,15 +26,22 @@ from __future__ import annotations
 import csv
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final, TextIO
 
 from mindie_agent.sim.agent import StepPrediction, intervene
 from mindie_agent.sim.agent.intervene import InterventionSpec
 from mindie_agent.sim.explain import KernelTraceEntry
-from mindie_agent.sim.ir.total_values import JsonValue
-from mindie_agent.sim.schema.json_wire import PlainJsonValue, parse_json, plain_json_value
+from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
+from mindie_agent.sim.schema.json_wire import (
+    PlainJsonValue,
+    decode_json_object,
+    parse_json,
+    plain_json_object,
+    plain_json_value,
+    wire_mapping,
+)
 from mindie_agent.sim.spec import (
     UNSET,
     CompositionReceipt,
@@ -67,7 +74,7 @@ from mindie_agent.sim.spec.overrides import Maybe, is_set, resolve_or
 from mindie_agent.sim.spec.receipt import ResolvedFieldEntry
 from mindie_agent.sim.spec.validation import AdmissionTier
 
-from .parser import SimCliArgs
+from .parser import CliAdmissionTier, SimCliArgs, StepPhase
 
 _DEFAULT_CLI_SKU: Final[str] = "Ascend910_9362"
 _MAX_INPUT_BYTES: Final[int] = 16 * 1024 * 1024
@@ -145,7 +152,7 @@ def _read_launch_source(from_script: str) -> str | dict[str, PlainJsonValue]:
         ) from exc
     if path.suffix.lower() == ".json":
         try:
-            loaded = plain_json_value(parse_json(content))
+            return plain_json_object(decode_json_object(content))
         except ValueError as exc:
             raise invalid_value_error(
                 "from_script",
@@ -154,15 +161,6 @@ def _read_launch_source(from_script: str) -> str | dict[str, PlainJsonValue]:
                 suggested_fix="Fix JSON syntax in the launch declaration.",
                 code="SIM_CLI_LAUNCH_JSON_INVALID",
             ) from exc
-        if not isinstance(loaded, dict):
-            raise invalid_value_error(
-                "from_script",
-                from_script,
-                reason="Launch JSON root must be an object.",
-                suggested_fix="Provide a JSON object with 'model' and launch keys.",
-                code="SIM_CLI_LAUNCH_JSON_INVALID",
-            )
-        return {str(k): v for k, v in loaded.items()}
     return content
 
 
@@ -269,19 +267,15 @@ def _collect_override_map(args: SimCliArgs) -> dict[str, PlainJsonValue]:
 
 
 def _resolve_tier(args: SimCliArgs, overrides: Mapping[str, PlainJsonValue]) -> AdmissionTier:
-    if args.admission_tier == "certified_shipping":
-        return "certified_shipping"
-    if args.admission_tier == "counterfactual_hypothesis":
-        return "counterfactual_hypothesis"
-    if args.admission_tier == "structural_probe":
-        return "structural_probe"
+    if args.admission_tier is not None:
+        return args.admission_tier.value
     has_expert_mutation = (
         args.layers is not None
         or args.n_routed_experts is not None
         or args.num_experts_per_tok is not None
         or any(k.startswith("expert.") for k in overrides)
     )
-    return "counterfactual_hypothesis" if has_expert_mutation else "structural_probe"
+    return CliAdmissionTier.HYPOTHESIS.value if has_expert_mutation else CliAdmissionTier.STRUCTURAL.value
 
 
 def _maybe_int(value: int | None) -> Maybe[int]:
@@ -422,6 +416,9 @@ def build_spec_and_receipt(args: SimCliArgs) -> tuple[SimulationSpec, Compositio
         output_tokens=_maybe_int(args.output_tokens),
         concurrency=_maybe_int(args.concurrency),
         prefix_tokens=_maybe_int(args.prefix_tokens),
+        # The homogeneous service workload supplies a single cached prefix.
+        # An explicit workload.prefix_cache override still takes precedence.
+        prefix_cache=True if args.service_workload and args.prefix_tokens else UNSET,
         block_size=_maybe_int(args.block_size),
         max_model_len=_maybe_int(args.max_model_len),
         max_num_seqs=_maybe_int(args.max_num_seqs),
@@ -475,14 +472,14 @@ def build_step_request(args: SimCliArgs, spec: SimulationSpec) -> StepWorkloadRe
     """Build a typed dynamic step workload request from CLI flags and spec defaults."""
     bs = args.bs if args.bs is not None else resolve_or(spec.workload.concurrency, 1)
     ctx = args.ctx if args.ctx is not None else resolve_or(spec.workload.prompt_tokens, 1024)
-    if args.phase == "prefill":
+    if args.phase is StepPhase.PREFILL:
         prompt_len = args.prompt_len if args.prompt_len is not None else ctx
         prefix_len = args.prefix_len if args.prefix_len is not None else resolve_or(spec.workload.prefix_tokens, 0)
         return PrefillRequest(bs=bs, prompt_len=prompt_len, prefix_len=prefix_len)
-    if args.phase == "verify":
+    if args.phase is StepPhase.VERIFY:
         draft = args.draft_tokens if args.draft_tokens is not None else resolve_or(spec.speculation.proposal_tokens, 1)
         return VerifyRequest(bs=bs, ctx=ctx, proposal_tokens=max(1, draft))
-    if args.phase == "denoise":
+    if args.phase is StepPhase.DENOISE:
         steps = args.denoise_steps if args.denoise_steps is not None else 1
         return DenoiseRequest(bs=bs, latent_tokens=max(1, ctx), total_steps=max(1, steps))
     return DecodeRequest(bs=bs, ctx=ctx)
@@ -511,6 +508,12 @@ def _parse_dtype_list(raw: str) -> tuple[str, ...]:
     return tuple(tok.strip() for tok in cleaned.split(";") if tok.strip())
 
 
+def _trace_counter(record: JsonObject, name: str) -> int | None:
+    if name in record and type(value := record[name]) is int and value >= 0:
+        return value
+    return None
+
+
 def load_trace_kernels(path: str | Path) -> tuple[KernelTraceEntry, ...]:
     """Read observed kernels from ``kernel_details.csv`` or a JSON trace file."""
     target = Path(path).expanduser()
@@ -537,7 +540,7 @@ def load_trace_kernels(path: str | Path) -> tuple[KernelTraceEntry, ...]:
     text = raw.decode("utf-8-sig", errors="replace")
     if target.suffix.lower() == ".json":
         try:
-            doc = plain_json_value(parse_json(text))
+            doc = parse_json(text)
         except ValueError as exc:
             raise invalid_value_error(
                 "trace",
@@ -546,33 +549,35 @@ def load_trace_kernels(path: str | Path) -> tuple[KernelTraceEntry, ...]:
                 suggested_fix="Supply valid JSON array/object or a kernel_details.csv file.",
                 code="SIM_CLI_TRACE_INVALID",
             ) from exc
-        rows: list[PlainJsonValue]
-        if isinstance(doc, list):
-            rows = list(doc)
-        elif isinstance(doc, dict) and isinstance(doc.get("kernels"), list):
-            kernels_field = doc["kernels"]
-            rows = list(kernels_field) if isinstance(kernels_field, list) else []
-        else:
+        try:
+            if isinstance(doc, list):
+                rows = doc
+            else:
+                record = wire_mapping(doc, "trace_expected_object")
+                if "kernels" not in record or not isinstance(items := record["kernels"], list):
+                    raise ValueError("trace_missing_kernels")
+                rows = items
+        except ValueError as exc:
             raise invalid_value_error(
                 "trace",
                 str(path),
                 reason="JSON trace must be a list of kernel records or {'kernels': [...]}.",
                 suggested_fix="Provide [{'symbol': '...', 'stream_id': 0}, ...] or kernel_details.csv.",
                 code="SIM_CLI_TRACE_INVALID",
-            )
+            ) from exc
         entries: list[KernelTraceEntry] = []
-        for idx, item in enumerate(rows):
-            if not isinstance(item, dict):
-                continue
-            sym = str(item.get("symbol") or item.get("name") or item.get("Type") or item.get("Name") or "").strip()
+        for idx, kernel in enumerate(rows):
+            item = wire_mapping(kernel, f"invalid_kernel_record:{idx}")
+            sym = next((
+                val.strip() for key in ("symbol", "name", "Type", "Name")
+                if key in item and isinstance(val := item[key], str) and val.strip()
+            ), "")
             if not sym:
                 continue
-            kid = str(item.get("kernel_id") or f"obs:{idx}")
-            stream_raw = item.get("stream_id")
-            stream_id = int(stream_raw) if isinstance(stream_raw, int) and not isinstance(stream_raw, bool) and stream_raw >= 0 else 0
-            dur_raw = item.get("duration_ns")
-            json_dur_ns = int(dur_raw) if isinstance(dur_raw, int) and not isinstance(dur_raw, bool) and dur_raw >= 0 else None
-            sig = str(item.get("signature") or "")
+            kid = str(item["kernel_id"]) if "kernel_id" in item and item["kernel_id"] else f"obs:{idx}"
+            stream_id = _trace_counter(item, "stream_id") or 0
+            json_dur_ns = _trace_counter(item, "duration_ns")
+            sig = str(item["signature"]) if "signature" in item and item["signature"] else ""
             entries.append(KernelTraceEntry(kernel_id=kid, symbol=sym, stream_id=stream_id, signature=sig, duration_ns=json_dur_ns))
         return tuple(entries)
 
@@ -711,20 +716,24 @@ def parse_interventions(args: SimCliArgs) -> tuple[InterventionSpec, ...]:
                 suggested_fix='Provide [{"arm_id": "a", "changes": {"opt.fused_mc2": 2}}].',
                 code="SIM_CLI_INVALID_INTERVENTIONS",
             )
-        for item in loaded:
-            if not isinstance(item, dict):
-                continue
-            aid = str(item.get("arm_id") or "").strip()
-            raw_changes = item.get("changes")
-            if not aid or not isinstance(raw_changes, dict):
+        for raw in loaded:
+            try:
+                item = wire_mapping(raw, "invalid_intervention")
+                if "arm_id" not in item or not isinstance(label := item["arm_id"], str) or not label.strip():
+                    raise ValueError("invalid_arm_id")
+                aid = label.strip()
+                if "changes" not in item:
+                    raise ValueError("missing_intervention_changes")
+                raw_changes = wire_mapping(item["changes"], "invalid_intervention_changes")
+            except ValueError as exc:
                 raise invalid_value_error(
                     "interventions",
-                    item,
+                    raw,
                     reason="Each intervention entry requires 'arm_id' and 'changes' mapping.",
                     suggested_fix='Example: {"arm_id": "mc2_2", "changes": {"opt.fused_mc2": 2}}.',
                     code="SIM_CLI_INVALID_INTERVENTIONS",
-                )
-            spec_arm = intervene.config(aid, {str(k): v for k, v in raw_changes.items()})
+                ) from exc
+            spec_arm = intervene.config(aid, plain_json_object(raw_changes))
             arm_list.append(spec_arm)
             by_id[aid] = spec_arm
     for raw_arm in args.arms:
@@ -789,6 +798,35 @@ def parse_int_grid(raw: str | None, field_name: str) -> tuple[int, ...]:
     return tuple(values)
 
 
+def parse_override_grids(
+    raw_grids: Sequence[str],
+) -> tuple[tuple[str, tuple[PlainJsonValue, ...]], ...]:
+    """Parse repeatable ``KEY=V1,V2,...`` canonical override grids for ``sim sweep``."""
+    parsed: list[tuple[str, tuple[PlainJsonValue, ...]]] = []
+    for raw in raw_grids:
+        if "=" not in raw:
+            raise invalid_value_error(
+                "override_grid",
+                raw,
+                reason="Override grid entry must use 'KEY=V1,V2,...' format.",
+                suggested_fix="Pass e.g. --override-grid opt.engram_cpu_offload=false,true.",
+                code="SIM_CLI_INVALID_GRID",
+            )
+        key_raw, values_raw = raw.split("=", 1)
+        key = key_raw.strip()
+        tokens = parse_csv_tokens(values_raw)
+        if not key or not tokens:
+            raise invalid_value_error(
+                "override_grid",
+                raw,
+                reason="Override grid requires a non-empty dotted key and at least one comma-separated value.",
+                suggested_fix="Pass e.g. --override-grid opt.engram_cpu_offload=false,true.",
+                code="SIM_CLI_INVALID_GRID",
+            )
+        parsed.append((key, tuple(_parse_scalar_token(tok) for tok in tokens)))
+    return tuple(parsed)
+
+
 __all__ = [
     "CliUsageError",
     "build_spec_and_receipt",
@@ -800,4 +838,5 @@ __all__ = [
     "parse_csv_tokens",
     "parse_int_grid",
     "parse_interventions",
+    "parse_override_grids",
 ]

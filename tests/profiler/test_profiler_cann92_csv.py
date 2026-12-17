@@ -19,7 +19,6 @@ from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.profiler.analyze.inventory import inventory_profile
 from mindie_agent.profiler.analyze.segment import discover_rank_sources, find_csv_candidates
 from mindie_agent.profiler.sources.events import (

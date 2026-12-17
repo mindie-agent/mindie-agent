@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.contracts.vocabulary import (
     layout_contract_diagnostic,
     layout_contract_scope,

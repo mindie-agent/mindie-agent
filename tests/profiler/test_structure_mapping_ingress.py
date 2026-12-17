@@ -193,6 +193,28 @@ def test_structure_regeneration_never_implicitly_downgrades_shipping():
         )
 
 
+def test_logical_structure_has_no_execution_receipt_or_cohort_price():
+    services = _sim_export_services()
+    case = services.compose_case(
+        "qwen3-32b", hardware="a3", tp=1, layers=1, prompt_tokens=16, output_tokens=2,
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
+    logical = services.export_structure(case, phase="decode", tokens=1, context=16, expand_calls=False)
+    assert logical["execution"]["expand_calls"] is False
+    assert {node["boundary"] for node in logical["nodes"]} == {"semantic"}
+    assert "realized_execution_sha256" not in logical
+    physical = services.export_structure(case, phase="decode", tokens=1, context=16, expand_calls=True)
+    assert physical["spec_digest"] == logical["spec_digest"]
+    assert physical["graph_id"] != logical["graph_id"]
+    assert physical["realized_execution_sha256"]
+    assert {node["boundary"] for node in physical["nodes"]} == {"kernel"}
+    with pytest.raises(ValueError, match="cohort_comparison_requires_expanded_calls"):
+        services.compare_cohorts(case, {
+            "schema_version": "mindie-profile-structure-mapping/1",
+            "graph_id": logical["graph_id"], "declared_execution": logical["execution"], "windows": [],
+        })
+
+
 def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs():
     from mindie_agent.profiler.analyze.sim_structure_ingress import (
         _export_structure,
@@ -273,6 +295,14 @@ def test_draft_prepare_ingress_runs_cohort_comparison_and_surfaces_modeling_bugs
     assert cohort["prediction"]["representative_target_id"] == target_draft["node_id"]
     assert cohorts_cmp["law5"]["failed_predictions"] == 0
     assert cohorts_cmp["graph_id"] == exported["graph_id"]
+    assert cohort["prediction"]["per_call_ms"] * 1_000_000 == pytest.approx(cohort["predicted_per_call_us"] * 1000)
+    assert cohort["observed_per_call_us"] == pytest.approx((event.end_ns - event.start_ns) / 1000)
+    mapping = report["structure_mapping"]
+    with pytest.raises(ValueError, match="cohort_case_graph_id_mismatch"):
+        services.compare_cohorts(case, {**mapping, "graph_id": "sha256:" + "0" * 64})
+    changed = {**mapping["declared_execution"], "tokens": rows + 1}
+    with pytest.raises(ValueError, match="cohort_case_graph_id_mismatch"):
+        services.compare_cohorts(case, {**mapping, "declared_execution": changed})
 
     def broken_draft_export(case_doc, **kwargs):
         raise ValueError("matrix_geometry_invalid:draft_prefill.context_kv0.qkv_a:256,0,7168")

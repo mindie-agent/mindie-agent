@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import pytest
+from mindie_agent.sim.ir.op_enums import ExecutorMode
 from mindie_agent.sim.resolve import (
     ResidentMemoryReceipt,
     ResolvedScenario,
@@ -114,7 +115,7 @@ def test_slice2_mla_dsa_paged_kv_and_allocator_vs_kernel_block_split() -> None:
     # Ungated shared expert on A5 Nightly keeps fused_mc2=3 active.
     assert scenario.moe_comm.effective_fused_mc2 == 3
     assert scenario.moe_comm.megamoe_shared_expert_fusion is True
-    assert scenario.moe_comm.hccl_op_expansion_mode == "CCU_SCHED"
+    assert scenario.moe_comm.hccl_op_expansion_mode == ExecutorMode.AI_CPU.value
 
     # Sparse DSA bounds logical KV step read tokens by index_topk rather than full context or pool.
     step = resolve_step(scenario, DecodeRequest(bs=4, ctx=16384))

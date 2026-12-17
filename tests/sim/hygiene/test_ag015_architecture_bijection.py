@@ -66,7 +66,7 @@ def _build_minimal_valid_repo(root: Path) -> None:
     init_lines = [
         "from . import api as _api_ref",
         "__all__ = " + repr(init_all),
-        '_LAZY_SUBMODULES = frozenset({"api", "cli", "cohort_accuracy", "structure"})',
+        "_LAZY_SUBMODULES = " + repr(sorted(ag015.PUBLIC_ENTRYPOINT_CONTRACT["init_lazy_submodules"])),
         "_LAZY_ALIASES = " + repr(lazy_aliases),
     ]
     _write(root / "mindie_agent" / "sim" / "__init__.py", "\n".join(init_lines) + "\n")
@@ -87,14 +87,15 @@ def _build_minimal_valid_repo(root: Path) -> None:
     )
     _write(root / "mindie_agent" / "sim" / "solve.py", "SOLVE_OK = True\n")
     _write(root / "mindie_agent" / "sim" / "export.py", "EXPORT_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "public.py", "PUBLIC_OK = True\n")
     _write(root / "mindie_agent" / "sim" / "cohort_accuracy.py", "COHORT_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "structure.py", "STRUCT_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "structure_values.py", "SV_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "structure_contracts.py", "SC_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "structure_implementations.py", "SI_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "structure_subgraphs.py", "SS_OK = True\n")
-    _write(root / "mindie_agent" / "sim" / "subgraph_math.py", "SM_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "structure" / "__init__.py", "STRUCT_OK = True\n")
+    for package, module, symbol in (
+        ("agent", "efficiency", "project_efficiency"),
+        ("calibration", "bundle", "load_calibration_bundle"),
+    ):
+        directory = root / "mindie_agent" / "sim" / package
+        _write(directory / "__init__.py", f"from .{module} import {symbol}\n__all__ = ['{symbol}']\n")
+        _write(directory / f"{module}.py", f"def {symbol}(value): return value\n")
     for sub in ("__init__", "attention", "fusion", "matrix", "moe", "signatures", "vocabulary"):
         _write(root / "mindie_agent" / "sim" / "ir" / f"{sub}.py", "OK = True\n")
     for sub in ("__init__", "scoreboard", "subgraph_parity"):
@@ -164,14 +165,10 @@ def _build_minimal_valid_repo(root: Path) -> None:
                     "mindie_agent/sim/api.py",
                     "mindie_agent/sim/solve.py",
                     "mindie_agent/sim/export.py",
-                    "mindie_agent/sim/public.py",
                     "mindie_agent/sim/cohort_accuracy.py",
-                    "mindie_agent/sim/structure.py",
-                    "mindie_agent/sim/structure_values.py",
-                    "mindie_agent/sim/structure_contracts.py",
-                    "mindie_agent/sim/structure_implementations.py",
-                    "mindie_agent/sim/structure_subgraphs.py",
-                    "mindie_agent/sim/subgraph_math.py",
+                    "mindie_agent/sim/structure/**",
+                    "mindie_agent/sim/agent/**",
+                    "mindie_agent/sim/calibration/**",
                     "mindie_agent/sim/observations/**",
                 ],
                 "allowed_edges": ["L0_CONTRACTS", "L2_PROGRAM", "L3_OPERATORS", "DEV_TOOLS"],
@@ -263,6 +260,18 @@ def test_ag015_minimal_fixture_passes_and_bare_tree_fails_closed(tmp_path: Path)
     _write(bare / "mindie_agent" / "sim" / "lone.py", "X = 1\n")
     bare_findings = ag015.check_ag015(bare)
     assert any(v.rule == "AG015-A" and "docs/architecture/mindie-sim.md" in v.message for v in bare_findings)
+
+
+@pytest.mark.parametrize(("package", "module"), [("agent", "efficiency"), ("calibration", "bundle")])
+def test_sdk_reachability_requires_a_public_binding(tmp_path: Path, package: str, module: str) -> None:
+    _build_minimal_valid_repo(tmp_path)
+    init = tmp_path / "mindie_agent" / "sim" / package / "__init__.py"
+    # A private import alone must not rescue an unused implementation.
+    _write(init, init.read_text(encoding="utf-8").splitlines()[0] + "\n__all__ = []\n")
+    findings = ag015.check_ag015(tmp_path)
+    assert [(item.rule, item.path) for item in findings] == [
+        ("AG015-B", PurePosixPath(f"mindie_agent/sim/{package}/{module}.py")),
+    ]
 
 
 def test_ag015_a_catches_unmapped_phantom_overlap_mermaid_edge_and_bilingual_drift(

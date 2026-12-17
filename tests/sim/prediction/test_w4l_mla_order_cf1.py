@@ -61,8 +61,12 @@ def _eval_plan(
 def test_mla_sibling_order_and_c8kv_rotary_split() -> None:
     dsv41 = _eval_plan("deepseek-v4.1-flash", "Ascend950DT_9582", {"tp": 1, "dp": 4, "ep": 4, "layers": 4, "quant": "w8a8_dynamic", "stack_version": "v0.34.0rc1@f76408ca"}, sequences=8)
     ops41 = [k.occurrence_key[3] for k in dsv41.kernels_by_rank[0][1]]
-    assert ops41.index("s0.l0.kv_norm") < ops41.index("s0.l0.q_norm")
-    assert ops41.index("s0.l0.kv_rotary") < ops41.index("s0.l0.q_rotary")
+    # v0.34 dsa_v41._preprocess normalizes Q before _project_kv, then rotates Q
+    # after KV RoPE. _multistream_qkv preserves both dependencies with events.
+    assert (
+        ops41.index("s0.l0.q_norm") < ops41.index("s0.l0.kv_norm")
+        < ops41.index("s0.l0.kv_rotary") < ops41.index("s0.l0.q_rotary")
+    )
 
     dsv32 = _eval_plan("deepseek-v3.2", "Ascend910_9382", {"tp": 4, "dp": 1, "ep": 4, "layers": 4, "quant": "w8a8_dynamic", "stack_version": "nightly-main@a28bbccfd"})
     ops32 = [k.occurrence_key[3] for k in dsv32.kernels_by_rank[0][1]]
@@ -70,13 +74,24 @@ def test_mla_sibling_order_and_c8kv_rotary_split() -> None:
 
     glm52 = _eval_plan("glm-5.2", "Ascend910_9362", {"tp": 4, "dp": 1, "ep": 4, "layers": 4, "quant": "w8a8c8", "kv_cache_dtype": "int8", "indexer_kv_dtype": "int8", "stack_version": "nightly-main@a28bbccfd"})
     ropes = [k for k in glm52.kernels_by_rank[0][1] if k.occurrence_key[3].startswith("s0.l0.") and "InterleaveRope" in k.abi_binding.device_kernel_expansion]
-    assert [k.occurrence_key[3] for k in ropes] == ["s0.l0.q_rotary", "s0.l0.rotary"]
-    assert [tuple(k.input_ports[0].logical_shape) for k in ropes] == [(4, 16, 1, 64), (4, 1, 1, 64)]
-    assert [tuple(k.output_ports[0].logical_shape) for k in ropes] == [(4, 16, 1, 64), (4, 1, 1, 64)]
+    # Nightly sfa_v1 applies the KV rotation in the KV-cache branch before
+    # rotating the expanded query. Distinguish the siblings by their sources.
+    assert [k.input_ports[0].producer_op_id for k in ropes] == ["s0.l0.qkv_a_proj", "s0.l0.q_b"]
+    assert [tuple(k.input_ports[0].logical_shape) for k in ropes] == [(4, 1, 1, 64), (4, 16, 1, 64)]
+    assert [tuple(k.output_ports[0].logical_shape) for k in ropes] == [(4, 1, 1, 64), (4, 16, 1, 64)]
 
 
 def test_qsa_four_plane_row_stores_capability_gated() -> None:
     rc1 = _eval_plan("qwen3.8-flash-next", "Ascend910_9362", {"tp": 4, "dp": 1, "ep": 4, "layers": 4, "quant": "bf16", "stack_version": "v0.34.0rc1@f76408ca"})
     trkc = _eval_plan("qwen4-35b-a3b", "Ascend910_9362", {"tp": 4, "dp": 1, "ep": 4, "layers": 4, "quant": "bf16", "stack_version": "qwen4-35b-a3b@cd01a021"})
-    assert Counter(s for k in rc1.kernels_by_rank[0][1] for s in k.abi_binding.device_kernel_expansion)["_store_qsa_rows_kernel"] == 4
-    assert Counter(s for k in trkc.kernels_by_rank[0][1] for s in k.abi_binding.device_kernel_expansion)["_store_qsa_rows_kernel"] == 2
+    # Both shipping profiles enable split BF16 stores. Check each plane
+    # independently so a duplicated launch cannot mask an omitted store.
+    for plan in (rc1, trkc):
+        launches = Counter(
+            k.occurrence_key[-1] for k in plan.kernels_by_rank[0][1]
+            for symbol in k.abi_binding.device_kernel_expansion if symbol == "_store_qsa_rows_kernel"
+        )
+        assert launches == Counter({
+            "s0.l3.kv_cache_store_k": 1, "s0.l3.kv_cache_store": 1,
+            "s0.l3.index_cache_store_raw": 1, "s0.l3.index_cache_store": 1,
+        })

@@ -176,16 +176,28 @@ from mindie_agent.sim.ir.modeling_contracts import (
 )
 from mindie_agent.sim.ir.modeling_contracts import ModelingReport as ModelingReport
 from mindie_agent.sim.ir.step_plan import StepPlan as StepPlan
-from mindie_agent.sim.modeling import build_modeling_report as build_modeling_report
+from mindie_agent.sim.modeling import (
+    ContractionStage,
+    FormulaCubeMode,
+    FormulaKernelEvaluation,
+    FormulaKernelSpec,
+    FormulaLinkTier,
+    FormulaPipe,
+    FormulaPrecision,
+    FormulaStage,
+    FormulaTensorSpec,
+    RooflineRegime,
+    RooflineScorecard,
+    RooflineTier,
+    RooflineVerdict,
+    VectorKind,
+    VectorStage,
+    build_formula_kernel_from_math,
+    build_modeling_report,
+    evaluate_formula_kernel,
+    score_measured_kernel,
+)
 from mindie_agent.sim.modeling.comparison import compare_plans as compare_plans
-from mindie_agent.sim.modeling.formula import (
-    FormulaKernelEvaluation as FormulaKernelEvaluation,
-)
-from mindie_agent.sim.modeling.formula import FormulaKernelSpec as FormulaKernelSpec
-from mindie_agent.sim.modeling.formula import FormulaTensorSpec as FormulaTensorSpec
-from mindie_agent.sim.modeling.formula import (
-    evaluate_formula_kernel as evaluate_formula_kernel,
-)
 from mindie_agent.sim.modeling.static_gamma import (
     GammaPreparation as GammaPreparation,
 )
@@ -345,12 +357,18 @@ __all__ = (
     "CacheState",
     "CanonicalOriginSpine",
     "Case",
+    "ContractionStage",
     "DenoiserPlan",
     "DenoiserStageSchedule",
     "DenoiserStepPlan",
     "DualTrackBoundSummary",
+    "FormulaCubeMode",
     "FormulaKernelEvaluation",
     "FormulaKernelSpec",
+    "FormulaLinkTier",
+    "FormulaPipe",
+    "FormulaPrecision",
+    "FormulaStage",
     "FormulaTensorSpec",
     "GammaPreparation",
     "JointOffloadAndEplbConstraints",
@@ -364,12 +382,18 @@ __all__ = (
     "OperatorFormulaSpec",
     "PortRef",
     "ResolvedLayerGeometry",
+    "RooflineRegime",
+    "RooflineScorecard",
+    "RooflineTier",
+    "RooflineVerdict",
     "SharedKvSource",
     "Software",
     "StaticGammaCandidate",
     "StepPlan",
     "StepRequest",
     "SubgraphParityChecker",
+    "VectorKind",
+    "VectorStage",
     "VisionEncoderGeometry",
     "acquire_coordinator_host_queue_lease",
     "active_dcp_degree",
@@ -377,6 +401,7 @@ __all__ = (
     "build_bench_plan",
     "build_diffusion_graph",
     "build_dit_denoiser_graph",
+    "build_formula_kernel_from_math",
     "build_gemm_logical",
     "build_modeling_report",
     "build_packets",
@@ -447,6 +472,7 @@ __all__ = (
     "run_operator_onboarding",
     "run_service_replay",
     "run_sku_onboarding",
+    "score_measured_kernel",
     "score_vertical_drilldown",
     "seal_model_traffic",
     "set_input_ports_logical",

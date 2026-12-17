@@ -21,7 +21,7 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
 )
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import validate_hbm_rw_alpha
 from mindie_agent.sim.schema.runtime_contracts import RuntimeEnvironmentDeclaration, Software
@@ -129,7 +129,7 @@ def test_hccl_bytes_agree_across_case_codec_and_fabric():
             overrides={"env.stack": stack},
             admission_tier="structural_probe",
         )
-        bridged_case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(launch_spec))
+        bridged_case = resolve_deployment(resolve_scenario(launch_spec)).as_case()
         assert resolve_runtime_env_semantics(bridged_case.runtime, "A3").hccl_buffsize_mib == 200
     case = Software(
         environment=Slot.of(
@@ -151,7 +151,7 @@ def test_hccl_bytes_agree_across_case_codec_and_fabric():
     )
     assert launch_spec_cfg.env.hccl_buffsize_mib == 1024
     assert launch_spec_cfg.env.hccl_buffsize_ep_mib == 1536
-    bridged_cfg, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(launch_spec_cfg))
+    bridged_cfg = resolve_deployment(resolve_scenario(launch_spec_cfg)).as_case()
     cfg_rt = resolve_runtime_env_semantics(bridged_cfg.runtime, "A5")
     assert cfg_rt.effective_buffsize_bytes("tp") == 1024**3
     assert cfg_rt.effective_buffsize_bytes("ep") == 1536 * 1024**2

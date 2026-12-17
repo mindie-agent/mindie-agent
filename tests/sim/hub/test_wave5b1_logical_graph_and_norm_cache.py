@@ -13,16 +13,20 @@
 from dataclasses import fields, replace
 
 import pytest
+from _support.clean_step import build_clean_spec
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub import spine as spine_module
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import DecodeRequest
 from tests.sim.hub._fixtures import compile_hub_step
 from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
@@ -198,10 +202,15 @@ def test_body_structure_exports_default_mechanisms(qwen_step) -> None:
 
 
 def test_body_replay_accepts_the_external_analysis_input() -> None:
-    request = replace(_STEP, scope="body")
-    spine, _, plan = _compile("qwen3-32b", "Ascend950DT_9582", request)
+    spec = build_clean_spec("qwen3-32b", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE, "layers": 1, "tp": 2, "quant": "bf16", "runtime_stack": "vllm_ascend",
+    })
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=_STEP.context))
+    compiled = compile_logical_step(step, scope="body")
+    plan = compiled.physical_plan
+    spine = CanonicalOriginSpine(compiled.build_result.deployment)
     consumers = [op for _, ops in plan.kernels_by_rank for op in ops if "analysis_input" in op.data_deps]
     activations = [port for op in consumers for port in op.input_ports if port.port_name == "activation"]
     assert activations
     assert all(not port.producer_op_id for port in activations)
-    assert spine.evaluate(plan, request.scope).summary.step_span_us > 0
+    assert spine.evaluate(plan, "body").summary.step_span_us > 0

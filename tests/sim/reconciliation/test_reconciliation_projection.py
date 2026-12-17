@@ -96,7 +96,7 @@ from mindie_agent.sim.reconciliation.campaign_integrity import nominal_spec_for_
 from mindie_agent.sim.reconciliation.contracts import CampaignIntegrityError, TraceStep
 from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.spec import (
@@ -498,7 +498,7 @@ def test_inv_obs_invariance_for_nominal_indexer(capture: ProfilerCapture) -> Non
         admission_tier="structural_probe",
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     request = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
     compiler_codes = {
         CanonicalOriginSpine.compile_physical_plan.__code__,

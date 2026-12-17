@@ -23,8 +23,12 @@ from mindie_agent.sim.backends.abi_registry import (
     OperandPortSig,
     default_abi_registry,
 )
+from mindie_agent.sim.catalog import load_model
+from mindie_agent.sim.catalog.cache_format import resolve_layer_cache_abis
+from mindie_agent.sim.catalog.cache_index import index_row_parts, index_selection_cost
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, SourceLogicalAbi
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.hub.quant_resolver import resolve_checkpoint_quant
 from mindie_agent.sim.hub.spine import (
     SimulationAdmissionMode,
     StepRequest,
@@ -35,8 +39,11 @@ from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams, Paged
 from mindie_agent.sim.ir.logical_graph import LogicalOpAttributes, LogicalOpNode
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, tensor_port_scale_demand
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.cache_representation import _region_format_and_parts
 from mindie_agent.sim.prediction.operators.paged_mla import PAGED_MLA_LEAF
-from mindie_agent.sim.schema.common import UnmodeledCapabilityError
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.model_types import CacheRegionFormatSpec, LayerCacheRegionEntry
+from mindie_agent.sim.schema.parallel import ParallelSpec
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A3_9362 = "Ascend910_9362"
@@ -121,12 +128,22 @@ def test_turboquant_v4_routes_to_cann_mqsmla_end_to_end(model_id: str, bs: int) 
     )
     _, kernels = plan.kernels_by_rank[0]
     attn_ops = [op for op in kernels if op.occurrence_key[-1].endswith(".attn")]
-    assert len(attn_ops) == 4
-    for op in attn_ops:
+    assert [op.occurrence_key[-1] for op in attn_ops] == [f"s0.l{layer}.attn" for layer in range(4)]
+    for layer, op in enumerate(attn_ops):
+        assert isinstance(op.spec, AttentionKernelSpec)
+        # The Flash checkpoint starts with two SWA-only layers. Mode 3
+        # compresses only the long KV bank, so these bind BF16 FIA.
+        if model_id == "deepseek-v4-flash-0731" and layer < 2:
+            assert op.abi_binding.implementation_id == "mla_decode"
+            assert op.abi_binding.aclnn_symbol == cann_symbols.FusedInferAttentionScore
+            assert op.abi_binding.device_kernel_expansion == ("FusedInferAttentionScore",)
+            assert op.spec.variant == "mla_decode" and not op.spec.paged.present
+            assert op.spec.fa_quant_mode == "none"
+            assert op.spec.kv_dtype is DTypeCode.BF16
+            continue
         assert op.abi_binding.implementation_id == "cann_mixed_quant_sparse_flash_mla"
         assert op.abi_binding.aclnn_symbol == cann_symbols.MixedQuantSparseFlashMla
         assert op.abi_binding.device_kernel_expansion == ("MixedQuantSparseFlashMla",)
-        assert isinstance(op.spec, AttentionKernelSpec)
         assert op.spec.variant == "paged_mla"
         assert op.spec.paged.present
         assert op.spec.fa_quant_mode == "turboquant_v4"
@@ -269,7 +286,7 @@ def test_turboquant_abi_and_leaf_guards_stay_fail_closed() -> None:
 @pytest.mark.parametrize("model_id", ["deepseek-v4-flash-0731", "deepseek-v4-pro-0813"])
 @pytest.mark.parametrize("bs", [1, 4])
 def test_a5_mxfp8_index_query_quantize_pair_packs_e8m0_scales(model_id: str, bs: int) -> None:
-    """A5 MXFP8 index_query_quantize pair-packs E8M0 scales to _MX_SCALE_PACK=2 with full conservation."""
+    """A5 uses paired MX scales for the projection and FP32 descales for its query."""
     plan = _compile_and_eval(
         model_id,
         _A5_9582,
@@ -283,25 +300,113 @@ def test_a5_mxfp8_index_query_quantize_pair_packs_e8m0_scales(model_id: str, bs:
         kv_cache_dtype="bf16",
     )
     _, kernels = plan.kernels_by_rank[0]
-    iq_ops = [op for op in kernels if op.occurrence_key[-1].endswith(".index_query_quantize")]
-    assert iq_ops
-    for op in iq_ops:
-        payload = next(port for port in op.output_ports if port.port_name == "payload")
-        scales = next(port for port in op.output_ports if port.port_name == "index_scales")
-        rows = payload.logical_shape[0]
-        demand = tensor_port_scale_demand(payload)
-        assert demand.present
-        assert payload.scale_dtype is DTypeCode.FP8_E8M0
-        assert payload.scale_shape == (rows, 2)
-        assert payload.scale_bytes == rows * 2 == demand.value.required_physical_scale_bytes
-        assert scales.logical_shape == (rows, 1)
-        assert scales.physical_shape == (rows, 2)
-        assert scales.payload_bytes == rows
-        assert scales.physical_bytes == rows * 2
+    by_id = {op.occurrence_key[-1]: op for op in kernels}
+    # Each model has one ratio-4 indexer among its first four layers.
+    projection = by_id["s0.l2.index_q"]
+    mx = {p.port_name: p for p in projection.input_ports}
+    payload, scales = mx["payload"], mx["activation_scales"]
+    rank = {"deepseek-v4-flash-0731": 1024, "deepseek-v4-pro-0813": 1536}[model_id]
+    assert payload.logical_shape == (bs, rank)
+    assert payload.producer_op_id == scales.producer_op_id
+    assert payload.dtype is DTypeCode.FP8_E4M3
+    assert payload.scale_dtype is scales.dtype is DTypeCode.FP8_E8M0
+    assert payload.scale_shape == scales.physical_shape == (bs, rank // 64, 2)
+    demand = tensor_port_scale_demand(payload).value
+    assert demand.group_size == 32 and demand.pack_multiple == 2
+    assert payload.scale_bytes == scales.physical_bytes == demand.required_physical_scale_bytes == bs * (rank // 32)
+    # Reading one logical group still transfers a whole two-byte scale pair.
+    first_group = tensor_port_scale_demand(payload, box=((0, bs), (0, 32))).value
+    assert first_group.required_logical_scale_bytes == bs
+    assert first_group.required_physical_scale_bytes == bs * 2
+
+    # Both pinned stacks use A5 DeviceOperator.indexer_quantize_query and
+    # prepare_dsa_indexer_query_scale after the projection and basis transform.
+    query = {p.port_name: p for p in by_id["s0.l2.index_query_quantize"].output_ports}
+    q, descale = query["payload"], query["activation_scales"]
+    assert q.dtype is DTypeCode.FP8_E4M3
+    assert q.logical_shape == (bs * 64, 128)
+    assert q.scale_dtype is descale.dtype is DTypeCode.FP32
+    assert descale.logical_shape == descale.physical_shape == (bs * 64, 1)
+    assert descale.payload_bytes == descale.physical_bytes == q.scale_bytes == bs * 64 * 4
+    assert tensor_port_scale_demand(q).value.required_physical_scale_bytes == descale.physical_bytes
+
+
+@pytest.mark.parametrize(("transport", "payload", "scale", "packing", "group", "data_bytes", "scale_bytes"), [
+    (DTypeCode.MXFP4, DTypeCode.UINT8, DTypeCode.FP8_E8M0, 2, 32, 64, 4),
+    (DTypeCode.MXFP8, DTypeCode.FP8_E4M3, DTypeCode.FP8_E8M0, 1, 32, 128, 4),
+    (DTypeCode.FP8_E4M3, DTypeCode.FP8_E4M3, DTypeCode.FP32, 1, 128, 128, 4),
+    (DTypeCode.INT8, DTypeCode.INT8, DTypeCode.FP16, 1, 128, 128, 2),
+])
+def test_index_cache_planes_and_incremental_reads_agree(
+    transport: DTypeCode, payload: DTypeCode, scale: DTypeCode, packing: int,
+    group: int, data_bytes: int, scale_bytes: int,
+) -> None:
+    source = load_model("deepseek-v4.1-flash")
+    quant = replace(source.quant.value, index_dtype=transport.value, index_scale_dtype=scale.value)
+    model = replace(source, quant=Slot.of(quant))
+    layer = next(p for p in model.layer_plans if p.owns_index_k and p.compress_ratio == 2)
+    assert layer.index_dim == 128
+    binding = resolve_checkpoint_quant(model, hw_family="a5", index_cache_dtype=transport.value).cache_state_abi
+    assert binding.index_cache_dtype == Slot.of(transport)
+    assert binding.index_scale_dtype == Slot.of(scale)
+    cache, = (
+        state for state in resolve_layer_cache_abis(model, layer, ParallelSpec())
+        if state.component_role == "index_k"
+    )
+    data, scales = cache.planes
+    assert (data.dtype, data.packed_elements, scales.dtype) == (payload, packing, scale)
+    assert (data.exact_bytes(), scales.exact_bytes()) == (data_bytes, scale_bytes)
+    assert scales.logical_shape[-1] == 128 // group
+    fmt, parts = _region_format_and_parts(model, "index_k", 128, plan=layer)
+    assert (fmt.dtype, fmt.scale_dtype, fmt.packed_elements, fmt.group_size) == (
+        payload.value, scale.value, packing, group,
+    )
+    assert parts == (data_bytes, scale_bytes, 0)
+    for context, rows, new_rows in ((512, 256, 0), (513, 257, 1)):
+        cost = index_selection_cost(model, layer, context_tokens=Slot.of(context), query_tokens=Slot.of(1))
+        assert cost.index_read_bytes == rows * (data_bytes + scale_bytes)
+        assert cost.cache_write_bytes == new_rows * (data_bytes + scale_bytes)
+
+
+def test_mx_index_rows_round_each_plane_independently_and_reject_non_exponent_scales() -> None:
+    source = load_model("deepseek-v4.1-flash")
+    quant = replace(source.quant.value, index_dtype="mx_fp4", index_scale_dtype="none")
+    model = replace(source, quant=Slot.of(quant))
+    assert index_row_parts(model, 0) == (0, 0, 0)
+    assert index_row_parts(model, 31) == (16, 1, 0)
+    assert index_row_parts(model, 32) == (16, 1, 0)
+    assert index_row_parts(model, 33) == (17, 2, 0)
+    invalid = replace(model, quant=Slot.of(replace(quant, index_scale_dtype="fp32")))
+    with pytest.raises(ModelingError, match="index_mx_scale_must_be_e8m0"):
+        index_row_parts(invalid, 128)
+
+
+def test_shared_index_cache_uses_the_owners_mx_planes_and_phase_specific_alignment() -> None:
+    source = load_model("deepseek-v4.1-flash")
+    owner, reader = source.layer_plans[2:4]
+    assert reader.index_k_owner_layer_id == owner.index
+    declaration = CacheRegionFormatSpec(
+        "index_k:decode", dtype="mxfp4", group_size=32, scale_dtype="e8m0", alignment=16,
+    )
+    policy = replace(source.cache_policy, layer_cache_representations=(
+        LayerCacheRegionEntry(owner.index, (declaration,)),
+    ))
+    model = replace(source, cache_policy=policy)
+    for layer in (owner, reader):
+        fmt, parts = _region_format_and_parts(model, "index_k", 128, plan=layer, phase="decode")
+        assert parts == (64, 4, 12)
+        assert (fmt.packed_elements, fmt.group_size, fmt.row_bytes(128)) == (2, 32, 80)
+        assert index_row_parts(model, 128, plan=Slot.of(layer), phase="prefill") == index_row_parts(
+            source, 128, plan=Slot.of(owner), phase="prefill",
+        )
+    for conflict in (replace(declaration, group_size=64), replace(declaration, packed_elements=2)):
+        bad_policy = replace(policy, layer_cache_representations=(LayerCacheRegionEntry(owner.index, (conflict,)),))
+        with pytest.raises(ModelingError, match="index_mx_group_or_packing_invalid"):
+            index_row_parts(replace(model, cache_policy=bad_policy), 128, plan=Slot.of(reader), phase="decode")
 
 
 def test_non_turboquant_mla_and_non_e8m0_scales_unchanged() -> None:
-    """BF16 MLA and FP16 index scale shapes stay completely untouched."""
+    """BF16 cache paths retain the per-model attention ABI."""
     dsv4_bf16 = _compile_and_eval(
         "deepseek-v4-pro-0813", _A3_9382, tokens=4, context=512,
         tp=2, dp=2, ep=4, layers=4, quant="w8a8_dynamic", kv_cache_dtype="bf16",
@@ -316,15 +421,43 @@ def test_non_turboquant_mla_and_non_e8m0_scales_unchanged() -> None:
     attn_glm = [op for op in glm_bf16.kernels_by_rank[0][1] if op.occurrence_key[-1].endswith(".attn")]
     assert attn_glm and all(op.abi_binding.aclnn_symbol == cann_symbols.SparseFlashAttentionVllm for op in attn_glm)
 
-    a5_fp16_idx = _compile_and_eval(
-        "deepseek-v4-flash-0731", _A5_9582, tokens=1, context=528,
-        tp=2, dp=1, ep=2, layers=4, quant="w4a8_mxfp4",
+
+@pytest.mark.parametrize(("sku", "quant", "payload_dtype", "scale_dtype", "scale_bytes"), [
+    (_A3_9382, "w8a8_dynamic", DTypeCode.INT8, DTypeCode.FP16, 128),
+    (_A5_9582, "w4a8_mxfp4", DTypeCode.FP8_E4M3, DTypeCode.FP32, 256),
+])
+def test_v4_query_scale_view_matches_device_operator(
+    sku: str, quant: str, payload_dtype: DTypeCode, scale_dtype: DTypeCode, scale_bytes: int,
+) -> None:
+    # DeviceOperator.indexer_quantize_query casts scales only on the INT8 path.
+    plan = _compile_and_eval(
+        "deepseek-v4-flash-0731", sku, tokens=1, context=528,
+        tp=2, dp=1, ep=2, layers=4, quant=quant,
     )
-    iq = next(op for op in a5_fp16_idx.kernels_by_rank[0][1] if op.occurrence_key[-1].endswith(".index_query_quantize"))
+    by_id = {op.occurrence_key[-1]: op for op in plan.kernels_by_rank[0][1]}
+    iq = by_id["s0.l2.index_query_quantize"]
+    payload = next(port for port in iq.output_ports if port.port_name == "payload")
     scales = next(port for port in iq.output_ports if port.port_name == "activation_scales")
-    assert scales.dtype is DTypeCode.FP16
-    assert scales.logical_shape == scales.physical_shape == (1, 64, 1)
-    assert scales.physical_bytes == 128
+    # The basis transform flattens the token and head axes for quantization.
+    # The QLI V2 tiler requires per-head scales with the final Q axis removed.
+    assert payload.logical_shape == payload.physical_shape == (64, 128)
+    assert payload.dtype is payload_dtype
+    assert scales.dtype is payload.scale_dtype is scale_dtype
+    assert scales.logical_shape == scales.physical_shape == (64, 1)
+    assert scales.physical_bytes == payload.scale_bytes == scale_bytes
+    indexer = by_id["s0.l2.indexer"]
+    query = next(port for port in indexer.input_ports if port.port_name == "q")
+    q_descale = next(port for port in indexer.input_ports if port.port_name == "q_descale")
+    assert query.logical_shape == (1, 64, 128) and query.dtype is payload_dtype
+    assert q_descale.logical_shape == q_descale.physical_shape == (1, 64)
+    assert q_descale.dtype is scale_dtype and q_descale.physical_bytes == scale_bytes
+    assert query.producer_op_id == q_descale.producer_op_id == iq.occurrence_key[-1]
+    assert (query.producer_port_name, q_descale.producer_port_name) == ("payload", "activation_scales")
+    key, key_scale = (next(p for p in indexer.input_ports if p.port_name == role) for role in ("k", "k_descale"))
+    assert key.logical_shape == (529 // 4, 128)
+    assert key_scale.logical_shape == (529 // 4,)
+    assert key.dtype is payload_dtype and key_scale.dtype is scale_dtype
+    assert key.producer_kind == key_scale.producer_kind == "persistent_buffer"
 
 
 def test_mx_transpose_batchmatmul_rejects_misaligned_or_misordered_scale_planes() -> None:

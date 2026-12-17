@@ -36,11 +36,6 @@ from mindie_agent.workflows.calibrate_stack import (
     discover_calibration_bundle,
     load_calibration_bundle,
 )
-from mindie_agent.workflows.model_advisor import (
-    _validate_and_load_calibration_bundle,
-    resolve_sku_profile,
-)
-from mindie_agent.workflows.model_ceiling import validate_calibration_overlay
 from tests.property_guards.conftest import ASSETS, property_examples, tree_digest
 
 SKU = "Ascend910_9382"
@@ -111,11 +106,6 @@ def test_pg02_sealed_member_tampering(tmp_path):
     seal = _write_bundle(portable)
     assert load_calibration_bundle(portable).bundle_sha256 == seal
     assert load_sim_bundle(portable, target_sku=SKU)["bundle_sha256"] == seal
-    assert validate_calibration_overlay(portable, skus=(SKU,))[SKU]["bundle_sha256"] == seal
-    advisor = _validate_and_load_calibration_bundle(
-        portable, sku_profile=resolve_sku_profile(SKU), allow_cross_sku_overlay=False,
-    )
-    assert advisor["bundle_sha256"] == seal
 
     spec = load_sku_hardware_spec(SKU)
     env = FitEnvironment(SKU, "9.3", "26.2.rc1", "pg-env", spec["nominal_clock_mhz"])

@@ -10,25 +10,28 @@
 
 """Grouped expert geometry, vector pairing and physical data movement."""
 
-import os
 from collections import Counter
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
+from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, LeafStageSpec
 from mindie_agent.sim.ir.leaf_specs import (
     GroupedMatrixParams,
     MatrixKernelSpec,
     MxQuantEpilogueParams,
 )
+from mindie_agent.sim.ir.op_enums import TransferPipe
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, matrix_geometry_flops
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_MOE_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
+from tests.sim._support.modes import live_npu_enabled
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
@@ -43,7 +46,11 @@ _V1 = symbols.GroupedMatmulSwigluQuant
 _DQ = symbols.DequantSwigluQuant
 
 
-def _run(sku, spec, rows, symbol=symbols.GroupedMatmulV5, expansion=()):
+def _run(
+    sku: str, spec: MatrixKernelSpec, rows: tuple[int, ...], symbol: str = symbols.GroupedMatmulV5,
+    expansion: tuple[str, ...] = (),
+) -> LeafExecutionProgram:
+    variant: Literal["grouped_gemm", "dequant_swiglu_quant", "grouped_swiglu_quant"]
     impl, variant = "grouped_gemm", "grouped_gemm"
     if symbol == _DQ:
         impl, variant = symbol, "dequant_swiglu_quant"
@@ -67,18 +74,18 @@ def _run(sku, spec, rows, symbol=symbols.GroupedMatmulV5, expansion=()):
     return leaf
 
 
-def _stage(leaf, name):
+def _stage(leaf: LeafExecutionProgram, name: str) -> LeafStageSpec:
     return next(stage for stage in leaf.stages if stage.stage_id == name)
 
 
-def _units(leaf, pipe):
+def _units(leaf: LeafExecutionProgram, pipe: str) -> set[int]:
     return {unit for stage in leaf.stages for p in stage.placement if p.pipe == pipe for unit in p.units}
 
 
 @pytest.mark.live_npu
 @pytest.mark.case_timeout(85)
-@pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="requires an assigned Ascend die")
-def test_live_grouped_matmul_preserves_empty_experts_and_row_boundaries():
+@pytest.mark.skipif(not live_npu_enabled(), reason="requires an assigned Ascend die")
+def test_live_grouped_matmul_preserves_empty_experts_and_row_boundaries() -> None:
     visible_live_phy_ids()
     torch, npu = require_live_npu()
     sku = torch.npu.get_device_name(torch.npu.current_device())
@@ -98,7 +105,7 @@ def test_live_grouped_matmul_preserves_empty_experts_and_row_boundaries():
     assert leaf.total_work.hbm_write_bytes == out.numel() * out.element_size()
 
 
-def test_a3_decode_strips_preserve_base_tile_sized_accumulator_ring():
+def test_a3_decode_strips_preserve_base_tile_sized_accumulator_ring() -> None:
     leaf = _run(_A3, _Q, (1, 1))
     assert len(_units(leaf, "aic")) == 8
     assert len(_units(leaf, "aiv")) == 8
@@ -113,7 +120,7 @@ def test_a3_decode_strips_preserve_base_tile_sized_accumulator_ring():
     assert len(_units(_run(_A3, replace(_Q, layout_b="ND"), (1, 1)), "aic")) == 20
 
 
-def test_a5_mix_streams_int32_to_ub_and_publishes_once():
+def test_a5_mix_streams_int32_to_ub_and_publishes_once() -> None:
     leaf = _run(_A5, _Q, (8,))
     assert _stage(leaf, "fixpipe_to_ub").work.fixpipe_bytes == 8 * _Q.n * 4
     assert len(_units(leaf, "aiv")) == 2 * len(_units(leaf, "aic"))
@@ -122,7 +129,7 @@ def test_a5_mix_streams_int32_to_ub_and_publishes_once():
     assert not leaf.memory_delta.workspace_peak_bytes
 
 
-def test_a5_gate_up_share_owner_without_losing_a_product():
+def test_a5_gate_up_share_owner_without_losing_a_product() -> None:
     rows = (16, 16)
     cgmct = _run(_A5, _Q, rows, _FUSED)
     tensor = _run(_A5, _Q, rows, _FUSED, ("TensorApiV3",))
@@ -139,7 +146,7 @@ def test_a5_gate_up_share_owner_without_losing_a_product():
     assert not mx.memory_delta.workspace_peak_bytes
 
 
-def test_a5_mx_tail_splits_respect_empty_trailing_expert_and_mx_bank():
+def test_a5_mx_tail_splits_respect_empty_trailing_expert_and_mx_bank() -> None:
     spec = replace(_MX, dtype_b=DTypeCode.FP4_E2M1)
     split = _run(_A5, spec, (1,))
     unsplit = _run(_A5, spec, (1, 0))
@@ -150,15 +157,23 @@ def test_a5_mx_tail_splits_respect_empty_trailing_expert_and_mx_bank():
     for leaf in (split, unsplit, aligned):
         assert sum(t.amount for t in leaf.total_work.extended if t.pipe == "ub_write_bytes") == spec.n * spec.k
         assert 0 < leaf.total_work.total_aiv_ops < spec.n * spec.k
-        assert sum(t.amount for t in leaf.total_work.extended if t.pipe == "mte3_ub_l1") == spec.n * spec.k
-        assert leaf.total_work.mte2_aiv_bytes == spec.n * spec.k // 2
-        assert leaf.total_work.mte2_aic_bytes >= spec.n * spec.k // 32
         assert leaf.memory_delta.l0b_peak_bytes == 2 * 256 * 128
-        assert leaf.memory_delta.l0c_peak_bytes == 2 * 16 * 256 * 4
         assert leaf.total_work.total_aic_flops == 2 * 16 * spec.k * spec.n
+    # V310 HandleMxA8W4Scale gathers valid pairs into UB and publishes a
+    # 4096-K scale window. BasicApiV1 reserves one full FP32 L0C bank.
+    lookup_bytes = resolve_hardware_env(_A5).microarch.value.aiv_count * 128 * 2
+    for leaf, groups, tiles in ((split, 1, 32), (unsplit, 2, 16)):
+        assert sum(t.amount for t in leaf.total_work.extended if t.pipe == TransferPipe.MTE3_UB_L1.value) == spec.n * (spec.k + 4096 // 32)
+        assert leaf.total_work.mte2_aiv_bytes == spec.n * (spec.k // 2 + spec.k // 32) + lookup_bytes
+        assert leaf.total_work.mte2_aic_bytes == groups * 8 + tiles * (spec.k + spec.k // 32)
+        assert leaf.memory_delta.l0c_peak_bytes == 256 * 256 * 4
+    assert sum(t.amount for t in aligned.total_work.extended if t.pipe == TransferPipe.MTE3_UB_L1.value) == spec.n * spec.k
+    assert aligned.total_work.mte2_aiv_bytes == spec.n * spec.k // 2
+    assert aligned.total_work.mte2_aic_bytes >= spec.n * spec.k // 32
+    assert aligned.memory_delta.l0c_peak_bytes == 2 * 16 * 256 * 4
 
 
-def test_a3_msd_splits_activation_but_s8s4_expands_the_full_bank():
+def test_a3_msd_splits_activation_but_s8s4_expands_the_full_bank() -> None:
     spec = replace(_Q, dtype_b=DTypeCode.INT4)
     rows = (32, 0)
     msd = _run(_A3, spec, rows, _FUSED)
@@ -173,7 +188,7 @@ def test_a3_msd_splits_activation_but_s8s4_expands_the_full_bank():
         assert _stage(expanded, "bank_ready").latency_ms > 0
 
 
-def test_a3_v1_serial_threshold_and_v2_strip_overlap():
+def test_a3_v1_serial_threshold_and_v2_strip_overlap() -> None:
     limit = 64 * 1024**2 // (2 * 4 * _Q.n)
     small = _run(_A3, _Q, (2 * limit,), _V1)
     split = _run(_A3, _Q, (2 * limit + 1,), _V1)
@@ -184,7 +199,7 @@ def test_a3_v1_serial_threshold_and_v2_strip_overlap():
     assert any(e.src_stage == "cube" and e.dst_stage == "cube_1" for e in v2.sync_edges)
 
 
-def test_a3_dequant_pack_before_core_assignment_and_cut_group():
+def test_a3_dequant_pack_before_core_assignment_and_cut_group() -> None:
     spec = replace(_Q, dtype_a=DTypeCode.INT32)
     for rows, expected in [((12,), 3), ((512,), 36), ((8,) * 32, 40)]:
         leaf = _run(_A3, spec, rows, _DQ)
@@ -194,7 +209,7 @@ def test_a3_dequant_pack_before_core_assignment_and_cut_group():
 
 
 @pytest.mark.parametrize("dtype", [DTypeCode.INT32, DTypeCode.BF16, DTypeCode.FP16])
-def test_a5_dequant_not_full_consumes_fp32_workspace_once_per_direction(dtype):
+def test_a5_dequant_not_full_consumes_fp32_workspace_once_per_direction(dtype: DTypeCode) -> None:
     for width in (5120, 5128):
         spec = replace(_Q, dtype_a=dtype, n=2 * width, mx_quant=Slot.of(
             MxQuantEpilogueParams(epilogue_quant_dtype=DTypeCode.FP8_E4M3)))
@@ -204,7 +219,7 @@ def test_a5_dequant_not_full_consumes_fp32_workspace_once_per_direction(dtype):
                    for a in stage.hbm_accesses) == (8 * width * 4 if width > 5120 else 0)
 
 
-def test_concurrent_banks_evict_weights_but_single_strip_bypasses_them():
+def test_concurrent_banks_evict_weights_but_single_strip_bypasses_them() -> None:
     spec = replace(_Q, n=256, k=65536)
     one = _run(_A3, spec, (256,))
     many = _run(_A3, spec, (256,) * 32)
@@ -216,7 +231,7 @@ def test_concurrent_banks_evict_weights_but_single_strip_bypasses_them():
     assert a.hit_bytes > 0
 
 
-def test_mx_scales_do_not_activate_the_full_bank_without_a_histogram():
+def test_mx_scales_do_not_activate_the_full_bank_without_a_histogram() -> None:
     from mindie_agent.sim.ir.leaf_linkage import ScalePlane, TensorPortContract
     from mindie_agent.sim.prediction.operators.grouped_moe.leaf import _groups
 
@@ -246,7 +261,7 @@ def test_mx_scales_do_not_activate_the_full_bank_without_a_histogram():
     )
 
 
-def test_grouped_fp8_reads_k_block_activation_scales_and_active_weight_banks_separately():
+def test_grouped_fp8_reads_k_block_activation_scales_and_active_weight_banks_separately() -> None:
     from mindie_agent.sim.ir.leaf_linkage import ScalePlane, TensorPortContract
 
     m, n, k, banks = 7, 256, 2048, 4
@@ -267,18 +282,18 @@ def test_grouped_fp8_reads_k_block_activation_scales_and_active_weight_banks_sep
     op = PhysicalKernelOp((0, 0, 0, "gmm"), ("gmm",), "grouped_moe", abi, (), (), spec, 0, EMPTY_SLOT, 0,
                           "eager", (), (), input_ports=(payload, scales, weight))
     leaf = GROUPED_MOE_DESCRIPTOR.kernel.build_program(op, resolve_hardware_env(_A5))
-    accesses: dict[str, int] = {}
+    accesses: Counter[str] = Counter()
     for stage in leaf.stages:
         if stage.stage_id == "load" or stage.stage_id.startswith("load_"):
             for access in stage.hbm_accesses:
                 name = access.operand_port.value.value
-                accesses[name] = accesses.get(name, 0) + access.logical_bytes
+                accesses[name] += access.logical_bytes
     assert accesses == {"payload": m * k, "activation_scales": a_bytes, "weight": 2 * n * k, "scale_b": 2 * w_bytes}
 
     from mindie_agent.sim.hub.evaluator import _claim_grouped_input_scales
     from mindie_agent.sim.ir.bindings import ModelingError
 
-    used = Counter()
+    used: Counter[str] = Counter()
     reads = Counter({("read", name): size for name, size in accesses.items()})
     claim = _claim_grouped_input_scales
     assert claim(op.occurrence_key, payload, a_bytes, a_bytes, reads, used) == a_bytes

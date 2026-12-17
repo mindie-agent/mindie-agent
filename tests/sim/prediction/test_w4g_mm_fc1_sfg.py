@@ -16,7 +16,7 @@ from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.checkpoint_reader import classify_tensor_categories
 from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.spec.overrides import UNSET
 from mindie_agent.sim.spec.requests import DecodeRequest
 from mindie_agent.sim.spec.types import (
@@ -99,7 +99,7 @@ def test_shared_expert_subcategories_classify_and_preserve_minimax_m31_float_dow
         "layers": 4, "tp": 4, "dp": 1, "ep": 4, "pp": 1, "quant": "w8a8_dynamic",
         "sp": True, "enable_flashcomm1": True, "stack_version": _RC1,
     })
-    quant = bridge_scenario_to_contracts(mm31)[0].model.quant.value
+    quant = resolve_deployment(mm31).as_case().model.quant.value
     assert quant.format_for("shared_expert") == "int8"
     assert quant.format_for("shared_expert.gate") == "int8"
     assert quant.format_for("shared_expert.up") == "int8"

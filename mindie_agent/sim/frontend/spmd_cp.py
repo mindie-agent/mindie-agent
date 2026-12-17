@@ -62,11 +62,11 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     NativeCallDeclaration,
     TensorGeometry,
-    TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpLoweringContract,
+    OpMemoryContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
@@ -76,19 +76,26 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.tensor_geometry import derive_divisible_padding
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
+from mindie_agent.sim.prediction.ssa_builder import (
+    LogicalGraphBuilder,
+    SsaNodeContractSpec,
+    SsaOpSpec,
+)
 from mindie_agent.sim.resolve.step import ResolvedStep
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.model_types import LayerPlan
+from mindie_agent.sim.schema.model_types import LayerAttention, LayerPlan
 from mindie_agent.sim.schema.tensors import TensorValue
 from mindie_agent.sim.schema.workload import RequestView
 from mindie_agent.sim.spec.overrides import is_set
 from mindie_agent.sim.spec.types import HcclExpansionMode
 
-from .common import ExplainAccumulator, ReplicaBuildContext
+from .common import ExplainAccumulator, LayerBuildContext, ReplicaBuildContext
+from .modes import AttentionStatistic, CommKind, CommLaunch, OpKind, StepKind
+from .quantization import is_bf16
 
 CP_DECODE_COMM_STREAM = "cp_decode_comm_stream"
 CP_WEIGHT_STREAM = "cp_weight_stream"
+_FULL_PACK_VECTOR_ELEMENTS = 16384
 FAST_LSE_WIRE_BYTES = 4
 GENERIC_LSE_WIRE_BYTES = 8
 FP32_BYTES = 4
@@ -115,11 +122,11 @@ def map_hccl_expansion_mode(
     mode: HcclExpansionMode,
 ) -> tuple[Slot[IrHcclExpansionMode], Slot[op_enums.ExecutionCore]]:
     """Map L0 ``HcclExpansionMode`` onto IR collective expansion mode and execution core."""
-    if mode in {"CCU_SCHED", "CCU_MS"}:
+    if mode in {CommLaunch.CCU_SCHED, CommLaunch.CCU_MS}:
         return EMPTY_SLOT, Slot.of("CCU_SCHED")
-    if mode == "AI_CPU":
+    if mode == CommLaunch.AI_CPU:
         return Slot.of("AICPU"), EMPTY_SLOT
-    if mode in {"HOST", "HOST_TS"}:
+    if mode in {CommLaunch.HOST, CommLaunch.HOST_TS}:
         return Slot.of("HOST"), EMPTY_SLOT
     return Slot.of("AIV"), EMPTY_SLOT
 
@@ -163,12 +170,12 @@ def pcp_uniform_peer_rows(
 ) -> tuple[int, int]:
     """Return uniform per-peer PCP rows and global rows across DualChunkSwap chunks."""
     degree = max(1, int(pcp))
-    prefill = tuple(view for view in views if view.phase == "prefill")
+    prefill = tuple(view for view in views if view.phase == StepKind.PREFILL.value)
     if degree <= 1 or not prefill:
         total = sum(view.q_len for view in views)
         return max(0, local_rows), max(total, local_rows)
     prefill_rows = tuple(view.global_q_len or view.q_len for view in prefill)
-    decode_rows = sum(view.q_len for view in views if view.phase != "prefill")
+    decode_rows = sum(view.q_len for view in views if view.phase != StepKind.PREFILL.value)
     common = max(
         decode_rows
         + sum(hi - lo for rows in prefill_rows for lo, hi in pcp_rank_chunk_ranges(rows, degree, rank))
@@ -218,7 +225,7 @@ def is_fast_sfa_dcp_exchange(
     """Exact INT32-packed 4-byte LSE fast-exchange predicate."""
     return (
         pcp_factor == 1 and dp_width == 1 and not defer_combine
-        and act_dtype.strip().lower() in {"bf16", "bfloat16"}
+        and is_bf16(act_dtype)
         and tp_gather > 1 and _is_power_of_two(tp_gather)
         and _is_power_of_two(local_heads) and v_dim > 0
         and v_dim % 2 == 0 and _is_power_of_two(v_dim // 2)
@@ -237,12 +244,12 @@ def plan_context_parallel(step: ResolvedStep, lattice: RankLatticeSpec) -> Conte
         else declared_dcp_indexer_sharded(model)
     )
     sharded_idx = sharded_idx_opt and dcp > 1 and traits.has_dsa_indexer
-    pcp_active = pcp > 1 and step.phase == "prefill"
-    dcp_active = dcp > 1 and (step.phase in {"decode", "verify"} or sharded_idx)
+    pcp_active = pcp > 1 and step.phase == StepKind.PREFILL.value
+    dcp_active = dcp > 1 and (step.phase in {StepKind.DECODE, StepKind.VERIFY} or sharded_idx)
     a2a_degree = tp_gather * dp_width
     runs_q_ag = dcp_active and (not par.dcp_q_replicate) and (a2a_degree > 1)
-    pcp_decode_kv_ag = pcp > 1 and dcp <= 1 and step.phase in {"decode", "verify"}
-    runs_kv_ag = pcp_active or pcp_decode_kv_ag or (dcp_active and step.phase == "prefill" and not sharded_idx)
+    pcp_decode_kv_ag = pcp > 1 and dcp <= 1 and step.phase in {StepKind.DECODE, StepKind.VERIFY}
+    runs_kv_ag = pcp_active or pcp_decode_kv_ag or (dcp_active and step.phase == StepKind.PREFILL.value and not sharded_idx)
 
     if not dcp_active:
         out_kind: DcpOutputExchangeKind = "none"
@@ -256,7 +263,7 @@ def plan_context_parallel(step: ResolvedStep, lattice: RankLatticeSpec) -> Conte
     first_plan = model.layer_plans[0] if model.layer_plans else None
     v_dim = (
         first_plan.kv_lora_rank
-        if first_plan is not None and first_plan.attention == "mla" and first_plan.kv_lora_rank > 0
+        if first_plan is not None and first_plan.uses_mla and first_plan.kv_lora_rank > 0
         else (first_plan.v_head_dim if first_plan is not None and first_plan.v_head_dim > 0 else model.head_dim)
     )
     fast_lse = dcp_active and is_fast_sfa_dcp_exchange(
@@ -304,72 +311,56 @@ CollectiveOpKind = Literal[
 ]
 
 
-def attach_collective_contract(
-    node: LogicalOpNode, *, sharding: OpShardingContract, expansion_mode: HcclExpansionMode,
+def collective_execution_components(
+    *, expansion_mode: HcclExpansionMode, collective_op: CollectiveOpKind,
+    source_tag: str = "", row_bytes: Slot[float] = EMPTY_SLOT,
+    ordered_ranks: tuple[int, ...] = (), call_id: Slot[str] = EMPTY_SLOT,
+    communicator_id: Slot[CommunicatorId] = EMPTY_SLOT,
+) -> tuple[OpExecutionContract, OpLoweringContract]:
+    exp_slot, core_slot = map_hccl_expansion_mode(expansion_mode)
+    coll_decl = CollectiveExecutionDeclaration(
+        collective_op=Slot.of(collective_op),
+        hccl_expansion_mode=exp_slot,
+        explicit_group_ranks=Slot.of(ordered_ranks) if ordered_ranks else EMPTY_SLOT,
+        collective_call_id=call_id,
+        collective_communicator=communicator_id,
+    )
+    lowering = OpLoweringContract(
+        source=Slot.of(DeclarationSource(source_tag)) if source_tag else EMPTY_SLOT,
+        execution_core=core_slot,
+    )
+    memory = OpMemoryContract(row_bytes=row_bytes) if row_bytes.present else OpMemoryContract()
+    transport = TransportExecutionDeclaration(collective=Slot.of(coll_decl))
+    return OpExecutionContract(lowering=lowering, memory=memory, transport=Slot.of(transport)), lowering
+
+
+def collective_contract_spec(
+    *, sharding: OpShardingContract, expansion_mode: HcclExpansionMode,
     collective_op: CollectiveOpKind, source_tag: str = "", row_bytes: Slot[float] = EMPTY_SLOT,
     ordered_ranks: tuple[int, ...] = (),
     physical_in_shape: Slot[tuple[int, ...]] = EMPTY_SLOT,
     physical_out_shape: Slot[tuple[int, ...]] = EMPTY_SLOT,
     call_id: Slot[str] = EMPTY_SLOT, communicator_id: Slot[CommunicatorId] = EMPTY_SLOT,
-) -> LogicalOpNode:
-    exp_slot, core_slot = map_hccl_expansion_mode(expansion_mode)
-    transport = node.execution.transport.value_or(TransportExecutionDeclaration())
-    coll_decl = transport.collective.value_or(CollectiveExecutionDeclaration())
-    updated_coll = replace(
-        coll_decl,
-        collective_op=Slot.of(collective_op),
-        hccl_expansion_mode=exp_slot if exp_slot.present else coll_decl.hccl_expansion_mode,
-        explicit_group_ranks=Slot.of(ordered_ranks) if ordered_ranks else coll_decl.explicit_group_ranks,
-        collective_call_id=call_id if call_id.present else coll_decl.collective_call_id,
-        collective_communicator=communicator_id if communicator_id.present else coll_decl.collective_communicator,
+    semantics: Slot[CollectiveSemantics] = EMPTY_SLOT,
+) -> SsaNodeContractSpec:
+    ex, low = collective_execution_components(
+        expansion_mode=expansion_mode, collective_op=collective_op, source_tag=source_tag,
+        row_bytes=row_bytes, ordered_ranks=ordered_ranks, call_id=call_id, communicator_id=communicator_id,
     )
-    lowering = node.execution.lowering
-    if source_tag:
-        lowering = replace(lowering, source=Slot.of(DeclarationSource(source_tag)))
-    if core_slot.present:
-        lowering = replace(lowering, execution_core=core_slot)
-    memory = replace(node.execution.memory, row_bytes=row_bytes) if row_bytes.present else node.execution.memory
-    ports = node.ports
-    if physical_in_shape.present:
-        in_layout = Slot.of(TensorLayoutDeclaration(shape=physical_in_shape, storage_shape=physical_in_shape))
-        t_ins = (
-            (replace(ports.tensor_inputs[0], shape=physical_in_shape, layout=in_layout), *ports.tensor_inputs[1:])
-            if ports.tensor_inputs else ports.tensor_inputs
-        )
-        ports = replace(ports, source_layout=in_layout, tensor_inputs=t_ins)
-    if physical_out_shape.present:
-        out_layout = Slot.of(TensorLayoutDeclaration(shape=physical_out_shape, storage_shape=physical_out_shape))
-        t_outs = (
-            (replace(ports.tensor_outputs[0], shape=physical_out_shape, layout=out_layout), *ports.tensor_outputs[1:])
-            if ports.tensor_outputs else ports.tensor_outputs
-        )
-        ports = replace(ports, output_layout=out_layout, tensor_outputs=t_outs)
-    return replace(
-        node, ports=ports, sharding=sharding,
-        execution=replace(
-            node.execution, lowering=lowering, memory=memory,
-            transport=Slot.of(replace(transport, collective=Slot.of(updated_coll))),
-        ),
+    return SsaNodeContractSpec(
+        sharding_override=Slot.of(sharding),
+        lowering=Slot.of(low),
+        memory=Slot.of(ex.memory) if row_bytes.present else EMPTY_SLOT,
+        transport=ex.transport,
+        physical_in_shape=physical_in_shape,
+        physical_out_shape=physical_out_shape,
+        semantics=semantics,
     )
 
 
-_attach_collective_metadata = attach_collective_contract
-
-
-def _with_kernel_symbol(node: LogicalOpNode, symbol: str) -> LogicalOpNode:
+def _kernel_symbol_lowering(symbol: str) -> OpLoweringContract:
     sym = SymbolName(symbol)
-    return replace(
-        node,
-        execution=replace(
-            node.execution,
-            lowering=replace(
-                node.execution.lowering,
-                kernel=Slot.of(sym),
-                native_kind=Slot.of(sym),
-                native_kinds=(sym,),
-            ),
-        ),
-    )
+    return OpLoweringContract(kernel=Slot.of(sym), native_kind=Slot.of(sym), native_kinds=(sym,))
 
 
 def emit_pcp_kv_allgather(
@@ -397,19 +388,20 @@ def emit_pcp_kv_allgather(
         x, kind="allgather", axis="pcp", group_size=cp_plan.pcp, dim=0,
         padding_plan=Slot.of(pad_plan), name=name, stream=stream, capture=capture,
     )
-    (node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
     pcp_axis = Slot.of(AxisName("pcp"))
     sharding = OpShardingContract(
         group_axis=pcp_axis, comm_axis=pcp_axis, collective=Slot.of("allgather"),
         comm_group_size=Slot.of(cp_plan.pcp), pcp=Slot.of(cp_plan.pcp), pcp_peer_rows=Slot.of(local_rows),
     )
-    node = _attach_collective_metadata(
-        node, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-        collective_op="allgather", source_tag="attention_cp.gather_kv",
+    builder.configure_node(
+        gathered,
+        collective_contract_spec(
+            sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
+            collective_op="allgather", source_tag="attention_cp.gather_kv",
+            semantics=Slot.of(CollectiveSemantics(collective_kind="allgather", comm_domain="pcp", ordered_group_ranks=())),
+        ),
     )
-    node = replace(
-        node, semantics=Slot.of(CollectiveSemantics(collective_kind="allgather", comm_domain="pcp", ordered_group_ranks=())),
-    )
+    (node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
     out_val = builder.narrow(gathered, axis=0, start=0, length=valid_rows) if pad_plan.has_padding else gathered
     if explain is not None:
         explain.add_node(
@@ -440,17 +432,20 @@ def emit_pcp_o_proj_weight_allgather(
         control_deps=control_deps, name="pcp_o_proj_weight_allgather",
         stream=CP_WEIGHT_STREAM, capture=capture,
     )
-    (node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
     pcp_axis = Slot.of(AxisName("pcp"))
     sharding = OpShardingContract(
         group_axis=pcp_axis, comm_axis=pcp_axis, collective=Slot.of("allgather"),
         comm_group_size=Slot.of(cp_plan.pcp), pcp=Slot.of(cp_plan.pcp),
         enable_pcp_o_proj_weight_sharding=Slot.of(True),
     )
-    node = _attach_collective_metadata(
-        node, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-        collective_op="allgather", source_tag="weight_switch/o_proj.py",
+    builder.configure_node(
+        gathered,
+        collective_contract_spec(
+            sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
+            collective_op="allgather", source_tag="weight_switch/o_proj.py",
+        ),
     )
+    (node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
     if explain is not None:
         explain.add_node(
             f"op:{node.op_id}", "logical_op", f"L{layer_idx} PCP o_proj weight allgather",
@@ -458,6 +453,30 @@ def emit_pcp_o_proj_weight_allgather(
         )
         explain.link("policy:parallel", f"op:{node.op_id}", "emits_pcp_weight_gather")
     return (node,), gathered
+
+
+def prepare_pcp_output_weight(
+    ctx: LayerBuildContext, hidden: TensorValue, *, weight_shape: tuple[int, int],
+    weight_dtype: DTypeCode, capture: Slot[PhysicalCaptureDeclaration], explain: ExplainAccumulator,
+) -> tuple[tuple[LogicalOpNode, ...], Slot[TensorValue]]:
+    """Launch on the weight stream at layer entry, then bind the actual O projection."""
+    rctx = ctx.replica_ctx
+    par = rctx.scenario.parallel
+    if not (par.pcp_o_proj_weight_sharding and par.pcp > 1 and rctx.step.phase == StepKind.PREFILL.value):
+        return (), EMPTY_SLOT
+    cp = plan_context_parallel(
+        rctx.step, RankLatticeSpec(par.tp, par.dp, par.pp, par.pcp, par.dcp, par.ep, par.etp),
+    )
+    n, k = weight_shape
+    if k % cp.pcp:
+        raise ModelingError(f"pcp_o_projection_input_shard_not_divisible:{k}:{cp.pcp}")
+    nodes, gathered = emit_pcp_o_proj_weight_allgather(
+        weight_elements_local=n * (k // cp.pcp), weight_dtype=weight_dtype, cp_plan=cp,
+        layer_idx=ctx.layer_idx, prefix=ctx.prefix, stage=ctx.stage, role=rctx.role,
+        requests=rctx.request_ids, replica=rctx.replica, capture_intent=rctx.capture_intent,
+        capture=capture, control_deps=(NodeId(hidden.producer),) if hidden.producer else (), explain=explain,
+    )
+    return nodes, Slot.of(gathered)
 
 
 def emit_pcp_hidden_gather_restore(
@@ -489,9 +508,48 @@ def emit_pcp_hidden_gather_restore(
         ))),
         name="pcp_restore_unpermute", capture=capture,
     )
+    builder.configure_node(
+        restored,
+        SsaNodeContractSpec(sharding_override=Slot.of(OpShardingContract(pcp=Slot.of(cp_plan.pcp), pcp_restore=Slot.of(True)))),
+    )
     (rest_node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
-    rest_node = replace(rest_node, sharding=OpShardingContract(pcp=Slot.of(cp_plan.pcp), pcp_restore=Slot.of(True)))
     return (*ag_nodes, rest_node), restored
+
+
+def _bind_dcp_alltoall(node: SsaOpSpec) -> SsaOpSpec:
+    """Bind one HCCL buffer and its off-rank fraction from the actual SSA input."""
+    if node.semantic_kind != OpKind.ALLTOALL.value:
+        return node
+    source, = node.logical_inputs
+    received, = node.logical_outputs
+    ranks = node.sharding.comm_group_size.value
+    if (ranks < 2 or source.logical_bytes % ranks or source.dtype != received.dtype
+            or source.shape != received.shape or source.logical_bytes != received.logical_bytes):
+        raise ModelingError(f"dcp_alltoall_invalid_buffer:{source.shape}:{received.shape}:{ranks}")
+    peer = source.logical_bytes // ranks
+    # The self copy belongs to the allocation but never traverses the link.
+    memory = replace(
+        node.execution.memory, row_bytes=Slot.of(float(peer)),
+        api_bytes_per_rank=Slot.of(float(source.logical_bytes)),
+    )
+    return replace(
+        node, sharding=replace(node.sharding, wire_bytes=Slot.of(float(peer * (ranks - 1)))),
+        execution=replace(node.execution, memory=memory),
+    )
+
+
+def dcp_query_gather_contract(cp_plan: ContextParallelPlan) -> SsaNodeContractSpec:
+    """The query gather spans just the TP factor, independent of the PCP fan-in."""
+    return collective_contract_spec(
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("dcp_tp")),
+            comm_axis=Slot.of(AxisName("dcp")), collective=Slot.of("allgather"),
+            comm_group_size=Slot.of(cp_plan.dcp_tp_gather), tp=Slot.of(cp_plan.dcp_tp_gather),
+            dcp_degree=Slot.of(cp_plan.dcp), dcp_q_replicate=Slot.of(False),
+        ),
+        expansion_mode=cp_plan.hccl_op_expansion_mode,
+        collective_op="allgather", source_tag="dcp_query_gather",
+    )
 
 
 def emit_dcp_query_exchange(
@@ -515,29 +573,30 @@ def emit_dcp_query_exchange(
     if a2a_degree <= 1:
         return (), q
 
-    emitted: list[LogicalOpNode] = []
     cur = q
     builder = LogicalGraphBuilder(
         prefix=prefix, layer_idx=layer_idx, role=role, stage=stage,
         requests=requests, replica=replica, capture_intent=Slot.of(capture_intent),
     )
-    if exchange_mode == "alltoall":
+    if exchange_mode == CommKind.ALLTOALL.value:
         cur = builder.collective(
             cur, kind="alltoall", axis="dcp", group_size=a2a_degree, dim=0,
             received_extent=Slot.of(cur.layout.shape[0]), name="dcp_query_alltoall",
             stream=stream, capture=capture,
         )
-        (a2a_node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
         sharding = OpShardingContract(
             group_axis=Slot.of(AxisName("dcp_a2a")), comm_axis=Slot.of(AxisName("dcp")),
             collective=Slot.of("alltoall"), comm_group_size=Slot.of(a2a_degree),
             dcp_degree=Slot.of(cp_plan.dcp), tp=Slot.of(cp_plan.dcp_tp_gather),
             dp=Slot.of(cp_plan.dcp_dp_width), dcp_q_replicate=Slot.of(False),
         )
-        emitted.append(_attach_collective_metadata(
-            a2a_node, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-            collective_op="alltoall", source_tag="dcp_query_alltoall",
-        ))
+        builder.configure_node(
+            cur,
+            collective_contract_spec(
+                sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
+                collective_op="alltoall", source_tag="dcp_query_alltoall",
+            ),
+        )
     else:
         if cp_plan.dcp_tp_gather > 1:
             cur = builder.collective(
@@ -545,26 +604,30 @@ def emit_dcp_query_exchange(
                 dim=1 if len(cur.layout.shape) >= 2 else 0,
                 name="dcp_query_allgather", stream=stream, capture=capture,
             )
+            builder.configure_node(cur, dcp_query_gather_contract(cp_plan))
         if cp_plan.dcp_dp_width > 1:
             cur = builder.collective(
                 cur, kind="allgather", axis="dp", group_size=cp_plan.dcp_dp_width, dim=0,
                 name="dcp_dp_query_allgather", stream=stream, capture=capture,
             )
-        for raw in builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx):
-            is_tp = raw.op_id.rsplit(".", 1)[-1] == "dcp_query_allgather"
-            sharding = OpShardingContract(
-                group_axis=Slot.of(AxisName("dcp_tp" if is_tp else "dcp_dp")),
-                comm_axis=Slot.of(AxisName("dcp")), collective=Slot.of("allgather"),
-                comm_group_size=Slot.of(cp_plan.dcp_tp_gather if is_tp else cp_plan.dcp_dp_width),
-                tp=Slot.of(cp_plan.dcp_tp_gather) if is_tp else EMPTY_SLOT,
-                dp=Slot.of(cp_plan.dcp_dp_width) if not is_tp else EMPTY_SLOT,
-                dcp_degree=Slot.of(cp_plan.dcp), dcp_q_replicate=Slot.of(False),
+            builder.configure_node(
+                cur,
+                collective_contract_spec(
+                    sharding=OpShardingContract(
+                        group_axis=Slot.of(AxisName("dcp_dp")),
+                        comm_axis=Slot.of(AxisName("dcp")), collective=Slot.of("allgather"),
+                        comm_group_size=Slot.of(cp_plan.dcp_dp_width),
+                        dp=Slot.of(cp_plan.dcp_dp_width),
+                        dcp_degree=Slot.of(cp_plan.dcp), dcp_q_replicate=Slot.of(False),
+                    ),
+                    expansion_mode=cp_plan.hccl_op_expansion_mode,
+                    collective_op="allgather", source_tag="dcp_query_gather",
+                ),
             )
-            emitted.append(_attach_collective_metadata(
-                raw, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-                collective_op="allgather", source_tag="dcp_query_gather",
-            ))
 
+    emitted = builder.emit_logical_nodes(
+        stage=stage, requests=requests, layer_idx=layer_idx, configure=_bind_dcp_alltoall,
+    )
     if explain is not None:
         for node in emitted:
             explain.add_node(
@@ -572,7 +635,7 @@ def emit_dcp_query_exchange(
                 (("dcp", str(cp_plan.dcp)), ("mode", exchange_mode)),
             )
             explain.link("policy:parallel", f"op:{node.op_id}", "emits_dcp_query_exchange")
-    return tuple(emitted), cur
+    return emitted, cur
 
 
 def emit_dcp_sharded_indexer_comm(
@@ -598,14 +661,16 @@ def emit_dcp_sharded_indexer_comm(
             ))),
             name="sparse_index_remap", capture=capture,
         )
-        (remap_node,) = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
-        remap_node = _with_kernel_symbol(
-            replace(remap_node, sharding=OpShardingContract(
-                dcp_degree=Slot.of(cp_plan.dcp), cp_interleave=Slot.of(cp_plan.cp_interleave),
-            )),
-            "_remap_sort",
+        builder.configure_node(
+            remapped,
+            SsaNodeContractSpec(
+                sharding_override=Slot.of(OpShardingContract(
+                    dcp_degree=Slot.of(cp_plan.dcp), cp_interleave=Slot.of(cp_plan.cp_interleave),
+                )),
+                lowering=Slot.of(_kernel_symbol_lowering("_remap_sort")),
+            ),
         )
-        return (remap_node,), remapped
+        return builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx), remapped
 
     tiles = max(1, sharded_candidate_allgather_tiles(rows, cp_plan.dcp, topk))
     fused = sharded_fused_sort_eligible(world_size=cp_plan.dcp, topk=topk)
@@ -617,18 +682,30 @@ def emit_dcp_sharded_indexer_comm(
         ))),
         name="dcp_indexer_pack_candidates", capture=capture,
     )
+    builder.configure_node(packed, SsaNodeContractSpec(lowering=Slot.of(_kernel_symbol_lowering("_pack_candidates"))))
     tile_outputs: list[TensorValue] = []
     tile_rows = (rows + tiles - 1) // tiles
+    tile_sharding = OpShardingContract(
+        group_axis=Slot.of(AxisName("dcp")), comm_axis=Slot.of(AxisName("dcp")),
+        collective=Slot.of("allgather"), comm_group_size=Slot.of(cp_plan.dcp),
+        dcp_degree=Slot.of(cp_plan.dcp), cp_interleave=Slot.of(cp_plan.cp_interleave),
+    )
+    tile_contract = collective_contract_spec(
+        sharding=tile_sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
+        collective_op="allgather", source_tag="sharded_indexer.allgather_candidates",
+    )
     for tile_idx in range(tiles):
         start = tile_idx * tile_rows
         length = min(tile_rows, max(0, rows - start))
         if length <= 0:
             break
         tile_slice = packed if tiles == 1 else builder.narrow(packed, axis=0, start=start, length=length)
-        tile_outputs.append(builder.collective(
+        ag_val = builder.collective(
             tile_slice, kind="allgather", axis="dcp", group_size=cp_plan.dcp, dim=1,
             name=f"dcp_sharded_indexer_allgather_t{tile_idx}", capture=capture,
-        ))
+        )
+        builder.configure_node(ag_val, tile_contract)
+        tile_outputs.append(ag_val)
     merge_sym = "_merge_candidates" if fused else "_merge_owner_prefix"
     (merged,) = builder.native_vector(
         ((PortName("x"), tile_outputs[-1]),), family=OpFamilyId("elementwise"),
@@ -639,41 +716,61 @@ def emit_dcp_sharded_indexer_comm(
         ))),
         name="dcp_sharded_indexer_merge", capture=capture,
     )
-    out_nodes: list[LogicalOpNode] = []
-    for raw in builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx):
-        suffix = raw.op_id.rsplit(".", 1)[-1]
-        if raw.semantic_kind == "allgather":
-            sharding = OpShardingContract(
-                group_axis=Slot.of(AxisName("dcp")), comm_axis=Slot.of(AxisName("dcp")),
-                collective=Slot.of("allgather"), comm_group_size=Slot.of(cp_plan.dcp),
-                dcp_degree=Slot.of(cp_plan.dcp), cp_interleave=Slot.of(cp_plan.cp_interleave),
-            )
-            out_nodes.append(_attach_collective_metadata(
-                raw, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-                collective_op="allgather", source_tag="sharded_indexer.allgather_candidates",
-            ))
-        elif suffix == "dcp_indexer_pack_candidates":
-            out_nodes.append(_with_kernel_symbol(raw, "_pack_candidates"))
-        elif suffix == "dcp_sharded_indexer_merge":
-            out_nodes.append(_with_kernel_symbol(
-                replace(raw, sharding=OpShardingContract(dcp_degree=Slot.of(cp_plan.dcp))), merge_sym,
-            ))
-        else:
-            out_nodes.append(raw)
-
+    builder.configure_node(
+        merged,
+        SsaNodeContractSpec(
+            sharding_override=Slot.of(OpShardingContract(dcp_degree=Slot.of(cp_plan.dcp))),
+            lowering=Slot.of(_kernel_symbol_lowering(merge_sym)),
+        ),
+    )
+    out_nodes = builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx)
     if explain is not None:
-        merge_op_id = out_nodes[-1].op_id
+        merge_op_id = merged.producer
         explain.add_node(
             f"op:{merge_op_id}", "logical_op",
             f"L{layer_idx} sharded DCP indexer ({merge_sym}, tiles={len(tile_outputs)})",
             (("dcp", str(cp_plan.dcp)), ("tiles", str(len(tile_outputs))), ("fused_sort", str(fused))),
         )
         explain.link("policy:parallel", f"op:{merge_op_id}", "emits_sfa_dcp_sharded_indexer")
-    return tuple(out_nodes), merged
+    return out_nodes, merged
+
+
+def _dcp_pack_inputs(
+    attn_out: TensorValue, lse: TensorValue, softmax_sum: Slot[TensorValue],
+) -> tuple[tuple[PortName, TensorValue], ...]:
+    """Pair each head with statistics from the same attention invocation."""
+    shape = attn_out.layout.shape
+    if lse.dtype != DTypeCode.FP32 or lse.layout.shape != shape[:2]:
+        raise ModelingError(f"dcp_lse_geometry_mismatch:{shape}:{lse.layout.shape}:{lse.dtype}")
+    statistic = AttentionStatistic.MAX if softmax_sum.present else AttentionStatistic.LSE
+    if lse.producer != attn_out.producer or lse.output != statistic:
+        raise ModelingError(f"dcp_statistic_binding:{statistic}:{lse.producer}:{lse.output}")
+    pack_inputs: tuple[tuple[PortName, TensorValue], ...] = (
+        (PortName("x"), attn_out),
+        (PortName(statistic.value), lse),
+    )
+    if softmax_sum.present:
+        total = softmax_sum.value
+        if total.dtype != DTypeCode.FP32 or total.layout.shape != lse.layout.shape:
+            raise ModelingError(f"dcp_softmax_sum_geometry_mismatch:{total.layout.shape}:{total.dtype}")
+        if total.producer != attn_out.producer or total.output != AttentionStatistic.SUM:
+            raise ModelingError(f"dcp_statistic_binding:softmax_sum:{total.producer}:{total.output}")
+        pack_inputs += ((PortName(AttentionStatistic.SUM.value), total),)
+    return pack_inputs
+
+
+def _dcp_pack_kernel(fast: bool, rows: int, heads: int, width: int) -> str:
+    """Bound the payload and statistics vectors independently."""
+    if not fast:
+        return "_pack_dcp_output_lse_kernel"
+    if max(heads * (width // 2), rows * heads) > _FULL_PACK_VECTOR_ELEMENTS:
+        return "_pack_token_peer_tiled"
+    return "_pack_t1_peer" if rows == 1 else "_pack_token_peer"
 
 
 def emit_dcp_output_exchange_and_lse_merge(
     attn_out: TensorValue, *, cp_plan: ContextParallelPlan, local_heads: int, layer_idx: int,
+    lse: TensorValue, softmax_sum: Slot[TensorValue] = EMPTY_SLOT,
     prefix: str, stage: int, role: LogicalRole, requests: tuple[str, ...], replica: int,
     capture_intent: CaptureIntentSpec, capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT,
     current_rows: int = 0, stream: str = "", explain: ExplainAccumulator | None = None,
@@ -682,27 +779,30 @@ def emit_dcp_output_exchange_and_lse_merge(
     if not cp_plan.dcp_active or cp_plan.dcp <= 1:
         return (), attn_out
     shape = attn_out.layout.shape
-    rows = shape[0] if shape else 0
-    if rows <= 0:
+    if len(shape) != 3 or attn_out.dtype not in {DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32}:
+        raise ModelingError(f"dcp_output_geometry_mismatch:{shape}:{attn_out.dtype}")
+    tokens, heads, v_dim = shape
+    if tokens == 0:
         return (), attn_out
+    # TP gathers heads, DP gathers tokens. PCP contributes KV partitions
+    # through a subsequent AllGather and never enlarges the AllToAll buffer.
+    a2a_degree = cp_plan.dcp_tp_gather * cp_plan.dcp_dp_width
+    if min(cp_plan.dcp_tp_gather, cp_plan.dcp_dp_width) < 1 or a2a_degree * cp_plan.pcp_factor != cp_plan.dcp:
+        raise ModelingError(f"dcp_output_partition_mismatch:{cp_plan.dcp}:{a2a_degree}:{cp_plan.pcp_factor}")
+    eff_heads, head_tail = divmod(heads, cp_plan.dcp_tp_gather)
+    rows, token_tail = divmod(tokens, cp_plan.dcp_dp_width)
+    if head_tail or eff_heads != local_heads or eff_heads < 1 or v_dim < 1:
+        raise ModelingError(f"dcp_output_head_partition:{shape}:{local_heads}:{cp_plan.dcp_tp_gather}")
+    if token_tail or rows < 1:
+        raise ModelingError(f"dcp_output_token_partition:{tokens}:{cp_plan.dcp_dp_width}")
     act_code, act_str = attn_out.dtype, attn_out.dtype.value
-    elem_bytes = dtype_bytes(act_str)
-    if len(shape) >= 3:
-        eff_heads, v_dim = shape[1], shape[2]
-    else:
-        eff_heads = max(1, local_heads)
-        v_dim = max(1, shape[-1] // eff_heads) if len(shape) == 2 else 1
+    elem_bytes = int(dtype_bytes(act_str))
     fast = is_fast_sfa_dcp_exchange(
         pcp_factor=cp_plan.pcp_factor, dp_width=cp_plan.dcp_dp_width, tp_gather=cp_plan.dcp_tp_gather,
         local_heads=eff_heads, v_dim=v_dim, act_dtype=act_str, defer_combine=current_rows > 0,
     )
-    lse_wire = FAST_LSE_WIRE_BYTES if (fast or int(elem_bytes) == FP32_BYTES) else GENERIC_LSE_WIRE_BYTES
-    row_packed_bytes = float(v_dim) * elem_bytes + float(lse_wire)
-    pack_kernel = (
-        "_pack_t1_peer" if (fast and rows == 1)
-        else "_pack_token_peer" if fast else "_pack_dcp_output_lse_kernel"
-    )
-    a2a_degree = cp_plan.dcp_tp_gather * cp_plan.dcp_dp_width
+    lse_wire = FAST_LSE_WIRE_BYTES if (fast or elem_bytes == FP32_BYTES) else GENERIC_LSE_WIRE_BYTES
+    pack_kernel = _dcp_pack_kernel(fast, rows, eff_heads, v_dim)
     merge_out_dtype = DTypeCode.FP32 if fast else act_code
     merge_kernel = "_fused_merge_kernel" if fast else "_fused_dcp_lse_combine_kernel"
     need_cast = fast and act_code != DTypeCode.FP32
@@ -711,22 +811,57 @@ def emit_dcp_output_exchange_and_lse_merge(
         prefix=prefix, layer_idx=layer_idx, role=role, stage=stage,
         requests=requests, replica=replica, capture_intent=Slot.of(capture_intent),
     )
-    (packed,) = builder.native_vector(
-        ((PortName("x"), attn_out),), family=OpFamilyId("elementwise"),
-        output_dtype=Slot.of(act_code), name="dcp_output_pack", stream=stream, capture=capture,
+    pack_inputs = _dcp_pack_inputs(attn_out, lse, softmax_sum)
+    packed_dtype = DTypeCode.INT32 if fast else act_code
+    packed_shape = (
+        (a2a_degree, rows * eff_heads * (v_dim // 2 + 1)) if fast
+        else (a2a_degree, eff_heads, rows, v_dim + lse_wire // elem_bytes)
     )
+    (packed,) = builder.native_vector(
+        pack_inputs, family=OpFamilyId("elementwise"),
+        output_dtype=Slot.of(packed_dtype), name="dcp_output_pack", stream=stream, capture=capture,
+        native_call=Slot.of(NativeCallDeclaration(outputs=(
+            TensorGeometry(PortName("output"), Slot.of(packed_dtype), Slot.of(packed_shape)),
+        ))),
+    )
+    builder.configure_node(packed, SsaNodeContractSpec(lowering=Slot.of(_kernel_symbol_lowering(pack_kernel))))
     cur = packed
     if a2a_degree > 1:
         cur = builder.collective(
             cur, kind="alltoall", axis="dcp", group_size=a2a_degree, dim=0,
-            received_extent=Slot.of(rows), name="dcp_output_alltoall", stream=stream, capture=capture,
+            received_extent=Slot.of(a2a_degree), name="dcp_output_alltoall", stream=stream, capture=capture,
+        )
+        builder.configure_node(
+            cur,
+            collective_contract_spec(
+                sharding=OpShardingContract(
+                    group_axis=Slot.of(AxisName("dcp_a2a")), comm_axis=Slot.of(AxisName("dcp")),
+                    collective=Slot.of("alltoall"), comm_group_size=Slot.of(a2a_degree),
+                    dcp_degree=Slot.of(cp_plan.dcp), tp=Slot.of(cp_plan.dcp_tp_gather),
+                    dp=Slot.of(cp_plan.dcp_dp_width), pcp=Slot.of(cp_plan.pcp_factor),
+                ),
+                expansion_mode=cp_plan.hccl_op_expansion_mode,
+                collective_op="alltoall", source_tag="sfa_dcp_exchange" if fast else "dcp_a2a_fused",
+            ),
         )
     if cp_plan.pcp_factor > 1:
         cur = builder.collective(
             cur, kind="allgather", axis="pcp", group_size=cp_plan.pcp_factor, dim=0,
             name="dcp_pcp_allgather", stream=stream, capture=capture,
         )
-    merge_out_shape = (rows, eff_heads, v_dim) if len(shape) >= 3 else shape
+        builder.configure_node(
+            cur,
+            collective_contract_spec(
+                sharding=OpShardingContract(
+                    group_axis=Slot.of(AxisName("dcp_pcp")), comm_axis=Slot.of(AxisName("dcp")),
+                    collective=Slot.of("allgather"), comm_group_size=Slot.of(cp_plan.pcp_factor),
+                    pcp=Slot.of(cp_plan.pcp_factor), dcp_degree=Slot.of(cp_plan.dcp),
+                ),
+                expansion_mode=cp_plan.hccl_op_expansion_mode,
+                collective_op="allgather", source_tag="dcp_pcp_exchange",
+            ),
+        )
+    merge_out_shape = (rows, eff_heads, v_dim)
     (merged,) = builder.native_vector(
         ((PortName("x"), cur),), family=OpFamilyId("attention_merge"),
         output_dtype=Slot.of(merge_out_dtype),
@@ -735,101 +870,63 @@ def emit_dcp_output_exchange_and_lse_merge(
         ))),
         name="dcp_lse_merge", stream=stream, capture=capture,
     )
-    final_val = (
-        builder.vector_ssa(
-            (vector_cast("y", "x", merge_out_shape, DTypeCode.FP32, parse_dtype_code(act_str)),),
-            {PortName("x"): merged}, name="dcp_lse_merge_cast", family=OpFamilyId("cast"),
-            stream=stream, capture=capture,
-        )
-        if need_cast else merged
-    )
     merge_params = DcpLseMergeParams(cp_plan.dcp, eff_heads, current_rows, fast)
     merge_sharding = OpShardingContract(
         cp=Slot.of(cp_plan.dcp), dcp_degree=Slot.of(cp_plan.dcp), cp_interleave=Slot.of(cp_plan.cp_interleave),
     )
-    out_nodes: list[LogicalOpNode] = []
-    for raw in builder.emit_logical_nodes(stage=stage, requests=requests, layer_idx=layer_idx):
-        suffix = raw.op_id.rsplit(".", 1)[-1]
-        if suffix == "dcp_output_pack":
-            out_nodes.append(_with_kernel_symbol(raw, pack_kernel))
-        elif suffix == "dcp_output_alltoall":
-            sharding = OpShardingContract(
-                group_axis=Slot.of(AxisName("dcp_a2a")), comm_axis=Slot.of(AxisName("dcp")),
-                collective=Slot.of("alltoall"), comm_group_size=Slot.of(a2a_degree),
-                dcp_degree=Slot.of(cp_plan.dcp), tp=Slot.of(cp_plan.dcp_tp_gather),
-                dp=Slot.of(cp_plan.dcp_dp_width), pcp=Slot.of(cp_plan.pcp_factor),
-            )
-            out_nodes.append(_attach_collective_metadata(
-                raw, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-                collective_op="alltoall", source_tag="sfa_dcp_exchange" if fast else "dcp_a2a_fused",
-                row_bytes=Slot.of(row_packed_bytes),
-            ))
-        elif suffix == "dcp_pcp_allgather":
-            sharding = OpShardingContract(
-                group_axis=Slot.of(AxisName("dcp_pcp")), comm_axis=Slot.of(AxisName("dcp")),
-                collective=Slot.of("allgather"), comm_group_size=Slot.of(cp_plan.pcp_factor),
-                pcp=Slot.of(cp_plan.pcp_factor), dcp_degree=Slot.of(cp_plan.dcp),
-            )
-            out_nodes.append(_attach_collective_metadata(
-                raw, sharding=sharding, expansion_mode=cp_plan.hccl_op_expansion_mode,
-                collective_op="allgather", source_tag="dcp_pcp_exchange",
-            ))
-        elif suffix == "dcp_lse_merge":
-            out_nodes.append(_with_kernel_symbol(
-                replace(
-                    raw, sharding=merge_sharding,
-                    quant=OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(merge_out_dtype.value))),
-                    execution=OpExecutionContract(
-                        kernels=Slot.of(KernelExecutionDeclarations(dcp_lse_merge=Slot.of(merge_params)))
-                    ),
-                ),
-                merge_kernel,
-            ))
-        elif suffix == "dcp_lse_merge_cast":
-            out_nodes.append(replace(
-                raw, sharding=merge_sharding,
-                quant=OpQuantContract(
+    builder.configure_node(
+        merged,
+        SsaNodeContractSpec(
+            sharding_override=Slot.of(merge_sharding),
+            quant_override=Slot.of(OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(merge_out_dtype.value)))),
+            clear_native_implementation=True,
+            lowering=Slot.of(_kernel_symbol_lowering(merge_kernel)),
+            kernels_override=Slot.of(KernelExecutionDeclarations(dcp_lse_merge=Slot.of(merge_params))),
+        ),
+    )
+    if need_cast:
+        final_val = builder.vector_ssa(
+            (vector_cast("y", "x", merge_out_shape, DTypeCode.FP32, parse_dtype_code(act_str)),),
+            {PortName("x"): merged}, name="dcp_lse_merge_cast", family=OpFamilyId("cast"),
+            stream=stream, capture=capture,
+        )
+        builder.configure_node(
+            final_val,
+            SsaNodeContractSpec(
+                sharding_override=Slot.of(merge_sharding),
+                quant_override=Slot.of(OpQuantContract(
                     input_format=Slot.of(DTypeCode.FP32),
                     output_format=Slot.of(op_enums.parse_numeric_format(act_str)),
-                ),
-                execution=OpExecutionContract(lowering=OpLoweringContract(native_kinds=(SymbolName("Cast"),))),
-            ))
-        else:
-            out_nodes.append(raw)
-
-    if explain is not None:
-        merge_node_id = next(
-            (n.op_id for n in out_nodes if n.op_id.rsplit(".", 1)[-1] == "dcp_lse_merge"),
-            out_nodes[-1].op_id,
+                )),
+                clear_native_implementation=True,
+                lowering=Slot.of(OpLoweringContract(native_kinds=(SymbolName("Cast"),))),
+            ),
         )
+    else:
+        final_val = merged
+    out_nodes = builder.emit_logical_nodes(
+        stage=stage, requests=requests, layer_idx=layer_idx, configure=_bind_dcp_alltoall,
+    )
+    if explain is not None:
+        merge_node_id = merged.producer
         explain.add_node(
             f"op:{merge_node_id}", "logical_op",
             f"L{layer_idx} DCP LSE merge ({merge_kernel}, dcp={cp_plan.dcp})",
             (("dcp", str(cp_plan.dcp)), ("exchange", cp_plan.output_exchange_kind), ("fast_lse", str(fast))),
         )
         explain.link("policy:parallel", f"op:{merge_node_id}", "emits_dcp_lse_merge")
-    return tuple(out_nodes), final_val
+    return out_nodes, final_val
 
 
 def emit_cp_pre_attn(
     rctx: ReplicaBuildContext, x: TensorValue, *, cp_plan: ContextParallelPlan,
-    layer_plan: LayerPlan | None, tp: int, layer_idx: int, prefix: str, stage: int,
+    layer_plan: LayerPlan | None, layer_idx: int, prefix: str, stage: int,
     capture: Slot[PhysicalCaptureDeclaration], explain: ExplainAccumulator | None,
 ) -> tuple[tuple[LogicalOpNode, ...], TensorValue]:
-    """Emit PCP weight-sharding and DCP Q-exchange / sharded-indexer pre-attention ops."""
+    """Exchange a materialized DCP query before the local attention operation."""
     nodes: list[LogicalOpNode] = []
     cur = x
-    if cp_plan.pcp_active and cp_plan.pcp_o_proj_weight_sharding:
-        local_q_cols = max(1, (rctx.model.num_heads // max(1, tp)) * rctx.model.head_dim)
-        wt_nodes, _ = emit_pcp_o_proj_weight_allgather(
-            weight_elements_local=max(1, (rctx.model.hidden_size * local_q_cols) // cp_plan.pcp),
-            weight_dtype=rctx.act_dtype, cp_plan=cp_plan, layer_idx=layer_idx, prefix=prefix,
-            stage=stage, role=rctx.role, requests=rctx.request_ids, replica=rctx.replica,
-            capture_intent=rctx.capture_intent, capture=capture,
-            control_deps=(NodeId(cur.producer),) if cur.producer else (), explain=explain,
-        )
-        nodes.extend(wt_nodes)
-    is_kv_attn = layer_plan is None or layer_plan.attention in {"mla", "gqa"}
+    is_kv_attn = layer_plan is None or layer_plan.attention in {LayerAttention.MLA, LayerAttention.GQA}
     if cp_plan.dcp_active and is_kv_attn and len(cur.layout.shape) >= 3:
         q_nodes, cur = emit_dcp_query_exchange(
             cur, cp_plan=cp_plan, layer_idx=layer_idx, prefix=prefix, stage=stage, role=rctx.role,
@@ -849,7 +946,8 @@ __all__ = [
     "DcpOutputExchangeKind",
     "DcpQueryExchangeMode",
     "IrHcclExpansionMode",
-    "attach_collective_contract",
+    "collective_contract_spec",
+    "collective_execution_components",
     "emit_cp_pre_attn",
     "emit_dcp_output_exchange_and_lse_merge",
     "emit_dcp_query_exchange",
@@ -861,6 +959,7 @@ __all__ = [
     "map_hccl_expansion_mode",
     "pcp_uniform_peer_rows",
     "plan_context_parallel",
+    "prepare_pcp_output_weight",
     "sharded_candidate_allgather_tiles",
     "sharded_fused_sort_eligible",
     "sharded_indexer_tile_rows",

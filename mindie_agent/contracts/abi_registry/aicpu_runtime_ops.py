@@ -21,7 +21,7 @@
   Construct immutable templates in memory. Perform no runtime I/O.
 """
 
-from ..abi_signatures import AbiAttrTemplate, AbiSignatureTemplate, AbiSlotTemplate
+from ..abi_signature_types import AbiAttrTemplate, AbiSignatureTemplate, AbiSlotTemplate
 
 _OPS_MATH = "ops-math@3cc7e5bcbb8a592ee327319692ea390567a8dac6"
 _OPS_TRANSFORMER = "ops-transformer@b377889a417a96696d358aa5e1ffc9fc090236d0"

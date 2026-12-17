@@ -252,6 +252,23 @@ def test_codec_spec_v1_json_yaml_roundtrip_and_tristate_preservation(tmp_path: P
     assert len({rt_base.spec_digest, rt_false.spec_digest, rt_zero.spec_digest}) == 3
 
 
+def test_unregistered_selector_requires_a_real_model_definition() -> None:
+    """A catalog miss must not guess an architecture from a similar model name."""
+    spec = SimulationSpec(
+        model="unregistered-vl-3b", hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+        opt=OptimizationSpec(quant="bf16"), admission_tier="structural_probe",
+    )
+    with pytest.raises(SimDiagnosticError, match="model_catalog_unknown:unregistered-vl-3b") as missing:
+        resolve_scenario(spec)
+    assert missing.value.code == "SIM_RESOLVE_MODEL_UNKNOWN"
+    source = Path(__file__).resolve().parents[3] / "mindie_agent/sim/_data/model_configs/qwen3-0.6b.json"
+    config = json.loads(source.read_text(encoding="utf-8"))
+    inline = resolve_scenario(spec.with_model_config(config))
+    assert inline.model_spec.layers == config["num_hidden_layers"]
+    assert inline.model_spec.hidden_size == config["hidden_size"]
+    assert any(n.rule_id == "RESOLVE_INLINE_MODEL_CONFIG" for n in inline.receipt.normalizations)
+
+
 def test_codec_spec_v1_diagnostic_errors() -> None:
     with pytest.raises(SimDiagnosticError) as retired_exc:
         decode_spec('{"schema": "sim.spec/1", "model": "qwen3-32b", "hardware": {"sku": "Ascend910_9362"}, "workload": {"tpot_ms": 40.0}}')
@@ -301,6 +318,7 @@ def test_codec_receipt_v1_roundtrip_and_audit_integrity(tmp_path: Path) -> None:
     assert bad_schema.value.code == "SIM_CODEC_SCHEMA_MISMATCH"
 
 
+@pytest.mark.case_timeout(180)  # Real multi-step comparison and conservation replay.
 def test_codec_comparison_v1_roundtrip_real_compare_and_conservation(tmp_path: Path) -> None:
     spec = SimulationSpec(
         model="qwen3-32b",
@@ -541,6 +559,11 @@ def test_all_64_catalog_models_resolve_memory_and_step_cleanly(model_key: str) -
         ("mxfp8", 1.0, 1.0),
         ("fp8", 1.0, 1.0),
         ("mxfp8_mxfp4", 1.0, 0.5),
+        ("W8A8_MXFP8+W4A8_MXFP", 1.0, 0.5),
+        ("w8a8_mxfp8", 1.0, 1.0),
+        ("w4a8_mxfp", 1.0, 0.5),
+        ("w4a8_mxfp4", 1.0, 0.5),
+        ("w4a4_mxfp4", 0.5, 0.5),
         ("mxfp4_routed_only", 2.0, 0.5),
     ],
 )
@@ -556,6 +579,10 @@ def test_all_quant_protocols_weight_precision(
     sc = resolve_scenario(spec)
     assert sc.quant.weight_bytes_per_elem == expected_bpe
     assert sc.quant.expert_weight_bytes_per_elem == expected_expert_bpe
+    if quant_name == "W8A8_MXFP8+W4A8_MXFP":
+        assert sc.quant.quant_method == "w4a8_mxfp"
+        assert (sc.quant.weight_dtype, sc.quant.expert_weight_dtype) == ("fp8_e4m3", "mxfp4")
+        assert any(n.rule_id == "QUANT_RECIPE_ALIAS" for n in sc.receipt.normalizations)
     assert sc.weight_layout.per_rank_weight_bytes > 0
 
 

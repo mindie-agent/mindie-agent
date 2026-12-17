@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -971,6 +972,7 @@ class _Waiter:
     tail_lines: int | None = None
     filter_pattern: str | None = None
     full: bool = False
+    until_exit: bool = False
 
 
 @dataclass
@@ -1456,7 +1458,17 @@ _DAEMON_CAPABILITIES: tuple[str, ...] = (
     "fail_closed_observation",
     "helper_split_streams",
     "fenced_release_receipts",
+    "wait_until_exit",
 )
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int]:
+    st = os.stat(path)
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _compute_script_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 _CONTAINER_ID_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -1677,6 +1689,13 @@ class SubreaperDaemon:
         self._helper_reap_lock = threading.Lock()
         self._reaped_helper_statuses: dict[int, int] = {}
         self._idle_since: float = time.monotonic()
+        script_path = Path(__file__).resolve() if "__file__" in globals() else None
+        self._script_path: Path | None = script_path if (script_path is not None and script_path.is_file()) else None
+        self.source_sha256: str = _compute_script_sha256(self._script_path) if self._script_path is not None else ""
+        self._script_stat_sig: tuple[int, int, int] | None = (
+            _stat_sig(self._script_path) if self._script_path is not None else None
+        )
+        self._last_script_check: float = self._idle_since
 
     def _acquire_daemon_lock(self) -> bool:
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -1761,6 +1780,7 @@ class SubreaperDaemon:
             "pid_ns": self.pid_ns,
             "protocol": 2,
             "capabilities": list(_DAEMON_CAPABILITIES),
+            "source_sha256": self.source_sha256,
             "started_at": time.time(),
             "subreaper_enabled": _try_enable_subreaper(),
         }
@@ -1808,8 +1828,11 @@ class SubreaperDaemon:
                 self._tick_timers()
 
                 if self._is_completely_idle():
+                    now_mono = time.monotonic()
+                    if self._script_changed_on_disk(now_mono) and not self._has_pending_accept():
+                        break
                     if (
-                        (time.monotonic() - self._idle_since) >= self.idle_exit_s
+                        (now_mono - self._idle_since) >= self.idle_exit_s
                         and not self._has_pending_accept()
                     ):
                         break
@@ -1818,6 +1841,18 @@ class SubreaperDaemon:
             return 0
         finally:
             self._cleanup()
+
+    def _script_changed_on_disk(self, now_mono: float) -> bool:
+        if not self.source_sha256 or self._script_path is None or (now_mono - self._last_script_check) < 2.0:
+            return False
+        self._last_script_check = now_mono
+        if not self._script_path.is_file():
+            return True
+        sig = _stat_sig(self._script_path)
+        if sig == self._script_stat_sig:
+            return False
+        self._script_stat_sig = sig
+        return _compute_script_sha256(self._script_path) != self.source_sha256
 
     def _has_pending_accept(self) -> bool:
         if self._server_sock is None:
@@ -1987,6 +2022,7 @@ class SubreaperDaemon:
                         "rss_kb": _get_rss_kb(),
                         "protocol": 2,
                         "capabilities": list(_DAEMON_CAPABILITIES),
+                        "source_sha256": self.source_sha256,
                     },
                 )
             elif op == "exec_fast":
@@ -2597,6 +2633,7 @@ class SubreaperDaemon:
         tail_lines = req.get("tail_lines")
         filter_pattern = req.get("filter")
         full = bool(req.get("full", False))
+        until_exit = bool(req.get("until_exit", False))
         if filter_pattern:
             try:
                 re.compile(str(filter_pattern))
@@ -2606,7 +2643,7 @@ class SubreaperDaemon:
 
         has_new_out = cursor is not None and job.stdout_logical_bytes() > int(cursor)
         has_new_err = stderr_cursor is not None and job.stderr_logical_bytes() > int(stderr_cursor)
-        has_new_bytes = has_new_out or has_new_err
+        has_new_bytes = (not until_exit) and (has_new_out or has_new_err)
         is_done = job.drained and job.state in _TERMINAL_STATES
         if wait_ms == 0 or has_new_bytes or is_done:
             self._send_reply(
@@ -2635,6 +2672,7 @@ class SubreaperDaemon:
                 tail_lines=tail_lines,
                 filter_pattern=filter_pattern,
                 full=full,
+                until_exit=until_exit,
             )
         )
 
@@ -3594,6 +3632,7 @@ class SubreaperDaemon:
             if (
                 waiter.job_id == job.job_id
                 and waiter.kind == "wait_event"
+                and not waiter.until_exit
                 and (has_new_out or has_new_err)
             ):
                 self._send_reply(

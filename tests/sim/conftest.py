@@ -26,12 +26,14 @@
 """
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -75,37 +77,19 @@ from mindie_agent.sim.observations.captures import PROFILER_API_REQUIREMENT  # n
 from mindie_agent.sim.prediction.runtime import accel_build  # noqa: E402
 
 
-def pytest_addoption(parser):
-    group = parser.getgroup("sharding")
-    group.addoption(
-        "--shard-index", action="store", type=int, default=0,
-        help="0-based shard index for deterministic CI sharding (default: 0)",
-    )
-    group.addoption(
-        "--num-shards", action="store", type=int, default=1,
-        help="Total number of deterministic CI shards (default: 1)",
-    )
-    camp = parser.getgroup("campaign")
-    camp.addoption(
-        "--campaign-manifest", action="append", default=[],
-        help="Path(s) to mindie-bench-campaign/1 JSON manifest(s) to reconcile",
-    )
-    camp.addoption(
-        "--campaign-dir", action="append", default=[],
-        help="Directory(ies) recursively searched for campaign_manifest.json / *.campaign.json",
-    )
-    camp.addoption(
-        "--campaign-sku", action="store", default=None,
-        help="Optional SKU filter for dynamically mounted campaigns",
-    )
-    camp.addoption(
-        "--campaign-cann-version", action="store", default=None,
-        help="Optional CANN version filter for dynamically mounted campaigns",
-    )
-    camp.addoption(
-        "--campaign-va-commit", action="store", default=None,
-        help="Optional vllm-ascend commit prefix filter for dynamically mounted campaigns",
-    )
+@pytest.fixture
+def compile_worker_gc() -> Iterator[None]:
+    """Use the production map worker collection policy during full graph builds."""
+    from mindie_agent.sim.sweep.mapreduce import _WORKER_GC_THRESHOLDS
+
+    original = gc.get_threshold()
+    gc.collect()
+    try:
+        gc.set_threshold(*_WORKER_GC_THRESHOLDS)
+        yield
+    finally:
+        gc.set_threshold(*original)
+        gc.collect()
 
 
 def _discover_campaign_manifests(config) -> tuple[list[tuple[Path, str]], bool]:

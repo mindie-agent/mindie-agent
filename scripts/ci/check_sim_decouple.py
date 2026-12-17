@@ -21,8 +21,10 @@ from pathlib import Path
 
 if __package__:
     from .check_sim_hub_dag import dotted, dynamic_target, import_names, resolve_alias
+    from .sim._arch_governance_runtime import _definition_nodes, _import_nodes, parse_cached_modules
 else:
     from check_sim_hub_dag import dotted, dynamic_target, import_names, resolve_alias
+    from sim._arch_governance_runtime import _definition_nodes, _import_nodes, parse_cached_modules
 
 ROOT = Path(__file__).resolve().parents[2]
 SIM = Path("mindie_agent/sim")
@@ -515,13 +517,12 @@ def essence_consumers(modules: Mapping[Path, ast.Module]) -> dict[str, set[Path]
             (*SIM.parts, "ir"), (*SIM.parts, "schema"),
         }:
             continue
-        nodes = list(ast.walk(tree))
-        aliases = import_names(nodes, _package(path))
+        aliases = import_names(list(_import_nodes(tree)), _package(path))
         for node in tree.body:
             if isinstance(node, functions):
                 aliases.setdefault(node.name, set()).add(f"{_module(path)}.{node.name}")
         in_physics_pkg = any(_within(_module(path), package) for package in PHYSICS_PACKAGES)
-        for fn in nodes:
+        for fn in _definition_nodes(tree):
             if isinstance(fn, functions) and (roots := _typed_essence_roots(fn, aliases)):
                 for name in _effect_fields(fn.body, {}, roots, aliases, physics, physics_methods, in_physics_pkg):
                     consumers.setdefault(name, set()).add(path)
@@ -555,18 +556,22 @@ def check_ag021(modules: Mapping[Path, ast.Module]) -> Iterator[Finding]:
 
 
 def audit_ag021(root: Path) -> tuple[Finding, ...]:
-    """Run the essence-consumer audit independently of the staged vendor scan."""
-    paths = sorted((root / SIM).rglob("*.py"))
-    sources = {
-        path.relative_to(root): path.read_bytes()
-        for path in paths if not path.is_relative_to(root / SIM / "ir")
-    }
+    """Check all current consumers, reusing the strict scan's content-keyed ASTs."""
     declaration = root / ESSENCE
     if not declaration.is_file():
         return (Finding(ESSENCE, 1, "AG021", "missing EngineFeatureEssenceIR definition"),)
-    modules = {ESSENCE: ast.parse(declaration.read_bytes(), filename=str(declaration))}
-    if any(b"EngineFeatureEssenceIR" in source for source in sources.values()):
-        modules.update({path: ast.parse(source, filename=str(path)) for path, source in sources.items()})
+    sources = [
+        (path, path.read_text(encoding="utf-8"))
+        for path in sorted((root / SIM).rglob("*.py"))
+        if path == declaration or not path.is_relative_to(root / SIM / "ir")
+    ]
+    modules: dict[Path, ast.Module] = {}
+    for (path, text), tree in zip(sources, parse_cached_modules(sources), strict=True):
+        if tree is None:
+            # The shared parser returns None for syntax errors. Preserve the
+            # filename and the exact parser diagnostic of the standalone audit.
+            tree = ast.parse(text, filename=str(path))
+        modules[path.relative_to(root)] = tree
     return tuple(check_ag021(modules))
 
 

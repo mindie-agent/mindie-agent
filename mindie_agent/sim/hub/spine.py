@@ -75,6 +75,7 @@ from mindie_agent.sim.feature_mechanisms import (
 from mindie_agent.sim.hub.lowering.contraction_operands import (
     bind_contraction_operands_logical as engine_bind_contraction_operands,
 )
+from mindie_agent.sim.hub.lowering.semantics import has_int8_indexer_ports, native_norm_kind
 from mindie_agent.sim.hub.lowering.ssa_ops import (
     bind_iteration_cache_pool_logical,
     swiglu_boundary_logical,
@@ -127,6 +128,7 @@ from mindie_agent.sim.ir.feature_plan import (
     StepPhase,
     parse_mamba_cache_dtype,
 )
+from mindie_agent.sim.ir.graph_rewriter import PortRef
 from mindie_agent.sim.ir.hub_contracts import (
     NO_FEATURE_PLAN,
     CacheDtypeBinding,
@@ -151,6 +153,7 @@ from mindie_agent.sim.ir.logical_graph import (
     TensorSpec,
     logical_boundary_sha256,
 )
+from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
 from mindie_agent.sim.ir.op_contracts import (
     FusedExpertTransportGeometry,
     OpPortContract,
@@ -182,6 +185,7 @@ from mindie_agent.sim.ir.physical_plan import (
     PhysicalCaptureDeclaration,
     PhysicalKernelOp,
     PhysicalKernelPlan,
+    PhysicalRegionMembership,
     PhysicalReplayContext,
     PhysicalTensorLayout,
     ReplayRequestView,
@@ -192,6 +196,7 @@ from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonNull,
     JsonValue,
+    LookupResult,
     Metric,
     Slot,
 )
@@ -379,11 +384,13 @@ from mindie_agent.sim.prediction.runtime.memory_physics import HbmBusSpec
 from mindie_agent.sim.prediction.semantic_regions import (
     build_semantic_regions_logical as engine_build_semantic_regions_logical,
 )
+from mindie_agent.sim.prediction.sharding.context_parallel import lower_channel_allreduce
 from mindie_agent.sim.prediction.sharding.local_tp import (
     _effective_factor_logical,
     _role_logical,
     local_projection_policy,
     lower_local_projection_tp_cohort_logical,
+    vocab_tp_width,
 )
 from mindie_agent.sim.prediction.sharding.local_tp import (
     local_tp_spans_dp as engine_local_tp_spans_dp,
@@ -394,9 +401,11 @@ from mindie_agent.sim.prediction.sharding.local_tp import (
 from mindie_agent.sim.prediction.sharding.ports_projection import (
     project_rank_reshard_actions_logical as engine_project_rank_reshard_actions,
 )
+from mindie_agent.sim.prediction.sharding.sequence_parallel import lower_pipeline_selections
 from mindie_agent.sim.prediction.spine import (
     PreparedStep as engine_PreparedStep,
 )
+from mindie_agent.sim.prediction.spine import _extract_prepared_semantic_regions, default_spine
 from mindie_agent.sim.prediction.spine import (
     _wave_breakdown_from_report as engine_wave_breakdown_from_report,
 )
@@ -406,7 +415,6 @@ from mindie_agent.sim.prediction.spine import (
 from mindie_agent.sim.prediction.spine import (
     clear_evaluation_memos as engine_clear_evaluation_memos,
 )
-from mindie_agent.sim.prediction.spine import default_spine
 from mindie_agent.sim.prediction.spine import (
     pack_step_transport_obligations as engine_pack_step_transport_obligations,
 )
@@ -436,7 +444,7 @@ from mindie_agent.sim.prediction.transforms import (
 )
 from mindie_agent.sim.primitives.loader import bind_stars_primitive_table
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.resolve.runtime_bridge import bridge_case_to_contracts
+from mindie_agent.sim.resolve.deployment import Deployment, read_case_contract
 from mindie_agent.sim.resolve.stack_rules import DEFAULT_STACK_ID
 from mindie_agent.sim.schema.abi import AbiQueryKey
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -498,10 +506,12 @@ from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 from ..prediction.operators.mc2.leaf import native_mc2_quant_mode
 from .abi_resolver import (
     AbiCompileKey,
-    DefaultAbiCapabilityResolver,
     SourceLogicalAbi,
     _release,
     load_cann_abi_snapshot,
+)
+from .abi_resolver import (
+    DefaultAbiCapabilityResolver as DefaultAbiCapabilityResolver,
 )
 from .evaluator import (
     _EMPTY_CAPTURE,
@@ -549,6 +559,7 @@ from .evaluator import (
     lower_physical_kernel,
     map_leaf_stages,
     physical_request_views,
+    replay_declarations,
     replay_primitive_table,
     replay_resident_phases,
     submit_iteration_plan,
@@ -588,9 +599,7 @@ class _ProgramCompilerHook(Protocol):
         spine: CanonicalOriginSpine,
         request: StepRequest,
         environment: ResolvedStepEnvironment,
-        scenario: ScenarioContract,
-        quant_plan: RuntimeQuantPlan,
-        lowering: StackLoweringPlan,
+        deployment: Deployment,
         *,
         boundary: _SourceBoundary | None = None,
         iterations: tuple[tuple[int, IterationPlan], ...] = (),
@@ -711,11 +720,10 @@ class _IterationAbiResolver(DefaultAbiCapabilityResolver):
 
 
 _POST_GRAPH_EAGER_FAMILIES = frozenset({"logits", "sampling", "acceptance"})
-_POST_GRAPH_EAGER_IDS = frozenset({"select_hidden", "logits_hidden_gather", "logits", "logits_gather", "logits_vocab_gather", "sample", "accept"})
 _POST_GRAPH_EAGER_ABIS = frozenset({"_prepare_commit_plan_kernel", "_commit_gdn_state_kernel", "_commit_gdn_state_grouped_kernel", "hcom_send_", "sendAicpuKernel", "hcom_receive_", "receiveAicpuKernel"})
-_PRE_GRAPH_EMBED_IDS = frozenset({"embedding", "embedding.mask", "embedding_allreduce", "embedding_vocab_gather", "embedding_vocab_scatter"})
 _ENGRAM_STAGING_FAMILIES = frozenset({"engram_ids", "engram_query", "engram_rh2d"})
 _ENGRAM_STAGING_ABIS = frozenset({"_engram_req_index_kernel", "_hash_ids_kernel", "_engram_host_uva_gather_dequant_kernel"})
+_LOCAL_TP_PAD_SYMBOL = SymbolName("PadV3")
 
 
 def _supports_multimodal_inputs(model: ModelSpec) -> bool:
@@ -731,6 +739,8 @@ def _is_eager_capture_boundary(
     mm_inputs: bool, eager_final_norm: bool, engram_host_eager: bool,
 ) -> bool:
     abi_id = kernel.abi_binding.abi_id
+    if op is not None and op.execution.recurrent.state_contract.text_or("") in {"commit_plan", "conv_compact", "commit"}:
+        return True
     if abi_id in _POST_GRAPH_EAGER_ABIS:
         return True
     if kernel.family == "aicpu_comm" or abi_id == "_lookup":
@@ -744,12 +754,54 @@ def _is_eager_capture_boundary(
     layer, capture = op.layer_idx, fr.node_capture(op)
     if engram_host_eager and family in _ENGRAM_STAGING_FAMILIES:
         return True
-    if kernel.family == "cast" or capture.producer_scope == "draft" or layer >= 0 or op.op_id.endswith(":local_tp:pad"):
+    if kernel.family == "cast" or capture.producer_scope == "draft" or layer >= 0:
         return False
-    base_id = op.op_id.split(":local_tp:", 1)[0]
+    if (
+        op.semantic_kind == "tensor_materialization"
+        and low.native_kind == Slot.of(_LOCAL_TP_PAD_SYMBOL)
+        and op.logical_attrs.elements.present
+    ):
+        return False
+    lr_txt = low.linear_role.value.value if low.linear_role.present else ""
+    pr_txt = op.logical_attrs.projection_role.value.value if op.logical_attrs.projection_role.present else ""
+    ga_txt = op.sharding.group_axis.value.value if op.sharding.group_axis.present else ""
+    out_dt = op.logical_outputs[0].dtype if op.logical_outputs else None
+    is_logits_comm = (
+        lr_txt == "logits"
+        or pr_txt == "logits"
+        or op.published_call_output_port == Slot.of("logits")
+        or (
+            ga_txt == "local_tp"
+            and (
+                (op.semantic_kind == "allgather" and out_dt is not None and out_dt != DTypeCode.INT32)
+                or (op.semantic_kind == "alltoall" and op.sharding.local_tp_applied.value_or(False))
+            )
+        )
+    )
+    is_embed_pre = (
+        family == "embedding"
+        or op.execution.token_work.embedding_role == Slot.of("vocab")
+        or op.execution.pointwise.vocab_mask.value_or(False)
+        or (op.semantic_kind == "allreduce" and ga_txt == "tp")
+        or (
+            ga_txt == "local_tp"
+            and (
+                (op.semantic_kind == "allgather" and out_dt == DTypeCode.INT32)
+                or op.semantic_kind == "reduce_scatter"
+            )
+        )
+    )
     return (
-        family in _POST_GRAPH_EAGER_FAMILIES or base_id in _POST_GRAPH_EAGER_IDS
-        or (eager_final_norm and op.op_id == "final_norm") or (mm_inputs and base_id in _PRE_GRAPH_EMBED_IDS)
+        family in _POST_GRAPH_EAGER_FAMILIES
+        or (
+            op.role != "draft"
+            and (
+                family == "tensor_select"
+                or is_logits_comm
+                or (eager_final_norm and not op.execution.pointwise.hc_mult.present and op.semantic_kind in {"rmsnorm", "add_rmsnorm"})
+                or (mm_inputs and is_embed_pre)
+            )
+        )
     )
 
 
@@ -758,9 +810,8 @@ def _capture_parent_id(op: PhysicalKernelOp) -> str:
     op_id = op.occurrence_key[-1]
     if parent_id != op_id:
         return parent_id
-    for marker in (".nightly_entry_sk_", ".nightly_exit_sk_", ".nightly_tensor_move"):
-        if marker in op_id:
-            return op_id.partition(marker)[0]
+    if len(op.source_logical_ids) == 1:
+        return op.source_logical_ids[0]
     return op_id
 
 
@@ -817,8 +868,8 @@ def _normalize_directed_cut_node(node: LogicalOpNode) -> LogicalOpNode:
 
 def _physical_replay_bindings(
     case: Case, executable: _RankSource, kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
+    declarations: dict[ReplayKey, PhysicalCaptureDeclaration],
 ) -> tuple[tuple[tuple[ReplayKey, PhysicalCaptureDeclaration], ...], tuple[tuple[ReplayKey, float], ...]]:
-    declarations = _op_capture_declarations(executable)
     keys = _attach_companion_capture_declarations(declarations, kernels_by_rank)
     topo = Slot.of(Topology(case.machine, case.runtime.parallel))
     cuts_in = tuple((r, tuple(_normalize_directed_cut_node(n) for n in ns)) for r, ns in _iter_rank_logical_nodes(executable))
@@ -1414,11 +1465,6 @@ def _seal_stage_e_plan(plan: PhysicalKernelPlan, case: Case, request: StepReques
     )))
 
 
-def _bind_body_residual_exit(graph: LogicalModelGraph) -> LogicalModelGraph:
-    ranks = tuple((r, (*ns[:-1], replace(ns[-1], is_component_exit=True)) if ns and ns[-1].execution.pointwise.hc_role == Slot.of("post_mix") else ns) for r, ns in graph.nodes_by_rank)
-    return replace(graph, nodes_by_rank=ranks) if ranks != graph.nodes_by_rank else graph
-
-
 def _speculative(case: Case, request: StepRequest, graph_requests: Mapping[int, tuple[RequestView, ...]], feature_plan: ResolvedFeaturePlan) -> SpeculativeContract:
     views = [v for g in graph_requests.values() for v in g if v.phase == "decode" and not v.padding]
     if not (proposal := max((v.draft_proposal_tokens for v in views), default=0)):
@@ -1683,7 +1729,11 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
     excluded = _config_names(_config_field(options, "exclude_optimizations"), "exclude_optimizations")
     mso: Override[bool] = Override()
     if declared(mso_field):
-        mso = Override.of(flag(mso_field))
+        # A requested overlap can have been disabled by the selected MC2
+        # mode or by the absence of shared experts. Keep the request in
+        # the receipt, but execute the resolved disposition.
+        resolved_mso = effective.get(mso_field)
+        mso = Override.of(resolved_mso if isinstance(resolved_mso, bool) else flag(mso_field))
     elif "shared_expert_multistream_overlap" not in excluded:
         effective_mso = effective.get(mso_field)
         overlap = effective_mso if isinstance(effective_mso, bool) else case.runtime.multistream_overlap_shared_expert
@@ -1747,8 +1797,6 @@ _POOL_KERNEL_SYMBOL = SymbolName("_pool_kernel")
 _KEYPOOL_WRITE_SYMBOL = SymbolName("_write_keypool_caches_kernel")
 _QSA_STORE_SYMBOL = SymbolName("_store_qsa_rows_kernel")
 _PLE_CONV_SYMBOLS = frozenset({SymbolName("_ple_conv_decode_kernel"), SymbolName("_ple_conv_spec_kernel")})
-_GQA_COMBINED_CACHE_SUFFIXES = (".cache", ".kv_store", ".context_kv_store")
-_KEYPOOL_CACHE_SUFFIXES = (".cann_keypool_cache_write", ".keypool_state_carry")
 _MLA_PROLOG_NATIVES = frozenset({"MlaPrologV2", cann_symbols.MlaPrologV3, "MlaPrologV3", "MlaPrologV4"})
 _EMPTY_MEGAMOE = FusedExpertTransportGeometry()
 _BRIDGE_PHASES: tuple[Literal["prefill", "decode", "mixed", "draft", "draft_prefill", "verify", "denoise_step"], ...] = (
@@ -1858,7 +1906,6 @@ def _hydrate_stage2_node_attrs(
             pass
         case LinearSemantics(transpose_a=left, transpose_b=right):
             ta, tb = Slot.of(left), Slot.of(right)
-    nk_txt = nk.value.value if nk.present else ""
     ntok, lheads, hdim = ex.token_work.tokens, shard.local_heads, attn.head_dim
     if node.semantic_kind == "attention":
         if len(p_shape) == _ATTN_4D_RANK:
@@ -1875,16 +1922,17 @@ def _hydrate_stage2_node_attrs(
     if (attn.cache_kind.text_or("") in {"index_store", "index_scale_store"} and not pc.present) or (node.semantic_kind in {"cache_store", "kv_store", "kv_compress_epilog"} and not ports.kv_ports and not attn.direct_cache_write.value_or(False) and p_dtype == DTypeCode.BF16):
         pc = Slot.of(1)
     csk: Slot[op_enums.CacheStoreKind] = (
-        Slot.of("dsa_index_carry") if node.semantic_kind == "view" and attn.cache_kind == Slot.of("index_store") and attn.valid_store_rows == Slot.of(0)
-        else Slot.of("keypool_dual") if node.semantic_kind == "cache_store" and (nk == Slot.of(_KEYPOOL_WRITE_SYMBOL) or node.op_id.endswith(_KEYPOOL_CACHE_SUFFIXES))
-        else Slot.of("gqa_kv") if node.semantic_kind == "cache_store" and attn.cache_kind == Slot.of("gqa") and ({"key", "value"} <= {p.port.value for p in ports.kv_ports} or pc == Slot.of(_GQA_DUAL_KV_PLANES) or node.op_id.endswith(_GQA_COMBINED_CACHE_SUFFIXES))
-        else Slot.of("gqa_key") if node.semantic_kind == "cache_store" and attn.cache_kind == Slot.of("gqa") and ({p.port.value for p in ports.kv_ports} == {"key"} or node.op_id.endswith(".cache_key"))
-        else Slot.of("gqa_value") if node.semantic_kind == "cache_store" and attn.cache_kind == Slot.of("gqa") and ({p.port.value for p in ports.kv_ports} == {"value"} or node.op_id.endswith(".cache_value"))
+        node.logical_attrs.cache_store_kind if node.logical_attrs.cache_store_kind.present
+        else Slot.of("dsa_index_carry") if node.semantic_kind == "view" and attn.cache_kind == Slot.of("index_store") and attn.valid_store_rows == Slot.of(0)
+        else Slot.of("keypool_dual") if node.semantic_kind == "cache_store" and nk == Slot.of(_KEYPOOL_WRITE_SYMBOL)
+        else Slot.of("gqa_kv") if node.semantic_kind == "cache_store" and attn.cache_kind == Slot.of("gqa") and ({"key", "value"} <= {p.port.value for p in ports.kv_ports} or pc == Slot.of(_GQA_DUAL_KV_PLANES))
+        else Slot.of("gqa_key") if node.semantic_kind == "cache_store" and attn.cache_kind == Slot.of("gqa") and {p.port.value for p in ports.kv_ports} == {"key"}
+        else Slot.of("gqa_value") if node.semantic_kind == "cache_store" and attn.cache_kind == Slot.of("gqa") and {p.port.value for p in ports.kv_ports} == {"value"}
         else Slot.of("qsa_index_dual") if node.semantic_kind == "kv_cache_write" and nk == Slot.of(_QSA_STORE_SYMBOL)
         else Slot.of("region_summary_dual") if node.semantic_kind == "indexer_quant_cache" and not nk.present and attn.valid_store_rows.present else EMPTY_SLOT
     )
     brole: Slot[op_enums.BarrierRole] = (
-        Slot.of("kv_cache_ready") if node.semantic_kind == "barrier" and node.op_id.endswith(".kv_cache_ready")
+        node.logical_attrs.barrier_role if node.logical_attrs.barrier_role.present
         else Slot.of("draft_ready") if node.semantic_kind == "barrier" and node.role == "draft" and (node.published_call_output_port == Slot.of("draft_ready") or ports.published_call_output == Slot.of(PortName("draft_ready")))
         else Slot.of("input_ready") if node.semantic_kind == "barrier" and node.layer_idx == -1 and node.data_deps == ("iteration_input",) else EMPTY_SLOT
     )
@@ -1908,8 +1956,8 @@ def _hydrate_stage2_node_attrs(
         norm_parameter_dtype=Slot.of(quant.norm_parameter_dtype.value) if quant.norm_parameter_dtype.present else EMPTY_SLOT,
         graph_active_query_rows=cap.graph_active_query_rows if cap is not None and cap.graph_active_query_rows.present else attn.query_rows,
         graph_captured=cap.graph_captured if cap is not None else EMPTY_SLOT, native_tensor_view_kind=Slot.of(op_enums.parse_attention_view_kind(vkind)) if vkind else EMPTY_SLOT,
-        is_mla=Slot.of(ag.mla.present or variant in {"mla_prefill", "mla_decode", "paged_mla", "flash_mla", "dsa_sparse_mla", "mqsmla_v41"}) if ag is not None and variant else (Slot.of(True) if node.semantic_kind == "attention" and attn.kv_lora_rank.present else EMPTY_SLOT),
-        mrv2=Slot.of(True) if variant == "flash_mla" else EMPTY_SLOT, native_norm_kind=nk if norm_s is not None and nk.present else EMPTY_SLOT,
+        is_mla=Slot.of(ag.mla.present or variant in {"mla_prefill", "mla_decode", "paged_mla", "flash_mla", "dsa_sparse_mla", "mqsmla_v41"}) if ag is not None and variant else (Slot.of(True) if node.semantic_kind == "attention" and attn.kv_lora_rank.value_or(0) > 0 else EMPTY_SLOT),
+        mrv2=Slot.of(True) if variant == "flash_mla" else EMPTY_SLOT, native_norm_kind=native_norm_kind(node, nk) if norm_s is not None else EMPTY_SLOT,
         catlass_grouped_gemm=Slot.of(True) if mat is not None and mat.catlass_problem.present else EMPTY_SLOT,
         fuse_swiglu_quant=Slot.of("swiglu" in ex.fusion.fused_members and "quantize" in ex.fusion.fused_members) if ex.fusion.fused_members else EMPTY_SLOT,
         windowed=Slot.of(ag.window_size > 0) if ag is not None else EMPTY_SLOT, max_query_tokens=Slot.of(max((q for q, _ in ag.sequences), default=ag.query_tokens)) if ag is not None else EMPTY_SLOT,
@@ -1919,7 +1967,7 @@ def _hydrate_stage2_node_attrs(
         pcp=shard.pcp, dcp=shard.dcp_degree, sp=shard.sp if shard.sp.present else (Slot.of(True) if node.semantic_kind == "pad" and shard.sequence_parallel.present and shard.sequence_parallel.value.enabled else EMPTY_SLOT),
         vision_bias_width=ker.vision_bias_width if ker is not None else EMPTY_SLOT, paired_float_sfa=ker.paired_float_sfa if ker is not None else EMPTY_SLOT,
         native_quantize_and_scatter=attn.direct_cache_write, pcp_restore_idx=shard.pcp_restore, candidate_scores_dtype=ker.score_dtype if ker is not None else EMPTY_SLOT,
-        dcp_int8_indexer_ports=Slot.of(True) if nk_txt == "VllmAscendQuantLightningIndexerV2" or (nk_txt == cann_symbols.QuantLightningIndexerV2 and any(b.port.value == "index_scales" for b in ports.input_bindings.value_or(()))) else EMPTY_SLOT,
+        dcp_int8_indexer_ports=Slot.of(True) if has_int8_indexer_ports(node, nk) else EMPTY_SLOT,
         norm_has_bias=pw.norm_has_bias, reduction_width=pw.reduction_width, active_requests=ker.native_requests if ker is not None else EMPTY_SLOT,
         token_aligned_rows=ex.token_work.token_aligned_rows, metadata_batch=low.metadata_batch, semantic_family=low.semantic_family, swiglu_boundary=swiglu_boundary_logical(node),
         kernel=Slot.of(low.kernel.value.value) if low.kernel.present else (Slot.of(ncall.native_kinds[0]) if ncall is not None and len(ncall.native_kinds) == 1 else EMPTY_SLOT),
@@ -2105,22 +2153,68 @@ def _apply_release_track_isolation_logical(
     return tuple(restored)
 
 
-_CLEAN_SHEET_LOCAL_TP_SUFFIXES: Mapping[str, str] = MappingProxyType({
-    "qkv_a_proj": "mla.q_a", "qkv_a": "mla.q_a", "q_a": "mla.q_a", "kv_a": "mla.kv_a",
-    "q_b": "mla.q_b", "kv_b": "mla.kv_b", "o_proj": "mla.o",
-})
 _CLEAN_SHEET_FFN_ACTIVATIONS: frozenset[str] = frozenset({"situ", "swiglu", "geglu", "gelu", "silu"})
 _CLEAN_SHEET_GATED_ACTIVATIONS: frozenset[str] = frozenset({"situ", "swiglu", "geglu"})
+_NORM_KINDS: frozenset[str] = frozenset({"rmsnorm", "rmsnorm_quant", "add_rmsnorm", "add_rmsnorm_quant"})
+_ATTN_EXEC_KINDS: frozenset[str] = frozenset({"attention", "mla", "paged_mla", "dsa_sparse_mla"})
+_FFN_ACT_KINDS: frozenset[str] = _CLEAN_SHEET_FFN_ACTIVATIONS | frozenset({"act_and_mul"})
+
+
+def _is_ffn_act_node(node: LogicalOpNode) -> bool:
+    return (
+        node.semantic_kind in _FFN_ACT_KINDS
+        or node.execution.pointwise.activation.text_or("") in _CLEAN_SHEET_FFN_ACTIVATIONS
+    )
+
+
+def _node_consumers(
+    consumers_by_id: Mapping[str, tuple[LogicalOpNode, ...]], op_id: str,
+) -> tuple[LogicalOpNode, ...]:
+    found = consumers_by_id.get(op_id)
+    return () if found is None else found
+
+
+def _reaches_semantic_kind(
+    starts: Sequence[LogicalOpNode],
+    consumers_by_id: Mapping[str, tuple[LogicalOpNode, ...]],
+    targets: frozenset[str],
+    *,
+    passthrough: frozenset[str] = frozenset({"view", "rotary", "quantize", "cast", "rmsnorm", "rmsnorm_quant", "gemm", "mla_prolog"}),
+    max_hops: int = 5,
+) -> bool:
+    visited: set[str] = set()
+    frontier: list[tuple[LogicalOpNode, int]] = [(n, 0) for n in starts]
+    while frontier:
+        cur, depth = frontier.pop()
+        if cur.op_id in visited:
+            continue
+        visited.add(cur.op_id)
+        if cur.semantic_kind in targets:
+            return True
+        if depth >= max_hops or cur.semantic_kind not in passthrough:
+            continue
+        for nxt in _node_consumers(consumers_by_id, cur.op_id):
+            if nxt.op_id not in visited:
+                frontier.append((nxt, depth + 1))
+    return False
 
 
 def _clean_sheet_local_tp_role(
     node: LogicalOpNode,
+    *,
+    by_id: Mapping[str, LogicalOpNode] = MappingProxyType({}),
+    consumers_by_id: Mapping[str, tuple[LogicalOpNode, ...]] = MappingProxyType({}),
 ) -> tuple[str, Literal["gate_up", "down"] | None, Literal["dense_mlp", "shared_expert"] | None]:
     lr = node.execution.lowering.linear_role.value.value if node.execution.lowering.linear_role.present else ""
-    sfx = node.op_id.rsplit(".", 1)[-1]
-    if lr == "dense_mlp.gate_up" or (not lr and sfx == "gate_up"):
+    # Parameter selectors name projections. The capsule publishes the
+    # logical GQA role, while the partitioner consumes quant categories.
+    if lr == "gqa.output":
+        return "attn.o", None, None
+    if lr == "gqa.qkv":
+        return "attn.qkv", None, None
+    if lr == "dense_mlp.gate_up":
         return "dense_mlp.gate_up", "gate_up", "dense_mlp"
-    if lr == "dense_mlp.down" or (not lr and sfx == "down"):
+    if lr == "dense_mlp.down":
         return "dense_mlp.down", "down", "dense_mlp"
     if lr == "shared_expert.gate_up":
         return "shared_expert.gate_up", "gate_up", "shared_expert"
@@ -2128,8 +2222,53 @@ def _clean_sheet_local_tp_role(
         return "shared_expert.down", "down", "shared_expert"
     if lr:
         return lr, None, None
-    mapped_role = _CLEAN_SHEET_LOCAL_TP_SUFFIXES.get(sfx)
-    return (mapped_role if mapped_role is not None else ""), None, None
+    cons = _node_consumers(consumers_by_id, node.op_id)
+    if any(
+        _is_ffn_act_node(c) or (c.semantic_kind == "cast" and any(_is_ffn_act_node(cc) for cc in _node_consumers(consumers_by_id, c.op_id)))
+        for c in cons
+    ):
+        return "dense_mlp.gate_up", "gate_up", "dense_mlp"
+    deps = tuple(by_id[d] for d in node.data_deps if d in by_id)
+    if any(
+        _is_ffn_act_node(p) or (p.semantic_kind in {"quantize", "cast"} and any(_is_ffn_act_node(pp) for pp in (by_id[d] for d in p.data_deps if d in by_id)))
+        for p in deps
+    ):
+        return "dense_mlp.down", "down", "dense_mlp"
+    norm_chain = tuple(
+        c for c in cons
+        if c.semantic_kind in _NORM_KINDS
+        or (c.semantic_kind == "view" and any(cc.semantic_kind in _NORM_KINDS for cc in _node_consumers(consumers_by_id, c.op_id)))
+    )
+    if norm_chain and _reaches_semantic_kind(norm_chain, consumers_by_id, _ATTN_EXEC_KINDS | frozenset({"cache_store", "kv_cache_write", "mla_prolog"})):
+        return "mla.q_a", None, None
+    if any(
+        p.semantic_kind in _NORM_KINDS
+        or (p.semantic_kind in {"quantize", "cast"} and any(by_id[d].semantic_kind in _NORM_KINDS for d in p.data_deps if d in by_id))
+        for p in deps
+    ) and _reaches_semantic_kind(cons, consumers_by_id, _ATTN_EXEC_KINDS, passthrough=frozenset({"view", "rotary", "quantize", "cast", "gemm", "mla_prolog"})):
+        return "mla.q_b", None, None
+    if any(
+        c.semantic_kind in _ATTN_EXEC_KINDS or (c.semantic_kind == "transpose" and _reaches_semantic_kind((c,), consumers_by_id, _ATTN_EXEC_KINDS))
+        for c in cons
+    ) and any(p.semantic_kind in {"rmsnorm", "rmsnorm_quant", "cache_store"} for p in deps):
+        return "mla.kv_b", None, None
+    if any(
+        p.semantic_kind in _ATTN_EXEC_KINDS
+        or p.semantic_kind == "attention_merge"
+        or (p.execution.kernels.present and p.execution.kernels.value.dcp_lse_merge.present)
+        or (
+            p.semantic_kind in {"view", "cast"}
+            and any(
+                by_id[d].semantic_kind in _ATTN_EXEC_KINDS
+                or by_id[d].semantic_kind == "attention_merge"
+                or (by_id[d].execution.kernels.present and by_id[d].execution.kernels.value.dcp_lse_merge.present)
+                for d in p.data_deps if d in by_id
+            )
+        )
+        for p in deps
+    ):
+        return "mla.o", None, None
+    return "", None, None
 
 
 def _prepare_local_tp_rank_nodes(
@@ -2140,12 +2279,18 @@ def _prepare_local_tp_rank_nodes(
     fp8_wt = DTypeCode.FP8_E4M3
     fp8_fmt = op_enums.parse_numeric_format(fp8_wt.value)
     fp8_method: Literal["fp8"] = "fp8"
+    by_id: dict[str, LogicalOpNode] = {n.op_id: n for n in nodes}
+    consumers_mut: dict[str, list[LogicalOpNode]] = {}
+    for n in nodes:
+        for d in n.data_deps:
+            consumers_mut.setdefault(d, []).append(n)
+    consumers_by_id: dict[str, tuple[LogicalOpNode, ...]] = {k: tuple(v) for k, v in consumers_mut.items()}
     out: list[LogicalOpNode] = []
     matched_any = False
     matched_gate_up_ids: set[str] = set()
     for node in nodes:
         if node.semantic_kind == "gemm" and not node.sharding.local_tp_applied.value_or(False):
-            cat, ffn_role, ffn_cat = _clean_sheet_local_tp_role(node)
+            cat, ffn_role, ffn_cat = _clean_sheet_local_tp_role(node, by_id=by_id, consumers_by_id=consumers_by_id)
             cand = node
             if cat and (not cand.execution.matrix.present or not cand.execution.matrix.value.quant_category.present):
                 mat = cand.execution.matrix.value_or(MatrixExecutionDeclaration())
@@ -2162,7 +2307,7 @@ def _prepare_local_tp_rank_nodes(
                     matched_gate_up_ids.add(cand.op_id)
                 cand = replace(cand, ports=replace(cand.ports, tensor_inputs=(), tensor_outputs=()))
                 if (
-                    is_fp8_block and qspec is not None and cand.logical_inputs
+                    is_fp8_block and qspec is not None and role != "draft_logits" and cand.logical_inputs
                     and cand.quant.weight_dtype.value_or(DTypeCode.BF16) == DTypeCode.BF16
                 ):
                     inp = cand.logical_inputs[0]
@@ -2338,15 +2483,17 @@ def _sync_local_tp_ssa_nodes(
     return tuple(synced)
 
 
-def _apply_local_tp_cohort_logical(
+def _apply_parallel_sharding_logical(
     nodes_by_rank: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...], *, case: Case,
 ) -> tuple[tuple[int, tuple[LogicalOpNode, ...]], ...]:
+    if case.runtime.parallel.pp > 1:
+        nodes_by_rank = tuple((rank, lower_pipeline_selections(ns)) for rank, ns in nodes_by_rank)
     policy = local_projection_policy(case.runtime)
     has_non_vocab = any(
         role not in {"logits", "draft_logits"} and width > 1
         for role, width in case.runtime.parallel.linear_sharding.placements
     )
-    if policy is None and not has_non_vocab:
+    if policy is None and not has_non_vocab and vocab_tp_width(case.runtime) == 1:
         return nodes_by_rank
     prepared: dict[int, tuple[LogicalOpNode, ...]] = {}
     matched_any = False
@@ -2408,6 +2555,9 @@ def _project_capture_regions_core(
             direct_key = (k.occurrence_key[0], k.occurrence_key[-1])
             key = direct_key if direct_key in capture or direct_key in source_ops else (k.occurrence_key[0], _capture_parent_id(k))
             src_op, binding = source_ops.get(key), capture.get(key)
+            if src_op is not None and src_op.execution.rewrite.present and src_op.execution.rewrite.value.owner_id.present:
+                owner_key = (k.occurrence_key[0], src_op.execution.rewrite.value.owner_id.value.value)
+                src_op = LookupResult.find(source_ops, owner_key).value_or(src_op)
             if _is_eager_capture_boundary(k, src_op, mm_inputs=mm_inputs, eager_final_norm=eager_final_norm, engram_host_eager=engram_host_eager):
                 if k.capture_mode != "eager":
                     k = replace(k, capture_mode="eager")
@@ -2490,6 +2640,33 @@ def _bind_diffusion_features(case: Case, features: DiffusionFeatureConfig) -> Ca
         model = replace(model, lowering_hints=replace(model.lowering_hints, dit_config=Slot.of(u_dit)))
     u_rec = replace(receipt, requested_options=replace(req_opts, diffusion_options=Slot.of(upd)))
     return replace(case, model=model, runtime=replace(rt, spine_contract=Slot.of(u_rec)))
+
+
+def _prepared_regions(
+    step: Slot[RewrittenStep], case: Case, stack_id: str,
+) -> tuple[PhysicalRegionMembership, ...]:
+    if not step.present:
+        return ()
+    quant = step.value.base.runtime_quant_plan
+    regions = _extract_prepared_semantic_regions(
+        step.value, effective_case=case, runtime_quant_plan=quant.value if quant.present else None,
+        stack_id=stack_id,
+    )
+    return tuple(
+        PhysicalRegionMembership(
+            region.region_id, region.kind, region.scope, region.stage, region.layer,
+            region.op_ids, region.entry_op_ids, region.exit_op_ids, replica=region.replica, die=region.die,
+        )
+        for region in regions
+    )
+
+
+def _resident_capacity(
+    case: Case, graph: LogicalModelGraph, plan: PhysicalKernelPlan, views: Mapping[int, tuple[RequestView, ...]],
+) -> ResidentMemoryLedger:
+    tokens = max((sum(v.logical_q_len + v.draft_proposal_tokens for v in group) for group in views.values()), default=0)
+    memory = engine_Memory(case, workspace_tokens=max(1, tokens))
+    return memory.resident_memory_ledger(graph, plan, views, scheduled_by_die={})
 
 
 def _checkpoint_buffers(case: Case, quant_plan: RuntimeQuantPlan) -> tuple[PersistentBufferSpec, ...]:
@@ -3008,14 +3185,22 @@ class CanonicalOriginSpine(StepEvaluator):
         return LeafReplayPrograms(CanonicalOriginSpine.replay_recipes(declarations, overrides=overrides), case)
 
     def __init__(
-        self, case: Case, *, abi_snapshot: Slot[CannAbiSnapshot] = EMPTY_SLOT,
+        self, case: Case | Deployment, *, abi_snapshot: Slot[CannAbiSnapshot] = EMPTY_SLOT,
         resource_fusion: bool = True, calibration_bundle: Slot[str | Path] = EMPTY_SLOT,
         primitive_table: Slot[PrimitiveTable] = EMPTY_SLOT,
         leaf_registry: Slot[LeafFamilyRegistry] = EMPTY_SLOT,
         feature_options: Slot[FeatureRequestOptions] = EMPTY_SLOT,
         bind_native_peer: Slot[NativePeerBinder] = EMPTY_SLOT,
     ) -> None:
+        self._scenario: Slot[ScenarioContract] = EMPTY_SLOT
+        if isinstance(case, Deployment):
+            self._scenario = Slot.of(case.contract)
+            case = case.as_case()
         _reject_diagnostic_input(case)
+        if "hccl" in case.runtime.kernels:
+            raise ModelingError("hccl_runtime_dictionary_requires_typed_collective_protocol")
+        if case.runtime.sharding_overrides.quantized_allreduce.present:
+            raise ModelingError("quantized_allreduce_requires_typed_feature_request")
         self.case = _bind_default_speculative_companion(normalize_case(case))
         self.abi_snapshot = abi_snapshot
         self.resource_fusion = resource_fusion
@@ -3025,6 +3210,14 @@ class CanonicalOriginSpine(StepEvaluator):
         self.bind_native_peer = bind_native_peer
         self.primitive_table = primitive_table if primitive_table.present else self.primitive_table_for_call()
         self._prediction = default_spine()
+
+    @classmethod
+    def from_deployment(
+        cls, deployment: Deployment, primitives: PrimitiveTable, *, resource_fusion: bool = True,
+    ) -> CanonicalOriginSpine:
+        """Keep already-resolved contracts authoritative for all steps of a deployment."""
+        table = Slot.of(primitives) if primitives.sku == deployment.contract.hardware.sku else EMPTY_SLOT
+        return cls(deployment, primitive_table=table, resource_fusion=resource_fusion)
 
     @staticmethod
     def _evaluate_sla_step(case: Case, request: StepRequest) -> EvaluatedOriginReceipt:
@@ -3103,7 +3296,7 @@ class CanonicalOriginSpine(StepEvaluator):
             from mindie_agent.sim.prediction.graph import GraphPolicy
 
             req = step.value
-            env = self._resolve_environment(req, *self._ingest_step_contracts(req, serving_iteration=True))
+            env = self.resolve_environment(req)
             runtime = replace(self.case.runtime, engine_feature_essence=Slot.of(env.feature_plan.essence)) if env.requested_essence.specified else self.case.runtime
             policy = GraphPolicy()
             captures = frozenset(f"aclgraph_{sc}" for p in plans.values() if (sc := policy.select(p.requests, runtime)[1]) != "none")
@@ -3303,20 +3496,13 @@ class CanonicalOriginSpine(StepEvaluator):
             runtime_quant_plan=runtime_quant_plan, stack_lowering_plan=stack_lowering_plan,
         )
 
-    def resolve_environment_from_contracts(
-        self, request: StepRequest, scenario: ScenarioContract, quant_plan: RuntimeQuantPlan, lowering: StackLoweringPlan,
-    ) -> ResolvedStepEnvironment:
-        """Resolve hardware/ABI/feature environment directly from pre-resolved typed contracts."""
-        return self._resolve_environment(_normalize_step_request(request), scenario, quant_plan, lowering)
-
     def resolve_environment(
         self, request: StepRequest, *, scenario: ScenarioContract | None = None,
-        quant_plan: RuntimeQuantPlan | None = None, lowering: StackLoweringPlan | None = None,
     ) -> ResolvedStepEnvironment:
+        """Resolve hardware, ABI and features with the plans owned by the scenario."""
         request = _normalize_step_request(request)
-        if scenario is not None and quant_plan is not None and lowering is not None:
-            return self._resolve_environment(request, scenario, quant_plan, lowering)
-        return self._resolve_environment(request, *self._ingest_step_contracts(request))
+        contract = scenario if scenario is not None else self._input_contract(request)
+        return self._resolve_environment(request, contract)
 
     def admit_step_request(self, request: StepRequest, captures: frozenset[str]) -> None:
         """Admit a standalone device graph from its request views and resolved contracts."""
@@ -3338,15 +3524,15 @@ class CanonicalOriginSpine(StepEvaluator):
             tuple(view for view in views if not view.padding), captures,
         )
 
-    def _ingest_step_contracts(
-        self, request: StepRequest, *, serving_iteration: bool = False, boundary: _SourceBoundary | None = None,
-    ) -> tuple[ScenarioContract, RuntimeQuantPlan, StackLoweringPlan]:
-        del serving_iteration, boundary
-        return bridge_case_to_contracts(self.case, request)
+    def _input_contract(self, request: StepRequest) -> ScenarioContract:
+        if self._scenario.present:
+            return self._scenario.value
+        return read_case_contract(self.case, request)
 
     def _resolve_environment(
-        self, request: StepRequest, scenario: ScenarioContract, quant_plan: RuntimeQuantPlan, lowering: StackLoweringPlan,
+        self, request: StepRequest, scenario: ScenarioContract,
     ) -> ResolvedStepEnvironment:
+        quant_plan, lowering = scenario.quant_plan, scenario.lowering_plan
         case, runtime = self.case, self.case.runtime
         runtime_env = resolve_runtime_env_semantics(runtime, case.machine.arch_family)
         if self.abi_snapshot.present:
@@ -3429,26 +3615,16 @@ class CanonicalOriginSpine(StepEvaluator):
         boundary: _SourceBoundary | None = None, iterations: tuple[tuple[int, IterationPlan], ...] = (),
         program: VerifiedLogicalProgram | None = None,
         request_views: Mapping[int, tuple[RequestView, ...]] = MappingProxyType({}),
-        scenario: ScenarioContract | None = None, quant_plan: RuntimeQuantPlan | None = None,
-        lowering: StackLoweringPlan | None = None,
+        scenario: ScenarioContract | None = None,
     ) -> ResolvedInvocation:
         expected_request = request = _normalize_step_request(request)
-        if scenario is None or quant_plan is None or lowering is None:
-            scenario, quant_plan, lowering = self._ingest_step_contracts(request, serving_iteration=bool(iterations), boundary=boundary)
+        if scenario is None:
+            scenario = self._input_contract(request)
+        quant_plan, lowering = scenario.quant_plan, scenario.lowering_plan
         if environment is None:
-            environment = self._resolve_environment(request, scenario, quant_plan, lowering)
+            environment = self._resolve_environment(request, scenario)
         elif (environment.scenario_digest, environment.quant_plan_digest, environment.lowering_plan_digest) != (scenario.digest(), quant_plan.plan_digest, lowering.plan_digest):
             raise ModelingError("step_environment_contract_mismatch")
-        if program is None:
-            compiler = _REGISTERED_STEP_HOOKS.compile_program
-            if compiler is None:
-                raise ModelingError("clean_slate_frontend_program_required")
-            program, compiled_views = compiler(
-                self, request, environment, scenario, quant_plan, lowering,
-                boundary=boundary, iterations=iterations,
-            )
-            if not request_views:
-                request_views = compiled_views
         request = _effective_step_request(self.case, request)
         cache = environment.checkpoint_quant.cache_state_abi
         case = _bind_gate_linear_output(_bind_cache_runtime(self.case, cache))
@@ -3461,6 +3637,17 @@ class CanonicalOriginSpine(StepEvaluator):
             case = _bind_case_execution_policy(case, environment.feature_plan.essence)
         if request.phase == "denoise_step" and environment.feature_plan.diffusion.present:
             case = _bind_diffusion_features(case, environment.feature_plan.diffusion.value)
+            scenario = replace(scenario, model=case.model)
+        if program is None:
+            compiler = _REGISTERED_STEP_HOOKS.compile_program
+            if compiler is None:
+                raise ModelingError("clean_slate_frontend_program_required")
+            program, compiled_views = compiler(
+                self, request, environment, Deployment(scenario, case.runtime),
+                boundary=boundary, iterations=iterations,
+            )
+            if not request_views:
+                request_views = compiled_views
         base = self._prediction.prepare_base(case, LoweringRequest(step=Slot.of(request)), scenario_contract=scenario, runtime_quant_plan=quant_plan, stack_lowering_plan=lowering)
         runtime = base.case.runtime
         if request.phase == "decode" and runtime.decode_cudagraph_capture_request_sizes:
@@ -3474,6 +3661,7 @@ class CanonicalOriginSpine(StepEvaluator):
     def _admit_verified_program(
         self, case: Case, effective_request: StepRequest, environment: ResolvedStepEnvironment,
         ranked_nodes: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...], *, request_views: Mapping[int, tuple[RequestView, ...]],
+        hidden_outputs: Mapping[int, PortRef],
         boundary: _SourceBoundary | None = None, iterations: tuple[tuple[int, IterationPlan], ...] = (),
         speculative: SpeculativeContract, lowering_binding_sha256: str, ledger: Slot[SourceObligationLedger] = EMPTY_SLOT,
         state_effects: tuple[LogicalStateEffect, ...] = (), published_outputs: tuple[LogicalPublishedOutput, ...] = (),
@@ -3498,9 +3686,7 @@ class CanonicalOriginSpine(StepEvaluator):
             ledger_req = replace(effective_request, requests=(), requests_by_replica=tuple(sorted(request_views.items())))
             resolved_ledger = derive_source_ledger(case.model, environment.checkpoint_quant, src_ctx, ledger_req, src_boundary)
             packed = {(r, n.op_id): tuple(p.port for p in n.ports.packed_projection_slices) for r, ns in graph.nodes_by_rank for n in ns if n.ports.packed_projection_slices}
-            graph = bind_logical_boundary(graph, case.model, src_ctx, ledger_req, src_boundary, packed_projection_ports=packed)
-        if effective_request.scope == "body":
-            graph = _bind_body_residual_exit(graph)
+            graph = bind_logical_boundary(graph, case.model, src_ctx, ledger_req, src_boundary, packed_projection_ports=packed, hidden_outputs=hidden_outputs)
         return admit_logical_graph(graph, resolved_ledger, root_op_ids=root_op_ids, materialized_boundary=materialized_boundary)
 
     def admit_logical_nodes(
@@ -3508,6 +3694,7 @@ class CanonicalOriginSpine(StepEvaluator):
         environment: ResolvedStepEnvironment | None = None, request_views: Mapping[int, tuple[RequestView, ...]] = MappingProxyType({}),
         boundary: _SourceBoundary | None = None, ledger: Slot[SourceObligationLedger] = EMPTY_SLOT,
         state_effects: tuple[LogicalStateEffect, ...] = (), published_outputs: tuple[LogicalPublishedOutput, ...] = (),
+        hidden_outputs: Mapping[int, PortRef] = MappingProxyType({}),
         root_op_ids: tuple[str, ...] = (), lowering_binding_sha256: str = "", materialized_boundary: bool = True,
     ) -> VerifiedLogicalProgram:
         """Native Stage-2 SSA admission accepting LogicalOpNode ranks directly."""
@@ -3532,7 +3719,7 @@ class CanonicalOriginSpine(StepEvaluator):
             ranked_nodes = tuple(prepared)
         digest = lowering_binding_sha256 or canonical_sha256((eff, env.scenario_digest, env.quant_plan_digest, env.lowering_plan_digest, env.feature_plan))
         return self._admit_verified_program(
-            self.case, eff, env, ranked_nodes, request_views=views, boundary=boundary, speculative=speculative,
+            self.case, eff, env, ranked_nodes, request_views=views, hidden_outputs=hidden_outputs, boundary=boundary, speculative=speculative,
             lowering_binding_sha256=digest, ledger=ledger, state_effects=state_effects, published_outputs=published_outputs,
             root_op_ids=root_op_ids, materialized_boundary=materialized_boundary, assemble_attention=not ledger.present,
         )
@@ -3544,6 +3731,19 @@ class CanonicalOriginSpine(StepEvaluator):
         if environment.feature_plan.moe.force_eplb_mode != "off" and environment.stack_policy.stack_id != StackReleasePin.IDEAL_TARGET.value:
             base = _IterationAbiResolver()
         return base, _CompileAbiResolver(base), True
+
+    def _bind_execution(
+        self, plan: PhysicalKernelPlan, program: VerifiedLogicalProgram, case: Case,
+        topology: engine_Topology, views: Mapping[int, tuple[RequestView, ...]],
+        scope: Literal["body", "model", "subgraph"],
+    ) -> PhysicalKernelPlan:
+        graph = program.graph
+        capacity = _resident_capacity(case, graph, plan, views)
+        envelope = seal_execution(
+            plan, graph, topology, case.runtime, capacity, views, scope=scope, primitive_table=self.primitive_table,
+            logical_boundary=(program.graph_payload_sha256, graph.boundary_roots),
+        )
+        return replace(plan, execution_envelope=Slot.of(envelope))
 
     def _seal_compiled_plan(
         self, plan: PhysicalKernelPlan, *, case: Case, graph: LogicalModelGraph, environment: ResolvedStepEnvironment,
@@ -3579,7 +3779,8 @@ class CanonicalOriginSpine(StepEvaluator):
         """Native Stage-3 SSA entry compiling VerifiedLogicalProgram directly to PhysicalKernelPlan."""
         graph, hw = program.graph, environment.hardware
         case = _bind_gate_linear_output(_bind_cache_runtime(self.case, environment.checkpoint_quant.cache_state_abi))
-        source_ranks = _apply_local_tp_cohort_logical(graph.nodes_by_rank, case=case)
+        source_ranks = _apply_parallel_sharding_logical(graph.nodes_by_rank, case=case)
+        source_ranks = lower_channel_allreduce(source_ranks, environment.feature_plan.parallel)
         lowered_by_nodes: dict[tuple[LogicalOpNode, ...], tuple[LogicalOpNode, ...]] = {}
         lowered_ranks: list[tuple[int, tuple[LogicalOpNode, ...]]] = []
         for r, ns in source_ranks:
@@ -3616,12 +3817,15 @@ class CanonicalOriginSpine(StepEvaluator):
             if environment.runtime_quant_plan.present else EMPTY_SLOT
         )
         base_res, resolver, rank_inv = self._resolve_compile_abi_resolver(environment, abi_resolver)
+        topology = Topology(case.machine, case.runtime.parallel)
         plan = compile_logical_program(
-            admitted_program, case, hw, environment.stack_policy, environment.abi_snapshot, resolver,
-            request_views=request_views, scope=request.scope, resource_fusion=resource_fusion,
-            rewritten=rewritten_step, feature_plan=Slot.of(environment.feature_plan),
-            rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks, primitive_table=self.primitive_table,
+            admitted_program, case.model, case.runtime, topology, hw, environment.stack_policy, environment.abi_snapshot, resolver,
+            stack_state=Slot.of(environment.stack_state), request_views=request_views, resource_fusion=resource_fusion,
+            regions=_prepared_regions(rewritten_step, case, environment.stack_policy.stack_id),
+            feature_plan=Slot.of(environment.feature_plan),
+            rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks,
         )
+        plan = self._bind_execution(plan, admitted_program, case, topology, request_views, request.scope)
         if admitted_program is not program and plan.execution_envelope.present:
             env_val = plan.execution_envelope.value
             graph_sha = logical_boundary_sha256(program.graph_payload_sha256, graph.boundary_roots)
@@ -3695,7 +3899,8 @@ class CanonicalOriginSpine(StepEvaluator):
             invocation.base, dict(graph.nodes_by_rank), resource_fusion=False,
             request_views=invocation.request_views,
         )
-        ranks_in = rewritten.executable_nodes
+        ranks_in = _apply_parallel_sharding_logical(rewritten.executable_nodes, case=case)
+        ranks_in = lower_channel_allreduce(ranks_in, env.feature_plan.parallel)
         if extra_rules:
             if fusion:
                 ranks_in = tuple((r, _lower_single_pass_ssa(ns, run_rf=True)) for r, ns in ranks_in)
@@ -3722,38 +3927,130 @@ class CanonicalOriginSpine(StepEvaluator):
         rewritten = replace(rewritten, executable_nodes=final_logical_ranks)
         base_res, resolver, rank_inv = self._resolve_compile_abi_resolver(env, abi_resolver)
         step_req = invocation.base.request.step.value if invocation.base.request.step.present else None
+        topology = Topology(case.machine, case.runtime.parallel)
         plan = compile_logical_program(
-            admitted_program, case, hw, env.stack_policy, env.abi_snapshot, resolver,
-            request_views=rewritten.request_views, scope=step_req.scope if step_req is not None else "model",
+            admitted_program, case.model, case.runtime, topology, hw, env.stack_policy, env.abi_snapshot, resolver,
+            stack_state=Slot.of(env.stack_state), request_views=rewritten.request_views,
             resource_fusion=fusion, rewrite_names=rewrite_names,
-            source_nodes=source_snapshot, rewritten=Slot.of(rewritten),
+            source_nodes=source_snapshot, regions=_prepared_regions(Slot.of(rewritten), case, env.stack_policy.stack_id),
             plan_digest=invocation.base.stack_lowering_plan.value.plan_digest, feature_plan=Slot.of(env.feature_plan),
-            rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks, primitive_table=self.primitive_table,
+            rank_invariant_ep_owner=rank_inv, reuse_ranks=reuse_ranks,
             persistent_buffers=_checkpoint_buffers(case, invocation.base.runtime_quant_plan.value) if admitted_program.graph.checkpoint_quant.cache_state_abi.gdn_prefill_checkpoint_enabled else (),
+        )
+        plan = self._bind_execution(
+            plan, admitted_program, case, topology, rewritten.request_views,
+            step_req.scope if step_req is not None else "model",
         )
         kbr, segs = self.project_capture_regions(plan.kernels_by_rank, final_logical_ranks, model=case.model, arch_family=case.machine.arch_family)
         plan = replace(plan, kernels_by_rank=kbr)
         if "enable_super_kernel" in env.feature_plan.enabled_feature_ids:
             plan = apply_superkernel_scope_fusion(plan, hw=hw, snapshot=env.abi_snapshot, feature_plan=env.feature_plan, abi_resolver=base_res if isinstance(base_res, DefaultAbiCapabilityResolver) else DefaultAbiCapabilityResolver(leaf_registry=self.leaf_registry), leaf_registry=self.leaf_registry, stack_revision=stack_rev)
             kbr = plan.kernels_by_rank
-        decls, cuts = _physical_replay_bindings(case, final_logical_ranks, kbr)
+        decls, cuts = _physical_replay_bindings(case, final_logical_ranks, kbr, _op_capture_declarations(final_logical_ranks))
         physical = self._seal_compiled_plan(plan, case=case, graph=admitted_program.graph, environment=env, request_views=rewritten.request_views, workload_request=invocation.request, stage_e_request=invocation.base.request.step.value, deployment_sha256=invocation.resolved_deployment_sha256, kernels_by_rank=kbr, capture_segments=segs, declarations=decls, cuts=cuts, sparse_span_digest=_sparse_span_digest(final_logical_ranks))
         return CompiledInvocation(physical, case, logical_nodes=final_logical_ranks)
 
     expand_source_calls_logical = staticmethod(expand_source_calls_logical)
 
     @staticmethod
-    def bind_capture_replay(plan: PhysicalKernelPlan, case: Case, executable: _RankSource) -> PhysicalKernelPlan:
-        decls, cuts = _physical_replay_bindings(case, executable, plan.kernels_by_rank)
-        return replace(plan, capture_declarations=decls, directed_wire_cuts_us=cuts)
+    def normalize_eager_capture(
+        kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
+    ) -> tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...]:
+        """Force all kernels to ``eager`` capture mode when step capture is disabled."""
+        return tuple(
+            (rank, tuple(replace(op, capture_mode="eager") if op.capture_mode != "eager" else op for op in ops))
+            for rank, ops in kernels_by_rank
+        )
 
     @staticmethod
-    def project_capture_regions(kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...], executable: _RankSource, *, model: ModelSpec | None = None, arch_family: str = "") -> tuple[tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...], tuple[tuple[OccurrenceKey, CaptureSegmentKey], ...]]:
+    def project_capture_regions(
+        kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
+        executable: _RankSource,
+        *,
+        model: ModelSpec | None = None,
+        arch_family: str = "",
+        case: Case | None = None,
+        effective_scope: Literal["", "none", "full", "piecewise"] = "",
+    ) -> tuple[tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...], tuple[tuple[OccurrenceKey, CaptureSegmentKey], ...]]:
         """Attach the admitted capture regions to their physical occurrences."""
+        if effective_scope == "none":
+            return CanonicalOriginSpine.normalize_eager_capture(kernels_by_rank), ()
+        resolved_model = model if model is not None else (case.model if case is not None else None)
+        resolved_arch = arch_family or (case.machine.arch_family if case is not None else "")
         ranked = tuple(_iter_rank_logical_nodes(executable))
         src = {(rep, n.op_id): n for rep, ns in ranked for n in ns}
         cap = {(rep, n.op_id): c for rep, ns in ranked for n in ns if (c := fr.node_capture(n)).segment.present}
-        return _project_capture_regions_core(kernels_by_rank, src, cap, model=model, arch_family=arch_family)
+        return _project_capture_regions_core(kernels_by_rank, src, cap, model=resolved_model, arch_family=resolved_arch)
+
+    def project_step_capture(
+        self,
+        kernels_by_rank: tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...],
+        executable: _RankSource,
+        *,
+        effective_scope: Literal["none", "full", "piecewise"] = "full",
+    ) -> tuple[tuple[tuple[int, tuple[PhysicalKernelOp, ...]], ...], tuple[tuple[OccurrenceKey, CaptureSegmentKey], ...]]:
+        """Project capture regions using this spine's case metadata and effective scope."""
+        return self.project_capture_regions(
+            kernels_by_rank,
+            executable,
+            case=self.case,
+            effective_scope=effective_scope,
+        )
+
+    @staticmethod
+    def project_and_bind_step_capture(
+        physical_plan: PhysicalKernelPlan,
+        executable: _RankSource,
+        *,
+        declarations: Mapping[ReplayKey, PhysicalCaptureDeclaration],
+        case: Case,
+        effective_scope: Literal["none", "full", "piecewise"],
+        abi_snapshot: Slot[CannAbiSnapshot] = EMPTY_SLOT,
+        feature_plan: Slot[ResolvedFeaturePlan] = NO_FEATURE_PLAN,
+        hardware: Slot[ResolvedHardwareEnv] = EMPTY_SLOT,
+        leaf_registry: Slot[LeafFamilyRegistry] = EMPTY_SLOT,
+        stack_revision: str = "",
+    ) -> tuple[PhysicalKernelPlan, tuple[tuple[OccurrenceKey, CaptureSegmentKey], ...]]:
+        """Normalize or project step capture regions, optionally apply superkernel fusion, and bind replay."""
+        has_superkernel = any(op.family == "super_kernel" for _, ops in physical_plan.kernels_by_rank for op in ops)
+        audited_segs: tuple[tuple[OccurrenceKey, CaptureSegmentKey], ...] = ()
+        if effective_scope == "none":
+            audited_kbr = CanonicalOriginSpine.normalize_eager_capture(physical_plan.kernels_by_rank)
+        elif has_superkernel and physical_plan.capture_segments:
+            audited_kbr, audited_segs = physical_plan.kernels_by_rank, physical_plan.capture_segments
+        else:
+            source = {(rep, node.op_id): node for rep, nodes in executable for node in nodes}
+            if source.keys() != declarations.keys():
+                raise ModelingError("capture_declaration_keys_mismatch")
+            audited_kbr, audited_segs = _project_capture_regions_core(
+                physical_plan.kernels_by_rank, source, declarations,
+                model=case.model, arch_family=case.machine.arch_family,
+            )
+            if (
+                not has_superkernel
+                and feature_plan.present
+                and "enable_super_kernel" in feature_plan.value.enabled_feature_ids
+                and hardware.present
+                and abi_snapshot.present
+            ):
+                eff_registry = leaf_registry.value if leaf_registry.present else DefaultLeafFamilyRegistry()
+                physical_plan = apply_superkernel_scope_fusion(
+                    replace(physical_plan, kernels_by_rank=audited_kbr, capture_segments=audited_segs),
+                    hw=hardware.value,
+                    snapshot=abi_snapshot.value,
+                    feature_plan=feature_plan.value,
+                    abi_resolver=DefaultAbiCapabilityResolver(leaf_registry=eff_registry),
+                    leaf_registry=eff_registry,
+                    stack_revision=stack_revision,
+                )
+                audited_kbr = physical_plan.kernels_by_rank
+        frozen, cuts = _physical_replay_bindings(
+            case, executable, audited_kbr, replay_declarations(declarations.items()),
+        )
+        return replace(
+            physical_plan, kernels_by_rank=audited_kbr, capture_segments=audited_segs,
+            capture_declarations=frozen, directed_wire_cuts_us=cuts,
+        ), audited_segs
 
     def lower_kernel(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv, registry: Slot[LeafFamilyRegistry] = EMPTY_SLOT, *, bind_native_peer: Slot[NativePeerBinder] = EMPTY_SLOT, allow_ideal: bool = False) -> LoweredLeafProgram:
         return lower_physical_kernel(op, hw, registry.value_or(self.leaf_registry), bind_native_peer=bind_native_peer if bind_native_peer.present else self.bind_native_peer, allow_ideal=allow_ideal)
@@ -3805,7 +4102,12 @@ class CanonicalOriginSpine(StepEvaluator):
 
         plan = replace(physical_plan, hardware_env=hardware, kernels_by_rank=tuple((r, tuple(bind_group(op) for op in ops)) for r, ops in physical_plan.kernels_by_rank))
         graph = LogicalModelGraph(case.model.name, ctx.checkpoint_quant, ctx.parallel, ctx.logical_phase, ctx.role, ctx.batch_size, ctx.prompt_tokens, ctx.context_tokens, ctx.speculative, ())
-        envelope = seal_execution(plan, graph, case, physical_request_views(plan), scope=original.replay_scope.step_scope, primitive_table=self.primitive_table)
+        views = physical_request_views(plan)
+        envelope = seal_execution(
+            plan, graph, Topology(case.machine, case.runtime.parallel), case.runtime,
+            _resident_capacity(case, graph, plan, views), views, scope=original.replay_scope.step_scope,
+            primitive_table=self.primitive_table,
+        )
         key = original.five_tuple_key.value
         if key.model_checkpoint_fingerprint != compute_model_checkpoint_fingerprint(case.model):
             raise ModelingError("stage_e_rebind_requires_same_checkpoint")

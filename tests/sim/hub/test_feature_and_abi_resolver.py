@@ -29,7 +29,7 @@ from mindie_agent.sim.hub.abi_resolver import (
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.feature_resolver import FeatureMechanismResolver, FeatureRequestOptions
-from mindie_agent.sim.hub.lowering import _ordered_edges
+from mindie_agent.sim.hub.lowering.values import ordered_edges
 from mindie_agent.sim.ir import ResolvedWeightQuant, cache_abi, linear_sharding
 from mindie_agent.sim.ir.bindings import DTypeCode, RuntimeEnvSemantics
 from mindie_agent.sim.ir.cache_abi import CacheStateABI
@@ -171,7 +171,7 @@ def test_mhc_sequence_parallel_input_remains_a_data_edge(recipe):
         ports=OpPortContract(materialization=Slot.of("view")),
     )
     mix_node = replace(shard_node, op_id="mix", semantic_kind="mhc", quant_role="mhc", data_deps=(shard_node.op_id,))
-    assert _ordered_edges(mix_node, {shard_node.op_id: shard_node}) == ((shard_node.op_id,), ())
+    assert ordered_edges(mix_node, {shard_node.op_id: shard_node}) == ((shard_node.op_id,), ())
 
 
 def test_deepseek_catalog_candidates_are_sealed_and_unavailable():

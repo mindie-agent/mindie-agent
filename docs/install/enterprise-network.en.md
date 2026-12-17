@@ -144,7 +144,7 @@ Download the following 5 files from the same release tag on a connected workstat
 
 1. `install.py` — zero-dependency single-file Python bootstrapper
 2. `SHA256SUMS` — filename-bound SHA-256 manifest covering every release artifact
-3. `release-channel.json` — compact channel & 8-host compatibility manifest
+3. `release-channel.json` — compact channel & 9-host compatibility manifest
 4. `mindie-agent-<version>-wheelhouse.tar.gz` — offline wheelhouse containing `mindie-agent`, `PyYAML`, `packaging`, and pinned `requirements.txt`
 5. `mindie-corpora-<version>.tar.gz` — Four-Tier Graded Knowledge corpus archive *(optional only with `--skip-corpora`)*
 

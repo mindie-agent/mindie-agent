@@ -39,29 +39,34 @@ from itertools import pairwise
 from typing import Literal, TypeAlias
 
 from mindie_agent.sim.catalog.config import (
+    _bool,
     _float,
     _int,
     _language_model_only,
     _profile,
     _required_int,
     _with_language_model_scope,
-    config_mapping,
     config_sequence,
     flatten_config,
 )
 from mindie_agent.sim.catalog.hf_config import native_coverage
 from mindie_agent.sim.catalog.model_facts import _model_weight_totals, with_catalog_facts
 from mindie_agent.sim.catalog.quant import _quant_bf16
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, canonical_sha256
+from mindie_agent.sim.ir.bindings import (
+    CanonicalValueEncoder,
+    DTypeCode,
+    canonical_sha256,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
-    JsonNull,
     JsonObject,
     JsonValue,
     is_wire_null,
     project_json,
     wire_integer,
+    wire_mapping,
     wire_number,
 )
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
@@ -236,6 +241,68 @@ CORE_MODEL_ALIASES: dict[str, str] = {
 }
 
 
+class _AttentionKind(StrEnum):
+    MLA = "mla"
+    GQA = "gqa"
+    GDN = "gdn"
+    KDA = "kda"
+
+
+class _FfnKind(StrEnum):
+    DENSE = "dense"
+    MOE = "moe"
+
+
+class _IndexerKind(StrEnum):
+    NONE = "none"
+    C4 = "c4"
+    FULL = "full"
+    SHARED = "shared"
+
+
+class _LayerKind(StrEnum):
+    FULL = "full_attention"
+    SLIDING = "sliding_attention"
+
+
+class _RopeType(StrEnum):
+    DEFAULT = "default"
+    PROPORTIONAL = "proportional"
+
+
+class _Activation(StrEnum):
+    SILU = "silu"
+    GELU = "gelu"
+    SWIGLU = "swiglu"
+    SWIGLU_OAI = "swigluoai"
+
+
+def _layers(c: Mapping[str, JsonValue], family: str) -> tuple[_LayerKind, ...]:
+    try:
+        return tuple(_LayerKind(str(item)) for item in _sequence(c, "layer_types"))
+    except ValueError as exc:
+        raise ModelingError(f"model_config_{family}_layer_types_invalid") from exc
+
+
+def _section(c: Mapping[str, JsonValue], key: str) -> Mapping[str, JsonValue]:
+    if key not in c or is_wire_null(c[key]):
+        return {}
+    return wire_mapping(c[key], f"model_config_invalid_section:{key}")
+
+
+def _sequence(c: Mapping[str, JsonValue], key: str) -> Sequence[JsonValue]:
+    return config_sequence(c[key], key) if key in c else ()
+
+
+def _text(c: Mapping[str, JsonValue], key: str, default: str = "") -> str:
+    if key not in c or is_wire_null(c[key]):
+        return default
+    value = c[key]
+    if not isinstance(value, str):
+        raise ModelingError(f"model_config_invalid_string:{key}")
+    return value
+
+
 def _counts(values: Iterable[str]) -> dict[str, int]:
     result: dict[str, int] = {}
     for value in values:
@@ -246,20 +313,20 @@ def _counts(values: Iterable[str]) -> dict[str, int]:
 def _facts(family: str, config: Mapping[str, JsonValue], c: Mapping[str, JsonValue],
            plans: list[LayerPlan], **extra: JsonValue) -> list[tuple[str, JsonValue]]:
     facts: list[tuple[str, JsonValue]] = [
-        ("profile", family), ("model_type", str(c.get("model_type", ""))),
-        ("architectures", [str(v) for v in config_sequence(config.get("architectures", JsonNull.NULL), "architectures")]),
+        ("profile", family), ("model_type", _text(c, "model_type")),
+        ("architectures", [str(v) for v in _sequence(config, "architectures")]),
         ("body_layers", len(plans)),
         ("norm_eps", _float(c, "rms_norm_eps", 1e-6) or 1e-6),
         ("attention_types", project_json(_counts(p.architecture for p in plans))),
         ("ffn_types", project_json(_counts(p.ffn for p in plans))),
-        ("mla_layers", sum(p.attention == "mla" for p in plans)),
-        ("gqa_layers", sum(p.attention == "gqa" for p in plans)),
-        ("gdn_layers", sum(p.attention == "gdn" for p in plans)),
-        ("kda_layers", sum(p.attention == "kda" for p in plans)),
-        ("dense_layers", sum(p.ffn == "dense" for p in plans)),
-        ("moe_layers", sum(p.ffn == "moe" for p in plans)),
+        ("mla_layers", sum(p.attention == _AttentionKind.MLA for p in plans)),
+        ("gqa_layers", sum(p.attention == _AttentionKind.GQA for p in plans)),
+        ("gdn_layers", sum(p.attention == _AttentionKind.GDN for p in plans)),
+        ("kda_layers", sum(p.attention == _AttentionKind.KDA for p in plans)),
+        ("dense_layers", sum(p.ffn == _FfnKind.DENSE for p in plans)),
+        ("moe_layers", sum(p.ffn == _FfnKind.MOE for p in plans)),
         ("indexer_layers", sum(p.indexer for p in plans)),
-        ("indexer_full_layers", sum(p.indexer and p.indexer_type == "full" for p in plans)),
+        ("indexer_full_layers", sum(p.indexer and p.indexer_type == _IndexerKind.FULL for p in plans)),
         ("hyper_connections", any(p.hyper_connections for p in plans)),
         ("hc_mult", max((p.hc_mult for p in plans), default=0)),
         ("sliding_window", max((p.window for p in plans), default=0)),
@@ -267,9 +334,9 @@ def _facts(family: str, config: Mapping[str, JsonValue], c: Mapping[str, JsonVal
         ("source_scope", "structural_config_no_latency_labels"),
     ]
     facts.append(("hc_lowrank", max((p.hc_lowrank for p in plans), default=0)))
-    if bool(c.get("fp32_residual_connection", False)):
+    if _bool(c, "fp32_residual_connection", False):
         facts.append(("fp32_residual_connection", True))
-    if str(c.get("norm_dtype", "")).lower() in {"float32", "fp32"}:
+    if _text(c, "norm_dtype") and parse_dtype_code(_text(c, "norm_dtype")) is DTypeCode.FP32:
         facts.append(("norm_dtype", "fp32"))
     facts.extend(extra.items())
     return facts
@@ -314,7 +381,7 @@ def _model(key: str, family: str, config: Mapping[str, JsonValue], c: Mapping[st
         norm_eps=_float(c, "rms_norm_eps", DEFAULT_NORM_EPS) or DEFAULT_NORM_EPS,
         num_experts=experts, top_k=top_k, moe_intermediate_size=moe_i,
         num_shared_experts=shared, quant=Slot.of(quant), vision=vision,
-        tie_word_embeddings=bool(c.get("tie_word_embeddings", False)),
+        tie_word_embeddings=_bool(c, "tie_word_embeddings", False),
         layer_plans=tuple(plans), auxiliary=auxiliary,
         state_bytes_per_request=float(sum(p.state_bytes_total for p in plans)),
         catalog_facts=tuple(sorted(model_facts)),
@@ -345,12 +412,12 @@ def _gemma4(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     global_kv_heads = _int(c, "num_global_key_value_heads") or kv_heads
     intermediate = (_int(c, "intermediate_size") or _int(c, "shared_expert_intermediate_size")
                     or _int(c, "moe_intermediate_size") or 1)
-    kinds = [str(v) for v in config_sequence(c.get("layer_types", JsonNull.NULL), "layer_types")]
-    if len(kinds) != layers or any(k not in {"sliding_attention", "full_attention"} for k in kinds):
+    kinds = _layers(c, "gemma4")
+    if len(kinds) != layers:
         raise ModelingError("model_config_gemma4_layer_types_invalid")
-    k_eq_v = bool(c.get("attention_k_eq_v", False))
-    k_layers = tuple(i for i, kind in enumerate(kinds) if kind == "full_attention")
-    schedule = tuple("global" if kind == "full_attention" else "local" for kind in kinds)
+    k_eq_v = _bool(c, "attention_k_eq_v", False)
+    k_layers = tuple(i for i, kind in enumerate(kinds) if kind is _LayerKind.FULL)
+    schedule = tuple("global" if kind is _LayerKind.FULL else "local" for kind in kinds)
     window = _int(c, "sliding_window") or 1024
     ple = bool(_int(c, "hidden_size_per_layer_input"))
     ple_width = _int(c, "hidden_size_per_layer_input") or _int(c, "ple_width") or hidden
@@ -358,8 +425,7 @@ def _gemma4(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     # HF-shaped callers (profiler <= 0.5.11) declare only a routed-expert count.
     declared_experts = (_int(c, "num_experts") or _int(c, "n_routed_experts")
                         or _int(c, "num_routed_experts") or _int(c, "num_local_experts"))
-    moe_flag = c.get("enable_moe_block")
-    moe = bool(moe_flag) if moe_flag is not None else bool(declared_experts)
+    moe = _bool(c, "enable_moe_block", bool(declared_experts))
     experts = declared_experts if moe else 0
     top_k = (_int(c, "top_k_experts") or _int(c, "num_experts_per_tok")) if moe else 0
     moe_i = _int(c, "moe_intermediate_size") if moe else 0
@@ -371,16 +437,21 @@ def _gemma4(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     for donor_idx in range(first_shared):
         donor_by_kind[kinds[donor_idx]] = donor_idx
     from mindie_agent.sim.catalog.hf_config import rotary_dimensions
-    rope_params = config_mapping(c.get("rope_parameters", JsonNull.NULL))
-    double_wide_mlp = bool(c.get("use_double_wide_mlp", False))
+    rope_params = _section(c, "rope_parameters")
+    double_wide_mlp = _bool(c, "use_double_wide_mlp", False)
     plans = []
     for index, kind in enumerate(kinds[:layers]):
-        full = kind == "full_attention"
+        full = kind is _LayerKind.FULL
         layer_kv = global_kv_heads if full else kv_heads
         layer_hd = global_head_dim if full else head_dim
-        rope_cfg = config_mapping(rope_params.get(kind, JsonNull.NULL))
-        partial_factor = _float(rope_cfg, "partial_rotary_factor", 1.0) or 1.0
-        rope_dim, nope_dim = rotary_dimensions(layer_hd, partial_factor)
+        rope_cfg = _section(rope_params, kind)
+        partial_factor = _float(rope_cfg, "partial_rotary_factor", 1.0)
+        if partial_factor is None or not 0.0 < partial_factor <= 1.0:
+            raise ModelingError(f"gemma4_partial_rotary_factor_invalid:{kind}:{partial_factor}")
+        # AscendGemma4RotaryEmbedding pads inverse frequencies with zeros.
+        # The identity pairs still occupy lanes of the full-width table.
+        proportional = _RopeType(_text(rope_cfg, "rope_type", _RopeType.DEFAULT)) is _RopeType.PROPORTIONAL
+        rope_dim, nope_dim = rotary_dimensions(layer_hd, 1.0 if proportional else partial_factor)
         shares_kv = index >= first_shared and kind in donor_by_kind
         kv_owner = donor_by_kind[kind] if shares_kv else index
         # Two cache planes are retained on KV-owning layers even when V=v_norm(K).
@@ -458,33 +529,30 @@ def _minimax_m3(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     moe_i = _int(c, "moe_intermediate_size") or _int(c, "intermediate_size")
     shared = _int(c, "n_shared_experts") or _int(c, "num_shared_experts")
     shared_i = _int(c, "shared_intermediate_size") or moe_i
-    raw_freq = c.get("moe_layer_freq", JsonNull.NULL)
-    if isinstance(raw_freq, (list, tuple)):
-        freq = [wire_integer(v, "moe_layer_freq") for v in config_sequence(raw_freq, "moe_layer_freq")][:layers]
+    if "moe_layer_freq" not in c or is_wire_null(c["moe_layer_freq"]):
+        moe_flags = [True] * layers
+    elif isinstance(c["moe_layer_freq"], (list, tuple)):
+        freq = [wire_integer(v, "moe_layer_freq") for v in _sequence(c, "moe_layer_freq")][:layers]
         freq += [0] * (layers - len(freq))
         moe_flags = [bool(v) for v in freq]
-    elif is_wire_null(raw_freq):
-        moe_flags = [True] * layers
     else:
-        step = wire_integer(raw_freq, "moe_layer_freq")
+        step = wire_integer(c["moe_layer_freq"], "moe_layer_freq")
         moe_flags = [step > 0 and index % step == 0 for index in range(layers)]
-    sparse = config_mapping(c.get("sparse_attention_config", JsonNull.NULL))
-    sparse_on = bool(sparse.get("use_sparse_attention", False))
-    has_sparse_freq = sparse.get("sparse_attention_freq") is not None
-    sparse_freq = [wire_integer(v, "sparse_attention_freq") for v in config_sequence(
-        sparse.get("sparse_attention_freq", JsonNull.NULL), "sparse_attention_freq",
-    )]
+    sparse = _section(c, "sparse_attention_config")
+    sparse_on = _bool(sparse, "use_sparse_attention", False)
+    has_sparse_freq = "sparse_attention_freq" in sparse and not is_wire_null(sparse["sparse_attention_freq"])
+    sparse_freq = [wire_integer(v, "sparse_attention_freq") for v in _sequence(sparse, "sparse_attention_freq")]
     start = _int(sparse, "sparse_layers_start", layers)
     block = _int(sparse, "sparse_block_size")
     topk_blocks = _int(sparse, "sparse_topk_blocks")
     index_heads = _int(sparse, "sparse_num_index_heads")
     index_dim = _int(sparse, "sparse_index_dim")
-    qk_norm = bool(c.get("use_qk_norm", True))
-    gate = bool(c.get("attention_output_gate", False))
+    qk_norm = _bool(c, "use_qk_norm", True)
+    gate = _bool(c, "attention_output_gate", False)
     from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
     rope_dim, nope_dim = rotary_dimensions(head_dim, declared_partial_rotary(c))
-    activation = str(c.get("hidden_act", "silu"))
-    if activation == "swigluoai":
+    activation = _Activation(_text(c, "hidden_act", _Activation.SILU))
+    if activation is _Activation.SWIGLU_OAI:
         oai_limit = _float(c, "swiglu_limit") or 0
         if oai_limit <= 0:
             raise ModelingError("model_config_minimax_swigluoai_limit_missing")
@@ -493,7 +561,7 @@ def _minimax_m3(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     else:
         oai_limit = oai_alpha = oai_beta = 0
     shared_limit = _float(c, "swiglu_limits_shared") or oai_limit
-    use_routing_bias = bool(c.get("use_routing_bias", False))
+    use_routing_bias = _bool(c, "use_routing_bias", False)
     routed_scale = _float(c, "routed_scaling_factor") or 1.0
     plans = []
     for index in range(layers):
@@ -516,7 +584,7 @@ def _minimax_m3(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
             num_shared_experts=shared if moe else 0,
             shared_intermediate_size=shared_i if moe else 0,
             router_input_size=hidden if moe else 0,
-            router_mode=str(c.get("scoring_func", "softmax")),
+            router_mode=_text(c, "scoring_func", "softmax"),
             router_output_dtype="fp32" if moe else "",
             router_norm_topk=moe,
             router_noaux_tc=noaux,
@@ -543,7 +611,7 @@ def _minimax_m3(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
             native_layer_id=index, scope="body",
         ))
     from mindie_agent.sim.catalog.minimax_draft import build_minimax_auxiliary
-    gemma_norm = bool(c.get("use_gemma_norm", False))
+    gemma_norm = _bool(c, "use_gemma_norm", False)
     offset = NORM_WEIGHT_OFFSET if gemma_norm else STANDARD_RMSNORM_OFFSET
     minimax_extra: JsonObject = {
         "norm_weight_offset": offset,
@@ -551,7 +619,7 @@ def _minimax_m3(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     }
     if gemma_norm:
         minimax_extra["normalization"] = {
-            "norm_weight_offset": float(bool(c.get("zero_centered", True))),
+            "norm_weight_offset": float(_bool(c, "zero_centered", True)),
             "norm_multiply_before_output_cast": True,
         }
     facts = _facts("minimax_m3", config, c, plans, **minimax_extra)
@@ -575,10 +643,10 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
         value = c.get(name)
         if isinstance(value, (list, tuple)) and len(value) not in {layers, layers + nextn}:
             raise ModelingError(f"model_config_step5_layer_array_length_mismatch:{name}")
-    kinds = tuple(str(v) for v in config_sequence(c.get("layer_types", JsonNull.NULL), "layer_types"))
-    if len(kinds) < layers or any(k not in {"sliding_attention", "full_attention"} for k in kinds):
+    kinds = _layers(c, "step5")
+    if len(kinds) < layers:
         raise ModelingError("model_config_step5_layer_types_invalid")
-    if any(k != "sliding_attention" for k in kinds[layers:]):
+    if any(k is not _LayerKind.SLIDING for k in kinds[layers:]):
         raise ModelingError("model_config_step5_draft_layer_types_invalid")
     hidden = _required_int(c, "hidden_size")
     heads = _required_int(c, "num_attention_heads")
@@ -591,13 +659,12 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     top_k = _int(c, "moe_top_k") or _int(c, "num_experts_per_tok")
     moe_i = _int(c, "moe_intermediate_size")
     shared_i = _int(c, "share_expert_dim") or _int(c, "shared_expert_intermediate_size") or moe_i
-    raw_moe = c.get("moe_layer_list", JsonNull.NULL)
-    enum = c.get("moe_layers_enum", JsonNull.NULL)
-    listed = None if is_wire_null(raw_moe) else tuple(
-        wire_integer(v, "moe_layer_list") for v in config_sequence(raw_moe, "moe_layer_list")
-    )
+    listed = None
+    if "moe_layer_list" in c and not is_wire_null(c["moe_layer_list"]):
+        listed = tuple(wire_integer(v, "moe_layer_list") for v in _sequence(c, "moe_layer_list"))
     enumerated = None
-    if not is_wire_null(enum):
+    if "moe_layers_enum" in c and not is_wire_null(c["moe_layers_enum"]):
+        enum = c["moe_layers_enum"]
         if not isinstance(enum, str):
             raise ModelingError("model_config_step5_moe_schedule_invalid")
         try:
@@ -613,9 +680,9 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     if not 0 <= first_dense <= layers or (moe_indices and moe_indices[0] < first_dense):
         raise ModelingError("model_config_step5_dense_prefix_invalid")
     moe_set = set(moe_indices)
-    if bool(c.get("use_moe", False)) and not moe_set:
+    if _bool(c, "use_moe", False) and not moe_set:
         raise ModelingError("model_config_step5_moe_schedule_missing")
-    if not moe_set and c.get("use_moe") is None and experts > 0:
+    if not moe_set and "use_moe" not in c and experts > 0:
         # Older HF-shaped callers (profiler <= 0.5.11) declare a routed-expert
         # count without a schedule: every layer is MoE, as before 0.9.11.
         moe_set = set(range(first_dense, layers))
@@ -623,35 +690,37 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
         intermediate = _required_int(c, "intermediate_size")
     else:
         intermediate = shared_i or moe_i
-    sparse = config_mapping(c.get("sparse_config", JsonNull.NULL))
-    sparse_on = bool(sparse.get("enabled", False))
-    apply_types = ({str(v) for v in config_sequence(sparse.get("apply_to_layer_types") or ["full_attention"], "apply_to_layer_types")}
-                   if sparse_on else set())
+    sparse = _section(c, "sparse_config")
+    sparse_on = _bool(sparse, "enabled", False)
+    apply_types = (
+        {_LayerKind(str(v)) for v in _sequence(sparse, "apply_to_layer_types")} or {_LayerKind.FULL}
+        if sparse_on else set()
+    )
     idx_heads = _int(sparse, "sparse_indexer_num_heads")
     idx_dim = _int(sparse, "proxy_dim")
     topk_regions = _int(sparse, "topk")
     block = max(1, _int(sparse, "region_block_size", 1))
     if sparse_on and min(idx_heads, idx_dim, topk_regions) <= 0:
         raise ModelingError("model_config_step5_sparse_dims_missing")
-    gate = bool(c.get("use_head_wise_attn_gate", False))
+    gate = _bool(c, "use_head_wise_attn_gate", False)
     plans = []
     from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
+
+    limits = _sequence(c, "swiglu_limits")
+    shared_limits = _sequence(c, "swiglu_limits_shared")
 
     def step5_activation(index: int) -> tuple[int, int, float, float, float]:
         """Exact rotated width and clamped-SiLU scalars for body/draft layer."""
         factor = declared_partial_rotary(c, index)
         rope_dim, nope_dim = rotary_dimensions(head_dim, factor)
-        limits = c.get("swiglu_limits")
-        limit = wire_number(config_sequence(limits, "swiglu_limits")[index], "swiglu_limits") if isinstance(limits, (list, tuple)) else 0.0
-        shared_limits = c.get("swiglu_limits_shared")
-        shared_limit = (wire_number(config_sequence(shared_limits, "swiglu_limits_shared")[index], "swiglu_limits_shared")
-                        if isinstance(shared_limits, (list, tuple)) else limit)
+        limit = wire_number(limits[index], "swiglu_limits") if limits else 0.0
+        shared_limit = wire_number(shared_limits[index], "swiglu_limits_shared") if shared_limits else limit
         return rope_dim, nope_dim, limit, shared_limit, factor
 
-    sliding = config_mapping(c.get("attention_other_setting", JsonNull.NULL))
+    sliding = _section(c, "attention_other_setting")
     sliding_heads = _int(sliding, "num_attention_heads", heads)
-    need_fp32_gate = bool(c.get("need_fp32_gate", False))
-    use_router_bias = bool(c.get("use_moe_router_bias", False))
+    need_fp32_gate = _bool(c, "need_fp32_gate", False)
+    use_router_bias = _bool(c, "use_moe_router_bias", False)
     norm_topk = bool(c["norm_expert_weight"]) if "norm_expert_weight" in c else False
     routed_scale = _float(c, "moe_router_scaling_factor") or 1.0
     if "moe_router_activation" in c and not is_wire_null(c["moe_router_activation"]):
@@ -661,7 +730,7 @@ def _step5(key: str, config: Mapping[str, JsonValue]) -> ModelSpec:
     else:
         router_mode = "sigmoid"
     for index, kind in enumerate(kinds[:layers]):
-        full = kind == "full_attention"
+        full = kind is _LayerKind.FULL
         moe = index in moe_set
         sparse_layer = bool(sparse_on and kind in apply_types)
         rope_dim, nope_dim, limit, shared_limit, factor = step5_activation(index)
@@ -771,9 +840,7 @@ def _step5_auxiliary(c: Mapping[str, JsonValue], plans: Sequence[LayerPlan], *, 
     if nextn != _STEP5_NEXTN_BLOCKS:
         raise ModelingError(f"model_config_step5_nextn_blocks_invalid:{nextn}")
     native_base = int(len(plans))
-    targets = tuple(wire_integer(v, "dspark_target_layer_ids") for v in config_sequence(
-        c.get("dspark_target_layer_ids", JsonNull.NULL), "dspark_target_layer_ids",
-    ))
+    targets = tuple(wire_integer(v, "dspark_target_layer_ids") for v in _sequence(c, "dspark_target_layer_ids"))
     draft_plans = tuple(
         LayerPlan(
             index=index, native_layer_id=native_base + index,
@@ -957,7 +1024,7 @@ def _bind_reduced_word(
             or any(a >= b for a, b in pairwise(retained_indices))):
         raise ModelingError("catalog_reduction_invalid_occurrence_map")
     selected = frozenset(retained_indices)
-    dense_prefix = next((i for i, layer in enumerate(plans) if layer.ffn != "dense"), len(plans))
+    dense_prefix = next((i for i, layer in enumerate(plans) if layer.ffn != _FfnKind.DENSE), len(plans))
     if not selected.issuperset(range(dense_prefix if dense_prefix < len(plans) else 0)):
         raise ModelingError("catalog_reduction_incomplete_dense_prefix")
     full = catalog_stage_word(model, full_stage_layers)

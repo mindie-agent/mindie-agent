@@ -449,15 +449,24 @@ class LoweredCollective:
     @property
     def physical_link_floor_us(self) -> float:
         """Maximum directed wire demand divided by its physical resource peak."""
+        return self.physical_link_floor_ms * MS_PER_S
+
+    @property
+    def physical_link_floor_ms(self) -> float:
+        """Reduce the receipt's physical cut without materializing its per-source rows."""
         wire_by_resource: dict[str, float] = {}
         peaks: dict[str, float] = {}
         for phase in self.phases:
             for transfer in phase.transfers:
+                if transfer.source == transfer.destination:
+                    raise ModelingError(f"lowered_transfer_self_send:{transfer.source}")
                 for hop in transfer.hops:
-                    for resource, peak in self._hop_physical_capacities(hop).items():
+                    if hop.source == hop.destination:
+                        raise ModelingError(f"lowered_hop_self_send:{hop.source}")
+                    for resource, peak, _ in self._hop_rates(hop):
                         wire_by_resource[resource] = wire_by_resource.get(resource, 0.0) + transfer.wire_bytes
                         peaks[resource] = max(peak, peaks.get(resource, 0.0))
-        return max((wire / peaks[resource] for resource, wire in wire_by_resource.items()), default=0.0) * MS_PER_S
+        return max((wire / peaks[resource] for resource, wire in wire_by_resource.items()), default=0.0)
 
     def _hop_physical_capacities(self, hop: LoweredHop) -> dict[str, float]:
         capacities = dict(hop.resource_capacities)
@@ -1927,23 +1936,30 @@ def _build_transfer(
     phase_name: str, round_index: int, source: int, destination: int,
     payload_bytes: int | float, band: CollectiveBandSpec, topology: _CollectiveTopology,
     *, slice_index: int = 0, lane_index: int = 0, rail_id: int | str | None = None,
+    framing: tuple[int, int | float] | None = None,
 ) -> LoweredTransfer:
     if int(source) == int(destination):
         raise ModelingError(f"lowered_transfer_self_send:{source}")
-    frames, wire_bytes = frame_wire_bytes(payload_bytes, band)
+    frames, wire_bytes = frame_wire_bytes(payload_bytes, band) if framing is None else framing
     path = (
         topology.route(source, destination, rail_id=rail_id)
         if rail_id is not None else topology.route(source, destination)
     )
-    hops = tuple(topology.lowered_hop(link, src, dst) for link, src, dst in path)
-    flow_caps = [hop.flow_cap_bytes_per_ms for hop in hops if hop.flow_cap_bytes_per_ms is not None]
+    hops: tuple[LoweredHop, ...]
+    if len(path) == 1:
+        hop = topology.lowered_hop(*path[0])
+        hops = (hop,)
+        flow_cap = hop.flow_cap_bytes_per_ms
+    else:
+        hops = tuple(topology.lowered_hop(link, src, dst) for link, src, dst in path)
+        flow_cap = min((h.flow_cap_bytes_per_ms for h in hops if h.flow_cap_bytes_per_ms is not None), default=None)
     return LoweredTransfer(
         phase_name=phase_name, round_index=round_index,
         source=int(source), destination=int(destination),
         payload_bytes=float(payload_bytes), frames=frames,
         wire_bytes=float(wire_bytes), hops=hops,
         slice_index=int(slice_index),
-        flow_cap_bytes_per_ms=min(flow_caps) if flow_caps else None,
+        flow_cap_bytes_per_ms=flow_cap,
         lane_index=int(lane_index),
     )
 
@@ -2677,6 +2693,7 @@ def lower_collective(
         if collective == "alltoallv":
             assert matrix is not None
             rows: Sequence[Sequence[int | float]] = matrix
+            framing_by_destination: tuple[tuple[int, int | float], ...] = ()
             phase_name = "alltoallv"
         else:
             shards = norm_shards if norm_shards is not None else (
@@ -2684,6 +2701,10 @@ def lower_collective(
                 if typed_block is not None else (api_bytes / count,) * count
             )
             rows = (shards,) * count
+            # All sources send the same shard to a given destination.
+            # Only the frame count and wire length are invariant. Route,
+            # endpoints and flow caps still belong to each directed edge.
+            framing_by_destination = tuple(frame_wire_bytes(size, band) for size in shards)
             phase_name = "alltoall"
         transfers: list[LoweredTransfer] = []
         concurrent = band.algorithm in _CONCURRENT_MESH_ALGORITHMS
@@ -2698,6 +2719,7 @@ def lower_collective(
                 per_rank_payload[src] += float(amt)
                 transfers.append(_build_transfer(
                     phase_name, 0 if concurrent else step, src, dst, amt, band, topology, rail_id=rail_id,
+                    framing=framing_by_destination[d_idx] if framing_by_destination else None,
                 ))
         rounds = 1 if concurrent else max(count - 1, 1)
         phases: tuple[LoweredPhase, ...] = (LoweredPhase(phase_name, rounds, tuple(transfers), phase_startup),) if transfers else ()

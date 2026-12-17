@@ -33,7 +33,12 @@ from mindie_agent.sim.ir.bindings import (
 from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId
 from mindie_agent.sim.ir.leaf_program import PipeWorkTerm, ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import int8_dequant_ops_per_output
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.logical_graph import (
+    CaptureIntentSpec,
+    LogicalOpNode,
+    LogicalRole,
+    TensorSpec,
+)
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     EMPTY_OP_QUANT_CONTRACT,
@@ -324,7 +329,7 @@ def _gemm_logical(
     ports: OpPortContract = EMPTY_OP_PORT_CONTRACT, quant_contract: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
     sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT, execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT,
     semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT, capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT,
-    provenance: OpaqueProvenance = EMPTY_PROVENANCE,
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE, capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> LogicalOpNode:
     """Build a pure L1 SSA GEMM ``LogicalOpNode``."""
     quant = quant.for_category(category)
@@ -387,7 +392,7 @@ def _gemm_logical(
     )
     parsed_family = op_enums.parse_kernel_family(family)
     return LogicalOpNode(
-        op_id=op_id, semantic_kind=parsed_family, layer_idx=layer, role=_logical_role(phase),
+        op_id=op_id, capture_intent=capture_intent, semantic_kind=parsed_family, layer_idx=layer, role=_logical_role(phase),
         logical_inputs=(), logical_outputs=(_tensor_spec("output", (m, n), _dtype_code(out_dtype)),),
         data_deps=deps, control_deps=(), quant_role=parsed_family, semantics=semantics,
         logical_attrs=LogicalOpAttributes(matrix_geometry=Slot.of(LogicalMatrixGeometry(m, n, k)), weight_dtype=Slot.of(_dtype_code(fmt))),
@@ -401,7 +406,7 @@ def _vector_logical(
     ports: OpPortContract = EMPTY_OP_PORT_CONTRACT, quant_contract: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
     sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT, execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT,
     semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT, capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT,
-    provenance: OpaqueProvenance = EMPTY_PROVENANCE,
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE, capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> LogicalOpNode:
     """Build a pure L1 SSA vector ``LogicalOpNode``."""
     input_format, output_format = quant_contract.input_format.text_or(dtype), quant_contract.output_format.text_or(dtype)
@@ -410,7 +415,7 @@ def _vector_logical(
     extra = tuple(TensorSpec(name, shape, out_dt, primary.logical_bytes) for name in returns)
     parsed_family = op_enums.parse_kernel_family(family)
     return LogicalOpNode(
-        op_id=op_id, semantic_kind=parsed_family, layer_idx=layer, role=_logical_role(phase),
+        op_id=op_id, capture_intent=capture_intent, semantic_kind=parsed_family, layer_idx=layer, role=_logical_role(phase),
         logical_inputs=(), logical_outputs=(primary, *extra), data_deps=deps, control_deps=(),
         quant_role=parsed_family, semantics=semantics, ports=ports, sharding=sharding, capture=capture, provenance=provenance,
         quant=replace(quant_contract, input_format=Slot.of(op_enums.parse_numeric_format(input_format)), output_format=Slot.of(op_enums.parse_numeric_format(output_format))),
@@ -425,13 +430,13 @@ def _comm_logical(
     ports: OpPortContract = EMPTY_OP_PORT_CONTRACT, quant_contract: OpQuantContract = EMPTY_OP_QUANT_CONTRACT,
     sharding: OpShardingContract = EMPTY_OP_SHARDING_CONTRACT, execution: OpExecutionContract = EMPTY_OP_EXECUTION_CONTRACT,
     semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT, capture: Slot[PhysicalCaptureDeclaration] = EMPTY_SLOT,
-    provenance: OpaqueProvenance = EMPTY_PROVENANCE,
+    provenance: OpaqueProvenance = EMPTY_PROVENANCE, capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT,
 ) -> LogicalOpNode:
     """Build a pure L1 SSA collective ``LogicalOpNode`` from the declared sharding contract."""
     parsed_family = op_enums.parse_kernel_family(family)
     outputs = (_tensor_spec("output", shape, _dtype_code(dtype)),) if dtype else ()
     return LogicalOpNode(
-        op_id=op_id, semantic_kind=parsed_family, layer_idx=layer, role=_logical_role(phase),
+        op_id=op_id, capture_intent=capture_intent, semantic_kind=parsed_family, layer_idx=layer, role=_logical_role(phase),
         logical_inputs=(), logical_outputs=outputs, data_deps=deps, control_deps=(), quant_role=parsed_family,
         semantics=semantics, ports=ports, quant=quant_contract, sharding=_normalize_comm_sharding(family, sharding),
         execution=execution, capture=capture, provenance=provenance, stage=stage, requests=requests,

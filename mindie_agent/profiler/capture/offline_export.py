@@ -49,7 +49,6 @@ from mindie_agent.core.process import (
 )
 
 from ..sources.errors import ProfilerError, ProfilerUsageError
-from .cann_abi import build_cann_runtime_env, discover_cann9, resolve_msprof
 
 DEFAULT_EXPORT_TIMEOUT_S = 120.0
 _MAX_DIRS = 4096
@@ -280,6 +279,8 @@ def export_raw_trace_dirs(
     cpu_only: bool = False,
 ) -> dict[str, Any]:
     """Export unparsed captures in parallel and report artifacts for every discovered rank."""
+    from .cann_abi import build_cann_runtime_env, discover_cann9, resolve_msprof
+
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ProfilerUsageError("offline export timeout_s must be finite and positive")
     if isinstance(max_process_number, bool) or not isinstance(max_process_number, int) or max_process_number < 1:

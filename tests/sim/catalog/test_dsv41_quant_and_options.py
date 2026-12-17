@@ -19,7 +19,7 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 from mindie_agent.sim.catalog.quant import parse_quant_recipe
 from mindie_agent.sim.ir.total_values import JsonValue
 from mindie_agent.sim.resolve import compute_resident_memory, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.spec import (
     UNSET,
@@ -161,7 +161,7 @@ def test_mlapo_tristate_forwarding_and_defaults(
     else:
         assert spec.opt.mlapo is mlapo
         assert sc.moe_comm.mlapo_enabled is mlapo
-    _, contract, _, _ = bridge_scenario_to_contracts(sc)
+    contract = resolve_deployment(sc).contract
     assert dict(contract.stack_options.effective_mechanisms)["enable_mlapo"] is sc.moe_comm.mlapo_enabled
 
 

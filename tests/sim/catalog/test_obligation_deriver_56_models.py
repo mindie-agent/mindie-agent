@@ -33,6 +33,12 @@ from mindie_agent.sim.catalog.obligation_deriver import (
     CheckpointManifest,
     ExpertRoute,
     ObligationDerivationContext,
+    bind_logical_boundary,
+)
+from mindie_agent.sim.catalog.subgraph_obligations import (
+    freeze_pre_contraction_demand,
+    resolve_hidden_exit_publication,
+    select_component_exit_publication,
 )
 from mindie_agent.sim.ir.bindings import (
     CacheDtypeBinding,
@@ -54,6 +60,14 @@ from mindie_agent.sim.ir.conservation import (
     SyntheticMicroGraphBoundary,
     SyntheticSourceDecl,
     derive_source_obligation_ledger,
+)
+from mindie_agent.sim.ir.graph_rewriter import PortRef
+from mindie_agent.sim.ir.logical_graph import (
+    LogicalModelGraph,
+    LogicalOpNode,
+    ParallelTopology,
+    SpeculativeContract,
+    TensorSpec,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.model_catalog import BUILTIN_MODEL_KEYS, CATALOG_MODEL_KEYS
@@ -274,6 +288,161 @@ def test_full_component_stage_and_replica_geometry() -> None:
     assert asymmetric.published_exits[0].logical_shape == (3, model.vocab_size)
 
 
+@pytest.mark.parametrize("key", ["llama-3.1-8b", "deepseek-v4.1-flash", "qwen4-35b-a3b"])
+def test_hidden_exit_uses_residual_stream_width_before_the_head(key: str) -> None:
+    model = load_model(key)
+    width = model.hidden_size
+    tail = model.layer_plans[-1]
+    if key != "llama-3.1-8b":
+        assert tail.hyper_connections and tail.hc_mult > 1
+        width *= tail.hc_mult
+    request = StepRequest("prefill", tokens=3, scope="body")
+    body = derive_source_ledger(model, model.quant.value, ParallelSpec(), request, _TARGET)
+    assert body.published_exits[0].exit_port == PortName("hidden_states")
+    assert body.published_exits[0].logical_shape == (3, width)
+    entry, = (b for b in body.input_bindings if b.consumer_role == "entry")
+    assert entry.consumer_port == PortName("hidden_states")
+    assert entry.composed_bit_map.domain_shape == (3, model.hidden_size)
+
+    unsampled = RequestView.create("part", 3, 0, False, "prefill")
+    model_request = replace(request, scope="model", requests=(unsampled,))
+    residual = derive_source_ledger(model, model.quant.value, ParallelSpec(), model_request, _TARGET)
+    assert residual.published_exits == body.published_exits
+    tokens, = (b for b in residual.input_bindings if b.consumer_role == "entry")
+    assert tokens.consumer_port == PortName("input_ids")
+    assert tokens.composed_bit_map.domain_shape == (3,)
+    assert any(b.consumer_role == "embedding" for b in residual.input_bindings)
+    assert not any(b.consumer_role in {"lm_head", "final_norm", "hc_head_norm"} for b in residual.input_bindings)
+
+
+def test_hidden_exit_matches_the_next_pipeline_stage_input() -> None:
+    model = load_model("deepseek-v4.1-flash")
+    parallel = ParallelSpec(pp=2)
+    left = derive_source_ledger(model, model.quant.value, parallel, _DEFAULT_REQUEST, _TARGET)
+    right = derive_source_ledger(
+        model, model.quant.value, parallel, _DEFAULT_REQUEST, FullComponentStepBoundary(stage_start=1, stage_end=2),
+    )
+    entry, = (b for b in right.input_bindings if b.consumer_role == "entry")
+    first_stage_tail = model.layer_plans[(model.layers - 1) // 2]
+    assert first_stage_tail.hyper_connections and first_stage_tail.hc_mult > 1
+    assert left.published_exits[0].logical_shape == (1, model.hidden_size * first_stage_tail.hc_mult)
+    assert entry.composed_bit_map.domain_shape == left.published_exits[0].logical_shape
+    assert right.published_exits[0].logical_shape == (1, model.vocab_size)
+
+
+def test_hidden_exit_and_head_obligations_are_per_replica() -> None:
+    model = load_model("llama-3.1-8b")
+    views = (
+        (0, (RequestView.create("sample", 4, 0, True, "prefill"),)),
+        (1, (RequestView.create("chunk", 3, 0, False, "prefill"),)),
+    )
+    request = StepRequest("prefill", tokens=4, scope="model", requests_by_replica=views)
+    ctx = ObligationDerivationContext(ParallelSpec(dp=2), sample_prefill_logits=True)
+    ledger = derive_source_ledger(model, model.quant.value, ctx, request, _TARGET)
+    assert [(e.exit_port.value, e.logical_shape) for e in ledger.published_exits] == [
+        ("logits", (1, model.vocab_size)), ("hidden_states", (3, model.hidden_size)),
+    ]
+    assert {b.consumer_replica for b in ledger.input_bindings if b.consumer_role == "lm_head"} == {0}
+    assert {b.consumer_replica for b in ledger.input_bindings if b.consumer_role == "embedding"} == {0, 1}
+
+
+@pytest.mark.parametrize("query_rows", [1, 4])
+def test_hidden_exit_counts_speculative_rows_once(query_rows: int) -> None:
+    model = load_model("llama-3.1-8b")
+    view = RequestView.create("verify", query_rows, 128, True, "decode", draft_proposal_tokens=3)
+    request = StepRequest("decode", tokens=query_rows, scope="body", requests=(view,))
+    ledger = derive_source_ledger(model, model.quant.value, ParallelSpec(), request, _TARGET)
+    entry, = (b for b in ledger.input_bindings if b.consumer_role == "entry")
+    assert entry.composed_bit_map.domain_shape == (4, model.hidden_size)
+    assert ledger.published_exits[0].logical_shape == (4, model.hidden_size)
+
+
+def _exit_node(name: str, *outputs: TensorSpec) -> LogicalOpNode:
+    return LogicalOpNode(
+        op_id=name, semantic_kind="add", layer_idx=0, role="prefill", quant_role="none",
+        logical_inputs=(), logical_outputs=outputs, data_deps=(), control_deps=(),
+    )
+
+
+@pytest.mark.parametrize("body", [True, False])
+def test_hidden_binding_uses_the_declared_rank_and_port_even_with_same_shape_decoys(body: bool) -> None:
+    model = load_model("llama-3.1-8b")
+    active = RequestView.create("actual", 2, 0, body, "prefill")
+    pad = RequestView.create("padding", 1, 0, False, "prefill", padding=True)
+    request = StepRequest(
+        "prefill", tokens=2, scope="body" if body else "model",
+        requests_by_replica=((0, (active,)), (1, (pad,))),
+    )
+    ctx = ObligationDerivationContext(ParallelSpec(dp=2))
+    quant = ResolvedCheckpointQuant(
+        model.name, EMPTY_SLOT, (),
+        CacheDtypeBinding(DTypeCode.BF16, EMPTY_SLOT, EMPTY_SLOT, DTypeCode.FP32, DTypeCode.BF16, False, "ND", "none"),
+    )
+    shape = (2, model.hidden_size)
+    # Sharing a name prefix must not let a sibling satisfy the published port.
+    hidden = TensorSpec("picked.residual.valid", shape, DTypeCode.BF16, 4 * model.hidden_size)
+    decoy = replace(hidden, name="picked.residual")
+    producer = _exit_node("picked", decoy, hidden)
+    other = replace(decoy, name="residual")
+    ranks = ((0, (producer, _exit_node("trailing", other))), (1, (_exit_node("padding", other),)))
+    graph = LogicalModelGraph(
+        model.name, quant, ParallelTopology(1, 2, 1, 1, False), "prefill", "colocated", 1, 2, 0,
+        SpeculativeContract("none", 0, 1.0), ranks,
+    )
+    source = PortRef(NodeId("picked"), PortName("residual.valid"))
+    bound = bind_logical_boundary(graph, model, ctx, request, _TARGET, hidden_outputs={0: source})
+    assert bound.published_outputs == (
+        ((0, "picked"), "picked.residual.valid", "target.replica0.stage0.exit", "hidden_states", shape),
+    )
+    assert bound.nodes_by_rank[0][1][0].logical_outputs == (decoy, hidden)
+    assert bound.boundary_roots == ((0, "picked"),)
+    assert graph.published_outputs == ()
+    frozen = freeze_pre_contraction_demand(
+        bound, bound.nodes_by_rank, die_by_replica_stage={(0, 0): 0, (1, 0): 1},
+    )
+    demand, = (e for e in frozen.entries if e.required_payload_bytes)
+    assert demand.semantic_role == "picked:exit:residual.valid"
+    assert demand.bound_output_port == ""
+    for refs in ({}, {1: source}, {0: source, 1: source}):
+        with pytest.raises(ModelingError, match="source_hidden_exit_replicas_mismatch"):
+            bind_logical_boundary(graph, model, ctx, request, _TARGET, hidden_outputs=refs)
+
+
+def test_hidden_publication_rejects_stale_ambiguous_or_unmaterialized_ports() -> None:
+    hidden = TensorSpec("residual", (2, 8), DTypeCode.BF16, 32)
+    node = _exit_node("owner", hidden)
+    source = PortRef(NodeId("owner"), PortName("residual"))
+    for nodes, reason in (
+        ((replace(node, op_id="other"),), "source_hidden_exit_producer_not_unique"),
+        ((node, node), "source_hidden_exit_producer_not_unique"),
+        ((replace(node, stage=1),), "source_hidden_exit_owner_mismatch"),
+        ((replace(node, role="draft"),), "source_hidden_exit_owner_mismatch"),
+        ((_exit_node("owner", replace(hidden, name="other")),), "source_exit_port_not_unique"),
+        ((_exit_node("owner", hidden, replace(hidden, name="owner.residual")),), "source_exit_port_not_unique"),
+        ((_exit_node("owner", replace(hidden, shape=(16,))),), "source_exit_geometry_mismatch"),
+        ((_exit_node("owner", replace(hidden, shape=(4, 8), logical_bytes=64)),), "source_exit_geometry_mismatch"),
+        ((_exit_node("owner", replace(hidden, logical_bytes=16)),), "source_exit_geometry_mismatch"),
+        ((_exit_node("owner", replace(hidden, dtype=DTypeCode.FP16)),), "source_hidden_exit_dtype_mismatch"),
+    ):
+        with pytest.raises(ModelingError, match=reason):
+            resolve_hidden_exit_publication(
+                nodes, source, stage=0, dtype=DTypeCode.BF16, exit_shape=hidden.shape, exit_id="component.exit",
+            )
+
+
+def test_component_exit_requires_a_unique_declared_producer() -> None:
+    output = TensorSpec("out", (2, 8), DTypeCode.BF16, 32)
+    decoy = _exit_node("decoy", output)
+    owner = replace(_exit_node("image", output), is_component_exit=True)
+    port = PortName("media_features")
+    assert select_component_exit_publication(
+        (owner, decoy), port, output.shape, draft=False, exit_id="vision.exit",
+    ) == (0, output)
+    for nodes in ((decoy,), (owner, replace(decoy, is_component_exit=True))):
+        with pytest.raises(ModelingError, match="source_component_exit_not_unique"):
+            select_component_exit_publication(nodes, port, output.shape, draft=False, exit_id="vision.exit")
+
+
 def test_native_draft_and_companion_eagle3_components() -> None:
     mtp_target = load_model("qwen3.5-27b")
     eagle_target = load_model("qwen3-32b")
@@ -307,6 +476,34 @@ def test_vision_and_dit_do_not_write_autoregressive_cache() -> None:
     assert {"img.qkv", "txt.qkv", "noise_prediction"} <= {b.consumer_role for b in dit_ledger.input_bindings}
     assert dit_ledger.published_exits[0].exit_port == PortName("noise_prediction")
     assert not vision_ledger.state_transitions and not dit_ledger.state_transitions
+
+
+@pytest.mark.parametrize("scale", [1, 2, 3])
+def test_dit_component_exit_merges_cfg_branches_once_per_latent(scale: int) -> None:
+    model = load_model("hunyuan-video-dit")
+    width = model.lowering_hints.dit_config.value.latent_width()
+    boundary = FullComponentStepBoundary(component="dit_backbone")
+    ctx = ObligationDerivationContext(ParallelSpec(dp=2), denoise_cfg_scale=scale)
+    request = StepRequest("denoise_step", tokens=256, sequences=(scale, 2 * scale), scope="model")
+    ledger = derive_source_ledger(model, model.quant.value, ctx, request, boundary)
+    entries = tuple(b for b in ledger.input_bindings if b.consumer_role == "entry")
+    assert tuple(b.composed_bit_map.domain_shape for b in entries) == ((256 * scale, width), (512 * scale, width))
+    assert tuple(e.logical_shape for e in ledger.published_exits) == ((256, width), (512, width))
+    assert all(e.exit_port == PortName("noise_prediction") for e in ledger.published_exits)
+
+
+def test_dit_component_exit_rejects_incomplete_cfg_groups_on_each_replica() -> None:
+    model = load_model("hunyuan-video-dit")
+    boundary = FullComponentStepBoundary(component="dit_backbone")
+    with pytest.raises(ModelingError, match="source_denoise_cfg_scale_invalid"):
+        ObligationDerivationContext(denoise_cfg_scale=0)
+    ctx = ObligationDerivationContext(ParallelSpec(dp=2), denoise_cfg_scale=2)
+    request = StepRequest("denoise_step", tokens=256, sequences=(1, 3), scope="model")
+    with pytest.raises(ModelingError, match="source_denoise_cfg_incomplete_group"):
+        derive_source_ledger(model, model.quant.value, ctx, request, boundary)
+    views = tuple(RequestView.create(str(n), n, 0, False, "denoise_step") for n in (255, 256))
+    with pytest.raises(ModelingError, match="source_denoise_cfg_incomplete_group"):
+        derive_source_ledger(model, model.quant.value, ctx, replace(request, requests=views), boundary)
 
 
 def _write_header(path: Path, entries: dict[str, tuple[str, tuple[int, ...], tuple[int, int]]]) -> None:

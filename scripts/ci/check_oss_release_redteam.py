@@ -53,8 +53,7 @@ BUNDLE = "mindie_agent/install/_bundled/"
 INSTALL_ASSETS = {
     "plugins/ssot.yaml": BUNDLE + "plugins/ssot.yaml",
     "plugins/templates/SKILL.md.tmpl": BUNDLE + "plugins/templates/SKILL.md.tmpl",
-    "skills/mindie-optimize/SKILL.md": BUNDLE + "skills/mindie-optimize/SKILL.md",
-    "skills/mindie-workflows/SKILL.md": BUNDLE + "skills/mindie-workflows/SKILL.md",
+    "skills/mindie-swarm/SKILL.md": BUNDLE + "skills/mindie-swarm/SKILL.md",
     **{
         f"packages/mindie-host-js/{name}": BUNDLE + "mindie-host-js/" + name
         for name in ("package.json", "index.mjs", "win_process.mjs", "paths.mjs", "index.d.ts")

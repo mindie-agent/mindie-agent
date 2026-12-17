@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Set
+from dataclasses import replace
 from typing import TypeVar
 
+from mindie_agent.sim.ir.op_enums import QueuePolicy
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from ..ownership import _full_units, _unit_mask, unit_rates
@@ -608,6 +610,43 @@ def _uncoupled_component_rates(
     )
 
 
+def _fifo_unit_tier(
+    resources: _Resources, tasks: _Tasks, active: Set[int], allow_native: bool,
+) -> Slot[_ServiceRates]:
+    """Grant exclusive links before filling the single-priority core array.
+
+    A blocked coupled task makes no progress. An independent copy only loses
+    its queued link. The holder competes for its own other units normally.
+    """
+    if len({tasks[key].priority for key in active}) != 1:
+        return EMPTY_SLOT
+    winners: dict[str, int] = {}
+    available = dict(resources)
+    for name, row in resources.items():
+        if row.policy != QueuePolicy.FIFO.value:
+            continue
+        contenders = [
+            key for key in active
+            if name in tasks[key].remaining and tasks[key].remaining[name] > 0.0
+        ]
+        if not contenders:
+            continue
+        if any(name in tasks[key].placement and len(tasks[key].placement[name]) < row.units
+               for key in contenders):
+            return EMPTY_SLOT
+        winners[name] = _fifo_winner_for(tasks, contenders, name)
+        available[name] = replace(row, policy="fair")
+    granted: dict[int, _ArbiterTask] = {}
+    for key in active:
+        task = tasks[key]
+        queued = {name for name in task.remaining if name in winners and winners[name] != key}
+        if not queued:
+            granted[key] = task
+        elif not task.coupled and len(queued) < len(task.remaining):
+            granted[key] = _ProjectedTask(task, task.remaining.keys() - queued)
+    return fast_single_tier_coupled(available, granted, granted.keys(), allow_native=allow_native)
+
+
 def _solve_coupled_component(
     resources: _Resources, tasks: _Tasks, active: Set[int],
     coupled_solver: Slot[_CoupledRates], placed_active: int, allow_native: bool,
@@ -618,6 +657,10 @@ def _solve_coupled_component(
     need_tier = _needs_unit_tier_solver(resources, tasks, active)
     if need_tier:
         if coupled_solver.present:
+            if any(row.policy == QueuePolicy.FIFO.value for row in resources.values()):
+                grants = _fifo_unit_tier(resources, tasks, active, allow_native)
+                if grants.present:
+                    return grants.value
             if owner_rates_out.present:
                 fast = fast_single_tier_coupled(
                     resources, tasks, active, allow_native=allow_native,

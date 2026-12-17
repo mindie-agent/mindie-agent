@@ -128,7 +128,7 @@ def _seed_sample_campaigns(state_dir: Path) -> dict[str, str]:
     kernel = CampaignKernel(state_dir=state_dir)
 
     spec_ok = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-mcp-ok",
         stages=(StageSpec(stage_id="S1", stage_order=0),),
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"idx": 1}),),
@@ -405,7 +405,7 @@ def test_workflow_surface_di_callback_64k_spill_and_security_guards(tmp_path: Pa
                     "name": "mindie_workflow",
                     "arguments": {
                         "action": "start",
-                        "workflow": "model-ceiling",
+                        "workflow": "calibrate-stack",
                         "params": {"dangerouslyDisableSandbox": True},
                     },
                 },

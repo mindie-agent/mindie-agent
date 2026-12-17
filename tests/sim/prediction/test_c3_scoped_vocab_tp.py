@@ -18,7 +18,7 @@ from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.spec.requests import DecodeRequest
 from mindie_agent.sim.spec.types import (
     ExpertOverrides,
@@ -54,7 +54,7 @@ def test_unprefixed_embedding_and_prefixed_head_bind_different_groups(width: int
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     requested = dict(scenario.parallel.scoped_tp)
-    actual = bridge_scenario_to_contracts(scenario)[0].runtime.sharding_overrides
+    actual = resolve_deployment(scenario).as_case().runtime.sharding_overrides
     assert (requested["embedding_tp"], requested["lmhead_tp"]) == (width, width)
     assert (actual.embed_tp_size or 1, actual.lmhead_tp_size) == (1, width)
     plan = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=4, ctx=4108))).physical_plan

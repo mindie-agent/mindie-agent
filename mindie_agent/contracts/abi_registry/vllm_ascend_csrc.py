@@ -27,7 +27,7 @@
 from typing import Final
 
 from ..abi_invocation import AbiAttrKind, AbiScalarValue
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiAttrTemplate,
     AbiSignatureTemplate,
     AbiSlotTemplate,
@@ -248,6 +248,20 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         outputs=_PACKAGED_INDEXER_OUTPUTS,
         attrs=(*_PACKAGED_INDEXER_ATTRS, AbiAttrTemplate("candidate_block_size", "int", required=True)),
         notes="vllm-ascend:vllm_ascend/ops/packaged_attention.py#L244",
+    ),
+    AbiSignatureTemplate(
+        abi_id="_C_ascend.indexer_compress_epilog_v2",
+        family="cache_store",
+        ecosystem="vllm_ascend_csrc",
+        aliases=("IndexerCompressEpilogV2",),
+        inputs=(
+            _input("x"),
+            _input("slot_mapping", "index", c_name="slotMapping"),
+            _input("cache", "kv_cache", optional=True),
+            _input("cache_scale", "scale", c_name="cacheScale", optional=True),
+        ),
+        outputs=(_output("cache", "kv_cache"),),
+        notes="vllm-ascend:vllm_ascend/device/device_op.py",
     ),
     AbiSignatureTemplate(
         abi_id="CausalConv1d",

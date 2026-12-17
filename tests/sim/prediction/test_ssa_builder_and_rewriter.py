@@ -18,10 +18,11 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.hub.graph_rewrite import (
     AffineLogicalRankRewrite,
+    _producer_layout,
     executable_edges_logical,
     prepare_affine_ports_logical,
 )
-from mindie_agent.sim.hub.lowering import _layouts
+from mindie_agent.sim.hub.lowering.values import physical_layouts
 from mindie_agent.sim.ir import affine_legalize
 from mindie_agent.sim.ir.affine_legalize import (
     BITS_PER_BYTE,
@@ -112,6 +113,7 @@ from mindie_agent.sim.prediction.values import (
     produced_values_logical,
     producer_input_values_logical,
 )
+from mindie_agent.sim.prediction.values.typed import typed_value
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 
@@ -414,6 +416,24 @@ def test_builder_permute_and_materialized_reshape_direct_output_shape() -> None:
 
 
 @pytest.mark.tier0
+def test_quantized_gate_derives_both_outputs_from_the_real_packed_operand() -> None:
+    g = LogicalGraphBuilder(prefix="gate", layer_idx=2)
+    src = g.input("up", (7, 512), DTypeCode.BF16, producer=NodeId("gmm"), port=PortName("packed"))
+    params = DynamicQuantParams(DTypeCode.FP8_E4M3, DTypeCode.FP8_E8M0, group=32, pack=2, mx_block=True)
+    with pytest.raises(ModelingError, match="ssa_quantized_gate_width"):
+        g.quantized_gate(src, width=512, params=params, name="invalid")
+    pair = g.quantized_gate(src, width=256, params=params, name="out")
+    node, = g.emit_logical_nodes()
+    assert node.input_producers == ((0, "gmm", "packed"),)
+    assert node.logical_inputs[0].shape == (7, 512)
+    assert node.op_id == pair.payload.producer == pair.scale.producer
+    assert pair.payload.layout.shape == (7, 256)
+    assert pair.scale.layout.shape == (7, 4, 2)
+    assert node.quant.activation_scale_shape.value == pair.scale.layout.shape
+    assert node.quant.activation_scale_bytes.value == 7 * 4 * 2
+    assert [s.shape for s in node.logical_outputs] == [pair.payload.layout.shape, pair.scale.layout.shape]
+
+
 def test_builder_gated_activation_and_moe_ssa_hooks() -> None:
     g = LogicalGraphBuilder(prefix="l2", layer_idx=2, role="decode", stage=1, requests=("r1",))
     x = g.input("x", (4, 128), DTypeCode.BF16, producer=NodeId("l1.out"))
@@ -475,8 +495,11 @@ def test_builder_gated_activation_and_moe_ssa_hooks() -> None:
     assert isinstance(vec_n.semantics.value, VectorSemantics) and vec_n.semantics.value.situ == Slot.of(situ)
     assert vec_n.control_deps == ("l2.ag_s",)
     assert vec_n.is_component_exit is True and vec_n.published_call_output_port == Slot.of("output")
-    # Deduplicated input_bindings: left and right share (l2.gate_up, output)
-    assert vec_n.ports.input_bindings == Slot.of((PortBindingRecord(NodeId("l2.gate_up"), PortName("output")),))
+    # Two positional operands select different halves of one packed producer.
+    binding = PortBindingRecord(NodeId("l2.gate_up"), PortName("output"))
+    assert vec_n.ports.input_bindings == Slot.of((binding, binding))
+    assert vec_n.data_deps == ("l2.gate_up",)
+    assert vec_n.input_producers == ((0, "l2.gate_up", "output"), (1, "l2.gate_up", "output"))
 
 
 # ---------------------------------------------------------------------------
@@ -514,15 +537,15 @@ def test_real_lowering_matrix_spec_and_dynamic_quant_layouts() -> None:
 
     # produced_values_logical + _layouts gives role="scale" and exact nonzero scale_bytes for 3D MX and 1D INT8
     mx_vals = produced_values_logical(by_id["m0.mx_q"])
-    mx_layouts = {lay.name: lay for lay in _layouts(mx_vals)}
-    assert mx_vals[0]["output"] == "payload" and mx_vals[0]["dtype"] == "fp8_e4m3"
-    assert mx_vals[1]["output"] == "activation_scales" and mx_vals[1]["role"] == "scale"
+    mx_layouts = {lay.name: lay for lay in physical_layouts(mx_vals)}
+    assert mx_vals[0].output == "payload" and mx_vals[0].dtype is DTypeCode.FP8_E4M3
+    assert mx_vals[1].output == "activation_scales" and mx_vals[1].role == "scale"
     assert mx_layouts["m0.mx_q.activation_scales"].logical_shape == (8, 2, 2)
     assert mx_layouts["m0.mx_q.activation_scales"].scale_bytes == 8 * 2 * 2
 
     int8_vals = produced_values_logical(by_id["m0.int8_q"])
-    int8_layouts = {lay.name: lay for lay in _layouts(int8_vals)}
-    assert int8_vals[1]["role"] == "scale"
+    int8_layouts = {lay.name: lay for lay in physical_layouts(int8_vals)}
+    assert int8_vals[1].role == "scale"
     assert int8_layouts["m0.int8_q.activation_scales"].logical_shape == (8,)
     assert int8_layouts["m0.int8_q.activation_scales"].scale_bytes == 8 * 4
 
@@ -591,7 +614,7 @@ def test_real_lowering_rank_inputs_affine_ports_1row_multirow_shared_temp_and_mu
     # Consumer 1 & Consumer 2 BOTH read gate with shared_temporary="gate_tmp" -> 1 shared Slice (+ 1 for up = 2 total)
     prep8, _ = _run_shared_temp_rank_inputs(8)
     assert len([t for t in prep8.transfers.values() if t.kind == "Slice"]) == 2
-    assert prep8.inputs["r8.c1"][0]["producer"] == prep8.inputs["r8.c2"][0]["producer"]
+    assert prep8.inputs["r8.c1"][0].producer == prep8.inputs["r8.c2"][0].producer
 
     # Multi-producer "output" views consumed together without affine_consumer_port_not_unique
     mp1, mp1_edges = _run_multiproducer_rank_inputs(1)
@@ -997,15 +1020,15 @@ def test_values_typed_and_uses_native_logical_ssa() -> None:
 
     # produced_values_logical preserves multi-output SSA ports natively
     norm_vals = produced_values_logical(by_id["val.norm"])
-    assert tuple(v["output"] for v in norm_vals) == ("output", "residual")
-    assert norm_vals[0]["value_id"] == "val.norm.output"
-    assert norm_vals[0]["dtype"] == "bf16"
-    assert norm_vals[0]["logical_shape"] == [8, 128]
+    assert tuple(v.output for v in norm_vals) == ("output", "residual")
+    assert norm_vals[0].value_id == "val.norm.output"
+    assert norm_vals[0].dtype is DTypeCode.BF16
+    assert norm_vals[0].logical_shape == (8, 128)
 
     q_vals = produced_values_logical(by_id["val.quant"])
-    assert tuple(v["output"] for v in q_vals) == ("payload", "activation_scales")
-    assert q_vals[0]["dtype"] == "fp8_e4m3"
-    assert q_vals[1]["dtype"] == "fp8_e8m0"
+    assert tuple(v.output for v in q_vals) == ("payload", "activation_scales")
+    assert q_vals[0].dtype is DTypeCode.FP8_E4M3
+    assert q_vals[1].dtype is DTypeCode.FP8_E8M0
 
     # rebind_op_precision_logical updates TensorSpec dtype & logical_bytes on LogicalOpNode
     fp16_abi = TensorPrecisionABI(
@@ -1031,9 +1054,9 @@ def test_values_typed_and_uses_native_logical_ssa() -> None:
     )
     idx_primary = produced_values_logical(idx_node)[0]
     idx_val = index_selection_value_logical(idx_node, idx_primary)
-    assert idx_val["value_id"] == "val.router.scores"
-    assert idx_val["dtype"] == "int32"
-    assert idx_val["logical_shape"] == [8, 2]
+    assert idx_val.value_id == "val.router.scores"
+    assert idx_val.dtype is DTypeCode.INT32
+    assert idx_val.logical_shape == (8, 2)
 
     # consumer_index_logical / consumer_value_uses_logical / producer_input_values_logical
     idx_by_id, consumers = consumer_index_logical(nodes)
@@ -1047,7 +1070,7 @@ def test_values_typed_and_uses_native_logical_ssa() -> None:
     assert ("val.quant", "payload") in uses
 
     prod_inputs = producer_input_values_logical(by_id["val.proj"], outputs_by_id=produced_map)
-    assert any(v["value_id"] == "val.quant.payload" for v in prod_inputs)
+    assert any(v.value_id == "val.quant.payload" for v in prod_inputs)
 
     # project_matmul_input_view_logical & project_consumer_input_views_logical
     mm_with_view = replace(
@@ -1056,18 +1079,17 @@ def test_values_typed_and_uses_native_logical_ssa() -> None:
             tensor_inputs=(TensorGeometry(PortName("a"), Slot.of(DTypeCode.FP8_E4M3), Slot.of((2, 4, 128))),),
         ),
     )
-    proj_val: LoweringValue = {**q_vals[0]}
-    project_matmul_input_view_logical(mm_with_view, proj_val, (8, 128))
-    assert list(proj_val["storage_shape"]) == [2, 4, 128]
-    views_list: list[LoweringValue] = [{**q_vals[0]}]
+    proj_val: LoweringValue = project_matmul_input_view_logical(mm_with_view, q_vals[0], (8, 128))
+    assert proj_val.storage_shape == (2, 4, 128)
     tail_with_view = replace(
         by_id["val.tail"],
         ports=OpPortContract(
             tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(DTypeCode.BF16), Slot.of((2, 4, 128))),),
         ),
     )
-    project_consumer_input_views_logical(tail_with_view, views_list, (8, 128))
-    assert list(views_list[0]["storage_shape"]) == [2, 4, 128]
+    views = project_consumer_input_views_logical(tail_with_view, (q_vals[0],), (8, 128))
+    assert views[0].storage_shape == (2, 4, 128)
+    assert q_vals[0].storage_shape == (8, 128)
 
 
 @pytest.mark.tier0
@@ -1415,6 +1437,131 @@ def test_subgraph_rewrite_session_cross_window_affine_and_transform_boundary_lin
     assert folded.fusion.fusion_semantic_ids == expected_occ
 
 
+def test_specialization_receives_only_unpublished_arguments() -> None:
+    from mindie_agent.sim.prediction.ssa_builder import SsaOpSpec
+
+    g = LogicalGraphBuilder(prefix="stamp", layer_idx=3, role="decode", stage=1, requests=("rq",))
+    entry = g.input("x", (5, 128), DTypeCode.BF16, producer=NodeId("src"))
+    normalized = g.norm(entry, name="n")
+    first, = g.emit_logical_nodes()
+    payload = g.dynamic_quant(normalized.normed, name="q")
+    seen: list[str] = []
+
+    def specialize(spec: SsaOpSpec) -> SsaOpSpec:
+        assert type(spec) is SsaOpSpec
+        seen.append(spec.op_id)
+        return replace(spec, stream="cast", capture=Slot.of(PhysicalCaptureDeclaration(epoch=5)))
+
+    q, = g.emit_logical_nodes(start=1, configure=specialize)
+    assert seen == [payload.payload.producer]
+    assert q.input_producers == ((0, first.op_id, normalized.normed.output),)
+    assert q.stream == "cast" and q.capture.value.epoch == 5
+    assert (q.layer_idx, q.stage, q.requests) == (3, 1, ("rq",))
+    assert first.stream == "" and not first.capture.present
+    with pytest.raises(ModelingError, match="ssa_invalid_primitive_specialization"):
+        g.emit_logical_nodes(start=1, configure=lambda spec: replace(spec, op_id="other"))
+
+
+def _residual_chain(*, read_norm: bool = False) -> tuple[LogicalOpNode, ...]:
+    g = LogicalGraphBuilder(prefix="rn", layer_idx=1, role="decode", stage=0, requests=("r",))
+    shape, dtype = (8, 128), DTypeCode.BF16
+    x = g.input("x", shape, dtype, producer=NodeId("entry"))
+    skip = g.input("skip", shape, dtype, producer=NodeId("residual_in"))
+    added = g.vector_ssa(
+        (VectorTermBinding("sum", "binary", "add", ("x", "skip"), shape, dtype),),
+        ((PortName("x"), x), (PortName("skip"), skip)), family=OpFamilyId("add"), name="a",
+    )
+    norm = g.norm(added, eps=Slot.of(1e-5), name="n")
+    q = g.dynamic_quant(norm.normed, name="q")
+    for name, tensor in (("skip_use", added), ("value_use", q.payload), ("scale_use", q.scale)):
+        view = g.narrow(tensor, axis=0, start=2, length=4)
+        g.vector_ssa(
+            (VectorTermBinding("z", "unary", "neg", ("v",), view.layout.shape, view.dtype),),
+            ((PortName("v"), view),), name=name, accepts_strided=True,
+        )
+    if read_norm:
+        g.norm(norm.normed, name="norm_use", kind="layernorm")
+    return g.emit_logical_nodes()
+
+
+def _contract_chain(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]:
+    from mindie_agent.sim.catalog.implementation_evidence import GAMMA_SOURCE
+    from mindie_agent.sim.ir.graph_rewriter import canonicalize_norm_residual_graph_ir
+
+    return canonicalize_norm_residual_graph_ir(
+        nodes, traits_of=lambda _: None, hidden_size=128, has_gated_ring=False, mla_layers={},
+        allow_norm_quant_fusion=True, gamma_source=GAMMA_SOURCE,
+        unit_native_source_class=Slot.of("GemmaRMSNorm"), static_quant_symbol=Slot.of(SymbolName("AscendQuantV2")),
+    )
+
+
+def test_residual_quant_contraction_keeps_three_independent_views() -> None:
+    original = _residual_chain()
+    fused, skip, payload, scales = _contract_chain(original)
+    assert fused.semantic_kind == "add_rmsnorm_quant"
+    assert [(s.name, s.shape, s.dtype) for s in fused.logical_outputs] == [
+        ("payload", (8, 128), DTypeCode.INT8),
+        ("activation_scales", (8,), DTypeCode.FP32),
+        ("residual", (8, 128), DTypeCode.BF16),
+    ]
+    for use, port, old in zip((skip, payload, scales), ("residual", "payload", "activation_scales"), original[3:], strict=True):
+        assert use.data_deps == (fused.op_id,)
+        assert use.input_producers == ((0, fused.op_id, port),)
+        assert use.logical_inputs == (replace(old.logical_inputs[0], name=port),)
+        assert use.logical_inputs[0].shape[0] == 4
+    mismatch = replace(fused, logical_outputs=(replace(fused.logical_outputs[0], shape=(4, 128)), *fused.logical_outputs[1:]))
+    with pytest.raises(ModelingError, match="subgraph_redirect_shape_mismatch"):
+        replace_subgraph_nodes(
+            original, original[:3], (mismatch,), {
+                PortRef(NodeId("rn.q"), PortName("payload")): PortRef(NodeId("rn.n"), PortName("payload")),
+            },
+        )
+
+
+def test_extra_normalized_user_keeps_the_unquantized_exit() -> None:
+    norm, quant, skip, value, scales, normalized = _contract_chain(_residual_chain(read_norm=True))
+    assert (norm.semantic_kind, quant.semantic_kind) == ("add_rmsnorm", "quantize")
+    assert normalized.input_producers == quant.input_producers == ((0, norm.op_id, "output"),)
+    assert skip.input_producers == ((0, norm.op_id, "residual"),)
+    assert value.input_producers == ((0, quant.op_id, "payload"),)
+    assert scales.input_producers == ((0, quant.op_id, "activation_scales"),)
+
+
+@pytest.mark.parametrize("boundary", ["control", "stream", "event", "state", "epoch", "stage", "alias", "exit"])
+def test_residual_contraction_respects_boundaries(boundary: str) -> None:
+    from mindie_agent.sim.ir.logical_graph import (
+        CrossStreamEventSpec,
+        EventId,
+        StateAliasSpec,
+        StateHandleId,
+        StateVersionRef,
+        StreamId,
+    )
+
+    add, norm, quant, *users = _residual_chain()
+    if boundary == "control":
+        norm = replace(norm, control_deps=("entry",))
+    elif boundary == "stream":
+        norm = replace(norm, stream="secondary")
+    elif boundary == "event":
+        event = CrossStreamEventSpec(EventId("ev"), "record_event", StreamId("main"))
+        norm = replace(norm, cross_stream_events=(event,))
+    elif boundary == "state":
+        state = StateVersionRef(StateHandleId("kv"), "kv_k", 0, Slot.of(0))
+        alias = StateAliasSpec(state, replace(state, version=1), "inplace_update")
+        norm = replace(norm, state_aliases=(alias,))
+    elif boundary == "epoch":
+        norm = replace(norm, capture=Slot.of(PhysicalCaptureDeclaration(epoch=9)))
+    elif boundary == "stage":
+        norm = replace(norm, stage=1)
+    elif boundary == "alias":
+        norm = replace(norm, ports=replace(norm.ports, alias_of=Slot.of(NodeId(add.op_id))))
+    else:
+        norm = replace(norm, is_component_exit=True)
+    chain = (add, norm, quant, *users)
+    assert _contract_chain(chain) == chain
+
+
 def _build_all_primitives_graph(*, recipe_tag: str = "") -> LogicalGraphBuilder:
     from mindie_agent.sim.ir.leaf_specs import (
         GdnParams,
@@ -1731,3 +1878,26 @@ def test_emit_logical_nodes_direct_to_stage3_compile_logical_program() -> None:
     assert plan.verify_work_conservation().value.is_clean
     evaluated = spine.evaluate(plan)
     assert evaluated.summary.step_span_ns > 0
+
+
+def test_affine_producer_uses_port_axes_and_bounds_writes_by_storage() -> None:
+    mixed = typed_value(
+        producer="stream_mix", output="output", role="activation", source="operator",
+        shape=(4, 2048), dtype="bf16", storage_shape=(1, 4, 2048),
+        strides=(2048, 1), write_bytes=16384,
+    )
+    layout, auth = _producer_layout(mixed, {})
+    assert layout.shape == (4, 2048) and layout.strides_bits == (32768, 16)
+    assert layout.alloc_bits == 131072 and (auth.start_bits, auth.end_bits) == (0, 131072)
+    # A same-rank padded full write owns all four rows. A partial write
+    # to the same allocation may only expose the two rows actually written.
+    padded = typed_value(
+        producer="pad", output="output", role="activation", source="operator",
+        shape=(2, 2048), dtype="bf16", storage_shape=(4, 2048),
+        strides=(2048, 1), write_bytes=16384,
+    )
+    physical, full = _producer_layout(padded, {})
+    assert physical.shape == (4, 2048) and full.end_bits == 131072
+    partial, valid = _producer_layout(replace(padded, write_bytes=Slot.of(8192.0)), {})
+    assert partial.shape == (2, 2048) and valid.end_bits == 65536
+    assert not affine_legalize.check_authorized_bit_region(physical, valid)

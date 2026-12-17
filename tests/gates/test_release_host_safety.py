@@ -440,7 +440,7 @@ def test_b4_13_4_preflight_eta_offload_recommended_gate(sweep_args, short_tempdi
     assert mapreduce.resolve_max_tasks_per_child(pressured) == 16
     actions = " ".join(admission.recommended_actions).lower()
     assert all(action in actions for action in (
-        "--target auto", "mindie sim build-accel", "narrow the search space", "--allow-slow-local",
+        "--target auto", "native c11 accelerator", "narrow the search space", "--allow-slow-local",
     ))
 
     admitted = evaluate_preflight_admission(

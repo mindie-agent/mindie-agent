@@ -25,12 +25,12 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MulanPSL--2.0-2563EB.svg" alt="License MulanPSL-2.0"></a>
   <a href="./pyproject.toml"><img src="https://img.shields.io/badge/Python-%3E%3D3.11-3776AB.svg" alt="Python >=3.11"></a>
   <a href="./docs/architecture.en.md"><img src="https://img.shields.io/badge/Ascend_NPU-910B_(A2)_%7C_910C_(A3)_%7C_950DT_(A5)-C7000B.svg" alt="Ascend NPU A2 A3 A5"></a>
-  <a href="./docs/architecture/agent-integration.en.md"><img src="https://img.shields.io/badge/AI_Coding_Hosts-8_Native_Clients-10A37F.svg" alt="8 AI Coding Hosts"></a>
-  <a href="./corpora/README.en.md"><img src="https://img.shields.io/badge/Ascend_Corpus-535_Graded_Units-D97706.svg" alt="535 Graded Knowledge Units"></a>
+  <a href="./docs/architecture/agent-integration.en.md"><img src="https://img.shields.io/badge/AI_Coding_Hosts-9_Native_Clients-10A37F.svg" alt="9 AI Coding Hosts"></a>
+  <a href="./corpora/README.en.md"><img src="https://img.shields.io/badge/Ascend_Corpus-542_Graded_Units-D97706.svg" alt="542 Graded Knowledge Units"></a>
 </p>
 
 <p align="center">
-  <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="#quickstart">⚡ 30s Quickstart</a> · <a href="#why">🩹 Before vs. After</a> · <a href="#showcase">🔥 Live Scenarios</a> · <a href="#capabilities">✨ Capabilities</a> · <a href="#architecture">🏗️ Architecture</a> · <a href="#hosts">🔌 8 Coding Hosts</a> · <a href="#docs">📚 Docs</a> · <a href="#contributing">🤝 Contributing</a>
+  <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="#quickstart">⚡ 30s Quickstart</a> · <a href="#why">🩹 Before vs. After</a> · <a href="#showcase">🔥 Live Scenarios</a> · <a href="#capabilities">✨ Capabilities</a> · <a href="#architecture">🏗️ Architecture</a> · <a href="#hosts">🔌 9 Coding Hosts</a> · <a href="#docs">📚 Docs</a> · <a href="#contributing">🤝 Contributing</a>
 </p>
 
 ---
@@ -43,8 +43,8 @@ Skip the internal specs—here is what **MindIE-Agent** changes for Ascend AI in
 
 | Everyday Ascend Pain (Before) | With MindIE-Agent Installed (After) |
 | --- | --- |
-| **CUDA hallucinations & rediscovering the same pitfalls**: General-purpose LLMs force GPU assumptions onto Ascend, invent `torch_npu` / `AscendC` / `HCCL` APIs from memory, and forget hard-won alignment, `ACLGraph`, and collective-deadlock fixes in the very next chat session | **Collective Ascend Engineering Memory**: Ships **535 Four-Tier Graded Knowledge Units** (`L1` Hardware & Software Axioms · `L2` Troubleshooting SOPs · `L3` Engineering Workflows · `L4` Verified Optimization Patterns) backed by **117 empirical evidence records** across 9 Ascend domains (`vLLM-Ascend`, `xLLM`, `MindIE-SD`, custom operators, distributed serving). Matched locally in sub-milliseconds by silicon SKU and CANN version—and extensible with your team's own distilled fixes |
-| **Constant terminal hopping & NPU collisions**: Every code change means juggling SSH keys, `scp`, `docker exec`, and container paths while parallel agents trample each other's HBM or ports | **One-Sentence Remote NPU Engineering**: All 8 supported AI coding hosts receive native-dialect remote file, patch, search, shell, and background job tools—protected by a `< 0.2 ms` pre-SSH destructive-command guard and a **Daemonless Device Lease Queue (`HostQueue`)** with Monotonic Fence Tokens for conflict-free NPU, compile-slot, and multi-node gang allocation |
+| **CUDA hallucinations & rediscovering the same pitfalls**: General-purpose LLMs force GPU assumptions onto Ascend, invent `torch_npu` / `AscendC` / `HCCL` APIs from memory, and forget hard-won alignment, `ACLGraph`, and collective-deadlock fixes in the very next chat session | **Collective Ascend Engineering Memory**: Ships **542 Four-Tier Graded Knowledge Units** (`L1` Hardware & Software Axioms · `L2` Troubleshooting SOPs · `L3` Engineering Workflows · `L4` Verified Optimization Patterns) backed by **117 empirical evidence records** across 9 Ascend domains (`vLLM-Ascend`, `xLLM`, `MindIE-SD`, custom operators, distributed serving). Matched locally in sub-milliseconds by silicon SKU and CANN version—and extensible with your team's own distilled fixes |
+| **Constant terminal hopping & NPU collisions**: Every code change means juggling SSH keys, `scp`, `docker exec`, and container paths while parallel agents trample each other's HBM or ports | **One-Sentence Remote NPU Engineering**: All 9 supported AI coding hosts receive native-dialect remote file, patch, search, shell, and background job tools—protected by a `< 0.2 ms` pre-SSH destructive-command guard and a **Daemonless Device Lease Queue (`HostQueue`)** with Monotonic Fence Tokens for conflict-free NPU, compile-slot, and multi-node gang allocation |
 | **Tuning parallelism by trial-and-error on expensive NPU clusters**: Guessing whether colocated serving beats Prefill-Decode (`PD`) disaggregation or how to slice `TP × DP × PP × EP`—then waiting ages to pull multi-GB `msprof` traces back to your laptop | **Simulate First on CPU, Then Stream Traces In-Place**: Model throughput, latency SLAs, and 4D hardware utilization across `Ascend 910B (A2)`, `910C (A3)`, and `950DT (A5)` via the pure-CPU **Five-Layer Causal Modeling Pipeline (`mindie sim`)** *before* burning a single NPU hour; then inspect multi-GB `msprof` captures via **Remote In-Place Streaming Analysis** and auto-generate cold-L2 standalone operator reproducers |
 | **Cryptic `plog` walls & corporate network friction**: Staring at thousands of CANN log lines (`EI0006` / `EZ9999`) or silent NaNs, while developer tools demand cloud sign-ins or background daemons blocked by corporate firewalls | **Zero-Contamination Diagnosis & Local-First Security**: Decode CANN/RTS error codes and triage `plog` streams with zero NPU context pollution, pinpoint divergent layers with **Zero-Pickle Debug Capsules (`Safe Capsule v2`)**, and run with **zero local daemons**, `local-only` privacy by default, corporate CA/proxy support, and first-class offline/air-gapped bundles |
 
@@ -58,7 +58,7 @@ MindIE-Agent is designed for both **AI coding agent users** and **systems develo
 
 ### Track A: For AI Agent Users (Natural Language & Zero Ceremony)
 
-Open **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, or **OMP**, and paste this single prompt:
+Open **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, **OMP**, or **ZCode**, and paste this single prompt:
 
 ```text
 Please install and set up MindIE-Agent (https://gitcode.com/Ascend/MindIE-Agent) for my current coding client, then run mindie doctor to verify the setup.
@@ -70,7 +70,7 @@ Once installed, **there are zero activation slash commands to memorize**. Non-As
 
 > Improve steady decode throughput for Qwen4 on one A5. Run eight concurrent requests, six with 256 input tokens and two with 2048. Generate 96 tokens each. Use registered server `inference-a`, launch script `/srv/model/start.sh` and profile `/srv/traces/run-1`. Preserve model accuracy. You may use subagents.
 
-The [optimization skill](skills/mindie-optimize/SKILL.md) guides agents through screening with existing data and small tests, followed by independent whole-service comparisons. For manual verification see [task handoff, remote execution and metric definitions](docs/cli-and-mcp.en.md#handing-optimization-tasks-between-hosts).
+The [manual-invocation optimization swarm skill (`mindie-swarm`)](skills/mindie-swarm/SKILL.md) guides agents through screening with existing data and small tests, followed by independent whole-service comparisons. For manual verification see [task handoff, remote execution and metric definitions](docs/cli-and-mcp.en.md#handing-optimization-tasks-between-hosts).
 
 <details>
 <summary>🤖 <b>AI Agent Auto-Setup Playbook (Click to expand / Parsed directly by AI Agents)</b></summary>
@@ -117,7 +117,7 @@ Invoke-WebRequest -Uri https://gitcode.com/Ascend/MindIE-Agent/releases/latest/d
 **Air-Gapped Intranet Bundle or Standard Python Package:**
 
 ```bash
-# Zero-network install from a staged release bundle (wheelhouse + 535-unit Ascend corpus)
+# Zero-network install from a staged release bundle (wheelhouse + 542-unit Ascend corpus)
 sh install.sh --airgap --bundle-dir ./mindie-bundle --host auto
 
 # Or install via pip and run the zero-side-effect health check
@@ -141,7 +141,7 @@ Once installed, drop real Ascend infrastructure tasks straight into your chat:
 We plan to serve Qwen3 / DeepSeek on 32 Ascend 910C (A3) cards with a TPOT SLA <= 20 ms. Compare colocated vs. Prefill-Decode disaggregated deployment, check HBM headroom, and generate a ready-to-launch vLLM-Ascend config.
 ```
 
-- **Under the hood**: Without leasing a single NPU, your agent runs `mindie workflow model-advisor` (scanning 8-byte `safetensors` headers over SSH to size hundred-GB checkpoints in milliseconds) and `mindie sim report` across the **Five-Layer Causal Modeling Pipeline**—returning Pareto-optimal parallelism, a 4D Cube/Vector/Memory/Link efficiency breakdown, and atomically published deliverables under `.runs/<run_id>/` (`*_en.xlsx` & `*_zh.xlsx`, zero-CDN interactive `.html`, 2-Tier `trace_view.json`, and `< 8 KB` `agent_brief.json`).
+- **Under the hood**: Without leasing a single NPU, your agent runs `mindie check checkpoint` (reading only 8-byte `safetensors` headers to size hundred-GB weights in milliseconds) together with `mindie sim ceiling` across the **Five-Layer Causal Modeling Pipeline**—computing multi-SKU colocated vs. PD-disaggregated Pareto frontiers, a 4D Cube/Vector/Memory/Link efficiency breakdown, and a `< 8 KB` `agent_brief.json`, paired with `mindie sim sweep --override-grid` and `compare` (and optional bilingual `*_en.xlsx`/`*_zh.xlsx`, zero-CDN `.html`, and 2-Tier `trace_view.json` deliverables).
 
 ### Scenario 2: Patch, Lease Idle NPUs, and Validate Custom Kernels in One Sentence
 
@@ -177,13 +177,13 @@ MindIE-Agent keeps its always-on prompt footprint ultra-lean (**11 Zero-Binding 
 
 | Domain | Surface (MCP Tools / CLI) | What It Delivers |
 | --- | --- | --- |
-| **🧠 Graded Ascend Knowledge** | MCP: `kb_query`, `kb_explain`<br>CLI: `mindie kb` | Sub-millisecond condition-aware retrieval over **535 Four-Tier Graded Knowledge Units** and **117 empirical evidence files**, session `known_refs` deduplication, token budgets, `kb distill`, and offline `kb sync` |
+| **🧠 Graded Ascend Knowledge** | MCP: `kb_query`, `kb_explain`<br>CLI: `mindie kb` | Sub-millisecond condition-aware retrieval over **542 Four-Tier Graded Knowledge Units** and **117 empirical evidence files**, session `known_refs` deduplication, token budgets, `kb distill`, and offline `kb sync` |
 | **⚡ Remote NPU Engineering** | MCP: 9 host-dialect `remote_*` tools<br>CLI: `mindie remote` | Atomic SSH/container file read/write/edit/patch sandbox, glob/grep, streaming `remote artifact` transfer (blocking Zip-Slip, symlinks, and Win11 NTFS junctions), background jobs, and `< 0.2 ms` pre-SSH command guard |
 | **🎯 Daemonless Cluster & Leases** | CLI: `mindie host`, `probe`, `container`, `lease` | Shared `~/.mindie/machines.json` inventory, A2 / A3 dual-Die / A5 topology probing & `cann:<version>` image detection, 1-RTT container reuse, and `HostQueue` leases with 3-tier health admission (`OK > Warning > Alarm`) |
 | **📐 Causal Performance Simulator** | CLI: `mindie sim`<br>Opt-in MCP: `mindie_workflow` (`workflow: "sim"`) | Pure-CPU **Five-Layer Causal Modeling Pipeline** (56 built-in catalog models + 5 workload profiles), colocated/PD SLA solvers, bilingual `.xlsx`/offline `.html`/2-Tier `trace_view.json` atomic exports, `--stdout-only` zero-spill, and pre-flight ETA admission + `<= 2 s` zero-orphan pool |
 | **🔬 In-Place Streaming Profiler & ABI** | CLI: `mindie profiler` (`prof`) | Controlled `msprof` capture, remote in-place SQLite/trace streaming analysis (strictly read-only `sql` guard, full 56-model `export-sim-case`, macOS `/var` symlink safe-anchoring, UTF-8 BOM/CRLF tolerance), header-free `181`-op ABI lookup, and cold-L2 reproducers |
 | **🪲 Zero-Context Debug & Preflight** | CLI: `mindie dbg` (`debug`), `mindie check` | Zero-`torch` CANN/RTS error decoder (`decode-code`), streaming `plog` root-cause `triage`, `ACLGraph` capture guard, `Safe Capsule v2` precision localization, and 8-byte `safetensors` & HCCL preflight checks |
-| **🔄 Resumable Workflows & Ledger** | CLI: `mindie workflow` (`wf`), `mindie exp`<br>Opt-in MCP: `mindie_workflow` | Crash-resumable campaigns (`model-ceiling` with `--budget-s`/`--allow-slow-local` and partial resume receipts; `model-advisor` zero-NPU sizing & launch bundles) plus paired AB/BA `exp` ledger |
+| **🔄 Resumable Calibration & Ledger** | CLI: `mindie workflow` (`wf`), `mindie exp`<br>Opt-in MCP: `mindie_workflow` | Crash-resumable SQLite WAL state machine reserved for long-running hardware stack calibration (`calibrate-stack`) with SHA-256 sealing; stateless multi-SKU/PD Pareto sizing lives on `mindie sim ceiling`, alongside the paired AB/BA `exp` ledger |
 | **🛡️ Self-Diagnostics & Lifecycle** | CLI: `mindie doctor`, `diag`, `dfx`, `install`, `update`, `sharing` | Zero-write `doctor` readiness audit, write-time-redacted `4 × 1 MiB` fault ring, `<= 1 MiB` support bundles (`diag bundle`), live progress inspector (`dfx status`), and Dual-Slot Atomic Upgrade & Rollback |
 
 ---
@@ -196,18 +196,18 @@ MindIE-Agent `v0.2.0` ships as a **single pure-Python package** (strictly two ru
 
 ```mermaid
 flowchart TB
-  subgraph Hosts["🧑‍💻 8 Native AI Coding Hosts & Developer Shell"]
-    H1["Claude Code · Codex CLI · Antigravity · Kimi CLI"]
+  subgraph Hosts["🧑‍💻 9 Native AI Coding Hosts & Developer Shell"]
+    H1["Claude Code · Codex CLI · Antigravity · Kimi CLI · ZCode"]
     H2["OpenCode · DSH · WorkBuddy · OMP · Developer Shell"]
   end
 
   subgraph Surface["🔌 Zero-Binding Unified Surfaces (Single Stable Entry Shim)"]
     MCP["Aggregated MCP Gateway (11 Resident Native-Dialect Tools + Opt-In workflow)"]
-    CLI["Ultra-Thin Lazy CLI (mindie / mindie-agent · 23 Canonical Subcommands)"]
+    CLI["Ultra-Thin Lazy CLI (mindie / mindie-agent · 24 Canonical Subcommands)"]
   end
 
   subgraph Core["⚙️ Single-Package Acyclic Core & Engines (Zero Daemon · Zero Control-Plane torch)"]
-    KB["🧠 Four-Tier Graded Knowledge Engine (535 Units · Condition Match · Distill)"]
+    KB["🧠 Four-Tier Graded Knowledge Engine (542 Units · Condition Match · Distill)"]
     Svc["🎯 Remote & Cluster Services (remote · coord HostQueue · check · debugger · diag)"]
     Eng["📐 Isolated Engines & Orchestration (mindie sim 5-Layer Causal Engine · profiler · exp · workflow)"]
   end
@@ -257,9 +257,9 @@ MindIE-Agent `v0.2.0` freezes its causal simulation and reconciliation baseline 
 
 <a id="hosts"></a>
 
-## 🔌 8 Native AI Coding Host Integrations
+## 🔌 9 Native AI Coding Host Integrations
 
-A single shared runtime adapts tool names, schemas, and lifecycle conventions across **8 AI coding clients** via pure-function dialect adapters—working on the very first call with zero pre-call hooks, zero activation commands, and zero intrusion on non-Ascend workspaces:
+A single shared runtime adapts tool names, schemas, and lifecycle conventions across **9 AI coding clients** via pure-function dialect adapters—working on the very first call with zero pre-call hooks, zero activation commands, and zero intrusion on non-Ascend workspaces:
 
 | Coding Host | ID (`--host`) | Dialect Family | Integration Highlights |
 | --- | :---: | :---: | --- |
@@ -271,8 +271,9 @@ A single shared runtime adapts tool names, schemas, and lifecycle conventions ac
 | **DeepSeek Harness (DSH)** | `dsh` | `canonical` | Cordis YAML array patch and environment-prefix isolation with silent default-on tools |
 | **Tencent WorkBuddy** | `wb` | `claude_wb` | Multi-account transactional backup/rollback and macOS `/Applications/WorkBuddy.app` & Windows detection |
 | **OMP** | `omp` | `canonical` | Native `./index.ts` extension via `omp plugin link` passing cross-platform safety & timeout gates |
+| **ZCode** | `zcode` | `claude_wb` | Atomic `~/.zcode/cli/config.json` (`mcp.servers`) & `~/.zcode/skills/` registration; detects CLI & macOS `/Applications/ZCode.app` |
 
-Dive deeper in **[AI Coding Agent Integration Architecture](./docs/architecture/agent-integration.en.md)** and **[Installation, Atomic Updates & 8-Host Setup](./docs/install-and-update.en.md)**.
+Dive deeper in **[AI Coding Agent Integration Architecture](./docs/architecture/agent-integration.en.md)** and **[Installation, Atomic Updates & 9-Host Setup](./docs/install-and-update.en.md)**.
 
 ---
 
@@ -285,13 +286,13 @@ Every guide is maintained in **Simplified Chinese (`.md`, default)** and **Engli
 | Topic | English | 简体中文 | Audience & Scope |
 | --- | --- | --- | --- |
 | **Documentation Portal** | [Docs Portal](./docs/README.en.md) | [文档中心首页](./docs/README.md) | Curated reading paths for Agent Users, Ascend Developers, Performance Engineers & Contributors |
-| **Install, Updates & 8 Hosts** | [Install & Host Setup](./docs/install-and-update.en.md) | [安装与客户端集成](./docs/install-and-update.md) | One-step bootstrap, Dual-Slot Atomic Upgrade/Rollback, runtime layout & 8-host setup |
+| **Install, Updates & 9 Hosts** | [Install & Host Setup](./docs/install-and-update.en.md) | [安装与客户端集成](./docs/install-and-update.md) | One-step bootstrap, Dual-Slot Atomic Upgrade/Rollback, runtime layout & 9-host setup |
 | **Enterprise Network & Air-Gap** | [Enterprise & Air-Gap](./docs/install/enterprise-network.en.md) | [企业网络与离线指南](./docs/install/enterprise-network.md) | Corporate HTTP(S) proxies, custom PEM root CAs, internal mirrors & offline bundles |
-| **CLI & MCP Reference** | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | Natural-language prompt recipes, 11 MCP tools, 23 CLI subcommands & exit codes |
+| **CLI & MCP Reference** | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | Natural-language prompt recipes, 11 MCP tools, 24 CLI subcommands & exit codes |
 | **System Architecture** | [System Architecture](./docs/architecture.en.md) | [系统架构说明](./docs/architecture.md) | Single-Package Acyclic Architecture, core contracts, remote/cluster control plane & lifecycle |
 | **Agent Integration Architecture** | [Agent Integration](./docs/architecture/agent-integration.en.md) | [Agent 集成架构](./docs/architecture/agent-integration.md) | Zero-Binding MCP invocation, silent progressive disclosure, token budgets & native escape routes |
 | **Causal Simulator Architecture** | [MindIE-Sim Architecture](./docs/architecture/mindie-sim.en.md) | [MindIE-Sim 架构](./docs/architecture/mindie-sim.md) | Five-Layer Causal Modeling Pipeline, hardware primitives, C11 engine, calibration & SLA solvers |
-| **Ascend Knowledge Corpus** | [Knowledge Corpus](./corpora/README.en.md) | [知识语料库说明](./corpora/README.md) | 9 Ascend engineering domains, 535 Four-Tier Graded Knowledge Units & contribution workflow |
+| **Ascend Knowledge Corpus** | [Knowledge Corpus](./corpora/README.en.md) | [知识语料库说明](./corpora/README.md) | 9 Ascend engineering domains, 542 Four-Tier Graded Knowledge Units & contribution workflow |
 | **Privacy & Security** | [Privacy & Security](./docs/privacy-and-security.en.md) | [隐私与安全白皮书](./docs/privacy-and-security.md) | 5 consent tiers, write-time & dual-layer redaction, pre-SSH guard & `Safe Capsule v2` |
 | **Official Glossary** | [Glossary & Concepts](./docs/glossary.en.md) | [中英术语与概念参考](./docs/glossary.md) | Bilingual definitions of platform architecture, knowledge tiers, offloading & Ascend terms |
 | **Quality & Verification** | [Quality & Verification](./docs/verification.en.md) | [质量与验证方法论](./docs/verification.md) | Four-tier automated testing, cross-OS host verification & live Ascend A2/A3/A5 validation |

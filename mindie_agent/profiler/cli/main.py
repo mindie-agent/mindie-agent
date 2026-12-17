@@ -58,18 +58,16 @@ from mindie_agent.core.io import atomic_write_text, read_text_utf8
 from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError
 from mindie_agent.core.task_target import resolve_task_target, task_target
 
-from ..capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
 from ..sources import _dfx_trace
 from ..sources.assets import MAX_JSON_INPUT_BYTES as _MAX_JSON_INPUT_BYTES
 from ..sources.assets import PROFILER_VERSION as __version__
 from ..sources.assets import knowledge_file
-from ..sources.errors import ProfilerUsageError
-from ..sources.events import (
+from ..sources.errors import (
     ProfilerError,
     ProfilerLockTimeoutError,
     ProfilerQueryError,
     ProfilerSchemaError,
-    remote_guide_hint,
+    ProfilerUsageError,
 )
 
 SUBCOMMANDS = (
@@ -256,6 +254,8 @@ def _jobs_value(raw: str) -> int | None:
 
 
 def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
+    from ..capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
+
     parser.add_argument(
         "--root", "--remote-root", dest="root", required=True,
         help="profiling root, rank dir, DB, or kernel_details.csv",
@@ -360,6 +360,8 @@ def _add_analyze_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _export_raw_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.ArgumentParser:
+    from ..capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
+
     parser = _StreamArgumentParser(
         prog="mindie profiler export-raw",
         description="Export unparsed Ascend profiling traces in place.",
@@ -1630,6 +1632,8 @@ def main(
             return exit_code
         except ProfilerUsageError as exc:
             exit_code = 2
+            from ..sources.events import remote_guide_hint
+
             _dfx_trace.emit_child_error(exc, exit_code=2, stream=err_stream, message=remote_guide_hint(exc))
             return 2
         except (
@@ -1640,6 +1644,8 @@ def main(
         ) as exc:
             exit_code = 1
             _dfx_trace.record_degraded(type(exc).__name__, str(exc))
+            from ..sources.events import remote_guide_hint
+
             _dfx_trace.emit_child_error(exc, exit_code=1, stream=err_stream, message=remote_guide_hint(exc))
             return 1
         except TimeoutError as exc:

@@ -97,7 +97,7 @@ def corpus_engine() -> KnowledgeEngine:
 @pytest.mark.parametrize("language", (0, 1), ids=("en", "zh"))
 def test_audit_question_relevance(corpus_engine: KnowledgeEngine, language: int) -> None:
     snapshot = corpus_engine.snapshot_manager.current()
-    assert len(snapshot.units) == 535
+    assert len(snapshot.units) == 542
     for english, chinese, key in _QUESTIONS:
         query = (english, chinese)[language]
         result = corpus_engine.kb_query(KbQueryRequest(query))
@@ -163,7 +163,7 @@ def test_eplb_tight_budget_reserves_the_best_hit(corpus_engine: KnowledgeEngine)
         assert result.budget_met is False
         assert result.cards == result.reference_cards == result.foundation_cards == result.units == ()
         assert result.admitted_count == 0
-        assert result.omitted_count == result.matched_count == 535
+        assert result.omitted_count == result.matched_count == 542
         assert result.minimum_tokens == 351
         assert result.usage.estimated_tokens == _compact_tokens(result) <= budget
 

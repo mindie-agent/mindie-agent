@@ -26,7 +26,7 @@ from mindie_agent.sim.prediction.memory_traffic import (
     require_machine_memory_hierarchy,
 )
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import plain_json_object, project_json
 from mindie_agent.sim.schema.stack_scheduling import PdKvTransferSpec
@@ -72,7 +72,9 @@ def test_pd_transfer_contract_survives_compose_round_trip(protocol, path, policy
     })
     scenario = resolve_scenario(spec)
     assert scenario.serving.pd_kv_transfer == f"{protocol}:{path}:{policy}"
-    _, scenario_contract, _, lowering = bridge_scenario_to_contracts(scenario)
+    deployment = resolve_deployment(scenario)
+    scenario_contract = deployment.contract
+    lowering = deployment.contract.lowering_plan
     transfer = PdKvTransferSpec("blocking", protocol=protocol, transport_path=path, release_policy=policy)
     assert (transfer.protocol, transfer.transport_path, transfer.release_policy) == (protocol, path, policy)
     assert transfer.mode == "blocking"
@@ -118,7 +120,7 @@ def test_sparse_offload_options_and_known_zero_traffic():
         "language_model_only": True,
     })
     scenario = resolve_scenario(spec)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     assert scenario.spec.opt.sparse_kv_offload is True
     hierarchy = require_machine_memory_hierarchy(case.machine)
     for blocks in ((), ((0, 1),)):

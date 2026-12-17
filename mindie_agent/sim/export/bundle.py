@@ -11,20 +11,31 @@
 """Scenario composition and read-only projection of evaluated Sim reporting rows."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from sys import float_info
-from typing import Protocol, TypeAlias, TypeGuard
+from typing import Protocol, TypeAlias, TypeGuard, get_args
 
+from mindie_agent.contracts.ir.spine import Mode, Presence
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, scalar_present
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.export_format import HbmCapacityFailure, ServingDeliveryReceipt
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonObject, JsonValue, WireEncoder
+from mindie_agent.sim.schema.json_wire import (
+    JsonObject,
+    JsonTree,
+    JsonValue,
+    WireEncoder,
+    is_json_record,
+    project_json,
+)
 from mindie_agent.sim.schema.memory import MemoryCalculatorLedger, StageBudgetRow
 from mindie_agent.sim.schema.report import (
     DEFAULT_SCENARIO_OUTPUT_TOKENS,
@@ -43,18 +54,37 @@ from mindie_agent.sim.schema.scenario_contracts import (
     ReadyStateSource,
 )
 from mindie_agent.sim.schema.stack_contracts import StackTrackSpec
-from mindie_agent.sim.schema.step import NS_PER_SECOND, OpOccurrence, Phase, StepRequest
+from mindie_agent.sim.schema.step import NS_PER_SECOND, OpOccurrence, StepRequest
 
-_CaseValue: TypeAlias = (
-    "None | JsonNull | bool | int | float | str | Sequence[_CaseValue] | Mapping[str, _CaseValue]"
-)
+_CaseValue: TypeAlias = JsonTree
 _CaseRecord: TypeAlias = dict[str, _CaseValue]
 
 
-def _case_record(value: _CaseValue, label: str) -> _CaseRecord:
-    if isinstance(value, dict):
-        return value
-    raise TypeError(f"{label}: expected a mutable case record")
+class _ExportPhase(StrEnum):
+    PREFILL = "prefill"
+    DECODE = "decode"
+    DENOISE = "denoise_step"
+
+
+class _Scope(StrEnum):
+    BODY = "body"
+    MODEL = "model"
+
+
+class _SpecMethod(StrEnum):
+    NONE = "none"
+    EAGLE = "eagle"
+    EAGLE3 = "eagle3"
+
+
+class _ShippingBasis(StrEnum):
+    VERIFIED = "verified_shipping"
+    RANGE_INFERRED = "range_inferred_shipping"
+
+
+class _SlaExemption(StrEnum):
+    INAPPLICABLE = "INAPPLICABLE"
+    UNCONSTRAINED = "UNCONSTRAINED"
 
 
 def _is_ready_state_source(value: str) -> TypeGuard[ReadyStateSource]:
@@ -95,11 +125,13 @@ def project_feature_track_report(
 ) -> _CaseRecord:
     """Preserve existing report evidence and fill gaps from active contract bindings."""
     active: dict[Hashable, _CaseRecord] = {}
-    entries = report.get("active_mechanisms") or ()
+    entries: _CaseValue = ()
+    if "active_mechanisms" in report:
+        entries = report["active_mechanisms"] or ()
     if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
         raise TypeError("active_mechanisms: expected a sequence")
     for entry in entries:
-        if not isinstance(entry, Mapping):
+        if not is_json_record(entry):
             raise TypeError("active_mechanisms: expected a mechanism record")
         mechanism_id = entry["id"]
         if not isinstance(mechanism_id, Hashable):
@@ -127,31 +159,30 @@ def resolve_hardware_alias(
     return sku, resolved_preset
 
 
-_VALID_EXPORT_PHASES = frozenset({"decode", "prefill", "denoise_step"})
-
-
 def _resolve_export_phase(
     phase: str | None, mode: str | None, *,
     ttft_slo_ms: float | None, tpot_slo_ms: float | None,
-) -> str:
-    requested = str(phase or "").strip().lower()
-    if requested and requested not in _VALID_EXPORT_PHASES:
-        raise ModelingError(f"invalid_export_phase:{phase!r}")
-    if requested == "denoise_step" and mode not in (None, "colocated"):
+) -> _ExportPhase:
+    label = str(phase or "").strip().lower()
+    try:
+        requested = _ExportPhase(label) if label else None
+    except ValueError as exc:
+        raise ModelingError(f"invalid_export_phase:{phase!r}") from exc
+    if requested is _ExportPhase.DENOISE and mode not in (None, Mode.COLOCATED.value):
         raise ModelingError(f"denoise_step_requires_colocated_export:{mode}")
-    if mode == "pd_decode":
+    if mode == Mode.DECODE.value:
         if ttft_slo_ms is not None:
             raise ModelingError("pd_decode_forbids_ttft_slo_ms")
-        if requested == "prefill":
+        if requested is _ExportPhase.PREFILL:
             raise ModelingError("pd_decode_forbids_prefill_phase")
-        return "decode"
-    if mode == "pd_prefill":
+        return _ExportPhase.DECODE
+    if mode == Mode.PREFILL.value:
         if tpot_slo_ms is not None:
             raise ModelingError("pd_prefill_forbids_tpot_slo_ms")
-        if requested == "decode":
+        if requested is _ExportPhase.DECODE:
             raise ModelingError("pd_prefill_forbids_decode_phase")
-        return "prefill"
-    return requested or "decode"
+        return _ExportPhase.PREFILL
+    return requested or _ExportPhase.DECODE
 
 
 def compose_export_case(
@@ -195,7 +226,6 @@ def compose_export_case(
 ) -> tuple[_CaseRecord, StepRequest]:
     """Compose a 4-mode validated scenario returning ``(case_dict, StepRequest)``."""
     from mindie_agent.sim.resolve import resolve_scenario
-    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
     from mindie_agent.sim.spec import (
         UNSET,
         HardwareTarget,
@@ -206,54 +236,50 @@ def compose_export_case(
         SpeculationSpec,
         WorkloadSpec,
     )
-    from mindie_agent.sim.spec.types import FeatureTrackKind, SpeculationMethod, WorkloadRole
+    from mindie_agent.sim.spec.overrides import Maybe
+    from mindie_agent.sim.spec.types import (
+        FeatureTrackKind,
+        InlineModelConfig,
+        SpeculationMethod,
+        WorkloadRole,
+    )
 
     del exclude_optimizations, diffusion_options
     if not _is_ready_state_source(ready_state_source):
         raise ModelingError(f"invalid_ready_state_source:{ready_state_source!r}")
     sku, resolved_preset = resolve_hardware_alias(hardware, topology_preset)
     eff_mode = deployment_mode or role or "colocated"
-    resolved_phase_raw = _resolve_export_phase(
-        phase, eff_mode if eff_mode in {"colocated", "pd_prefill", "pd_decode"} else None,
+    resolved_phase = _resolve_export_phase(
+        phase, eff_mode if eff_mode in {Mode.COLOCATED, Mode.PREFILL, Mode.DECODE} else None,
         ttft_slo_ms=ttft_slo_ms, tpot_slo_ms=tpot_slo_ms,
     )
-    resolved_phase: Phase = (
-        "prefill" if resolved_phase_raw == "prefill"
-        else "denoise_step" if resolved_phase_raw == "denoise_step"
-        else "decode"
-    )
-    model_key = (
-        str(model["catalog_key"]) if isinstance(model, Mapping) and "catalog_key" in model
-        else str(model["model"]) if isinstance(model, Mapping) and "model" in model
-        else str(model)
-    )
-    num_devices = max(dp * tp * pp * pcp * dcp, ep * pp, 1)
-    spec_method_norm: SpeculationMethod = (
-        "mtp" if spec_method == "mtp"
-        else "eagle3" if spec_method in {"eagle", "eagle3"}
-        else "dflash" if spec_method == "dflash"
-        else "dflash2" if spec_method == "dflash2"
-        else "dspark" if spec_method == "dspark"
-        else "ngram" if spec_method == "ngram"
-        else "draft_model" if spec_method == "draft_model"
-        else "none"
-    )
-    track_norm: FeatureTrackKind = (
-        "proposed" if feature_track == "proposed"
-        else "target" if feature_track == "target"
-        else "eager" if feature_track == "eager"
-        else "shipping"
-    )
-    wl_role: WorkloadRole = (
-        "pd_prefill" if eff_mode == "pd_prefill"
-        else "pd_decode" if eff_mode == "pd_decode"
-        else "pd_disaggregated" if eff_mode == "pd_disaggregated"
-        else "colocated"
-    )
+    inline_model: Maybe[InlineModelConfig] = UNSET
+    if isinstance(model, (str, Path)):
+        model_key = str(model)
+    else:
+        reference = next((model[key] for key in ("catalog_key", "model") if key in model), None)
+        if isinstance(reference, str) and reference:
+            model_key = reference
+        else:
+            payload: _CaseValue = model
+            if "hf_config" in model:
+                payload = model["hf_config"]
+            if not is_json_record(payload):
+                raise ModelingError("export_requires_model_config")
+            inline_model = InlineModelConfig.from_mapping(payload)
+            model_key = inline_model.name
+    # EP and DCP are communicator subgroups of the TP/DP/PCP world.
+    num_devices = dp * tp * pp * pcp
+    methods: tuple[SpeculationMethod, ...] = get_args(SpeculationMethod)
+    tracks: tuple[FeatureTrackKind, ...] = get_args(FeatureTrackKind)
+    method = _SpecMethod.EAGLE3 if spec_method == _SpecMethod.EAGLE else spec_method
+    spec_method_norm: SpeculationMethod = next((item for item in methods if item == method), "none")
+    track_norm: FeatureTrackKind = next((item for item in tracks if item == feature_track), "shipping")
+    wl_role: WorkloadRole = next((item.value for item in Mode if item == eff_mode), "colocated")
     stack_str = runtime_stack if isinstance(runtime_stack, str) else UNSET
     scoped = tuple(sorted((k, int(v)) for k, v in local_tp_axes.items())) if local_tp_axes else UNSET
     spec = SimulationSpec(
-        model=model_key,
+        model=model_key, model_config=inline_model,
         hardware=HardwareTarget(
             sku=sku,
             num_devices=num_devices,
@@ -296,11 +322,10 @@ def compose_export_case(
         spec,
         enforce_production_admission=(admission_mode is SimulationAdmissionMode.CERTIFIED_SHIPPING),
     )
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
-    tokens = prompt_tokens if resolved_phase == "prefill" else 1
-    context = 0 if resolved_phase == "prefill" else prompt_tokens
+    tokens = prompt_tokens if resolved_phase is _ExportPhase.PREFILL else 1
+    context = 0 if resolved_phase is _ExportPhase.PREFILL else prompt_tokens
     step_req = StepRequest(
-        phase=resolved_phase,
+        phase=resolved_phase.value,
         tokens=tokens,
         context=context,
         sequences=concurrency,
@@ -308,7 +333,7 @@ def compose_export_case(
         admission_mode=admission_mode,
     )
     case_record: _CaseRecord = {
-        "model": case.model.name,
+        "model": scenario.model_spec.name,
         "hardware": sku,
         "deployment_mode": eff_mode,
         "ready_state_source": ready_state_source,
@@ -392,6 +417,111 @@ def _origin_winner_key(receipt: EvaluatedOriginReceipt) -> tuple[int, str]:
     return (receipt.summary.step_span_ns, receipt.physical_plan_sha256)
 
 
+def _operator_rows(winner: EvaluatedOriginReceipt, plan: PhysicalKernelPlan) -> tuple[OperatorExportRow, ...]:
+    """Join port and ABI evidence only within one replica, stage, rank and operator."""
+    by_key = {op.occurrence_key: op for _, group in plan.kernels_by_rank for op in group}
+    if len(by_key) != sum(len(group) for _, group in plan.kernels_by_rank):
+        raise ModelingError("export_plan_duplicate_occurrence")
+    rows: list[OperatorExportRow] = []
+    for idx, k in enumerate(winner.kernels):
+        physical = by_key.pop(k.occurrence_key, None)
+        if physical is None:
+            raise ModelingError(f"export_winner_unmatched_occurrence:{k.occurrence_key}")
+        port = physical.output_ports[0] if physical.output_ports else None
+        work = k.issued_work.value if k.issued_work.present else None
+        rows.append(OperatorExportRow(
+            ordinal=idx,
+            occurrence=OpOccurrence.from_rank_key(k.occurrence_key),
+            op_id=k.occurrence_key[-1],
+            layer=EMPTY_SLOT,
+            layer_label=f"s{k.occurrence_key[1]}",
+            submodule=k.family,
+            family=k.family,
+            recipe=k.implementation_id or k.aclnn_symbol,
+            implementation=k.aclnn_symbol,
+            stream=f"stream_{k.stream_id}",
+            stream_index=k.stream_id,
+            task_type=k.core_type,
+            shape=port.logical_shape if port is not None else (),
+            dtype=port.dtype.value if port is not None else "",
+            physical_kernel=Slot.of(physical),
+            abi_invocation=k.abi_invocation,
+            microarch=k.microarch,
+            pipeline_schedule=k.pipeline_schedule,
+            is_shipping_abi=bool(
+                physical.abi_binding.abi_available
+                and physical.abi_binding.abi_verification_basis in tuple(_ShippingBasis)
+            ),
+            dur_ns=k.duration_ns,
+            exposed_ns=k.exposed_ns,
+            exposed_dur_us=k.exposed_us,
+            l_star_ns=round(k.l_star_us * 1_000),
+            predecessors=(),
+            start_us=k.start_us,
+            end_us=k.start_us + k.duration_us,
+            dur_us=k.duration_us,
+            flops=k.compute_ops,
+            vector_ops=k.vector_ops,
+            hbm_read_bytes=float(k.hbm_read_bytes),
+            hbm_write_bytes=float(k.hbm_write_bytes),
+            hbm_total_bytes=float(k.hbm_total_bytes),
+            mte2_bytes=work.mte2_aic_bytes + work.mte2_aiv_bytes if work is not None else 0.0,
+            mte3_bytes=work.mte3_bytes if work is not None else 0.0,
+            fixpipe_bytes=work.fixpipe_bytes if work is not None else 0.0,
+            link_bytes=float(k.link_bytes),
+            l2_hit_pct=(
+                100.0 * k.l2_hit_bytes / k.hbm_total_bytes if k.hbm_total_bytes > 0 else 0.0
+            ),
+            dominant_bound=k.bound_type,
+            l_star_lean_us=k.l_star_us,
+            gap_us=k.gap_vs_l_star_us,
+            gap_ratio=k.gap_ratio,
+            gap_radar_rank=0,
+            roofline_efficiency=Metric.present(k.roofline_efficiency),
+            absorbed_source_ops=(),
+        ))
+    if winner.scope == _Scope.MODEL.value and by_key:
+        raise ModelingError(f"export_winner_missing_occurrence:{next(iter(by_key))}")
+    return tuple(rows)
+
+
+def _checked_sequences(winner: EvaluatedOriginReceipt, plan: PhysicalKernelPlan, request: StepRequest) -> int:
+    """Reject labels or placement from another step before projecting the sealed costs."""
+    if winner.scope != request.scope or winner.admission_mode != request.admission_mode:
+        raise ModelingError("export_winner_request_scope_or_admission_mismatch")
+    if not plan.replay_context.present:
+        raise ModelingError("export_winner_replay_context_required")
+    replay = plan.replay_context.value
+    sequences = request.sequences
+    count = sequences if isinstance(sequences, int) else sum(sequences)
+    if (request.phase, request.tokens, request.context, count) != (
+        replay.logical_phase, replay.prompt_tokens, replay.context_tokens, replay.batch_size,
+    ):
+        raise ModelingError("export_winner_request_geometry_mismatch")
+    if isinstance(sequences, tuple) and sequences != tuple(len(views) for _, views in plan.requests_by_replica):
+        raise ModelingError("export_winner_replica_counts_mismatch")
+
+    # RequestView and ReplayRequestView have distinct types but identical wire fields.
+    # Placement is ordered per replica. The global list can be interleaved across replicas.
+    if request.requests_by_replica or request.requests:
+        planned = tuple(
+            (replica, tuple(canonical_sha256(view.canonical_fields(project_json)) for view in views))
+            for replica, views in plan.requests_by_replica
+        )
+        if request.requests_by_replica:
+            supplied = tuple(
+                (replica, tuple(canonical_sha256(view.canonical_fields(project_json)) for view in views))
+                for replica, views in request.requests_by_replica
+            )
+            if supplied != planned:
+                raise ModelingError("export_winner_request_placement_mismatch")
+        if request.requests and Counter(
+            canonical_sha256(view.canonical_fields(project_json)) for view in request.requests
+        ) != Counter(key for _, keys in planned for key in keys):
+            raise ModelingError("export_winner_request_views_mismatch")
+    return count
+
+
 def project_sealed_winner(
     receipt: EvaluatedOriginReceipt,
     plan: PhysicalKernelPlan,
@@ -406,6 +536,12 @@ def project_sealed_winner(
     """Project a sealed ``ExportBundle`` directly from evaluated origin receipt(s) (read-only L6)."""
     candidates = origins if origins else (receipt,)
     winner = min(candidates, key=_origin_winner_key)
+    if winner.physical_plan_sha256 != plan.physical_plan_sha256:
+        raise ModelingError("export_winner_physical_plan_mismatch")
+    if winner.resolved_deployment_sha256 != plan.resolved_deployment_sha256:
+        raise ModelingError("export_winner_deployment_mismatch")
+    if winner.workload_binding_sha256 != plan.workload_binding_sha256:
+        raise ModelingError("export_winner_workload_mismatch")
     summary = winner.summary
     ns_per_us = 1_000
     step_span_ns = summary.step_span_ns if summary.step_span_ns > 0 else round(summary.step_span_us * ns_per_us)
@@ -423,7 +559,7 @@ def project_sealed_winner(
         else (model_name or plan.logical_graph_sha256)
     )
     sku = winner.hardware_env.canonical_sku
-    seqs = request.sequences if isinstance(request.sequences, int) else sum(request.sequences)
+    seqs = _checked_sequences(winner, plan, request)
     exp_cube_ns = round(summary.exposed_cube_us * ns_per_us)
     exp_vec_ns = round(summary.exposed_vector_us * ns_per_us)
     exp_hbm_ns = round(summary.exposed_hbm_us * ns_per_us)
@@ -461,48 +597,7 @@ def project_sealed_winner(
         bubble_ratio=Metric.present(summary.bubble_ratio),
         obs_wall=summary.obs_wall,
     )
-    rows = tuple(
-        OperatorExportRow(
-            ordinal=idx,
-            occurrence=OpOccurrence.from_rank_key(k.occurrence_key),
-            op_id=k.occurrence_key[-1],
-            layer=EMPTY_SLOT,
-            layer_label=f"s{k.occurrence_key[1]}",
-            submodule=k.family,
-            family=k.family,
-            recipe=k.implementation_id or k.aclnn_symbol,
-            implementation=k.aclnn_symbol,
-            stream=f"stream_{k.stream_id}",
-            stream_index=k.stream_id,
-            task_type=k.core_type,
-            shape=(),
-            dtype="bf16",
-            predecessors=(),
-            start_us=k.start_us,
-            end_us=k.start_us + k.duration_us,
-            dur_us=k.duration_us,
-            flops=k.compute_ops,
-            vector_ops=k.vector_ops,
-            hbm_read_bytes=float(k.hbm_read_bytes),
-            hbm_write_bytes=float(k.hbm_write_bytes),
-            hbm_total_bytes=float(k.hbm_total_bytes),
-            mte2_bytes=0.0,
-            mte3_bytes=0.0,
-            fixpipe_bytes=0.0,
-            link_bytes=float(k.link_bytes),
-            l2_hit_pct=(
-                100.0 * k.l2_hit_bytes / k.hbm_total_bytes if k.hbm_total_bytes > 0 else 0.0
-            ),
-            dominant_bound=k.bound_type,
-            l_star_lean_us=k.l_star_us,
-            gap_us=k.gap_vs_l_star_us,
-            gap_ratio=k.gap_ratio,
-            gap_radar_rank=0,
-            roofline_efficiency=Metric.present(k.roofline_efficiency),
-            absorbed_source_ops=(),
-        )
-        for idx, k in enumerate(winner.kernels)
-    )
+    rows = _operator_rows(winner, plan)
     mem_ledger = _memory_ledger_from_origin(winner, request, model_name=resolved_model, sku=sku)
     eff_config: dict[str, JsonValue] = {
         "provenance_tier": winner.provenance_tier.value,
@@ -518,15 +613,18 @@ def project_sealed_winner(
     spec_method = ""
     spec_proposals = 0
     avg_accepted = 1.0
-    if plan.replay_context.present and plan.replay_context.value.speculative.method != "none":
+    if plan.replay_context.present and plan.replay_context.value.speculative.method != _SpecMethod.NONE.value:
         sp = plan.replay_context.value.speculative
         spec_method = sp.method
         spec_proposals = sp.num_speculative_tokens
         avg_accepted = float(sp.accepted_tokens_expected)
-    elif plan.feature_plan.present and plan.feature_plan.value.speculative.method not in {"", "none"}:
+    elif plan.feature_plan.present and plan.feature_plan.value.speculative.method not in {"", _SpecMethod.NONE.value}:
         sf = plan.feature_plan.value.speculative
         spec_method = sf.method
         spec_proposals = sf.num_speculative_tokens
+    mode_label = deployment_mode
+    if deployment_mode in DEPLOYMENT_MODE_LABELS:
+        mode_label = DEPLOYMENT_MODE_LABELS[deployment_mode]
     bundle = ExportBundle(
         schema=EXPORT_BUNDLE_V3_SCHEMA,
         model_name=resolved_model,
@@ -536,7 +634,7 @@ def project_sealed_winner(
         graph_id=winner.physical_plan_sha256,
         tokens_per_seq=int(request.tokens),
         context_tokens=int(request.context),
-        sequences=max(1, seqs),
+        sequences=seqs,
         step_span_us=step_span_us,
         operator_sum_us=sum(k.duration_us for k in winner.kernels),
         step_l_star_lean_us=summary.l_star_step_us,
@@ -564,7 +662,7 @@ def project_sealed_winner(
         gap_radar=(),
         memory_ledger=mem_ledger,
         graph_capture_mode=cap_mode,
-        deployment_mode=mode_label if (mode_label := DEPLOYMENT_MODE_LABELS.get(deployment_mode)) is not None else deployment_mode,
+        deployment_mode=mode_label,
         prompt_tokens=prompt_tokens if prompt_tokens is not None else max(1, request.context + request.tokens),
         output_tokens=output_tokens,
         deployment_total_dies=allocated,
@@ -755,29 +853,29 @@ def seal_delivery(bundle: ExportBundle) -> ExportBundle:
     if bundle.delivery is not None or not bundle.kpi_receipt.present:
         return bundle
     kpis = bundle.kpi_receipt.value
-    role = bundle.representative_detail_ref.value.role if bundle.representative_detail_ref.present else {
-        DEPLOYMENT_MODE_LABELS["pd_prefill"]: "pd_prefill",
-        DEPLOYMENT_MODE_LABELS["pd_decode"]: "pd_decode",
-    }.get(bundle.deployment_mode, "colocated")
-    if role == "pd_prefill" and bundle.ttft_slo_ms.present and bundle.ttft_slo_ms.value == float_info.max:
+    role = bundle.representative_detail_ref.value.role if bundle.representative_detail_ref.present else next(
+        (mode.value for mode in (Mode.PREFILL, Mode.DECODE) if DEPLOYMENT_MODE_LABELS[mode.value] == bundle.deployment_mode),
+        Mode.COLOCATED.value,
+    )
+    if role == Mode.PREFILL.value and bundle.ttft_slo_ms.present and bundle.ttft_slo_ms.value == float_info.max:
         kpis = _without_sla(kpis)
         bundle = replace(bundle, ttft_slo_ms=EMPTY_SLOT)
     failures = capacity_failures(bundle, role)
     feasible = bundle.memory_ledger.fits_hbm and not failures
-    prefill = bundle.phase == "prefill"
-    input_tps = (kpis.goodput_cluster_tps.value if kpis.goodput_cluster_tps.status == "present" else None) if prefill else None
+    prefill = bundle.phase == _ExportPhase.PREFILL.value
+    input_tps = (kpis.goodput_cluster_tps.value if kpis.goodput_cluster_tps.status == Presence.PRESENT.value else None) if prefill else None
     goodput = kpis.goodput_cluster_tps
     window_scope = "evaluated_step"
-    if prefill and goodput.status == "present" and bundle.tokens_per_seq > 0:
+    if prefill and goodput.status == Presence.PRESENT.value and bundle.tokens_per_seq > 0:
         # The evaluator counts processed prefill tokens. A completed prefill can commit
         # only the first generated token per sequence within this window.
         completes_prompt = bundle.context_tokens + bundle.tokens_per_seq >= bundle.prompt_tokens
         goodput = Metric.present(
-            goodput.value / bundle.tokens_per_seq if completes_prompt and bundle.scope == "model" else 0.0
+            goodput.value / bundle.tokens_per_seq if completes_prompt and bundle.scope == _Scope.MODEL.value else 0.0
         )
-        if completes_prompt and bundle.output_tokens == 1 and role == "colocated":
+        if completes_prompt and bundle.output_tokens == 1 and role == Mode.COLOCATED.value:
             window_scope = "one_token_completion"
-    inapplicable_tpot = bundle.output_tokens == 1 and role not in {"decode", "pd_decode"}
+    inapplicable_tpot = bundle.output_tokens == 1 and role not in {_ExportPhase.DECODE.value, Mode.DECODE.value}
     if not feasible:
         kpis = _gate_hbm_delivery(kpis)
         goodput = kpis.goodput_cluster_tps
@@ -787,14 +885,14 @@ def seal_delivery(bundle: ExportBundle) -> ExportBundle:
             kpis, tpot_mean_ctx_ms=Metric.not_applicable(), tpot_tail_ctx_ms=Metric.not_applicable(),
             first_itl_ms=Metric.not_applicable(),
         )
-    cluster = goodput.value if goodput.status == "present" else None
-    per_die = kpis.goodput_tps_per_allocated_die.value if kpis.goodput_tps_per_allocated_die.status == "present" else None
-    per_used = kpis.goodput_tps_per_used_die.value if kpis.goodput_tps_per_used_die.status == "present" else None
+    cluster = goodput.value if goodput.status == Presence.PRESENT.value else None
+    per_die = kpis.goodput_tps_per_allocated_die.value if kpis.goodput_tps_per_allocated_die.status == Presence.PRESENT.value else None
+    per_used = kpis.goodput_tps_per_used_die.value if kpis.goodput_tps_per_used_die.status == Presence.PRESENT.value else None
     if cluster is not None:
         per_die = cluster / kpis.allocated_dies if kpis.allocated_dies else None
         per_used = cluster / kpis.used_dies if kpis.used_dies else None
-    original = kpis.goodput_cluster_tps.value if kpis.goodput_cluster_tps.status == "present" else None
-    per_node = kpis.goodput_tps_per_node.value if kpis.goodput_tps_per_node.status == "present" else None
+    original = kpis.goodput_cluster_tps.value if kpis.goodput_cluster_tps.status == Presence.PRESENT.value else None
+    per_node = kpis.goodput_tps_per_node.value if kpis.goodput_tps_per_node.status == Presence.PRESENT.value else None
     if per_node is not None and original and cluster is not None:
         per_node *= cluster / original
     kpis = replace(
@@ -808,10 +906,10 @@ def seal_delivery(bundle: ExportBundle) -> ExportBundle:
                   else Metric.unobserved() if prefill else Metric.not_applicable())
     serving_rate = (scalar_present(per_die) if per_die is not None
                     else Metric.unobserved() if kpis.allocated_dies else Metric.not_applicable())
-    passing_tps = kpis.passing_output_tps_per_allocated_die.value if kpis.passing_output_tps_per_allocated_die.status == "present" else None
+    passing_tps = kpis.passing_output_tps_per_allocated_die.value if kpis.passing_output_tps_per_allocated_die.status == Presence.PRESENT.value else None
     if passing_tps is not None:
         passing_rate = scalar_present(passing_tps)
-    elif not feasible or kpis.sla_verdict in {"INAPPLICABLE", "UNCONSTRAINED"}:
+    elif not feasible or kpis.sla_verdict in tuple(_SlaExemption):
         passing_rate = Metric.not_applicable()
     else:
         passing_rate = Metric.unobserved()
@@ -853,11 +951,11 @@ def seal_pd_delivery(selected: ExportBundle, prefill: ExportBundle, decode: Expo
     used = p.used_dies + d.used_dies
     if not feasible:
         kpis = _gate_hbm_delivery(kpis)
-    cluster = kpis.goodput_cluster_tps.value if kpis.goodput_cluster_tps.status == "present" else None
+    cluster = kpis.goodput_cluster_tps.value if kpis.goodput_cluster_tps.status == Presence.PRESENT.value else None
     per_die = cluster / allocated if cluster is not None else None
     per_used = cluster / used if cluster is not None and used else None
     return replace(
-        selected, deployment_mode=DEPLOYMENT_MODE_LABELS["pd_disaggregated"], deployment_total_dies=allocated,
+        selected, deployment_mode=DEPLOYMENT_MODE_LABELS[Mode.PD.value], deployment_total_dies=allocated,
         kpi_receipt=Slot.of(replace(kpis, allocated_dies=allocated, used_dies=used,
                             goodput_tps_per_allocated_die=Metric.present(per_die) if per_die is not None else Metric.unobserved(),
                             goodput_tps_per_used_die=Metric.present(per_used) if per_used is not None else Metric.unobserved(),

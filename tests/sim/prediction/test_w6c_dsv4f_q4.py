@@ -16,6 +16,7 @@ import os
 from collections import Counter
 
 import pytest
+from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
@@ -62,7 +63,7 @@ def _compile(model: str, sku: str, options: dict[str, object]) -> tuple[tuple[Ph
     comp = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=_BATCH, ctx=_CTX)))
     comp.physical_plan.validate_executable_abis()
     assert comp.physical_plan.verify_work_conservation().value.is_clean
-    lowerings = comp.build_result.bridge.case.runtime.kernels.get("lowerings", {})
+    lowerings = comp.build_result.deployment.runtime.kernels.get("lowerings", {})
     return dict(comp.physical_plan.kernels_by_rank)[0], dict(lowerings) if isinstance(lowerings, dict) else {}
 
 
@@ -76,17 +77,22 @@ def test_dsv4_flash_fused_compressor_absorbs_norm_into_one_launch(sku: str, quan
     kernels, _ = _compile("deepseek-v4-flash", sku, {"tp": 4, "ep": 4, "quant": quant, "kv_cache_dtype": "bf16"})
     keys = _keys(kernels)
     syms = Counter(sym for k in kernels for sym in k.abi_binding.device_kernel_expansion)
-    compressors = keys["native"]
-    assert compressors > 0 and syms["Compressor"] == compressors
-    # The pooled-value RmsNorm and the pool phase are contracted into the Compressor launch.
-    assert keys["compress_norm"] == keys["compress_pool"] == 0
-    assert keys["compress_values"] == keys["compress_gates"] == compressors
+    # Flash ratios [0, 0, 4, 128] give two KV pools and one ratio-4 index pool.
+    compressors = {k.occurrence_key[-1] for k in kernels if k.abi_binding.abi_id == symbols.Compressor}
+    assert len(compressors) == syms["Compressor"] == 3
+    assert keys["compress_values"] == keys["compress_gates"] == len(compressors)
+    # The weighted pool and its RMS norm are both owned by aclnnCompressor.
+    assert keys["compress_norm"] == 0
+    assert not any(
+        k.occurrence_key[-1] not in compressors and k.occurrence_key[-1].endswith("compress_pool")
+        for k in kernels
+    )
 
 
 def test_dsv41_gated_ring_compressor_keeps_triton_pool_and_unfused_norm() -> None:
     kernels, _ = _compile("deepseek-v4.1-flash", _A3, {"tp": 4, "ep": 4, "quant": "w8a8_dynamic"})
     keys = _keys(kernels)
-    assert keys["native"] == 0
+    assert not any(k.abi_binding.abi_id == symbols.Compressor for k in kernels)
     assert keys["compress_pool"] > 0 and keys["compress_norm"] == keys["compress_pool"]
 
 

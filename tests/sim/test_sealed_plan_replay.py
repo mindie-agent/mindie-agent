@@ -65,8 +65,15 @@ def test_network_external_graph_cannot_claim_canonical_receipt():
     assert origin.summary.step_span_us == step.evaluated_origin.summary.step_span_us
     baseline = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model")
     graph = _receipt_graph_report(plan, origin, None)
-    first, *_ = graph["timeline"]
-    truncated_graph = {**graph, "timeline": [first], "duration_ms": first["complete_ms"]}
+    entry = graph.timeline[0]
+    first = {
+        "id": entry.occurrence.node_id, "op_id": entry.op_id, "family": entry.family,
+        "replica": entry.occurrence.replica.value, "stage": entry.stage,
+        "predecessors": entry.occurrence.predecessors.value, "ready_ms": entry.ready.value,
+        "complete_ms": entry.complete.value, "elapsed_ms": entry.elapsed,
+        "resource_ids": {item.resource: item.identity for item in entry.occurrence.service.identities},
+    }
+    truncated_graph = {"boundary": graph.boundary, "timeline": [first], "duration_ms": first["complete_ms"]}
 
     external = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model", graph_report=truncated_graph)
 

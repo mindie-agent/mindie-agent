@@ -15,13 +15,13 @@ You can contribute across four main areas:
 | Area | Target Paths | Typical Contributions |
 | --- | --- | --- |
 | **Ascend Engineering Knowledge** | `corpora/` | Author or refine Four-Tier Graded Knowledge Units (hardware/software axioms, troubleshooting SOPs, end-to-end workflows, verified optimization patterns) and empirical evidence records. |
-| **Core Platform & 8-Host Integrations** | `mindie_agent/` (`remote`, `coord`, `mcp`, `install`, `debugger`, `diagnostics`) | Improve remote NPU operations, daemonless device leases (`HostQueue`), 8-host coding agent integrations, or cross-platform installer reliability. |
+| **Core Platform & 9-Host Integrations** | `mindie_agent/` (`remote`, `coord`, `mcp`, `install`, `debugger`, `diagnostics`) | Improve remote NPU operations, daemonless device leases (`HostQueue`), 9-host coding agent integrations, or cross-platform installer reliability. |
 | **Profiler & Causal Performance Simulator** | `mindie_agent/{contracts,profiler,sim}/` | Add versioned operator ABI signature templates, in-place `msprof` analysis capabilities, model catalog architectures, or hardware primitive models. |
 | **Bilingual Docs & Verification Suites** | `docs/`, `tests/`, `scripts/` | Expand scenario guides, isolated multi-platform tests, and mechanical anti-drift CI checks. |
 
 ### Contribute in One Sentence with Your AI Coding Agent
 
-MindIE-Agent is designed from the ground up as an **Agent-Native codebase**. Open **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, or **OMP**, and paste:
+MindIE-Agent is designed from the ground up as an **Agent-Native codebase**. Open **Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, **OMP**, or **ZCode**, and paste:
 
 ```text
 I want to contribute an improvement to MindIE-Agent: <describe your feature, bug fix, or Ascend knowledge unit in one sentence>.

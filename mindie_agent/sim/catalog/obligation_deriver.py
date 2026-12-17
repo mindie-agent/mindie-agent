@@ -48,8 +48,10 @@ from mindie_agent.sim.ir.conservation import (
     logical_state_planes,
 )
 from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
+from mindie_agent.sim.ir.graph_rewriter import PortRef
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
+    LogicalOpNode,
     LogicalPublishedOutput,
     LogicalStateEffect,
     StateObligationPlane,
@@ -109,15 +111,47 @@ from .subgraph_obligations import (
     bind_implicit_weight_scale_declaration as bind_implicit_weight_scale_declaration,
 )
 from .subgraph_obligations import derive_subgraph_demand_ledger as derive_subgraph_demand_ledger
-from .subgraph_obligations import select_component_exit_publication
+from .subgraph_obligations import resolve_hidden_exit_publication, select_component_exit_publication
 from .weight_terms import WeightTerm
 from .weights import engram_table_terms, stage_weight_terms, vision_weight_terms
 
 _DEFAULT_GDN_PREFILL_CHUNK_SIZE = 64
-_FUSED_PROJ_ROLES: Mapping[str, tuple[str, ...]] = MappingProxyType({
-    "qkv_a_proj": ("q_a", "kv_a"), "k_weights_proj": ("indexer_wk", "indexer_weights"),
-    "cann_key_pool": ("indexer_k_norm", "indexer_k_norm_bias"),
-})
+
+
+def _consumers_for(consumers_by_id: Mapping[str, tuple[LogicalOpNode, ...]], op_id: str) -> tuple[LogicalOpNode, ...]:
+    found = consumers_by_id.get(op_id)
+    return () if found is None else found
+
+
+def _fused_projection_roles(
+    node: LogicalOpNode, consumers_by_id: Mapping[str, tuple[LogicalOpNode, ...]],
+) -> tuple[str, ...]:
+    nk = node.execution.lowering.native_kind.value.value if node.execution.lowering.native_kind.present else ""
+    if node.semantic_kind == "key_pool" or nk == "KeyPool":
+        return ("indexer_k_norm", "indexer_k_norm_bias")
+    if node.semantic_kind != "gemm":
+        return ()
+    cons = _consumers_for(consumers_by_id, node.op_id)
+    has_view_to_norm = any(
+        c.semantic_kind == "view"
+        and any(cc.semantic_kind in {"rmsnorm", "rmsnorm_quant", "add_rmsnorm"} for cc in _consumers_for(consumers_by_id, c.op_id))
+        for c in cons
+    )
+    has_kv_consumer = any(
+        c.semantic_kind in {"rmsnorm", "rmsnorm_quant", "cache_store", "mla_prolog"}
+        or (c.semantic_kind == "view" and any(cc.semantic_kind in {"rotary", "cache_store"} for cc in _consumers_for(consumers_by_id, c.op_id)))
+        for c in cons
+    )
+    if has_view_to_norm and has_kv_consumer:
+        return ("q_a", "kv_a")
+    has_ln = any(c.semantic_kind == "layernorm" for c in cons)
+    has_view_to_indexer = any(
+        c.semantic_kind == "view" and any(cc.semantic_kind == "indexer" for cc in _consumers_for(consumers_by_id, c.op_id))
+        for c in cons
+    )
+    if has_ln or has_view_to_indexer:
+        return ("indexer_wk", "indexer_weights")
+    return ()
 
 
 class CheckpointManifestInput(Protocol):
@@ -152,6 +186,8 @@ class ObligationDerivationContext:
     Exact sparse invocations provide ordered logical IDs and, for observed EPLB,
     the actual physical slot IDs. Layer coordinates in routes are execution IDs.
     Materialized serving steps sample only the final logit row of each prefill request.
+    Denoise views include one sequence per classifier-free guidance branch.
+    The request's expansion factor is independent of CFG or sequence sharding.
     """
 
     parallel: ParallelSpec = ParallelSpec()
@@ -163,12 +199,15 @@ class ObligationDerivationContext:
     sample_prefill_logits: bool = False
     gdn_prefill_chunk_size: int = _DEFAULT_GDN_PREFILL_CHUNK_SIZE
     iterations: tuple[tuple[int, IterationPlan], ...] = ()
+    denoise_cfg_scale: int = 1
 
     def __post_init__(self) -> None:
         if self.runtime.present and self.runtime.value.parallel != self.parallel:
             raise ModelingError("source_runtime_parallel_mismatch")
         if self.cache_block_tokens.present and self.cache_block_tokens.value <= 0:
             raise ModelingError("source_cache_block_size_invalid")
+        if type(self.denoise_cfg_scale) is not int or self.denoise_cfg_scale < 1:
+            raise ModelingError("source_denoise_cfg_scale_invalid")
         route_keys = {(row.replica, row.exec_layer_idx) for row in self.expert_routes}
         if len(route_keys) != len(self.expert_routes) or any(row.replica >= self.parallel.dp for row in self.expert_routes):
             raise ModelingError("source_expert_route_coordinates_invalid")
@@ -451,7 +490,8 @@ def _active_replicas(
             active = tuple(v for v in views if not v.padding and v.q_len > 0)
             if active:
                 yield (
-                    replica, tuple((v.context, v.q_len) for v in active), sum(v.q_len for v in active),
+                    replica, tuple((v.context, v.q_len) for v in active),
+                    sum(v.verify_query_len if v.phase == "decode" else v.q_len for v in active),
                     sum(
                         v.verify_query_len if v.phase == "decode" else (1 if ctx.sample_prefill_logits else v.q_len)
                         for v in active if v.samples
@@ -473,6 +513,10 @@ def _parameter_operands(
     manifest: Slot[CheckpointManifest], bindings: dict[int, LayerQuantBinding], logit_rows: int,
 ) -> Iterator[ParameterObligation]:
     include_logits = component.kind != "target" or logit_rows > 0
+    if not include_logits and selection.final:
+        # An unsampled prefill publishes the residual before the whole model
+        # head, including final normalization and any multi-stream collapse.
+        selection = replace(selection, final=False)
     routes = {r.exec_layer_idx: r for r in ctx.expert_routes if r.replica == replica}
     weights_by_layer = {site.exec_idx.value: terms for site, terms in component.weights if site.exec_idx.present}
     explicit_placement = (
@@ -558,6 +602,12 @@ def _cut(cut: CutTensorContract, expected_shape: tuple[int, ...]) -> CutTensorCo
     return replace(cut, shape=expected_shape) if not cut.shape else cut
 
 
+def _residual_width(component: _Component, layer: int) -> int:
+    """Width after a layer, before the model head collapses any residual streams."""
+    plan = component.plans[layer]
+    return component.width * (plan.hc_mult if plan.hyper_connections and plan.hc_mult > 1 else 1)
+
+
 def _interface_geometry(
     model: ModelSpec, component: _Component, selection: _Selection,
     boundary: FullComponentStepBoundary | LayerSliceBoundary, ctx: ObligationDerivationContext,
@@ -599,19 +649,26 @@ def _interface_geometry(
         shape = (rows, width) if first == 0 else shape
         entry_port = PortName("latents") if first == 0 else entry_port
         if selection.final:
-            exit_port, exit_shape = PortName("noise_prediction"), (rows, width)
+            # CFG combines the branch predictions into one per original latent.
+            scale = ctx.denoise_cfg_scale
+            if sequence_count % scale or rows % scale:
+                raise ModelingError(f"source_denoise_cfg_incomplete_group:{sequence_count}:{rows}:{scale}")
+            exit_port, exit_shape = PortName("noise_prediction"), (rows // scale, width)
     elif component.draft.present:
         draft = component.draft.value
         shape = (rows, draft.input_width)
         entry_port = PortName("target_features")
         if selection.final and (draft.output_head_owned or draft.target_shared_lm_head):
             exit_port, exit_shape = PortName("logits"), (rows, draft.vocab_size)
-    elif selection.embeddings and not model.is_standalone_draft:
-        entry_port, entry_dtype, shape = PortName("input_ids"), DTypeCode.INT64, (rows,)
-        if selection.final and logit_rows:
+    elif component.kind == "target":
+        if selection.embeddings and not model.is_standalone_draft:
+            entry_port, entry_dtype, shape = PortName("input_ids"), DTypeCode.INT64, (rows,)
+        elif first > 0:
+            shape = (rows, _residual_width(component, first - 1))
+        if selection.final and logit_rows and not model.is_standalone_draft:
             exit_port, exit_shape = PortName("logits"), (logit_rows, model.vocab_size)
-    elif selection.final and logit_rows and not model.is_standalone_draft:
-        exit_port, exit_shape = PortName("logits"), (logit_rows, model.vocab_size)
+        else:
+            exit_shape = (rows, _residual_width(component, max(selection.layers)))
     return entry_port, entry_dtype, shape, source_kind, exit_port, dtype, exit_shape
 
 
@@ -677,6 +734,7 @@ def _draft_state_calls(
 def bind_logical_boundary(
     graph: LogicalModelGraph, model: ModelSpec, ctx: ObligationDerivationContext, request: StepRequest, boundary: Boundary,
     *, packed_projection_ports: Mapping[tuple[int, str], tuple[PortName, ...]] = MappingProxyType({}),
+    hidden_outputs: Mapping[int, PortRef] = MappingProxyType({}),
 ) -> LogicalModelGraph:
     """Attach source bindings, state effects and exits to actual graph operations."""
     formal = _formal_boundary(model, boundary, ctx.parallel)
@@ -690,6 +748,18 @@ def bind_logical_boundary(
     quant = {b.layer_idx: b for b in graph.checkpoint_quant.layer_bindings}
     active = {replica: (sequences, rows, logit_rows)
               for replica, sequences, rows, logit_rows in _active_replicas(request, ctx)}
+    interfaces = {
+        replica: _interface_geometry(model, component, selection, formal, ctx, request, len(sequences), rows, logit_rows)
+        for replica, (sequences, rows, logit_rows) in active.items()
+    }
+    hidden_ranks = {
+        replica for replica, (_, _, _, _, port, _, _) in interfaces.items()
+        if component.kind == "target" and (request.scope == "body" or port.value == "hidden_states")
+    }
+    if hidden_outputs.keys() != hidden_ranks:
+        raise ModelingError(f"source_hidden_exit_replicas_mismatch:{sorted(hidden_outputs)}:{sorted(hidden_ranks)}")
+    if Counter(rank for rank, _ in graph.nodes_by_rank if rank in hidden_ranks) != Counter(hidden_ranks):
+        raise ModelingError("source_hidden_exit_rank_not_unique")
     draft_calls: dict[int, list[tuple[DraftCall, _Component, _Selection, StateGeometry]]] = {}
     schedule = tuple(draft_schedule(model, ctx.runtime, ctx.draft, request, ctx.iterations))
     for draft_call in _draft_state_calls(model, ctx, schedule, block, request.state_version):
@@ -706,29 +776,55 @@ def bind_logical_boundary(
         consumers: dict[tuple[int, str], int] = {}
         state_owners: dict[tuple[bool, str], dict[tuple[int, StateObligationPlane], int]] = {}
         state_readers: dict[tuple[bool, str], dict[tuple[int, str], int]] = {}
+        found_calls = draft_calls.get(replica)
+        draft_calls_for_rep = () if found_calls is None else found_calls
+        draft_call_ids = tuple(call.call_id for call, _, _, _ in draft_calls_for_rep)
+        consumers_mut: dict[str, list[LogicalOpNode]] = {}
+        for n in nodes:
+            for d in n.data_deps:
+                consumers_mut.setdefault(d, []).append(n)
+        consumers_by_id = {k: tuple(v) for k, v in consumers_mut.items()}
+        draft_step_idx = 0
+        draft_seen_non_neg = False
+        draft_seen_layers: set[tuple[int, StateObligationPlane]] = set()
         entry = None
         for i, node in enumerate(nodes):
             draft = node.role == "draft"
             if draft == component.draft.present:
                 layer = parameter_consumer_layer(node)
                 ports = packed_projection_ports.get((replica, node.op_id))
-                leaf = node.op_id.rsplit(".", 1)[-1]
-                for role in (*parameter_consumer_roles(node, ports if ports is not None else ()), *(fused if (fused := _FUSED_PROJ_ROLES.get(leaf)) is not None else ())):
+                for role in (*parameter_consumer_roles(node, ports if ports is not None else ()), *_fused_projection_roles(node, consumers_by_id)):
                     consumers.setdefault((layer, role), i)
                 if entry is None and (
                     "analysis_input" in (*node.data_deps, *node.control_deps)
                     or not (node.data_deps or node.control_deps)
                 ):
                     entry = i
-            call_id = node.op_id.partition(".")[0] if draft else ""
+            planes = logical_state_planes(node)
+            if draft and draft_call_ids:
+                if node.layer_idx == -1:
+                    if draft_seen_non_neg and node.speculative_role != Slot.of("draft_step") and draft_step_idx + 1 < len(draft_call_ids):
+                        draft_step_idx += 1
+                        draft_seen_non_neg = False
+                        draft_seen_layers.clear()
+                else:
+                    if any((node.layer_idx, pl) in draft_seen_layers for pl in planes) and draft_step_idx + 1 < len(draft_call_ids):
+                        draft_step_idx += 1
+                        draft_seen_layers.clear()
+                    draft_seen_non_neg = True
+                    for pl in planes:
+                        draft_seen_layers.add((node.layer_idx, pl))
+                call_id = draft_call_ids[draft_step_idx]
+            else:
+                call_id = ""
             owners = state_owners.setdefault((draft, call_id), {})
             readers = state_readers.setdefault((draft, call_id), {})
-            for plane in logical_state_planes(node):
+            for plane in planes:
                 owners[node.layer_idx, plane] = i
                 readers.setdefault((node.layer_idx, plane), i)
             for read_plane in state_reader_planes(node):
                 readers[node.layer_idx, read_plane] = i
-        sequences, rows, logit_rows = active[replica]
+        sequences, _, logit_rows = active[replica]
         for _, binding in _parameter_operands(model, component, selection, ctx, replica, EMPTY_SLOT, quant, logit_rows):
             if (consumer := consumers.get((binding.consumer_layer_exec_idx.value_or(-1), binding.consumer_role))) is not None:
                 bindings.setdefault(consumer, []).append(binding)
@@ -745,9 +841,7 @@ def bind_logical_boundary(
                 selection_draft.layers, draft_component.draft, draft_geometry, ctx.folded_mqsmla,
                 state_owners.get((True, call.call_id), {}), state_readers.get((True, call.call_id), {}), bindings,
             ))
-        entry_port, entry_dtype, shape, source_kind, exit_port, _, exit_shape = _interface_geometry(
-            model, component, selection, formal, ctx, request, len(sequences), rows, logit_rows,
-        )
+        entry_port, entry_dtype, shape, source_kind, exit_port, exit_dtype, exit_shape = interfaces[replica]
         if entry is not None:
             binding = _entry_operand(component, selection, replica, entry_port, entry_dtype, shape, source_kind)
             bindings.setdefault(entry, []).append(binding)
@@ -757,12 +851,15 @@ def bind_logical_boundary(
             nodes[i] = replace(node, source_bindings=(*node.source_bindings, *sources))
         stage = component.stages[max(selection.layers)]
         exit_id = f"{formal.component}.replica{replica}.stage{stage}.exit"
-        publication = select_component_exit_publication(
-            nodes, exit_port, exit_shape, draft=component.draft.present, exit_id=exit_id,
-        )
-        if publication is not None:
-            index, output = publication
-            publications.append(((replica, nodes[index].op_id), output.name, exit_id, exit_port.value, exit_shape))
+        if replica in hidden_ranks:
+            index, output = resolve_hidden_exit_publication(
+                nodes, hidden_outputs[replica], stage=stage, dtype=exit_dtype, exit_shape=exit_shape, exit_id=exit_id,
+            )
+        else:
+            index, output = select_component_exit_publication(
+                nodes, exit_port, exit_shape, draft=component.draft.present, exit_id=exit_id,
+            )
+        publications.append(((replica, nodes[index].op_id), output.name, exit_id, exit_port.value, exit_shape))
         for node in nodes:
             if (port := node.published_call_output_port.value_or("")) and node.logical_outputs:
                 key = replica, node.op_id

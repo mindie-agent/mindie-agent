@@ -24,11 +24,12 @@ from mindie_agent.sim.frontend.common import (
 )
 from mindie_agent.sim.frontend.driver import (
     _build_replica_graph,
+    _make_replica_context,
     compile_logical_step,
     resolve_capsule_registry,
 )
-from mindie_agent.sim.hub.lowering import _rank_inputs
 from mindie_agent.sim.hub.lowering.types import node_link_bytes
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, RotaryPositionalSemantics
@@ -36,10 +37,8 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.sharding import routing, sequence_parallel
 from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    bridge_scenario_to_contracts,
-    bridge_step_to_runtime,
-)
+from mindie_agent.sim.resolve.deployment import deployment_primitives, resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_evidence import ScopedTpOverride
 from mindie_agent.sim.schema.runtime_policies import RuntimeShardingOverrides, RuntimeStackContext
@@ -112,7 +111,7 @@ def _case_spec(model=_MOE, sku=_A3, **options):
 
 def _case(model=_MOE, sku=_A3, **options):
     spec = _case_spec(model, sku, **options)
-    return bridge_scenario_to_contracts(resolve_scenario(spec, enforce_production_admission=False))[0]
+    return resolve_deployment(resolve_scenario(spec, enforce_production_admission=False)).as_case()
 
 
 def _spec_from_case_faithful(case):
@@ -180,18 +179,21 @@ def _operators(case, *, phase="decode", tokens=1):
         or not rt.stack_context.stack_id
     )
     if has_direct_runtime_override:
-        bridge = bridge_step_to_runtime(step)
-        bridge = replace(bridge, case=replace(bridge.case, runtime=rt))
-        views = bridge.request_views[0]
+        deployment = resolve_deployment(step.scenario)
+        step_request = resolve_step_request(step)
+        deployment = replace(deployment, runtime=rt)
+        views = dict(step_request.requests_by_replica)[0]
         all_seq = tuple(v.q_len + v.context for v in step.request_views if not v.padding)
         pool_blocks = default_kv_pool_num_blocks(scenario, all_seq, step.allocator_block_size)
-        return _build_replica_graph(
-            step, bridge, 0, views,
-            kv_pool_num_blocks=pool_blocks,
+        ctx = _make_replica_context(
+            step, deployment, step_request, 0, views, kv_pool_num_blocks=pool_blocks,
             capture_intent=build_step_capture_intent(step),
+        )
+        return _build_replica_graph(
+            ctx,
             explain=ExplainAccumulator(),
             capsules=resolve_capsule_registry(),
-        )
+        ).nodes
     return compile_logical_step(step).verified_program.graph.nodes_by_rank[0][1]
 
 
@@ -200,9 +202,9 @@ def _compile_spec(spec, *, phase="decode", tokens=1, context=16):
     req = PrefillRequest(bs=1, prompt_len=tokens) if phase == "prefill" else DecodeRequest(bs=tokens, ctx=context)
     step = resolve_step(scenario, req)
     compiled = compile_logical_step(step)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     spine = CanonicalOriginSpine(
-        bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False,
+        built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False,
     )
     return spine, compiled.environment, compiled.verified_program.graph, compiled.physical_plan
 
@@ -490,7 +492,7 @@ def test_pure_text_unfused_qk_norm_and_rope():
     assert rope.execution.lowering.kernel.value.value == "_triton_rope"
     assert isinstance(rope.semantics.value, RotaryPositionalSemantics)
     qkv = _op(ops, "s0.l0.qkv")
-    prepared = _rank_inputs(0, ops)
+    prepared = prepare_rank_inputs(0, ops)
     for port, name in (("query", "q"), ("key", "k")):
         assert not any(op.op_id == f"s0.l0.{name}_slice" for op in ops)
         norm = _op(ops, f"s0.l0.{name}_norm")
@@ -595,18 +597,12 @@ def test_force_eplb_allgather_returns_directed_rank_ledger(recipe, eager):
 
 
 def test_eager_allgather_force_eplb_reaches_the_frontend():
-    case = _case(tp=4, ep=4)
-    runtime = replace(
-        case.runtime,
-        moe_recipe="allgather",
-        routing={"policy": "balanced"},
-        stack_context=replace(case.runtime.stack_context, raw_eager=True),
-        kernels={
-            **case.runtime.kernels,
-            "force_eplb_source": {"kind": "ascend_allgather_force_eplb", "global_bs": 0},
-        },
-    )
-    ops = _operators(replace(case, runtime=runtime))
+    spec = _case_spec(tp=4, ep=4).with_opt(force_eplb=True, moe_comm_mode="allgather")
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=1, ctx=64))
+    compiled = compile_logical_step(step)
+    assert compiled.build_result.deployment.runtime.sharding_overrides.force_eplb_transport == "allgather"
+    ops = compiled.verified_program.graph.nodes_by_rank[0][1]
     routed = _op(ops, "s0.l0.expert_up")
     ledger = routed.execution.moe.assignment_ledger.value
     assert ledger.basis == "source_force_eplb_masked_integer_counts"

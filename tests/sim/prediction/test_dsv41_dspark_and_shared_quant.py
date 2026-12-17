@@ -18,6 +18,8 @@ import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.ops import _gemm_logical
 from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import NodeId
 from mindie_agent.sim.ir.domain_types import AxisName
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord
@@ -25,9 +27,14 @@ from mindie_agent.sim.ir.op_execution_contracts import OpTokenWorkContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.transforms import activation_quantization_logical
 from mindie_agent.sim.prediction.values.typed import produced_values_logical
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import DecodeRequest
 from tests.sim.prediction._helpers import (
     PredStepEvaluation,
+    build_pred_spec,
     compile_pred_step,
     compose_pred_case,
     evaluate_pred_step,
@@ -185,39 +192,50 @@ def test_dflash_and_external_dspark_preserve_single_embedding_contract() -> None
 def test_aclgraph_padded_shared_down_quantize_clamps_scales_and_resolves_abi(
     tp: int, expected_gate_width: int,
 ) -> None:
-    case = _compose(
-        _DSV41_FLASH, quant="w8a8", dp=1, tp=tp, ep=tp, pp=1, sp=False,
+    spec, _ = build_pred_spec(
+        _DSV41_FLASH, _A3_SKU, admission_mode=_PROBE, layers=_REDUCED_LAYERS,
+        prompt_tokens=_PROMPT_TOKENS, output_tokens=_OUTPUT_TOKENS,
+        quant="w8a8", dp=1, tp=tp, ep=tp, pp=1, sp=False,
         concurrency=_ACTIVE_ROWS, spec_method="dspark",
         mtp_proposal_tokens=_PADDED_PROPOSALS, mtp_acceptance_length=_PADDED_ACCEPTANCE,
         graph_capture_mode="full",
     )
-    request = StepRequest("decode", 1, _PROMPT_TOKENS, _ACTIVE_ROWS, scope="body", admission_mode=_PROBE)
-    invocation = resolve_pred_invocation(case, request)
-    ops_by_id = {op.op_id: op for op in invocation.logical_graph.nodes_by_rank[0][1]}
+    # At bootstrap the runner has a DSpark capture stride of four but no
+    # previous proposals to verify. Each request contributes one live row.
+    views = tuple(
+        RequestView.create(f"dec_{i}", 1, _PROMPT_TOKENS, True, "decode", draft_verify=False)
+        for i in range(_ACTIVE_ROWS)
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=_ACTIVE_ROWS, ctx=_PROMPT_TOKENS, request_views=views))
+    assert (step.active_tokens, step.padded_tokens) == (_ACTIVE_ROWS, _PHYSICAL_BUCKET_ROWS)
+    compiled = compile_logical_step(step, scope="body")
+    ops_by_id = {op.op_id: op for op in compiled.verified_program.graph.nodes_by_rank[0][1]}
 
-    gate_quant = ops_by_id.get("s0.l0.shared.gate_up_quant") or ops_by_id["s0.l0.shared.gate_up.quantize"]
     gate_up = ops_by_id["s0.l0.shared.gate_up"]
-    assert not gate_quant.execution.token_work.expected_rows.present
+    gate_quant = ops_by_id[gate_up.data_deps[0]]
+    assert gate_quant.semantic_kind == "quantize"
+    assert gate_quant.execution.token_work.expected_rows == Slot.of(float(_ACTIVE_ROWS))
     assert gate_quant.capture.present
     assert gate_quant.capture.value.graph_active_query_rows == Slot.of(_ACTIVE_ROWS)
     assert gate_quant.capture.value.graph_physical_query_rows == Slot.of(_PHYSICAL_BUCKET_ROWS)
 
-    quant_outputs = {item["output"]: item for item in produced_values_logical(gate_quant)}
-    assert tuple(quant_outputs["payload"]["logical_shape"]) == (_ACTIVE_ROWS, case.model.hidden_size)
-    assert tuple(quant_outputs["payload"]["storage_shape"]) == (_PHYSICAL_BUCKET_ROWS, case.model.hidden_size)
-    assert tuple(quant_outputs["activation_scales"]["logical_shape"]) == (_ACTIVE_ROWS,)
-    assert tuple(quant_outputs["activation_scales"]["storage_shape"]) == (_PHYSICAL_BUCKET_ROWS,)
-    gate_outputs = {item["output"]: item for item in produced_values_logical(gate_up)}
-    assert tuple(gate_outputs["output"]["logical_shape"]) == (_ACTIVE_ROWS, expected_gate_width)
+    quant_outputs = {item.output: item for item in produced_values_logical(gate_quant)}
+    assert quant_outputs["payload"].logical_shape == (_ACTIVE_ROWS, scenario.model_spec.hidden_size)
+    assert quant_outputs["payload"].storage_shape == (_PHYSICAL_BUCKET_ROWS, scenario.model_spec.hidden_size)
+    assert quant_outputs["activation_scales"].logical_shape == (_ACTIVE_ROWS,)
+    assert quant_outputs["activation_scales"].storage_shape == (_PHYSICAL_BUCKET_ROWS,)
+    gate_outputs = {item.output: item for item in produced_values_logical(gate_up)}
+    assert gate_outputs["output"].logical_shape == (_ACTIVE_ROWS, expected_gate_width)
 
-    _, _, _, plan = compile_pred_step(case, request)
+    plan = compiled.physical_plan
     plan.validate_executable_abis()
     conservation = plan.verify_work_conservation()
     assert conservation.present and conservation.value.is_clean
-    shared_down_q = next(
-        k for k in plan.kernels_by_rank[0][1]
-        if k.occurrence_key[-1] == "s0.l0.shared.down.quantize"
-    )
+    kernels = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
+    shared_down = kernels["s0.l0.shared.down"]
+    shared_down_q = kernels[shared_down.input_ports[0].producer_op_id]
+    assert "DequantSwigluQuant" in shared_down_q.abi_binding.device_kernel_expansion
     assert [(p.port_name, p.logical_shape) for p in shared_down_q.input_ports] == [
         ("output", (_ACTIVE_ROWS, expected_gate_width)),
         ("weight_scale", (expected_gate_width,)),
@@ -227,6 +245,21 @@ def test_aclgraph_padded_shared_down_quantize_clamps_scales_and_resolves_abi(
         ("output", (_ACTIVE_ROWS, expected_gate_width // 2)),
         ("activation_scales", (_ACTIVE_ROWS,)),
     ]
+    rows = _PHYSICAL_BUCKET_ROWS
+    assert shared_down_q.spec.kind == "matrix" and shared_down_q.spec.m == rows
+    assert [p.physical_shape for p in shared_down_q.input_ports] == [
+        (rows, expected_gate_width), (expected_gate_width,), (rows,),
+    ]
+    assert [p.physical_shape for p in shared_down_q.output_ports] == [(rows, expected_gate_width // 2), (rows,)]
+    spine = CanonicalOriginSpine(compiled.build_result.deployment, primitive_table=Slot.of(deployment_primitives(scenario)))
+    program = spine.lower_kernel(shared_down_q, plan.hardware_env).source
+    assert program.total_work.mte2_aiv_bytes == (rows * expected_gate_width + expected_gate_width + rows) * 4
+    assert program.total_work.mte3_bytes == rows * (expected_gate_width // 2 + 4)
+    assert [(a.direction, a.logical_bytes) for stage in program.stages for a in stage.hbm_accesses
+            if a.operand_port.present and a.operand_port.value.value == "activation_scales"] == [
+        ("read", rows * 4), ("write", rows * 4),
+    ]
+    assert spine.evaluate(plan, "body").subgraph_conservation.value.is_clean
 
 
 def test_activation_quantization_preserves_parent_expected_rows_contract() -> None:

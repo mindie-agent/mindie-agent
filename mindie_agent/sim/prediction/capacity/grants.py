@@ -20,16 +20,17 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, NotRequired, Protocol, TypeAlias, TypedDict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypeAlias, TypedDict
 
 from mindie_agent.sim.ir.bindings import HBM, StoragePoolId
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from ..runtime.contracts import AllocationBinding, AllocationKey, Event, LocalBoundaryToken
 from ..runtime.engine_types import _MemoryField
-from .contracts import _half_open_ranges, _HoldBinding
+from .contracts import _half_open_ranges, _HoldBinding, _slot_value
 from .residency import (
-    _GrantBinding,
+    _ConsumerRelease,
     _GrantEvent,
     _GrantField,
     _GrantRecord,
@@ -39,7 +40,12 @@ from .residency import (
     _MemoryState,
     _RangesInput,
     _RankRows,
+    _ReaderRelease,
+    _Release,
     _ReleaseField,
+    _RequestRelease,
+    _SelectedRelease,
+    _SharedRelease,
     _storage_pool_id,
 )
 from .selections import _event_report, _shared_report, _shared_report_sort_key
@@ -52,16 +58,6 @@ _GrantInput: TypeAlias = Mapping[str, _GrantField] | tuple[str, float]
 _HolderField: TypeAlias = (
     "_GrantField | ReportValue | _RankRows | tuple[_HoldBinding, ...]"
 )
-
-
-class _GrantDefaults(TypedDict):
-    owner: str | None
-    storage: str | None
-    stage: int
-    generation: int | None
-    ranges: _RangesInput | None
-    event: _GrantEvent
-    host_bytes: float
 
 
 class _WakeEvent(TypedDict):
@@ -96,6 +92,79 @@ class _GrantDecision(TypedDict):
     physical_ranks: NotRequired[_RankRows]
 
 
+_DecisionReason = Literal["admitted", "empty", "invalid_or_duplicate", "waitable_release", "permanent_budget"]
+
+
+@dataclass(frozen=True, slots=True)
+class _WakeGrant:
+    name: str
+    stage: int
+    rank: Slot[int]
+    event: _HoldEvent | str | int | float
+
+    def to_wire(self) -> _WakeEvent:
+        return {
+            "kind": "grant", "name": self.name, "stage": self.stage,
+            "rank": _slot_value(self.rank), "event": self.event,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _WakeReader:
+    grant: str
+    consumer: str
+    event: _HoldEvent
+
+    def to_wire(self) -> _WakeEvent:
+        return {"kind": "grant_reader", "grant": self.grant, "consumer": self.consumer, "event": self.event}
+
+
+@dataclass(frozen=True, slots=True)
+class _WakeConsumer:
+    request: str
+    consumer: str
+    event: _HoldEvent
+
+    def to_wire(self) -> _WakeEvent:
+        return {"kind": "async_consumer", "request": self.request, "consumer": self.consumer, "event": self.event}
+
+
+@dataclass(frozen=True, slots=True)
+class _Decision:
+    reason: _DecisionReason
+    replica: int
+    budget_version: int
+    requested_names: tuple[str, ...] = ()
+    shortfall: _RankRows = ()
+    releasable: _RankRows = ()
+    host_shortfall: float = 0.0
+    host_releasable: float = 0.0
+    wake_events: tuple[_WakeGrant | _WakeReader | _WakeConsumer, ...] = ()
+    error: str = ""
+    pool_shortfalls: tuple[tuple[str, int, float], ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.reason in ("admitted", "empty")
+
+    def to_wire(self) -> _GrantDecision:
+        result: _GrantDecision = {
+            "ok": self.ok, "reason": self.reason, "replica": self.replica,
+            "budget_version": self.budget_version, "requested": self.requested_names,
+            "wakeable": self.reason == "waitable_release",
+            "permanent": self.reason == "permanent_budget",
+            "shortfall_bytes_per_stage_rank": [list(row) for row in self.shortfall],
+            "releasable_bytes_per_stage_rank": [list(row) for row in self.releasable],
+            "host_shortfall_bytes": self.host_shortfall, "host_releasable_bytes": self.host_releasable,
+            "wake_events": tuple(event.to_wire() for event in self.wake_events),
+        }
+        if self.error:
+            result["error"] = self.error
+        if self.pool_shortfalls:
+            result["storage_pool_shortfalls"] = self.pool_shortfalls
+        return result
+
+
 def _grant_ranges(raw: _GrantField) -> tuple[float | tuple[float, ...], ...] | None:
     match raw:
         case None:
@@ -122,23 +191,50 @@ def _grant_ranges(raw: _GrantField) -> tuple[float | tuple[float, ...], ...] | N
     return tuple(ranges)
 
 
-def _grant_binding_fields(binding: _GrantBinding) -> dict[str, _GrantField]:
+def _grant_binding_fields(binding: _GrantRecord) -> dict[str, _GrantField]:
     return {
-        "owner": binding["owner"], "storage": binding["storage"], "tier": binding["tier"],
-        "rank": binding["rank"], "stage": binding["stage"], "generation": binding["generation"],
-        "ranges": binding["ranges"], "event": binding["event"],
-        "host_bytes": binding["host_bytes"], "physical_key": binding["physical_key"],
+        "owner": _slot_value(binding.owner), "storage": _slot_value(binding.storage), "tier": binding.tier,
+        "rank": _slot_value(binding.rank), "stage": binding.stage, "generation": _slot_value(binding.generation),
+        "ranges": _slot_value(binding.ranges), "event": _slot_value(binding.event),
+        "host_bytes": binding.host_bytes, "physical_key": binding.physical_key,
     }
 
 
-def _wake_grant_fields(binding: _GrantBinding) -> dict[str, Event | ReportValue]:
-    event = binding["event"]
+def _wake_grant_fields(binding: _GrantRecord) -> dict[str, Event | ReportValue]:
+    event = _slot_value(binding.event)
     return {
-        "owner": binding["owner"], "storage": binding["storage"], "tier": binding["tier"],
-        "rank": binding["rank"], "stage": binding["stage"], "generation": binding["generation"],
-        "ranges": binding["ranges"], "event": event if isinstance(event, Event) else _event_report(event),
-        "host_bytes": binding["host_bytes"], "physical_key": binding["physical_key"],
+        "owner": _slot_value(binding.owner), "storage": _slot_value(binding.storage), "tier": binding.tier,
+        "rank": _slot_value(binding.rank), "stage": binding.stage, "generation": _slot_value(binding.generation),
+        "ranges": _slot_value(binding.ranges), "event": event if isinstance(event, Event) else _event_report(event),
+        "host_bytes": binding.host_bytes, "physical_key": binding.physical_key,
     }
+
+
+def _release_wire(event: _Release) -> dict[str, _ReleaseField]:
+    row: dict[str, _ReleaseField] = {"replica": event.replica, "released_bytes": event.released_bytes}
+    holder = event.holder
+    match holder:
+        case _GrantRecord():
+            row.update(kind="grant", name=holder.name)
+            row.update(_grant_binding_fields(holder))
+        case _RequestRelease():
+            row.update(kind="request", request=holder.request, stages=holder.stages)
+        case _ConsumerRelease():
+            snapshot = holder.snapshot
+            row.update(
+                kind="async_consumer", request=holder.request, consumer=holder.consumer,
+                stages=snapshot.stages, host_dram=snapshot.host_dram,
+                staging=snapshot.staging, version=snapshot.version,
+                binding=dict(snapshot.binding),
+            )
+        case _ReaderRelease():
+            row.update(kind="grant_reader", grant=holder.grant, consumer=holder.consumer, binding=holder.reader.to_wire())
+        case _SelectedRelease():
+            row.update(kind="selected", stage=holder.stage, name=holder.name)
+        case _SharedRelease():
+            row.update(kind="shared", owner=holder.owner, physical_key=holder.physical_key)
+            row.update(_shared_report(holder.record))
+    return row
 
 
 class _MemoryGrantsMixin(_MemoryState, Protocol):
@@ -148,126 +244,95 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         return {
             key: {
                 **_wake_grant_fields(record),
-                "replica": record["replica"], "name": record["name"], "bytes": record["bytes"],
-                "_ranges": record["_ranges"],
+                "replica": record.replica, "name": record.name, "bytes": record.bytes,
+                "_ranges": record.ref_ranges,
             }
             for key, record in self._grant_records.items()
         }
 
     @property
     def grant_bindings(self) -> Mapping[tuple[int, str], _GrantEventView]:
-        return {key: _wake_grant_fields(binding) for key, binding in self._grant_bindings.items()}
+        return {key: _wake_grant_fields(binding) for key, binding in self._grant_records.items()}
 
     @property
     def grant_readers(self) -> Mapping[tuple[int, str], Mapping[str, _GrantEventView]]:
         return {
             key: {
                 consumer: {
-                    "event": event if isinstance(event := reader["event"], Event) else _event_report(event),
-                    "generation": reader["generation"], "storage": reader["storage"],
-                    "ranges": reader["ranges"], "rank": reader["rank"],
+                    "event": event if isinstance(event := _slot_value(reader.event), Event) else _event_report(event),
+                    "generation": _slot_value(reader.generation), "storage": _slot_value(reader.storage),
+                    "ranges": reader.ranges, "rank": reader.ref.rank,
                 }
                 for consumer, reader in readers.items()
             }
             for key, readers in self._grant_readers.items()
         }
 
-    def _grant_item(self, replica: int, item: _GrantInput, defaults: _GrantDefaults) -> _GrantRecord | None:
-        if not isinstance(item, tuple):
-            raw: dict[str, _GrantField] = dict(item)
-            name = raw.pop("name", None)
-            amount = raw.pop("bytes", raw.pop("size", None))
-        else:
-            try:
-                name, amount = item
-            except (TypeError, ValueError) as exc:
-                raise ValueError("memory_grant_name_and_bytes_required") from exc
-            raw = {}
-        name = str(name or "")
-        if not name or isinstance(amount, bool) or not isinstance(amount, (int, float)):
+    def _grant_item(
+        self, replica: int, /, *, name: _GrantField = None, bytes: _GrantField = None,
+        size: _GrantField = None, ranges: _GrantField = None, host_bytes: _GrantField = 0.0,
+        rank: _GrantField = None, stage: _GrantField = 0, tier: _GrantField = HBM,
+        owner: _GrantField = None, storage: _GrantField = None,
+        generation: _GrantField = None, event: _GrantField = None,
+        alias_of: _GrantField = None, physical_backing_id: _GrantField = None,
+        physical_key: _GrantField = None, **_metadata: _GrantField,
+    ) -> _GrantRecord | None:
+        """Decode the public grant vocabulary once, before computing any references."""
+        amount = size if bytes is None else bytes
+        if not isinstance(name, str) or not name or isinstance(amount, bool) or not isinstance(amount, (int, float)):
             return None
         value = float(amount)
         if not math.isfinite(value) or value < 0.0:
             return None
-        ranges = raw.get("ranges", defaults["ranges"])
         raw_ranges = _grant_ranges(ranges)
         ref_ranges = _half_open_ranges(raw_ranges, value)
-        host = raw.get("host_bytes", defaults["host_bytes"])
-        if isinstance(host, bool) or not isinstance(host, (int, float)):
+        if isinstance(host_bytes, bool) or not isinstance(host_bytes, (int, float)):
             return None
-        host = float(host)
+        host = float(host_bytes)
         if not math.isfinite(host) or host < 0.0:
             return None
-        rank = raw.get("rank")
-        if rank is not None:
-            if isinstance(rank, bool) or not isinstance(rank, int):
-                return None
-            if rank < 0:
-                return None
-        stage_raw = raw.get("stage", defaults["stage"])
-        if not isinstance(stage_raw, (str, int, float)):
+        if rank is not None and (isinstance(rank, bool) or not isinstance(rank, int) or rank < 0):
             return None
-        stage = int(stage_raw)
-        if not 0 <= stage < self.case.runtime.parallel.pp:
+        if not isinstance(stage, (str, int, float)) or isinstance(stage, bool):
             return None
-        tier = raw.get("tier") or HBM
+        stage_index = int(stage)
+        if not 0 <= stage_index < self.case.runtime.parallel.pp:
+            return None
         if not isinstance(tier, (str, StoragePoolId)) or _storage_pool_id(tier) not in self.policy.storage_pools:
             return None
-        owner = raw.get("owner", defaults["owner"])
-        storage = raw.get("storage", defaults["storage"])
-        generation = raw.get("generation", defaults["generation"])
-        event = raw.get("event", defaults["event"])
         if (owner is not None and not isinstance(owner, str)
                 or storage is not None and not isinstance(storage, str)
                 or generation is not None and not isinstance(generation, int)
                 or event is not None and not isinstance(event, (Event, LocalBoundaryToken, str, int, float))):
             return None
-        return {
-            "replica": replica, "name": name, "bytes": value,
-            "owner": owner, "storage": storage,
-            "tier": tier.value if isinstance(tier, StoragePoolId) else tier,
-            "rank": rank,
-            "stage": stage,
-            "generation": generation,
-            "ranges": raw_ranges,
-            "event": event,
-            "host_bytes": host,
-            "physical_key": str(
-                raw.get("alias_of")
-                or raw.get("physical_backing_id")
-                or raw.get("physical_key", name)
-                or name
-            ),
-            "_ranges": ref_ranges,
-        }
-
-    def _invalid_grant_decision(self, replica: int, *, error: str = "") -> _GrantDecision:
-        decision: _GrantDecision = {
-            "ok": False, "reason": "invalid_or_duplicate",
-            "replica": replica,
-            "budget_version": self.budget_version,
-            "requested": (), "wakeable": False, "permanent": False,
-            "shortfall_bytes_per_stage_rank": [],
-            "releasable_bytes_per_stage_rank": [],
-            "host_shortfall_bytes": 0.0,
-            "host_releasable_bytes": 0.0,
-            "wake_events": (),
-        }
-        if error:
-            decision["error"] = error
-        return decision
+        # Aliases identify the backing, even if the handle has its own physical key.
+        backing = next((key for key in (alias_of, physical_backing_id, physical_key) if key is not None), name)
+        if not isinstance(backing, (int, str)) or isinstance(backing, bool) or backing == "":
+            return None
+        return _GrantRecord(
+            replica=replica, name=name, bytes=value,
+            owner=Slot.of(owner) if owner is not None else EMPTY_SLOT,
+            storage=Slot.of(storage) if storage is not None else EMPTY_SLOT,
+            tier=tier.value if isinstance(tier, StoragePoolId) else tier,
+            rank=Slot.of(rank) if rank is not None else EMPTY_SLOT,
+            stage=stage_index,
+            generation=Slot.of(generation) if generation is not None else EMPTY_SLOT,
+            ranges=Slot.of(raw_ranges) if raw_ranges is not None else EMPTY_SLOT,
+            event=Slot.of(event) if event is not None else EMPTY_SLOT,
+            host_bytes=host, physical_key=str(backing), ref_ranges=ref_ranges,
+        )
 
     def _grant_candidate(
         self, replica: int, grants: Iterable[_GrantInput], *, stage: int = 0,
         owner: str | None = None, storage: str | None = None,
         ranges: _RangesInput | None = None, generation: int | None = None, event: _GrantEvent = None,
         host_bytes: float = 0.0,
-    ) -> tuple[list[_GrantRecord], _GrantDecision]:
+    ) -> tuple[list[_GrantRecord], _Decision]:
         """Resolve one batch into a pure decision plus the parsed holders."""
         p = self.case.runtime.parallel
         if not 0 <= replica < p.dp:
             raise ValueError("memory_grant_index_out_of_range")
-        defaults: _GrantDefaults = {
+        defaults: dict[str, _GrantField] = {
             "owner": owner, "storage": storage,
             "stage": int(stage),
             "generation": generation,
@@ -278,42 +343,35 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         names = set()
         for item in grants:
             try:
-                spec = self._grant_item(replica, item, defaults)
+                if isinstance(item, tuple):
+                    if len(item) != 2:
+                        raise ValueError("memory_grant_name_and_bytes_required")
+                    spec = self._grant_item(replica, name=item[0], bytes=item[1], **defaults)
+                else:
+                    spec = self._grant_item(replica, **{**defaults, **item})
             except ValueError as exc:
-                return [], self._invalid_grant_decision(replica, error=str(exc))
-            if (spec is None or (replica, spec["name"]) in self.grants
-                    or spec["name"] in names):
-                return [], self._invalid_grant_decision(replica)
-            names.add(spec["name"])
+                return [], _Decision("invalid_or_duplicate", replica, self.budget_version, error=str(exc))
+            if (spec is None or (replica, spec.name) in self.grants
+                    or spec.name in names):
+                return [], _Decision("invalid_or_duplicate", replica, self.budget_version)
+            names.add(spec.name)
             parsed.append(spec)
         if not parsed:
-            return [], {
-                "ok": True, "reason": "empty", "replica": replica,
-                "budget_version": self.budget_version,
-                "requested": (), "wakeable": False, "permanent": False,
-                "shortfall_bytes_per_stage_rank": [
-                    [0.0] * self.width for _ in range(p.pp)],
-                "releasable_bytes_per_stage_rank": [
-                    [0.0] * self.width for _ in range(p.pp)],
-                "host_shortfall_bytes": 0.0,
-                "host_releasable_bytes": 0.0,
-                "wake_events": (),
-            }
+            zeros = ((0.0,) * self.width,) * p.pp
+            return [], _Decision("empty", replica, self.budget_version, shortfall=zeros, releasable=zeros)
         new_holders = [
-            ((replica, "grant", spec["name"]), (self._grant_ref(spec),))
+            ((replica, "grant", spec.name), (self._grant_ref(spec),))
             for spec in parsed
         ]
         shortfalls = self._additional_pool_shortfalls(new_holders)
         if shortfalls:
-            decision = self._invalid_grant_decision(replica)
-            decision["reason"] = "permanent_budget"
-            decision["permanent"] = True
-            decision["requested"] = tuple(spec["name"] for spec in parsed)
-            decision["storage_pool_shortfalls"] = tuple(
+            return parsed, _Decision(
+                "permanent_budget", replica, self.budget_version, tuple(spec.name for spec in parsed),
+                pool_shortfalls=tuple(
                     (location.pool.value, location.replica, shortfall)
                     for location, shortfall in shortfalls.items()
+                ),
             )
-            return parsed, decision
         hbm, host = self._state_usage(extra_holders=new_holders)
         current_hbm, current_host = self._state_usage()
         cand_hbm, cand_host = self._candidate_only_usage(new_holders)
@@ -340,7 +398,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         current_hbm: _HbmUsage, current_host: _HostUsage,
         parsed: Sequence[_GrantRecord], *, exclude_request: tuple[int, str] | None = None,
         releasable_hbm: _HbmUsage | None = None, releasable_host: _HostUsage | None = None,
-    ) -> _GrantDecision:
+    ) -> _Decision:
         """Explain an atomic grant decision without mutating the ledger."""
         p = self.case.runtime.parallel
         ok = self._usage_budget_ok(hbm, host)
@@ -385,29 +443,17 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
                     host_shortfall = rep_diff
                     host_releasable = rep_host_base
         wakeable = (not ok) and recoverable
-        permanent = (not ok) and not recoverable
-        wake_events: list[_WakeEvent] = []
+        wake_events: list[_WakeGrant | _WakeReader | _WakeConsumer] = []
         if not ok:
-            for (rep, name), binding in sorted(self._grant_bindings.items()):
-                if rep not in affected_replicas or binding.get("event") is None:
-                    continue
-                wake_events.append({
-                    "kind": "grant", "name": name,
-                    "stage": binding["stage"],
-                    "rank": binding.get("rank"),
-                    "event": binding["event"],
-                })
+            for (rep, name), binding in sorted(self._grant_records.items()):
+                if rep in affected_replicas and binding.event.present:
+                    wake_events.append(_WakeGrant(name, binding.stage, binding.rank, binding.event.value))
             for (rep, grant), readers in sorted(self._grant_readers.items()):
                 if rep not in affected_replicas:
                     continue
                 for consumer, snapshot in sorted(readers.items()):
-                    if snapshot.get("event") is None:
-                        continue
-                    wake_events.append({
-                        "kind": "grant_reader", "grant": grant,
-                        "consumer": consumer,
-                        "event": snapshot["event"],
-                    })
+                    if snapshot.event.present:
+                        wake_events.append(_WakeReader(grant, consumer, snapshot.event.value))
             cohort_map = self._cohort_owner_ranks
             for (rep, request), holds in sorted(
                     self.async_consumer_holds.items()):
@@ -415,29 +461,14 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
                 if not (held_reps & affected_replicas) or (rep, request) == exclude_request:
                     continue
                 for consumer, hold in sorted(holds.items()):
-                    event = next((row.value for row in hold.binding_fields if row.name == "event"), None)
-                    if not isinstance(event, (Event, LocalBoundaryToken, str, int, float)):
-                        continue
-                    wake_events.append({
-                        "kind": "async_consumer", "request": request,
-                        "consumer": consumer, "event": event,
-                    })
-        return {
-            "ok": ok,
-            "reason": ("admitted" if ok else
-                       "waitable_release" if wakeable else
-                       "permanent_budget"),
-            "replica": replica,
-            "budget_version": self.budget_version,
-            "requested": tuple(spec["name"] for spec in parsed),
-            "wakeable": wakeable,
-            "permanent": permanent,
-            "shortfall_bytes_per_stage_rank": shortfall,
-            "releasable_bytes_per_stage_rank": releasable,
-            "host_shortfall_bytes": host_shortfall,
-            "host_releasable_bytes": host_releasable,
-            "wake_events": tuple(wake_events),
-        }
+                    if hold.event.present:
+                        wake_events.append(_WakeConsumer(request, consumer, hold.event.value))
+        return _Decision(
+            "admitted" if ok else "waitable_release" if wakeable else "permanent_budget",
+            replica, self.budget_version, tuple(spec.name for spec in parsed),
+            tuple(tuple(row) for row in shortfall), tuple(tuple(row) for row in releasable),
+            host_shortfall, host_releasable, tuple(wake_events),
+        )
 
     def grant_decision(
         self, replica: int, grants: Iterable[_GrantInput], *, stage: int = 0,
@@ -456,7 +487,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
             replica, grants, stage=stage, owner=owner, storage=storage,
             ranges=ranges, generation=generation, event=event,
             host_bytes=host_bytes)
-        return decision
+        return decision.to_wire()
 
     def grant_batch(
         self, replica: int, grants: Iterable[_GrantInput], *, stage: int = 0,
@@ -480,7 +511,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
             replica, grants, stage=stage, owner=owner, storage=storage,
             ranges=ranges, generation=generation, event=event,
             host_bytes=host_bytes)
-        if not decision["ok"]:
+        if not decision.ok:
             return False
         typed: dict[tuple[int, str], tuple[AllocationKey, ...]] = {}
         if self.ledger_domain is not None:
@@ -489,15 +520,14 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
             for spec in parsed:
                 bindings = self._typed_spec_bindings(replica, spec)
                 if bindings:
-                    plan.append((spec["name"], bindings))
+                    plan.append((spec.name, bindings))
             flat = tuple(
                 binding for _name, bindings in plan for binding in bindings)
             if flat:
                 grant = _Ledger.try_acquire(
                     self.runtime_state.value, flat,
                     holder=self._ledger_occurrence(
-                        replica, int(parsed[0]["stage"]),
-                        int(parsed[0].get("rank") or 0)),
+                        replica, parsed[0].stage, parsed[0].rank.value_or(0)),
                     at=self._ledger_boundary())
                 if not grant.granted:
                     return False
@@ -508,20 +538,11 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
                         if binding.key in granted)
         for spec in parsed:
             spec_ref = self._grant_ref(spec)
-            self._set_ref((replica, "grant", spec["name"]), (spec_ref,))
-            self.grants[(replica, spec["name"])] = tuple(
-                spec["bytes"] if index == spec["stage"] else 0.0
+            self._set_ref((replica, "grant", spec.name), (spec_ref,))
+            self.grants[(replica, spec.name)] = tuple(
+                spec.bytes if index == spec.stage else 0.0
                 for index in range(p.pp))
-            self.grant_hosts[(replica, spec["name"])] = spec["host_bytes"]
-            self._grant_bindings[(replica, spec["name"])] = {
-                "owner": spec["owner"], "storage": spec["storage"],
-                "tier": spec["tier"], "rank": spec["rank"],
-                "stage": spec["stage"], "ranges": spec["ranges"],
-                "generation": spec["generation"], "event": spec["event"],
-                "host_bytes": spec["host_bytes"],
-                "physical_key": spec["physical_key"],
-            }
-            self._grant_records[(replica, spec["name"])] = spec
+            self._grant_records[(replica, spec.name)] = spec
         self._typed_grants.update(typed)
         if parsed:
             self._sync_usage()
@@ -529,7 +550,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         return True
 
     def _remove_grant(
-        self, replica: int, name: str, binding: _GrantBinding, *,
+        self, replica: int, name: str, binding: _GrantRecord, *,
         sync: bool = True,
     ) -> float:
         before_hbm, before_host = self._state_usage()
@@ -543,8 +564,6 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         self._set_ref((replica, "grant", name), ())
         self._grant_records.pop((replica, name), None)
         self.grants.pop((replica, name), None)
-        self._grant_bindings.pop((replica, name), None)
-        self.grant_hosts.pop((replica, name), None)
         after_hbm, after_host = self._state_usage()
         released = self._freed_replica_hbm(replica, before_hbm, after_hbm)
         released_total = released + max(
@@ -560,10 +579,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
             self.budget_version += 1
         else:
             self._rebuild_grant_backings()
-        self.release_events.append({
-            "kind": "grant", "replica": replica, "name": name,
-            **_grant_binding_fields(binding), "released_bytes": released_total,
-        })
+        self.release_events.append(_Release(replica, released_total, binding))
         return released
 
     def release_grant(
@@ -575,17 +591,17 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         if record is None:
             return False
         if generation.present:
-            record_generation = record.get("generation")
+            record_generation = _slot_value(record.generation)
             if (record_generation is None
                     or generation.value != int(record_generation)):
                 return False
         if rank is not None:
-            record_rank = record.get("rank")
+            record_rank = _slot_value(record.rank)
             if record_rank is None or int(rank) != int(record_rank):
                 return False
-        if (event.present and event.value != record.get("event")):
+        if (event.present and event.value != _slot_value(record.event)):
             return False
-        self._remove_grant(replica, str(name), self._grant_bindings[key])
+        self._remove_grant(replica, str(name), record)
         return True
 
     def release_grants(self, replica: int, names: Iterable[str]) -> float:
@@ -597,7 +613,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
             if key not in self._grant_records:
                 continue
             released += self._remove_grant(
-                replica, str(name), self._grant_bindings[key],
+                replica, str(name), self._grant_records[key],
                 sync=False)
             changed = True
         if changed:
@@ -610,7 +626,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
         grants: list[dict[str, _HolderField]] = []
         for replica, name in sorted(self._grant_records):
             grants.append({"replica": replica, "name": name,
-                           **_grant_binding_fields(self._grant_bindings[(replica, name)])})
+                           **_grant_binding_fields(self._grant_records[(replica, name)])})
         return {
             "budget_version": self.budget_version,
             "grants": grants,
@@ -639,10 +655,10 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
             ],
             "grant_readers": [
                 {"replica": key[0], "grant": key[1], "consumer": consumer,
-                 "storage": snapshot.get("storage"),
-                 "generation": snapshot.get("generation"),
-                 "event": _event_report(snapshot["event"]),
-                 "ranges": snapshot.get("ranges")}
+                 "storage": _slot_value(snapshot.storage),
+                 "generation": _slot_value(snapshot.generation),
+                 "event": _event_report(_slot_value(snapshot.event)),
+                 "ranges": snapshot.ranges}
                 for key, readers in sorted(self._grant_readers.items())
                 for consumer, snapshot in sorted(readers.items())
             ],
@@ -650,9 +666,7 @@ class _MemoryGrantsMixin(_MemoryState, Protocol):
 
     def drain_release_events(self) -> tuple[dict[str, _ReleaseField], ...]:
         """Only real byte releases can wake another waiter."""
-        events = tuple(
-            event for event in self.release_events
-            if isinstance(size := event.get("released_bytes"), (int, float)) and size > 0.0)
+        events = tuple(_release_wire(event) for event in self.release_events if event.released_bytes > 0.0)
         self.release_events.clear()
         return events
 

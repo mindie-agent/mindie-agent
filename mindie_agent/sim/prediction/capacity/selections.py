@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan
@@ -26,18 +27,20 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.operators import AllocationEffect
 
 from ..runtime.contracts import Event, LocalBoundaryToken
-from .contracts import _union_bytes
+from .contracts import _slot_value, _union_bytes
 from .residency import (
-    _EffectBinding,
-    _GrantBinding,
     _GrantEvent,
+    _GrantRecord,
     _HbmUsage,
     _HoldEvent,
     _HostUsage,
     _MemoryState,
     _OnchipEffect,
+    _Release,
+    _SelectedRelease,
     _SharedKey,
     _SharedRecord,
+    _SharedRelease,
 )
 
 if TYPE_CHECKING:
@@ -61,9 +64,9 @@ def _shared_report_sort_key(item: tuple[_SharedKey, _SharedRecord]) -> tuple[int
 
 def _shared_report(record: _SharedRecord) -> Report:
     return {
-        "stages": record["stages"], "version": record["version"], "refs": record["refs"],
-        "owners": record["owners"], "storage": record["storage"], "rank": record["rank"],
-        "tier": record["tier"], "charged": record["charged"],
+        "stages": record.stages, "version": record.version, "refs": record.refs,
+        "owners": dict(record.owners), "storage": _slot_value(record.storage), "rank": _slot_value(record.rank),
+        "tier": record.tier, "charged": False,
     }
 
 
@@ -77,10 +80,10 @@ def _event_report(event: _GrantEvent) -> ReportValue:
 
 def _onchip_report(binding: _OnchipEffect) -> Report:
     return {
-        "pool": binding["pool"], "size": binding["size"], "units": binding["units"],
-        "rank": binding["rank"], "lifetime": binding["lifetime"], "owner": binding["owner"],
-        "storage": binding["storage"], "ranges": binding["ranges"], "generation": binding["generation"],
-        "event": _event_report(binding["event"]),
+        "pool": binding.pool, "size": binding.size, "units": binding.units,
+        "rank": None, "lifetime": binding.lifetime, "owner": _slot_value(binding.owner),
+        "storage": _slot_value(binding.storage), "ranges": binding.ranges, "generation": _slot_value(binding.generation),
+        "event": _event_report(_slot_value(binding.event)),
     }
 
 
@@ -169,12 +172,12 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
         return True
 
     @staticmethod
-    def _binding_report(binding: _GrantBinding) -> Report:
+    def _binding_report(binding: _GrantRecord) -> Report:
         return {
-            "owner": binding["owner"], "storage": binding["storage"], "tier": binding["tier"],
-            "rank": binding["rank"], "stage": binding["stage"], "generation": binding["generation"],
-            "ranges": binding["ranges"], "event": _event_report(binding["event"]),
-            "host_bytes": binding["host_bytes"], "physical_key": binding["physical_key"],
+            "owner": _slot_value(binding.owner), "storage": _slot_value(binding.storage), "tier": binding.tier,
+            "rank": _slot_value(binding.rank), "stage": binding.stage, "generation": _slot_value(binding.generation),
+            "ranges": _slot_value(binding.ranges), "event": _event_report(_slot_value(binding.event)),
+            "host_bytes": binding.host_bytes, "physical_key": binding.physical_key,
         }
 
     @staticmethod
@@ -210,7 +213,7 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
         )
         engine_caps: dict[str, float] = {}
         engine_units: dict[str, int] = {}
-        if isinstance(engine_pools, dict):
+        if engine_pools is not None:
             for k, val in engine_pools.items():
                 norm_k = self._canonical_onchip_pool(k)
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -218,7 +221,7 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
                     engine_caps[norm_k] = (
                         min(engine_caps[norm_k], cap_v) if norm_k in engine_caps else cap_v
                     )
-        if isinstance(engine_pool_units, dict):
+        if engine_pool_units is not None:
             for k, val in engine_pool_units.items():
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                     norm_k = self._canonical_onchip_pool(k)
@@ -226,7 +229,7 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
                     engine_units[norm_k] = (
                         min(engine_units[norm_k], u_v) if norm_k in engine_units else u_v
                     )
-        for die_idx, die in enumerate(dies):
+        for die in dies:
             buffers: dict[str, float] = {}
             for k, v in dict(die.buffers or ()).items():
                 norm_k = self._canonical_onchip_pool(k)
@@ -242,12 +245,9 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
             default_units = max(1, int(die.compute_units or 1))
             usage: dict[tuple[str, int], float] = {}
             for rec in stage_entries:
-                rec_rank = rec.get("rank")
-                if rec_rank is not None and self._account_rank(rec_rank) != die_idx:
-                    continue
-                pool_norm = self._canonical_onchip_pool(rec.get("pool", ""))
-                size = float(rec.get("size", 0.0))
-                units = tuple(int(u) for u in (rec.get("units") or (0,)))
+                pool_norm = self._canonical_onchip_pool(rec.pool)
+                size = rec.size
+                units = rec.units
                 hw_cap = buffers.get(pool_norm)
                 eng_cap = engine_caps.get(pool_norm)
                 caps = [c for c in (hw_cap, eng_cap) if c is not None]
@@ -301,7 +301,7 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
         old_names = set(self.selected_items.get((replica, stage), {}))
         old_drop = {(replica, "selected", stage, name) for name in old_names}
         items = dict(self.selected_items.get((replica, stage), {}))
-        bindings: dict[str, _EffectBinding] = {}
+        bindings: dict[str, Slot[_HoldEvent]] = {}
         staged_onchip = dict(self.onchip_effects)
         staged_released = set(self.selected_released)
         step_peaks: list[tuple[_HbmUsage, _HostUsage]] = []
@@ -323,16 +323,16 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
             if self._effect_is_onchip(effect):
                 if (replica, stage, name) in staged_onchip:
                     return False
-                staged_onchip[(replica, stage, name)] = {
-                    "pool": effect.pool,
-                    "size": float(effect.size),
-                    "units": tuple(int(u) for u in (effect.units or (0,))),
-                    "rank": None,
-                    "lifetime": effect.lifetime,
-                    "owner": owner, "storage": storage,
-                    "ranges": tuple(ranges) if ranges is not None else (),
-                    "generation": generation, "event": event,
-                }
+                staged_onchip[(replica, stage, name)] = _OnchipEffect(
+                    pool=effect.pool, size=float(effect.size),
+                    units=tuple(int(u) for u in (effect.units or (0,))),
+                    lifetime=effect.lifetime,
+                    owner=Slot.of(owner) if owner is not None else EMPTY_SLOT,
+                    storage=Slot.of(storage) if storage is not None else EMPTY_SLOT,
+                    ranges=tuple(ranges) if ranges is not None else (),
+                    generation=Slot.of(generation) if generation is not None else EMPTY_SLOT,
+                    event=Slot.of(event) if event is not None else EMPTY_SLOT,
+                )
                 if not self._onchip_budget_ok(replica, stage, staged_onchip):
                     return False
                 continue
@@ -347,14 +347,7 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
                 generation=Slot.of(generation) if generation is not None else EMPTY_SLOT,
                 ranges=Slot.of(tuple(ranges)) if ranges is not None else EMPTY_SLOT,
             )
-            bindings[name] = {
-                "owner": owner, "storage": storage,
-                "ranges": tuple(ranges) if ranges is not None else (),
-                "generation": generation, "event": event,
-                "pool": effect.pool,
-                "lifetime": effect.lifetime,
-                "condition": effect.condition,
-            }
+            bindings[name] = Slot.of(event) if event is not None else EMPTY_SLOT
             AllocationPlan(tuple(items.values())).resolve()
             step_refs = self._selected_refs(replica, stage, items)
             step_extra = [
@@ -448,10 +441,7 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
             0.0, float(before_host[replica]) - float(after_host[replica]),
         )
         if name is not None:
-            self.release_events.append({
-                "kind": "selected", "replica": replica, "stage": stage,
-                "name": name, "released_bytes": released,
-            })
+            self.release_events.append(_Release(replica, released, _SelectedRelease(stage, name)))
         for binding_key in list(self.effect_bindings):
             if (binding_key[0] == replica and binding_key[1] == stage
                     and binding_key[2] not in items):
@@ -477,9 +467,9 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
         if account_rank == 0:
             existing = self.shared_pages.get(base_key)
             if existing is None or (
-                self._account_rank(existing.get("rank")) == 0
-                and str(existing.get("storage") or "") == storage_norm
-                and str(existing.get("tier") or "hbm").lower() == tier_norm
+                self._account_rank(_slot_value(existing.rank)) == 0
+                and existing.storage.text_or() == storage_norm
+                and existing.tier.lower() == tier_norm
             ):
                 return base_key
         return full_key
@@ -505,18 +495,20 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
         key = self._shared_page_key(replica, rank, physical, storage, tier)
         existing = self.shared_pages.get(key)
         if existing is not None:
-            if ranges != existing["stages"]:
+            if ranges != existing.stages:
                 return False
-            existing["owners"][str(owner)] = existing["owners"].get(str(owner), 0) + 1
-            existing["refs"] += 1
-            existing["version"] = max(existing["version"], int(version))
+            owners = dict(existing.owners)
+            owners[owner] = owners.get(owner, 0) + 1
+            self.shared_pages[key] = replace(
+                existing, owners=owners, refs=existing.refs + 1, version=max(existing.version, int(version)),
+            )
             self.budget_version += 1
             return True
-        record: _SharedRecord = {
-            "stages": ranges, "version": int(version), "refs": 1,
-            "owners": {str(owner): 1}, "storage": storage,
-            "rank": rank, "tier": tier, "charged": False,
-        }
+        record = _SharedRecord(
+            ranges, int(version), 1, {owner: 1},
+            Slot.of(storage) if storage is not None else EMPTY_SLOT,
+            Slot.of(rank) if rank is not None else EMPTY_SLOT, tier,
+        )
         holder = (replica, "shared", key)
         refs = self._shared_ref(replica, physical, record)
         candidate = [(holder, refs)]
@@ -532,14 +524,16 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
     def release_shared_pages(self, replica: int, owner: str) -> bool:
         released = False
         for key, existing in list(self.shared_pages.items()):
-            if key[0] != replica or str(owner) not in existing.get("owners", {}):
+            if key[0] != replica or owner not in existing.owners:
                 continue
             released = True
-            existing["owners"][str(owner)] -= 1
-            if existing["owners"][str(owner)] <= 0:
-                del existing["owners"][str(owner)]
-            existing["refs"] -= 1
-            if existing["refs"] > 0:
+            owners = dict(existing.owners)
+            owners[owner] -= 1
+            if owners[owner] == 0:
+                del owners[owner]
+            remaining = replace(existing, owners=owners, refs=existing.refs - 1)
+            if remaining.refs > 0:
+                self.shared_pages[key] = remaining
                 self.budget_version += 1
                 continue
             before_hbm, before_host = self._state_usage()
@@ -550,10 +544,6 @@ class _MemorySelectionsMixin(_MemoryState, Protocol):
                 0.0, float(before_host[replica]) - float(after_host[replica]),
             )
             self._sync_usage()
-            self.release_events.append({
-                "kind": "shared", "replica": replica, "owner": owner,
-                "physical_key": key[1], **_shared_report(existing),
-                "released_bytes": freed,
-            })
+            self.release_events.append(_Release(replica, freed, _SharedRelease(owner, key[1], remaining)))
             self.budget_version += 1
         return released

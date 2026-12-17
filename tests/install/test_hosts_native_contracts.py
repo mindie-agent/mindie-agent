@@ -744,7 +744,7 @@ else:
     monkeypatch.setenv("PATH", str(binary.parent))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
     monkeypatch.setenv("MINDIE_DATA_HOME", str(data))
-    for name in ("mindie-agent", "mindie-optimize", "mindie-workflows", "unrelated"):
+    for name in ("mindie-agent", "mindie-swarm", "mindie-optimize", "mindie-workflows", "unrelated"):
         skill = cfg / "skills" / name / "SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_text(name, encoding="utf-8")
@@ -800,3 +800,186 @@ def test_macos_host_discovery_uses_info_plist(
     executable = _make_exec(contents / "MacOS" / "Native App", "#!/bin/sh\nexit 0\n")
     (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": executable.name}))
     assert hosts.get_host_installer(host_id, platform_kind=PlatformKind.DARWIN).detect().binary_path == executable
+
+
+# ---------------------------------------------------------------------------
+# ZCode native contract: nested mcp.servers schema, skills, plugin bundle, macOS app
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.tier0
+def test_zcode_generated_bundle_matches_native_plugin_and_mcp_contract() -> None:
+    """Compiled ZCode plugin emits valid .zcode-plugin/plugin.json, strict .mcp.json, 2 skills, and 0 hooks."""
+    zcode_dir = Path(__file__).resolve().parents[2] / "plugins" / "generated" / "zcode"
+    assert not (zcode_dir / "hooks.json").exists()
+
+    plugin_manifest = json.loads((zcode_dir / ".zcode-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin_manifest["name"] == "mindie-agent"
+    assert plugin_manifest["skills"] == "./skills"
+    assert plugin_manifest["mcpServers"] == "./.mcp.json"
+
+    mcp_doc = json.loads((zcode_dir / ".mcp.json").read_text(encoding="utf-8"))
+    srv = mcp_doc["mcpServers"]["mindie-agent"]
+    assert set(srv.keys()) <= hosts._ZCODE_ALLOWED_MCP_KEYS
+    assert srv["type"] == "stdio"
+    assert srv["enabled"] is True
+    assert srv["timeoutMs"] == 660000
+    assert "--host" in srv["args"] and "zcode" in srv["args"]
+
+    for skill_name in ("mindie-agent", "mindie-swarm"):
+        skill_path = zcode_dir / "skills" / skill_name / "SKILL.md"
+        assert skill_path.is_file(), f"Missing generated ZCode skill: {skill_path}"
+        text = skill_path.read_text(encoding="utf-8")
+        assert text.startswith("---\n")
+        frontmatter = yaml.safe_load(text.split("---\n", 2)[1])
+        assert frontmatter["name"] == skill_name
+        assert 0 < len(frontmatter["description"]) <= 1024
+        assert "user-invocable" not in frontmatter
+        assert "disable-slash-command" not in frontmatter
+        if skill_name == "mindie-swarm":
+            assert frontmatter.get("disable-model-invocation") is True
+        else:
+            assert "disable-model-invocation" not in frontmatter
+    assert not (zcode_dir / "skills" / "mindie-optimize").exists()
+    assert not (zcode_dir / "skills" / "mindie-workflows").exists()
+
+
+@pytest.mark.tier1
+def test_zcode_driver_lifecycle_strict_schema_verify_and_macos_app_detect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ZCodeHostInstaller merges nested mcp.servers safely, validates strict schema, detects ZCode.app, and uninstalls cleanly."""
+    zcode_home = tmp_path / "zcode_home"
+    data_home = tmp_path / "data_zcode"
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    zcode_bin = tmp_path / "zcode_bin"
+    zcode_cli = _make_exec(zcode_bin / "zcode", "#!/bin/sh\nexit 0\n")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("ZCODE_HOME", str(zcode_home))
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
+
+    # 1a. macOS ZCode.app detection via Info.plist (zero mocking; real ~/Applications bundle)
+    contents = fake_home / "Applications" / "ZCode.app" / "Contents"
+    zcode_app_exec = _make_exec(contents / "MacOS" / "ZCode", "#!/bin/sh\nexit 0\n")
+    (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "ZCode"}))
+
+    darwin_driver = hosts.ZCodeHostInstaller(platform_kind=PlatformKind.DARWIN)
+    darwin_det = darwin_driver.detect()
+    assert darwin_det.installed is True
+    assert darwin_det.binary_path is not None and darwin_det.binary_path.is_file()
+    if not Path("/Applications/ZCode.app/Contents/Info.plist").is_file():
+        assert darwin_det.binary_path == zcode_app_exec
+    else:
+        assert "ZCode.app" in str(darwin_det.binary_path)
+
+    # 1b. Cross-platform CLI detection via PATH
+    monkeypatch.setenv("PATH", str(zcode_bin))
+    driver = hosts.ZCodeHostInstaller(platform_kind=PlatformKind.LINUX)
+    det = driver.detect()
+    assert det.installed is True
+    assert det.binary_path == zcode_cli
+    assert det.config_dir == zcode_home
+    assert driver.verify_readonly(det).status == "not_installed"
+
+    # 2. Seed pre-existing ZCode cli/config.json + unrelated user skill
+    config_json = zcode_home / "cli" / "config.json"
+    config_json.parent.mkdir(parents=True, exist_ok=True)
+    config_json.write_text(
+        json.dumps(
+            {
+                "plugins": {"enabledPlugins": {"zcode-guide@zcode-plugins-official": True}},
+                "mcp": {"servers": {"user_tool": {"type": "stdio", "command": "/bin/echo", "enabled": True}}},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    user_skill = zcode_home / "skills" / "my-custom-skill" / "SKILL.md"
+    user_skill.parent.mkdir(parents=True, exist_ok=True)
+    user_skill.write_text("---\nname: my-custom-skill\ndescription: keep me\n---\n", encoding="utf-8")
+    for legacy_name in ("mindie-optimize", "mindie-workflows"):
+        legacy_skill = zcode_home / "skills" / legacy_name / "SKILL.md"
+        legacy_skill.parent.mkdir(parents=True, exist_ok=True)
+        legacy_skill.write_text(f"---\nname: {legacy_name}\n---\n", encoding="utf-8")
+
+    # Still reports not_installed when only user config exists.
+    assert driver.verify_readonly(det).status == "not_installed"
+
+    # 3. Plan + Apply with surface="all,workflow"
+    shim_res = shim.write_shim_and_wrapper(data_home=data_home)
+    plan = driver.plan(det, shim_path=shim_res.shim_path, signed_python=shim_res.signed_python, surface="all,workflow")
+    assert plan.hooks_count == 0
+    assert Path(plan.mcp_command[0]).is_absolute()
+    assert not any("${" in tok or "/runtimes/" in tok.replace("\\", "/") for tok in plan.mcp_command)
+
+    rcpt = driver.apply(plan, deadline=Deadline.from_timeout(10.0))
+    assert rcpt.outcome is OutcomeState.SUCCEEDED and rcpt.verified is True, rcpt.message
+    assert driver.verify_readonly(det).status == "healthy"
+    assert hosts.read_registered_surface(det, data_home=data_home) == "all,workflow"
+
+    merged = json.loads(config_json.read_text(encoding="utf-8"))
+    assert merged["plugins"]["enabledPlugins"] == {"zcode-guide@zcode-plugins-official": True}
+    assert merged["mcp"]["servers"]["user_tool"]["command"] == "/bin/echo"
+    srv = merged["mcp"]["servers"]["mindie-agent"]
+    assert set(srv.keys()) <= hosts._ZCODE_ALLOWED_MCP_KEYS
+    assert srv["type"] == "stdio" and srv["enabled"] is True and srv["timeoutMs"] == 660000
+    assert Path(srv["command"]).is_absolute()
+    assert not any("${" in str(v) for v in (srv["command"], *srv["args"]))
+    assert (data_home / "plugins" / "zcode" / ".zcode-plugin" / "plugin.json").is_file()
+    for name in ("mindie-agent", "mindie-swarm"):
+        assert (zcode_home / "skills" / name / "SKILL.md").is_file()
+    for legacy_name in ("mindie-optimize", "mindie-workflows"):
+        assert not (zcode_home / "skills" / legacy_name).exists()
+
+    # 4. Strict verify_readonly catches every ZCode-specific misconfiguration
+    good_doc = config_json.read_text(encoding="utf-8")
+
+    def _mutate(mutator: object) -> str:
+        doc = json.loads(good_doc)
+        assert callable(mutator)
+        mutator(doc["mcp"]["servers"]["mindie-agent"])
+        config_json.write_text(json.dumps(doc), encoding="utf-8")
+        return driver.verify_readonly(det).status
+
+    assert _mutate(lambda s: s.__setitem__("environment", {"FOO": "1"})) == "misconfigured"
+    assert _mutate(lambda s: s.__setitem__("enabled", False)) == "misconfigured"
+    assert _mutate(lambda s: s.__setitem__("command", "python3")) == "misconfigured"
+    assert _mutate(lambda s: s.__setitem__("timeoutMs", 30000)) == "misconfigured"
+    assert _mutate(lambda s: s.__setitem__("args", ["/opt/mindie/runtime/runtimes/slot-1/mindie_shim.py"])) == "stale_pointer"
+    config_json.write_text(good_doc, encoding="utf-8")
+    assert driver.verify_readonly(det).status == "healthy"
+
+    # Missing skill triggers misconfigured
+    missing_skill = zcode_home / "skills" / "mindie-swarm" / "SKILL.md"
+    saved_skill = missing_skill.read_text(encoding="utf-8")
+    missing_skill.unlink()
+    assert driver.verify_readonly(det).status == "misconfigured"
+    missing_skill.write_text(saved_skill, encoding="utf-8")
+    assert driver.verify_readonly(det).status == "healthy"
+
+    # 5. Corrupt config.json fails closed without clobbering file
+    config_json.write_text("{corrupt", encoding="utf-8")
+    fail_rcpt = driver.apply(plan, deadline=Deadline.from_timeout(10.0))
+    assert fail_rcpt.outcome is OutcomeState.FAILED
+    assert config_json.read_text(encoding="utf-8") == "{corrupt"
+    config_json.write_text(good_doc, encoding="utf-8")
+
+    # 6. Clean uninstall preserves user MCP servers, plugins.enabledPlugins, and user skills
+    un_rcpt = driver.uninstall(det, dry_run=False)
+    assert un_rcpt.outcome is OutcomeState.SUCCEEDED
+    assert driver.verify_readonly(det).status == "not_installed"
+    after = json.loads(config_json.read_text(encoding="utf-8"))
+    assert after["plugins"]["enabledPlugins"] == {"zcode-guide@zcode-plugins-official": True}
+    assert after["mcp"]["servers"] == {"user_tool": {"type": "stdio", "command": "/bin/echo", "enabled": True}}
+    assert user_skill.is_file()
+    for name in ("mindie-agent", "mindie-swarm", "mindie-optimize", "mindie-workflows"):
+        assert not (zcode_home / "skills" / name).exists()
+    assert not (data_home / "plugins" / "zcode").exists()

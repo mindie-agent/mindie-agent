@@ -24,11 +24,13 @@ from mindie_agent.sim.ir.leaf_linkage import ScalePlane, TensorPortContract
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import GroupedMatrixParams, MatrixKernelSpec
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_enums import AccessDirection
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import GROUPED_MOE_DESCRIPTOR
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig
+from tests.sim._support.modes import ObservedStage
 
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
@@ -97,14 +99,31 @@ def test_a3_w4a8_non_fused_gmm2_uses_msd_with_nonempty_bias_and_skips_empty_expe
     bias_port = TensorPortContract("bias", "ND", DTypeCode.FP32, (2, 7168), (32, 7168), 2 * 7168 * 4, 32 * 7168 * 4)
     act_scale_port = TensorPortContract("activation_scales", "ND", DTypeCode.FP32, (2,), (2,), 8, 8)
     msd_leaf, msd_us = _simulate(_A3, spec, rows, ports=(bias_port, act_scale_port))
-    fake_leaf, fake_us = _simulate(_A3, spec, rows)
+    unpacked_leaf, unpacked_us = _simulate(_A3, spec, rows)
 
     msd_ids = [stage.stage_id for stage in msd_leaf.stages]
     assert "split_input" in msd_ids
     assert "unpack_bank" not in msd_ids
-    assert "unpack_bank" in [stage.stage_id for stage in fake_leaf.stages]
-    assert msd_leaf.total_work.hbm_read_bytes < fake_leaf.total_work.hbm_read_bytes / 10.0
-    assert msd_us < fake_us / 15.0
+    assert ObservedStage.UNPACK_BANK.value in [stage.stage_id for stage in unpacked_leaf.stages]
+    # The standalone S8S4 prepass sees the resident tensor. Its successor
+    # reads the two live INT8 matrices irrespective of the empty expert count.
+    elements = len(rows) * spec.n * spec.k
+    unpack = next(s for s in unpacked_leaf.stages if s.stage_id == ObservedStage.UNPACK_BANK.value)
+    assert [(a.direction, a.logical_bytes) for a in unpack.hbm_accesses] == [
+        (AccessDirection.READ.value, elements // 2), (AccessDirection.WRITE.value, elements),
+    ]
+    compact, _ = _simulate(_A3, spec, (1, 1))
+    extra = 30 * spec.n * spec.k
+    # ScaleProcess visits every resident bank. The kernel unpacks UINT64
+    # channel scales to BF16 before live experts reload their channels.
+    channels = 30 * spec.n
+    scales = next(s for s in unpacked_leaf.stages if s.stage_id == ObservedStage.UNPACK_CHANNEL_SCALES.value)
+    assert [a.logical_bytes for a in scales.hbm_accesses] == [len(rows) * spec.n * b for b in (8, 2)]
+    assert unpacked_leaf.total_work.hbm_read_bytes - compact.total_work.hbm_read_bytes == extra // 2 + 30 * 8 + channels * 8
+    assert unpacked_leaf.total_work.hbm_write_bytes - compact.total_work.hbm_write_bytes == extra + channels * 2
+    assert unpacked_leaf.total_work.total_aic_flops == compact.total_work.total_aic_flops
+    assert msd_leaf.total_work.hbm_read_bytes < unpacked_leaf.total_work.hbm_read_bytes
+    assert msd_us < unpacked_us
     # Non-fused A3 MSD reads activation_scales during reload_partials for scale conservation.
     scale_reads = sum(
         access.logical_bytes
@@ -301,3 +320,18 @@ def test_routed_grouped_w8a8_and_a3_bf16_use_panel_pipeline_overlap() -> None:
     )
     a3_bf16, _ = _simulate(_A3, bf16, (64, 64))
     assert len([s for s in a3_bf16.stages if s.stage_id == "load" or s.stage_id.startswith("load_")]) > 1
+
+
+def test_s8s4_unpack_charges_int4_and_int8_nz_tails_independently() -> None:
+    # [17, 65] spans two 16-row slabs. C0 is 64 packed INT4 values,
+    # whereas the unpacked INT8 destination uses C0=32.
+    spec = MatrixKernelSpec(
+        variant="grouped_gemm", n=17, k=65,
+        dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT4,
+        compute_dtype=DTypeCode.INT8, output_dtype=DTypeCode.BF16,
+        layout_b="FRACTAL_NZ", transpose_b=True,
+    )
+    program, _ = _simulate(_A3, spec, (1, 0))
+    unpack = next(s for s in program.stages if s.stage_id == ObservedStage.UNPACK_BANK.value)
+    assert [a.logical_bytes for a in unpack.hbm_accesses] == [2 * 32 * 128 // 2, 2 * 32 * 96]
+    assert program.memory_delta.workspace_peak_bytes >= 2 * 32 * 96

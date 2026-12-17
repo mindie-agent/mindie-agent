@@ -13,13 +13,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.contracts.signatures import (
     observed_contract,
     observed_contract_diagnostic,
     observed_contract_scope,
 )
+from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.profiler.sources.normalized import kernel_rows
 
 FIXTURES = Path(__file__).parent / "fixtures"

@@ -56,6 +56,7 @@ from ..fusion_regions import lookup_or
 from ..physical_recipe_base import build_plan
 from ..program.binding import _MetadataValue as _MetadataValue
 from ..program.binding import _ServiceCurve as _ServiceCurve
+from ..values.iteration_work import iteration_wire_bytes as _node_wire_bytes
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.bindings import PrimitiveTableBinding
@@ -144,13 +145,6 @@ def mark_no_rev_collective_logical(nodes: tuple[LogicalOpNode, ...]) -> None:
 
 
 mark_no_rev_collective = mark_no_rev_collective_logical
-
-
-def _node_wire_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.wire_bytes.present:
-        return float(node.sharding.wire_bytes.value)
-    work = node.execution.lowering.resource_work
-    return float(work.value.hccl_bytes) if (work.present and work.value.hccl_bytes > 0.0) else 0.0
 
 
 def _node_primary_dtype(node: LogicalOpNode) -> str:

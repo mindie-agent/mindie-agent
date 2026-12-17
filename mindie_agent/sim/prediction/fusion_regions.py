@@ -49,6 +49,8 @@ from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 
+from .values.iteration_work import iteration_resource_work as iteration_resource_work
+
 _COLLECTIVE_FAMILIES = frozenset({
     "allgather", "reduce_scatter", "allreduce", "alltoall", "alltoallv", "all_to_all", "all_to_allv",
     "broadcast", "gather", "scatter", "send", "recv", "sendrecv", "send_recv", "allgatherv",

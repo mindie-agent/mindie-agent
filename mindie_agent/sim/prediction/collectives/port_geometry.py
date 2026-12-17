@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
@@ -387,8 +388,12 @@ def _resolve_collective_shape_logical(node: LogicalOpNode, width: int) -> tuple[
         return (typed_in[0] * width, *typed_in[1:]) if (typed_in and width > 1) else ()
     if fam == "alltoall" and width > 1:
         if _collective_axis(node).strip().lower() == "dcp_a2a" and raw:
+            eb = _resolve_collective_elem_bytes(node)
+            api_b = node.execution.memory.api_bytes_per_rank.value_or(0.0)
+            if raw[0] == width and eb > 0.0 and api_b > 0.0 and math.isclose(math.prod(raw) * eb, api_b):
+                return (width, *raw)
             if node.execution.memory.row_bytes.present:
-                eb, row_bytes = _resolve_collective_elem_bytes(node), node.execution.memory.row_bytes.value
+                row_bytes = node.execution.memory.row_bytes.value
                 if eb > 0.0 and row_bytes % eb == 0:
                     return (width, width, *raw[:-1], int(row_bytes // eb))
             return (width, width, *raw)

@@ -10,13 +10,12 @@
 
 """Unified Layer-3 CLI surface for `mindie[-agent] workflow <subcommand>`.
 
-[Role] Exposes all 10 resumable workflow subcommands (`profile-capture`, `calibrate-stack`,
-`model-advisor`, `model-ceiling`, `status`, `list`, `inspect`, `resume`, `reconcile`, `abort`)
-on `core.cli_kit` with canonical `mindie.result/1` JSON output, zero-I/O `mindie-cli-schema/1`,
-and standard structured exit codes `{0, 1, 2, 3, 4, 10, 11, 130}`.
+[Role] Exposes the 7 resumable workflow subcommands (`calibrate-stack`, `status`,
+`list`, `inspect`, `resume`, `reconcile`, `abort`) on `core.cli_kit` with canonical
+`mindie.result/1` JSON output, zero-I/O `mindie-cli-schema/1`, and structured exit
+codes `{0, 1, 2, 3, 4, 10, 11, 130}`.
 [Invariants]
-- Strictly lazy imports of sibling workflow runners (`profile_capture`, `calibrate_stack`,
-  `model_advisor`, `model_ceiling`) and `mindie_profiler.abi.hardware_presets` inside `def`.
+- Strictly lazy imports of `calibrate_stack` inside `def`.
 - Zero `torch` / `torch_npu` / `mindie_sim` imports; zero `_data/` mutations.
 - `status`, `list`, `inspect`, `--dry-run`, `--schema`, and `--help` perform 0 disk writes
   (including zero spill file creation even when `$MINDIE_DATA_HOME/campaigns` does not exist).
@@ -29,16 +28,14 @@ and standard structured exit codes `{0, 1, 2, 3, 4, 10, 11, 130}`.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import math
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import Any, TextIO
 
 from mindie_agent.core.cli_kit import (
     EXIT_USAGE_ERROR,
@@ -62,17 +59,15 @@ from mindie_agent.core.outcome import (
     SubmissionState,
 )
 from mindie_agent.core.result import InputRepairHint, ToolResult
-from mindie_agent.integrations.api import DEFAULT_SERVING_STACK, SUPPORTED_SERVING_STACKS
+from mindie_agent.integrations.api import DEFAULT_SERVING_STACK
 from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
-    CampaignError,
     CampaignNotFoundError,
     CampaignReconcileRequiredError,
     CampaignSpecMismatchError,
     CampaignState,
     CampaignSummary,
-    ModelCeilingOptions,
     ReconcileResult,
     UnitState,
     WorkflowRunOptions,
@@ -94,10 +89,7 @@ __all__ = (
 )
 
 SUBCOMMANDS: tuple[str, ...] = (
-    "profile-capture",
     "calibrate-stack",
-    "model-advisor",
-    "model-ceiling",
     "status",
     "list",
     "inspect",
@@ -107,25 +99,8 @@ SUBCOMMANDS: tuple[str, ...] = (
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SHAPE_PAIR_RE = re.compile(r"^\s*(\d+)\s*[xX:]\s*(\d+)\s*$")
 _NO_SPILL_THRESHOLD: int = SUMMARY_MAX_BYTES + 4096
-_PROFILE_CAPTURE_MODES: tuple[str, ...] = (
-    "msprof",
-    "offline_msprof",
-    "framework_torch_npu",
-    "cann9_mspti_fast",
-    "cann9_aclprof_deep",
-    "online_http",
-)
 _CALIBRATE_PROFILES: tuple[str, ...] = ("quick", "standard", "full")
-_CEILING_DEPLOYMENT_MODES: tuple[str, ...] = (
-    "colocated",
-    "pd_disaggregated",
-    "pd_prefill",
-    "pd_decode",
-    "compare_colocated_vs_pd",
-)
-_CEILING_SOLVE_MODES: tuple[str, ...] = ("modeling", "simulation", "analytical")
 _WORKFLOW_TYPE_CHOICES: tuple[str, ...] = tuple(item.value for item in WorkflowType)
 _CAMPAIGN_STATE_CHOICES: tuple[str, ...] = tuple(item.value for item in CampaignState)
 _RESOLVED_STATE_MAP: Mapping[str, UnitState] = {
@@ -135,15 +110,11 @@ _RESOLVED_STATE_MAP: Mapping[str, UnitState] = {
     "terminal": UnitState.FAILED_TERMINAL,
     "failed_terminal": UnitState.FAILED_TERMINAL,
 }
-_SIM_UNAVAILABLE_REMEDIATION = "Verify the simulation installation with `mindie doctor`."
 _ROOT_USAGE = (
     "usage: mindie-agent workflow <subcommand> [options]\n\n"
-    "Resumable Ascend NPU engineering workflows.\n\n"
+    "Resumable Ascend NPU calibration workflow.\n\n"
     "subcommands:\n"
-    "  profile-capture  Resumable offline/CANN9/HTTP profiling capture and analysis\n"
     "  calibrate-stack  Resumable Framework x CANN x SKU calibration bundle pipeline\n"
-    "  model-advisor    Zero-tensor-I/O safetensors scan, HBM budget, and launch sheets\n"
-    "  model-ceiling    Pure-CPU theoretical roofline / causal SLA & PD Pareto ceiling\n"
     "  status           Read-only campaign status snapshot (0 disk writes)\n"
     "  list             Read-only list of campaigns under state-dir (0 disk writes)\n"
     "  inspect          Read-only campaign stages/units/attempts inspector (0 disk writes)\n"
@@ -260,64 +231,6 @@ def _resolve_resume_option(
     return bool(raw_resume), resolved_id
 
 
-def _parse_workers_arg(raw: str) -> int | Literal["auto"]:
-    if raw == "auto":
-        return raw
-    error = "workers must be 'auto' or an integer in 1..32"
-    try:
-        workers = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(error) from exc
-    if not 1 <= workers <= 32:
-        raise argparse.ArgumentTypeError(error)
-    return workers
-
-
-def _parse_shapes_arg(raw_shapes: str) -> list[dict[str, Any]]:
-    text = raw_shapes.strip()
-    if not text:
-        raise InputPayloadError(
-            "--shapes must not be empty.",
-            error_code="INVALID_ARGUMENTS",
-            remediation="Pass shapes as '1x1024,4x2048' or a JSON array of shape objects.",
-        )
-    if text.startswith("["):
-        try:
-            loaded = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise InputPayloadError(
-                f"Invalid JSON in --shapes: {exc.msg}",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Pass valid JSON array (e.g. '[{\"batch\":1,\"seq\":1024}]') or '1x1024,4x2048'.",
-            ) from exc
-        if not isinstance(loaded, list) or not all(isinstance(item, dict) for item in loaded):
-            raise InputPayloadError(
-                "--shapes JSON payload must be a list of objects.",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Pass a JSON list of shape dicts or comma-separated '<batch>x<seq>' pairs.",
-            )
-        return loaded
-
-    parsed: list[dict[str, Any]] = []
-    for part in text.split(","):
-        match = _SHAPE_PAIR_RE.match(part)
-        if match is None:
-            raise InputPayloadError(
-                f"Invalid shape token {part!r} in --shapes.",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Use '<batch>x<seq>' comma-separated pairs (e.g. '1x1024,4x2048') or JSON.",
-            )
-        batch, seq = int(match.group(1)), int(match.group(2))
-        if batch < 1 or seq < 1:
-            raise InputPayloadError(
-                f"Shape dimensions must be >= 1, got {part!r}.",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Provide positive batch and sequence lengths.",
-            )
-        parsed.append({"batch": batch, "seq": seq})
-    return parsed
-
-
 def _parse_resolved_state(raw_value: str) -> UnitState:
     key = raw_value.strip().lower()
     mapped = _RESOLVED_STATE_MAP.get(key)
@@ -369,31 +282,6 @@ def _add_common_output_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--state-dir", type=Path, default=None, help="Override campaigns state directory.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit canonical mindie.result/1 JSON.")
     parser.add_argument("--schema", action="store_true", help="Emit mindie-cli-schema/1 manifest and exit.")
-
-
-def _build_profile_capture_parser(
-    *, stdout: TextIO | None = None, stderr: TextIO | None = None
-) -> _WorkflowArgumentParser:
-    p = _WorkflowArgumentParser(
-        prog="mindie-agent workflow profile-capture",
-        description="Resumable Ascend profiling capture (msprof, torch_npu, CANN 9.x MSPTI/aclprof, online HTTP).",
-        stdout=stdout,
-        stderr=stderr,
-    )
-    p.add_argument("--spec", default=None, help="Path to YAML/JSON mindie-profile-capture-spec/1 file.")
-    p.add_argument("--mode", choices=_PROFILE_CAPTURE_MODES, default=None, help="Capture mode override.")
-    p.add_argument("--host", "--target", dest="host", default=None, help="Target host alias or 'local'.")
-    p.add_argument("--command", default=None, help="Workload command string to profile.")
-    p.add_argument("--endpoint", default=None, help="Online server endpoint URL for online_http capture.")
-    p.add_argument("--shapes", default=None, help="Shapes grid ('1x1024,4x2048' or JSON list).")
-    p.add_argument("--out", "--output", dest="out", type=Path, default=None, help="Output directory for captured traces.")
-    p.add_argument("--summary-out", type=Path, default=None, help="Explicit output path for campaign summary JSON.")
-    p.add_argument("--campaign-id", "--campaign", dest="campaign_id", default=None, help="Explicit campaign identifier.")
-    p.add_argument("--resume", nargs="?", const=True, default=False, help="Resume existing campaign.")
-    p.add_argument("--max-failures", type=int, default=None, help="Circuit-breaker max failed units (>=1).")
-    p.add_argument("--dry-run", action="store_true", help="Validate plan and cache hits with 0 disk/NPU writes.")
-    _add_common_output_flags(p)
-    return p
 
 
 def _build_calibrate_stack_parser(
@@ -454,217 +342,6 @@ def _build_calibrate_stack_parser(
     p.add_argument("--offline", action="store_true", help="Fit archived primitive measurements without live NPU probes.")
     p.add_argument("--fit-capture", type=Path, action="append", default=[], help="Qualified primitive capture archive file (repeatable).")
     p.add_argument("--model", help="Model configuration or catalog ID for Stage 4 comparison.")
-    _add_common_output_flags(p)
-    return p
-
-
-def _build_model_advisor_parser(
-    *, stdout: TextIO | None = None, stderr: TextIO | None = None
-) -> _WorkflowArgumentParser:
-    p = _WorkflowArgumentParser(
-        prog="mindie-agent workflow model-advisor",
-        description="Zero-tensor-I/O checkpoint inspection, per-rank HBM attribution, and deployment launch sheets.",
-        stdout=stdout,
-        stderr=stderr,
-    )
-    p.add_argument("--model", default=None, help="Local/remote model directory or config.json path.")
-    p.add_argument("--host", default=None, help="Optional remote host alias for 1-RTT SSH checkpoint header scan.")
-    p.add_argument(
-        "--target",
-        default="auto",
-        help="Compute execution target for causal simulation: 'auto' (remote-first when available), 'local', or host alias.",
-    )
-    p.add_argument(
-        "--force-local",
-        "--local",
-        dest="force_local",
-        action="store_true",
-        help="Override heavy local workload guard and run causal simulation locally (RAM/swap breaker still enforced).",
-    )
-    p.add_argument("--sku", "--skus", dest="sku", default="Ascend910B4-1", help="Target Ascend chip SKU or alias.")
-    p.add_argument("--sku-memory-gb", type=float, default=None, help="Explicit per-die HBM capacity in GiB.")
-    p.add_argument(
-        "--num-cards",
-        "--num-devices",
-        dest="num_cards",
-        type=int,
-        default=8,
-        help="Number of Ascend dies per node (>=1).",
-    )
-    p.add_argument("--num-nodes", type=int, default=1, help="Number of nodes (>=1).")
-    p.add_argument("--max-model-len", type=int, default=4096, help="Maximum context length in tokens (>=1).")
-    p.add_argument("--max-num-seqs", type=int, default=64, help="Maximum concurrent sequences (>=1).")
-    p.add_argument("--prompt-tokens", type=int, help="Prompt tokens per request.")
-    p.add_argument("--output-tokens", type=int, help="Generated tokens per request.")
-    p.add_argument("--ttft-slo-ms", type=float, help="Time-to-first-token objective in milliseconds.")
-    p.add_argument("--tpot-slo-ms", type=float, help="Time-per-output-token objective in milliseconds.")
-    p.add_argument("--dtype", default="auto", help="Weight/activation dtype or 'auto'.")
-    p.add_argument("--quant", default="auto", help="Quantization recipe override or 'auto'.")
-    p.add_argument(
-        "--kv-dtype",
-        "--kv-cache-dtype",
-        dest="kv_dtype",
-        default="auto",
-        help="KV-cache dtype override or 'auto'.",
-    )
-    p.add_argument("--stack", default=DEFAULT_SERVING_STACK, help=f"Target serving stack ({', '.join(SUPPORTED_SERVING_STACKS[:3])}).")
-    p.add_argument(
-        "--calibration-bundle",
-        type=Path,
-        default=None,
-        help="Optional user-space calibration_bundle.v1.json file or directory (auto-discovered if omitted).",
-    )
-    p.add_argument(
-        "--no-auto-calibration",
-        action="store_true",
-        help="Disable automatic calibration bundle discovery under $MINDIE_DATA_HOME/calibrations/.",
-    )
-    p.add_argument(
-        "--allow-cross-sku-overlay",
-        action="store_true",
-        help="Explicitly allow applying a mismatched-SKU calibration bundle (stamps warning provenance).",
-    )
-    p.add_argument(
-        "--deployment-mode",
-        default="colocated",
-        help="Deployment topology mode (colocated, pd_disaggregated, pd_prefill, pd_decode).",
-    )
-    p.add_argument(
-        "--analytical-only",
-        "--analytical-preview",
-        dest="analytical_only",
-        action="store_true",
-        help="Compatibility alias for canonical solver modeling mode.",
-    )
-    p.add_argument(
-        "--allow-unverified-model",
-        action="store_true",
-        help="Explicitly allow an unverified bare model identifier not listed in the model catalog.",
-    )
-    p.add_argument(
-        "--out",
-        "--output",
-        dest="out",
-        type=Path,
-        default=None,
-        help="Output directory for advisor report & launch sheets.",
-    )
-    p.add_argument("--summary-out", type=Path, default=None, help="Explicit output path for campaign summary JSON.")
-    p.add_argument("--campaign-id", "--campaign", dest="campaign_id", default=None, help="Explicit campaign identifier.")
-    p.add_argument("--resume", nargs="?", const=True, default=False, help="Resume existing campaign.")
-    p.add_argument("--dry-run", action="store_true", help="Validate plan with 0 disk/NPU writes.")
-    p.add_argument("--workers", type=int, choices=range(1, 33), default=1, metavar="1..32",
-                   help="Maximum simulator workers.")
-    p.add_argument("--budget-s", type=float, help="Time budget in seconds for advisor simulation.")
-    p.add_argument("--retry-failed", action="store_true", help="Re-queue retryable ranking on resume.")
-    _add_common_output_flags(p)
-    return p
-
-
-def _build_model_ceiling_parser(
-    *, stdout: TextIO | None = None, stderr: TextIO | None = None
-) -> _WorkflowArgumentParser:
-    p = _WorkflowArgumentParser(
-        prog="mindie-agent workflow model-ceiling",
-        description="Pure-CPU theoretical roofline and causal SLA/PD Pareto ceiling evaluation.",
-        stdout=stdout,
-        stderr=stderr,
-    )
-    p.add_argument("--model", default=None, help="Model ID, local checkpoint/config.json, or model_blueprint.v1.json.")
-    p.add_argument("--sku", default=None, help="Target Ascend chip SKU or alias (default: Ascend910B4-1 if --skus omitted).")
-    p.add_argument("--skus", default=None, help="Comma-separated Ascend chip SKUs or aliases for multi-SKU Pareto comparison.")
-    p.add_argument(
-        "--target",
-        "--host",
-        dest="target",
-        default="auto",
-        help="Compute execution target: 'auto' (remote-first CPU pool when available), 'local', or host alias.",
-    )
-    p.add_argument(
-        "--force-local",
-        "--local",
-        dest="force_local",
-        action="store_true",
-        help="Override heavy local workload guard and run multi-cell search locally (RAM/swap breaker still enforced).",
-    )
-    p.add_argument("--budget-s", type=float, help="Time budget in seconds for the whole ceiling sweep.")
-    p.add_argument("--allow-slow-local", action="store_true", help="Admit a slow local ceiling sweep.")
-    p.add_argument(
-        "--deployment-mode",
-        default="colocated",
-        help="Explicit deployment mode: colocated, pd_disaggregated, pd_prefill, pd_decode, or compare_colocated_vs_pd ('auto' forbidden).",
-    )
-    p.add_argument(
-        "--num-devices",
-        "--num-cards",
-        dest="num_devices",
-        default="8",
-        help="Comma-separated positive Ascend die counts (default: '8').",
-    )
-    p.add_argument("--max-model-len", type=int, help="Maximum prompt plus output length in tokens.")
-    p.add_argument("--contexts", default=None, help="Comma-separated 'PROMPT:OUTPUT' pairs (e.g. '4096:1024,32768:2048').")
-    p.add_argument("--ttft-sla-ms", default=None, help="Comma-separated TTFT SLA targets in ms.")
-    p.add_argument("--tpot-sla-ms", default=None, help="Comma-separated TPOT SLA targets in ms.")
-    p.add_argument("--quant", default="from-blueprint", help="Weight quantization recipe override or 'from-blueprint'.")
-    p.add_argument(
-        "--kv-cache-dtype",
-        "--kv-dtype",
-        dest="kv_cache_dtype",
-        default="auto",
-        help="KV-cache dtype override or 'auto'.",
-    )
-    p.add_argument("--stack", choices=SUPPORTED_SERVING_STACKS, default=DEFAULT_SERVING_STACK, help="Target serving stack.")
-    p.add_argument(
-        "--solve-mode",
-        choices=_CEILING_SOLVE_MODES,
-        default="modeling",
-        help="Ceiling solver mode: modeling (default), simulation, or analytical (alias for modeling).",
-    )
-    p.add_argument(
-        "--calibration-bundle",
-        type=Path,
-        default=None,
-        help="Optional user-space calibration_bundle.v1.json file or directory (auto-discovered if omitted).",
-    )
-    p.add_argument(
-        "--no-auto-calibration",
-        action="store_true",
-        help="Disable automatic calibration bundle discovery under $MINDIE_DATA_HOME/calibrations/.",
-    )
-    p.add_argument(
-        "--allow-cross-sku-overlay",
-        action="store_true",
-        help="Explicitly allow applying a mismatched-SKU calibration bundle (stamps warning provenance).",
-    )
-    p.add_argument(
-        "--analytical-preview",
-        "--analytical-only",
-        dest="solve_mode",
-        action="store_const",
-        const="analytical_preview",
-        help="Report the analytical ceiling without running the causal sweep.",
-    )
-    p.add_argument(
-        "--allow-unverified-model",
-        action="store_true",
-        help="Explicitly allow an unverified bare model identifier not listed in the model catalog.",
-    )
-    p.add_argument(
-        "--out",
-        "--output",
-        dest="out",
-        type=Path,
-        default=None,
-        help="Output file or directory for ceiling report.",
-    )
-    p.add_argument("--summary-out", type=Path, default=None, help="Explicit output path for campaign summary JSON.")
-    p.add_argument("--campaign-id", "--campaign", dest="campaign_id", default=None, help="Explicit campaign identifier.")
-    p.add_argument("--resume", nargs="?", const=True, default=False, help="Resume existing model-ceiling campaign.")
-    p.add_argument("--retry-failed", action="store_true", help="Re-queue FAILED_RETRYABLE cells when resuming.")
-    p.add_argument("--max-failures", type=int, default=None, help="Circuit-breaker max failed cells (>=1).")
-    p.add_argument("--dry-run", action="store_true", help="Compute preview with 0 disk writes.")
-    p.add_argument("--workers", type=_parse_workers_arg, default=None, metavar="auto|1..32",
-                   help="Maximum simulator workers (default: auto for model-ceiling).")
     _add_common_output_flags(p)
     return p
 
@@ -740,22 +417,7 @@ def _build_resume_parser(
         action="store_true",
         help="Confirm operator reconciliation before resuming campaigns with reconciled external state.",
     )
-    p.add_argument(
-        "--target",
-        default=None,
-        help="Optional compute placement override for model-advisor/model-ceiling resume ('auto', 'local', or host alias).",
-    )
-    p.add_argument(
-        "--force-local",
-        "--local",
-        dest="force_local",
-        action="store_true",
-        help="Override persisted placement to run locally on resume (model-advisor/model-ceiling).",
-    )
-    p.add_argument("--workers", type=_parse_workers_arg, default=None, metavar="auto|1..32",
-                   help="Maximum simulator workers (default: auto for model-ceiling).")
     p.add_argument("--dry-run", action="store_true", help="Preview persisted cache and retry eligibility.")
-    p.add_argument("--budget-s", type=float, help="New simulation campaign budget in seconds.")
     _add_common_output_flags(p)
     return p
 
@@ -799,7 +461,7 @@ def _build_abort_parser(
 def build_root_parser(
     *, stdout: TextIO | None = None, stderr: TextIO | None = None
 ) -> _WorkflowArgumentParser:
-    """Build top-level parser exposing all 10 workflow subcommands for `--schema` and help."""
+    """Build top-level parser exposing the 7 calibration workflow subcommands for `--schema` and help."""
     root = _WorkflowArgumentParser(
         prog="mindie-agent workflow",
         description="Unified daemonless resumable Ascend NPU workflow CLI.",
@@ -816,8 +478,6 @@ def build_root_parser(
 
 def _summary_to_tool_result(summary: CampaignSummary, *, op_id: str) -> ToolResult[dict[str, Any]]:
     payload = summary.to_dict()
-    if summary.workflow_type is WorkflowType.MODEL_CEILING and summary.domain_verdict is not None:
-        payload["domain_outcome"] = summary.domain_verdict.value
     code = ExitCode(normalize_exit_code(summary.exit_code))
     if code is ExitCode.OK:
         return ToolResult(
@@ -909,27 +569,6 @@ def _summary_to_tool_result(summary: CampaignSummary, *, op_id: str) -> ToolResu
     )
 
 
-def _advisor_tool_result(summary: CampaignSummary, *, op_id: str) -> ToolResult[dict[str, Any]]:
-    result = _summary_to_tool_result(summary, op_id=op_id)
-    if result.payload is None:
-        return result
-    report = next((artifact for artifact in summary.artifacts if artifact.kind == "advisor_report"), None)
-    if report is None:
-        return result
-    raw = Path(report.path).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != report.sha256:
-        raise CampaignError("Advisor report digest differs from the ledger", error_code="CAMPAIGN_ARTIFACT_CORRUPT")
-    content = json.loads(raw)
-    payload = {
-        **result.payload,
-        **{key: content[key] for key in (
-            "domain_outcome", "serving_plan", "infeasible_receipt", "coverage_receipt", "calibration_overlay",
-            "recommended", "infeasible_reason",
-        ) if key in content},
-    }
-    return replace(result, payload=payload)
-
-
 def _format_summary_text(payload: Mapping[str, Any]) -> str:
     counts = payload.get("counts") or {}
     cid_label = payload.get("campaign_id") or "<ephemeral-dry-run>"
@@ -944,10 +583,8 @@ def _format_summary_text(payload: Mapping[str, Any]) -> str:
     ]
     if payload.get("domain_verdict"):
         lines.append(f"  result={payload['domain_verdict']} exit={payload['domain_exit_code']}")
-    if recommendation := payload.get("recommended"):
-        lines.append(f"  recommended strategy {recommendation['strategy_id']}")
     for artifact in payload.get("artifacts", ()):
-        if artifact["kind"] in {"advisor_report", "ceiling_report", "calibration_bundle"}:
+        if artifact["kind"] == "calibration_bundle":
             lines.append(f"  {artifact['kind']} {artifact['path']}")
     if payload.get("message"):
         lines.append(f"  message: {payload['message']}")
@@ -1064,100 +701,6 @@ def _raise_module_unavailable(workflow_type: WorkflowType) -> None:
     )
 
 
-def _cmd_profile_capture(
-    argv: Sequence[str], *, stdout: TextIO | None, stderr: TextIO | None
-) -> int:
-    as_json = scan_cli_modes(argv)[0]
-    parser = _build_profile_capture_parser(stdout=stdout, stderr=stderr)
-    parsed = parse_with_exit_guard(parser, argv)
-    if isinstance(parsed, int):
-        return parsed
-    as_json = bool(parsed.as_json or as_json)
-    op_id = generate_op_id()
-    try:
-        resume_flag, campaign_id = _resolve_resume_option(parsed.resume, parsed.campaign_id)
-        if resume_flag and campaign_id is None:
-            raise InputPayloadError(
-                "--resume requires an explicit campaign ID (pass `--resume <campaign_id>` or `--campaign-id <id>`).",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Run `mindie-agent workflow list` and pass `--resume <campaign_id>`.",
-            )
-        max_failures = _validate_positive_int(parsed.max_failures, flag="--max-failures")
-        summary_out = _resolve_summary_out_path(parsed.out, parsed.summary_out)
-        options = WorkflowRunOptions(
-            state_dir=parsed.state_dir,
-            campaign_id=campaign_id,
-            resume=resume_flag,
-            max_failures=max_failures,
-            dry_run=bool(parsed.dry_run),
-            out_path=summary_out,
-        )
-        kwargs: dict[str, Any] = {}
-        if parsed.mode is not None:
-            kwargs["mode"] = "msprof" if parsed.mode == "offline_msprof" else str(parsed.mode)
-        if parsed.host is not None:
-            kwargs["host"] = str(parsed.host)
-        if parsed.command is not None:
-            kwargs["command"] = str(parsed.command)
-        if parsed.endpoint is not None:
-            kwargs["endpoint"] = str(parsed.endpoint)
-        if parsed.shapes is not None:
-            kwargs["shapes"] = _parse_shapes_arg(str(parsed.shapes))
-        if parsed.out is not None:
-            kwargs["output_dir"] = str(parsed.out)
-
-        has_explicit_spec_inputs = parsed.spec is not None or any(
-            k in kwargs for k in ("mode", "host", "command", "endpoint", "shapes")
-        )
-        if resume_flag and campaign_id is not None and not has_explicit_spec_inputs:
-            cdir = resolve_campaigns_root(parsed.state_dir) / campaign_id
-            existing = status_campaign(cdir)
-            if existing is None:
-                raise CampaignNotFoundError(campaign_id, cdir)
-            if existing.workflow_type is not WorkflowType.PROFILE_CAPTURE:
-                raise CampaignSpecMismatchError(
-                    campaign_id,
-                    f"existing campaign has workflow_type={existing.workflow_type.value!r}, expected 'profile-capture'",
-                    error_code="CAMPAIGN_WORKFLOW_MISMATCH",
-                )
-            resumer = _import_workflow_callable("mindie_agent.workflows.profile_capture", "resume_profile_capture")
-            if resumer is not None:
-                summary = resumer(campaign_id, options=options)
-            elif DEFAULT_WORKFLOW_REGISTRY.has(WorkflowType.PROFILE_CAPTURE):
-                summary = DEFAULT_WORKFLOW_REGISTRY.resolve(WorkflowType.PROFILE_CAPTURE)(
-                    options, {"campaign_id": campaign_id, "resume": True}
-                )
-            else:
-                _raise_module_unavailable(WorkflowType.PROFILE_CAPTURE)
-                raise AssertionError("unreachable")
-        else:
-            runner = _import_workflow_callable("mindie_agent.workflows.profile_capture", "run_profile_capture")
-            if runner is not None:
-                summary = runner(parsed.spec, options=options, **kwargs)
-            elif DEFAULT_WORKFLOW_REGISTRY.has(WorkflowType.PROFILE_CAPTURE):
-                summary = DEFAULT_WORKFLOW_REGISTRY.resolve(WorkflowType.PROFILE_CAPTURE)(
-                    options, {"spec": parsed.spec, **kwargs}
-                )
-            else:
-                _raise_module_unavailable(WorkflowType.PROFILE_CAPTURE)
-                raise AssertionError("unreachable")
-    except TimeoutError as exc:
-        return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
-    except Exception as exc:
-        return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
-
-    res = _summary_to_tool_result(summary, op_id=op_id)
-    threshold = _NO_SPILL_THRESHOLD if parsed.dry_run else SUMMARY_MAX_BYTES
-    return emit_tool_result(
-        res,
-        as_json=as_json,
-        text_renderer=_format_summary_text,
-        spill_threshold_bytes=threshold,
-        stdout=stdout,
-        stderr=stderr,
-    )
-
-
 def _cmd_calibrate_stack(
     argv: Sequence[str], *, stdout: TextIO | None, stderr: TextIO | None
 ) -> int:
@@ -1267,367 +810,6 @@ def _cmd_calibrate_stack(
             else:
                 _raise_module_unavailable(WorkflowType.CALIBRATE_STACK)
                 raise AssertionError("unreachable")
-    except TimeoutError as exc:
-        return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
-    except Exception as exc:
-        return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
-
-    res = _summary_to_tool_result(summary, op_id=op_id)
-    threshold = _NO_SPILL_THRESHOLD if parsed.dry_run else SUMMARY_MAX_BYTES
-    return emit_tool_result(
-        res,
-        as_json=as_json,
-        text_renderer=_format_summary_text,
-        spill_threshold_bytes=threshold,
-        stdout=stdout,
-        stderr=stderr,
-    )
-
-
-def _cmd_model_advisor(
-    argv: Sequence[str], *, stdout: TextIO | None, stderr: TextIO | None
-) -> int:
-    as_json = scan_cli_modes(argv)[0]
-    parser = _build_model_advisor_parser(stdout=stdout, stderr=stderr)
-    parsed = parse_with_exit_guard(parser, argv)
-    if isinstance(parsed, int):
-        return parsed
-    as_json = bool(parsed.as_json or as_json)
-    op_id = generate_op_id()
-    try:
-        resume_flag, campaign_id = _resolve_resume_option(parsed.resume, parsed.campaign_id)
-        if resume_flag and campaign_id is None:
-            raise InputPayloadError(
-                "--resume requires an explicit campaign ID (pass `--resume <campaign_id>` or `--campaign-id <id>`).",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Run `mindie-agent workflow list` and pass `--resume <campaign_id>`.",
-            )
-        sku_mem_gb = _validate_positive_float(parsed.sku_memory_gb, flag="--sku-memory-gb")
-        num_cards = _validate_positive_int(parsed.num_cards, flag="--num-cards") or 8
-        num_nodes = _validate_positive_int(parsed.num_nodes, flag="--num-nodes") or 1
-        max_model_len = _validate_positive_int(parsed.max_model_len, flag="--max-model-len") or 4096
-        max_num_seqs = _validate_positive_int(parsed.max_num_seqs, flag="--max-num-seqs") or 64
-
-        if not parsed.model and not (resume_flag and campaign_id):
-            raise InputPayloadError(
-                "Missing required --model for `workflow model-advisor`.",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Pass --model <local_dir|config.json|host:/remote/dir>.",
-                input_repair=(
-                    InputRepairHint(
-                        field="--model",
-                        problem="Missing required --model option",
-                        expected="Local/remote model directory or config.json path",
-                        suggestion="Specify --model <path>.",
-                        example="mindie-agent workflow model-advisor --model /models/qwen3 --sku Ascend910B4-1 --json",
-                    ),
-                ),
-            )
-
-        summary_out = _resolve_summary_out_path(parsed.out, parsed.summary_out)
-        options = WorkflowRunOptions(
-            state_dir=parsed.state_dir,
-            campaign_id=campaign_id,
-            workers=parsed.workers,
-            resume=resume_flag,
-            retry_failed=parsed.retry_failed,
-            dry_run=bool(parsed.dry_run),
-            allow_cross_sku_overlay=bool(parsed.allow_cross_sku_overlay),
-            out_path=summary_out,
-        )
-        call_kwargs: dict[str, Any] = {
-            "model": parsed.model,
-            "budget_s": _validate_positive_float(parsed.budget_s, flag="--budget-s"),
-            "host": parsed.host,
-            "target": str(parsed.target),
-            "force_local": bool(parsed.force_local),
-            "sku": str(parsed.sku),
-            "sku_memory_gb": sku_mem_gb,
-            "num_cards": num_cards,
-            "num_nodes": num_nodes,
-            "max_model_len": max_model_len,
-            "max_num_seqs": max_num_seqs,
-            "prompt_tokens": _validate_positive_int(parsed.prompt_tokens, flag="--prompt-tokens"),
-            "output_tokens": _validate_positive_int(parsed.output_tokens, flag="--output-tokens"),
-            "ttft_slo_ms": _validate_positive_float(parsed.ttft_slo_ms, flag="--ttft-slo-ms"),
-            "tpot_slo_ms": _validate_positive_float(parsed.tpot_slo_ms, flag="--tpot-slo-ms"),
-            "dtype": str(parsed.dtype),
-            "quant": str(parsed.quant),
-            "kv_dtype": str(parsed.kv_dtype),
-            "stack": str(parsed.stack),
-            "calibration_bundle": parsed.calibration_bundle,
-            "auto_calibration": not bool(parsed.no_auto_calibration),
-            "allow_cross_sku_overlay": bool(parsed.allow_cross_sku_overlay),
-            "deployment_mode": str(parsed.deployment_mode),
-            "allow_unverified_model": bool(parsed.allow_unverified_model),
-            "out_dir": parsed.out,
-        }
-        if parsed.analytical_only:
-            call_kwargs["use_sim"] = False
-        if resume_flag and campaign_id:
-            cdir = resolve_campaigns_root(parsed.state_dir) / campaign_id
-            existing = status_campaign(cdir)
-            if existing is None:
-                raise CampaignNotFoundError(campaign_id, cdir)
-            if existing.workflow_type is not WorkflowType.MODEL_ADVISOR:
-                raise CampaignSpecMismatchError(
-                    campaign_id,
-                    f"existing campaign has workflow_type={existing.workflow_type.value!r}, expected 'model-advisor'",
-                    error_code="CAMPAIGN_WORKFLOW_MISMATCH",
-                )
-            resumer = _import_workflow_callable("mindie_agent.workflows.model_advisor", "resume_model_advisor")
-            explicit_target = _has_explicit_flag(argv, "--target")
-            explicit_local = _has_explicit_flag(argv, "--force-local", "--local")
-            if resumer is not None:
-                res_kwargs: dict[str, Any] = {
-                    "options": options,
-                    "budget_s": call_kwargs["budget_s"],
-                }
-                if explicit_target:
-                    res_kwargs["target"] = str(parsed.target)
-                if explicit_local:
-                    res_kwargs["force_local"] = True
-                if parsed.out is not None:
-                    res_kwargs["out_dir"] = parsed.out
-                if parsed.calibration_bundle is not None:
-                    res_kwargs["calibration_bundle"] = parsed.calibration_bundle
-                if parsed.no_auto_calibration:
-                    res_kwargs["auto_calibration"] = False
-                if parsed.allow_cross_sku_overlay:
-                    res_kwargs["allow_cross_sku_overlay"] = True
-                if parsed.analytical_only:
-                    res_kwargs["use_sim"] = False
-                if _has_explicit_flag(argv, "--deployment-mode"):
-                    res_kwargs["deployment_mode"] = str(parsed.deployment_mode)
-                explicit_inputs = {
-                    "model": ("--model",), "host": ("--host",), "sku": ("--sku", "--skus"),
-                    "sku_memory_gb": ("--sku-memory-gb",), "num_cards": ("--num-cards", "--num-devices"),
-                    "num_nodes": ("--num-nodes",), "max_model_len": ("--max-model-len",),
-                    "max_num_seqs": ("--max-num-seqs",), "prompt_tokens": ("--prompt-tokens",),
-                    "output_tokens": ("--output-tokens",), "ttft_slo_ms": ("--ttft-slo-ms",),
-                    "tpot_slo_ms": ("--tpot-slo-ms",), "dtype": ("--dtype",), "quant": ("--quant",),
-                    "kv_dtype": ("--kv-dtype", "--kv-cache-dtype"), "stack": ("--stack",),
-                }
-                res_kwargs.update({
-                    key: call_kwargs[key] for key, flags in explicit_inputs.items() if _has_explicit_flag(argv, *flags)
-                })
-                summary = resumer(campaign_id, **res_kwargs)
-            elif DEFAULT_WORKFLOW_REGISTRY.has(WorkflowType.MODEL_ADVISOR):
-                reg_params: dict[str, Any] = {"campaign_id": campaign_id, "resume": True}
-                if explicit_target:
-                    reg_params["target"] = str(parsed.target)
-                if explicit_local:
-                    reg_params["force_local"] = True
-                if parsed.out is not None:
-                    reg_params["out_dir"] = parsed.out
-                if parsed.calibration_bundle is not None:
-                    reg_params["calibration_bundle"] = parsed.calibration_bundle
-                if parsed.no_auto_calibration:
-                    reg_params["auto_calibration"] = False
-                if parsed.allow_cross_sku_overlay:
-                    reg_params["allow_cross_sku_overlay"] = True
-                if parsed.analytical_only:
-                    reg_params["use_sim"] = False
-                if _has_explicit_flag(argv, "--deployment-mode"):
-                    reg_params["deployment_mode"] = str(parsed.deployment_mode)
-                summary = DEFAULT_WORKFLOW_REGISTRY.resolve(WorkflowType.MODEL_ADVISOR)(options, reg_params)
-            else:
-                _raise_module_unavailable(WorkflowType.MODEL_ADVISOR)
-                raise AssertionError("unreachable")
-        else:
-            runner = _import_workflow_callable("mindie_agent.workflows.model_advisor", "run_model_advisor")
-            if runner is not None:
-                summary = runner(options=options, **call_kwargs)
-            elif DEFAULT_WORKFLOW_REGISTRY.has(WorkflowType.MODEL_ADVISOR):
-                summary = DEFAULT_WORKFLOW_REGISTRY.resolve(WorkflowType.MODEL_ADVISOR)(options, call_kwargs)
-            else:
-                _raise_module_unavailable(WorkflowType.MODEL_ADVISOR)
-                raise AssertionError("unreachable")
-        res = _advisor_tool_result(summary, op_id=op_id)
-    except TimeoutError as exc:
-        return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
-    except Exception as exc:
-        return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
-
-    threshold = _NO_SPILL_THRESHOLD if parsed.dry_run else SUMMARY_MAX_BYTES
-    return emit_tool_result(
-        res,
-        as_json=as_json,
-        text_renderer=_format_summary_text,
-        spill_threshold_bytes=threshold,
-        stdout=stdout,
-        stderr=stderr,
-    )
-
-
-def _cmd_model_ceiling(
-    argv: Sequence[str], *, stdout: TextIO | None, stderr: TextIO | None
-) -> int:
-    as_json = scan_cli_modes(argv)[0]
-    parser = _build_model_ceiling_parser(stdout=stdout, stderr=stderr)
-    parsed = parse_with_exit_guard(parser, argv)
-    if isinstance(parsed, int):
-        return parsed
-    as_json = bool(parsed.as_json or as_json)
-    op_id = generate_op_id()
-
-    try:
-        dep_mode = str(parsed.deployment_mode).strip().lower()
-        if dep_mode not in _CEILING_DEPLOYMENT_MODES:
-            problem = (
-                "Explicit --deployment-mode='auto' is forbidden; model-ceiling never guesses deployment topology."
-                if dep_mode == "auto"
-                else f"Unsupported --deployment-mode={parsed.deployment_mode!r}."
-            )
-            raise InputPayloadError(
-                problem,
-                error_code="INVALID_DEPLOYMENT_MODE",
-                remediation=f"Pass --deployment-mode with one of: {', '.join(_CEILING_DEPLOYMENT_MODES)}.",
-                input_repair=(
-                    InputRepairHint(
-                        field="--deployment-mode",
-                        problem=problem,
-                        expected=" | ".join(_CEILING_DEPLOYMENT_MODES),
-                        suggestion="Specify an explicit deployment mode such as --deployment-mode colocated.",
-                    ),
-                ),
-            )
-
-        resume_flag, campaign_id = _resolve_resume_option(parsed.resume, parsed.campaign_id)
-        if resume_flag and campaign_id is None:
-            raise InputPayloadError(
-                "--resume requires an explicit campaign ID (pass `--resume <campaign_id>` or `--campaign-id <id>`).",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Run `mindie-agent workflow list` and pass `--resume <campaign_id>`.",
-            )
-        max_failures = _validate_positive_int(parsed.max_failures, flag="--max-failures")
-
-        def _emit_sim_unavailable() -> int:
-            fail_res: ToolResult[None] = ToolResult(
-                outcome=OutcomeState.FAILED,
-                op_id=op_id,
-                payload=None,
-                submission=SubmissionState.NOT_SENT,
-                is_error=True,
-                exit_code=ExitCode.PRECONDITION_DENIED,
-                error_code="SIM_ENGINE_UNAVAILABLE",
-                message="Causal simulation engine (`mindie_sim`) is required for `workflow model-ceiling`.",
-                remediation=_SIM_UNAVAILABLE_REMEDIATION,
-                reportable=False,
-                effect_state=EffectState.NOT_APPLIED,
-                original_error="SIM_ENGINE_UNAVAILABLE",
-                retryable=False,
-            )
-            return emit_tool_result(
-                fail_res,
-                as_json=as_json,
-                spill_threshold_bytes=_NO_SPILL_THRESHOLD,
-                stdout=stdout,
-                stderr=stderr,
-            )
-
-        summary_out = _resolve_summary_out_path(parsed.out, parsed.summary_out)
-        options = ModelCeilingOptions(
-            state_dir=parsed.state_dir,
-            campaign_id=campaign_id,
-            resume=resume_flag,
-            retry_failed=bool(parsed.retry_failed),
-            max_failures=max_failures,
-            dry_run=bool(parsed.dry_run),
-            allow_cross_sku_overlay=bool(parsed.allow_cross_sku_overlay),
-            out_path=summary_out,
-            budget_s=parsed.budget_s,
-            allow_slow_local=parsed.allow_slow_local,
-        )
-
-        # Dispatch causal engine when installed; fail closed with exit 10 SIM_ENGINE_UNAVAILABLE if absent.
-        if resume_flag and campaign_id is not None:
-            resumer = _import_workflow_callable("mindie_agent.workflows.model_ceiling", "resume_model_ceiling")
-            if resumer is None:
-                return _emit_sim_unavailable()
-            cdir = resolve_campaigns_root(parsed.state_dir) / campaign_id
-            existing = status_campaign(cdir)
-            if existing is None:
-                raise CampaignNotFoundError(campaign_id, cdir)
-            if existing.workflow_type is not WorkflowType.MODEL_CEILING:
-                raise CampaignSpecMismatchError(
-                    campaign_id,
-                    f"existing campaign has workflow_type={existing.workflow_type.value!r}, expected 'model-ceiling'",
-                    error_code="CAMPAIGN_WORKFLOW_MISMATCH",
-                )
-            res_kwargs: dict[str, Any] = {
-                "options": options,
-                "requested_workers": parsed.workers or "auto",
-                "out_dir": parsed.out,
-            }
-            if _has_explicit_flag(argv, "--target", "--host"):
-                res_kwargs["target"] = str(parsed.target)
-            if _has_explicit_flag(argv, "--force-local", "--local"):
-                res_kwargs["force_local"] = True
-            explicit_inputs = {
-                "model": ("--model",), "sku": ("--sku",), "skus": ("--skus",),
-                "deployment_mode": ("--deployment-mode",), "num_devices": ("--num-devices", "--num-cards"),
-                "contexts": ("--contexts",), "ttft_sla_ms": ("--ttft-sla-ms",),
-                "tpot_sla_ms": ("--tpot-sla-ms",), "quant": ("--quant",),
-                "kv_cache_dtype": ("--kv-cache-dtype", "--kv-dtype"), "stack": ("--stack",),
-                "solve_mode": ("--solve-mode", "--analytical-only", "--analytical-preview"),
-                "max_model_len": ("--max-model-len",),
-                "calibration_bundle": ("--calibration-bundle",),
-            }
-            res_kwargs.update({
-                key: getattr(parsed, key) for key, flags in explicit_inputs.items() if _has_explicit_flag(argv, *flags)
-            })
-            summary = resumer(campaign_id, **res_kwargs)
-        else:
-            runner = _import_workflow_callable("mindie_agent.workflows.model_ceiling", "run_model_ceiling")
-            if runner is None:
-                return _emit_sim_unavailable()
-            if not parsed.model or not str(parsed.model).strip():
-                raise InputPayloadError(
-                    "Missing required --model for `workflow model-ceiling`.",
-                    error_code="INVALID_ARGUMENTS",
-                    remediation="Pass --model <model_id|model_dir|config.json|model_blueprint.v1.json>.",
-                    input_repair=(
-                        InputRepairHint(
-                            field="--model",
-                            problem="Missing required --model argument",
-                            expected="Model identifier or local metadata path",
-                            suggestion="Specify --model <path-or-id>.",
-                        ),
-                    ),
-                )
-            sku_arg = str(parsed.sku) if parsed.sku is not None else (None if parsed.skus else "Ascend910B4-1")
-            raw_quant = str(parsed.quant).strip()
-            quant_val = None if raw_quant.lower() in ("", "from-blueprint", "auto", "none") else raw_quant
-            raw_kv = str(parsed.kv_cache_dtype).strip()
-            kv_cache_val = None if raw_kv.lower() in ("", "auto", "none") else raw_kv
-            call_kwargs: dict[str, Any] = {
-                "model": parsed.model,
-                "max_model_len": parsed.max_model_len,
-                "sku": sku_arg,
-                "skus": parsed.skus,
-                "target": str(parsed.target),
-                "force_local": bool(parsed.force_local),
-                "deployment_mode": dep_mode,
-                "num_devices": str(parsed.num_devices),
-                "contexts": parsed.contexts,
-                "quant": quant_val,
-                "kv_cache_dtype": kv_cache_val,
-                "stack": str(parsed.stack),
-                "solve_mode": str(parsed.solve_mode),
-                "calibration_bundle": parsed.calibration_bundle,
-                "auto_calibration": not bool(parsed.no_auto_calibration),
-                "allow_cross_sku_overlay": bool(parsed.allow_cross_sku_overlay),
-                "allow_unverified_model": bool(parsed.allow_unverified_model),
-                "out_dir": parsed.out,
-                "options": options,
-                "requested_workers": parsed.workers or "auto",
-            }
-            if parsed.ttft_sla_ms is not None:
-                call_kwargs["ttft_sla_ms"] = str(parsed.ttft_sla_ms)
-            if parsed.tpot_sla_ms is not None:
-                call_kwargs["tpot_sla_ms"] = str(parsed.tpot_sla_ms)
-            summary = runner(**call_kwargs)
     except TimeoutError as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
     except Exception as exc:
@@ -1832,7 +1014,7 @@ def _cmd_resume(
         options = WorkflowRunOptions(
             state_dir=parsed.state_dir,
             campaign_id=campaign_id,
-            workers=parsed.workers if isinstance(parsed.workers, int) else 1,
+            workers=1,
             resume=True,
             dry_run=parsed.dry_run,
             retry_failed=bool(parsed.retry_failed),
@@ -1841,54 +1023,20 @@ def _cmd_resume(
             reconcile_confirmed=bool(parsed.reconcile_confirmed),
         )
         resume_routes: Mapping[WorkflowType, tuple[str, str]] = {
-            WorkflowType.PROFILE_CAPTURE: ("mindie_agent.workflows.profile_capture", "resume_profile_capture"),
             WorkflowType.CALIBRATE_STACK: ("mindie_agent.workflows.calibrate_stack", "resume_calibrate_stack"),
-            WorkflowType.MODEL_ADVISOR: ("mindie_agent.workflows.model_advisor", "resume_model_advisor"),
-            WorkflowType.MODEL_CEILING: ("mindie_agent.workflows.model_ceiling", "resume_model_ceiling"),
         }
         mod_name, attr_name = resume_routes[current.workflow_type]
         resumer = _import_workflow_callable(mod_name, attr_name)
-        explicit_target = _has_explicit_flag(argv, "--target")
-        explicit_local = _has_explicit_flag(argv, "--force-local", "--local")
-        placement_kwargs: dict[str, Any] = {}
-        if current.workflow_type is WorkflowType.MODEL_CEILING:
-            placement_kwargs["requested_workers"] = parsed.workers or "auto"
-        if explicit_target or explicit_local:
-            if current.workflow_type not in (WorkflowType.MODEL_ADVISOR, WorkflowType.MODEL_CEILING):
-                raise InputPayloadError(
-                    f"Placement override flags (--target/--local/--force-local) on `workflow resume` are only "
-                    f"supported for model-advisor and model-ceiling campaigns (got {current.workflow_type.value!r}).",
-                    error_code="INVALID_ARGUMENTS",
-                    remediation="Remove --target/--local/--force-local when resuming non-simulation workflows.",
-                )
-            if explicit_target:
-                placement_kwargs["target"] = str(parsed.target)
-            if explicit_local:
-                placement_kwargs["force_local"] = True
-        if parsed.budget_s is not None:
-            if current.workflow_type not in {WorkflowType.MODEL_CEILING, WorkflowType.MODEL_ADVISOR}:
-                raise InputPayloadError("--budget-s requires a simulation campaign.", error_code="INVALID_ARGUMENTS")
-            placement_kwargs["budget_s"] = _validate_positive_float(parsed.budget_s, flag="--budget-s")
         if resumer is not None:
-            summary = resumer(campaign_id, options=options, **placement_kwargs)
+            summary = resumer(campaign_id, options=options)
         elif DEFAULT_WORKFLOW_REGISTRY.has(current.workflow_type):
             summary = DEFAULT_WORKFLOW_REGISTRY.resolve(current.workflow_type)(
-                options, {"campaign_id": campaign_id, "resume": True, **placement_kwargs}
-            )
-        elif current.workflow_type is WorkflowType.MODEL_CEILING:
-            raise PreconditionError(
-                error_code="SIM_ENGINE_UNAVAILABLE",
-                message="Causal simulation engine (`mindie_sim`) is required to resume `model-ceiling`.",
-                remediation=_SIM_UNAVAILABLE_REMEDIATION,
+                options, {"campaign_id": campaign_id, "resume": True}
             )
         else:
             _raise_module_unavailable(current.workflow_type)
             raise AssertionError("unreachable")
-        res = (
-            _advisor_tool_result(summary, op_id=op_id)
-            if summary.workflow_type is WorkflowType.MODEL_ADVISOR
-            else _summary_to_tool_result(summary, op_id=op_id)
-        )
+        res = _summary_to_tool_result(summary, op_id=op_id)
     except TimeoutError as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
     except Exception as exc:
@@ -1996,10 +1144,7 @@ def _cmd_abort(
 
 
 _DISPATCH: Mapping[str, Callable[..., int]] = {
-    "profile-capture": _cmd_profile_capture,
     "calibrate-stack": _cmd_calibrate_stack,
-    "model-advisor": _cmd_model_advisor,
-    "model-ceiling": _cmd_model_ceiling,
     "status": _cmd_status,
     "list": _cmd_list,
     "inspect": _cmd_inspect,

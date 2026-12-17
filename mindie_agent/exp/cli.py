@@ -71,11 +71,14 @@ from mindie_agent.core.platform import resolve_exp_ledger_path
 from mindie_agent.core.result import ToolResult, attach_receipt_warning
 from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.exp.api import (
+    DEFAULT_CEILING_CONVERGENCE_RATIO,
     EXP_RECORD_SCHEMA,
+    JOURNAL_LAYERS,
     AbGateVerdict,
     ExperimentFingerprint,
     ExperimentRecord,
     LoadedNativeLib,
+    SearchFrontier,
     TrialMeasurement,
 )
 from mindie_agent.exp.evaluator import (
@@ -86,6 +89,7 @@ from mindie_agent.exp.evaluator import (
     parse_run_status,
     validate_record_evidence_schema,
 )
+from mindie_agent.exp.journal import SearchJournal
 from mindie_agent.exp.ledger import (
     CampaignSelection,
     EvidenceIntent,
@@ -205,6 +209,95 @@ def _task_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
                            help="Confirm that this worker and its outstanding jobs have stopped")
 
 
+def _journal_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("add", "Add a hypothesis node to a multi-island optimization journal"),
+        ("update", "Update status, metric, premises, or prune reason of a journal node"),
+        ("invalidate", "Invalidate an empirical premise and auto-reopen pruned/blocked nodes"),
+        ("list", "List journal nodes filtered by island or status"),
+        ("frontier", "Summarize island portfolio, 3-layer stack coverage, and stopping readiness"),
+        ("critic", "Record an independent Red-Team Critic checkpoint verdict"),
+    ):
+        p = actions.add_parser(action, parents=[common], help=help_text)
+        p.add_argument("--campaign", required=True, help="Campaign identifier")
+        if action in ("add", "update"):
+            p.add_argument("--node", required=True, help="Unique node ID within the campaign")
+            p.add_argument(
+                "--status",
+                choices=("open", "active", "supported", "pruned", "blocked", "reopened"),
+                default="open" if action == "add" else None,
+                help="Node lifecycle status",
+            )
+            p.add_argument("--metric", type=float, default=None, help="Observed primary metric value")
+            p.add_argument(
+                "--premise",
+                action="append",
+                default=[],
+                help="Falsifiable premise this node or pruning decision depends on (repeatable)",
+            )
+            p.add_argument("--prune-reason", default=None, help="Why a node was pruned or blocked")
+            p.add_argument("--note", default="" if action == "add" else None, help="Concise structured note")
+        if action == "add":
+            p.add_argument("--island", required=True, help="Structurally distinct paradigm/island label")
+            p.add_argument("--layer", choices=JOURNAL_LAYERS, required=True, help="Stack layer targeted")
+            p.add_argument("--hypothesis", required=True, help="Falsifiable optimization hypothesis")
+            p.add_argument("--parent", default=None, help="Optional parent node ID in the search tree")
+        elif action == "invalidate":
+            p.add_argument("--premise", required=True, help="Premise substring or key invalidated by evidence")
+            p.add_argument("--reason", required=True, help="Observed empirical fact invalidating the premise")
+        elif action == "list":
+            p.add_argument("--island", default=None, help="Filter by island label")
+            p.add_argument(
+                "--status",
+                choices=("open", "active", "supported", "pruned", "blocked", "reopened"),
+                default=None,
+                help="Filter by status",
+            )
+        elif action == "frontier":
+            p.add_argument(
+                "--direction",
+                choices=("maximize", "minimize"),
+                default="maximize",
+                help="Primary metric optimization direction",
+            )
+            p.add_argument(
+                "--ceiling-target-ratio",
+                dest="ceiling_target_ratio",
+                type=float,
+                default=DEFAULT_CEILING_CONVERGENCE_RATIO,
+                help="Hardware-ceiling fraction required before stop_converged clears (default: 0.65)",
+            )
+        elif action == "critic":
+            p.add_argument(
+                "--verdict",
+                choices=("continue", "stop_converged", "stop_budget"),
+                required=True,
+                help="Independent Critic stopping verdict",
+            )
+            p.add_argument("--summary", required=True, help="Concise Critic assessment summary")
+            p.add_argument(
+                "--gap",
+                action="append",
+                default=[],
+                help="Unexplored high-leverage direction or remaining gap (repeatable)",
+            )
+            p.add_argument(
+                "--achieved-ceiling-ratio",
+                dest="achieved_ceiling_ratio",
+                type=float,
+                default=None,
+                help="Measured achieved / modeled-ceiling fraction (e.g. 0.42) audited by the Critic",
+            )
+            p.add_argument(
+                "--profile-wave",
+                dest="profile_wave",
+                type=int,
+                default=None,
+                help="Continuous re-profiling wave index audited by this Critic checkpoint (>= 1)",
+            )
+
+
 def build_parser() -> AgentArgumentParser:
     """Build `AgentArgumentParser` for `mindie-agent exp` subcommands."""
     common = AgentArgumentParser(add_help=False)
@@ -216,6 +309,10 @@ def build_parser() -> AgentArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
     _task_parser(sub.add_parser("task", help="Coordinate optimization handoffs across host sessions"), common)
+    _journal_parser(
+        sub.add_parser("journal", help="Multi-island hypothesis journal, premise invalidation, and Critic gate"),
+        common,
+    )
 
     # init
     p_init = sub.add_parser("init", parents=[common], help="Initialize an optimization campaign")
@@ -1200,6 +1297,134 @@ def _handle_promote_to_kb(args: argparse.Namespace, op_id: str) -> int:
     )
 
 
+def _render_frontier_text(frontier: SearchFrontier) -> str:
+    layers_str = ", ".join(f"{layer}={count}" for layer, count in frontier.layer_explored_counts)
+    lines = [
+        f"campaign={frontier.campaign_id} nodes={frontier.total_nodes} "
+        f"islands={len(frontier.islands)} ready_to_stop={frontier.ready_to_stop}",
+        f"layers_explored: {layers_str}",
+    ]
+    if frontier.untouched_layers:
+        lines.append(f"untouched_layers: {', '.join(frontier.untouched_layers)}")
+    if frontier.reopened_node_ids:
+        lines.append(f"reopened_nodes: {', '.join(frontier.reopened_node_ids)}")
+    if frontier.single_island_tunnel_vision:
+        lines.append(f"tunnel_vision_warning: recent_trials_concentrated_in={frontier.tunnel_vision_island}")
+    for isl in frontier.islands:
+        best = f"{isl.best_metric} ({isl.best_node_id})" if isl.best_metric is not None else "-"
+        lines.append(
+            f"  island={isl.island} total={isl.total} open={isl.open_count} active={isl.active_count} "
+            f"supported={isl.supported_count} pruned={isl.pruned_count} reopened={isl.reopened_count} best={best}"
+        )
+    if frontier.latest_ceiling_ratio is not None or frontier.latest_profile_wave is not None:
+        ratio_str = f"{frontier.latest_ceiling_ratio:.2f}x" if frontier.latest_ceiling_ratio is not None else "-"
+        wave_str = str(frontier.latest_profile_wave) if frontier.latest_profile_wave is not None else "-"
+        lines.append(
+            f"ceiling_progress: achieved={ratio_str} target={frontier.ceiling_target_ratio:.2f}x profile_wave={wave_str}"
+        )
+    if frontier.stop_blockers:
+        lines.append(f"stop_blockers: {', '.join(frontier.stop_blockers)}")
+    return "\n".join(lines)
+
+
+def _render_journal_added(node: Any) -> str:
+    return f"added node={node.node_id} island={node.island} layer={node.layer} status={node.status}"
+
+
+def _render_journal_updated(node: Any) -> str:
+    return f"updated node={node.node_id} status={node.status} metric={node.metric_value}"
+
+
+def _render_journal_invalidated(receipt: Any) -> str:
+    return (
+        f"invalidated={receipt.premise_query!r} reopened={len(receipt.reopened_nodes)} "
+        f"islands={','.join(receipt.reopened_islands) or 'none'}"
+    )
+
+
+def _render_journal_list(data: Any) -> str:
+    return (
+        "\n".join(
+            f"{n.node_id} [{n.status}] island={n.island} layer={n.layer} metric={n.metric_value} :: {n.hypothesis}"
+            for n in data["nodes"]
+        )
+        or "(empty)"
+    )
+
+
+def _render_journal_critic(critic: Any) -> str:
+    extra = ""
+    if critic.achieved_ceiling_ratio is not None:
+        extra += f" ceiling={critic.achieved_ceiling_ratio:.2f}x"
+    if critic.profile_wave is not None:
+        extra += f" wave={critic.profile_wave}"
+    return f"critic={critic.review_id} verdict={critic.verdict} gaps={len(critic.gaps)}{extra}"
+
+
+def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
+    ledger = _make_ledger(args)
+    journal = SearchJournal(ledger, args.campaign)
+    effect = EffectState.COMPLETED
+    if args.action == "add":
+        payload: Any = journal.add_node(
+            node_id=args.node,
+            island=args.island,
+            layer=args.layer,
+            hypothesis=args.hypothesis,
+            status=args.status,
+            parent_node_id=args.parent,
+            premises=args.premise,
+            metric_value=args.metric,
+            prune_reason=args.prune_reason,
+            note=args.note,
+        )
+        renderer: Any = _render_journal_added
+    elif args.action == "update":
+        payload = journal.update_node(
+            node_id=args.node,
+            status=args.status,
+            metric_value=args.metric,
+            premises=args.premise or None,
+            prune_reason=args.prune_reason,
+            note=args.note,
+        )
+        renderer = _render_journal_updated
+    elif args.action == "invalidate":
+        payload = journal.invalidate_premise(premise_query=args.premise, reason=args.reason)
+        renderer = _render_journal_invalidated
+    elif args.action == "list":
+        effect = EffectState.NOT_APPLIED
+        payload = {"campaign_id": args.campaign, "nodes": journal.list_nodes(island=args.island, status=args.status)}
+        renderer = _render_journal_list
+    elif args.action == "frontier":
+        effect = EffectState.NOT_APPLIED
+        payload = journal.frontier(
+            direction=args.direction,
+            ceiling_target_ratio=args.ceiling_target_ratio,
+        )
+        renderer = _render_frontier_text
+    elif args.action == "critic":
+        payload = journal.record_critic(
+            verdict=args.verdict,
+            summary=args.summary,
+            gaps=args.gap,
+            achieved_ceiling_ratio=args.achieved_ceiling_ratio,
+            profile_wave=args.profile_wave,
+        )
+        renderer = _render_journal_critic
+    else:
+        raise InputPayloadError(f"Unsupported journal action: {args.action!r}")
+
+    res: ToolResult[Any] = ToolResult(
+        outcome=OutcomeState.SUCCEEDED,
+        op_id=op_id,
+        payload=payload,
+        exit_code=ExitCode.OK,
+        effect_state=effect,
+    )
+    return emit_tool_result(res, as_json=args.as_json, data_home=ledger.data_home, text_renderer=renderer)
+
+
 def run_cli(argv: Sequence[str] | None = None, *, run_remote_plan: PlanPreviewRunner | None = None) -> int:
     """Lazy entrypoint for `mindie-agent exp`."""
     reconfigure_stdio_utf8()
@@ -1257,6 +1482,8 @@ def run_cli(argv: Sequence[str] | None = None, *, run_remote_plan: PlanPreviewRu
     try:
         if args.subcommand == "task":
             return _handle_task(args, op_id, run_remote_plan)
+        if args.subcommand == "journal":
+            return _handle_journal(args, op_id)
         handlers = {
             "init": _handle_init,
             "propose": _handle_propose,

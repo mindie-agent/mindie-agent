@@ -45,11 +45,19 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import (
+    EMPTY_SLOT,
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    LookupResult,
+    Slot,
+)
 from mindie_agent.sim.prediction.scheduler.progress import DraftPolicy
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
+from mindie_agent.sim.schema.compute_arch import InstructionService
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format, matrix_peak
 from mindie_agent.sim.schema.hardware import Device, Link
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonObject
 from mindie_agent.sim.schema.json_wire import (
@@ -68,7 +76,7 @@ from ..collectives.topology import Topology
 from ..fusion_regions import _SAFE_KERNEL_FAMILIES
 from ..native_binding import project_native_call
 from ..structure import parse_case
-from .cost import _node_family_name, _node_wire_bytes, _physical_link_bytes
+from .cost import _node_family_name, _node_wire_bytes, _physical_link_bytes, _service_regimes
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.step import OperatorSequenceRow, OpOccurrence
@@ -97,7 +105,6 @@ _LAUNCH_DIAGNOSTIC_MAX_WORK_SHARE = 0.25
 _HBM_ROLES = frozenset({"hbm", "memory", "gm_hbm_cacheline_128b"})
 _CUBE_ROLES = frozenset({"cube", "aic"})
 _VEC_ROLES = frozenset({"vector", "vbitsort32", "scalar_store_issue", "ub_copy", "aiv", "reg_issue_slots", "reg_alu_lanes", "reg_special_lanes", "reg_reduce_lanes", "reg_shuffle_lanes", "reg_data_writes", "reg_ub_accesses", "reg_ub_stores"})
-_FP8_VARIANTS = frozenset({"fp8_e4m3", "fp8_e5m2"})
 _LINK_RESOURCE_PREFIXES = ("link:", "port:", "switch:", "sdma_flow:")
 _NON_OTHER_SERVICED_PREFIXES = (
     "memory@", "gm_hbm", "matrix@", "vector@", "scheduler@",
@@ -129,7 +136,7 @@ def _is_array(value: JsonTree) -> TypeGuard[Sequence[JsonTree]]:
 
 
 def _array(value: JsonTree) -> Sequence[JsonTree]:
-    if not value or value is JsonNull.NULL:
+    if value is None or value is JsonNull.NULL:
         return ()
     if _is_array(value):
         return value
@@ -137,16 +144,14 @@ def _array(value: JsonTree) -> Sequence[JsonTree]:
 
 
 def _record(value: JsonTree) -> _WireRecord:
-    if not value or value is JsonNull.NULL:
+    if value is None or value is JsonNull.NULL:
         return {}
-    if isinstance(value, Mapping):
-        return value
-    raise TypeError(f"operator_report_mapping_required:{value!r}")
+    return wire_mapping(project_json(value), "operator_report_mapping_required")
 
 
 def _pairs(value: JsonTree) -> tuple[tuple[str, JsonTree], ...]:
-    if isinstance(value, Mapping):
-        return tuple(value.items())
+    if not _is_array(value):
+        return tuple(_record(value).items())
     pairs: list[tuple[str, JsonTree]] = []
     for pair in _array(value):
         key, item = _array(pair)
@@ -174,46 +179,91 @@ def _scale_number(value: JsonValue, scale: float) -> float:
     raise ModelingError(f"hardware_scale_invalid_rate:{value!r}")
 
 
-def _scale_rate_fields(record: JsonObject, keys: Iterable[str], scale: float) -> None:
-    for key in keys:
-        value = record.get(key, JsonNull.NULL)
-        if not is_wire_null(value):
-            record[key] = _scale_number(value, scale)
-
-
 def _scale_endpoint_rates(raw: JsonValue, scale: float) -> JsonValue:
-    if isinstance(raw, dict):
-        return {key: _scale_number(value, scale) for key, value in raw.items()}
+    if is_wire_null(raw):
+        return raw
     if isinstance(raw, list):
         return [
             [key, _scale_number(value, scale)]
             for key, value in (wire_array(row, "endpoint_rates") for row in raw)
         ]
-    return raw
+    return {key: _scale_number(value, scale) for key, value in wire_mapping(raw, "endpoint_rates").items()}
 
 
-def _scale_machine_links(machine: JsonObject, scale: float) -> None:
-    if scale == 1.0:
-        return
-    links = machine.get("links", [])
-    if not isinstance(links, list):
-        raise ModelingError("hardware_scale_links_invalid")
-    channels = wire_mapping(machine.get("transfer_channels", {}), "transfer_channels")
-    link_rates = ("capacity_bytes_per_ms", "switch_capacity_bytes_per_ms", "peak_capacity_bytes_per_ms")
-    entries = (
-        *((wire_mapping(link, "link"), link_rates) for link in links),
-        *((channel, _TRANSFER_CHANNEL_BW_KEYS) for name, channel in channels.items()
-          if isinstance(channel, dict) and name.strip().lower() not in _HOST_CHANNEL_NAMES),
-    )
-    for entry, fields in entries:
-        if str(entry.get("scope", "")).strip().lower() == "host":
-            continue
-        if str(entry.get("channel", "")).strip().lower() in _HOST_CHANNEL_NAMES:
-            continue
-        _scale_rate_fields(entry, fields, scale)
-        if "endpoint_rates" in entry:
-            entry["endpoint_rates"] = _scale_endpoint_rates(entry["endpoint_rates"], scale)
-    _scale_rate_fields(machine, _TOPOLOGY_OPTION_BW_KEYS, scale)
+def _scaled_slot(value: Slot[float], scale: float) -> Slot[float]:
+    return Slot.of(value.value * scale) if value.present else EMPTY_SLOT
+
+
+@dataclass(frozen=True, slots=True)
+class _HardwareScale:
+    hbm: float
+    cube: float
+    vector: float
+    link: float
+    capacity: float
+
+    def factor(self, role: str) -> float:
+        """MTE, L2 and copy stay independent unless supply is explicitly linked."""
+        r = role.strip()
+        if r in _HBM_ROLES or r.startswith(("hbm", "gm_hbm")):
+            return self.hbm
+        if r in _CUBE_ROLES or r.startswith("cube"):
+            return self.cube
+        if r in _VEC_ROLES or r.startswith(("vector", "vreg_", "sreg_", "reg_", "ub_", "aiv")):
+            return self.vector
+        return self.link if r.startswith("link") else 1.0
+
+    def device(self, die: Device) -> Device:
+        roles: dict[str, str] = {}
+        services: list[InstructionService] = []
+        for spec in die.compute_arch.instruction_services:
+            if spec.scale_with.present:
+                roles[spec.name] = spec.scale_with.value[0]
+                services.append(spec)
+                continue
+            role = spec.resource.value_or(spec.owner_axis)
+            roles[spec.name] = role
+            factor = self.factor(role)
+            services.append(replace(
+                spec, clock_hz=_scaled_slot(spec.clock_hz, factor), per_owner_rate=spec.per_owner_rate * factor,
+            ))
+        return replace(
+            die, memory_bytes=max(1, round(die.memory_bytes * self.capacity)),
+            compute_peaks=tuple((name, value * self.cube) for name, value in die.compute_peaks),
+            rates=tuple((name, value * self.factor(LookupResult.find(roles, name).value_or(name))) for name, value in die.rates),
+            service_modes=tuple(
+                (name, (role, rate * self.factor("hbm" if name in {"mte2_aic_dram", "mte2_aiv_dram"} else role)))
+                for name, (role, rate) in die.service_modes
+            ),
+            compute_arch=replace(die.compute_arch, instruction_services=tuple(services)),
+            hbm_read_bytes_per_s=_scaled_slot(die.hbm_read_bytes_per_s, self.hbm),
+            hbm_write_bytes_per_s=_scaled_slot(die.hbm_write_bytes_per_s, self.hbm),
+        )
+
+    def fabric(self, link: Link) -> Link:
+        if (self.link == 1.0 or link.scope.value_or("").strip().lower() == "host"
+                or link.channel.strip().lower() in _HOST_CHANNEL_NAMES):
+            return link
+        return replace(
+            link, capacity_bytes_per_ms=link.capacity_bytes_per_ms * self.link,
+            switch_capacity_bytes_per_ms=_scaled_slot(link.switch_capacity_bytes_per_ms, self.link),
+            peak_capacity_bytes_per_ms=_scaled_slot(link.peak_capacity_bytes_per_ms, self.link),
+            endpoint_rates=tuple((rank, rate * self.link) for rank, rate in link.endpoint_rates),
+        )
+
+    def channel(self, name: str, entries: tuple[tuple[str, JsonValue], ...]) -> JsonObject:
+        """Scale the open transfer-channel ABI, keeping host channels and auxiliary options intact."""
+        if name.strip().lower() in _HOST_CHANNEL_NAMES or any(
+            (key == "scope" and str(value).strip().lower() == "host")
+            or (key == "channel" and str(value).strip().lower() in _HOST_CHANNEL_NAMES)
+            for key, value in entries
+        ):
+            return dict(entries)
+        return {
+            key: _scale_endpoint_rates(value, self.link) if key == "endpoint_rates" else
+            _scale_number(value, self.link) if key in _TRANSFER_CHANNEL_BW_KEYS and not is_wire_null(value) else value
+            for key, value in entries
+        }
 
 
 def scale_case_hardware(
@@ -228,57 +278,27 @@ def scale_case_hardware(
     parsed = parse_case(case)
     if all(scale == 1.0 for scale in scales):
         return parsed
-    kw = dict(hbm_bw_scale=hbm_bw_scale, cube_flops_scale=cube_flops_scale,
-              vector_ops_scale=vector_ops_scale, link_bw_scale=link_bw_scale)
-    mode_roles = {name: role for die in parsed.machine.dies for name, (role, _) in die.service_modes}
-    # Includes machine-wide device defaults and per-die overrides.
-    machine = deepcopy(parsed.machine.to_dict())
-    devices = machine["devices"]
-    if not isinstance(devices, list):
-        raise ModelingError("hardware_scale_devices_invalid")
-    for die, raw in zip(parsed.machine.dies, devices, strict=True):
-        device = wire_mapping(raw, "device")
-        arch = wire_mapping(device.get("compute_arch", {}), "compute_arch")
-        services = {
-            name: wire_mapping(value, "instruction_service")
-            for name, value in wire_mapping(arch.get("instruction_services", {}), "instruction_services").items()
-        }
-        roles = {
-            name: (str(link["resource"]) if isinstance(link := spec.get("scale_with"), dict)
-                   else str(spec.get("resource") or spec.get("owner_axis") or name))
-            for name, spec in services.items()
-        }
-        device["memory_bytes"] = max(1, round(die.memory_bytes * hbm_capacity_scale))
-        peaks = wire_mapping(device.get("compute_peaks", {}), "compute_peaks")
-        device["compute_peaks"] = {name: _scale_number(value, cube_flops_scale) for name, value in peaks.items()}
-        rates = wire_mapping(device.get("rates", {}), "rates")
-        device["rates"] = {
-            name: _scale_number(value, _role_scale_factor(roles.get(name, name), **kw))
-            for name, value in rates.items()
-        }
-        _scale_rate_fields(device, ("hbm_read_bytes_per_s", "hbm_write_bytes_per_s"), hbm_bw_scale)
-        for name, raw_mode in wire_mapping(device.get("service_modes", {}), "service_modes").items():
-            mode = wire_mapping(raw_mode, "service_mode")
-            role = ("hbm" if name in {"mte2_aic_dram", "mte2_aiv_dram"} else
-                    str(mode.get("resource") or roles.get(name) or mode_roles.get(name, name)))
-            _scale_rate_fields(mode, ("rate",), _role_scale_factor(role, **kw))
-        for name, spec in services.items():
-            if not spec.get("scale_with"):
-                factor = _role_scale_factor(roles[name], **kw)
-                for key, multiplier in (("clock_hz", factor), ("per_owner_rate", factor), ("issue_ns", 1 / factor)):
-                    if not is_wire_null(spec.get(key, JsonNull.NULL)):
-                        _scale_rate_fields(spec, (key,), multiplier)
-                        break
-    _scale_machine_links(machine, link_bw_scale)
-    kernels = deepcopy(parsed.runtime.kernels)
-    legacy_rules = kernels.get("service_regimes")
+    scale = _HardwareScale(*scales)
+    hardware = parsed.machine
+    # Re-bind linked rates from the modified declarations in the hardware parser.
+    machine = replace(
+        hardware, dies=tuple(scale.device(die) for die in hardware.dies),
+        links=tuple(scale.fabric(link) for link in hardware.links),
+    ).to_dict()
+    if scale.link != 1.0:
+        if hardware.transfer_channels:
+            machine["transfer_channels"] = {name: scale.channel(name, entries) for name, entries in hardware.transfer_channels}
+        machine.update({
+            key: _scale_number(value, scale.link) for key, value in hardware.topology_options
+            if key in _TOPOLOGY_OPTION_BW_KEYS and not is_wire_null(value)
+        })
     stack_context = parsed.runtime.stack_context
-    if isinstance(legacy_rules, list) and legacy_rules:
+    if _service_regimes(parsed):
         stack_context = replace(stack_context, legacy_service_regime_diagnostics=True)
     return replace(
         parsed,
         machine=parse_hardware(machine),
-        runtime=replace(parsed.runtime, kernels=kernels, stack_context=stack_context),
+        runtime=replace(parsed.runtime, kernels=deepcopy(parsed.runtime.kernels), stack_context=stack_context),
     )
 
 
@@ -314,8 +334,7 @@ def decode_sla_work_floor(
         return None
 
     die = case.machine.dies[0]
-    rates = dict(die.rates)
-    hbm_peak = max(rates.get("hbm", 0.0), die.hbm_read_bytes_per_s.value_or(0.0), *(
+    hbm_peak = max(*(rate for name, rate in die.rates if name == "hbm"), 0.0, die.hbm_read_bytes_per_s.value_or(0.0), *(
         rate for mode, (role, rate) in die.service_modes if role == "hbm" or mode.endswith("_dram")
     ))
     cube_peak = max((rate for _, rate in die.compute_peaks), default=0.0)
@@ -396,52 +415,95 @@ def resolve_efficiency_scope(case: CaseSpec | _WireRecord, scope: str | None) ->
     return "model" if query_tokens > 1 else "body"
 
 
-def _role_scale_factor(role: str, *, hbm_bw_scale: float, cube_flops_scale: float, vector_ops_scale: float, link_bw_scale: float) -> float:
-    """Scale only the named physical supply; MTE/L2/copy stay independent unless explicitly coupled."""
-    r = str(role or "").strip()
-    if r in _HBM_ROLES or r.startswith(("hbm", "gm_hbm")):
-        return hbm_bw_scale
-    if r in _CUBE_ROLES or r.startswith("cube"):
-        return cube_flops_scale
-    if r in _VEC_ROLES or r.startswith(("vector", "vreg_", "sreg_", "reg_", "ub_", "aiv")):
-        return vector_ops_scale
-    return link_bw_scale if (r == "link" or r.startswith("link")) else 1.0
+class _HardwarePeakRecord(TypedDict, total=False):
+    die: Device
+    dies: tuple[Device, ...]
+    compute_peaks: Mapping[str, float]
+    default_dtype: str
+    vector_peak_ops_per_s: float
+    vector_fp32_fma_flops_per_s: float
+    vector_fp16_fma_flops_per_s: float
+    hbm_peak_bytes_per_s: float
+    mte1_peak_bytes_per_s: float
+    mte2_peak_bytes_per_s: float
+    mte3_peak_bytes_per_s: float
+    fixpipe_peak_bytes_per_s: float
+    link_peak_bytes_per_s: float
+    intra_package_link_bytes_per_s: float
+    inter_package_link_bytes_per_s: float
+    dies_per_package: int
 
 
-_HardwarePeakValue: TypeAlias = Device | tuple[Device, ...] | Mapping[str, float] | float | str
-_HardwarePeakRecord: TypeAlias = Mapping[str, _HardwarePeakValue]
+@dataclass(frozen=True, slots=True)
+class _DieRates:
+    vector: float
+    hbm: float
+    mte1: float
+    mte2: float
+    mte3: float
+    fixpipe: float
+
+    @classmethod
+    def from_rates(
+        cls, /, *, vector: float, hbm: float, mte1: float = 0.0, mte2_aic: float | None = None,
+        mte2: float | None = None, mte3: float | None = None, fixpipe: float = 0.0, **_other: float,
+    ) -> _DieRates:
+        # In the absence of a dedicated DMA pipe the report uses the device
+        # HBM roof. Explicit zero rates are retained.
+        read = mte2_aic if mte2_aic is not None else mte2
+        return cls(vector, hbm, mte1, hbm if read is None else read, hbm if mte3 is None else mte3, fixpipe)
 
 
-def _hardware_dies(hw: _HardwarePeakRecord) -> tuple[Device, ...]:
-    dies = hw.get("dies")
-    if isinstance(dies, tuple) and dies:
-        return dies
-    die = hw.get("die")
-    return (die,) if isinstance(die, Device) else ()
+@dataclass(frozen=True, slots=True)
+class _StagePeaks:
+    dies: tuple[Device, ...]
+    compute_peaks: Mapping[str, float]
+    default_dtype: str
+    vector_peak_ops_per_s: float
+    hbm_peak_bytes_per_s: float
+    link_peak_bytes_per_s: float
+    vector_fp32_fma_flops_per_s: float = 0.0
+    vector_fp16_fma_flops_per_s: float = 0.0
+    mte1_peak_bytes_per_s: float = 0.0
+    mte2_peak_bytes_per_s: float = 0.0
+    mte3_peak_bytes_per_s: float = 0.0
+    fixpipe_peak_bytes_per_s: float = 0.0
+    intra_package_link_bytes_per_s: float = 0.0
+    inter_package_link_bytes_per_s: float = 0.0
+    dies_per_package: int = 1
 
+    @classmethod
+    def from_wire(
+        cls, /, *, dies: tuple[Device, ...] = (), die: Device | None = None,
+        compute_peaks: Mapping[str, float] | None = None, default_dtype: str = "",
+        vector_peak_ops_per_s: float = 0.0, hbm_peak_bytes_per_s: float = 0.0,
+        link_peak_bytes_per_s: float = 0.0, **_extra: float,
+    ) -> _StagePeaks:
+        return cls(
+            dies if dies or die is None else (die,), compute_peaks if compute_peaks is not None else {},
+            default_dtype, vector_peak_ops_per_s, hbm_peak_bytes_per_s, link_peak_bytes_per_s,
+        )
 
-def _peak_rate(hw: _HardwarePeakRecord, name: str) -> float:
-    value = hw[name]
-    if isinstance(value, (int, float)):
-        return value
-    raise TypeError(f"hardware_peak_number_required:{name}")
+    def to_wire(self) -> _HardwarePeakRecord:
+        return {
+            "die": self.dies[0], "dies": self.dies, "compute_peaks": self.compute_peaks,
+            "default_dtype": self.default_dtype, "vector_peak_ops_per_s": self.vector_peak_ops_per_s,
+            "vector_fp32_fma_flops_per_s": self.vector_fp32_fma_flops_per_s,
+            "vector_fp16_fma_flops_per_s": self.vector_fp16_fma_flops_per_s,
+            "hbm_peak_bytes_per_s": self.hbm_peak_bytes_per_s, "mte1_peak_bytes_per_s": self.mte1_peak_bytes_per_s,
+            "mte2_peak_bytes_per_s": self.mte2_peak_bytes_per_s, "mte3_peak_bytes_per_s": self.mte3_peak_bytes_per_s,
+            "fixpipe_peak_bytes_per_s": self.fixpipe_peak_bytes_per_s, "link_peak_bytes_per_s": self.link_peak_bytes_per_s,
+            "intra_package_link_bytes_per_s": self.intra_package_link_bytes_per_s,
+            "inter_package_link_bytes_per_s": self.inter_package_link_bytes_per_s, "dies_per_package": self.dies_per_package,
+        }
 
-def _resolve_cube_peak(hw: _HardwarePeakRecord, dtype: str) -> float:
-    raw = dtype.strip()
-    lower = raw.lower()
-    canonical = canonical_format(lower)
-    dies = _hardware_dies(hw)
-    if dies:
-        return min(float(die.peak(canonical)) for die in dies)
-    peaks = hw.get("compute_peaks")
-    if not isinstance(peaks, Mapping):
-        peaks = {}
-    for key in (raw, canonical, lower):
-        if key in peaks:
-            return float(peaks[key])
-    if canonical in _FP8_VARIANTS and "fp8" in peaks:
-        return float(peaks["fp8"])
-    raise ModelingError(f"compute_precision_rate_required:{raw}")
+    def cube_peak(self, dtype: str) -> float:
+        canonical = canonical_format(dtype.strip().lower())
+        if self.dies:
+            return min(float(die.peak(canonical)) for die in self.dies)
+        # Reports without physical dies carry only declared rates. Share the
+        # schema resolver's spelling, precision and FP8 alias checks.
+        return matrix_peak(canonical, self.compute_peaks, (), EMPTY_SLOT)
 
 
 def _link_effective_bps(lnk: Link, active_width: int) -> float:
@@ -472,19 +534,25 @@ def _link_effective_bps(lnk: Link, active_width: int) -> float:
     return eff
 
 
-def extract_hardware_peaks(case: CaseSpec | _WireRecord, *, stage: int = DEFAULT_STAGE, replica: int = DEFAULT_REPLICA) -> dict[str, _HardwarePeakValue]:
-    """Extract conservative stage-level Cube, Vector, HBM, MTE, and Link peak rates in SI units (/s)."""
-    parsed = parse_case(case)
+def extract_hardware_peaks(
+    case: CaseSpec | _WireRecord, *, stage: int = DEFAULT_STAGE, replica: int = DEFAULT_REPLICA,
+) -> _HardwarePeakRecord:
+    """Extract conservative stage-level peak rates in SI units (/s)."""
+    return _stage_peaks(parse_case(case), stage, replica).to_wire()
+
+
+def _stage_peaks(parsed: CaseSpec, stage: int, replica: int) -> _StagePeaks:
     p = parsed.runtime.parallel
     width, start = p.tp * p.pcp, (replica * p.pp + stage) * (p.tp * p.pcp)
-    dies = tuple(parsed.machine.dies[start:start + width]) or (parsed.machine.dies[0],)
+    dies = parsed.machine.dies[start:start + width]
+    if replica < 0 or stage < 0 or stage >= p.pp or not dies:
+        raise ModelingError(f"efficiency_stage_placement_missing:{replica}:{stage}")
     common_dtypes = set(dict(dies[0].compute_peaks))
     for d in dies[1:]:
         common_dtypes &= set(dict(d.compute_peaks))
-    compute_peaks, rates_list = {dt: min(float(d.peak(dt)) for d in dies) for dt in sorted(common_dtypes)}, [dict(d.rates) for d in dies]
-    vec_peak, hbm_peak = min(float(r["vector"]) for r in rates_list), min(float(r["hbm"]) for r in rates_list)
-    mte1_peak, fixpipe_peak = min(float(r.get("mte1", 0.0)) for r in rates_list), min(float(r.get("fixpipe", 0.0)) for r in rates_list)
-    mte2_peak, mte3_peak = min(float(r.get("mte2_aic", r.get("mte2", r["hbm"]))) for r in rates_list), min(float(r.get("mte3", r["hbm"])) for r in rates_list)
+    compute_peaks = {dt: min(float(d.peak(dt)) for d in dies) for dt in sorted(common_dtypes)}
+    rates = tuple(_DieRates.from_rates(**dict(die.rates)) for die in dies)
+    vec_peak = min(rate.vector for rate in rates)
     links = parsed.machine.links
     active_width = max(p.tp, p.ep, p.pcp, p.cp, p.dcp, p.etp, *p.linear_sharding.widths(), 1)
     die_ranks = {int(d.rank) for d in dies}
@@ -528,75 +596,328 @@ def extract_hardware_peaks(case: CaseSpec | _WireRecord, *, stage: int = DEFAULT
     default_dtype = parsed.model.compute_dtype
     if not default_dtype.strip():
         raise ModelingError("efficiency_model_compute_dtype_required")
-    return {
-        "die": dies[0], "dies": dies, "compute_peaks": compute_peaks, "default_dtype": default_dtype,
-        "vector_peak_ops_per_s": vec_peak, "vector_fp32_fma_flops_per_s": (2.0 if is_lane_issue else 1.0) * vec_peak, "vector_fp16_fma_flops_per_s": (_VECTOR_FP16_FMA_FLOPS_PER_ISSUE if is_lane_issue else 1.0) * vec_peak,
-        "hbm_peak_bytes_per_s": hbm_peak, "mte1_peak_bytes_per_s": mte1_peak, "mte2_peak_bytes_per_s": mte2_peak,
-        "mte3_peak_bytes_per_s": mte3_peak, "fixpipe_peak_bytes_per_s": fixpipe_peak, "link_peak_bytes_per_s": float(link_peak),
-        "intra_package_link_bytes_per_s": float(intra_bw or link_peak), "inter_package_link_bytes_per_s": float(inter_bw or link_peak), "dies_per_package": parsed.machine.dies_per_package,
-    }
+    return _StagePeaks(
+        dies, compute_peaks, default_dtype, vec_peak, min(rate.hbm for rate in rates), link_peak,
+        (2.0 if is_lane_issue else 1.0) * vec_peak,
+        (_VECTOR_FP16_FMA_FLOPS_PER_ISSUE if is_lane_issue else 1.0) * vec_peak,
+        min(rate.mte1 for rate in rates), min(rate.mte2 for rate in rates), min(rate.mte3 for rate in rates),
+        min(rate.fixpipe for rate in rates), intra_bw or link_peak, inter_bw or link_peak,
+        parsed.machine.dies_per_package,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Work:
+    cube: float = 0.0
+    vector: float = 0.0
+    hbm: float = 0.0
+    link: float = 0.0
+    mte1: float = 0.0
+    mte2: float = 0.0
+    mte3: float = 0.0
+
+    @classmethod
+    def from_wire(
+        cls, /, *, cube: JsonTree = None, vector: JsonTree = None, hbm: JsonTree = None,
+        link: JsonTree = None, mte1: JsonTree = None, mte2: JsonTree = None, mte3: JsonTree = None,
+        **_other: JsonTree,
+    ) -> _Work:
+        return cls(
+            _wire_float(cube), _wire_float(vector), _wire_float(hbm), _wire_float(link),
+            _wire_float(mte1), _wire_float(mte2), _wire_float(mte3),
+        )
+
+
+def _optional_integer(raw: JsonTree) -> Slot[int]:
+    return EMPTY_SLOT if raw is None or raw is JsonNull.NULL else Slot.of(_integer(raw))
+
+
+def _optional_number(raw: JsonTree) -> Slot[float]:
+    return EMPTY_SLOT if raw is None or raw is JsonNull.NULL else Slot.of(_number(raw))
+
+
+def _program_execution_class(*, execution_class: JsonTree = None, **_extra: JsonTree) -> str:
+    return _wire_text(execution_class)
 
 
 @dataclass(frozen=True, slots=True)
 class _InvocationDeclaration:
     execution_class: str
-    kernel: JsonTree
-    implementation: JsonTree
-    replay_scope: JsonTree
+    kernel: str
+    implementation: str | None
+    replay_scope: str
+
+
+@dataclass(frozen=True, slots=True)
+class _OperatorFields:
+    invocation: _InvocationDeclaration
+    sharding: OpShardingContract
+    collective: str
+    structure_block: str
+    work: _Work
+    mte1_bytes: float
 
     @classmethod
-    def from_operator(cls, op: _WireRecord) -> _InvocationDeclaration:
-        fields = dict(_pairs(op.get("metadata")))
-        program = _record(fields.get("program_execution"))
-        execution_class = fields.get("invocation_class") or program.get("execution_class")
+    def from_wire(
+        cls, kernel_recipe: str, sharding: _WireRecord, link: Slot[float], /, *,
+        invocation_class: JsonTree = None, kernel: JsonTree = None, kernel_name: JsonTree = None,
+        implementation: JsonTree = None, graph_replay_scope: JsonTree = None, program_execution: JsonTree = None,
+        resource_work: JsonTree = None, structure_block: JsonTree = None, mte1_bytes: JsonTree = None,
+        collective: JsonTree = None, group_axis: JsonTree = None, comm_axis: JsonTree = None,
+        group_ranks: JsonTree = None, comm_group_size: JsonTree = None,
+        source_stage: JsonTree = None, destination_stage: JsonTree = None, ep_rank: JsonTree = None,
+        dcp_tp_gather: JsonTree = None, dcp_pcp_factor: JsonTree = None, dcp_dp_width: JsonTree = None,
+        local_tp_width: JsonTree = None, local_tp_stride: JsonTree = None, **_extra: JsonTree,
+    ) -> _OperatorFields:
+        # The nested sharding declaration overrides the flat report ABI.
+        def placement(
+            *, group_axis: JsonTree = group_axis, comm_axis: JsonTree = comm_axis, group_ranks: JsonTree = group_ranks,
+            comm_group_size: JsonTree = comm_group_size, source_stage: JsonTree = source_stage,
+            destination_stage: JsonTree = destination_stage, ep_rank: JsonTree = ep_rank,
+            tp: JsonTree = dcp_tp_gather, pcp: JsonTree = dcp_pcp_factor, dp: JsonTree = dcp_dp_width,
+            local_tp_width: JsonTree = local_tp_width, local_tp_stride: JsonTree = local_tp_stride,
+            **_other: JsonTree,
+        ) -> OpShardingContract:
+            group, comm = _wire_text(group_axis), _wire_text(comm_axis)
+            return OpShardingContract(
+                group_axis=Slot.of(AxisName(group)) if group else EMPTY_SLOT,
+                comm_axis=Slot.of(AxisName(comm)) if comm else EMPTY_SLOT,
+                group_ranks=tuple(map(_integer, _array(group_ranks))),
+                comm_group_size=_optional_integer(comm_group_size), source_stage=_optional_integer(source_stage),
+                destination_stage=_optional_integer(destination_stage), ep_rank=_optional_integer(ep_rank),
+                tp=_optional_integer(tp), pcp=_optional_integer(pcp), dp=_optional_integer(dp),
+                local_tp_width=_optional_integer(local_tp_width), local_tp_stride=_optional_integer(local_tp_stride),
+                wire_bytes=link,
+            )
+
+        execution_class = _wire_text(invocation_class)
+        if not execution_class:
+            execution_class = _program_execution_class(**_record(program_execution))
+        invocation = _InvocationDeclaration(
+            execution_class, _wire_text(kernel, _wire_text(kernel_name, kernel_recipe)),
+            None if implementation is None or implementation is JsonNull.NULL else str(implementation),
+            _wire_text(graph_replay_scope, "none"),
+        )
         return cls(
-            execution_class=str(execution_class) if execution_class else "",
-            kernel=fields.get("kernel", fields.get("kernel_name", op.get("recipe", ""))),
-            implementation=fields.get("implementation"),
-            replay_scope=fields.get("graph_replay_scope", "none"),
+            invocation, placement(**sharding), _wire_text(collective), _wire_text(structure_block),
+            _Work.from_wire(**_record(resource_work)), _wire_float(mte1_bytes),
         )
 
 
-def _operator_invocation_bounds(op: _WireRecord, row: _WireRecord, parsed: CaseSpec, dies: Sequence[Device], duration_ms: float, flops: float, vector_ops: float, link_bytes: float) -> tuple[float, float]:
-    """Return (fixed_startup_ms, inclusive_minimum_ms) without host launch_us."""
-    basis, startup_ms, minimum_ms = _record(row.get("basis")), 0.0, 0.0
-    inv_models = tuple(map(_record, _array(basis.get("invocation_models"))))
-    if inv_models:
-        startup_ms = max(_number(model.get("startup_ms") or 0.0) for model in inv_models)
-        minimum_ms = max(_number(model.get("minimum_ms") or 0.0) for model in inv_models)
+@dataclass(frozen=True, slots=True)
+class _ReportedOp:
+    op_id: str
+    family: str
+    recipe: str
+    stage: int
+    layer: int
+    phase: str
+    dtype: str
+    layout: str
+    source_boundary: Literal["", "call", "kernel"]
+    local_shape: tuple[int, ...]
+    requests: tuple[str, ...]
+    matrix_flops: Mapping[str, float]
+    fields: _OperatorFields
+    work: _Work
+
+    @classmethod
+    def from_wire(
+        cls, /, *, op_id: JsonTree = "", family: JsonTree = "", recipe: JsonTree = "",
+        stage: JsonTree = 0, layer: JsonTree = 0, phase: JsonTree = "", dtype: JsonTree = "",
+        layout: JsonTree = "", source_boundary: JsonTree = "", local_shape: JsonTree = None,
+        shape: JsonTree = None, requests: JsonTree = None, matrix_flops: JsonTree = None,
+        metadata: JsonTree = None, sharding: JsonTree = None, flops: JsonTree = None,
+        vector_ops: JsonTree = None, hbm_bytes: JsonTree = None, link_bytes: JsonTree = None,
+        mte2_bytes: JsonTree = None, mte3_bytes: JsonTree = None, **_extra: JsonTree,
+    ) -> _ReportedOp:
+        fields = _OperatorFields.from_wire(
+            _wire_text(recipe), _record(sharding), _optional_number(link_bytes), **dict(_pairs(metadata)),
+        )
+        work = _Work(
+            _wire_float(flops), _wire_float(vector_ops), _wire_float(hbm_bytes), _wire_float(link_bytes),
+            fields.mte1_bytes, _wire_float(mte2_bytes), _wire_float(mte3_bytes),
+        )
+        boundary: Literal["", "call", "kernel"]
+        match source_boundary:
+            case "call" | "kernel":
+                boundary = source_boundary
+            case _:
+                boundary = ""
+        return cls(
+            _wire_text(op_id), _wire_text(family), _wire_text(recipe),
+            _optional_integer(stage).value_or(0), _optional_integer(layer).value_or(0),
+            _wire_text(phase), _wire_text(dtype), _wire_text(layout), boundary,
+            tuple(map(_integer, _array(shape if local_shape is None or local_shape is JsonNull.NULL else local_shape))),
+            (requests,) if isinstance(requests, str) else tuple(map(str, _array(requests))),
+            {key: _number(value) for key, value in _pairs(matrix_flops) if _wire_float(value) != 0},
+            fields, work,
+        )
+
+    def logical(self) -> LogicalOpNode | None:
+        family = self.family.strip()
+        if not family:
+            return None
+        shape, dtype = self.local_shape, self.dtype.strip()
+        outputs: tuple[TensorSpec, ...] = ()
+        if dtype and shape:
+            dt = parse_dtype_code(dtype)
+            outputs = (TensorSpec("output", shape, dt, round(math.prod(shape) * dtype_bytes(dt.value))),)
+        canonical = "causal_conv" if family == "causal_conv1d" else family
+        if canonical in _SAFE_KERNEL_FAMILIES:
+            kind, lowering = op_enums.parse_kernel_family(canonical), EMPTY_OP_LOWERING_CONTRACT
+        else:
+            kind, lowering = "custom", OpLoweringContract(semantic_family=Slot.of(OpFamilyId(family)))
+        role: LogicalRole
+        match self.phase.strip().lower():
+            case "prefill" | "draft" | "decode" | "verify" | "mixed" | "denoise" | "text_encode" | "vae_decode" | "vision_encode" as declared:
+                role = declared
+            case "" | "physical":
+                role = "decode"
+            case _:
+                raise ModelingError(f"efficiency_operator_phase_invalid:{self.phase}")
+        return LogicalOpNode(
+            op_id=self.op_id or family, semantic_kind=kind, layer_idx=self.layer, role=role,
+            logical_inputs=(), logical_outputs=outputs, data_deps=(), control_deps=(), quant_role="collective",
+            sharding=self.fields.sharding, execution=OpExecutionContract(lowering=lowering),
+            stage=self.stage, requests=self.requests,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _InvocationBounds:
+    startup_ms: float
+    minimum_ms: float
+
+    @classmethod
+    def from_wire(
+        cls, /, *, startup_ms: JsonTree = None, minimum_ms: JsonTree = None, **_other: JsonTree,
+    ) -> _InvocationBounds:
+        return cls(_wire_float(startup_ms), _wire_float(minimum_ms))
+
+
+def _invocation_bounds(*, invocation_models: JsonTree = None, **_other: JsonTree) -> Slot[_InvocationBounds]:
+    models = tuple(_InvocationBounds.from_wire(**_record(model)) for model in _array(invocation_models))
+    if not models:
+        return EMPTY_SLOT
+    return Slot.of(_InvocationBounds(max(row.startup_ms for row in models), max(row.minimum_ms for row in models)))
+
+
+def _operator_invocation_bounds(
+    op: _ReportedOp, bounds: Slot[_InvocationBounds], parsed: CaseSpec, dies: Sequence[Device],
+    duration_ms: float, flops: float, vector_ops: float, link_bytes: float,
+) -> tuple[float, float]:
+    """Return startup and inclusive minimum duration, excluding host launch."""
+    invocation = op.fields.invocation
+    kernels = parsed.runtime.kernels
+    if not bounds.present and "invocations" in kernels:
+        identity: dict[str, str | None] = {
+            "hardware": parsed.machine.hardware_key or parsed.machine.sku,
+            "runtime": parsed.runtime.stack_impl, "revision": parsed.runtime.stack_version,
+            "format": parsed.runtime.kernel_format, "kernel": invocation.kernel,
+            "implementation": invocation.implementation, "replay_scope": invocation.replay_scope,
+            "dtype": op.dtype or parsed.model.compute_dtype, "layout": op.layout,
+            "recipe": op.recipe, "family": op.family, "phase": op.phase,
+        }
+        matches: list[tuple[int, _InvocationBounds]] = []
+        for raw in wire_array(kernels["invocations"], "invocation_rules_invalid"):
+            rule = wire_mapping(raw, "invocation_rule_invalid")
+            selectors = wire_mapping(rule["match"], "invocation_match_invalid") if "match" in rule else {}
+            if all(k in identity and identity[k] == (None if is_wire_null(v) else v) for k, v in selectors.items()):
+                matches.append((len(selectors), _InvocationBounds.from_wire(**rule)))
+        if matches:
+            specificity = max(length for length, _ in matches)
+            top = [model for length, model in matches if length == specificity]
+            if len(top) != 1:
+                raise ModelingError(f"invocation_rule_ambiguous:{op.op_id}")
+            bounds = Slot.of(top[0])
+    if bounds.present:
+        startup_ms, minimum_ms = bounds.value.startup_ms, bounds.value.minimum_ms
     else:
-        invocation = _InvocationDeclaration.from_operator(op)
-        inv_rules = tuple(map(_record, _array(parsed.runtime.kernels.get("invocations"))))
-        matched_rule = False
-        if inv_rules:
-            ident: dict[str, JsonTree] = {
-                "hardware": parsed.machine.hardware_key or parsed.machine.sku,
-                "runtime": parsed.runtime.stack_impl, "revision": parsed.runtime.stack_version,
-                "format": parsed.runtime.kernel_format, "kernel": invocation.kernel,
-                "implementation": invocation.implementation, "replay_scope": invocation.replay_scope,
-                "dtype": op.get("dtype") or parsed.model.compute_dtype,
-                "layout": op.get("layout", ""), "recipe": op.get("recipe", ""),
-                "family": op.get("family", ""), "phase": op.get("phase", ""),
-            }
-            cands = [(len(_record(r.get("match", {}))), r) for r in inv_rules if all(ident.get(k) == v for k, v in _record(r.get("match")).items())]
-            if cands:
-                top = [c[1] for c in cands if c[0] == max(x[0] for x in cands)]
-                if len(top) == 1:
-                    startup_ms, minimum_ms, matched_rule = _number(top[0].get("startup_ms", 0.0) or 0.0), _number(top[0].get("minimum_ms", 0.0) or 0.0), True
-        explicit_cls = invocation.execution_class
-        if not matched_rule and not (link_bytes > 0 and not explicit_cls):
-            classes = (str(explicit_cls),) if explicit_cls else tuple(r for r, amt in (("cube", flops), ("vector", vector_ops)) if amt > 0)
-            for d in dies:
-                inv_map = dict(d.kernel_invocations)
-                for cls_name in (c for c in classes if c in inv_map):
-                    startup_ms, minimum_ms = max(startup_ms, float(inv_map[cls_name].startup_ms)), max(minimum_ms, float(inv_map[cls_name].minimum_ms))
+        startup_ms = minimum_ms = 0.0
+        label = invocation.execution_class
+        classes = (label,) if label else tuple(
+            name for name, work in (("cube", flops), ("vector", vector_ops)) if work > 0 and link_bytes <= 0
+        )
+        for die in dies:
+            for name, timing in die.kernel_invocations:
+                if name in classes:
+                    startup_ms = max(startup_ms, timing.startup_ms)
+                    minimum_ms = max(minimum_ms, timing.minimum_ms)
     return min(startup_ms, duration_ms), min(minimum_ms, duration_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class _Communication:
+    resources: Mapping[str, _TransportResource]
+    wire_by_resource: Mapping[str, float]
+    useful_ranks: tuple[int, ...]
+    wire_bytes: Slot[float]
+
+    @classmethod
+    def from_wire(
+        cls, /, *, resources: JsonTree = None, wire_by_resource: JsonTree = None,
+        useful_bytes_by_rank: JsonTree = None, wire_bytes: JsonTree = None, **_other: JsonTree,
+    ) -> _Communication:
+        return cls(
+            {} if resources is None or resources is JsonNull.NULL else _transport_resources(project_json(resources)),
+            {k: _number(v) for k, v in _record(wire_by_resource).items()},
+            tuple(int(rank) for rank in _record(useful_bytes_by_rank)), _optional_number(wire_bytes),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _OperatorRow:
+    op: _ReportedOp
+    duration_ms: Slot[float]
+    occurrences: int
+    replica: int
+    physical_id: str
+    program: str
+    serviced: Mapping[str, float]
+    communication: _Communication
+    reference: _Work
+    reference_fields: Mapping[str, float]
+    joint: bool
+    cohort: bool
+    bounds: Slot[_InvocationBounds]
+    pmu: Mapping[str, JsonTree]
+    transport: _TransportReceipt | None
+
+    @classmethod
+    def from_wire(
+        cls, /, *, operator: JsonTree, duration_ms: JsonTree = None, occurrences: JsonTree = 1,
+        replica: JsonTree = 0, physical_id: JsonTree = "", program: JsonTree = "",
+        serviced: JsonTree = None, communication: JsonTree = None, analytical_reference_work: JsonTree = None,
+        joint_native_service: JsonTree = None, isolation_boundary: JsonTree = None, basis: JsonTree = None,
+        pmu: JsonTree = None, transport_obligations: JsonTree = None, **_extra: JsonTree,
+    ) -> _OperatorRow:
+        count = _integer(occurrences)
+        if isinstance(occurrences, bool) or count < 1:
+            raise ValueError(f"operator_occurrences_must_be_positive:{occurrences}")
+        if duration_ms is not None and (
+            isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float))
+            or not math.isfinite(duration_ms) or duration_ms < 0.0
+        ):
+            raise ValueError(f"operator_duration_must_be_nonnegative_finite:{duration_ms}")
+        if operator is None or operator is JsonNull.NULL:
+            raise ModelingError("efficiency_operator_must_be_mapping")
+        reference = _record(analytical_reference_work)
+        return cls(
+            _ReportedOp.from_wire(**_record(operator)), _optional_number(duration_ms), count, _integer(replica),
+            _wire_text(physical_id), _wire_text(program), {k: _number(v) for k, v in _record(serviced).items()},
+            _Communication.from_wire(**_record(communication)), _Work.from_wire(**reference),
+            {k: _number(v) for k, v in reference.items()},
+            joint_native_service is not JsonNull.NULL and bool(joint_native_service),
+            isolation_boundary == "complete_collective_cohort", _invocation_bounds(**_record(basis)),
+            _record(pmu), _decode_transport(_record(transport_obligations)) if transport_obligations is not None else None,
+        )
 
 
 def legacy_service_regime_diagnostics(case: CaseSpec | _WireRecord) -> dict[str, JsonTree] | None:
     """Expose archived service-regime rules as diagnostic-only, never as production price."""
     parsed = parse_case(case)
-    rules = list(_array(parsed.runtime.kernels.get("service_regimes")))
+    rules = list(_service_regimes(parsed))
     if not rules:
         return None
     return {"production_prediction": False, "scaled": False,
@@ -606,12 +927,12 @@ def legacy_service_regime_diagnostics(case: CaseSpec | _WireRecord) -> dict[str,
 
 def _operator_comm_groups(
     topology: Topology,
-    op: _WireRecord,
+    op: _ReportedOp,
     replica: int,
 ) -> tuple[tuple[int, ...], ...]:
     from ..sharding.ports_projection import resolve_transport_rank_groups_logical
 
-    node = _logical_node_from_input(op)
+    node = op.logical()
     if node is None:
         raise ModelingError("transport_operator_identity_missing")
     return tuple(group for group in resolve_transport_rank_groups_logical(topology, node, replica)
@@ -682,18 +1003,17 @@ def _routed_group_links(
 
 def _resolve_operator_link_peak(
     parsed: CaseSpec,
-    op: _WireRecord,
-    hw: _HardwarePeakRecord,
+    op: _ReportedOp,
+    hw: _StagePeaks,
     *,
     replica: int = DEFAULT_REPLICA,
 ) -> float:
     """Physical per-rank link peak for this operator's declared group axis."""
     links = parsed.machine.links
     if not links:
-        return _peak_rate(hw, "link_peak_bytes_per_s") if hw.get("link_peak_bytes_per_s") else 0.0
-    fields = dict(_pairs(op.get("metadata")))
-    axis = str(fields.get("group_axis") or "tp")
-    family = str(fields.get("collective") or op.get("family") or "").strip().lower()
+        return hw.link_peak_bytes_per_s
+    axis = op.fields.sharding.group_axis.value.value if op.fields.sharding.group_axis.present else "tp"
+    family = (op.fields.collective or op.family).strip().lower()
     is_pp = family == "pp_p2p" or axis == "pp"
     topology = Topology(parsed.machine, parsed.runtime.parallel)
     groups = _operator_comm_groups(topology, op, replica)
@@ -766,20 +1086,10 @@ def _split_link_namespace(name: str) -> tuple[str, str] | None:
 
 
 def _physical_link_service_with_owner(
-    comm_info: _WireRecord,
+    comm_info: _Communication,
 ) -> tuple[float, float, str, dict[str, float]] | None:
-    resources = _record(comm_info.get("resources"))
-    wire: dict[str, float] = {}
-    capacity: dict[str, float] = {}
-    for name, item in resources.items():
-        if not isinstance(item, Mapping):
-            continue
-        amount = _number(item.get("wire_bytes", 0.0) or 0.0)
-        peak = _number(item.get("peak_bytes_per_ms", 0.0) or 0.0)
-        if amount > 0.0:
-            wire[str(name)] = amount
-        if peak > 0.0:
-            capacity[str(name)] = peak
+    wire = {name: item.wire_bytes for name, item in comm_info.resources.items() if item.wire_bytes > 0.0}
+    capacity = {name: item.peak for name, item in comm_info.resources.items() if item.peak > 0.0}
     if not wire or not set(wire) <= set(capacity):
         return None
     best_name = ""
@@ -799,29 +1109,8 @@ _SINGLE_WIRE_CUT_PREFERENCE = (
 )
 
 
-@overload
-def _unwrap_transport_receipt(obligations: _WireRecord | None) -> _WireRecord | None: ...
-
-
-@overload
-def _unwrap_transport_receipt(obligations: _ReceiptRecord | None) -> _ReceiptRecord | None: ...
-
-
-def _unwrap_transport_receipt(obligations: _ReceiptRecord | None) -> _ReceiptRecord | None:
-    """Resolve the canonical evaluated receipt or raw obligations dict one-way."""
-    if not isinstance(obligations, Mapping):
-        return None
-    receipt = obligations.get("receipt")
-    if isinstance(receipt, Mapping):
-        return receipt
-    inner = obligations.get("obligations")
-    if isinstance(inner, Mapping):
-        return inner
-    return obligations
-
-
-def _infer_transport_resource_kind(res_name: str, item: _ReceiptRecord) -> str:
-    raw = str(item.get("kind") or "").strip()
+def _infer_transport_resource_kind(res_name: str, raw: str) -> str:
+    raw = raw.strip()
     if raw and raw != "port":
         return raw
     text = str(res_name or "")
@@ -840,22 +1129,194 @@ def _infer_transport_resource_kind(res_name: str, item: _ReceiptRecord) -> str:
     return "link"
 
 
-def _single_cut_wire_bytes(resources: _ReceiptRecord) -> float:
-    """Fallback wire volume for legacy dicts without ``total_wire_bytes`` (single cut only)."""
+def _wire_float(value: JsonTree, default: float = 0.0) -> float:
+    if value is None or value is JsonNull.NULL:
+        return default
+    return _number(value)
+
+
+def _wire_text(value: JsonTree, default: str = "") -> str:
+    return default if value is None or value is JsonNull.NULL else str(value)
+
+
+@dataclass(frozen=True, slots=True)
+class _TransportResource:
+    name: str
+    kind: str
+    wire_bytes: float
+    capacity: float
+    peak: float
+    service_ms: Slot[float]
+    source: Slot[int]
+
+    @classmethod
+    def from_wire(
+        cls, name: str, /, *, kind: JsonTree = "", wire_bytes: JsonTree = None, bytes: JsonTree = 0.0,
+        physical_capacity_bytes_per_ms: JsonTree = None, physical_rate_bps: JsonTree = None,
+        peak_bytes_per_ms: JsonTree = None, capacity_bytes_per_ms: JsonTree = None, rate_bps: JsonTree = None,
+        service_ms: JsonTree = None, resource: JsonTree = None, source_rank: JsonTree = None, **_other: JsonTree,
+    ) -> _TransportResource:
+        # Physical service is independent of the replay's calibrated rate. The
+        # archived bps and current bytes/ms encodings have different units.
+        peak = _wire_float(peak_bytes_per_ms)
+        rates = (
+            _wire_float(physical_capacity_bytes_per_ms), _wire_float(physical_rate_bps) / _MS_PER_S,
+            peak, _wire_float(capacity_bytes_per_ms), _wire_float(rate_bps) / _MS_PER_S,
+        )
+        capacity = next((rate for rate in rates if rate > 0.0), 0.0)
+        if isinstance(source_rank, bool):
+            raise ModelingError("transport_source_rank_invalid")
+        source = EMPTY_SLOT if source_rank is None or source_rank is JsonNull.NULL else Slot.of(_integer(source_rank))
+        label = name if name else _wire_text(resource)
+        amount = _wire_float(bytes if wire_bytes is None or wire_bytes is JsonNull.NULL else wire_bytes)
+        service = EMPTY_SLOT if service_ms is None or service_ms is JsonNull.NULL else Slot.of(_number(service_ms))
+        if amount < 0.0 or (service.present and service.value < 0.0):
+            raise ModelingError(f"transport_resource_negative:{label}")
+        return cls(label, _infer_transport_resource_kind(label, _wire_text(kind)), amount, capacity, peak, service, source)
+
+    def duration(self) -> float:
+        if self.wire_bytes == 0.0:
+            return 0.0
+        if self.capacity > 0.0:
+            result = self.wire_bytes / self.capacity
+        elif self.service_ms.present:
+            result = self.service_ms.value
+        else:
+            raise ModelingError(f"transport_resource_capacity_required:{self.name}")
+        if not math.isfinite(result):
+            raise ModelingError(f"transport_resource_service_nonfinite:{self.name}")
+        return result
+
+
+def _transport_resources(raw: JsonValue) -> dict[str, _TransportResource]:
+    return {
+        name: _TransportResource.from_wire(name, **wire_mapping(item, "transport_resource_invalid"))
+        for name, item in wire_mapping(raw, "transport_resources_invalid").items()
+    }
+
+
+def _single_cut_wire_bytes(resources: Mapping[str, _TransportResource]) -> float:
+    """Use one physical cut when the receipt predates total_wire_bytes."""
     by_kind: dict[str, list[float]] = {}
-    for res_name, item in resources.items():
-        if not isinstance(item, Mapping):
-            continue
-        wire_b = _number(item.get("wire_bytes", item.get("bytes", 0.0)) or 0.0)
-        if wire_b <= 0.0:
-            continue
-        kind = _infer_transport_resource_kind(str(res_name), item)
-        by_kind.setdefault(kind, []).append(wire_b)
-    for kind in _SINGLE_WIRE_CUT_PREFERENCE:
-        vals = by_kind.get(kind)
-        if vals:
-            return math.fsum(vals)
-    return 0.0
+    for item in resources.values():
+        if item.wire_bytes > 0.0:
+            by_kind.setdefault(item.kind, []).append(item.wire_bytes)
+    return next((math.fsum(by_kind[kind]) for kind in _SINGLE_WIRE_CUT_PREFERENCE if kind in by_kind), 0.0)
+
+
+def _ordered_groups(
+    groups: JsonTree, group: JsonTree, participants: JsonTree, ranks: JsonTree,
+) -> tuple[tuple[int, ...], ...]:
+    """Preserve rank order within each communicator while deduplicating group views."""
+    normalized: set[tuple[int, ...]] = {tuple({_integer(rank): None for rank in _array(raw)}) for raw in _array(groups)}
+    normalized.discard(())
+    if not normalized:
+        for declared in (group, participants, ranks):
+            members = _array(declared)
+            if members:
+                return (tuple({_integer(member): None for member in members}),)
+
+    def order(group_ranks: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
+        return min(group_ranks), group_ranks
+
+    return tuple(sorted(normalized, key=order))
+
+
+@dataclass(frozen=True, slots=True)
+class _TransportReceipt:
+    resources: Slot[Mapping[str, _TransportResource]]
+    demands: Slot[tuple[_TransportResource, ...]]
+    wire_bytes: Slot[float]
+    bound_ms: Slot[float]
+    dominant: Slot[str]
+    invocation_id: str
+    op_id: str
+    communicator_id: str
+    coset_id: str
+    groups: tuple[tuple[int, ...], ...]
+
+    @classmethod
+    def from_wire(
+        cls, outer_id: str, /, *, resources: JsonValue = JsonNull.NULL, source_resource_demands: JsonValue = JsonNull.NULL,
+        total_wire_bytes: JsonTree = None, wire_bytes: JsonTree = None, bound_ms: JsonTree = None,
+        max_resource_service_ms: JsonTree = None, dominant_resource: JsonTree = None,
+        invocation_id: JsonTree = None, op_id: JsonTree = None, communicator_id: JsonTree = None,
+        coset_id: JsonTree = None, groups: JsonTree = None, group: JsonTree = None,
+        participants: JsonTree = None, ranks: JsonTree = None, **_other: JsonTree,
+    ) -> _TransportReceipt:
+        raw_wire = wire_bytes if total_wire_bytes is None or total_wire_bytes is JsonNull.NULL else total_wire_bytes
+        raw_bound = max_resource_service_ms if bound_ms is None or bound_ms is JsonNull.NULL else bound_ms
+        demands: Slot[tuple[_TransportResource, ...]] = EMPTY_SLOT
+        if not is_wire_null(source_resource_demands):
+            demands = Slot.of(tuple(
+                _TransportResource.from_wire("", **wire_mapping(entry, "transport_demand_invalid"))
+                for entry in wire_array(source_resource_demands, "transport_demands_invalid")
+            ))
+        return cls(
+            EMPTY_SLOT if is_wire_null(resources) else Slot.of(_transport_resources(resources)),
+            demands,
+            EMPTY_SLOT if raw_wire is None or raw_wire is JsonNull.NULL else Slot.of(_number(raw_wire)),
+            EMPTY_SLOT if raw_bound is None or raw_bound is JsonNull.NULL else Slot.of(_number(raw_bound)),
+            EMPTY_SLOT if dominant_resource is None or dominant_resource is JsonNull.NULL else Slot.of(str(dominant_resource)),
+            _wire_text(invocation_id, outer_id).strip(), _wire_text(op_id).strip(),
+            _wire_text(communicator_id), _wire_text(coset_id), _ordered_groups(groups, group, participants, ranks),
+        )
+
+    def invocation_key(self, occ: OpOccurrence, reshard: ReshardAction | None) -> _InvocationKey:
+        if self.invocation_id:
+            return self.invocation_id if self.op_id else f"{occ.op_id}|{self.invocation_id}"
+        groups = self.groups
+        if not groups and reshard is not None and reshard.group_ranks:
+            groups = (tuple({int(rank): None for rank in reshard.group_ranks}),)
+        return (str(occ.op_id), int(occ.stage), self.communicator_id, self.coset_id, groups)
+
+    def service(self) -> _TransportService | None:
+        if not self.resources.present:
+            if not self.bound_ms.present:
+                return None
+            return (self.bound_ms.value, self.wire_bytes.value_or(0.0),
+                    self.dominant.value if self.dominant.present else None, {})
+        resources = self.resources.value
+        wire = self.wire_bytes.value if self.wire_bytes.present else _single_cut_wire_bytes(resources)
+        times = {name: resources[name].duration() for name in sorted(resources) if resources[name].wire_bytes > 0.0}
+        if not times:
+            return 0.0, wire, None, {}
+        best = max(times, key=times.__getitem__)
+        return times[best], wire, best, times
+
+
+_BOUND_FIELDS = (
+    "resources", "total_wire_bytes", "wire_bytes", "bound_ms", "max_resource_service_ms", "dominant_resource",
+)
+_RECEIPT_FIELDS = (
+    *_BOUND_FIELDS, "source_resource_demands", "invocation_id",
+    "op_id", "groups", "group", "participants", "ranks", "communicator_id", "coset_id",
+)
+
+
+def _decode_transport(
+    obligations: _ReceiptRecord | None, *, step: bool = False,
+) -> _TransportReceipt | None:
+    """Decode the published receipt, an obligations envelope, or a bare receipt at the ABI."""
+    if obligations is None:
+        return None
+    # The occurrence bound depends only on the physical cut. Source views
+    # and invocation identity are needed when merging a complete step.
+    fields = _RECEIPT_FIELDS if step else _BOUND_FIELDS
+    for field in ("receipt", "obligations"):
+        if field in obligations and obligations[field] is not None and obligations[field] is not JsonNull.NULL:
+            inner = wire_mapping(project_json(obligations[field]), "transport_receipt_invalid")
+            outer_id = _wire_text(project_json(obligations["invocation_id"])) if "invocation_id" in obligations else ""
+            return _TransportReceipt.from_wire(outer_id, **{k: inner[k] for k in fields if k in inner})
+    return _TransportReceipt.from_wire("", **{
+        key: project_json(obligations[key]) for key in fields if key in obligations
+    })
+
+
+def _step_receipt(value: JsonTree) -> _WireRecord:
+    if isinstance(value, FrozenJsonMapping):
+        return value
+    return wire_mapping(project_json(value), "transport_obligation_invalid")
 
 
 def _has_occurrence(
@@ -880,12 +1341,10 @@ def lookup_step_transport_obligation(
     step_obs: Mapping[OpOccurrence | str, JsonTree] | _WireRecord | None, occ: OpOccurrence,
 ) -> _WireRecord | None:
     """Look up a per-occurrence evaluated transport receipt using full ``OpOccurrence`` coordinates."""
-    if not isinstance(step_obs, Mapping) or not step_obs:
+    if not step_obs:
         return None
     if _has_occurrence(step_obs, occ):
-        direct = step_obs[occ]
-        if isinstance(direct, Mapping):
-            return direct
+        return _step_receipt(step_obs[occ])
     rep = int(occ.replica)
     stg = int(occ.stage)
     rk = occ.rank.value if occ.rank.present else None
@@ -896,126 +1355,9 @@ def lookup_step_transport_obligation(
         else (f"r{rep}:s{stg}:{oid}", f"r{rep}:{oid}")
     )
     for cand in keys:
-        found = step_obs.get(cand)
-        if isinstance(found, Mapping):
-            return found
+        if cand in step_obs:
+            return _step_receipt(step_obs[cand])
     return None
-
-
-def _extract_sorted_groups(
-    obs: _WireRecord,
-    reshard_action: ReshardAction | None = None,
-) -> tuple[tuple[int, ...], ...]:
-    """Extract ordered communicator rank groups from a receipt, obligations dict, or ReshardAction."""
-    raw_groups = obs.get("groups")
-    groups_set: list[tuple[int, ...]] = []
-    if _is_array(raw_groups) and raw_groups:
-        for grp in raw_groups:
-            if _is_array(grp) and grp:
-                norm = tuple({_integer(r): None for r in grp})
-                if norm not in groups_set:
-                    groups_set.append(norm)
-    if not groups_set:
-        raw_single = obs.get("group") or obs.get("participants") or obs.get("ranks")
-        if _is_array(raw_single) and raw_single:
-            groups_set.append(tuple({_integer(r): None for r in raw_single}))
-    if not groups_set and reshard_action is not None:
-        raw_act_ranks = reshard_action.group_ranks or ()
-        if raw_act_ranks:
-            groups_set.append(tuple({int(r): None for r in raw_act_ranks}))
-    def group_order(group: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
-        return min(group), group
-    groups_set.sort(key=group_order)
-    return tuple(groups_set)
-
-
-def _transport_invocation_key(
-    raw_ob: _WireRecord | None,
-    occ: OpOccurrence,
-    reshard_action: ReshardAction | None = None,
-) -> _InvocationKey:
-    """Build physical invocation identity for deduping replica views while summing distinct communicators."""
-    obs = _unwrap_transport_receipt(raw_ob) or {}
-    inv_id = str(
-        obs.get("invocation_id")
-        or (raw_ob.get("invocation_id") if isinstance(raw_ob, Mapping) else "")
-        or ""
-    ).strip()
-    if inv_id:
-        if str(obs.get("op_id") or "").strip():
-            return inv_id
-        return f"{occ.op_id}|{inv_id}"
-    groups = _extract_sorted_groups(obs, reshard_action)
-    comm_id = str(obs.get("communicator_id") or "")
-    coset_id = str(obs.get("coset_id") or "")
-    return (str(occ.op_id), int(occ.stage), comm_id, coset_id, groups)
-
-
-def _is_transport_resource_map(value: _ReceiptValue) -> TypeGuard[Mapping[str, _ReceiptValue]]:
-    # Receipt resource maps are keyed by resource name, even when other maps
-    # in the same publisher payload have tuple or rank keys.
-    return isinstance(value, Mapping)
-
-
-def _resource_capacity_bytes_per_ms(item: _ReceiptRecord) -> float:
-    raw_phys_bps = _number(item["physical_rate_bps"]) if item.get("physical_rate_bps") else 0.0
-    raw_rate_bps = _number(item["rate_bps"]) if item.get("rate_bps") else 0.0
-    for candidate in (
-        item.get("physical_capacity_bytes_per_ms"),
-        raw_phys_bps / _MS_PER_S if raw_phys_bps > 0.0 else 0.0,
-        item.get("peak_bytes_per_ms"),
-        item.get("capacity_bytes_per_ms"),
-        raw_rate_bps / _MS_PER_S if raw_rate_bps > 0.0 else 0.0,
-    ):
-        if candidate:
-            val = _number(candidate)
-            if val > 0.0:
-                return val
-    return 0.0
-
-
-def _obs_declared_wire(obs: _ReceiptRecord) -> float | None:
-    for key in ("total_wire_bytes", "wire_bytes"):
-        if key in obs and obs.get(key) is not None:
-            return _number(obs[key]) if obs[key] else 0.0
-    return None
-
-
-def _directed_obligations_resource_service(
-    obligations: _ReceiptRecord | None, *, resource_rates: Mapping[str, float] | None = None,
-) -> tuple[float, float, str | None, dict[str, float]] | None:
-    """Exact max over directed pair/port/die/switch resource service times (ms)."""
-    del resource_rates
-    obs = _unwrap_transport_receipt(obligations)
-    if obs is None:
-        return None
-    resources = obs.get("resources")
-    declared_wire = _obs_declared_wire(obs)
-    if not _is_transport_resource_map(resources):
-        if "bound_ms" in obs or "max_resource_service_ms" in obs:
-            svc = _number(obs["bound_ms"]) if obs.get("bound_ms") else (_number(obs["max_resource_service_ms"]) if obs.get("max_resource_service_ms") else 0.0)
-            dom = obs.get("dominant_resource")
-            return svc, (declared_wire if declared_wire is not None else 0.0), (str(dom) if dom else None), {}
-        return None
-    if not resources:
-        return 0.0, (declared_wire if declared_wire is not None else 0.0), None, {}
-    best_ms, best_name, service_by_res = 0.0, None, {}
-    for res_name in sorted(resources):
-        item = resources[res_name]
-        if not isinstance(item, Mapping):
-            continue
-        raw_wire = item["wire_bytes"] if "wire_bytes" in item else item.get("bytes")
-        wire_b = _number(raw_wire) if raw_wire else 0.0
-        cap = _resource_capacity_bytes_per_ms(item) if wire_b > 0.0 else 0.0
-        if wire_b <= 0.0 or cap <= 0.0 or not math.isfinite(cap):
-            continue
-        svc_ms = wire_b / cap
-        if not math.isfinite(svc_ms):
-            raise ModelingError(f"transport_resource_service_nonfinite:{res_name}")
-        service_by_res[str(res_name)] = svc_ms
-        if svc_ms > best_ms or best_name is None:
-            best_ms, best_name = svc_ms, str(res_name)
-    return best_ms, (declared_wire if declared_wire is not None else _single_cut_wire_bytes(resources)), best_name, service_by_res
 
 
 def _logical_from_physical(op: PhysicalKernelOp) -> LogicalOpNode:
@@ -1046,84 +1388,23 @@ def _logical_from_physical(op: PhysicalKernelOp) -> LogicalOpNode:
 
 
 _PurePeakOp: TypeAlias = LogicalOpNode | PhysicalKernelOp
-_COMPUTE_PRECISIONS: frozenset[ComputePrecision] = frozenset({
-    "bf16", "fp16", "fp32", "int8", "int4", "fp8_e4m3", "fp8_e5m2", "hifloat8", "mxfp8", "mxfp4", "fp4_e2m1",
-})
 
 
 def _parse_compute_precision(raw: str) -> ComputePrecision:
     match raw:
-        case "bf16" | "fp16" | "fp32" | "int8" | "int4" | "fp8_e4m3" | "fp8_e5m2" | "hifloat8" | "mxfp8" | "mxfp4" | "fp4_e2m1":
+        case "bf16" | "fp16" | "fp32" | "hf32" | "int8" | "int4" | "fp8_e4m3" | "fp8_e5m2" | "hifloat8" | "mxfp8" | "mxfp4" | "fp4_e2m1":
             return raw
         case _:
-            return "bf16"
+            raise ModelingError(f"efficiency_matrix_precision_unsupported:{raw}")
 
 
 def _logical_node_from_input(op: _WireRecord | _PurePeakOp | None) -> LogicalOpNode | None:
     """Resolve pure SSA ``LogicalOpNode`` for transport projection."""
-    match op:
-        case None:
-            return None
-        case LogicalOpNode():
-            return op
-        case PhysicalKernelOp():
-            return _logical_from_physical(op)
-        case Mapping():
-            raw_fam = op.get("family")
-            fam = str(raw_fam).strip() if raw_fam else ""
-            if not fam:
-                return None
-            legacy_fields, sharding_map = dict(_pairs(op.get("metadata"))), _record(op.get("sharding"))
-
-            def field(name: str, legacy: str | None = None) -> JsonTree:
-                val = sharding_map[name] if name in sharding_map else legacy_fields.get(legacy if legacy is not None else name)
-                return None if val is JsonNull.NULL else val
-
-            def int_slot(name: str, legacy: str | None = None) -> Slot[int]:
-                val = field(name, legacy)
-                return EMPTY_SLOT if val is None else Slot.of(_integer(val))
-
-            raw_shape_val, raw_dtype = op.get("local_shape"), op.get("dtype")
-            shape = tuple(map(_integer, _array(raw_shape_val if raw_shape_val is not None else op.get("shape"))))
-            dtype_text = str(raw_dtype).strip() if raw_dtype else ""
-            outs = (
-                (TensorSpec("output", shape, dt := parse_dtype_code(dtype_text), round(math.prod(shape) * dtype_bytes(dt.value))),)
-                if dtype_text and shape else ()
-            )
-            raw_reqs = op.get("requests")
-            requests = (raw_reqs,) if isinstance(raw_reqs, str) else tuple(map(str, _array(raw_reqs)))
-            mapped_fam = "causal_conv" if fam == "causal_conv1d" else fam
-            if mapped_fam in _SAFE_KERNEL_FAMILIES:
-                sem_kind, lowering = op_enums.parse_kernel_family(mapped_fam), EMPTY_OP_LOWERING_CONTRACT
-            else:
-                sem_kind, lowering = "custom", OpLoweringContract(semantic_family=Slot.of(OpFamilyId(fam)))
-            raw_phase = op.get("phase")
-            phase_text = str(raw_phase).strip().lower() if raw_phase else "decode"
-            role: LogicalRole = "prefill" if phase_text == "prefill" else ("draft" if phase_text == "draft" else "decode")
-            raw_link, raw_op_id, raw_stage, raw_layer = op.get("link_bytes"), op.get("op_id"), op.get("stage"), op.get("layer")
-            group_axis, comm_axis_val = field("group_axis"), field("comm_axis")
-            return LogicalOpNode(
-                op_id=str(raw_op_id) if raw_op_id else fam, semantic_kind=sem_kind,
-                layer_idx=_integer(raw_layer) if raw_layer else 0, role=role,
-                logical_inputs=(), logical_outputs=outs, data_deps=(), control_deps=(), quant_role="collective",
-                sharding=OpShardingContract(
-                    group_axis=Slot.of(AxisName(str(group_axis))) if group_axis else EMPTY_SLOT,
-                    comm_axis=Slot.of(AxisName(str(comm_axis_val))) if comm_axis_val else EMPTY_SLOT,
-                    group_ranks=tuple(map(_integer, _array(field("group_ranks")))),
-                    comm_group_size=int_slot("comm_group_size"), source_stage=int_slot("source_stage"),
-                    destination_stage=int_slot("destination_stage"), ep_rank=int_slot("ep_rank"),
-                    tp=int_slot("tp", "dcp_tp_gather"), pcp=int_slot("pcp", "dcp_pcp_factor"),
-                    dp=int_slot("dp", "dcp_dp_width"), local_tp_width=int_slot("local_tp_width"),
-                    local_tp_stride=int_slot("local_tp_stride"),
-                    wire_bytes=Slot.of(_number(raw_link)) if raw_link is not None and raw_link is not JsonNull.NULL else EMPTY_SLOT,
-                ),
-                execution=OpExecutionContract(lowering=lowering),
-                stage=_integer(raw_stage) if raw_stage else 0, requests=requests,
-            )
-
-
-def _transport_target(op: _WireRecord | _PurePeakOp | None) -> LogicalOpNode | None:
-    return _logical_node_from_input(op)
+    if op is None or isinstance(op, LogicalOpNode):
+        return op
+    if isinstance(op, PhysicalKernelOp):
+        return _logical_from_physical(op)
+    return _ReportedOp.from_wire(**op).logical()
 
 
 def occurrence_transport_bound_ms(
@@ -1135,28 +1416,10 @@ def occurrence_transport_bound_ms(
     resource_rates: Mapping[str, float] | None = None,
 ) -> tuple[float, float, str | None, dict[str, float]] | None:
     """Resolve exact per-occurrence directed transport service lower bound (ms)."""
-    target = _transport_target(op)
+    target = _logical_node_from_input(op)
     topology = Topology(parsed.machine, parsed.runtime.parallel) if parsed and target else None
-    _, service = _resolve_occurrence_transport(target, obligations, topology, replica, resource_rates)
+    _, service = _resolve_occurrence_transport(target, _decode_transport(obligations), topology, replica)
     return service
-
-
-def _projection_receipt(projection: DirectedTransportProjection | None) -> _WireRecord | None:
-    if projection is None:
-        return None
-    receipt = projection["receipt"]
-    if receipt is None:
-        return None
-    service_fields = (
-        "resources", "source_resource_demands", "total_wire_bytes", "wire_bytes",
-        "bound_ms", "max_resource_service_ms", "dominant_resource", "invocation_id",
-        "op_id", "groups", "group", "participants", "ranks", "communicator_id", "coset_id",
-    )
-    return {
-        key: project_json(value) if value is not None else None
-        for key in service_fields if key in receipt
-        for value in (receipt[key],)
-    }
 
 
 def _logical_missing_transport(node: LogicalOpNode, replica: int) -> None:
@@ -1164,34 +1427,20 @@ def _logical_missing_transport(node: LogicalOpNode, replica: int) -> None:
         raise ModelingError(f"transport_obligation_missing:r{replica}:{node.op_id}")
 
 
-@overload
 def _resolve_occurrence_transport(
-    target: LogicalOpNode | None, obligations: _WireRecord | None, topology: Topology | None,
-    replica: int, resource_rates: Mapping[str, float] | None,
-) -> tuple[_WireRecord | None, _TransportService | None]: ...
-
-
-@overload
-def _resolve_occurrence_transport(
-    target: LogicalOpNode | None, obligations: _ReceiptRecord | None, topology: Topology | None,
-    replica: int, resource_rates: Mapping[str, float] | None,
-) -> tuple[_ReceiptRecord | None, _TransportService | None]: ...
-
-
-def _resolve_occurrence_transport(
-    target: LogicalOpNode | None, obligations: _ReceiptRecord | None, topology: Topology | None,
-    replica: int, resource_rates: Mapping[str, float] | None,
-) -> tuple[_ReceiptRecord | None, _TransportService | None]:
+    target: LogicalOpNode | None, receipt: _TransportReceipt | None, topology: Topology | None, replica: int,
+    *, step: bool = False,
+) -> tuple[_TransportReceipt | None, _TransportService | None]:
     from ..collectives.directed_obligations import resolve_directed_transport_obligation_logical
 
-    resolved = _directed_obligations_resource_service(obligations, resource_rates=resource_rates)
+    resolved = receipt.service() if receipt is not None else None
     if resolved is None and target is not None and topology is not None:
         projection = resolve_directed_transport_obligation_logical(target, topology=topology, replica=replica)
-        obligations = _projection_receipt(projection)
-        resolved = _directed_obligations_resource_service(obligations, resource_rates=resource_rates)
+        receipt = _decode_transport(projection["receipt"], step=step) if projection is not None else None
+        resolved = receipt.service() if receipt is not None else None
     if resolved is None and target is not None:
         _logical_missing_transport(target, replica)
-    return obligations, resolved
+    return receipt, resolved
 
 
 class DirectedTransportService:
@@ -1202,13 +1451,19 @@ class DirectedTransportService:
         self._ep_projections: dict[tuple[Hashable, ...], DirectedTransportProjection] = {}
 
     def bound_ms(self, op: _PurePeakOp, replica: int) -> Slot[float]:
-        from ..collectives.directed_obligations import resolve_directed_transport_obligation_logical
+        from ..collectives.directed_obligations import (
+            resolve_directed_transport_obligation_logical,
+            single_ep_cut_ms,
+        )
 
         node = _logical_node_from_input(op)
         if node is None:
             return EMPTY_SLOT
         family = _node_family_name(node)
         if self.topology.present:
+            cut = single_ep_cut_ms(node, self.topology.value, replica)
+            if cut.present:
+                return cut
             collective = node if node.execution.moe.megamoe_geometry.present else replace(node, op_id=family)
             obligation = resolve_directed_transport_obligation_logical(
                 collective, topology=self.topology.value, replica=replica, ep_projections=self._ep_projections,
@@ -1279,18 +1534,18 @@ def _compute_occurrence_dep_path_ms(
 
 
 def _accumulate_step_resource_totals(
-    per_inv_src_res: Mapping[tuple[_InvocationKey, int, str], tuple[float, float, float]],
+    per_inv_src_res: Mapping[tuple[_InvocationKey, int, str], _TransportResource],
     legacy_inv_res_max: Mapping[tuple[_InvocationKey, str], float],
     invs_with_source_demands: set[_InvocationKey],
 ) -> dict[str, float]:
     """Sum distinct ``(invocation, source_rank)`` bytes per resource before dividing by capacity."""
     res_cap_wires: dict[str, dict[float, list[float]]] = {}
     res_uncapped_ms: dict[str, list[float]] = {}
-    for (_, _, res_name), (wire_b, cap, raw_svc_ms) in per_inv_src_res.items():
-        if cap > 0.0:
-            res_cap_wires.setdefault(res_name, {}).setdefault(cap, []).append(wire_b)
-        elif raw_svc_ms > 0.0 and math.isfinite(raw_svc_ms):
-            res_uncapped_ms.setdefault(res_name, []).append(raw_svc_ms)
+    for (_, _, res_name), entry in per_inv_src_res.items():
+        if entry.capacity > 0.0:
+            res_cap_wires.setdefault(res_name, {}).setdefault(entry.capacity, []).append(entry.wire_bytes)
+        else:
+            res_uncapped_ms.setdefault(res_name, []).append(entry.duration())
     for (inv_key, res_name), svc_ms in legacy_inv_res_max.items():
         if inv_key not in invs_with_source_demands:
             res_uncapped_ms.setdefault(res_name, []).append(svc_ms)
@@ -1306,25 +1561,21 @@ def _accumulate_step_resource_totals(
 
 
 def _merge_source_resource_demands(
-    per_inv_src_res: dict[tuple[_InvocationKey, int, str], tuple[float, float, float]],
-    inv_key: _InvocationKey, raw_demands: Sequence[JsonTree], *, resource_rates: Mapping[str, float] | None = None,
+    per_inv_src_res: dict[tuple[_InvocationKey, int, str], _TransportResource],
+    inv_key: _InvocationKey, demands: Sequence[_TransportResource],
 ) -> None:
-    """Union repeated ``(invocation, source_rank, resource)`` entries across full or partial views."""
-    del resource_rates
-    for entry in raw_demands:
-        if not isinstance(entry, Mapping):
+    """Union repeated source views without summing the same transmission twice."""
+    for entry in demands:
+        if not entry.source.present or not entry.name:
+            raise ModelingError("transport_source_resource_identity_required")
+        if entry.wire_bytes <= 0.0:
             continue
-        raw_src, raw_res = entry.get("source_rank"), entry.get("resource")
-        if raw_src is None or isinstance(raw_src, bool) or not raw_res:
-            continue
-        raw_wire = entry["wire_bytes"] if "wire_bytes" in entry else entry.get("bytes")
-        wire_b = _number(raw_wire) if raw_wire else 0.0
-        cap = _resource_capacity_bytes_per_ms(entry)
-        if not math.isfinite(wire_b) or wire_b <= 0.0 or cap <= 0.0 or not math.isfinite(cap):
-            continue
-        src_key = (inv_key, _integer(raw_src), str(raw_res))
-        prev = per_inv_src_res.get(src_key)
-        per_inv_src_res[src_key] = (wire_b, cap, 0.0) if prev is None else (max(prev[0], wire_b), prev[1] if prev[1] > 0.0 else cap, 0.0)
+        src_key = (inv_key, entry.source.value, entry.name)
+        previous = per_inv_src_res.get(src_key)
+        if previous is not None and previous.capacity != entry.capacity:
+            raise ModelingError(f"transport_source_capacity_mismatch:{entry.name}:{entry.source.value}")
+        if previous is None or previous.wire_bytes < entry.wire_bytes:
+            per_inv_src_res[src_key] = entry
 
 
 class StepTransportBounds(TypedDict):
@@ -1350,7 +1601,7 @@ def step_transport_bound_ms(
     else:
         rows, step_obs_map = tuple(step_or_rows), {}
     occ_bound_ms: dict[OpOccurrence, float] = {}
-    per_inv_src_res: dict[tuple[_InvocationKey, int, str], tuple[float, float, float]] = {}
+    per_inv_src_res: dict[tuple[_InvocationKey, int, str], _TransportResource] = {}
     invs_with_source_demands: set[_InvocationKey] = set()
     legacy_inv_res_max: dict[tuple[_InvocationKey, str], float] = {}
     preds_by_occ: dict[OpOccurrence, tuple[OpOccurrence, ...]] = {}
@@ -1362,21 +1613,23 @@ def step_transport_bound_ms(
         preds_by_occ[occ] = tuple(row.predecessors)
         raw_ob: _WireRecord | None = row.transport_obligations.value if row.transport_obligations.present else lookup_step_transport_obligation(step_obs_map, occ)
         raw_op = row.logical_op.value if row.logical_op.present else None
-        target = _transport_target(raw_op) if raw_ob is None and raw_op is not None else None
+        target = _logical_node_from_input(raw_op) if raw_ob is None and raw_op is not None else None
         if raw_ob is None and target is not None and eff_case is not None and topo is None:
             topo = Topology(eff_case.machine, eff_case.runtime.parallel)
-        raw_ob, resolved = _resolve_occurrence_transport(target, raw_ob, topo, int(occ.replica), resource_rates)
+        receipt, resolved = _resolve_occurrence_transport(
+            target, _decode_transport(raw_ob, step=True), topo, int(occ.replica), step=True,
+        )
         if resolved is None:
             occ_bound_ms[occ] = row.transport_bound_ms.value if row.transport_bound_ms.status == "present" else 0.0
             continue
         bound_ms, _, _, svc_by_res = resolved
         occ_bound_ms[occ] = float(bound_ms)
-        inv_key = _transport_invocation_key(raw_ob, occ, row.reshard_action.value if row.reshard_action.present else None)
-        obs = _unwrap_transport_receipt(raw_ob)
-        raw_src_demands = obs.get("source_resource_demands") if isinstance(obs, Mapping) and "source_resource_demands" in obs else None
-        if _is_array(raw_src_demands):
+        if receipt is None:
+            raise ModelingError("transport_service_without_receipt")
+        inv_key = receipt.invocation_key(occ, row.reshard_action.value if row.reshard_action.present else None)
+        if receipt.demands.present:
             invs_with_source_demands.add(inv_key)
-            _merge_source_resource_demands(per_inv_src_res, inv_key, raw_src_demands, resource_rates=resource_rates)
+            _merge_source_resource_demands(per_inv_src_res, inv_key, receipt.demands.value)
             continue
         for res_name, svc_ms in svc_by_res.items():
             inv_res_key = (inv_key, res_name)
@@ -1398,8 +1651,8 @@ def step_transport_bound_ms(
 
 
 def _serviced_link_service(
-    serviced: _WireRecord,
-    comm_info: _WireRecord,
+    serviced: Mapping[str, float],
+    comm_info: _Communication,
     parsed: CaseSpec,
     *,
     resource_rates: Mapping[str, float] | None = None,
@@ -1407,7 +1660,7 @@ def _serviced_link_service(
     """Exact physical link service from executed Engine ``serviced`` entries."""
     entries: dict[str, tuple[float, str, str, bool]] = {}
     for raw_name, raw_val in serviced.items():
-        amount = _number(raw_val or 0.0)
+        amount = raw_val
         if amount <= 0.0:
             continue
         name = str(raw_name)
@@ -1418,14 +1671,11 @@ def _serviced_link_service(
             entries[name] = (amount, "", name, True)
     if not entries:
         return None
-    comm_res = _record(comm_info.get("resources"))
+    comm_res = comm_info.resources
     pair_rates: dict[str, float] = {}
-    for res_name, item in comm_res.items():
-        if not isinstance(item, Mapping):
-            continue
-        peak = _number(item.get("peak_bytes_per_ms", 0.0) or 0.0)
-        if peak > 0.0 and ":pair" in str(res_name):
-            pair_rates.setdefault(str(res_name).split(":pair", 1)[0], peak)
+    for res_name, entry in comm_res.items():
+        if entry.peak > 0.0 and ":pair" in res_name:
+            pair_rates.setdefault(res_name.split(":pair", 1)[0], entry.peak)
     topology_by_namespace: dict[str, Topology] = {}
     best_ms, best_name, wire_total = -1.0, "", 0.0
     service_by_res: dict[str, float] = {}
@@ -1434,10 +1684,9 @@ def _serviced_link_service(
         if bare.startswith("sdma_flow:"):
             service_ms = amount
         else:
-            cap = float((resource_rates or {}).get(name, 0.0) or 0.0)
-            if cap <= 0.0:
-                item = comm_res.get(name)
-                cap = _number(item.get("peak_bytes_per_ms", 0.0) or 0.0) if isinstance(item, Mapping) else 0.0
+            cap = LookupResult.find(resource_rates, name).value_or(0.0) if resource_rates is not None else 0.0
+            if cap <= 0.0 and name in comm_res:
+                cap = comm_res[name].peak
             if cap <= 0.0 and not is_ub_inj and ":pair" in name:
                 cap = pair_rates.get(name.split(":pair", 1)[0], 0.0)
             if cap <= 0.0 and not is_ub_inj:
@@ -1465,7 +1714,7 @@ def _serviced_link_service(
 
 
 def _serviced_other_non_hbm_ms(
-    serviced: _WireRecord,
+    serviced: Mapping[str, float],
     dies: Sequence[Device],
     parsed: CaseSpec,
     *,
@@ -1475,7 +1724,7 @@ def _serviced_other_non_hbm_ms(
     rates_list = [dict(d.rates) for d in dies]
     best = 0.0
     for raw_name, raw_val in serviced.items():
-        amount = _number(raw_val or 0.0)
+        amount = raw_val
         if amount <= 0.0:
             continue
         name = str(raw_name)
@@ -1483,7 +1732,7 @@ def _serviced_other_non_hbm_ms(
             continue
         if name.startswith("ub_inj:") or ":ub_inj:" in name:
             continue
-        rate_per_ms = float((resource_rates or {}).get(name, 0.0) or 0.0)
+        rate_per_ms = LookupResult.find(resource_rates, name).value_or(0.0) if resource_rates is not None else 0.0
         if rate_per_ms <= 0.0:
             if name.startswith("host@") or ":host@" in name:
                 rate_per_ms = 1.0
@@ -1510,7 +1759,7 @@ def _serviced_other_non_hbm_ms(
 
 
 def _serviced_hbm_exec_ms(
-    serviced: _WireRecord,
+    serviced: Mapping[str, float],
     dies: Sequence[Device],
     hbm_peak_bytes_per_s: float,
     *,
@@ -1519,13 +1768,13 @@ def _serviced_hbm_exec_ms(
     rates_list = [dict(d.rates) for d in dies]
     best = 0.0
     for raw_name, raw_val in serviced.items():
-        amount = _number(raw_val or 0.0)
+        amount = raw_val
         if amount <= 0.0:
             continue
         name = str(raw_name)
         if not name.startswith(("memory@", "gm_hbm")):
             continue
-        rate_per_ms = float((resource_rates or {}).get(name, 0.0) or 0.0)
+        rate_per_ms = LookupResult.find(resource_rates, name).value_or(0.0) if resource_rates is not None else 0.0
         if rate_per_ms <= 0.0:
             role = name.split("@", 1)[0] if "@" in name else name
             if role == "gm_hbm_cacheline_128b":
@@ -1541,55 +1790,41 @@ def _serviced_hbm_exec_ms(
     return best
 
 
-def _op_native_call_id(op: _WireRecord) -> str:
-    node = _logical_node_from_input(op)
+def _op_native_call_id(op: _ReportedOp) -> str:
+    node = op.logical()
     if node is None:
         return ""
-    mflops = tuple(
-        (_parse_compute_precision(str(key)), _number(value))
-        for key, value in _pairs(op.get("matrix_flops")) if value
-    )
+    mflops = tuple((_parse_compute_precision(key), value) for key, value in op.matrix_flops.items())
     low = node.execution.lowering
-    raw_recipe = op.get("recipe")
-    recipe = raw_recipe.strip() if isinstance(raw_recipe, str) and raw_recipe.strip() else ""
+    recipe = op.recipe.strip()
     if recipe or mflops:
         low = replace(
             low,
             implementation=Slot.of(recipe) if recipe else low.implementation,
             resource_work=Slot.of(ResourceWorkTerms(aic_flops=mflops)) if mflops else low.resource_work,
         )
-    raw_layout = op.get("layout")
-    is_strided = isinstance(raw_layout, str) and raw_layout.strip().lower() == "strided"
-    raw_boundary = op.get("source_boundary")
-    boundary: Literal["", "call", "kernel"]
-    match raw_boundary:
-        case "call" | "kernel":
-            boundary = raw_boundary
-        case _:
-            boundary = ""
+    is_strided = op.layout.strip().lower() == "strided"
     node = replace(
         node,
         execution=replace(node.execution, lowering=low),
         logical_attrs=LogicalOpAttributes(view=Slot.of(True)) if is_strided else node.logical_attrs,
-        source_boundary=boundary,
+        source_boundary=op.source_boundary,
     )
     binding = project_native_call(node)
     return str(binding.call_id) if binding is not None else ""
 
 
 def _is_cohort_priced_collective(
-    row: _WireRecord,
-    comm_info: _WireRecord,
-    parsed: CaseSpec,
+    row: _OperatorRow, parsed: CaseSpec,
 ) -> bool:
-    """True when this operator row's link service already pools >= 2 replicas' traffic."""
+    """True when this operator row already pools two or more replicas."""
     p = parsed.runtime.parallel
     if p.dp <= 1:
         return False
-    if row.get("isolation_boundary") == "complete_collective_cohort":
+    if row.cohort:
         return True
-    useful_ranks = comm_info.get("useful_bytes_by_rank") or {}
-    if not isinstance(useful_ranks, Mapping) or len(useful_ranks) <= 1:
+    useful_ranks = row.communication.useful_ranks
+    if len(useful_ranks) <= 1:
         return False
     topology = Topology(parsed.machine, p)
     rank_to_replica = {
@@ -1603,12 +1838,15 @@ def _is_cohort_priced_collective(
 
 
 def _cv_overlap(
-    pmu_data: JsonTree, t_cube_ideal_ms: float, t_vec_ideal_ms: float,
+    pmu_data: Mapping[str, JsonTree], t_cube_ideal_ms: float, t_vec_ideal_ms: float,
     duration_ms: float, fixed_ms: float, denom_comp: float,
 ) -> float | None:
-    if isinstance(pmu_data, Mapping) and ("aic_mac_time_us" in pmu_data or "aiv_vec_time_us" in pmu_data or "compute_span_us" in pmu_data):
-        t_c = _number(pmu_data.get("aic_mac_time_us", t_cube_ideal_ms * _MS_PER_S)) / _MS_PER_S
-        t_v = _number(pmu_data.get("aiv_vec_time_us", t_vec_ideal_ms * _MS_PER_S)) / _MS_PER_S
+    if any(k in pmu_data for k in ("aic_mac_time_us", "aiv_vec_time_us", "compute_span_us")):
+        t_c, t_v = t_cube_ideal_ms, t_vec_ideal_ms
+        if "aic_mac_time_us" in pmu_data:
+            t_c = _number(pmu_data["aic_mac_time_us"]) / _MS_PER_S
+        if "aiv_vec_time_us" in pmu_data:
+            t_v = _number(pmu_data["aiv_vec_time_us"]) / _MS_PER_S
         if "compute_span_us" in pmu_data:
             t_span = _number(pmu_data["compute_span_us"]) / _MS_PER_S
         elif "aic_wait_time_us" in pmu_data or "aiv_wait_time_us" in pmu_data:
@@ -1627,29 +1865,29 @@ def _cv_overlap(
 
 
 def _serviced_link_bytes(
-    comm_info: _WireRecord,
-    serviced: _WireRecord,
+    comm_info: _Communication,
+    serviced: Mapping[str, float],
     die_count: int,
     has_joint_native_service: bool,
 ) -> float:
     """Resolve serviced link bytes on a per-rank basis when the receipt supports it."""
-    comm_wire = _record(comm_info.get("wire_by_resource"))
-    comm_res = _record(comm_info.get("resources"))
+    comm_wire = comm_info.wire_by_resource
+    comm_res = comm_info.resources
     if has_joint_native_service:
         return 0.0
     if comm_wire:
         pair_sources = {
             str(key).split(":pair", 1)[0] for key in comm_wire if ":pair" in str(key)
         }
-        rank_div = max(1, len(_record(comm_info.get("useful_bytes_by_rank"))) or len(pair_sources))
-        return sum(_number(value) for value in comm_wire.values()) / rank_div
-    if comm_info.get("wire_bytes") is not None:
+        rank_div = max(1, len(comm_info.useful_ranks) or len(pair_sources))
+        return sum(comm_wire.values()) / rank_div
+    if comm_info.wire_bytes.present:
         is_per_port = any(":tx:port" in key or ":rx:port" in key for key in comm_res)
         rank_div = (
-            max(1, len(_record(comm_info.get("useful_bytes_by_rank"))) or die_count)
+            max(1, len(comm_info.useful_ranks) or die_count)
             if is_per_port else 1
         )
-        return _number(comm_info["wire_bytes"]) / rank_div
+        return comm_info.wire_bytes.value / rank_div
 
     non_link_prefixes = (
         "memory@", "vector@", "matrix@", "mte", "fixpipe@", "l2@", "ub", "reg_",
@@ -1657,13 +1895,127 @@ def _serviced_link_bytes(
         "native_call_service", "sdma_flow:",
     )
     link_items = {
-        key: _number(value) for key, value in serviced.items()
+        key: value for key, value in serviced.items()
         if not key.startswith(non_link_prefixes)
         and not key.endswith(":switch_plane")
         and ":sdma_flow:" not in key
     }
     tx_items = [value for key, value in link_items.items() if ":tx:port" in key]
     return sum(tx_items) / max(1, die_count) if tx_items else sum(link_items.values())
+
+
+@dataclass(frozen=True, slots=True)
+class _PricedExecution:
+    native_call_id: str
+    dominant_link_resource: str | None
+    link_service_by_resource: Mapping[str, float]
+    is_cross_replica_collective: bool
+    structure_block: str
+    analytical_reference_work: Mapping[str, float]
+    logical_link_bytes: float
+    t_other_non_hbm_ms: float
+    t_cube_exec_ms: float | None
+    t_vec_exec_ms: float | None
+    t_hbm_exec_ms: float | None
+    t_link_exec_ms: float | None
+
+    def to_wire(self) -> dict[str, JsonTree]:
+        return {
+            "native_call_id": self.native_call_id, "dominant_link_resource": self.dominant_link_resource,
+            "link_service_by_resource": self.link_service_by_resource,
+            "is_cross_replica_collective": self.is_cross_replica_collective,
+            "structure_block": self.structure_block,
+            "analytical_reference_work": self.analytical_reference_work,
+            "logical_link_bytes": self.logical_link_bytes, "t_other_non_hbm_ms": self.t_other_non_hbm_ms,
+            "t_cube_exec_ms": self.t_cube_exec_ms, "t_vec_exec_ms": self.t_vec_exec_ms,
+            "t_hbm_exec_ms": self.t_hbm_exec_ms, "t_link_exec_ms": self.t_link_exec_ms,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _OriginExecution:
+    rank: int
+    start_ms: float
+    exposed_ms: float
+    hbm_read_bytes: int
+    hbm_write_bytes: int
+    l2_hit_bytes: int
+    bound_type: str
+
+    def to_wire(self) -> dict[str, JsonTree]:
+        return {
+            "rank": self.rank, "start_ms": self.start_ms, "exposed_ms": self.exposed_ms,
+            "hbm_read_bytes": self.hbm_read_bytes, "hbm_write_bytes": self.hbm_write_bytes,
+            "l2_hit_bytes": self.l2_hit_bytes, "bound_type": self.bound_type,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _OperatorMetrics:
+    """One operator measurement shared by receipt and declared-service analyses."""
+
+    physical_id: str
+    op_id: str
+    family: str
+    recipe: str
+    replica: int
+    program: str
+    phase: str
+    stage: int
+    layer: int
+    dtype: str
+    local_shape: tuple[int, ...]
+    occurrences: int
+    duration_ms: float
+    total_ms: float
+    fixed_ms: float
+    minimum_ms: float
+    work_basis: str
+    flops: float
+    matrix_flops: Mapping[str, float]
+    vector_ops: float
+    hbm_bytes: float
+    mte1_bytes: float
+    mte2_bytes: float
+    mte3_bytes: float
+    link_bytes: float
+    t_cube_ideal_ms: float
+    t_vec_ideal_ms: float
+    t_hbm_ideal_ms: float
+    t_link_ideal_ms: float
+    roofline_ideal_ms: float
+    cube_mfu: float | None
+    vec_mfu: float | None
+    mbu: float | None
+    link_util: float | None
+    roofline_efficiency: float
+    operator_kind: str
+    dominant_bound: str
+    cv_dominant_bound: str | None
+    cv_roofline_efficiency: float | None
+    cv_compute_share_ratio: float | None
+    cv_overlap_ratio: float | None
+    details: _PricedExecution | _OriginExecution
+
+    def to_wire(self) -> dict[str, JsonTree]:
+        return {
+            "physical_id": self.physical_id, "op_id": self.op_id, "family": self.family, "recipe": self.recipe,
+            "replica": self.replica, "program": self.program, "phase": self.phase, "stage": self.stage,
+            "layer": self.layer, "dtype": self.dtype, "local_shape": self.local_shape,
+            "occurrences": self.occurrences, "duration_ms": self.duration_ms, "total_ms": self.total_ms,
+            "fixed_ms": self.fixed_ms, "minimum_ms": self.minimum_ms, "work_basis": self.work_basis,
+            "flops": self.flops, "matrix_flops": self.matrix_flops, "vector_ops": self.vector_ops,
+            "hbm_bytes": self.hbm_bytes, "mte1_bytes": self.mte1_bytes, "mte2_bytes": self.mte2_bytes,
+            "mte3_bytes": self.mte3_bytes, "link_bytes": self.link_bytes,
+            "t_cube_ideal_ms": self.t_cube_ideal_ms, "t_vec_ideal_ms": self.t_vec_ideal_ms,
+            "t_hbm_ideal_ms": self.t_hbm_ideal_ms, "t_link_ideal_ms": self.t_link_ideal_ms,
+            "roofline_ideal_ms": self.roofline_ideal_ms, "cube_mfu": self.cube_mfu, "vec_mfu": self.vec_mfu,
+            "mbu": self.mbu, "link_util": self.link_util, "roofline_efficiency": self.roofline_efficiency,
+            "operator_kind": self.operator_kind, "dominant_bound": self.dominant_bound,
+            "cv_dominant_bound": self.cv_dominant_bound, "cv_roofline_efficiency": self.cv_roofline_efficiency,
+            "cv_compute_share_ratio": self.cv_compute_share_ratio, "cv_overlap_ratio": self.cv_overlap_ratio,
+            **self.details.to_wire(),
+        }
 
 
 def analyze_operator_row(
@@ -1677,32 +2029,33 @@ def analyze_operator_row(
     transport_obligations: _WireRecord | None = None,
 ) -> dict[str, JsonTree]:
     """Compute 4D efficiency (Cube_MFU, Vec_MFU, MBU, Link_Util) & CV-overlap for one operator."""
-    parsed, op, count = parse_case(case), _record(row["operator"]), _integer(row.get("occurrences", 1))
-    if isinstance(row.get("occurrences", 1), bool) or count < 1:
-        raise ValueError(f"operator_occurrences_must_be_positive:{row.get('occurrences')}")
-    raw_dur = observed_duration_ms if observed_duration_ms is not None else row["duration_ms"]
-    if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)) or not math.isfinite(raw_dur) or float(raw_dur) < 0.0:
+    parsed = parse_case(case)
+    decoded = _OperatorRow.from_wire(**row)
+    hw = _StagePeaks.from_wire(**peaks) if peaks is not None else _stage_peaks(parsed, decoded.op.stage, decoded.replica)
+    if transport_obligations is not None:
+        decoded = replace(decoded, transport=_decode_transport(transport_obligations))
+    return _analyze_operator(decoded, parsed, hw, observed_duration_ms, pmu, resource_rates).to_wire()
+
+
+def _analyze_operator(
+    row: _OperatorRow, parsed: CaseSpec, hw: _StagePeaks, observed_duration_ms: float | None,
+    pmu: Mapping[str, float] | None, resource_rates: Mapping[str, float] | None,
+) -> _OperatorMetrics:
+    op, count = row.op, row.occurrences
+    raw_dur = observed_duration_ms if observed_duration_ms is not None else row.duration_ms.value
+    if isinstance(raw_dur, bool) or not math.isfinite(raw_dur) or raw_dur < 0.0:
         raise ValueError(f"operator_duration_must_be_nonnegative_finite:{raw_dur}")
-    duration_ms, stage, replica = float(raw_dur), _integer(op.get("stage", 0)), _integer(row.get("replica", 0))
-    hw = peaks if peaks is not None else extract_hardware_peaks(parsed, stage=stage, replica=replica)
-    dies, ref_work, has_jn = _hardware_dies(hw), _record(row.get("analytical_reference_work")), bool(row.get("joint_native_service"))
-    raw_meta = op.get("metadata") or ()
-    operator_fields = dict(_pairs(raw_meta))
-    res_work, serviced = _record(operator_fields.get("resource_work")), _record(row.get("serviced"))
+    duration_ms, stage, replica = float(raw_dur), op.stage, row.replica
+    dies, ref_work, has_jn = hw.dies, row.reference, row.joint
+    res_work, serviced, comm_info = op.fields.work, row.serviced, row.communication
 
-    serv_hbm, serv_vec = (sum(_number(v) for k, v in serviced.items() if k.startswith("memory@")) if not has_jn else 0.0), (sum(_number(v) for k, v in serviced.items() if k.startswith("vector@")) if not has_jn else 0.0)
-    serv_mte1, serv_mte2, serv_mte3 = (sum(_number(v) for k, v in serviced.items() if k.startswith("mte1@")) if not has_jn else 0.0), (sum(_number(v) for k, v in serviced.items() if k.startswith("mte2")) if not has_jn else 0.0), (sum(_number(v) for k, v in serviced.items() if k.startswith("mte3@")) if not has_jn else 0.0)
-    comm_info = _record(row.get("communication"))
+    def service(prefix: str) -> float:
+        return 0.0 if has_jn else sum(amount for key, amount in serviced.items() if key.startswith(prefix))
+
     serv_link = _serviced_link_bytes(comm_info, serviced, len(dies), has_jn)
-
-    m_raw = op.get("matrix_flops") or ()
-    matrix_flops = {str(k): _number(v) for k, v in _pairs(m_raw) if v}
-    flops = max(
-        _number(op.get("flops", 0.0) or 0.0) + _number(res_work.get("cube", 0.0) or 0.0),
-        sum(matrix_flops.values()),
-        _number(ref_work.get("cube", 0.0) or 0.0),
-    )
-    dtype = str(op.get("dtype") or hw.get("default_dtype") or parsed.model.compute_dtype).strip()
+    matrix_flops = op.matrix_flops
+    flops = max(op.work.cube + res_work.cube, sum(matrix_flops.values()), ref_work.cube)
+    dtype = (op.dtype or hw.default_dtype or parsed.model.compute_dtype).strip()
     if not dtype:
         raise ModelingError("efficiency_operator_compute_dtype_required")
     if matrix_flops:
@@ -1713,30 +2066,28 @@ def analyze_operator_row(
                 for die in dies
             )
         else:
-            t_cube_ideal_ms = sum((fl / _resolve_cube_peak(hw, dt)) * _MS_PER_S for dt, fl in matrix_flops.items())
+            t_cube_ideal_ms = sum((fl / hw.cube_peak(dt)) * _MS_PER_S for dt, fl in matrix_flops.items())
     else:
-        t_cube_ideal_ms = (flops / _resolve_cube_peak(hw, dtype)) * _MS_PER_S if flops > 0 else 0.0
-    vector_ops = max(_number(op.get("vector_ops", 0.0) or 0.0) + _number(res_work.get("vector", 0.0) or 0.0), serv_vec, _number(ref_work.get("vector", 0.0) or 0.0))
-    t_vec_ideal_ms = (vector_ops / _peak_rate(hw, "vector_peak_ops_per_s")) * _MS_PER_S if vector_ops > 0 else 0.0
-    hbm_bytes = max(_number(op.get("hbm_bytes", 0.0) or 0.0) + _number(res_work.get("hbm", 0.0) or 0.0), serv_hbm, _number(ref_work.get("hbm", 0.0) or 0.0))
-    mte1_bytes = max(_number(operator_fields.get("mte1_bytes", 0.0) or 0.0) + _number(res_work.get("mte1", 0.0) or 0.0), serv_mte1, _number(ref_work.get("mte1", 0.0) or 0.0))
-    mte2_bytes = max(_number(op.get("mte2_bytes", 0.0) or 0.0) + _number(res_work.get("mte2", 0.0) or 0.0), serv_mte2, _number(ref_work.get("mte2", 0.0) or 0.0))
-    mte3_bytes = max(_number(op.get("mte3_bytes", 0.0) or 0.0) + _number(res_work.get("mte3", 0.0) or 0.0), serv_mte3, _number(ref_work.get("mte3", 0.0) or 0.0))
-    t_hbm_ideal_ms = (hbm_bytes / _peak_rate(hw, "hbm_peak_bytes_per_s")) * _MS_PER_S if hbm_bytes > 0 else 0.0
-    logical_link_bytes = max(_number(op.get("link_bytes", 0.0) or 0.0) + _number(res_work.get("link", 0.0) or 0.0), _number(ref_work.get("link", 0.0) or 0.0))
+        t_cube_ideal_ms = (flops / hw.cube_peak(dtype)) * _MS_PER_S if flops > 0 else 0.0
+    vector_ops = max(op.work.vector + res_work.vector, service("vector@"), ref_work.vector)
+    hbm_bytes = max(op.work.hbm + res_work.hbm, service("memory@"), ref_work.hbm)
+    mte1_bytes = max(op.work.mte1 + res_work.mte1, service("mte1@"), ref_work.mte1)
+    mte2_bytes = max(op.work.mte2 + res_work.mte2, service("mte2"), ref_work.mte2)
+    mte3_bytes = max(op.work.mte3 + res_work.mte3, service("mte3@"), ref_work.mte3)
+    if vector_ops > 0 and hw.vector_peak_ops_per_s <= 0:
+        raise ModelingError("efficiency_vector_peak_required")
+    if hbm_bytes > 0 and hw.hbm_peak_bytes_per_s <= 0:
+        raise ModelingError("efficiency_hbm_peak_required")
+    t_vec_ideal_ms = (vector_ops / hw.vector_peak_ops_per_s) * _MS_PER_S if vector_ops > 0 else 0.0
+    t_hbm_ideal_ms = (hbm_bytes / hw.hbm_peak_bytes_per_s) * _MS_PER_S if hbm_bytes > 0 else 0.0
+    logical_link_bytes = max(op.work.link + res_work.link, ref_work.link)
     serviced_link = _serviced_link_service(serviced, comm_info, parsed, resource_rates=resource_rates) if not has_jn else None
     physical_link = _physical_link_service_with_owner(comm_info)
-    row_obligations = transport_obligations if transport_obligations is not None else _record(row.get("transport_obligations"))
-    directed_link = (
-        None if (serviced_link is not None or physical_link is not None)
-        else occurrence_transport_bound_ms(
-            row_obligations,
-            parsed=parsed,
-            op=op,
-            replica=replica,
-            resource_rates=resource_rates,
-        )
-    )
+    directed_link: _TransportService | None = None
+    if serviced_link is None and physical_link is None:
+        target = op.logical()
+        topology = Topology(parsed.machine, parsed.runtime.parallel) if target is not None else None
+        _, directed_link = _resolve_occurrence_transport(target, row.transport, topology, replica)
     link_bytes = max(logical_link_bytes, serv_link)
     dominant_link_resource: str | None = None
     link_service_by_resource: dict[str, float] = {}
@@ -1755,18 +2106,18 @@ def analyze_operator_row(
     has_device_serviced = bool(serviced) and not has_jn
     t_other_non_hbm_ms = _serviced_other_non_hbm_ms(serviced, dies, parsed, resource_rates=resource_rates) if has_device_serviced else 0.0
     t_hbm_exec_ms = (
-        _serviced_hbm_exec_ms(serviced, dies, _peak_rate(hw, "hbm_peak_bytes_per_s"), resource_rates=resource_rates)
+        _serviced_hbm_exec_ms(serviced, dies, hw.hbm_peak_bytes_per_s, resource_rates=resource_rates)
         if has_device_serviced else None
     )
-    matrix_vals = [_number(v) for k, v in serviced.items() if k.startswith("matrix@") and _number(v) > 0.0] if has_device_serviced else []
+    matrix_vals = [v for k, v in serviced.items() if k.startswith("matrix@") and v > 0.0] if has_device_serviced else []
     t_cube_exec_ms = max(matrix_vals) if matrix_vals else None
-    vec_vals = [_number(v) for k, v in serviced.items() if k.startswith("vector@") and _number(v) > 0.0] if has_device_serviced else []
-    t_vec_exec_ms = (max(vec_vals) / (_peak_rate(hw, "vector_peak_ops_per_s") / _MS_PER_S)) if (vec_vals and _peak_rate(hw, "vector_peak_ops_per_s") > 0.0) else None
+    vec_vals = [v for k, v in serviced.items() if k.startswith("vector@") and v > 0.0] if has_device_serviced else []
+    t_vec_exec_ms = (max(vec_vals) / (hw.vector_peak_ops_per_s / _MS_PER_S)) if (vec_vals and hw.vector_peak_ops_per_s > 0.0) else None
     t_link_exec_ms = serviced_link[0] if serviced_link is not None else None
 
     total_ms, safe_t = duration_ms * count, max(duration_ms, 1e-12)
     operator_kind: Literal["cv_fused", "cube", "vector", "communication", "memory_only"] = "cv_fused" if (flops > 0 and vector_ops > 0) else "cube" if flops > 0 else "vector" if vector_ops > 0 else "communication" if link_bytes > 0 else "memory_only"
-    fixed_ms, minimum_ms = _operator_invocation_bounds(op, row, parsed, dies, duration_ms, flops, vector_ops, link_bytes)
+    fixed_ms, minimum_ms = _operator_invocation_bounds(op, row.bounds, parsed, dies, duration_ms, flops, vector_ops, link_bytes)
     roofline_ideal_ms, launch_thresh = max(t_hbm_ideal_ms, t_cube_ideal_ms, t_vec_ideal_ms, t_link_ideal_ms), max(fixed_ms, minimum_ms, _LAUNCH_DIAGNOSTIC_MIN_THRESHOLD_MS)
     pipe_ideals = {"memory_bound": t_hbm_ideal_ms, "cube_bound": t_cube_ideal_ms, "vector_bound": t_vec_ideal_ms, "link_bound": t_link_ideal_ms}
     dominant_bound = "launch_bound" if (roofline_ideal_ms == 0.0 or (roofline_ideal_ms < launch_thresh and duration_ms <= max(_LAUNCH_DIAGNOSTIC_SHORT_DURATION_MS, _LAUNCH_DIAGNOSTIC_DURATION_FACTOR * launch_thresh) and roofline_ideal_ms / safe_t < _LAUNCH_DIAGNOSTIC_MAX_WORK_SHARE)) else max(pipe_ideals, key=pipe_ideals.__getitem__)
@@ -1775,38 +2126,35 @@ def analyze_operator_row(
     if operator_kind == "cv_fused":
         cv_dominant_bound, cv_roofline_efficiency, denom_comp = f"cv_{dominant_bound}", roofline_efficiency, t_cube_ideal_ms + t_vec_ideal_ms
         cv_compute_share_ratio = (t_vec_ideal_ms / denom_comp) if denom_comp > 0 else 0.5
-        pmu_data = pmu or row.get("pmu")
+        pmu_data = pmu if pmu is not None else row.pmu
         cv_overlap_ratio = _cv_overlap(
             pmu_data, t_cube_ideal_ms, t_vec_ideal_ms, duration_ms, fixed_ms, denom_comp,
         )
-    try:
-        physical_id = row["physical_id"]
-    except KeyError:
-        physical_id = ""
-    try:
-        op_id = op["op_id"]
-    except KeyError:
-        op_id = ""
-    return {
-        "physical_id": physical_id, "op_id": op_id,
-        "family": op.get("family", ""), "recipe": op.get("recipe", ""),
-        "replica": replica, "native_call_id": _op_native_call_id(op),
-        "dominant_link_resource": dominant_link_resource,
-        "link_service_by_resource": link_service_by_resource,
-        "is_cross_replica_collective": _is_cohort_priced_collective(row, comm_info, parsed),
-        "structure_block": str(operator_fields.get("structure_block", "")),
-        "program": row.get("program", ""), "phase": op.get("phase", ""), "stage": stage, "layer": _integer(op.get("layer", 0)), "dtype": dtype,
-        "local_shape": tuple(_array(op.get("local_shape"))), "occurrences": count, "duration_ms": duration_ms, "total_ms": total_ms,
-        "fixed_ms": fixed_ms, "minimum_ms": minimum_ms, "work_basis": "analytical_reference" if has_jn else "executed_service",
-        "analytical_reference_work": ref_work, "flops": flops, "matrix_flops": matrix_flops, "vector_ops": vector_ops, "hbm_bytes": hbm_bytes,
-        "mte1_bytes": mte1_bytes, "mte2_bytes": mte2_bytes, "mte3_bytes": mte3_bytes, "link_bytes": link_bytes, "logical_link_bytes": logical_link_bytes,
-        "t_cube_ideal_ms": t_cube_ideal_ms, "t_vec_ideal_ms": t_vec_ideal_ms, "t_hbm_ideal_ms": t_hbm_ideal_ms, "t_link_ideal_ms": t_link_ideal_ms,
-        "t_other_non_hbm_ms": t_other_non_hbm_ms, "t_cube_exec_ms": t_cube_exec_ms, "t_vec_exec_ms": t_vec_exec_ms, "t_hbm_exec_ms": t_hbm_exec_ms, "t_link_exec_ms": t_link_exec_ms,
-        "roofline_ideal_ms": roofline_ideal_ms, "cube_mfu": (t_cube_ideal_ms / safe_t) if flops > 0 else None, "vec_mfu": (t_vec_ideal_ms / safe_t) if vector_ops > 0 else None,
-        "mbu": (t_hbm_ideal_ms / safe_t) if hbm_bytes > 0 else None, "link_util": (t_link_ideal_ms / safe_t) if link_bytes > 0 else None,
-        "roofline_efficiency": roofline_efficiency, "operator_kind": operator_kind, "dominant_bound": dominant_bound,
-        "cv_dominant_bound": cv_dominant_bound, "cv_roofline_efficiency": cv_roofline_efficiency, "cv_compute_share_ratio": cv_compute_share_ratio, "cv_overlap_ratio": cv_overlap_ratio,
-    }
+    return _OperatorMetrics(
+        row.physical_id, op.op_id, op.family, op.recipe, replica=replica, program=row.program, phase=op.phase,
+        stage=stage, layer=op.layer, dtype=dtype, local_shape=op.local_shape, occurrences=count,
+        duration_ms=duration_ms, total_ms=total_ms, fixed_ms=fixed_ms, minimum_ms=minimum_ms,
+        work_basis="analytical_reference" if has_jn else "executed_service", flops=flops,
+        matrix_flops=matrix_flops, vector_ops=vector_ops, hbm_bytes=hbm_bytes, mte1_bytes=mte1_bytes,
+        mte2_bytes=mte2_bytes, mte3_bytes=mte3_bytes, link_bytes=link_bytes, t_cube_ideal_ms=t_cube_ideal_ms,
+        t_vec_ideal_ms=t_vec_ideal_ms, t_hbm_ideal_ms=t_hbm_ideal_ms, t_link_ideal_ms=t_link_ideal_ms,
+        roofline_ideal_ms=roofline_ideal_ms, cube_mfu=(t_cube_ideal_ms / safe_t) if flops > 0 else None,
+        vec_mfu=(t_vec_ideal_ms / safe_t) if vector_ops > 0 else None,
+        mbu=(t_hbm_ideal_ms / safe_t) if hbm_bytes > 0 else None,
+        link_util=(t_link_ideal_ms / safe_t) if link_bytes > 0 else None,
+        roofline_efficiency=roofline_efficiency, operator_kind=operator_kind, dominant_bound=dominant_bound,
+        cv_dominant_bound=cv_dominant_bound, cv_roofline_efficiency=cv_roofline_efficiency,
+        cv_compute_share_ratio=cv_compute_share_ratio, cv_overlap_ratio=cv_overlap_ratio,
+        details=_PricedExecution(
+            native_call_id=_op_native_call_id(op), dominant_link_resource=dominant_link_resource,
+            link_service_by_resource=link_service_by_resource,
+            is_cross_replica_collective=_is_cohort_priced_collective(row, parsed),
+            structure_block=op.fields.structure_block, analytical_reference_work=row.reference_fields,
+            logical_link_bytes=logical_link_bytes, t_other_non_hbm_ms=t_other_non_hbm_ms,
+            t_cube_exec_ms=t_cube_exec_ms, t_vec_exec_ms=t_vec_exec_ms, t_hbm_exec_ms=t_hbm_exec_ms,
+            t_link_exec_ms=t_link_exec_ms,
+        ),
+    )
 
 
 def _resolve_speculative_tokens(

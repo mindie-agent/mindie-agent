@@ -12,7 +12,6 @@
 from dataclasses import replace
 
 import pytest
-
 from mindie_agent.profiler.analyze.anomaly_discovery import KernelEvent, assess_wait_anchor
 
 

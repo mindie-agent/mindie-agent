@@ -12,10 +12,15 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from math import prod
-from typing import Literal
+from typing import Final, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.cann_op_taxonomy import (
+    extract_cann_compound_api_stem,
+    strip_cann_host_api_prefix,
+)
 from mindie_agent.sim.ir.bindings import (
     BitAffineIndexMap,
     CanonicalValueEncoder,
@@ -30,6 +35,159 @@ _ELEMENT_WIDTHS = frozenset({1, 2, 4, 8, 16, 32, 64})
 BITS_PER_BYTE = 8
 GlueKind = Literal["Slice", "AsStrided", "Transpose", "ViewCopy", "TensorMove", "Cast"]
 BitGeometry = tuple[int, tuple[int, ...], tuple[int, ...], int]
+
+
+class GlueInitRole(StrEnum):
+    """Canonical role of a tensor view-materialization glue or tensor-initialization kernel."""
+
+    SLICE = "slice"
+    VIEW_COPY = "view_copy"
+    TENSOR_MOVE = "tensor_move"
+    INPLACE_COPY = "inplace_copy"
+    MEMSET = "memset"
+    FILL = "fill"
+
+
+@dataclass(frozen=True, slots=True)
+class GlueInitClassification:
+    """Typed classification result for a glue or tensor-initialization kernel label."""
+
+    role: GlueInitRole
+    canonical_name: str
+    is_glue: bool
+    is_init: bool
+
+
+_GLUE_INIT_CORE_SUFFIXES: Final[tuple[str, ...]] = ("aicore", "aicpu", "kernel")
+
+_GLUE_INIT_ROLE_SPECS: Final[tuple[tuple[GlueInitRole, str, bool, bool, frozenset[str]], ...]] = (
+    (
+        GlueInitRole.SLICE,
+        "Slice",
+        True,
+        False,
+        frozenset({"slice", "slicev2", "stridedslice", strip_cann_host_api_prefix(cann_symbols.Slice).casefold()}),
+    ),
+    (
+        GlueInitRole.VIEW_COPY,
+        "ViewCopy",
+        True,
+        False,
+        frozenset({"viewcopy", strip_cann_host_api_prefix(cann_symbols.ViewCopy).casefold()}),
+    ),
+    (
+        GlueInitRole.TENSOR_MOVE,
+        "TensorMove",
+        True,
+        False,
+        frozenset({"tensormove", "contiguoustensormove"}),
+    ),
+    (
+        GlueInitRole.MEMSET,
+        "MemSet",
+        False,
+        True,
+        frozenset({"memset", "inplacezero", "zeroslike", strip_cann_host_api_prefix(cann_symbols.InplaceZero).casefold()}),
+    ),
+    (
+        GlueInitRole.FILL,
+        "Fill",
+        False,
+        True,
+        frozenset({"fill", "fillv2", "inplacefillscalar", strip_cann_host_api_prefix(cann_symbols.InplaceFillScalar).casefold()}),
+    ),
+    (
+        GlueInitRole.INPLACE_COPY,
+        "InplaceCopy",
+        True,
+        False,
+        frozenset({"inplacecopy", strip_cann_host_api_prefix(cann_symbols.InplaceCopy).casefold()}),
+    ),
+)
+
+_AFFINE_GLUE_PARENT_APIS: Final[frozenset[str]] = frozenset({
+    strip_cann_host_api_prefix(cann_symbols.Contiguous).casefold(),
+    "contiguous",
+    strip_cann_host_api_prefix(cann_symbols.InplaceCopy).casefold(),
+    strip_cann_host_api_prefix(cann_symbols.Slice).casefold(),
+    strip_cann_host_api_prefix(cann_symbols.ViewCopy).casefold(),
+    strip_cann_host_api_prefix(cann_symbols.InplaceZero).casefold(),
+    strip_cann_host_api_prefix(cann_symbols.InplaceFillScalar).casefold(),
+    "fill",
+    "memset",
+    "tensormove",
+})
+
+
+def _glue_init_tokens(label: str) -> tuple[str, ...]:
+    cleaned = label.strip()
+    if not cleaned:
+        return ()
+    parts: list[str] = []
+    start: int | None = None
+    for i, ch in enumerate(cleaned):
+        if ch.isalnum():
+            if start is None:
+                start = i
+        elif start is not None:
+            parts.append(cleaned[start:i])
+            start = None
+    if start is not None:
+        parts.append(cleaned[start:])
+
+    tokens: list[str] = []
+    for raw in parts:
+        stripped = strip_cann_host_api_prefix(raw).casefold()
+        for candidate in (raw.casefold(), stripped):
+            if not candidate or candidate.isdigit():
+                continue
+            if candidate not in tokens:
+                tokens.append(candidate)
+            for suffix in _GLUE_INIT_CORE_SUFFIXES:
+                if candidate.endswith(suffix) and len(candidate) > len(suffix):
+                    base = candidate[: -len(suffix)]
+                    if base not in tokens:
+                        tokens.append(base)
+    return tuple(tokens)
+
+
+def classify_glue_or_init_symbol(
+    symbol: str, *, kernel_type: str = "",
+) -> GlueInitClassification | None:
+    """Classify a trace/plan kernel symbol as a glue or initialization kernel if applicable."""
+    type_tokens = set(_glue_init_tokens(kernel_type))
+    stem = extract_cann_compound_api_stem(symbol)
+    suffix_label = symbol[len(stem) + 1 :] if stem is not None and len(symbol.strip()) > len(stem) + 1 else ""
+    suffix_tokens = set(_glue_init_tokens(suffix_label))
+    sym_tokens = set(_glue_init_tokens(symbol))
+
+    for candidate_tokens in (type_tokens, suffix_tokens, sym_tokens):
+        if not candidate_tokens:
+            continue
+        for role, canonical_name, is_glue, is_init, match_set in _GLUE_INIT_ROLE_SPECS:
+            if candidate_tokens & match_set:
+                return GlueInitClassification(
+                    role=role,
+                    canonical_name=canonical_name,
+                    is_glue=is_glue,
+                    is_init=is_init,
+                )
+    return None
+
+
+def is_affine_glue_parent_api(symbol: str) -> bool:
+    """Return True if ``symbol`` is an API-level parent call that expands to glue/init kernels."""
+    cleaned = symbol.strip()
+    if not cleaned:
+        return False
+    stem = extract_cann_compound_api_stem(cleaned)
+    low = strip_cann_host_api_prefix(stem or cleaned).casefold()
+    return low in _AFFINE_GLUE_PARENT_APIS
+
+
+def requires_device_kernel_expansion(launch_path: str) -> bool:
+    """Return True when a launch path must declare explicit device_kernel_expansion entries."""
+    return launch_path in {cann_symbols.CANN_CALL_NAMESPACE, "torch_composite"}
 
 
 def _validate_geometry(shape: tuple[int, ...], strides_bits: tuple[int, ...], elem_bits: int) -> None:

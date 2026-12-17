@@ -51,7 +51,6 @@ from mindie_agent.sim.modeling.opportunity_engine import ModelingReplay
 from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.resolve import ResolvedScenario, ResolvedStep, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import RuntimeBridgeBundle
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import ReplayOptions
 from mindie_agent.sim.spec import (
@@ -101,7 +100,6 @@ class CompiledModelingStep:
     spec: SimulationSpec
     scenario: ResolvedScenario
     step: ResolvedStep
-    bridge: RuntimeBridgeBundle
     case: Case
     verified_program: VerifiedLogicalProgram
     logical_graph: LogicalModelGraph
@@ -203,18 +201,13 @@ def _compile_with_table_slot(
     evaluate: bool,
 ) -> FrontendCompiledStep:
     build_res = build_logical_graph(step)
-    bridge = build_res.bridge
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=table_slot, resource_fusion=False)
-    env = spine.resolve_environment_from_contracts(
-        bridge.request,
-        bridge.scenario_contract,
-        bridge.quant_plan,
-        bridge.lowering_plan,
-    )
-    req = bridge.request
+    built_graph = build_res
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=table_slot, resource_fusion=False)
+    env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
+    req = built_graph.request
     count = req.sequences if isinstance(req.sequences, int) else sum(req.sequences)
-    batch = sum(len(g) for g in bridge.request_views.values()) or count
-    parallel_topo = _build_parallel_topology(bridge, env)
+    batch = sum(len(g) for g in dict(built_graph.request.requests_by_replica).values()) or count
+    parallel_topo = _build_parallel_topology(built_graph.deployment, env)
     role_raw = env.stack_policy.role
     dep_role: Literal["colocated", "pd_prefill", "pd_decode"] = (
         "pd_prefill" if role_raw == "pd_prefill" else "pd_decode" if role_raw == "pd_decode" else "colocated"
@@ -230,7 +223,7 @@ def _compile_with_table_slot(
     )
     graph_phase: StepPhase = "prefill" if req.phase == "prefill" else "decode"
     raw_graph = LogicalModelGraph(
-        model_id=bridge.case.model.name,
+        model_id=built_graph.deployment.contract.model.name,
         checkpoint_quant=env.checkpoint_quant,
         parallel=parallel_topo,
         phase=graph_phase,
@@ -249,13 +242,13 @@ def _compile_with_table_slot(
     )
     src_boundary = StepBoundary(req.phase, req.tokens, req.context, count, req.scope)
     src_ctx = replace(
-        ObligationDerivationContext.from_runtime(bridge.case.runtime),
+        ObligationDerivationContext.from_runtime(built_graph.deployment.runtime),
         folded_mqsmla=env.feature_plan.fusions.mqsmla_dsl_544_320,
         sample_prefill_logits=True,
     )
-    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(bridge.request_views.items())))
+    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(dict(built_graph.request.requests_by_replica).items())))
     source_ledger = derive_source_ledger(
-        bridge.case.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary,
+        built_graph.deployment.contract.model, env.checkpoint_quant, src_ctx, ledger_req, src_boundary,
     )
     packed = {
         (replica, node.op_id): tuple(p.port for p in node.ports.packed_projection_slices)
@@ -265,7 +258,7 @@ def _compile_with_table_slot(
     }
     bound_graph = bind_logical_boundary(
         raw_graph,
-        bridge.case.model,
+        built_graph.deployment.contract.model,
         src_ctx,
         ledger_req,
         src_boundary,
@@ -276,7 +269,7 @@ def _compile_with_table_slot(
         verified_program,
         environment=env,
         request=req,
-        request_views=bridge.request_views,
+        request_views=dict(built_graph.request.requests_by_replica),
         resource_fusion=False,
     )
     eff_sha = (
@@ -324,13 +317,12 @@ def compile_modeling_step(
             Slot.of(primitive_table) if primitive_table is not None else EMPTY_SLOT
         )
         compiled = _compile_with_table_slot(step, table_slot, evaluate=evaluate)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     return CompiledModelingStep(
         spec=spec,
         scenario=scenario,
         step=step,
-        bridge=bridge,
-        case=bridge.case,
+        case=built_graph.deployment.as_case(),
         verified_program=compiled.verified_program,
         logical_graph=compiled.verified_program.graph,
         physical_plan=compiled.physical_plan,
@@ -354,7 +346,7 @@ def evaluate_modeling_spec(
         use_default_spine_table=use_default_spine_table,
         evaluate=False,
     )
-    _, execution = record_plan_execution(compiled.physical_plan, compiled.bridge.request.scope)
+    _, execution = record_plan_execution(compiled.physical_plan, compiled.compiled.build_result.request.scope)
     return build_modeling_report(execution)
 
 
@@ -417,7 +409,7 @@ def compare_modeling_specs(
         use_default_spine_table=use_default_spine_table,
         evaluate=False,
     )
-    base_replay = ModelingReplay(base.physical_plan, base.logical_graph, base.bridge.request.scope)
+    base_replay = ModelingReplay(base.physical_plan, base.logical_graph, base.compiled.build_result.request.scope)
     alt_replays: list[tuple[str, ModelingReplay]] = []
     for name, alt_spec in alt_items:
         alt = compile_modeling_step(
@@ -427,7 +419,7 @@ def compare_modeling_specs(
             use_default_spine_table=use_default_spine_table,
             evaluate=False,
         )
-        alt_replays.append((name, ModelingReplay(alt.physical_plan, alt.logical_graph, alt.bridge.request.scope)))
+        alt_replays.append((name, ModelingReplay(alt.physical_plan, alt.logical_graph, alt.compiled.build_result.request.scope)))
     return compare_plans(
         base_replay,
         tuple(alt_replays),

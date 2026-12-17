@@ -24,7 +24,8 @@ from mindie_agent.profiler.sim_export.sim_native_bridge import (
     predict_native_requests,
 )
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.agent import read_profiler_case
+from mindie_agent.sim.schema.step import ProfileStepEvidence, resolve_step_request
 
 
 @pytest.fixture
@@ -150,7 +151,7 @@ def test_a3_case_export_requires_explicit_route_b_fields():
     assert case["runtime"]["parallel"]["tp"] == 4
     assert case["runtime"]["parallel"]["cp"] == case["runtime"]["parallel"]["pcp"] == 1
     assert [request["prefix_tokens"] for request in case["workload"]["requests"]] == [0, 0]
-    parsed = parse_case(case)
+    parsed = read_profiler_case(case)
     assert parsed.runtime.profiler_provenance.present
     assert not parsed.runtime.profiler_provenance.value.profile_step_geometry.present
 
@@ -163,13 +164,22 @@ def test_a3_case_export_requires_explicit_route_b_fields():
     with pytest.raises(ProfilerUsageError, match=r"runtime\.profiler_provenance\.profile_step\.replica_assignment"):
         export_sim_case(per_request_capture)
     requests[0]["replica"], requests[1]["dp_rank"] = 1, 0
-    parsed_per_req = parse_case(export_sim_case(per_request_capture))
+    parsed_per_req = read_profiler_case(export_sim_case(per_request_capture))
     assert parsed_per_req.runtime.profiler_provenance.present
     step_geom = parsed_per_req.runtime.profiler_provenance.value.profile_step_geometry
     assert step_geom.present and len(step_geom.value.steps) == 1
     assert {
         entry.request_id: entry.replica for entry in step_geom.value.steps[0].replica_assignment
     } == {"captured-0": 1, "captured-1": 0}
+
+    restored = resolve_step_request(
+        parsed_per_req, evidence=ProfileStepEvidence.from_software(parsed_per_req.runtime),
+    )
+    assert [(rank, tuple(v.request_id for v in views)) for rank, views in restored.request.requests_by_replica] == [
+        (0, ("captured-1",)), (1, ("captured-0",)),
+    ]
+    assert restored.request.context == 128
+    assert restored.request.tokens == 1
 
     del capture["graph_mode"], capture["parallelism"]["cp"], capture["parallelism"]["pcp"]
     del capture["workload"]["prefix_len"]

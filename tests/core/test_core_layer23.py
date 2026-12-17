@@ -1033,6 +1033,21 @@ def test_redact_yaml_multiline_literal_and_quoted_secrets() -> None:
     assert repeated.findings == ()
 
 
+def test_redact_repeated_log_lines_preserve_paths_and_container_boundaries() -> None:
+    roles = ("dev", "prod", "test", "ci", "train", "infer", "node", "pod")
+    containers = [f"Ascend{left}{role.upper()}{right}abc" for role in roles for left in "-_" for right in "-_"]
+    header = "/Users/" + "devuser/build C:/Users/" + "otheruser/build ascend_node"
+    line = header + " " + " ".join(containers)
+    single, _ = redact.redact_local(line)
+    assert "devuser" not in single.redacted_text and "otheruser" not in single.redacted_text
+    assert "ascend_node" in single.redacted_text
+    assert single.redacted_text.count("[REDACTED:CONTAINER_NAME]") == len(containers)
+    repeated, _ = redact.redact_local((line + "\n") * 16)
+    assert repeated.redacted_text == (single.redacted_text + "\n") * 16
+    assert len(repeated.findings) == 16 * len(single.findings)
+    assert all(f.line in range(1, 17) for f in repeated.findings)
+
+
 def test_redact_local_16kib_under_5ms() -> None:
     private_path = "/Users/" + "devuser/proj/run.py"
     log_ip = "10." + "12.34.56"

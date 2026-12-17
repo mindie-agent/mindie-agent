@@ -61,7 +61,7 @@ def _compile_kernels(
     req = PrefillRequest(bs=tokens, prompt_len=tokens) if phase == "prefill" else DecodeRequest(bs=tokens, ctx=context)
     compiled = admit_and_compile_step(resolve_step(scenario, req), evaluate=True)
     _, kernels = compiled.physical_plan.kernels_by_rank[0]
-    return compiled.build_result.bridge.case, {op.occurrence_key[3]: op for op in kernels}
+    return compiled.build_result.deployment.as_case(), {op.occurrence_key[3]: op for op in kernels}
 
 
 @pytest.mark.parametrize(

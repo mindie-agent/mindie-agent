@@ -107,7 +107,7 @@ class _AdmissionCase:
 
 def _admission_case(rng: random.Random) -> _AdmissionCase:
     # The command and backend select the production per-candidate cost.
-    command = rng.choice(("solve", "sweep", "sla", "compare-skus", "matrix", "model-ceiling", "export"))
+    command = rng.choice(("solve", "sweep", "sla", "compare-skus", "matrix", "ceiling", "export"))
     total = rng.choice((8.0, 16.0, 32.0, 64.0, 128.0))
     available = rng.randint(8, int(total * 4)) / 4
     cores = rng.randint(2, 64)
@@ -121,8 +121,8 @@ def _admission_case(rng: random.Random) -> _AdmissionCase:
 def _assert_recovery_actions(actions: tuple[str, ...] | list[str]) -> None:
     assert isinstance(actions, (tuple, list))
     assert actions and all(isinstance(action, str) and action.strip() for action in actions)
-    for remedy in ("--target auto", "build-accel", "Narrow the search space", "--allow-slow-local"):
-        assert any(remedy in action for action in actions), f"Missing recovery action for {remedy}"
+    for remedy in ("--target auto", "native C11 accelerator", "Narrow the search space", "--allow-slow-local"):
+        assert any(remedy.lower() in action.lower() for action in actions), f"Missing recovery action for {remedy}"
 
 
 def _assert_admission_receipt(
@@ -364,15 +364,15 @@ def _evaluate(scenario: _Scenario, *, include_submission: bool = False) -> Expor
     )
     compiled = admit_and_compile_step(resolve_step(resolved, wl_req), evaluate=True)
     receipt = compiled.evaluated_origin.value
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     bundle = project_sealed_winner(
         receipt,
         compiled.physical_plan,
-        bridge.request,
+        built_graph.request,
         deployment_mode="colocated",
         prompt_tokens=scenario.context,
         output_tokens=4,
-        model_name=bridge.case.model.name,
+        model_name=built_graph.deployment.contract.model.name,
     )
     phys_by_key = {
         k.occurrence_key: k
@@ -384,7 +384,7 @@ def _evaluate(scenario: _Scenario, *, include_submission: bool = False) -> Expor
         for replica, nodes in compiled.verified_program.graph.nodes_by_rank
         for node in nodes
     }
-    arch_family = resolve_arch_family_tag(bridge.case)
+    arch_family = resolve_arch_family_tag(built_graph.deployment.as_case())
     bound_map = {
         "hbm": "memory_bound", "memory": "memory_bound", "memory_bound": "memory_bound",
         "cube": "cube_bound", "compute": "cube_bound", "cube_bound": "cube_bound",
@@ -479,14 +479,14 @@ def _evaluate(scenario: _Scenario, *, include_submission: bool = False) -> Expor
     mem = bundle.memory_ledger
     if not mem.weight_rows and receipt.memory.weights_bytes > 0:
         w_bytes = float(receipt.memory.weights_bytes)
-        hidden = bridge.case.model.hidden_size
+        hidden = built_graph.deployment.contract.model.hidden_size
         mem = replace(
             mem,
             weight_rows=(WeightLedgerRow(
                 group="model", name="resident_weights", category="linear",
                 global_rows=hidden, global_cols=hidden, shard_rule="tp", shard_axis="tp",
                 local_rows=hidden, local_cols=hidden,
-                stage_repeats=bridge.case.model.layers, max_stage_repeats=bridge.case.model.layers,
+                stage_repeats=built_graph.deployment.contract.model.layers, max_stage_repeats=built_graph.deployment.contract.model.layers,
                 quant_format=mem.weight_quant, payload_bytes=w_bytes, scale_bytes=0.0, aux_bytes=0.0,
                 per_die_bytes=w_bytes, is_engram_or_ple=False,
                 hbm_resident_bytes=w_bytes, host_offload_bytes=0.0,
@@ -496,9 +496,9 @@ def _evaluate(scenario: _Scenario, *, include_submission: bool = False) -> Expor
         bundle,
         operators=tuple(enriched_ops),
         memory_ledger=mem,
-        graph_capture_mode=bridge.case.runtime.graph_capture_mode,
+        graph_capture_mode=built_graph.deployment.runtime.graph_capture_mode,
         case_digest=compiled.resolved_digest,
-        total_target_layers=bridge.case.model.layers,
+        total_target_layers=built_graph.deployment.contract.model.layers,
     )
     return seal_delivery(updated) if updated.delivery is None else updated
 
@@ -749,7 +749,7 @@ def _check_pool_interrupt(sandbox: Path) -> None:
 
 
 @pytest.mark.tier1
-@pytest.mark.case_timeout(60)
+@pytest.mark.case_timeout(240)  # Repeated CPU-only service sweeps under xdist.
 def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
     sandbox: Path, tiny_model: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
@@ -769,7 +769,7 @@ def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
         payload = _result(stdout, ExitCode.OK)["payload"]
         assert payload["schema"] == "mindie-sim.sweep/2"
         assert payload["artifact_availability"] == "not_published_stdout_only"
-        assert payload["total_points"] >= 1
+        assert payload["candidate_count"] == len(payload["points"]) >= 1
         assert not list(work.rglob("*"))
         assert set(output.rglob("*")) == {sentinel}
         assert sentinel.read_bytes() == b"existing workbook"
@@ -790,6 +790,9 @@ def test_stdout_only_keeps_real_progress_on_stderr_and_creates_no_files(
         rc = main(argv)
         captured = capfd.readouterr()
         assert rc == ExitCode.OK, captured.err
+        events = [json.loads(line) for line in captured.err.splitlines()]
+        assert events and all(event["schema"] == "mindie-sim-heartbeat/1" for event in events)
+        assert events[0]["completed"] == 0 and events[-1]["completed"] == events[-1]["total"]
         assert_output(captured.out, scenario)
         assert not blocked_out.exists()
 
@@ -883,18 +886,18 @@ class _HtmlWorkbenchParser:
                 if "data-kpi" in attr_map and attr_map["data-kpi"]:
                     self._active_kpi = attr_map["data-kpi"]
                     self._kpi_buf = []
-                if tag == "script" and attr_map.get("id") == "mindie-sim-data":
+                if tag == "script" and ("id", "workbench-data") in attrs:
                     self._in_payload = True
 
             def handle_endtag(self, tag: str) -> None:
-                if self._active_kpi is not None:
+                if tag == "strong" and self._active_kpi is not None:
                     kpis[self._active_kpi] = "".join(self._kpi_buf).strip()
                     self._active_kpi = None
                 if tag == "script" and self._in_payload:
                     self._in_payload = False
 
             def handle_data(self, data: str) -> None:
-                if self._active_kpi is not None:
+                if self._active_kpi is not None and self.get_starttag_text() == "<strong>":
                     self._kpi_buf.append(data)
                 if self._in_payload:
                     payload_chunks.append(data)
@@ -947,7 +950,8 @@ def test_bilingual_xlsx_and_html_preserve_sealed_numeric_results(sandbox: Path) 
             "hbm_mbu_pct": kpi.hbm_mbu_pct,
         }
         assert first.kpis.keys() == expected.keys()
-        for field, value in expected.items():
+        for field, raw in expected.items():
+            value = raw if isinstance(raw, Decimal) else raw.value if raw.status == "present" else None
             precision = 4 if field.endswith("_pct") else 6
             assert first.kpis[field] == "—" if value is None else (
                 Decimal(first.kpis[field]) == Decimal(f"{value:.{precision}f}")

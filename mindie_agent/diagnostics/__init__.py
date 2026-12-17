@@ -27,6 +27,10 @@ from typing import TYPE_CHECKING
 
 from mindie_agent.diagnostics.api import (
     BundleReceipt,
+    CommHangCause,
+    CommHangDiagnosis,
+    CommHangFinding,
+    CommRecovery,
     CorrelationContext,
     DiagnosticIncident,
     DoctorCheckItem,
@@ -41,6 +45,7 @@ from mindie_agent.diagnostics.api import (
     IssueTransport,
     OutboxEntry,
     OutboxState,
+    PeerHealth,
     PruneReceipt,
     RecentFailureItem,
     ReportDrainReceipt,
@@ -72,6 +77,7 @@ if TYPE_CHECKING:
         register_diag_subparser,
         run_diag_cli,
     )
+    from mindie_agent.diagnostics.comm_hang import classify_comm_hang
     from mindie_agent.diagnostics.context import (
         ENV_CONTEXT_KEY,
         MAX_CONTEXT_ENV_BYTES,
@@ -175,6 +181,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "strip_context_for_public_issue",
     ),
     # classifier
+    "classify_comm_hang": ("mindie_agent.diagnostics.comm_hang", "classify_comm_hang"),
     "NEVER_REPORTABLE_CATEGORIES": (
         "mindie_agent.diagnostics.classifier",
         "NEVER_REPORTABLE_CATEGORIES",
@@ -252,6 +259,10 @@ def __getattr__(name: str) -> object:
 __all__ = (
     # Frozen API contracts
     "BundleReceipt",
+    "CommHangCause",
+    "CommHangDiagnosis",
+    "CommHangFinding",
+    "CommRecovery",
     "CorrelationContext",
     "DiagnosticIncident",
     "DoctorCheckItem",
@@ -266,6 +277,7 @@ __all__ = (
     "IssueTransport",
     "OutboxEntry",
     "OutboxState",
+    "PeerHealth",
     "PruneReceipt",
     "RecentFailureItem",
     "ReportDrainReceipt",
@@ -305,6 +317,7 @@ __all__ = (
     "serialize_context_env",
     "strip_context_for_public_issue",
     # Classifier & evidence
+    "classify_comm_hang",
     "NEVER_REPORTABLE_CATEGORIES",
     "is_reportable_category",
     "public_os_attributes",

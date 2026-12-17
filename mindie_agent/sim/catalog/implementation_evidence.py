@@ -208,7 +208,7 @@ def _normalize_recipe_stem(recipe: str) -> str:
 _RECIPE_DECLARATIONS = (
     ("attention_merge", ("dcp_lse_merge",), _s("attention", "DCP Attention LSE Merge", "triton", ("_fused_dcp_lse_combine_kernel", "_fused_merge_kernel"), "vllm-ascend/vllm_ascend/ops/triton/dcp/dcp_a2a.py", "existing", is_variant_set=True)),
     ("elementwise", ("dcp_query_pack",), _s("attention", "DCP Query Head-Major Pack", "triton", ("_q_gather_prep_head_major_kernel",), "vllm-ascend/vllm_ascend/ops/triton/query_gather_prep.py", "existing")),
-    ("elementwise", ("dcp_output_pack",), _s("attention", "DCP Output LSE Pack", "triton", ("_pack_dcp_output_lse_kernel", "_pack_t1_peer", "_pack_token_peer"), "vllm-ascend/vllm_ascend/ops/triton/dcp/dcp_a2a.py", "existing", is_variant_set=True)),
+    ("elementwise", ("dcp_output_pack",), _s("attention", "DCP Output LSE Pack", "triton", ("_pack_dcp_output_lse_kernel", "_pack_t1_peer", "_pack_token_peer", "_pack_token_peer_tiled"), "vllm-ascend/vllm_ascend/ops/triton/dcp/dcp_a2a.py", "existing", is_variant_set=True)),
     ("elementwise", ("attention_gate", "gated_output"), _s("attention", "Attention Output Gate", "triton", ("_flash_attention_gate_kernel",), "vllm-ascend/vllm_ascend/ops/triton/flash_attention_output.py", "existing")),
     ("elementwise", ("rotary",), _s("attention", "Rotary Position Embedding", CANN_CALL_NAMESPACE, ("RotaryPositionEmbedding", "InplacePartialRotaryMul"), "cann/ops-transformer/attention/rope", "existing", is_variant_set=True)),
     ("elementwise", ("compress_pool", "index_compress_pool"), _s("attention", "KV Compression Pooling", "triton", ("_pool_kernel",), "vllm-ascend/vllm_ascend/ops/triton/compressor/compressor_triton.py", "existing")),
@@ -531,7 +531,7 @@ def _infer_backend_stack(kinds: tuple[str, ...], default_stack: str) -> str:
     if (lower.endswith("_kernel") or "_kernel" in lower
             or first in {"_remap_sort", "_pack_candidates", "_prepare_local_sort_inputs",
                          "_merge_owner_prefix", "_merge_candidates", "_pack_t1_peer",
-                         "_pack_token_peer", "_triton_rope_siso", "_triton_rope"}
+                         "_pack_token_peer", "_pack_token_peer_tiled", "_triton_rope_siso", "_triton_rope"}
             or first.startswith(("ChunkGatedDeltaRule", "ChunkFwd", "ChunkKda", "RecurrentKda",
                                  "RecurrentGatedDeltaRule", "PoolKey", "SolveTril"))):
         return "triton"

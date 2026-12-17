@@ -15,193 +15,25 @@ from __future__ import annotations
 import ast
 import json
 import os
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from statistics import median
 
 import pytest
 from mindie_agent.cli.main import main
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.agent import predict
-from mindie_agent.sim.agent.case_bridge import case_and_request_to_resolved_step
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.integrations.profiler_adapter import canonical_profiler_case
+from mindie_agent.sim.agent import predict, read_profiler_case, resolve_profiler_step
 from mindie_agent.sim.ir.provenance import (
     OpaqueProvenance,
     export_provenance_records,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.resolve import ResolvedScenario, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    bridge_scenario_to_contracts,
-    bridge_step_to_runtime,
-)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.runtime_contracts import RuntimeAdmissionPolicy
-from mindie_agent.sim.schema.runtime_evidence import (
-    ProfileReplicaAssignmentEntry,
-    ProfilerProvenance,
-    ProfileStepEntry,
-    ProfileStepGeometrySpec,
-    ProfileStepSequenceEntry,
-)
-from mindie_agent.sim.schema.step import ProfileStepEvidence, StepRequest, resolve_step_request
-from mindie_agent.sim.spec import (
-    DecodeRequest,
-    HardwareTarget,
-    OptimizationSpec,
-    PrefillRequest,
-    SimulationSpec,
-    WorkloadSpec,
-)
+from mindie_agent.sim.schema.step import ProfileStepEvidence, resolve_step_request
 from mindie_agent.sim.spec.profiler_evidence import decode_profiler_evidence
-
-_SCENARIOS: dict[int, ResolvedScenario] = {}
-
-
-@dataclass(frozen=True, slots=True)
-class _StepReceipt:
-    span_ms: float
-    request: StepRequest
-
-
-def evaluate_step(case, request: StepRequest) -> _StepReceipt:
-    from mindie_agent.sim.hub.spine import _stage_e_mode
-
-    scenario = _SCENARIOS.get(id(case))
-    if scenario is not None:
-        seqs = (
-            sum(request.sequences)
-            if isinstance(request.sequences, tuple)
-            else max(1, int(request.sequences))
-        )
-        wl_req = (
-            PrefillRequest(bs=seqs, prompt_len=max(1, int(request.tokens)))
-            if request.phase == "prefill"
-            else DecodeRequest(bs=seqs, ctx=max(1, int(request.context)))
-        )
-        resolved_step = resolve_step(scenario, wl_req)
-    else:
-        resolved_step = case_and_request_to_resolved_step(case, request)
-    bridge = bridge_step_to_runtime(resolved_step)
-    _stage_e_mode(case, request.admission_mode, bridge.scenario_contract.stack_id)
-    CanonicalOriginSpine(case).resolve_environment(
-        request,
-        scenario=bridge.scenario_contract,
-        quant_plan=bridge.quant_plan,
-        lowering=bridge.lowering_plan,
-    )
-    pred = predict(resolved_step, mode="step")
-    return _StepReceipt(span_ms=pred.span_ms, request=request)
-
-
-def _decode_exported_case(payload: dict, model_ref: str):
-    machine = payload["machine"]
-    runtime = payload["runtime"]
-    par = runtime.get("parallel") or {}
-    reqs = (payload.get("workload") or {}).get("requests") or []
-    prompt_t = int(reqs[0].get("prompt_tokens", 19)) if reqs else 19
-    output_t = int(reqs[0].get("output_tokens", 2)) if reqs else 2
-    spec = SimulationSpec(
-        model=model_ref,
-        hardware=HardwareTarget(sku=machine["sku"], num_devices=max(1, int(machine.get("num_devices", 1)))),
-        opt=OptimizationSpec(quant="bf16", graph_capture="eager"),
-        workload=WorkloadSpec(
-            prompt_tokens=prompt_t,
-            output_tokens=output_t,
-            concurrency=max(1, len(reqs)),
-            max_num_seqs=int(runtime.get("max_num_seqs", 4)),
-            max_num_batched_tokens=int(runtime.get("max_num_batched_tokens", 128)),
-            max_model_len=int(runtime.get("max_model_len", 128)),
-            block_size=int(runtime.get("kv_block_size", 16)),
-            chunked_prefill=bool(runtime.get("enable_chunked_prefill", False)),
-        ),
-        admission_tier="structural_probe",
-    )
-    scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case, *_ = bridge_scenario_to_contracts(scenario)
-    adm_raw = runtime.get("admission") or {}
-    meta_raw = runtime.get("metadata") or {}
-    admission = RuntimeAdmissionPolicy(
-        stage_e_admission_mode=str(
-            adm_raw.get("stage_e_admission_mode")
-            or SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE.value
-        ),
-        production_prediction=bool(adm_raw.get("production_prediction", True)),
-        diagnostic_mode=bool(adm_raw.get("diagnostic_mode", False)),
-        diagnostic_gaps=tuple(adm_raw.get("diagnostic_gaps") or ()),
-    )
-    step_raw = meta_raw.get("profile_step") or {}
-    step_geom = EMPTY_SLOT
-    if step_raw:
-        q_raw = step_raw.get("query_tokens", 1)
-        c_raw = step_raw.get("context_tokens", 0)
-        q_tuple = tuple(int(v) for v in q_raw) if isinstance(q_raw, list) else (int(q_raw),)
-        c_tuple = tuple(int(v) for v in c_raw) if isinstance(c_raw, list) else (int(c_raw),)
-        seq_raw = step_raw.get("sequences") or ()
-        if isinstance(seq_raw, list) and seq_raw:
-            seq_entries = tuple(
-                ProfileStepSequenceEntry(
-                    request_id=str(item.get("request_id", f"req_{idx}"))
-                    if isinstance(item, dict)
-                    else str(item),
-                )
-                for idx, item in enumerate(seq_raw)
-            )
-        else:
-            seq_entries = tuple(
-                ProfileStepSequenceEntry(request_id=f"req_{idx}")
-                for idx in range(max(1, len(reqs)))
-            )
-        rep_raw = step_raw.get("replica_assignment")
-        if isinstance(rep_raw, dict) and rep_raw:
-            rep_entries = tuple(
-                ProfileReplicaAssignmentEntry(request_id=str(k), replica=int(v))
-                for k, v in rep_raw.items()
-            )
-        else:
-            rep_entries = tuple(
-                ProfileReplicaAssignmentEntry(request_id=entry.request_id, replica=0)
-                for entry in seq_entries
-            )
-        step_geom = Slot.of(
-            ProfileStepGeometrySpec(
-                steps=(
-                    ProfileStepEntry(
-                        step_id=str(step_raw.get("step_id", "")),
-                        selection_basis=str(step_raw.get("selection_basis", "")),
-                        scenario=str(step_raw.get("scenario", "")),
-                        phase=str(step_raw.get("phase", "")),
-                        scope=str(step_raw.get("scope", "model")),
-                        query_tokens=q_tuple,
-                        context_tokens=c_tuple,
-                        sequences=seq_entries,
-                        replica_assignment=rep_entries,
-                    ),
-                ),
-            )
-        )
-    prov = ProfilerProvenance(
-        source_kind="capture",
-        profile_step=OpaqueProvenance.from_pairs(
-            tuple((k, str(v)) for k, v in step_raw.items() if isinstance(v, (str, int, float, bool)))
-        ),
-        profile_step_geometry=step_geom,
-    )
-    _ = par
-    raw_name = str((payload.get("model") or {}).get("name") or "")
-    model_name = "qwen3-4b" if not raw_name or raw_name.endswith(".json") else raw_name
-    result = replace(
-        case,
-        model=replace(case.model, name=model_name),
-        runtime=replace(
-            case.runtime,
-            admission=admission,
-            profiler_provenance=Slot.of(prov),
-        ),
-    )
-    _SCENARIOS[id(result)] = replace(scenario, model_spec=replace(scenario.model_spec, name=model_name))
-    return result
 
 _WAVE_DENSE = "a5_w14_qwen3_4b_real_tp1_bs1_full_decode"
 _WAVE_PREFILL = "a5_w14_qwen3_30b_a3b_moe_bf16_tp1_prefill2048"
@@ -229,27 +61,6 @@ def _export(source: Path, output: Path, *args: str) -> dict:
 
 def _provenance_entry(provenance: OpaqueProvenance, label: str) -> str:
     return next((entry.text for entry in export_provenance_records(provenance) if entry.label == label), "")
-
-
-def _typed_step_evidence(case) -> ProfileStepEvidence:
-    admission = case.runtime.admission
-    production = admission.production_prediction is not False and not admission.diagnostic_mode
-    prov = case.runtime.profiler_provenance
-    if not prov.present or not prov.value.profile_step_geometry.present:
-        return ProfileStepEvidence(production=production, diagnostic_gaps=admission.diagnostic_gaps)
-    step_wire = prov.value.profile_step_geometry.value.to_wire_dict()
-    basis = _provenance_entry(prov.value.profile_step, "selection_basis")
-    scenario = _provenance_entry(prov.value.profile_step, "scenario")
-    if "steps" not in step_wire:
-        if basis:
-            step_wire["selection_basis"] = basis
-        if scenario:
-            step_wire["scenario"] = scenario
-    return ProfileStepEvidence(
-        production=production,
-        diagnostic_gaps=admission.diagnostic_gaps,
-        geometry=Slot.of(step_wire),
-    )
 
 
 @pytest.mark.archive_integration
@@ -284,7 +95,7 @@ def test_wave_archive_cli_export(archive, tmp_path, name, sku, requests, prompt,
     assert metrics["tpot_samples"] == (len(recorded) if output > 1 else 0)
     assert case.runtime.admission.production_prediction is False
     assert case.runtime.kv_block_size == 128
-    evidence = _typed_step_evidence(case)
+    evidence = ProfileStepEvidence.from_software(case.runtime)
     with pytest.raises(ModelingError, match="profile_step_nonproduction_case"):
         resolve_step_request(case, evidence=evidence)
     selected = resolve_step_request(case, allow_diagnostic=True, evidence=evidence)
@@ -340,7 +151,7 @@ def test_pass_one_c8_capture(archive, tmp_path):
     assert prov.quantization_initialization == "dummy_c8_scales"
     assert case.model.kv_dtype == "int8"
     assert case.runtime.parallel.tp == 4
-    selection = resolve_step_request(case, allow_diagnostic=True, evidence=_typed_step_evidence(case))
+    selection = resolve_step_request(case, allow_diagnostic=True, evidence=ProfileStepEvidence.from_software(case.runtime))
     assert [view.context for view in selection.request.requests] == [478, 701, 617, 505]
     assert [row.output_tokens for row in case.workload.requests] == [40] * 4
 
@@ -357,8 +168,9 @@ def test_pass_one_mla_and_speculative_layout(archive, tmp_path):
     assert ast.literal_eval(_provenance_entry(prov.bridge_summary, "system"))["spec_method"] == "deepseek_mtp"
     assert case.runtime.speculative_input.spec_method == case.runtime.speculative_input.draft_mode == "mtp"
     assert case.runtime.speculative_input.num_speculative_tokens == 3
-    selection = resolve_step_request(case, allow_diagnostic=True, evidence=_typed_step_evidence(case))
-    assert evaluate_step(case, selection.request).span_ms > 0
+    selection = resolve_step_request(case, allow_diagnostic=True, evidence=ProfileStepEvidence.from_software(case.runtime))
+    with pytest.raises(ModelingError, match="diagnostic_unsealed_execution_forbidden"):
+        resolve_profiler_step(case, selection.request)
 
 
 @pytest.mark.archive_integration
@@ -389,22 +201,59 @@ def production_case(tmp_path):
         "num_attention_heads": 4, "num_key_value_heads": 2, "num_hidden_layers": 2,
         "intermediate_size": 512, "vocab_size": 512, "head_dim": 64, "torch_dtype": "bfloat16",
     }), encoding="utf-8")
-    return _decode_exported_case(_export(capture, tmp_path / "production.json"), str(capture))
+    raw = _export(capture, tmp_path / "production.json")
+    return read_profiler_case(canonical_profiler_case(raw))
 
 
 def test_decoded_case_reaches_simulator_sdk(production_case):
-    selected = resolve_step_request(production_case, evidence=_typed_step_evidence(production_case))
+    selected = resolve_step_request(production_case, evidence=ProfileStepEvidence.from_software(production_case.runtime))
     assert selected.production_prediction
     assert production_case.machine.sku == "Ascend910_9382"
+    assert production_case.model.hidden_size == 256
     mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     assert production_case.runtime.admission.stage_e_admission_mode == mode.value
     with pytest.raises(ModelingError, match="stage_e_certified_request_conflicts_with_probe_case"):
-        evaluate_step(production_case, selected.request)
-    receipt = evaluate_step(production_case, replace(selected.request, admission_mode=mode))
-    assert receipt.span_ms > 0
-    assert receipt.request.phase == "decode"
-    assert receipt.request.context == 19
-    assert receipt.request.sequences == 2
+        resolve_profiler_step(production_case, selected.request)
+    with pytest.raises(ModelingError, match="stage_e_certified_request_conflicts_with_probe_case"):
+        predict(production_case, request=selected.request, mode="step")
+    request = replace(selected.request, admission_mode=mode)
+    resolved = resolve_profiler_step(production_case, request)
+    assert resolved.scenario.model_spec == production_case.model
+    assert resolved.scenario.spec.workload.prompt_tokens == 19
+    assert resolved.scenario.spec.workload.output_tokens == 2
+    assert resolved.scenario.spec.workload.chunked_prefill is False
+    assert request.phase == "decode"
+    assert request.context == 19
+    assert request.sequences == 2
+    prediction = predict(resolved, mode="step")
+    direct = predict(production_case, request=request, mode="step")
+    assert prediction.span_ms == direct.span_ms > 0
+    assert prediction.realized_execution_sha256 == direct.realized_execution_sha256
+
+
+def test_replay_keeps_mixed_request_lengths_paired(production_case):
+    first, second = production_case.workload.requests
+    requests = (
+        replace(first, prompt_tokens=19, output_tokens=105),
+        replace(second, prompt_tokens=120, text_prompt_tokens=120, output_tokens=2),
+    )
+    case = replace(production_case, workload=replace(production_case.workload, requests=requests))
+    geometry = {
+        "phase": "decode", "scope": "model", "selection_basis": "observed_window",
+        "query_tokens": 1, "context_tokens": [row.prompt_tokens for row in requests],
+        "sequences": [{"request_id": row.request_id, "prompt_tokens": row.prompt_tokens} for row in requests],
+        "replica_assignment": {row.request_id: 0 for row in requests},
+    }
+    evidence = ProfileStepEvidence(production=True, geometry=Slot.of(geometry))
+    selected = resolve_step_request(case, evidence=evidence)
+    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+    resolved = resolve_profiler_step(case, replace(selected.request, admission_mode=mode))
+    workload = resolved.scenario.spec.workload
+    assert (workload.prompt_tokens, workload.output_tokens) == (19, 105)
+    assert [(row.request_id, row.context) for row in resolved.request.request_views] == [
+        (first.request_id, 19), (second.request_id, 120),
+    ]
+    assert predict(resolved, mode="step").span_ms > 0
 
 
 @pytest.mark.parametrize(("gaps", "message"), [
@@ -417,9 +266,13 @@ def test_diagnostic_step_reports_missing_or_scalar_gaps(production_case, gaps, m
         diagnostic_gaps=() if gaps is None else (gaps,),
     )
     case = replace(production_case, runtime=replace(production_case.runtime, admission=admission))
+    evidence = ProfileStepEvidence.from_software(case.runtime)
     with pytest.raises(ModelingError) as error:
-        resolve_step_request(case, evidence=_typed_step_evidence(case))
+        resolve_step_request(case, evidence=evidence)
     assert str(error.value) == "profile_step_nonproduction_case:" + message
+    selection = resolve_step_request(case, allow_diagnostic=True, evidence=evidence)
+    with pytest.raises(ModelingError, match="diagnostic_unsealed_execution_forbidden"):
+        resolve_profiler_step(case, selection.request)
 
 
 def test_saved_observed_step_selection_is_explicit_and_preserves_chunk(production_case):
@@ -470,7 +323,7 @@ def test_hand_authored_case_requires_geometry(production_case):
         production_case,
         runtime=replace(production_case.runtime, profiler_provenance=EMPTY_SLOT),
     )
-    evidence = _typed_step_evidence(case)
+    evidence = ProfileStepEvidence.from_software(case.runtime)
     with pytest.raises(ModelingError, match="step_geometry_required"):
         resolve_step_request(case, evidence=evidence)
     with pytest.raises(ModelingError, match="requires_all_geometry"):

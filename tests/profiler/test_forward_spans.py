@@ -21,7 +21,6 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.analyze.forward_spans import measure_forward_spans
 from mindie_agent.profiler.analyze.segment import load_steps_file
 from mindie_agent.profiler.sources.events import ProfilerUsageError, SourceRef

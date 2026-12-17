@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
 from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
@@ -44,7 +45,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     LogicalOpAttributes,
     MatrixEpilogueContract,
 )
-from mindie_agent.sim.ir.op_enums import KernelFamily
+from mindie_agent.sim.ir.op_enums import AccessDirection, KernelFamily
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
 from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwiseSemantics
@@ -53,6 +54,7 @@ from mindie_agent.sim.ir.physical_plan import (
     HC_COMBINE_FINAL,
     HcclCommGroup,
     PhysicalKernelOp,
+    PhysicalPort,
     PhysicalTensorLayout,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -279,6 +281,10 @@ def test_hyper_connections_split_sinkhorn_and_aux_ignore_declared_work() -> None
     assert injected_final.total_work.hbm_write_bytes == 8 * 4 * 128 * 2
     assert injected_final.total_work.hbm_read_bytes > 0
 
+    _assert_ple_gate_work(hw)
+
+
+def _assert_ple_gate_work(hw: ResolvedHardwareEnv) -> None:
     # Decode PLE gate: in=(4, 10240), out=(4, 16384) -> hc_hidden=8192, hidden=2048, hc_mult=4.
     ple_decode = _op(
         "hyper_connections",
@@ -336,6 +342,13 @@ def test_linear_attention_standalone_gdn_and_port_backed_transfer_ignore_declare
         state_dtype=DTypeCode.FP32,
         kda=Slot.of(KdaParams(48, 48, 128, 128, chunk_size=64)),
     )
+    # FLA 64: wy_fast casts A, K, V, beta and W/U, then scales by beta and exp(g).
+    # chunk_delta_h decays the state, forms the value residual and exports h and v_new.
+    # chunk_o performs the safe exponential, causal selection and scaled sum.
+    rows, chunks = 128 * 48, 2 * 48
+    wy_ops = rows * (64 + 4 * 128 + 1 + 3 * 128 + 1)
+    state_ops = rows * (4 + 5 * 128) + chunks * (1 + 3 * 128 * 128)
+    output_ops = rows * (64 * 8 + 5 * 128 + 1)
     cases = (
         ("gdn_prepare", gdn32, 234_881_024.0, 52_441_088, 7_340_032.0, 5_316_608.0, 2_965_504.0),
         ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn32, 805_306_368.0, 31_457_280, 19_922_944.0, 9_486_336.0, 22_020_096.0),
@@ -343,10 +356,10 @@ def test_linear_attention_standalone_gdn_and_port_backed_transfer_ignore_declare
         ("chunk_scaled_dot_kkt_fwd_kernel", gdn64, 100_663_296.0, 1_572_864, 1_572_864.0, 36_864.0, 1_572_864.0),
         ("merge_16x16_to_64x64_inverse_kernel", gdn64, 16_777_216.0, 786_432, 1_572_864.0, 0.0, 786_432.0),
         (cann_symbols.TriangularSolve, kda64, 12_582_912.0, 100_663_296, 12_582_912.0, 0.0, 12_582_912.0),
-        ("recompute_w_u_fwd_kernel", gdn64, 201_326_592.0, 0, 3_932_160.0, 36_864.0, 3_145_728.0),
+        ("recompute_w_u_fwd_kernel", gdn64, 201_326_592.0, wy_ops, 3_932_160.0, 36_864.0, 3_145_728.0),
         ("recompute_w_u_fwd_kernel", kda64, 201_326_592.0, 9_437_184, 7_864_320.0, 0.0, 6_291_456.0),
-        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn64, 402_653_184.0, 4_730_880, 4_718_592.0, 3_170_304.0, 7_864_320.0),
-        ("chunk_fwd_kernel_o", gdn64, 402_653_184.0, 393_216, 7_864_320.0, 24_576.0, 1_572_864.0),
+        ("chunk_gated_delta_rule_fwd_kernel_h_blockdim64", gdn64, 402_653_184.0, state_ops, 4_718_592.0, 3_170_304.0, 7_864_320.0),
+        ("chunk_fwd_kernel_o", gdn64, 402_653_184.0, output_ops, 7_864_320.0, 24_576.0, 1_572_864.0),
     )
     for impl, spec, exp_flops, exp_vec, exp_aic_read, exp_aiv_read, exp_write in cases:
         op = _op("linear_attention", impl, impl, spec)
@@ -466,7 +479,11 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
     clean_pcp = PCP_SPARSE_PREFILL_LEAF.kernel.build_program(pcp_op, hw)
     assert clean_pcp.stages
     assert clean_pcp.total_work.total_aic_flops == 2 * 2048 * 16 * (576 + 512)
-    assert clean_pcp.total_work.total_aiv_ops == 5 * 2048 * 16
+    # One 32-key tile. Both reductions seed the first value, then
+    # ProcessVec2 normalizes every output channel. Single LSE adds log+add.
+    softmax_ops = (5 * 32 - 2) * 64 * 16
+    normalize_ops = 64 * 16 * 512
+    assert clean_pcp.total_work.total_aiv_ops == softmax_ops + normalize_ops + 2 * 64 * 16
     assert clean_pcp.total_work.hbm_read_bytes > 0
     assert clean_pcp.total_work.hbm_write_bytes > 0
 
@@ -493,7 +510,7 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
         clean_paired = PAIRED_SFA_FLOAT_LEAF.kernel.build_program(paired_op, hw)
         assert clean_paired.stages
         assert clean_paired.total_work.total_aic_flops == 2 * 2048 * 16 * (576 + 512)
-        assert clean_paired.total_work.total_aiv_ops == 5 * 2048 * 16
+        assert clean_paired.total_work.total_aiv_ops == softmax_ops + normalize_ops
         assert clean_paired.total_work.hbm_read_bytes == expected_read
         # Paired SFA batch writes 2 FP32 LSE words per (row, head).
         assert clean_paired.total_work.hbm_write_bytes - clean_pcp.total_work.hbm_write_bytes == 64 * 16 * 4
@@ -516,6 +533,7 @@ def test_mla_sparse_envelope_and_dcp_ignore_declared_work() -> None:
         )
         clean_restored = PAIRED_SFA_FLOAT_LEAF.kernel.build_program(restored_op, hw)
         assert clean_restored.stages
+        assert clean_restored.total_work.total_aiv_ops == clean_pcp.total_work.total_aiv_ops
         assert clean_restored.total_work.hbm_read_bytes == expected_read
         assert clean_restored.total_work.hbm_write_bytes == clean_pcp.total_work.hbm_write_bytes
 
@@ -694,8 +712,11 @@ def test_sparse_indexer_metadata_and_keypool_ignore_declared_work() -> None:
     )
     clean_kp = SPARSE_INDEXER_LEAF.kernel.build_program(keypool_op, hw)
     ring_stage = next(stage for stage in clean_kp.stages if stage.stage_id == "advance_token_ring")
-    assert sum(a.logical_bytes for a in ring_stage.hbm_accesses if a.direction == "write") == 4_259_840
-    assert clean_kp.total_work.hbm_write_bytes >= 4_259_840
+    # Only the final C distinct positions per request survive the ring.
+    # Of 258 allocated output rows, the two complete 512-token streams write 256.
+    writes = {a.operand_port.value.value: a.logical_bytes for a in ring_stage.hbm_accesses if a.direction == AccessDirection.WRITE.value}
+    assert writes == {PhysicalPort.STATE.value: 2 * 4 * 256 * 4, PhysicalPort.OUTPUT.value: 256 * 128 * 2}
+    assert clean_kp.total_work.hbm_write_bytes >= sum(writes.values())
 
 
 def test_gbsa_recurrent_standalone_and_clipped_sigmoid_ignore_declared_work() -> None:

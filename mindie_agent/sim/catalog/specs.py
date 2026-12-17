@@ -64,6 +64,7 @@ from mindie_agent.sim.catalog.vision import _engram, _vision_kimi, _vision_qwen,
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
+    WireFields,
     is_wire_null,
     wire_array,
     wire_integer,
@@ -75,6 +76,7 @@ from mindie_agent.sim.schema.model_types import (
     AttentionExecutionHint,
     AuxiliarySpec,
     EngramSpec,
+    EngramStorageMode,
     QuantSpec,
     VisionSpec,
     hydrate_model_cache_policy_bridge,
@@ -383,8 +385,12 @@ def _build_model_spec(
         )
     state_bytes = float(sum(plan.state_bytes_total for plan in plans))
     if engram.present:
-        storage_mode = str(c.get("engram_storage_mode", quant.engram_table_mode))
-        if storage_mode not in {"device_bf16", "device_int8_fp32", "host_fp8_e8m0"}:
+        raw_mode = WireFields(c, "model.config").text("engram_storage_mode", quant.engram_table_mode)
+        try:
+            storage_mode = EngramStorageMode(raw_mode)
+        except ValueError as exc:
+            raise ModelingError(f"model_config_engram_storage_mode_unsupported:{raw_mode}") from exc
+        if storage_mode is EngramStorageMode.SOURCE_FP8_E8M0:
             raise ModelingError(f"model_config_engram_storage_mode_unsupported:{storage_mode}")
         quant = replace(quant, engram_table_mode=storage_mode)
         engram = Slot.of(replace(engram.value, storage_mode=storage_mode))

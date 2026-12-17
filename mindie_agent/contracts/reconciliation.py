@@ -427,6 +427,7 @@ class ExpectedAttentionGeometry:
     kv_lora_rank: int | None = None
     qk_nope_head_dim: int | None = None
     qk_rope_head_dim: int | None = None
+    paged_kv: bool = True
 
 @dataclass(frozen=True, slots=True)
 class ExpectedCollectiveGeometry:
@@ -1214,13 +1215,15 @@ _EXACT_KERNEL_FAMILIES: dict[str, ObservedKernelFamily] = {
     "postprocessmambafusedkernel": "linear_attention", "precopymambaalignfusedkernel": "linear_attention",
     "preprocessmambaalignfusedkernel": "linear_attention", "writeoutput": "kda",
     "merge16x16to64x64inversekernelkda": "kda", "preparecommitplankernel": "linear_attention",
-    "fuseddcplsecombinekernel": "attention", "packdcpoutputlsekernel": "attention",
+    "fuseddcplsecombinekernel": "attention", "fusedmergekernel": "attention",
+    "packdcpoutputlsekernel": "attention",
     "packdcpoutputlsebatchedkernel": "attention", "qgatherprepheadmajorkernel": "attention",
     "copyqsafiaoutputkernel": "attention", "initializeqsamaskwordskernel": "attention",
     "prepareqsamaskwordskernel": "attention", "prepareqsagbsarowskernel": "attention",
     "normalizedcpcandidates": "sampling", "packcandidates": "sampling",
     "preparelocalsortinputs": "sampling", "remapsort": "sampling",
-    "packtokenpeer": "cache_transfer", "poolkernel": "cache_store", "applywritekernel": "cache_store",
+    "packt1peer": "cache_transfer", "packtokenpeer": "cache_transfer", "packtokenpeertiled": "cache_transfer",
+    "poolkernel": "cache_store", "applywritekernel": "cache_store",
     "buildc2ringmetadatakernel": "cache_store", "buildpackedcacheslotmappingkernel": "cache_store",
     "gatherblocktableskernel": "cache_store", "prepareposseqlenskernel": "elementwise",
     "prepareprefillinputskernel": "elementwise",

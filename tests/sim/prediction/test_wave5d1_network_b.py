@@ -429,14 +429,18 @@ def test_analysis_receipt_row_and_attribution_plan_on_native_ir() -> None:
         implementation_id="dense_gemm",
     )
     logical_row = _receipt_operator_row(kernel_receipt, logical_node, parsed, "decode", {}, {})
-    assert logical_row["layer"] == 7
-    assert logical_row["physical_id"] == cached_canonical_sha256(logical_node)
-    assert logical_row["local_shape"] == (4, 128)
+    assert logical_row.layer == 7
+    assert logical_row.physical_id == cached_canonical_sha256(logical_node)
+    assert logical_row.local_shape == (4, 128)
 
-    phys_row = _receipt_operator_row(kernel_receipt, phys_op, parsed, "decode", {}, {})
-    assert phys_row["layer"] == 7
-    assert phys_row["physical_id"] == phys_op.kernel_sha256
-    assert phys_row["local_shape"] == (16, 32, 64)
+    phys_row_unscoped = _receipt_operator_row(kernel_receipt, phys_op, parsed, "decode", {}, {})
+    assert phys_row_unscoped.layer == 0
+    phys_row = _receipt_operator_row(
+        kernel_receipt, phys_op, parsed, "decode", {}, {}, layer_idx=logical_node.layer_idx,
+    )
+    assert phys_row.layer == 7
+    assert phys_row.physical_id == phys_op.kernel_sha256
+    assert phys_row.local_shape == (16, 32, 64)
 
     totals = _declared_plan_work({0: (logical_node, phys_op)})
     assert totals["total_flops"] == pytest.approx(2048.0 + 2.0 * 16 * 32 * 64)

@@ -4,7 +4,7 @@
 
 大多数开发者工具在设计时仅把“人类工程师在终端前阅读长文本”作为默认交互假设；当 AI 编程智能体调用这类工具时，往往会遭遇工具描述撑爆上下文窗口、多轮会话握手令牌断裂、几百兆日志淹没推理注意力，或因一次辅助脚本报错而整轮卡死。
 
-MindIE-Agent 从底层架构开始将 **AI 编程智能体视为一等公民用户（AI-Agent-as-a-User）**。它不另起炉灶造一套封闭对话壳，而是通过**单一真源多宿主编排**、**静默按需挂载（零唤醒口令）**、**零前置绑定 MCP 调用**、**面向 Token 预算的渐进式输出**与**原生逃生通道**，原生融入 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy** 与 **OMP** 八大主流编程客户端。
+MindIE-Agent 从底层架构开始将 **AI 编程智能体视为一等公民用户（AI-Agent-as-a-User）**。它不另起炉灶造一套封闭对话壳，而是通过**单一真源多宿主编排**、**静默按需挂载（零唤醒口令）**、**零前置绑定 MCP 调用**、**面向 Token 预算的渐进式输出**与**原生逃生通道**，原生融入 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy**、**OMP** 与 **ZCode** 九大主流编程客户端。
 
 ---
 
@@ -22,14 +22,14 @@ MindIE-Agent 从底层架构开始将 **AI 编程智能体视为一等公民用�
 
 ---
 
-## 2. 八大宿主单一真源集成与五族工具方言适配
+## 2. 九大宿主单一真源集成与五族工具方言适配
 
-维护 8 款独立插件最容易陷入“配置漂移与升级重装地狱”。MindIE-Agent 通过声明式清单 `plugins/ssot.yaml`（配合 JS 宿主共享辅助包 `packages/mindie-host-js/` 与编译产物 `mindie_agent/install/_ssot_compiled.py`）建立**单一真源集成矩阵**，使所有宿主统一指向同一个无代际稳定入口 `$MINDIE_DATA_HOME/current/mindie_shim.py`：
+维护 9 款独立插件最容易陷入“配置漂移与升级重装地狱”。MindIE-Agent 通过声明式清单 `plugins/ssot.yaml`（配合 JS 宿主共享辅助包 `packages/mindie-host-js/` 与编译产物 `mindie_agent/install/_ssot_compiled.py`）建立**单一真源集成矩阵**，使所有宿主统一指向同一个无代际稳定入口 `$MINDIE_DATA_HOME/current/mindie_shim.py`：
 
 ```mermaid
 flowchart LR
     SSOT["单一真源清单 (plugins/ssot.yaml + SKILL.md.tmpl)"] --> GEN["安装与插件渲染器 (mindie_agent/install/)"]
-    GEN --> H1["Claude Code / WorkBuddy (claude_wb 方言)"]
+    GEN --> H1["Claude Code / WorkBuddy / ZCode (claude_wb 方言)"]
     GEN --> H2["Google Antigravity (agy 方言)"]
     GEN --> H3["OpenAI Codex CLI (codex 方言 + 3s Interrupt 钩子)"]
     GEN --> H4["Kimi CLI (kimi 方言)"]
@@ -43,7 +43,7 @@ flowchart LR
     SHIM --> MCP["并发零绑定 MCP 网关 (mindie_agent/mcp/)"]
 ```
 
-### 2.1 八端宿主接入规格一览
+### 2.1 九端宿主接入规格一览
 
 | 宿主客户端 | 宿主标识（`--host`） | 方言族（`AdapterFamily`） | MCP 接入机制 | 生命周期钩子开销 |
 | --- | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ flowchart LR
 | **WorkBuddy** | `wb` | `claude_wb` | 多清单静态注册与多账号安全备份回滚 | **0 钩子** |
 | **OpenCode** | `oc` | `canonical` | 编程式 ESM 插件接入，XDG 配置目录对齐 | **0 钩子** |
 | **OMP** | `omp` | `canonical` | TypeScript 扩展入口链接与静态 JSON MCP 注册 | **0 钩子** |
+| **ZCode** | `zcode` | `claude_wb` | 原子写入 `~/.zcode/cli/config.json`（`mcp.servers`）与 `~/.zcode/skills/`，自动识别 CLI 与 macOS `/Applications/ZCode.app` | **0 钩子** |
 
 ### 2.2 纯函数宿主方言适配层（`mindie_agent/mcp/adapters.py`）
 
@@ -78,7 +79,7 @@ flowchart TD
     CHECK -- "是 (命中昇腾研发语义)" --> T1["第一级 (常驻极简路由 <=600 tok): 运行时 SKILL.md + 11 个核心 MCP 工具"]
     T1 --> NEED{"是否需要深度性能寻优或多阶段工作流?"}
     NEED -- "日常远端开发与知识速查" --> EXEC1["直接调用 kb_query / remote_* 或 mindie-agent <cmd> --schema"]
-    NEED -- "复杂 AB/BA 调优或全栈校准/选型" --> T2["第二级 (0 常驻成本按需加载): mindie-optimize / mindie-workflows 专项技能"]
+    NEED -- "显式调用 /mindie-swarm 进行闭环寻优" --> T2["第二级 (0 常驻成本手动触发): mindie-swarm 编排技能 + 按需指南 (guide show)"]
     T2 --> EXEC2["执行受控 CLI 闭环 (exp / workflow / sim / profiler --json)"]
 ```
 
@@ -86,7 +87,7 @@ flowchart TD
    - 用户无需记忆或输入 `/mindie-agent` 等激活口令；主会话、子代理（Subagent）与并行工作流遇到昇腾任务时自动按语义匹配。
    - 常驻提示词模板 `plugins/templates/SKILL.md.tmpl` 由持续集成门禁强制锁定在 **`<= 20` 行、`<= 600` Token** 以内，且严禁混入一次性安装说明、企业代理配置或 `SHA256SUMS` 校验步骤（所有安装与网络引导文档严格隔离在 `docs/install/` 下）。
 2. **第二级：零常驻成本专项技能与 CLI 自发现**
-   - 复杂实验闭环（`skills/mindie-optimize/SKILL.md`）与多阶段可恢复工作流（`skills/mindie-workflows/SKILL.md`）平时常驻开销为 **0 Token**，仅在执行深度性能优化、硬件校准或容量规划时按需读取。
+   - 复杂实验闭环与并行优化编排（`skills/mindie-swarm/SKILL.md`）平时常驻开销为 **0 Token** 且**仅在用户显式调用 `/mindie-swarm` 或 `$mindie-swarm` 时触发**；分阶段工程指南（`bootstrap` / `model` / `profile` / `stack` / `replay` / `verify`）按需通过 `mindie-agent guide show <topic>` 查阅，可恢复硬件栈标定流由 `mindie-agent workflow calibrate-stack` 承担，避免重型工作流壳子或额外技能项污染常驻上下文。
    - 当智能体不确定某个低频 CLI 子命令的标志位时，无需盲猜参数，直接运行 `mindie-agent <subcmd> --schema` 即可在零磁盘/网络 I/O 下获取机器可读的 `mindie-cli-schema/1` 参数规格。
 3. **非昇腾工作区 100% 零侵入**
    - **零进程空转**：未发起 MCP 调用时，`MCPStdioServer` 不创建任何工作线程（空闲内存 `<= 40 MiB`），也不写入任何本地文件；

@@ -22,6 +22,7 @@ from mindie_agent.sim.frontend.driver import (
 )
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.stack_contracts import compute_model_checkpoint_fingerprint
 from mindie_agent.sim.schema.step import OriginStepEvaluation, OriginStepRow
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
@@ -61,15 +62,15 @@ def _decode_step(
     else:
         step = resolve_step(scenario, DecodeRequest(bs=_CONCURRENCY, ctx=_PROMPT_TOKENS))
         compiled = admit_and_compile_step(step)
-    bridge = compiled.build_result.bridge
-    case = bridge.case
+    built_graph = compiled.build_result
+    case = built_graph.deployment.as_case()
     result = CanonicalOriginSpine.project_origin_step(
         case,
-        bridge.request,
+        built_graph.request,
         compiled.environment,
         compiled.physical_plan,
         compiled.evaluated_origin.value,
-        primitive_table=bridge.primitive_table,
+        primitive_table=deployment_primitives(built_graph.step.scenario),
         logical_nodes=compiled.verified_program.graph.nodes_by_rank,
     )
     assert result.five_tuple_key.value.model_checkpoint_fingerprint == compute_model_checkpoint_fingerprint(case.model)

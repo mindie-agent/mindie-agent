@@ -159,7 +159,7 @@ def _dcp_batched_pack_ok(fv: "AbiFactView") -> bool:
     cores = _DCP_CORES.get(fv.call.arch)
     return bool(
         fv.query and fv.query.operands and fv.query.outputs and fv.query.operands[0].dtype == "bf16"
-        and cores is not None and len(s := fv.query.outputs[0].shape) == 3
+        and cores is not None and len(s := fv.query.operands[0].shape) == 3
         and s[-1] <= _DCP_PACK_HD and s[0] * s[1] >= _DCP_PACK_RPC * cores
     )
 
@@ -219,9 +219,6 @@ _FACT_GETTERS: Mapping[str, Callable[[AbiFactView], FactValue]] = MappingProxyTy
     "native_kind": lambda fv: fv.call.native_kind,
     "source_kernel": lambda fv: fv.call.source.kernel.value_or(""),
     "op_role": lambda fv: fv.call.op.role,
-    "op_id": lambda fv: fv.call.op.op_id,
-    "op_leaf": lambda fv: fv.call.op.op_id.rsplit(".", 1)[-1],
-    "op_tail": lambda fv: fv.call.op.op_id.rsplit(":", 1)[-1],
     "program_kind": lambda fv: fv.call.op.logical_attrs.program_kind.text_or(""),
     "group_axis": lambda fv: fv.call.group_axis,
     "decode": lambda fv: fv.call.decode,
@@ -263,11 +260,16 @@ _FACT_GETTERS: Mapping[str, Callable[[AbiFactView], FactValue]] = MappingProxyTy
     "stack_id": lambda fv: fv.call.policy.stack_id,
     "has_cann_ops_transformer": lambda fv: "cann_ops_transformer" in fv.call.providers,
     "has_metadata_input": lambda fv: has_metadata_input(fv.call.op),
-    "has_dcp_allgather_dep": lambda fv: any(d.endswith(".dcp_query_allgather") for d in fv.call.op.data_deps),
+    "dcp_active": lambda fv: (
+        fv.call.source.dcp.value_or(fv.call.op.sharding.dcp_degree.value_or(1)) > 1
+        or (fv.query is not None and fv.query.dcp_size > 1)
+    ),
     "norm_weight_offset": lambda fv: fv.call.norm_weight_offset,
     "norm_caller_weight_offset": lambda fv: fv.call.norm_caller_weight_offset,
     "vision_bias_width": lambda fv: fv.call.abi.vision_bias_width.value_or(0),
-    "semantic_family": lambda fv: domain_id_text(fv.call.source.semantic_family),
+    "semantic_family": lambda fv: (
+        domain_id_text(fv.call.source.semantic_family) or domain_id_text(fv.call.op.execution.lowering.semantic_family)
+    ),
     "pcp_restore_idx": lambda fv: fv.call.abi.pcp_restore_idx.value_or(False),
     "kv_pointwise_kind": lambda fv: fv.call.op.logical_attrs.kv_pointwise_kind.value_or("cast_int8"),
     "packed_elements": lambda fv: fv.call.abi.packed_elements.value_or(0),
@@ -282,6 +284,24 @@ _FACT_GETTERS: Mapping[str, Callable[[AbiFactView], FactValue]] = MappingProxyTy
         and isinstance(v := fv.call.op.semantics.value, VectorSemantics) and len(v.terms) == 1 and v.terms[0].operation == "neg"
     ),
     "is_vector_semantics": lambda fv: fv.call.op.semantics.present and isinstance(fv.call.op.semantics.value, VectorSemantics),
+    "is_vector_binary_add": lambda fv: (
+        fv.call.op.semantics.present and isinstance(v := fv.call.op.semantics.value, VectorSemantics)
+        and len(v.terms) == 1 and v.terms[0].kind == "binary" and v.terms[0].operation == "add"
+        and len(v.terms[0].operands) == 2 and all(isinstance(o, str) for o in v.terms[0].operands)
+    ),
+    "is_vector_scalar_add": lambda fv: (
+        fv.call.op.semantics.present and isinstance(v := fv.call.op.semantics.value, VectorSemantics)
+        and len(v.terms) == 1 and v.terms[0].kind == "binary" and v.terms[0].operation == "add"
+        and len(v.terms[0].operands) == 2 and any(not isinstance(o, str) for o in v.terms[0].operands)
+    ),
+    "is_gamma_shift": lambda fv: (
+        fv.call.op.semantic_kind == "elementwise" and not fv.call.op.data_deps
+        and (
+            fv.call.op.quant.weight_offset.value_or(0.0) != 0.0
+            or (fv.call.op.execution.lowering.native_source.present and fv.call.op.execution.lowering.native_source.value.name == "gamma_shift")
+        )
+    ),
+    "engram_storage_mode_present": lambda fv: fv.call.op.execution.memory.storage_mode.present,
     "clipped_swiglu_match": lambda fv: bool(
         fv.call.op.semantics.present and isinstance(s := fv.call.op.semantics.value, NormPointwiseSemantics)
         and s.activation.kind == "clipped_swiglu" and fv.query and len(fv.query.operands) == len(fv.query.outputs) == 1

@@ -14,13 +14,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from mindie_agent.contracts.signatures import observed_contract
 from mindie_agent.contracts.matrix import (
     observed_router_contract,
     router_contract_diagnostic,
     router_contract_scope,
 )
+from mindie_agent.contracts.signatures import observed_contract
 from mindie_agent.profiler.sources.normalized import kernel_rows
 
 pytestmark = [

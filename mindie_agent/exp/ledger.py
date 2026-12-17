@@ -38,12 +38,13 @@ import os
 import re
 import sqlite3
 import struct
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindie_agent.contracts.sim_screen import SimScreenResult, decode_sim_screen, metric_unit
 from mindie_agent.core.api import (
@@ -69,6 +70,7 @@ from mindie_agent.core.artifacts import (
     read_run_manifest,
     read_verified_run_artifact,
     register_run_artifact,
+    resolve_run_manifest_path,
     validate_artifact_id,
     write_active_campaign,
 )
@@ -110,6 +112,9 @@ from mindie_agent.exp.evaluator import (
     validate_record_evidence_schema,
 )
 
+if TYPE_CHECKING:
+    from mindie_agent.contracts.kernel import DeviceVerification
+
 __all__ = (
     "ALLOWED_ENV_PREFIXES",
     "CampaignConfig",
@@ -120,6 +125,7 @@ __all__ = (
     "RecordCommitReceipt",
     "build_distill_candidate",
     "build_experiment_fingerprint",
+    "bind_device_verifier",
     "canonical_conditions_json",
     "get_run_manifest",
     "link_run_artifact",
@@ -769,16 +775,52 @@ class EvidenceIntent:
     content: bytes | None = None
 
 
+def _device_ref_key(ref: RunArtifactRef) -> tuple[str, str, str, str, str | None]:
+    """Same immutable file identity as register_run_artifact, independent of intake time."""
+    return ref.kind, ref.schema, ref.path, ref.sha256, ref.run_id
+
+
+def _device_evidence_digest(refs: Sequence[RunArtifactRef]) -> str:
+    """Bind the ordered inventory to the experiment, independently of the external manifest."""
+    from mindie_agent.contracts.kernel import DEVICE_EVIDENCE_KINDS
+
+    return _record_digest([_device_ref_key(r) for r in refs if r.kind in DEVICE_EVIDENCE_KINDS])
+
+
+DeviceVerifier = Callable[[Sequence[VerifiedRunArtifact], frozenset[str], str], "DeviceVerification"]
+_DEVICE_VERIFIER: ContextVar[DeviceVerifier] = ContextVar("device_verifier")
+
+
+@contextmanager
+def bind_device_verifier(verify: DeviceVerifier) -> Iterator[None]:
+    """Bind the engine at the application boundary, including ledgers reopened for promotion.
+
+    Python clients use `with bind_device_verifier(verify_device_runs):` around
+    record/verify/select. Missing composition must never relax a sealed requirement.
+    """
+    token = _DEVICE_VERIFIER.set(verify)
+    try:
+        yield
+    finally:
+        _DEVICE_VERIFIER.reset(token)
+
+
 @dataclass(frozen=True, slots=True)
 class ExperimentVerification:
     record: ExperimentRecord
     artifacts: tuple[VerifiedRunArtifact, ...]
     problems: tuple[str, ...]
     loaded_so_verified: bool
+    device: DeviceVerification | None = None
+
+    @property
+    def device_elf_verified(self) -> bool:
+        return self.device is not None and self.device.verified
 
     @property
     def verified(self) -> bool:
-        return not self.problems and self.record.gate_verdict.verdict == "supported"
+        return (not self.problems and self.record.gate_verdict.verdict == "supported"
+                and (self.device is None or self.device.verified))
 
 
 @dataclass(frozen=True, slots=True)
@@ -924,7 +966,11 @@ class ExperimentLedger:
         ).fetchone()
         if row is None:
             raise KeyError(f"Unknown campaign_id: {campaign_id!r}")
-        return CampaignConfig(*row[:9], normalize_conditions_tuple(json.loads(row[9])), *row[10:])
+        cid, goal, metric, direction, ratio, noise, runs, seconds, created, knobs, headroom, unit = row
+        return CampaignConfig(
+            cid, goal, metric, direction, ratio, noise, runs, seconds, created,
+            normalize_conditions_tuple(json.loads(knobs)), headroom, unit,
+        )
 
     def _fetch_budget(
         self, conn: sqlite3.Connection, campaign: CampaignConfig
@@ -1290,10 +1336,10 @@ class ExperimentLedger:
                 denial = None
                 if budget.max_runs is not None and budget.spent_runs + budget.outstanding_runs + 1 > budget.max_runs:
                     denial = "Campaign run budget exhausted"
-                elif requested is None and budget.max_card_seconds is not None:
-                    denial = "Capped campaign requires known card-seconds"
                 elif budget.max_card_seconds is not None:
-                    if budget.unknown_cost_runs or budget.unknown_reserved_runs:
+                    if requested is None:
+                        denial = "Capped campaign requires known card-seconds"
+                    elif budget.unknown_cost_runs or budget.unknown_reserved_runs:
                         denial = "Capped campaign has unresolved card-seconds"
                     elif budget.spent_card_seconds + budget.outstanding_card_seconds + requested > budget.max_card_seconds:
                         denial = "Campaign card-seconds budget exhausted"
@@ -1347,6 +1393,7 @@ class ExperimentLedger:
         require_paired_order: bool = True,
         min_paired_rounds: int = 1,
         require_loaded_so: bool = False,
+        require_device_elf: bool = False,
         candidate_id: str | None = None,
         card_seconds: float | None = None,
         supersedes_exp_id: str | None = None,
@@ -1358,7 +1405,9 @@ class ExperimentLedger:
         evidence: Sequence[EvidenceIntent] = (),
         deadline: Deadline | None = None,
     ) -> RecordCommitReceipt:
-        """Validate native library SHA-256 proofs, anti-multiply guard, and 4-stage gate and commit atomically."""
+        """Validate native and device evidence and the A/B gates before committing atomically."""
+        from mindie_agent.contracts.kernel import DEVICE_EVIDENCE_KINDS
+
         eid = validate_artifact_id(exp_id)
         campaign_id = validate_artifact_id(campaign_id)
         for ref_id in (*parent_exp_ids, baseline_exp_id, supersedes_exp_id):
@@ -1377,25 +1426,41 @@ class ExperimentLedger:
             target_knobs=normalize_conditions_tuple(target_knobs if target_knobs is not None else fingerprint.target_knobs),
         )
         computed_card_s = card_seconds
-        if computed_card_s is None and trials_tuple and all(t.card_seconds is not None for t in trials_tuple):
-            computed_card_s = sum(t.card_seconds for t in trials_tuple)
+        if computed_card_s is None and trials_tuple:
+            costs = [t.card_seconds for t in trials_tuple if t.card_seconds is not None]
+            if len(costs) == len(trials_tuple):
+                computed_card_s = sum(costs)
         if computed_card_s is not None and (
             type(computed_card_s) not in (int, float) or computed_card_s < 0 or not math.isfinite(computed_card_s)
         ):
             raise ValueError("card_seconds must be finite and nonnegative")
-        request_digest = _record_digest((
-            hypothesis, asdict(norm_fp), [asdict(t) for t in trials_tuple], run_status, tuple(run_ids),
-            cond_json, parent_tuple, is_stacked_patch, estimated_by_product, claimed_speedup_ratio,
-            baseline_exp_id, baseline_source_digest, joint_measurement_digest, compile_ok, oracle_passed,
-            generalization_ok, ablation_retained, require_ablation, guard_workloads, max_guard_regression_pct,
-            workspace_delta_bytes, max_workspace_delta_bytes, require_paired_order, min_paired_rounds,
-            require_loaded_so, candidate_id, computed_card_s, supersedes_exp_id, new_observation,
-            divergent_layer_identified, sim_headroom_ratio, workload_id,
-            [(item.ref.kind, item.ref.schema, item.ref.path, item.ref.sha256, item.ref.run_id) for item in evidence],
-        ))
         with self._connect(create=False, deadline=deadline) as conn:
             if conn is None:
                 raise KeyError(f"Ledger does not exist: {self.db_path}")
+            # The CLI can arrive through a run manifest and the Python API can
+            # supply byte snapshots. Freeze either route as experiment evidence.
+            manifest_path = resolve_run_manifest_path(eid, campaign_id=campaign_id, data_home=self.data_home)
+            # An obstructing directory cannot contain a prior manifest. The existing
+            # post-commit materializer reports the obstruction and supports repair.
+            manifest = None if manifest_path.is_dir() else get_run_manifest(
+                eid, campaign_id=campaign_id, data_home=self.data_home,
+            )
+            if manifest is not None:
+                supplied = {_device_ref_key(item.ref) for item in evidence if item.ref.kind in DEVICE_EVIDENCE_KINDS}
+                evidence = (*evidence, *(EvidenceIntent(ref) for ref in manifest.refs
+                                         if ref.kind in DEVICE_EVIDENCE_KINDS and _device_ref_key(ref) not in supplied))
+            devices = tuple(item.ref for item in evidence if item.ref.kind in DEVICE_EVIDENCE_KINDS)
+            device_required = require_device_elf or bool(devices)
+            request_digest = _record_digest((
+                hypothesis, asdict(norm_fp), [asdict(t) for t in trials_tuple], run_status, tuple(run_ids),
+                cond_json, parent_tuple, is_stacked_patch, estimated_by_product, claimed_speedup_ratio,
+                baseline_exp_id, baseline_source_digest, joint_measurement_digest, compile_ok, oracle_passed,
+                generalization_ok, ablation_retained, require_ablation, guard_workloads, max_guard_regression_pct,
+                workspace_delta_bytes, max_workspace_delta_bytes, require_paired_order, min_paired_rounds,
+                require_loaded_so, candidate_id, computed_card_s, supersedes_exp_id, new_observation,
+                divergent_layer_identified, sim_headroom_ratio, workload_id,
+                [(item.ref.kind, item.ref.schema, item.ref.path, item.ref.sha256, item.ref.run_id) for item in evidence],
+            ))
             with transaction(conn):
                 campaign = self._fetch_campaign(conn, campaign_id)
                 for item in evidence:
@@ -1410,6 +1475,11 @@ class ExperimentLedger:
                     "SELECT request_digest FROM experiments WHERE campaign_id = ? AND exp_id = ?",
                     (campaign_id, eid),
                 ).fetchone()
+                if device_required:
+                    checked_device = self._check_evidence(devices, evidence)
+                    device = self._verify_device(checked_device, norm_fp, tuple(run_ids), trials_tuple)
+                    if not device.verified:
+                        raise ValueError("Direct-ELF attribution failed: " + ", ".join(device.problems[:5]))
                 if existing is not None:
                     if existing[0] != request_digest:
                         raise ValueError(f"Experiment {eid!r} already exists with different content")
@@ -1530,6 +1600,8 @@ class ExperimentLedger:
                     ):
                         detail.pop(column)
                     detail.update(untracked_files=norm_fp.untracked_files, submodules=norm_fp.submodules)
+                    if device_required:
+                        detail["device_evidence_sha256"] = _device_evidence_digest(devices)
                     conn.execute(
                         """
                         INSERT INTO experiments (
@@ -1692,6 +1764,8 @@ class ExperimentLedger:
                 source, head, bool(dirty), config, tuple(libs.get(eid, ())),
                 tuple(sorted(json.loads(env).items())), detail.pop("untracked_files"), detail.pop("submodules"), knobs,
             )
+            # Custody is rechecked by _verify_record and is not an A/B metric.
+            detail.pop("device_evidence_sha256", None)
             detail["problems"] = tuple(detail["problems"])
             rows = canonical_trials(trials.get(eid, ()))
             # Reapply the same coverage rule as the live gate to stored winners.
@@ -2013,9 +2087,32 @@ class ExperimentLedger:
                     raise ValueError(f"sha256_mismatch:{ref.kind}")
                 artifacts.append(VerifiedRunArtifact(ref, content))
             else:
-                limit = 256 * 1024 * 1024 if ref.kind == "loaded_so" else 16 * 1024 * 1024
+                limit = 256 * 1024 * 1024 if ref.kind in {"loaded_so", "device_elf", "device_trace"} else 16 * 1024 * 1024
                 artifacts.append(read_verified_run_artifact(ref, max_bytes=limit))
         return tuple(artifacts)
+
+    @staticmethod
+    def _verify_device(
+        artifacts: Sequence[VerifiedRunArtifact], fingerprint: ExperimentFingerprint,
+        run_ids: tuple[str, ...], trials: tuple[TrialMeasurement, ...],
+    ) -> DeviceVerification:
+        if len(set(run_ids)) != len(run_ids):
+            raise ValueError("duplicate device run identity")
+        candidate_runs = frozenset(t.candidate_run_id for t in trials if t.candidate_run_id)
+        baseline_runs = frozenset(t.baseline_run_id for t in trials if t.baseline_run_id)
+        if trials and (len(candidate_runs) != len(trials) or candidate_runs & baseline_runs
+                       or not candidate_runs.issubset(run_ids)
+                       or set(run_ids) - candidate_runs - baseline_runs):
+            raise ValueError("incomplete candidate run identities for device verification")
+        expected = candidate_runs if candidate_runs else frozenset(run_ids)
+        try:
+            verify = _DEVICE_VERIFIER.get()
+        except LookupError as exc:
+            raise ValueError("bind_device_verifier(verify_device_runs) required for Direct-ELF evidence") from exc
+        device = verify(artifacts, expected, fingerprint.source_digest.removeprefix("sha256:"))
+        if trials and device.verified and device.physics_failures:
+            raise ValueError("Direct-ELF physics gates failed: " + ", ".join(device.physics_failures))
+        return device
 
     @staticmethod
     def _has_worker_load(
@@ -2073,20 +2170,30 @@ class ExperimentLedger:
 
     def _verify_record(
         self, conn: sqlite3.Connection, record: ExperimentRecord, *,
-        require_loaded_so: bool = False, data_home: Path | None = None,
+        require_loaded_so: bool = False, require_device_elf: bool = False, data_home: Path | None = None,
     ) -> ExperimentVerification:
+        from mindie_agent.contracts.kernel import DEVICE_EVIDENCE_KINDS
+
         cid, eid = record.campaign_id, record.exp_id
-        required, = conn.execute(
-            "SELECT require_loaded_so FROM experiments WHERE campaign_id = ? AND exp_id = ?", (cid, eid),
+        required, device_digest = conn.execute(
+            "SELECT require_loaded_so, json_extract(gate_detail_json, '$.device_evidence_sha256') "
+            "FROM experiments WHERE campaign_id = ? AND exp_id = ?", (cid, eid),
         ).fetchone()
         intents = self._evidence_intents(conn, cid, eid)
         try:
             manifest = get_run_manifest(eid, campaign_id=cid, data_home=self.data_home)
             if data_home is not None and data_home.resolve() != self.data_home:
                 raise ValueError("Verification data home conflicts with the ledger evidence namespace")
-            refs = tuple(dict.fromkeys(
-                (*[item.ref for item in intents], *(manifest.refs if manifest is not None else ()))
-            ))
+            refs = tuple(item.ref for item in intents)
+            sealed = {_device_ref_key(ref) for ref in refs if ref.kind in DEVICE_EVIDENCE_KINDS}
+            if device_digest is not None and _device_evidence_digest(refs) != device_digest:
+                raise ValueError("device_elf_unverified:changed device evidence inventory")
+            if manifest is not None:
+                refs += tuple(ref for ref in manifest.refs
+                              if ref.kind not in DEVICE_EVIDENCE_KINDS or _device_ref_key(ref) not in sealed)
+            if any(ref.kind in DEVICE_EVIDENCE_KINDS and _device_ref_key(ref) not in sealed for ref in refs):
+                raise ValueError("device_elf_unverified:unsealed device evidence")
+            refs = tuple(dict.fromkeys(refs))
             artifacts = self._check_evidence(refs)
             # Validate every record evidence declaration, even with separate trial evidence.
             eligible = False
@@ -2103,18 +2210,27 @@ class ExperimentLedger:
             problems.append("no_verified_measurement_artifact")
         if (require_loaded_so or required) and not loaded:
             problems.append("worker_load_receipt_or_elf_unverified")
-        return ExperimentVerification(record, artifacts, tuple(problems), loaded)
+        device = None
+        if require_device_elf or device_digest is not None or sealed:
+            try:
+                device = self._verify_device(artifacts, record.fingerprint, record.run_ids, record.trials)
+            except ValueError as exc:
+                problems.append(f"device_elf_unverified:{exc}")
+            else:
+                problems.extend(device.problems)
+        return ExperimentVerification(record, artifacts, tuple(problems), loaded, device)
 
     def verify_experiment(
         self, campaign_id: str, exp_id: str, *, require_loaded_so: bool = False,
-        data_home: Path | None = None, deadline: Deadline | None = None,
+        require_device_elf: bool = False, data_home: Path | None = None, deadline: Deadline | None = None,
     ) -> ExperimentVerification:
         with self._connect(create=False, readonly=True, deadline=deadline) as conn:
             if conn is None:
                 raise KeyError(f"Ledger does not exist: {self.db_path}")
             with transaction(conn, mode="DEFERRED"):
                 record = self._get_record(conn, self._fetch_campaign(conn, campaign_id), exp_id)
-                return self._verify_record(conn, record, require_loaded_so=require_loaded_so, data_home=data_home)
+                return self._verify_record(conn, record, require_loaded_so=require_loaded_so,
+                                           require_device_elf=require_device_elf, data_home=data_home)
 
     def compare_experiments(
         self, campaign_id: str, baseline_exp_id: str, candidate_exp_id: str,
@@ -2136,7 +2252,9 @@ class ExperimentLedger:
         return ExperimentComparison(campaign_id, campaign.metric_name, campaign.direction, campaign.unit,
                                     baseline, candidate, delta)
 
-    def select_experiment(self, campaign_id: str, exp_id: str | None = None) -> CampaignSelection:
+    def select_experiment(
+        self, campaign_id: str, exp_id: str | None = None, *, require_device_elf: bool = False,
+    ) -> CampaignSelection:
         """Promote a verified experiment, or roll back to the previous selection."""
         with self._connect(create=False) as conn:
             if conn is None:
@@ -2173,8 +2291,10 @@ class ExperimentLedger:
                 ).fetchone():
                     raise ValueError("Cannot select a superseded experiment")
                 record = self._get_record(conn, campaign, exp_id)
-                _require_verified(self._verify_record(conn, record))
+                _require_verified(self._verify_record(conn, record, require_device_elf=require_device_elf))
                 if exp_id == previous_id:
+                    if current_revision is None:
+                        raise ValueError("Current selection has no revision")
                     return CampaignSelection(campaign_id, exp_id, previous_id, current_revision)
                 if exp_id is not None and revision != current_revision and (
                     current is None or revision > current_revision

@@ -17,7 +17,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.frontend.driver import FrontendCompiledStep, compile_logical_step
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
@@ -144,7 +144,7 @@ def test_qwen3_30b_b1_preserves_zero_copy_alias_without_slice() -> None:
         1,
         strip_catalog_facts=True,
     )
-    prepared = _rank_inputs(0, compiled.verified_program.graph.nodes_by_rank[0][1])
+    prepared = prepare_rank_inputs(0, compiled.verified_program.graph.nodes_by_rank[0][1])
     for key, verdict in prepared.affine.verdicts.items():
         if key[0] in {"s0.l0.q_norm", "s0.l0.k_norm"}:
             assert not isinstance(verdict, MaterializeGlueOpWitness)
@@ -170,7 +170,7 @@ def test_gemma4_v_norm_preserves_explicit_2d_slice_contract(sequences: int) -> N
         },
         sequences,
     )
-    prepared = _rank_inputs(0, compiled.verified_program.graph.nodes_by_rank[0][1])
+    prepared = prepare_rank_inputs(0, compiled.verified_program.graph.nodes_by_rank[0][1])
     for port, suffix in (("query", "q"), ("key", "k"), ("value", "v")):
         verdict = prepared.affine.verdicts[f"s0.l0.{suffix}_norm", port]
         assert isinstance(verdict, MaterializeGlueOpWitness)

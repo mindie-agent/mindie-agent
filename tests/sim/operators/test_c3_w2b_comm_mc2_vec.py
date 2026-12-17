@@ -102,7 +102,11 @@ def test_p18_npugraph_startup_binding_on_a3_and_a5() -> None:
         ag_pkg_ms = sum(s.work.aicpu_ms + s.latency_ms for s in ag_pkg.stages if s.stage_role in {StageRole.WIRE_LAUNCH, StageRole.WIRE_STARTUP})
         ar_node_ms = sum(s.work.aicpu_ms + s.latency_ms for s in ar_node.stages if s.stage_role in {StageRole.WIRE_LAUNCH, StageRole.WIRE_STARTUP})
         assert ar_pkg_ms * 1000.0 == pytest.approx(80.9406, rel=1e-4)
-        assert ag_pkg_ms * 1000.0 == pytest.approx(49.1425, rel=1e-4)
+        # The graph sample includes the AICPU launch. The sealed P18 tier
+        # floor is net of launch and can independently limit the 9362.
+        tier_floor = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode="d2d_intra_package")
+        net_us = tier_floor.value_or(0.0) / 1_000
+        assert ag_pkg_ms * 1000.0 == pytest.approx(max(49.1425, pkg_route.aicpu_launch_floor_ms * 1_000 + net_us), rel=1e-4)
         assert ar_node_ms * 1000.0 == pytest.approx(83.0141, rel=1e-4)
 
     hw5 = resolve_hardware_env(_A5)

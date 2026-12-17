@@ -76,7 +76,7 @@ def test_standard_vocab_lookup_mask_and_sum(
         PrefillRequest(bs=1, prompt_len=rows) if phase == "prefill" else DecodeRequest(bs=rows, ctx=32),
     )
     compiled = compile_logical_step(step)
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     spine = CanonicalOriginSpine(case)
     plan = compiled.physical_plan
     plan.validate_executable_abis()
@@ -126,7 +126,7 @@ def test_graph_bucket_preserves_lookup_and_mask_row_domain() -> None:
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=3, ctx=32)))
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     graph = compiled.verified_program.graph
     for _, nodes in graph.nodes_by_rank:
         by_id = {n.op_id: n for n in nodes}
@@ -153,7 +153,7 @@ def test_exchange_masks_all_padded_rows_before_scattering_local_rows(tp: int) ->
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=32)))
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     plan = compiled.physical_plan
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean

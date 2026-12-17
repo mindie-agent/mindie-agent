@@ -82,7 +82,6 @@ class _EngineLifecycleMixin(RuntimeState):
         _hbm_acct_live: int
         _fifo_live: int
         _inline_blocked: int
-        _partial_placed_live: dict[str, int]
         _seen_floor_peaks: set[int]
 
         def _is_live_fold_task(self, key: int, task: _Task) -> bool: ...
@@ -305,15 +304,6 @@ class _EngineLifecycleMixin(RuntimeState):
             self._fifo_live -= 1
         if self._inline_blocked and self.task_blocks_native(task):
             self._inline_blocked -= 1
-        prep = task.prepared.value if task.prepared.present else None
-        if prep is not None and prep.partial_placed_resources:
-            live_partial = self._partial_placed_live
-            for rname in prep.partial_placed_resources:
-                rem_cnt = live_partial.get(rname, 0) - 1
-                if rem_cnt > 0:
-                    live_partial[rname] = rem_cnt
-                else:
-                    live_partial.pop(rname, None)
         del self._tasks[key]
         if not task.is_split_child:
             self.completed_count += 1

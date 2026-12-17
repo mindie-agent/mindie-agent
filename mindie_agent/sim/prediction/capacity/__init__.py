@@ -76,7 +76,6 @@ from mindie_agent.sim.schema.model_types import (
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
-from mindie_agent.sim.schema.runtime_contracts import SparseKvOffloadBudgetSpec
 
 from ..runtime.contracts import (
     AllocationBinding,
@@ -90,7 +89,7 @@ from ..runtime.contracts import (
 from ..runtime.ledger import Ledger
 from ..runtime.state import RuntimeState
 from . import reporting
-from .cache import _CacheStageParts
+from .cache import _CacheStageParts, _CohortBytes
 from .contracts import (
     CachePageGroupInput,
     MemoryPolicy,
@@ -117,11 +116,11 @@ from .residency import (
     _ep_rank_weight_signature,
     _ExpertRankSignature,
     _model_has_expert_quant_overrides,
+    _OffloadRatios,
     _PlacedStageWeights,
     _resolve_offload_ratios,
     _routed_expert_bytes_by_stage,
     _speculative_execution_policy,
-    _wire_int,
     place_stage_weights,
 )
 from .residency import (
@@ -200,8 +199,12 @@ def _cached_geometry(
 
 
 def _rank_owners(raw: JsonValue) -> RankTokenOwners | None:
-    if isinstance(raw, dict):
-        raw = raw.get("token_spans") or raw.get("spans") or raw.get("rows", JsonNull.NULL)
+    if not is_wire_null(raw) and not isinstance(raw, list):
+        partition = wire_mapping(raw, "memory_token_owner_partition_invalid")
+        keys = [key for key in ("token_spans", "spans", "rows") if key in partition]
+        if len(keys) != 1:
+            raise ValueError("memory_token_owner_partition_invalid")
+        raw = partition[keys[0]]
     if is_wire_null(raw):
         return None
     label = "memory_token_owner_partition_invalid"
@@ -241,7 +244,9 @@ def _policy_page_group(raw: JsonValue) -> CachePageGroupInput:
 
 def _policy_bounce_lease(raw: JsonValue) -> BounceBufferLease:
     lease = wire_mapping(raw, "memory_bounce_lease_invalid")
-    pool_id = lease.get("storage_pool_id", JsonNull.NULL)
+    pool_id: JsonValue = JsonNull.NULL
+    if "storage_pool_id" in lease:
+        pool_id = lease["storage_pool_id"]
     return BounceBufferLease(
         MemoryPoolTier(str(lease["pool"])),
         wire_integer(lease["slot_count"], "memory_bounce_slot_count_invalid"),
@@ -296,6 +301,18 @@ def _memory_policy(raw: Mapping[str, JsonValue]) -> MemoryPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class _StageWeightLedger:
+    gross: tuple[float, ...]
+    net: tuple[float, ...]
+    payload: tuple[float, ...]
+    quantization_bytes: tuple[float, ...]
+    routed: tuple[float, ...]
+    routed_payload: tuple[float, ...]
+    saved: tuple[float, ...]
+    saved_payload: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _StaticMemoryTemplate:
     """Immutable workspace-independent weight placement and accounting."""
 
@@ -307,55 +324,8 @@ class _StaticMemoryTemplate:
     engram_host_dram_bytes: tuple[float, ...]
     c8_static_channel_scale_by_stage: tuple[int, ...]
     ep_rank_sigs: tuple[tuple[_ExpertRankSignature, ...], ...]
-    ep_static_ledgers: tuple[Mapping[str, tuple[float, ...]], ...]
+    ep_static_ledgers: tuple[_StageWeightLedger, ...]
     weight_placements: tuple[tuple[tuple[int | None, int, bool], tuple[_PlacedStageWeights, ...]], ...]
-
-
-def _sparse_offload_budget_dict(budget: SparseKvOffloadBudgetSpec, pp: int) -> JsonObject:
-    raw_opts = budget.options.value.to_wire_value() if budget.options.present else {}
-    opts_obj: JsonObject = raw_opts if isinstance(raw_opts, dict) else {}
-    static_stage: list[JsonValue] = (
-        list(budget.static_npu_bytes_per_stage_rank.value)
-        if budget.static_npu_bytes_per_stage_rank.present
-        else [0.0] * pp
-    )
-    return {
-        "implementation": budget.implementation,
-        "options": opts_obj,
-        "tp": budget.tp,
-        "tp_groups": [list(group) for group in budget.tp_groups],
-        "offload_layers": list(budget.offload_layers),
-        "offload_layers_by_stage": [list(group) for group in budget.offload_layers_by_stage],
-        "full_indexer_layers": list(budget.full_indexer_layers),
-        "shared_indexer_layers": list(budget.shared_indexer_layers),
-        "kv_row_bytes": budget.kv_row_bytes,
-        "index_row_bytes": budget.index_row_bytes,
-        "kv_row_bytes_by_layer": {str(e.layer_index): e.value for e in budget.kv_row_bytes_by_layer},
-        "index_row_bytes_by_layer": {str(e.layer_index): e.value for e in budget.index_row_bytes_by_layer},
-        "block_size": budget.block_size,
-        "topk_buffer_size": budget.topk_buffer_size,
-        "copy_sfa_pool_capacity": budget.copy_sfa_pool_capacity,
-        "topk_buffer_rows": budget.topk_buffer_rows,
-        "topk_buffer_width": budget.topk_buffer_width,
-        "topk_buffer_bytes_per_layer": budget.topk_buffer_bytes_per_layer,
-        "lru_table_bytes_per_layer": budget.lru_table_bytes_per_layer,
-        "slot_map_bytes_per_layer": budget.slot_map_bytes_per_layer,
-        "static_npu_bytes_per_offload_layer": budget.static_npu_bytes_per_offload_layer,
-        "static_npu_bytes_per_stage_rank": static_stage,
-        "dram_pool_bytes_per_dp": budget.dram_pool_bytes_per_dp,
-        "dram_alignment_reserve_bytes": budget.dram_alignment_reserve_bytes,
-        "usable_dram_bytes_per_dp": budget.usable_dram_bytes_per_dp,
-        "usable_dram_bytes_per_layer": budget.usable_dram_bytes_per_layer,
-        "dram_block_bytes": budget.dram_block_bytes,
-        "dram_limit_blocks": budget.dram_limit_blocks,
-        "dram_max_tokens_per_dp": budget.dram_max_tokens_per_dp,
-        "workload_limit_blocks": budget.workload_limit_blocks,
-        "active_npu_kv_layers": budget.active_npu_kv_layers,
-        "h2d_effective_bw_gbps": budget.h2d_effective_bw_gbps,
-        "d2h_effective_bw_gbps": budget.d2h_effective_bw_gbps,
-        "h2d_alpha_us": budget.h2d_alpha_us,
-        "d2h_alpha_us": budget.d2h_alpha_us,
-    }
 
 
 class Memory(_MemoryLedgerMixin):
@@ -365,6 +335,16 @@ class Memory(_MemoryLedgerMixin):
     runtime_state: Slot[RuntimeState]
     fleet_weight_capacity = staticmethod(reporting.fleet_weight_capacity)
     rank_capacity_failure = staticmethod(reporting.rank_capacity_failure)
+
+    @property
+    def offload(self) -> dict[str, float]:
+        return self.offload_ratios.to_wire()
+
+    @property
+    def sparse_offload(self) -> JsonObject | None:
+        if not self.sparse_budget.present:
+            return None
+        return self._sparse_offload_wire(self.sparse_budget.value)
 
     def __init__(
         self, case: CaseSpec, policy: MemoryPolicy | None = None, *,
@@ -447,14 +427,14 @@ class Memory(_MemoryLedgerMixin):
         )
         from mindie_agent.sim.catalog.cache_ownership import _active_draft_kind
         self.draft_kind = _active_draft_kind(case.model, Slot.of(case.runtime))
-        self.offload = offload
+        self.offload_ratios = offload
         self.kvc_hbm_ratio = max(
-            0.0, 1.0 - self.offload["kvc_ddr_ratio"] - self.offload["kvc_ssd_ratio"]
+            0.0, 1.0 - self.offload_ratios.kvc_ddr_ratio - self.offload_ratios.kvc_ssd_ratio
         )
         self._cache_components: dict[_GeometryKey, list[_CacheStageParts]] = {}
-        self._cohort_cache_parts: dict[_GeometryKey, list[dict[str, float]]] = {}
+        self._cohort_cache_parts: dict[_GeometryKey, list[_CohortBytes]] = {}
         self._cohort_cache_bytes: dict[_GeometryKey, list[float]] = {}
-        tpl = self._static_weights(IdentityKey(case), self.layers, tuple(offload.items()), self.draft_kind)
+        tpl = self._static_weights(IdentityKey(case), self.layers, offload, self.draft_kind)
         self.enable_shared_expert_dp = tpl.enable_shared_expert_dp
         self.enable_pcp_o_proj_weight_sharding = tpl.enable_pcp_o_proj_weight_sharding
         self.dcp_q_replicate = tpl.dcp_q_replicate
@@ -482,14 +462,14 @@ class Memory(_MemoryLedgerMixin):
     @_bounded_lru_cache(maxsize=MAX_STATIC_MEMORY_TEMPLATES)
     def _static_weights(
         case: IdentityKey[CaseSpec], layers: tuple[int, ...],
-        offload: tuple[tuple[str, float], ...], draft_kind: str,
+        offload: _OffloadRatios, draft_kind: str,
     ) -> _StaticMemoryTemplate:
         geometry = Memory.__new__(Memory)
         geometry.case = case.value
         geometry._cached_placement = None
         geometry.layers = layers
         geometry.layer_stage = tuple(stage for stage, count in enumerate(layers) for _ in range(count))
-        geometry.offload = dict(offload)
+        geometry.offload_ratios = offload
         geometry.draft_kind = draft_kind
         geometry.sharding_policy = Memory._declared_sharding_policy(case.value)
         geometry._weight_placements = {}
@@ -527,7 +507,7 @@ class Memory(_MemoryLedgerMixin):
         clone.paired_sfa = self.paired_sfa
         clone.pages = self.pages
         clone.draft_kind = self.draft_kind
-        clone.offload = dict(self.offload)
+        clone.offload_ratios = self.offload_ratios
         clone.kvc_hbm_ratio = self.kvc_hbm_ratio
         clone.enable_shared_expert_dp = self.enable_shared_expert_dp
         clone.enable_pcp_o_proj_weight_sharding = self.enable_pcp_o_proj_weight_sharding
@@ -657,7 +637,7 @@ class Memory(_MemoryLedgerMixin):
 
     def _compute_single_ep_weight_ledger(
         self, *, ep_rank: int | None, include_vision_opt: bool,
-    ) -> dict[str, list[float]]:
+    ) -> _StageWeightLedger:
         stages = self._placed_stage_weights(ep_rank, include_vision=include_vision_opt)
         net: list[float] = [stage.hbm_bytes for stage in stages]
         net_payload: list[float] = [sum(w.hbm_payload_bytes for w in stage.allocations) for stage in stages]
@@ -666,15 +646,15 @@ class Memory(_MemoryLedgerMixin):
         saved: list[float] = [sum(w.host_bytes for w in weights) for weights in routed]
         routed_payload: list[float] = [sum(w.entry.storage_bytes for w in weights) for weights in routed]
         saved_payload: list[float] = [sum(w.entry.storage_bytes - w.hbm_payload_bytes for w in weights) for weights in routed]
-        return {
-            "gross": [hbm + host for hbm, host in zip(net, saved, strict=True)], "net": net,
-            "payload": net_payload, "meta": [total - payload for total, payload in zip(net, net_payload, strict=True)],
-            "routed": [sum(w.hbm_bytes + w.host_bytes for w in weights) for weights in routed],
-            "routed_payload": routed_payload, "saved": saved, "saved_payload": saved_payload,
-        }
+        return _StageWeightLedger(
+            gross=tuple(hbm + host for hbm, host in zip(net, saved, strict=True)), net=tuple(net),
+            payload=tuple(net_payload), quantization_bytes=tuple(total - payload for total, payload in zip(net, net_payload, strict=True)),
+            routed=tuple(sum(w.hbm_bytes + w.host_bytes for w in weights) for weights in routed),
+            routed_payload=tuple(routed_payload), saved=tuple(saved), saved_payload=tuple(saved_payload),
+        )
 
     def _compute_staging_by_ep(self, case: CaseSpec, p: ParallelSpec, resolved_ws_tokens: int) -> tuple[list[float], ...]:
-        off_ratio = self.offload["expert_ddr_ratio"]
+        off_ratio = self.offload_ratios.expert_ddr_ratio
         n_entries = len(self._ep_static_ledgers)
         if off_ratio <= 0.0:
             return tuple([0.0] * p.pp for _ in range(n_entries))
@@ -701,51 +681,33 @@ class Memory(_MemoryLedgerMixin):
     def _apply_stage_weight_ledgers(
         self,
         p: ParallelSpec,
-        static_rows: Sequence[Mapping[str, Sequence[float]]],
+        static_rows: Sequence[_StageWeightLedger],
         per_ep_staging: Sequence[Sequence[float]],
     ) -> None:
-        n_ep = len(static_rows)
-        if n_ep > 1:
-            derive_ws = bool(self.policy.derive_workspace)
-            def worst_rank(stage: int) -> int:
-                def usage(rank: int) -> tuple[float, float]:
-                    net = static_rows[rank]["net"][stage]
-                    staging = per_ep_staging[rank][stage] if derive_ws else 0.0
-                    return net + staging, net
+        derive_ws = self.policy.derive_workspace
 
-                return max(range(n_ep), key=usage)
+        def worst_rank(stage: int) -> int:
+            def usage(rank: int) -> tuple[float, float]:
+                net = static_rows[rank].net[stage]
+                return net + (per_ep_staging[rank][stage] if derive_ws else 0.0), net
 
-            worst_ep = tuple(worst_rank(stage) for stage in range(p.pp))
-            self.bottleneck_ep_rank_by_stage = worst_ep
-            self.gross_weights_by_ep_rank = tuple(list(row["gross"]) for row in static_rows)
-            self.weights_by_ep_rank = tuple(list(row["net"]) for row in static_rows)
-            self.expert_staging_by_ep_rank = tuple(list(stg) for stg in per_ep_staging)
-            self.gross_weights = [static_rows[worst_ep[st]]["gross"][st] for st in range(p.pp)]
-            self.weights = [static_rows[worst_ep[st]]["net"][st] for st in range(p.pp)]
-            self.weights_payload = [static_rows[worst_ep[st]]["payload"][st] for st in range(p.pp)]
-            self.weights_quant_metadata = [static_rows[worst_ep[st]]["meta"][st] for st in range(p.pp)]
-            self.routed_expert_bytes = [static_rows[worst_ep[st]]["routed"][st] for st in range(p.pp)]
-            self.routed_expert_payload_bytes = [static_rows[worst_ep[st]]["routed_payload"][st] for st in range(p.pp)]
-            self.expert_hbm_saved = [static_rows[worst_ep[st]]["saved"][st] for st in range(p.pp)]
-            self.expert_payload_hbm_saved = [static_rows[worst_ep[st]]["saved_payload"][st] for st in range(p.pp)]
-            self.expert_staging_workspace = [per_ep_staging[worst_ep[st]][st] for st in range(p.pp)]
-            return
+            return max(range(len(static_rows)), key=usage)
 
-        single = static_rows[0]
-        stg_0 = list(per_ep_staging[0])
-        self.bottleneck_ep_rank_by_stage = (0,) * p.pp
-        self.gross_weights_by_ep_rank = (list(single["gross"]),)
-        self.weights_by_ep_rank = (list(single["net"]),)
-        self.expert_staging_by_ep_rank = (list(stg_0),)
-        self.gross_weights = list(single["gross"])
-        self.weights = list(single["net"])
-        self.weights_payload = list(single["payload"])
-        self.weights_quant_metadata = list(single["meta"])
-        self.routed_expert_bytes = list(single["routed"])
-        self.routed_expert_payload_bytes = list(single["routed_payload"])
-        self.expert_hbm_saved = list(single["saved"])
-        self.expert_payload_hbm_saved = list(single["saved_payload"])
-        self.expert_staging_workspace = stg_0
+        worst_ep = tuple(worst_rank(stage) for stage in range(p.pp))
+        self.bottleneck_ep_rank_by_stage = worst_ep
+        self.gross_weights_by_ep_rank = tuple(list(row.gross) for row in static_rows)
+        self.weights_by_ep_rank = tuple(list(row.net) for row in static_rows)
+        self.expert_staging_by_ep_rank = tuple(list(stg) for stg in per_ep_staging)
+        stages = tuple(static_rows[rank] for rank in worst_ep)
+        self.gross_weights = [row.gross[st] for st, row in enumerate(stages)]
+        self.weights = [row.net[st] for st, row in enumerate(stages)]
+        self.weights_payload = [row.payload[st] for st, row in enumerate(stages)]
+        self.weights_quant_metadata = [row.quantization_bytes[st] for st, row in enumerate(stages)]
+        self.routed_expert_bytes = [row.routed[st] for st, row in enumerate(stages)]
+        self.routed_expert_payload_bytes = [row.routed_payload[st] for st, row in enumerate(stages)]
+        self.expert_hbm_saved = [row.saved[st] for st, row in enumerate(stages)]
+        self.expert_payload_hbm_saved = [row.saved_payload[st] for st, row in enumerate(stages)]
+        self.expert_staging_workspace = [per_ep_staging[rank][st] for st, rank in enumerate(worst_ep)]
 
     def _init_stage_weight_ledgers(
         self,
@@ -756,10 +718,6 @@ class Memory(_MemoryLedgerMixin):
         mixed_expert_quant: bool,
     ) -> None:
         ep = max(1, int(p.ep))
-        static_keys = (
-            "gross", "net", "payload", "meta",
-            "routed", "routed_payload", "saved", "saved_payload",
-        )
         if self.slot_plans is not None and ep > 1:
             from mindie_agent.sim.catalog.weight_layer_terms import _layer_resolved_quant
             layer_quants = (
@@ -767,8 +725,8 @@ class Memory(_MemoryLedgerMixin):
                  for plan in case.model.layer_plans if plan.index in self.slot_plans}
                 if mixed_expert_quant else None
             )
-            sig_cache: dict[tuple[_ExpertRankSignature, ...], dict[str, list[float]]] = {}
-            per_ep: list[dict[str, list[float]]] = []
+            sig_cache: dict[tuple[_ExpertRankSignature, ...], _StageWeightLedger] = {}
+            per_ep: list[_StageWeightLedger] = []
             sigs: list[tuple[_ExpertRankSignature, ...]] = []
             for rank_i in range(ep):
                 sig = _ep_rank_weight_signature(
@@ -785,9 +743,7 @@ class Memory(_MemoryLedgerMixin):
                     sig_cache[sig] = entry
                 per_ep.append(entry)
             self._ep_rank_sigs = tuple(sigs)
-            self._ep_static_ledgers = tuple(
-                MappingProxyType({k: tuple(row[k]) for k in static_keys}) for row in per_ep
-            )
+            self._ep_static_ledgers = tuple(per_ep)
             return
 
         single = self._compute_single_ep_weight_ledger(
@@ -795,7 +751,7 @@ class Memory(_MemoryLedgerMixin):
             include_vision_opt=include_vision_opt,
         )
         self._ep_rank_sigs = ()
-        self._ep_static_ledgers = (MappingProxyType({k: tuple(single[k]) for k in static_keys}),)
+        self._ep_static_ledgers = (single,)
 
     def _ep_rank_for_die(self, replica: int, stage: int, local_rank: int, placement: PhysicalRankMap | None = None) -> int:
         from mindie_agent.sim.schema.common import ModelingError
@@ -909,7 +865,7 @@ class Memory(_MemoryLedgerMixin):
                              else [0.0] * p.pp)
         self.workspace_expert_staging = list(staging_workspace)
         budget_slot = case.runtime.execution_overrides.sparse_kv_offload_budget
-        self.sparse_offload = _sparse_offload_budget_dict(budget_slot.value, p.pp) if budget_slot.present else None
+        self.sparse_budget = budget_slot
         self._memfabric_host_rows = (0, 0)
         if budget_slot.present:
             budget = budget_slot.value
@@ -951,7 +907,7 @@ class Memory(_MemoryLedgerMixin):
                 if partition.spans:
                     owner_placement = partition.spans
                 elif partition.counts:
-                    owner_placement = _rank_owners(list(partition.counts))
+                    owner_placement = partition.counts
         self.rank_token_owners = _normalise_owner_spans(
             owner_placement, self.width)
         fixed_per_rank = [
@@ -1054,7 +1010,7 @@ class Memory(_MemoryLedgerMixin):
         query_tokens: int | None = None,
         phase: str = "decode",
         peer_count_override: int | None = None,
-    ) -> list[dict[str, float]]:
+    ) -> list[_CohortBytes]:
         key = (
             "cohort_parts", int(tokens), bool(padded), rank, query_tokens,
             str(phase or "decode").strip().lower(), peer_count_override,
@@ -1140,13 +1096,10 @@ class Memory(_MemoryLedgerMixin):
         self.request_versions = {}
         self.grants = {}
         self.granted = [[0.0] * p.pp for _ in range(p.dp)]
-        self._grant_bindings = {}
         self.effect_bindings = {}
         self.onchip_effects = {}
         self.granted_host = [0.0] * p.dp
-        self.grant_hosts = {}
         self._grant_records = {}
-        self.grant_backings = {}
         self._grant_readers = {}
         self.budget_version = 0
         self.release_events = []
@@ -1162,12 +1115,12 @@ class Memory(_MemoryLedgerMixin):
         self.peak_delayed_release = [[0.0] * p.pp for _ in range(p.dp)]
         self.peak_kv_resident = [[0.0] * p.pp for _ in range(p.dp)]
         self.peak_kv_staging = [[0.0] * p.pp for _ in range(p.dp)]
-        self.host_dram_capacity = [
-            float(_wire_int(self.sparse_offload[
-                "dram_pool_bytes_per_dp" if all(self._memfabric_host_rows) else "usable_dram_bytes_per_dp"
-            ])) if self.sparse_offload else math.inf
-            for _ in range(p.dp)
-        ]
+        host_capacity = math.inf
+        if self.sparse_budget.present:
+            budget = self.sparse_budget.value
+            host_capacity = float(budget.dram_pool_bytes_per_dp if all(self._memfabric_host_rows)
+                                  else budget.usable_dram_bytes_per_dp)
+        self.host_dram_capacity = [host_capacity] * p.dp
         self.host_dram_live = [0.0 for _ in range(p.dp)]
         self.host_dram_peak = [0.0 for _ in range(p.dp)]
         self.host_dram_owners = {}

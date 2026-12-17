@@ -1,7 +1,7 @@
 {
   "arch_preset": "npu_arch_2201",
   "cann_version": "9.3.0",
-  "envelope_sha256": "5cc30c5947e7db956938954d10734d23130eba50e1ca99a3ed3755ba043528fc",
+  "envelope_sha256": "3504b60a9d8f752068ad95622507e8b9e734d39a4ead71922ab95df06a0c5f6e",
   "primitives": {
     "P01_datacopy": {
       "evidence_id": "capture://a3-9362-ep/camp-202611-l0/2f0903daf6ee5848d902710cc9ce7078468b80340565eda37dc4b463ff624382",
@@ -21,8 +21,14 @@
         "hbm_rw11_bytes_per_s": {
           "bound_kind": "rate_upper",
           "certified_upper_capacity": 1600000000000.0,
-          "observation_id": "C1-A3-9362-CLEAN/P01_hbm_copy_256MB",
-          "p50": 1231990000000
+          "cv_pct": 0.2617,
+          "n_samples": 32,
+          "p05": 1236542805781.1084,
+          "p50": 1240516936037.0845,
+          "p95": 1246316858951.3796,
+          "p99": 1246747523807.2964,
+          "trimmed_cv_pct": 0.1815,
+          "trimmed_mean": 1240922262280.0542
         },
         "hbm_rw21_bytes_per_s": {
           "bound_kind": "rate_upper",
@@ -247,9 +253,11 @@
             "status": "calibrated"
           },
           "hbm_rw11_bytes_per_s": {
-            "cv_pct": 0.3847,
+            "cv_pct": 0.2617,
             "nominal_bound": 1600000000000.0,
-            "status": "calibrated"
+            "status": "calibrated",
+            "capture_uri": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
+            "source_field": "BF16 D2D 256 MiB, read plus write"
           },
           "hbm_rw21_bytes_per_s": {
             "cv_pct": 0.8964,
@@ -1713,8 +1721,14 @@
         "issue_interval_ns": {
           "bound_kind": "latency_lower",
           "certified_upper_capacity": 0.0,
-          "observation_id": "C1-A3-9362-CLEAN/P15_launch_floor_tiny_add",
-          "p50": 851
+          "cv_pct": 1.0315,
+          "n_samples": 32,
+          "p05": 1033.874956,
+          "p50": 1045.937475,
+          "p95": 1065.781264,
+          "p99": 1069.656266,
+          "trimmed_cv_pct": 0.7592,
+          "trimmed_mean": 1046.754805
         },
         "npugraph_issue_ns": {
           "bound_kind": "latency_lower",
@@ -1735,10 +1749,18 @@
             "issue_interval_ns": {
               "bound_kind": "latency_lower",
               "certified_upper_capacity": 0.0,
-              "observation_id": "C1-A3-9362-CLEAN/P15_launch_floor_tiny_add",
-              "p50": 851
+              "cv_pct": 1.0315,
+              "n_samples": 32,
+              "p05": 1033.874956,
+              "p50": 1045.937475,
+              "p95": 1065.781264,
+              "p99": 1069.656266,
+              "trimmed_cv_pct": 0.7592,
+              "trimmed_mean": 1046.754805
             }
-          }
+          },
+          "status": "calibrated",
+          "evidence_id": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd"
         },
         "sync_queue": {
           "metrics": {
@@ -1782,9 +1804,11 @@
             "status": "calibrated"
           },
           "issue_interval_ns": {
-            "cv_pct": 1.2671,
+            "cv_pct": 1.0315,
             "nominal_bound": 0.0,
-            "status": "calibrated"
+            "status": "calibrated",
+            "capture_uri": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
+            "source_field": "prequeued 32 FP32[32] add_ operations, event / 32"
           },
           "npugraph_issue_ns": {
             "cv_pct": 1.6779,
@@ -2034,18 +2058,26 @@
         "link_bytes_per_s": {
           "bound_kind": "rate_upper",
           "certified_upper_capacity": 196000000000.0,
-          "cv_pct": 3.821,
-          "n_samples": 24,
-          "p05": 97605716046.76201,
-          "p50": 107086087725.7341,
-          "p95": 108296496011.49387,
-          "p99": 108535637424.08989,
-          "trimmed_cv_pct": 1.8428,
-          "trimmed_mean": 106529416525.51859
+          "cv_pct": 1.4631,
+          "n_samples": 32,
+          "p05": 109961990839.16306,
+          "p50": 112619673562.93115,
+          "p95": 114232913625.22711,
+          "p99": 114386557565.74715,
+          "trimmed_cv_pct": 0.9497,
+          "trimmed_mean": 112505161753.5423
         },
         "startup_blocked_ns": {
           "bound_kind": "latency_lower",
-          "certified_upper_capacity": 0.0
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 3.8533,
+          "n_samples": 32,
+          "p05": 16328.00037,
+          "p50": 17529.999837,
+          "p95": 18278.999999,
+          "p99": 18524.200711,
+          "trimmed_cv_pct": 2.9574,
+          "trimmed_mean": 17360.000011
         },
         "startup_ns": {
           "bound_kind": "latency_lower",
@@ -2447,42 +2479,50 @@
             }
           },
           "driver_version": "26.2.rc1",
-          "evidence_id": "capture://a3-9362-ep/camp-202612-cann930/caf7884865f53368d41ff41acbfe29202784e66b0a45e78f09967069f9418c9c",
+          "evidence_id": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
           "status": "calibrated",
           "metrics": {
             "link_bytes_per_s": {
-              "p05": 96151200000.0,
-              "p50": 97193300000.0,
-              "p95": 98279600000.0,
-              "p99": 98307700000.0,
-              "trimmed_mean": 97235200000.0,
-              "n_samples": 16,
-              "cv_pct": 0.754,
-              "trimmed_cv_pct": 0.539,
+              "bound_kind": "rate_upper",
               "certified_upper_capacity": 196000000000.0,
-              "bound_kind": "rate_upper"
+              "cv_pct": 0.0965,
+              "n_samples": 32,
+              "p05": 99131661431.2692,
+              "p50": 99261717909.1466,
+              "p95": 99412734963.59753,
+              "p99": 99427756095.79984,
+              "trimmed_cv_pct": 0.0757,
+              "trimmed_mean": 99271601642.94403
             }
           },
           "payload_curves_evidence_id": "capture://a3-9362-ep/wave2-hccs/ea31a080949444035fcac251169c89f1f32e0fd601ee21923084a6d8fc2016f2"
         },
         "d2d_intra_package": {
-          "evidence_id": "capture://a3-9362-ep/camp-202611-l0/2f0903daf6ee5848d902710cc9ce7078468b80340565eda37dc4b463ff624382",
+          "evidence_id": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
           "metrics": {
             "link_bytes_per_s": {
               "bound_kind": "rate_upper",
               "certified_upper_capacity": 196000000000.0,
-              "cv_pct": 3.821,
-              "n_samples": 24,
-              "p05": 97605716046.76201,
-              "p50": 107086087725.7341,
-              "p95": 108296496011.49387,
-              "p99": 108535637424.08989,
-              "trimmed_cv_pct": 1.8428,
-              "trimmed_mean": 106529416525.51859
+              "cv_pct": 1.4631,
+              "n_samples": 32,
+              "p05": 109961990839.16306,
+              "p50": 112619673562.93115,
+              "p95": 114232913625.22711,
+              "p99": 114386557565.74715,
+              "trimmed_cv_pct": 0.9497,
+              "trimmed_mean": 112505161753.5423
             },
             "startup_blocked_ns": {
               "bound_kind": "latency_lower",
-              "certified_upper_capacity": 0.0
+              "certified_upper_capacity": 0.0,
+              "cv_pct": 3.8533,
+              "n_samples": 32,
+              "p05": 16328.00037,
+              "p50": 17529.999837,
+              "p95": 18278.999999,
+              "p99": 18524.200711,
+              "trimmed_cv_pct": 2.9574,
+              "trimmed_mean": 17360.000011
             },
             "startup_ns": {
               "bound_kind": "latency_lower",
@@ -2773,16 +2813,18 @@
         "measured_world_size": 2,
         "metric_diagnostics": {
           "link_bytes_per_s": {
-            "cv_pct": 3.821,
+            "cv_pct": 1.4631,
             "nominal_bound": 196000000000.0,
-            "status": "calibrated"
+            "status": "calibrated",
+            "capture_uri": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
+            "source_field": "01/ar/67108864 BF16 prequeued, max paired rank time"
           },
           "startup_blocked_ns": {
-            "cv_pct": 96.1848,
+            "cv_pct": 3.8533,
             "nominal_bound": 0.0,
-            "observed_p50": 38055.937737,
-            "observed_p99": 211924.564242,
-            "status": "high_cv_unsealed"
+            "status": "calibrated",
+            "capture_uri": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
+            "source_field": "01/ar/64 BF16 prequeued, max paired rank time"
           },
           "startup_ns": {
             "cv_pct": 60.4564,
@@ -2814,7 +2856,18 @@
           }
         },
         "npugraph_batch_size": 32,
-        "npugraph_payload_bytes": 4096
+        "npugraph_payload_bytes": 4096,
+        "metric_diagnostics_by_tier": {
+          "d2d_intra_node": {
+            "link_bytes_per_s": {
+              "cv_pct": 0.0965,
+              "nominal_bound": 196000000000.0,
+              "status": "calibrated",
+              "capture_uri": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
+              "source_field": "02/ar/67108864 BF16 prequeued, max paired rank time"
+            }
+          }
+        }
       },
       "status": "calibrated",
       "units": {
@@ -3209,6 +3262,15 @@
       "method": "synthetic_microbenchmarks",
       "campaign_id": "camp-202612-cann930",
       "capture_uri": "capture://a3-9362-ep/camp-202612-cann930/75ce33b98e107be7f52b49444ab886b8ec663e98e5702da96ff03a4638efe900"
+    },
+    "phase1a_captures": {
+      "stage4a": {
+        "capture_uri": "capture://a3-9362-ep/phase1a-stage4a/4561dacaf1d3f6a4d1dc8f296cae86aa9597b773f07234e79bbaab91ed6bd3bd",
+        "cann_version": "9.3.0.P253",
+        "collected_utc": "2026-12-16T07:47:13Z",
+        "worker_sha256": "1acae640e2e41135993a1a92ba9495fbb7e32e49c8fd0ebc07f8863786a0cf1b",
+        "clock": "NPU Event elapsed time in ns"
+      }
     }
   },
   "schema_version": "mindie-l0-primitives/1",

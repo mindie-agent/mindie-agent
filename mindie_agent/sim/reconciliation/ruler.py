@@ -157,93 +157,14 @@ def reconciliation_plan(plan: PhysicalKernelPlan, rank: int) -> PhysicalKernelPl
 
 
 def _case_request_to_compiled_step(case: Case, request: StepRequest) -> tuple[PhysicalKernelPlan, PrimitiveTable | None, Case]:
-    """Bridge ``(Case, StepRequest)`` through clean-sheet ``sim.spec`` -> ``sim.resolve`` -> ``sim.frontend``."""
-    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+    """Replay a bound model without reopening its catalog selector."""
     from mindie_agent.sim.frontend import compile_logical_step
-    from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-    from mindie_agent.sim.spec import (
-        UNSET,
-        DecodeRequest,
-        DenoiseRequest,
-        ExpertOverrides,
-        HardwareTarget,
-        OptimizationSpec,
-        ParallelSpec,
-        PrefillRequest,
-        RuntimeEnv,
-        SimulationSpec,
-        StepWorkloadRequest,
-        WorkloadSpec,
-    )
-    from mindie_agent.sim.spec.types import AdmissionTier, GraphCaptureMode
+    from mindie_agent.sim.resolve.case_input import case_request_to_resolved_step
+    from mindie_agent.sim.resolve.deployment import deployment_primitives
 
-    par = case.runtime.parallel
-    dcp = par.dcp if par.dcp > 1 else par.cp
-    num_devices = max(1, len(case.machine.dies))
-    sku = case.machine.sku or case.machine.name
-    quant_val = case.model.quant.value.name if case.model.quant.present and case.model.quant.value.name else UNSET
-    kv_dt = case.model.quant.value.kv_dtype if case.model.quant.present and case.model.quant.value.kv_dtype else UNSET
-    raw_cap = case.runtime.graph_capture_mode
-    cap_mode: GraphCaptureMode | None = (
-        "eager" if case.runtime.stack_context.raw_eager or raw_cap == "none"
-        else "piecewise" if raw_cap == "piecewise"
-        else "full_and_piecewise" if raw_cap == "full_and_piecewise"
-        else "full" if raw_cap == "full"
-        else None
-    )
-    is_cert = (
-        request.admission_mode is SimulationAdmissionMode.CERTIFIED_SHIPPING
-        and case.runtime.admission.stage_e_admission_mode == SimulationAdmissionMode.CERTIFIED_SHIPPING.value
-    )
-    tier: AdmissionTier = "certified_shipping" if is_cert else "structural_probe"
-    seqs = (
-        len(request.requests) if request.requests
-        else (request.sequences if isinstance(request.sequences, int) else sum(request.sequences))
-    )
-    bs = max(1, seqs)
-    req_tokens = max((v.q_len for v in request.requests), default=request.tokens)
-    req_ctx = max((v.context for v in request.requests), default=request.context)
-    prompt_len = max(1, req_tokens if request.phase == "prefill" else req_ctx)
-    spec = SimulationSpec(
-        model=case.model.name,
-        hardware=HardwareTarget(sku=sku, num_devices=num_devices),
-        parallel=ParallelSpec(
-            tp=par.tp, dp=par.dp, ep=par.ep, pp=par.pp, pcp=par.pcp, dcp=dcp,
-            sp=True if "sequence_parallel" in case.runtime.kernels else UNSET,
-            pp_layer_partition=case.runtime.pp_layer_partition.value if case.runtime.pp_layer_partition.present else UNSET,
-        ),
-        env=RuntimeEnv(stack=case.runtime.stack_impl if case.runtime.stack_impl else UNSET),
-        opt=OptimizationSpec(
-            quant=quant_val,
-            kv_cache_dtype=kv_dt,
-            graph_capture=cap_mode if cap_mode is not None else UNSET,
-            multistream_shared_expert=case.runtime.multistream_overlap_shared_expert,
-        ),
-        workload=WorkloadSpec(
-            prompt_tokens=prompt_len,
-            concurrency=bs,
-            max_num_seqs=max(bs, case.runtime.max_num_seqs),
-            max_num_batched_tokens=max(prompt_len * bs, case.runtime.max_num_batched_tokens),
-            max_model_len=max(prompt_len + req_tokens + 16, case.runtime.max_model_len),
-        ),
-        expert=ExpertOverrides(
-            layers=case.model.layers,
-            n_routed_experts=case.model.num_experts if case.model.num_experts > 0 else UNSET,
-            num_experts_per_tok=case.model.top_k if case.model.top_k > 0 else UNSET,
-        ),
-        admission_tier=tier,
-    )
-    scenario = resolve_scenario(spec, enforce_production_admission=is_cert)
-    workload_req: StepWorkloadRequest
-    if request.phase == "prefill":
-        workload_req = PrefillRequest(bs=bs, prompt_len=max(1, req_tokens), prefix_len=max(0, req_ctx))
-    elif request.phase == "denoise_step":
-        workload_req = DenoiseRequest(bs=bs, latent_tokens=max(1, req_tokens))
-    else:
-        workload_req = DecodeRequest(bs=bs, ctx=max(1, req_ctx))
-    step = resolve_step(scenario, workload_req)
-    compiled = compile_logical_step(step)
-    return compiled.physical_plan, compiled.build_result.bridge.primitive_table, compiled.build_result.bridge.case
+    step = case_request_to_resolved_step(case, request)
+    compiled = compile_logical_step(step, scope=request.scope)
+    return compiled.physical_plan, deployment_primitives(step.scenario), compiled.build_result.deployment.as_case()
 
 
 def compile_reconciliation_step(

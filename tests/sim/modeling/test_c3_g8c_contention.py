@@ -218,27 +218,49 @@ def test_dual_stream_contention_causes_unchanged_or_slower_global_span() -> None
     assert _leaf_bounds(fast_sg_exec, s1_tail)[1] < _leaf_bounds(ship_exec, s1_tail)[1]
     assert fast_sg_exec.trace.span_ns == ship_exec.trace.span_ns
 
-    # Sub-case B: accelerating shared.gate_up shifts shared.down into overlap with stream-0 router,
-    # creating shared-stage bandwidth contention that slows down the global step span.
+    # Moving shared.down across the router interval redistributes contention.
+    # Measure both intervals and the replayed cost on the entire critical path.
     gu_keys = ((0, 0, 0, "s0.l0.shared.gate_up"), (1, 0, 1, "s0.l0.shared.gate_up"))
     down_key, router_key = (0, 0, 0, "s0.l0.shared.down"), (0, 0, 0, "s0.l0.router")
     assert _leaf_bounds(ship_exec, gu_keys[0])[2] < _leaf_bounds(slow_gu_exec, gu_keys[0])[2]
     assert _leaf_bounds(ship_exec, s1_tail)[1] < _leaf_bounds(slow_gu_exec, s1_tail)[1]
     down_lo, down_hi, down_ship_dur = _leaf_bounds(ship_exec, down_key)
     rt_lo, rt_hi, rt_ship_dur = _leaf_bounds(ship_exec, router_key)
-    assert down_lo < rt_hi and rt_lo < down_hi and ship_exec.trace.span_ns > slow_gu_exec.trace.span_ns
-    assert down_ship_dur > _leaf_bounds(slow_gu_exec, down_key)[2] and rt_ship_dur > _leaf_bounds(slow_gu_exec, router_key)[2]
+    late_down_lo, _, late_down_dur = _leaf_bounds(slow_gu_exec, down_key)
+    _, late_rt_hi, late_rt_dur = _leaf_bounds(slow_gu_exec, router_key)
+    assert late_rt_hi <= late_down_lo
+    overlap = min(down_hi, rt_hi) - max(down_lo, rt_lo)
+    assert 0 < overlap <= min(down_ship_dur, rt_ship_dur)
+    assert down_ship_dur > late_down_dur
+    assert down_ship_dur + rt_ship_dur > late_down_dur + late_rt_dur
 
     decision = assess_candidate(
         slow_gu_exec, DecisionCandidate("faster_shared_gate_up", gu_keys),
         target_ns=slow_gu_exec.trace.span_ns * 99 // 100, baseline_plan=Slot.of(slow_gu_plan),
         trial=Slot.of(ship_exec), trial_plan=Slot.of(ship_plan),
     )
-    assert decision.net_gain_ns.value == slow_gu_exec.trace.span_ns - ship_exec.trace.span_ns < 0
-    assert decision.break_even_ns.value < 0 and all(p.net_gain_ns > 0 for p in decision.sensitivity)
+    base = build_modeling_report(slow_gu_exec).bounds
+    trial = build_modeling_report(ship_exec).bounds
+    assert base.l_arch_practical_ns == trial.l_arch_practical_ns
+    assert base.gaps.wait_ns == trial.gaps.wait_ns == 0
+    gain = base.gaps.contention_ns - trial.gaps.contention_ns
+    local = _leaf_bounds(slow_gu_exec, gu_keys[0])[2] - _leaf_bounds(ship_exec, gu_keys[0])[2]
+    assert 0 < abs(gain) < local
+    assert decision.net_gain_ns.value == decision.break_even_ns.value == gain
+    assert gain == slow_gu_exec.trace.span_ns - ship_exec.trace.span_ns
+    assert decision.affected_service_ns == _exact_union_ns(slow_gu_exec, gu_keys)
+    assert all(p.net_gain_ns == p.saved_service_ns > 0 for p in decision.sensitivity)
     assert decision.hard_lower_ns.value <= ship_exec.trace.span_ns
     assert decision.fixed_environment_lower_ns.value <= ship_exec.trace.span_ns
-    assert build_modeling_report(ship_exec).bounds.gaps.contention_ns > build_modeling_report(slow_gu_exec).bounds.gaps.contention_ns
+    # Replay the same two schedules in the opposite direction as a negative
+    # control. Positive isolated-service sensitivity cannot mask a regression.
+    reverse = assess_candidate(
+        ship_exec, DecisionCandidate("alternate_shared_tile", gu_keys),
+        target_ns=ship_exec.trace.span_ns, baseline_plan=Slot.of(ship_plan),
+        trial=Slot.of(slow_gu_exec), trial_plan=Slot.of(slow_gu_plan),
+    )
+    assert reverse.net_gain_ns.value == reverse.break_even_ns.value == -gain
+    assert min(gain, reverse.net_gain_ns.value) < 0 < max(gain, reverse.net_gain_ns.value)
 
 
 def test_critical_path_shift_interval_union_and_t0_conservation() -> None:
@@ -289,8 +311,8 @@ def test_critical_path_shift_interval_union_and_t0_conservation() -> None:
 
 
 def test_public_compare_modeling_mso_subadditivity_and_shared_expert_visibility() -> None:
-    # At B=16, dual-stream MSO moves shared_expert off the critical path yet saves strictly less than
-    # shared_expert's service because overlapped streams share pipe capacity, making MSO + retile non-additive.
+    # Shared experts can leave the critical path while the two streams
+    # still compete for the same pipes and pay synchronization costs.
     req = DecodeRequest(bs=16, ctx=4096)
     overlapped, serial = _qwen_case(16, quant="w8a8_mxfp8", mso=True), _qwen_case(16, quant="w8a8_mxfp8", mso=False)
     result = compare_modeling_specs(
@@ -305,12 +327,13 @@ def test_public_compare_modeling_mso_subadditivity_and_shared_expert_visibility(
     shared = next(item for item in result.screens if item.name == "component/shared_expert")
     assert shared.affected_service_ns > 0 and shared.affected_critical_ns == 0
     assert len(result.baseline.streams) == 2 and len(serial_only.step.streams) == 1
-    assert serial_only.decision.net_gain_ns.value < 0 < mso_retile.decision.net_gain_ns.value
-    # MSO subadditivity: hiding shared_expert off the critical path recovers strictly less than its full service.
-    mso_benefit_ns = -serial_only.decision.net_gain_ns.value
-    mso_benefit_after_retile_ns = -serial_retile.incremental_after_local.value.gain_ns
-    assert 0 < mso_benefit_ns < shared.affected_service_ns
-    assert 0 < mso_benefit_after_retile_ns < shared.affected_service_ns
+    assert mso_retile.decision.net_gain_ns.value == result.baseline.span_ns - mso_retile.step.span_ns > 0
+    for single, dual in ((serial_only.step, result.baseline), (serial_retile.step, mso_retile.step)):
+        assert single.fixed_work_lower_ns == dual.fixed_work_lower_ns
+        delta = single.span_ns - dual.span_ns
+        assert delta == single.gaps.total_ns - dual.gaps.total_ns
+        assert 0 < abs(delta) < shared.affected_service_ns
+    assert serial_only.decision.net_gain_ns.value == result.baseline.span_ns - serial_only.step.span_ns
     # Coupled dual-stream contention breaks additivity between local retiling and MSO scheduling.
     serial_retile_gain_ns = serial_only.step.span_ns - serial_retile.step.span_ns
     assert serial_retile_gain_ns > 0

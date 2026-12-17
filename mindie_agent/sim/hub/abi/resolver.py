@@ -24,6 +24,7 @@
 """
 
 from dataclasses import replace
+from enum import StrEnum
 from math import isfinite
 from re import error as RegexError
 from re import fullmatch
@@ -87,6 +88,7 @@ from .signatures import (
     affine_copy_binding,
     gelu_binding,
     ideal_ports_match,
+    kda_commit_binding,
     shared_int32_matmul,
     shared_swiglu_signature,
     source_vector_binding,
@@ -119,9 +121,56 @@ from .types import (
     superkernel_dcci_floor,
 )
 
+
+class _BindingSource(StrEnum):
+    CALLER = "caller"
+    STACK_POLICY = "stack_policy"
+    AUTO_DEFAULT = "auto_default"
+
+
 _ARITY_3 = 3
 _ARITY_4 = 4
-_LAYERED_OP_ID_PARTS = 3
+
+
+def _op_semantic_cache_key(op: LogicalOpNode) -> str:
+    low, rec, pw, moe = op.execution.lowering, op.execution.recurrent, op.execution.pointwise, op.execution.moe
+    sh = op.sharding
+    sem = op.semantics.value if op.semantics.present else None
+    vec_sig = (
+        ",".join(
+            f"{t.kind}:{t.operation}:{''.join('T' if isinstance(arg, str) else 'S' for arg in t.operands)}"
+            for t in sem.terms
+        )
+        if isinstance(sem, VectorSemantics)
+        else type(sem).__name__ if sem is not None else ""
+    )
+    ns_name = low.native_source.value.name if low.native_source.present else ""
+    parts = (
+        low.semantic_family.value.value if low.semantic_family.present else "",
+        low.linear_role.value.value if low.linear_role.present else "",
+        low.kernel.value.value if low.kernel.present else "",
+        low.native_kind.value.value if low.native_kind.present else "",
+        ns_name,
+        low.abi_id.value_or(""),
+        low.implementation.value_or(""),
+        low.program_kind.text_or(""),
+        rec.recurrent_attention_kind.text_or(""),
+        pw.hc_role.text_or(""),
+        str(int(pw.vocab_mask.value_or(False))),
+        pw.activation.text_or(""),
+        moe.ffn_role.text_or(""),
+        moe.moe_transport_kind.text_or(""),
+        str(op.quant.weight_offset.value_or(0.0)),
+        str(op.quant.output_format.value) if op.quant.output_format.present else "",
+        op.execution.memory.storage_mode.text_or(""),
+        sh.group_axis.value.value if sh.group_axis.present else "",
+        sh.comm_axis.value.value if sh.comm_axis.present else "",
+        str(sh.dcp_degree.value_or(0)),
+        str(sh.pcp.value_or(0)),
+        str(int(sh.sp.value_or(False))),
+        vec_sig,
+    )
+    return "|".join(parts)
 
 
 def _apply_launch_port_contract(
@@ -159,16 +208,17 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
         op: LogicalOpNode, quant: LayerQuantBinding, policy: StackBindingPolicy, features: Slot[ResolvedFeaturePlan],
     ) -> AbiCompileKey:
         """Identify the operator facts consumed by ABI selection within a plan."""
-        parts = op.op_id.split(".", 2)
-        layered = (len(parts) == _LAYERED_OP_ID_PARTS and parts[0].startswith("s") and parts[0][1:].isdigit()
-                   and parts[1].startswith("l") and parts[1][1:].isdigit())
+        layered = op.layer_idx >= 0
         stack_pin_slot = binding_for(features.value.resolved_abi_pins, op) if features.present else binding_for(policy.stack_bindings, op)
-        op_key = parts[2] if layered else op.op_id
-        if op.semantic_kind == "gated_rmsnorm" and (rk := op.execution.recurrent.recurrent_attention_kind.text_or("")):
-            op_key = f"{op_key}:{rk}"
+        op_key = _op_semantic_cache_key(op)
+        port_sig = (
+            *(t.port.value for t in op.ports.tensor_outputs),
+            *(f"kv:{p.port.value}" for p in op.ports.kv_ports),
+            *(f"in:{idx}:{pn}" for idx, _, pn in op.input_producers),
+        )
         return (
             op.semantic_kind, op.role, layered, op_key, len(op.logical_inputs),
-            has_metadata_input(op), op.logical_attrs, tuple(dep.rsplit(".", 1)[-1] for dep in op.data_deps if "." in dep),
+            has_metadata_input(op), op.logical_attrs, port_sig,
             binding_for(policy.caller_pins, op), stack_pin_slot,
             quant.activation_dtype, routed_activation_dtype(quant), quant.ffn_routed_weight, collective_rank_count(op),
         )
@@ -275,8 +325,15 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             logical_op, hw.soc_arch, quant_binding, requested_layout.upper(), stack_policy,
             feature_plan, providers, hw.microarch.value.aic_count if hw.microarch.present else 0,
         )
+        low = logical_op.execution.lowering
         selectors = (
-            logical_op.semantic_kind, logical_op.op_id.rsplit(".", 1)[-1], call.native_kind,
+            logical_op.semantic_kind,
+            low.semantic_family.value.value if low.semantic_family.present else "",
+            low.implementation.value_or(""),
+            low.kernel.value.value if low.kernel.present else "",
+            low.abi_id.value_or(""),
+            low.native_source.value.symbol if low.native_source.present else "",
+            call.native_kind,
             abi_query.value.abi_id if abi_query.present else "",
             binding_for(stack_policy.caller_pins, logical_op).value_or(""),
             (binding_for(features.resolved_abi_pins, logical_op) if features else binding_for(stack_policy.stack_bindings, logical_op)).value_or(""),
@@ -342,7 +399,8 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 and (r.upstream_track == "merged" or (track in {"proposed", "target"} and r.required_mechanism_id in enabled_ids))
             )
 
-        def bind(abi: AbiDescriptor, origin: BindingOrigin, pin: str = "") -> Slot[ResolvedAbiCapability]:
+        def bind(abi: AbiDescriptor, source: _BindingSource, pin: str = "") -> Slot[ResolvedAbiCapability]:
+            origin: BindingOrigin = source.value
             if abi in {SPEC.desc("affine_slice"), SPEC.desc("affine_contiguous")}:
                 res = affine_copy_binding(abi, abi_query, snapshot, origin)
                 if not res.present:
@@ -353,12 +411,12 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 if not res.present:
                     reasons.append(f"{abi.symbol}:gelu_signature_unsupported")
                 return res
-            if origin == "auto_default" and (abi in SPEC.tp_qk_norm_set or abi in SPEC.router_native_set):
+            if source is _BindingSource.AUTO_DEFAULT and (abi in SPEC.tp_qk_norm_set or abi in SPEC.router_native_set):
                 res = source_vector_binding(abi, call, abi_query, snapshot)
                 if not res.present:
                     reasons.append(f"{abi.symbol}:source_vector_signature_unsupported")
                 return res
-            if origin == "auto_default" and abi in SPEC.declared_triton_set:
+            if source is _BindingSource.AUTO_DEFAULT and abi in SPEC.declared_triton_set:
                 return Slot.of(ResolvedAbiCapability(
                     abi.implementation, abi.symbol, True, EMPTY_SLOT, abi.launch, origin, EMPTY_SLOT,
                     upstream_source_ref=abi.source, abi_verification_basis="caller_unverified",
@@ -366,6 +424,15 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                     l1_backend=resolve_l1_backend_kind(ABI_BACKEND_BY_LAUNCH[abi.launch], symbol=abi.symbol),
                 ))
             rows, lookup_symbol = rows_for(abi.symbol), abi.symbol
+            if (abi.symbol == "_commit_kda_state_kernel"
+                    and logical_op.execution.recurrent.state_contract == Slot.of("commit")):
+                if not rows or not abi_query.present:
+                    reasons.append("kda_commit_caller_and_device_entry_required")
+                    return EMPTY_SLOT
+                result = kda_commit_binding(call, abi_query.value, snapshot, origin)
+                if not result.present:
+                    reasons.append("kda_commit_record_signature_unsupported")
+                return result
             if not rows and abi.symbol == cann_symbols.AddRmsNorm:
                 lookup_symbol = static["add_rmsnorm"].symbol
                 rows = tuple(r for r in rows_for(lookup_symbol) if "AddRmsNorm" in r.device_kernel_expansion)
@@ -385,9 +452,10 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 dtypes.update(p.dtype for p in (*query.operands, *query.outputs))
             if hw.soc_arch in ARCH22 and (dtypes & NATIVE_MX_DTYPES or abi.symbol == QFA_PROVIDER):
                 rows, reason = (), "unsupported_hardware_precision"
-            auto_exempt = origin == "auto_default" and abi in {static[SpecializedVectorAbi.UNIT_OFFSET_RMS.value], static["moe_gating_topk_hash"]}
+            auto_exempt = source is _BindingSource.AUTO_DEFAULT and abi in {static[SpecializedVectorAbi.UNIT_OFFSET_RMS.value], static["moe_gating_topk_hash"]}
             if rows and not abi_query.present and (
-                origin == "caller" or abi in SPEC.offload_abis or (not auto_exempt and any(r.abi_id in SPEC.catalog_aliases for r in rows))
+                source is _BindingSource.CALLER or abi in SPEC.offload_abis or abi.symbol == SpecializedVectorAbi.ENGRAM_INT8_LOOKUP
+                or (not auto_exempt and any(r.abi_id in SPEC.catalog_aliases for r in rows))
             ):
                 rows, reason = (), "caller_abi_query_required"
             if rows and query is not None:
@@ -439,7 +507,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             abi = select_pin(candidates if contracted else (*candidates, *KNOWN_ABIS), caller_pin, rows_for)
             if abi is None and not contracted:
                 abi = cat.value if (cat := catalog_candidate(caller_pin, rows_for(caller_pin))).present else None
-            if abi is not None and (bound := bind(abi, "caller", caller_pin)).present:
+            if abi is not None and (bound := bind(abi, _BindingSource.CALLER, caller_pin)).present:
                 return bound.value
             if abi is None:
                 reasons.append(f"symbol_unavailable:{caller_pin}")
@@ -456,7 +524,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 stack_rows = rows_for(stack_pin)
                 if not candidates or any(r.abi_id in SPEC.catalog_aliases for r in stack_rows):
                     abi = cat.value if (cat := catalog_candidate(stack_pin, stack_rows)).present else None
-            if abi is not None and (bound := bind(abi, "stack_policy", stack_pin)).present:
+            if abi is not None and (bound := bind(abi, _BindingSource.STACK_POLICY, stack_pin)).present:
                 return bound.value
             reasons.append(f"{stack_pin}:stack_binding_unavailable_or_ineligible")
 
@@ -467,7 +535,11 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             candidates = (*catalog_candidate(req, rows_for(req)).entries, *candidates)
         if not candidates and not rejection and not contracted:
             candidates = catalog_candidate(logical_op.semantic_kind, rows_for(logical_op.semantic_kind)).entries
+        if not candidates and not rejection and not contracted and low.native_implementation.present and abi_query.present:
+            declared = low.native_implementation.value.abi_id
+            if declared == Slot.of(cann_symbols.GenericBlockSparseAttention) and declared.value == abi_query.value.abi_id:
+                candidates = catalog_candidate(declared.value, rows_for(declared.value)).entries
         for candidate in candidates:
-            if (bound := bind(candidate, "auto_default")).present:
+            if (bound := bind(candidate, _BindingSource.AUTO_DEFAULT)).present:
                 return replace(bound.value, fallback_reason=Slot.of(" -> ".join((*reasons, candidate.implementation)))) if reasons else bound.value
         reject("executable_abi_unavailable", logical_op.semantic_kind)

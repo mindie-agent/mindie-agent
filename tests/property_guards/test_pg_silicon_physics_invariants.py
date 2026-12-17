@@ -34,6 +34,7 @@ from mindie_agent.sim.prediction.operators.collectives.leaf import COLLECTIVES_D
 from mindie_agent.sim.prediction.operators.matrix import MATRIX_DESCRIPTOR
 from mindie_agent.sim.reconciliation.campaign_integrity import require_disjoint
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.spec import (
     DecodeRequest,
     ExpertOverrides,
@@ -61,10 +62,10 @@ def _plan(sku, *, batch=1, capture="eager", tp=1):
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     resolved_step = resolve_step(scenario, DecodeRequest(bs=batch, ctx=128))
     compiled = compile_logical_step(resolved_step)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     spine = CanonicalOriginSpine(
-        bridge.case,
-        primitive_table=Slot.of(bridge.primitive_table),
+        built_graph.deployment.as_case(),
+        primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)),
         resource_fusion=False,
     )
     return spine, compiled.physical_plan
@@ -99,12 +100,16 @@ def test_pg07_cold_matrix_physics():
             program = kernel.build_program(replace(op, spec=spec, input_ports=ports), hw)
             floor = program.lineage.theoretical_bound
             assert floor.hbm_floor_us > 0
-            bound_bandwidth = program.total_work.hbm_read_bytes / (floor.hbm_floor_us * 1000)
+            # L* permits an initially full L2 even when this invocation
+            # disables fills. Restore those compulsory bytes for a cold read.
+            warm_bytes = min((spec.m + spec.n) * spec.k * size, hw.microarch.value.l2_bytes)
+            cold_floor_us = floor.hbm_floor_us + warm_bytes / (hw.microarch.value.hbm_read_gbps * 1000)
+            bound_bandwidth = program.total_work.hbm_read_bytes / (cold_floor_us * 1000)
             assert 0 < bound_bandwidth <= hw.hbm_peak_gbps * 1.05
             # The theoretical GEMM floor covers operand payloads. Charge the
             # separately declared scale reads before comparing physical bandwidth.
             scale_bytes = sum(port.scale_bytes for port in ports)
-            scaled_floor_us = floor.hbm_floor_us + scale_bytes / (hw.microarch.value.hbm_read_gbps * 1000)
+            scaled_floor_us = cold_floor_us + scale_bytes / (hw.microarch.value.hbm_read_gbps * 1000)
             bandwidth[dtype] = program.total_work.hbm_read_bytes / (scaled_floor_us * 1000)
             assert 0 < bandwidth[dtype] <= hw.hbm_peak_gbps * 1.05
             if dtype == "w8a8":

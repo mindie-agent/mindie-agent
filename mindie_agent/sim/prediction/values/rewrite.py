@@ -48,7 +48,7 @@ from mindie_agent.sim.prediction.values.uses import (
 from mindie_agent.sim.schema.common import ModelingError
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.values.typed import LoweringValue
+    from mindie_agent.sim.prediction.values.contracts import LoweringValue
     from mindie_agent.sim.prediction.values.uses import _ValueName, _ValuesById, _ValueUse
 
     _PortTarget: TypeAlias = tuple[str, _ValueName] | tuple[str, _ValueName, LoweringValue]
@@ -61,11 +61,11 @@ def set_input_ports_logical(node: LogicalOpNode, entries: Iterable[Mapping[str, 
     for entry in entries:
         if not entry:
             continue
-        producer = entry.get("op")
-        output = entry.get("output")
-        if not isinstance(producer, str) or not producer or output is None:
-            raise ModelingError("input_port_binding_requires_producer_and_output")
-        binding = PortBindingRecord(NodeId(producer), PortName(str(output)))
+        match entry:
+            case {"op": str() as producer, "output": (str() | int()) as output} if producer:
+                binding = PortBindingRecord(NodeId(producer), PortName(str(output)))
+            case _:
+                raise ModelingError("input_port_binding_requires_producer_and_output")
         if binding not in bindings:
             bindings.append(binding)
     ports = replace(node.ports, input_bindings=Slot.of(tuple(bindings)))
@@ -97,7 +97,7 @@ def _attach_quantized_ports_logical(
                 continue
             has_payload = (
                 dep in _payload_ids if _payload_ids is not None
-                else any(val["output"] == "payload" for val in produced_values_logical(fused))
+                else any(val.output == "payload" for val in produced_values_logical(fused))
             )
             if not has_payload:
                 continue
@@ -215,7 +215,7 @@ def _rewire_value_graph_logical(
             if target is None:
                 continue
             available = values.get(member)
-            primary = available[0].get("output") if available else None
+            primary = available[0].output if available else None
             folded = target_counts[target[0]] > 1 or len(replacement_ports[target[0]]) > 1
             if output == primary and member not in explicit_old and member not in producer_fields and not folded:
                 continue
@@ -228,7 +228,7 @@ def _rewire_value_graph_logical(
                 return producer
             name = producer.value.value
             available = values.get(name)
-            port = output if output is not None else (available[0]["output"] if available else None)
+            port = output if output is not None else (available[0].output if available else None)
             target = port_map.get((name, port)) if port is not None else None
             return Slot.of(NodeId(target[0])) if target is not None else producer
 
@@ -307,17 +307,17 @@ def _rewire_replacements_logical(
         if fused is None:
             continue
         fused_seq = _replacement_values[fused.op_id] if _replacement_values is not None and fused.op_id in _replacement_values else produced_values_logical(fused)
-        fused_values = {val["output"]: val for val in fused_seq}
+        fused_values = {val.output: val for val in fused_seq}
         requested = ports.get(old_id)
         for val in values_by_id.get(old_id) or ():
             if isinstance(requested, Mapping):
-                mapped_req = requested.get(val["output"])
-                target_name = val["output"] if mapped_req is None else mapped_req
+                mapped_req = requested.get(val.output)
+                target_name = val.output if mapped_req is None else mapped_req
             else:
-                target_name = requested or val["output"]
+                target_name = val.output if requested is None else requested
             target = fused_values.get(target_name)
             if target is not None:
-                port_map[(old_id, val["output"])] = (fused.op_id, target["output"], target)
+                port_map[(old_id, val.output)] = (fused.op_id, target.output, target)
     return _rewire_value_graph_logical(
         seq, replacements=replacements, aliases=aliases, removed=removed_set,
         port_map=port_map, values_by_id=values_by_id,

@@ -22,6 +22,7 @@ from mindie_agent.check.api import HostEnvProbe, PreflightIssue
 from mindie_agent.check.env_check import (
     _check_host_probe_rules,
     _device_observation,
+    build_remote_env_script,
     check_comm,
     check_env,
 )
@@ -103,6 +104,107 @@ def test_pid_only_credits_its_exact_executable_custom_api_mapping(tmp_path: Path
     (proc / "maps").unlink()
     unobserved = check_env(pid=31, proc_root=tmp_path)
     assert dict(unobserved.recommended_env)["LD_LIBRARY_PATH"] == f"{first}:{second}:/usr/lib"
+
+
+@pytest.mark.tier0
+def test_rule2_allows_self_loaded_fla_npu_wheel_opp_without_weakening_external_overlays(
+    tmp_path: Path,
+) -> None:
+    fla_opp = "/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp"
+    fla_vendor = f"{fla_opp}/vendors/fla_npu_transformer"
+    base_ld = "/usr/local/Ascend/cann/lib64"
+
+    # Official vllm-ascend container env (with or without FLA_NPU_OPP_PATH, trailing slash).
+    for env in (
+        {"ASCEND_CUSTOM_OPP_PATH": fla_vendor, "FLA_NPU_OPP_PATH": fla_opp, "LD_LIBRARY_PATH": base_ld},
+        {"ASCEND_CUSTOM_OPP_PATH": f"{fla_vendor}/", "LD_LIBRARY_PATH": base_ld},
+        {
+            "ASCEND_CUSTOM_OPP_PATH": "/workspace/custom_fla/opp/vendors/fla_npu_transformer",
+            "FLA_NPU_OPP_PATH": "/workspace/custom_fla/opp",
+            "LD_LIBRARY_PATH": base_ld,
+        },
+    ):
+        report = check_env(env=env)
+        assert report.valid is True, report.conflicts
+        assert report.conflicts == ()
+        assert report.recommended_env == ()
+
+    # Mixed OPP: fla_npu + external overlay -> flags ONLY the external overlay until LD_LIBRARY_PATH includes it.
+    ext_vendor = "/opt/custom/vendor"
+    mixed = check_env(
+        env={
+            "ASCEND_CUSTOM_OPP_PATH": f"{ext_vendor}:{fla_vendor}",
+            "FLA_NPU_OPP_PATH": fla_opp,
+            "LD_LIBRARY_PATH": base_ld,
+        }
+    )
+    assert mixed.valid is False
+    (issue,) = [c for c in mixed.conflicts if c.code == "missing_custom_op_library_path"]
+    assert f"{ext_vendor}/op_api/lib" in issue.detail
+    assert fla_vendor not in issue.detail
+    assert dict(mixed.recommended_env)["LD_LIBRARY_PATH"] == f"{ext_vendor}/op_api/lib:{base_ld}"
+
+    mixed_ok = check_env(
+        env={
+            "ASCEND_CUSTOM_OPP_PATH": f"{ext_vendor}:{fla_vendor}",
+            "FLA_NPU_OPP_PATH": fla_opp,
+            "LD_LIBRARY_PATH": f"{ext_vendor}/op_api/lib:{base_ld}",
+        }
+    )
+    assert mixed_ok.valid is True
+
+    # Traversal, relative paths, root FLA_NPU_OPP_PATH, and enable_custom_ops without OPP must still fail.
+    for bad_env, enable_custom in (
+        ({"ASCEND_CUSTOM_OPP_PATH": f"{fla_opp}/vendors/../../evil/vendor", "FLA_NPU_OPP_PATH": fla_opp}, False),
+        ({"ASCEND_CUSTOM_OPP_PATH": "fla_npu/opp/vendors/fla_npu_transformer"}, False),
+        ({"ASCEND_CUSTOM_OPP_PATH": "/vendors/custom", "FLA_NPU_OPP_PATH": "/"}, False),
+        ({"FLA_NPU_OPP_PATH": fla_opp, "LD_LIBRARY_PATH": base_ld}, True),
+    ):
+        bad = check_env(env=bad_env, enable_custom_ops=enable_custom)
+        assert bad.valid is False
+        assert any(c.code == "missing_custom_op_library_path" for c in bad.conflicts)
+
+    # /proc/<pid>/environ without /proc/<pid>/maps exempts fla_npu while still catching external vendor.
+    proc = tmp_path / "77"
+    proc.mkdir()
+    (proc / "environ").write_bytes(
+        (
+            f"ASCEND_CUSTOM_OPP_PATH={ext_vendor}:{fla_vendor}\x00"
+            f"FLA_NPU_OPP_PATH={fla_opp}\x00"
+            f"LD_LIBRARY_PATH={base_ld}\x00"
+        ).encode()
+    )
+    pid_report = check_env(pid=77, proc_root=tmp_path)
+    assert dict(pid_report.recommended_env)["LD_LIBRARY_PATH"] == f"{ext_vendor}/op_api/lib:{base_ld}"
+
+    # Isolated remote probe forwards FLA_NPU_OPP_PATH for relocated fla_npu installs while blocking secrets.
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    custom_opp = "/workspace/relocated_fla/opp"
+    custom_vendor = f"{custom_opp}/vendors/fla_npu_transformer"
+
+    def _run_remote_probe(_target: str, script: str, payload: dict[str, object]) -> dict[str, object]:
+        result = run_owned(ProcessSpec(
+            (sys.executable, "-I", "-S", "-c", script),
+            Deadline.from_timeout(10),
+            env_overrides=(
+                ("ASCEND_CUSTOM_OPP_PATH", custom_vendor),
+                ("FLA_NPU_OPP_PATH", custom_opp),
+                ("LD_LIBRARY_PATH", base_ld),
+                ("VLLM_API_KEY", "sk-must-not-leak"),
+            ),
+            stdin_bytes=json.dumps(payload).encode(),
+        ))
+        assert result.exit_code == 0, result.stderr
+        parsed = json.loads(result.stdout)
+        assert parsed["env"]["FLA_NPU_OPP_PATH"] == custom_opp
+        assert "VLLM_API_KEY" not in parsed["env"]
+        return parsed
+
+    remote = check_env(target="a5-dev.example", shm_dir=shm_dir, remote_runner=_run_remote_probe)
+    assert not any(c.code == "missing_custom_op_library_path" for c in remote.conflicts)
+    assert "LD_LIBRARY_PATH" not in dict(remote.recommended_env)
+    assert "FLA_NPU_OPP_PATH" in build_remote_env_script()
 
 
 @pytest.mark.tier1

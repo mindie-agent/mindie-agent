@@ -10,6 +10,7 @@
 
 """Project evaluated receipts and profiler captures into shared reconciliation contracts."""
 
+from enum import StrEnum
 from math import isfinite
 
 from mindie_agent.contracts import reconciliation as shared
@@ -37,6 +38,14 @@ from mindie_agent.sim.ir.pipeline_schedule import PipeName
 
 from .campaign_integrity import nominal_spec_for_sku
 from .contracts import CapturePair, ProfilerCapture, StepSelection
+
+
+class _PagedKvLayout(StrEnum):
+    BSND = "PA_BSND"
+    BBND = "PA_BBND"
+    BNBD = "PA_BNBD"
+    NZ = "PA_NZ"
+
 
 _FACTORY_NOMINAL_MHZ = {"Ascend910B4": 1500, "Ascend910_9362": 1500}
 
@@ -187,6 +196,7 @@ def project_expected_kernel(
             kv_lora_rank=mla.kv_lora_rank if mla is not None else None,
             qk_nope_head_dim=mla.qk_nope_head_dim if mla is not None else None,
             qk_rope_head_dim=mla.qk_rope_head_dim if mla is not None else None,
+            paged_kv=spec.paged.present or spec.kv_layout in tuple(_PagedKvLayout),
         )
     ratio, dominant_pipe = _clock_sensitivity(row)
     telemetry = row.microarch.value if row.microarch.present else None

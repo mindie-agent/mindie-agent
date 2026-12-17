@@ -14,16 +14,30 @@ from dataclasses import replace
 from typing import Literal
 
 import pytest
+from _support.clean_step import compile_clean_step
 from _support.clean_step import compose_clean_case as compose_case
 from _support.clean_step import evaluate_clean_step as evaluate_step
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
+from mindie_agent.sim.hub.abi.port_projection import project_caller_query
+from mindie_agent.sim.hub.abi.types import AbiCallContext, AbiDescriptor
 from mindie_agent.sim.hub.abi_resolver import (
     DefaultAbiCapabilityResolver,
     SourceLogicalAbi,
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.hub.lowering.abi_query import build_abi_query
+from mindie_agent.sim.hub.lowering.physical_inputs import physical_inputs
+from mindie_agent.sim.hub.lowering.semantics import logical_attributes
+from mindie_agent.sim.hub.lowering.specs_matrix_attn import index_quant_cache_spec
+from mindie_agent.sim.hub.lowering.values import (
+    abi_ports,
+    physical_layouts,
+    prepare_rank_inputs,
+    resolve_inputs,
+    tensor_ports,
+)
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, ResolvedStepEnvironment
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
@@ -33,13 +47,16 @@ from mindie_agent.sim.ir.bindings import (
 )
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalRole, TensorSpec
+from mindie_agent.sim.ir.op_contracts import OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpMoeContract
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
+from mindie_agent.sim.prediction.values.typed import typed_value
 from mindie_agent.sim.schema.abi import AbiQueryKey, ModelScope, OperandPortSig
-from mindie_agent.sim.schema.common import UnmodeledCapabilityError
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -197,6 +214,169 @@ def test_index_cache_writer_dispatches_on_the_bound_planes(sku, launch):
     assert _resolve(env, node, query).device_kernel_expansion == (launch,)
 
 
+def test_a5_indexer_compress_epilog_is_an_inplace_byte_cache() -> None:
+    """Bind the V4 device call to real 128-wide paged K and FP32 scale geometry."""
+    case = compose_case("deepseek-v3.2", "Ascend950DT_9582", options={
+        "layers": 1, "quant": "bf16", "admission_mode": _PROBE, "indexer_kv_dtype": "fp8_e4m3",
+    })
+    spine, env, graph, plan = compile_clean_step(case, _DECODE)
+    rank, nodes = graph.nodes_by_rank[0]
+    prepared = prepare_rank_inputs(rank, nodes)
+    by_id = {n.op_id: n for n in nodes}
+    # Isolate ABI selection from model policy. The same typed cache producer
+    # has a two-plane CANN call and a single combined-page custom op.
+    owner, = (n for n in nodes if n.semantic_kind == "indexer_quant_cache")
+    symbol = Slot.of(SymbolName("IndexerCompressEpilogV2"))
+    writer = replace(
+        owner, logical_attrs=replace(owner.logical_attrs, native_kind=symbol),
+        execution=replace(
+            owner.execution, lowering=replace(owner.execution.lowering, kernel=symbol, native_kind=symbol),
+            attention=replace(owner.execution.attention, cache_epilog=symbol),
+        ),
+    )
+    x = resolve_inputs(writer, writer.data_deps, prepared.values, by_id)
+    inputs = physical_inputs(
+        writer, x, graph, rank, case.model.vocab_size, case.model.hidden_size,
+        (), by_id, prepared, embedding_tp=1, ideal=False,
+    )
+    outputs = prepared.values[owner.op_id]
+    in_ports = tuple(abi_ports(inputs, tuple(tensor_ports(inputs, inputs=True))))
+    out_ports = tuple(abi_ports(outputs, tuple(tensor_ports(outputs))))
+    query = build_abi_query(writer, env.hardware, env.abi_snapshot, graph, EMPTY_SLOT, in_ports, out_ports, by_id).value
+    cache, source, slots = query.operands
+    assert query.outputs == (cache,)
+    assert (cache.role, cache.dtype) == ("cache", "uint8")
+    assert cache.shape == (*owner.port_geometries[0].geometry.abi_physical_view.view_dims[:-1], 132)
+    assert (source.role, source.dtype, source.shape) == ("x", "bf16", (4, 128))
+    assert (slots.role, slots.dtype, slots.shape) == ("slot_mapping", "int32", (4,))
+    binding = _resolve(env, writer, query)
+    assert binding.abi_id == "IndexerCompressEpilogV2"
+    assert binding.aclnn_symbol == "_C_ascend.indexer_compress_epilog_v2"
+    assert binding.device_kernel_expansion == ("IndexerCompressEpilogV2",)
+    assert binding.abi_verification_basis == "range_inferred_shipping"
+    spec = index_quant_cache_spec(writer, binding, inputs, outputs, EMPTY_SLOT)
+    assert (spec.index_write_kind, spec.row_bytes, spec.scale_bytes_per_token) == ("quantize", 128, 4)
+    assert spec.index_input_rows == spec.slot_count == spec.tokens == 4
+    for invalid in (
+        replace(binding, abi_id="unknown_write", aclnn_symbol="unknown_write"),
+        replace(binding, aclnn_symbol=symbols.ScatterNdUpdate),
+    ):
+        with pytest.raises(ModelingError, match="index_cache_writer_binding_invalid"):
+            index_quant_cache_spec(writer, invalid, inputs, outputs, EMPTY_SLOT)
+    base, = (op for op in plan.kernels_by_rank[0][1] if op.occurrence_key[-1] == owner.op_id)
+    assert base.abi_binding.aclnn_symbol == symbols.IndexerQuantCache
+    work = spine.lower_kernel(replace(base, abi_binding=binding, spec=spec), plan.hardware_env).source.total_work
+    assert work.mte2_aiv_bytes == 4 * (128 * 2 + 4)
+    assert work.mte3_bytes == 4 * (128 + 4)
+    plane, = writer.ports.kv_ports
+    bad = replace(writer, ports=replace(writer.ports, kv_ports=(replace(plane, row_bytes=Slot.of(128)),)))
+    with pytest.raises(ModelingError, match="invalid_byte_cache"):
+        build_abi_query(bad, env.hardware, env.abi_snapshot, graph, EMPTY_SLOT, in_ports, out_ports, by_id)
+    with pytest.raises(ModelingError, match="invalid_geometry"):
+        build_abi_query(writer, env.hardware, env.abi_snapshot, graph, EMPTY_SLOT,
+                        (source, replace(slots, dtype="int64")), out_ports, by_id)
+
+
+_MX_INDEX_QUANT = OpQuantContract(
+    input_format=Slot.of(DTypeCode.BF16), payload_dtype=Slot.of(DTypeCode.MXFP4), scale_dtype=Slot.of(DTypeCode.FP8_E8M0),
+    group_size=Slot.of(32), scale_count=Slot.of(4), packed_elements=Slot.of(2), slot_dtype=Slot.of(DTypeCode.INT32),
+)
+
+
+@pytest.mark.parametrize(("rows", "stored"), [(1, 0), (1, 1), (15, 7)])
+def test_mxfp4_index_writer_binds_full_coordinates_and_only_live_destinations(rows: int, stored: int) -> None:
+    """Exercise the typed caller, shipping ABI and device work without assuming a frontend choice."""
+    case = compose_case("deepseek-v4.1-flash", "Ascend950DT_9582", options={
+        "layers": 3, "quant": "mxfp8_mxfp4", "admission_mode": _PROBE,
+    })
+    spine, env, graph, plan = compile_clean_step(case, _DECODE)
+    rank, nodes = graph.nodes_by_rank[0]
+    symbol = Slot.of(SymbolName("quantize_mxfp4_indexer"))
+    writer = LogicalOpNode("write", "indexer_quant_cache", 2, "prefill", (), (), (), (), "", quant=_MX_INDEX_QUANT)
+    writer = replace(writer, execution=replace(
+        writer.execution, lowering=replace(writer.execution.lowering, native_kind=symbol, kernel=symbol),
+        attention=replace(writer.execution.attention, valid_store_rows=Slot.of(stored),
+                          cache_kind=Slot.of("index_store"), cache_epilog=symbol),
+    ))
+    writer = replace(writer, logical_attrs=logical_attributes(writer, graph.checkpoint_quant.cache_state_abi))
+    x = typed_value(producer="src", dtype="bf16", shape=(rows, 128), output="key", role="input", source="physical_operand")
+    by_id = {n.op_id: n for n in nodes}
+    inputs = physical_inputs(
+        writer, (x,), graph, rank, case.model.vocab_size, case.model.hidden_size,
+        (), by_id, prepare_rank_inputs(rank, nodes), embedding_tp=1, ideal=False,
+    )
+    outputs = (
+        typed_value(producer="write", dtype="fp4_e2m1", shape=(stored, 128), output="key_cache",
+                    role="declared_output", source="physical_operand"),
+        typed_value(producer="write", dtype="fp8_e8m0", shape=(stored, 4), output="scale_cache",
+                    role="scale", source="physical_operand"),
+    )
+    ip, op = tuple(tensor_ports(inputs, inputs=True)), tuple(tensor_ports(outputs))
+    assert (ip[1].port_name, ip[1].logical_shape, ip[1].dtype) == ("slots", (rows, 2), DTypeCode.INT32)
+    payload, scales = op
+    assert payload.physical_bytes == stored * 64
+    assert payload.scale_bytes == scales.physical_bytes == stored * 4
+    assert (payload.scale_group_size, payload.scale_shape, payload.scales.bound_port) == (32, (stored, 4), "scale_cache")
+    query = build_abi_query(
+        writer, env.hardware, env.abi_snapshot, graph, EMPTY_SLOT,
+        tuple(abi_ports(inputs, ip)), tuple(abi_ports(outputs, op)), by_id,
+    ).value
+    binding = _resolve(env, writer, query)
+    assert binding.abi_id == binding.implementation_id == "_write_mxfp4_indexer_cache_kernel"
+    spec = index_quant_cache_spec(writer, binding, inputs, outputs, EMPTY_SLOT)
+    assert (spec.index_input_rows, spec.slot_count, spec.tokens) == (rows, rows, stored)
+    assert (spec.row_bytes, spec.scale_bytes_per_token, spec.scale_plane) == (64, 4, "e8m0_block1x32")
+    kernel = PhysicalKernelOp(
+        (0, 0, rank, writer.op_id), (writer.op_id,), "sparse_indexer", binding,
+        physical_layouts(inputs), physical_layouts(outputs), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
+        input_ports=ip, output_ports=op, logical_attrs=writer.logical_attrs,
+    )
+    work = spine.lower_kernel(kernel, plan.hardware_env).source.total_work
+    assert work.mte2_aiv_bytes == rows * (128 * 2 + 2 * 4)
+    assert work.mte3_bytes == stored * (64 + 4)
+    for slots in (replace(query.operands[1], shape=(rows, 1)), replace(query.operands[1], dtype="int64")):
+        with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+            _resolve(env, writer, replace(query, operands=(query.operands[0], slots)))
+    with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+        _resolve(env, writer, replace(query, outputs=(query.outputs[0], replace(query.outputs[1], shape=(stored, 3)))))
+    bad = replace(writer, execution=replace(
+        writer.execution, attention=replace(writer.execution.attention, valid_store_rows=Slot.of(rows + 1)),
+    ))
+    with pytest.raises(ModelingError, match="mxfp4_index_cache_invalid_geometry"):
+        index_quant_cache_spec(bad, binding, inputs, outputs, EMPTY_SLOT)
+    if stored:
+        # Composite MXFP4 already includes the E8M0 bytes. It cannot
+        # describe a payload plane alongside a second scale result.
+        composite = typed_value(producer="write", dtype="mxfp4", shape=(stored, 128), output="key_cache",
+                                role="declared_output", source="physical_operand")
+        with pytest.raises(ModelingError, match="mxfp4_index_cache_invalid_geometry"):
+            index_quant_cache_spec(writer, binding, inputs, (composite, outputs[1]), EMPTY_SLOT)
+
+
+def test_mxfp4_query_flattens_all_heads_and_packs_four_scale_bytes_in_one_store() -> None:
+    case = compose_case("deepseek-v4.1-flash", "Ascend950DT_9582", options={
+        "layers": 3, "quant": "mxfp8_mxfp4", "admission_mode": _PROBE,
+    })
+    env = CanonicalOriginSpine(case).resolve_environment(_DECODE)
+    abi = SourceLogicalAbi(packed_elements=Slot.of(2), scale_count=Slot.of(4))
+    node = LogicalOpNode("query", "quantize", 2, "prefill", (), (), (), (), "",
+                         logical_attrs=LogicalOpAttributes(abi=Slot.of(abi)), quant=_MX_INDEX_QUANT)
+    query = _query(env, "quantize", (_port("input", "bf16", (3, 64, 128)),), (
+        _port("payload", "fp4_e2m1", (3, 64, 128)), _port("activation_scales", "fp8_e8m0", (3, 64, 4)),
+    ))
+    binding = _resolve(env, node, query)
+    assert binding.abi_id == "_quantize_mxfp4_indexer_kernel"
+    call = AbiCallContext(node, env.hardware.soc_arch, env.checkpoint_quant.layer_bindings[2],
+                          "ND", env.stack_policy, EMPTY_SLOT, frozenset())
+    projected = project_caller_query(call, AbiDescriptor(binding.implementation_id, binding.aclnn_symbol, "triton"), query)
+    assert [(p.dtype, p.shape) for p in (*projected.operands, *projected.outputs)] == [
+        ("bf16", (3 * 64, 128)), ("int8", (3 * 64, 64)), ("int32", (3 * 64,)),
+    ]
+    for shape in ((3, 4), (3, 64, 3), (3 * 64, 4)):
+        with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+            _resolve(env, node, replace(query, outputs=(query.outputs[0], replace(query.outputs[1], shape=shape))))
+
+
 def test_ideal_primitive_binding_is_invariant_to_shipping_snapshot(a3):
     operands = (_port("x1", "bf16", (1, 128)), _port("x2", "bf16", (1, 128)))
     outputs = (_port("y", "bf16", (1, 128)),)
@@ -305,12 +485,16 @@ def test_a3_pipeline_mtp_sends_packed_int64_proposal_ids() -> None:
         "spec_method": "mtp", "mtp_proposal_tokens": proposals, "mtp_acceptance_length": 2.0,
         "concurrency": concurrency, "prompt_tokens": 512, "output_tokens": 32,
     })
-    result = evaluate_step(case, StepRequest("decode", proposals + 1, 512, concurrency, admission_mode=_PROBE, scope="model"))
+    result = evaluate_step(case, StepRequest("verify", proposals + 1, 512, concurrency, admission_mode=_PROBE, scope="model"))
     assert isinstance(result, OriginStepEvaluation)
     transfers = [op for _, ops in result.physical_plan.kernels_by_rank for op in ops
                  if op.occurrence_key[-1] == "draft_proposal_transfer"]
-    assert transfers
+    assert {op.occurrence_key[0] for op in transfers} == {0, 1}
+    assert len(transfers) == 2
     for op in transfers:
+        assert op.spec.kind == "collective" and op.spec.collective == "send"
+        assert op.spec.comm_axis == "pp" and op.spec.payload_bytes == 8 * concurrency * proposals
+        assert "draft2.proposals" in op.control_deps
         assert op.abi_binding.abi_id == "hcom_send_"
         assert op.abi_binding.upstream_source_ref.startswith("cann/hccl@")
         assert len(op.hccl_group.value.ranks) == 2

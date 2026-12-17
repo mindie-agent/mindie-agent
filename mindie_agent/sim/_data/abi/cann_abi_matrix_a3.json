@@ -3,7 +3,7 @@
   "device_arch": "A3",
   "sku_id": "ascend910_9362",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "1b18e4f08c9229313bd41659ca155d6593209dcafce6ebfa6dbc79a064d64768",
+  "payload_sha256": "6f3ae9b1ad384ee3f1d01ff01eafa99883b94d5851d57f286d40ee96c55995e3",
   "entries": [
     {
       "entry_id": "a3_cann_embedding",
@@ -3844,6 +3844,9 @@
           "x:fp16:ND:dense::none"
         ],
         [
+          "x:fp32:ND:dense::none"
+        ],
+        [
           "x:bool:ND:none::none"
         ]
       ],
@@ -3873,9 +3876,9 @@
       },
       "source_ref": {
         "repository": "cann/ops-math",
-        "revision": "28dd9a64a56dcd5e27bfe0c6e9c935bd3e5e3dd1",
+        "revision": "7d6b3fabf77952a161279d11b89c530351bdf6f1",
         "relative_path": "conversion/pad_v3/op_api/aclnn_constant_pad_nd.cpp",
-        "source_sha256": "1168a8db9bd1fcacbf56a9ed17356a82c3b9e5bc1cc11bf4f7e1a40f65055b7d"
+        "source_sha256": "9a64662b81ebcffcf75c9509aba2b199a6e5164eb777c704ca43b4b51bd40382"
       },
       "graph_motif": "sp_pad_constant",
       "vllm_ascend_track": "merged",
@@ -3883,7 +3886,7 @@
       "required_mechanism_id": "",
       "vllm_ascend_ref": "vllm_ascend/ops/linear_op.py:218",
       "op_plugin_ref": "op_plugin/ops/opapi/ConstantPadNdKernelNpuOpApi.cpp:91",
-      "cann_check_params_ref": "ops-math/conversion/pad_v3/op_api/aclnn_constant_pad_nd.cpp:357",
+      "cann_check_params_ref": "ops-math/conversion/pad_v3/op_api/aclnn_constant_pad_nd.cpp:89-104",
       "device_kernel_expansion": [
         "MemSet",
         "PadV3",
@@ -3895,6 +3898,9 @@
         ],
         [
           "y:fp16:ND"
+        ],
+        [
+          "y:fp32:ND"
         ],
         [
           "y:bool:ND"
@@ -3915,8 +3921,8 @@
       ],
       "allow_bias": true,
       "require_no_bias": false,
-      "probe_signature_sha256": "060cdc5714ad5bda1e3bd3b008b03f6e7462bcd32159b884d738560f4880e34c",
-      "probe_domain_note": "BF16/FP16 sp_pad > 0 expands to MemSet + PadV3; sp_pad == 0 is 0 PadV3; live_silicon_observed=MemSet,PadV3",
+      "probe_signature_sha256": "0b4ebbfd2da4fe17c8ffd0611845f1411ffe8fe3065380c8463901f08cff380e",
+      "probe_domain_note": "A3 9362 CANN 9.3.0 torch_npu 2.10.0.post7: BF16 [1,6144] and FP32 [1,128] padded to four rows launch MemSet + PadV3 with unchanged dtype. No padding when divisible. Signature covers ordered ConstantPadNd kernel names, types and input/output shapes, dtypes, formats.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -4055,6 +4061,10 @@
           "q:int8:ND:dense::none",
           "k:int8:ND:dense::none",
           "v:int8:ND:dense::none"
+        ],
+        [
+          "x:fp32:ND:dense::none",
+          "z:fp32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -4115,6 +4125,9 @@
         ],
         [
           "out:int8:ND"
+        ],
+        [
+          "y:fp32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -4133,7 +4146,7 @@
       "allow_bias": true,
       "require_no_bias": false,
       "probe_signature_sha256": "47b9056f065ec8948536b013b2eaf58c020be275a01141bdc5f3877bc4a71dd9",
-      "probe_domain_note": "Tensor concatenation launching ConcatD (paired separately with aclnnInplaceZero -> ZerosLike); live_silicon_observed=ConcatD",
+      "probe_domain_note": "Tensor concatenation launching ConcatD (paired separately with aclnnInplaceZero -> ZerosLike); live_silicon_observed=ConcatD CANN 9.3.0 aclnn_cat.cpp:49-97,546-552 admits DT_FLOAT for both dense inputs and the output. MC2 reads a cached zero slice (moe_utils.py:452-485), with no per-step fill.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -4610,6 +4623,21 @@
           "q:fp16:ND:dense::none",
           "k:fp16:ND:dense::none",
           "v:fp16:ND:dense::none"
+        ],
+        [
+          "q:bf16:ND:dense::none",
+          "k:bf16:ND:dense::none",
+          "v:bf16:ND:dense::none"
+        ],
+        [
+          "q:fp16:ND:dense::none",
+          "k:fp16:ND:dense::none",
+          "v:fp16:ND:dense::none"
+        ],
+        [
+          "q:bf16:ND:dense::none",
+          "k:int8:ND:per_channel_int8::fp32",
+          "v:int8:ND:per_channel_int8::fp32"
         ]
       ],
       "shape_constraints": {
@@ -4667,6 +4695,18 @@
         ],
         [
           "out:fp16:TND"
+        ],
+        [
+          "out:bf16:ND",
+          "softmax_lse:fp32:ND"
+        ],
+        [
+          "out:fp16:ND",
+          "softmax_lse:fp32:ND"
+        ],
+        [
+          "out:bf16:ND",
+          "softmax_lse:fp32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -4700,6 +4740,58 @@
           "attention_out::ND:@0"
         ]
       },
+      "tuple_launch_ports": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        {
+          "inputs": [
+            "query::ND:@0",
+            "key::ND:@in0",
+            "value::ND:@in0",
+            "atten_mask:bool:ND:@scalar",
+            "actual_seq_lengths:int64:ND:@rows",
+            "actual_seq_lengths_kv:int64:ND:@rows",
+            "block_table:int32:ND:@rows"
+          ],
+          "outputs": [
+            "attention_out::ND:@0",
+            "softmax_lse:fp32:ND:@1"
+          ]
+        },
+        {
+          "inputs": [
+            "query::ND:@0",
+            "key::ND:@in0",
+            "value::ND:@in0",
+            "atten_mask:bool:ND:@scalar",
+            "actual_seq_lengths:int64:ND:@rows",
+            "actual_seq_lengths_kv:int64:ND:@rows",
+            "block_table:int32:ND:@rows"
+          ],
+          "outputs": [
+            "attention_out::ND:@0",
+            "softmax_lse:fp32:ND:@1"
+          ]
+        },
+        {
+          "inputs": [
+            "query::ND:@0",
+            "key::ND:@in0",
+            "value::ND:@in0",
+            "atten_mask:bool:ND:@scalar",
+            "actual_seq_lengths:int64:ND:@rows",
+            "actual_seq_lengths_kv:int64:ND:@rows",
+            "block_table:int32:ND:@rows"
+          ],
+          "outputs": [
+            "attention_out::ND:@0",
+            "softmax_lse:fp32:ND:@1"
+          ]
+        }
+      ],
       "min_cann_version": "8.0.RC1",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -11430,6 +11522,16 @@
         [
           "output:fp16:ND:dense::none",
           "lse:fp32:ND:dense::none"
+        ],
+        [
+          "output:bf16:ND:dense::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
+        ],
+        [
+          "output:fp16:ND:dense::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -11473,6 +11575,12 @@
         "_pack_dcp_output_lse_kernel"
       ],
       "allowed_output_tuples": [
+        [
+          "send:bf16:ND"
+        ],
+        [
+          "send:fp16:ND"
+        ],
         [
           "send:bf16:ND"
         ],
@@ -11523,6 +11631,12 @@
           "recv:fp16:ND:dense::none",
           "local_output:fp16:ND:dense::none",
           "local_lse:fp32:ND:dense::none"
+        ],
+        [
+          "recv:bf16:ND:dense::none"
+        ],
+        [
+          "recv:fp16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -11571,6 +11685,12 @@
         ],
         [
           "output:fp16:ND"
+        ],
+        [
+          "output:bf16:ND"
+        ],
+        [
+          "output:fp16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -11610,6 +11730,11 @@
         [
           "output_words:int32:ND:none::none",
           "lse:fp32:ND:dense::none"
+        ],
+        [
+          "output_words:int32:ND:none::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -11655,6 +11780,9 @@
       "allowed_output_tuples": [
         [
           "send:int32:ND"
+        ],
+        [
+          "send:int32:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -11674,6 +11802,274 @@
       "require_no_bias": false,
       "probe_signature_sha256": "43fce7ce2f318b05e5027e1326f3fd84938fca4a5356c337b9e5071a30551ac3",
       "probe_domain_note": "Fast pow2-head SFA DCP pack kernel (int32 word-viewed output_words & send per sfa_dcp_exchange.py:197); live_silicon_observed=_pack_token_peer",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a3_triton_sfa_dcp_t1",
+      "abi_id": "_pack_t1_peer",
+      "available_on_device": true,
+      "backend_kind": "triton",
+      "symbol_or_kernel": "_pack_t1_peer",
+      "device_arch": "A3",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "dcp_exchange",
+      "dtype_tuple": [
+        [
+          "output_words:int32:ND:none::none",
+          "lse:fp32:ND:dense::none"
+        ],
+        [
+          "output_words:int32:ND:none::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "f76408ca5744871adfe43a15a31a458d973b45fd",
+        "relative_path": "vllm_ascend/ops/triton/dcp/sfa_dcp_exchange.py",
+        "source_sha256": "e16682dd200c41d9a4b4f90d8792218cd13313a8dfc62bb20c9b5d481c543da6"
+      },
+      "graph_motif": "sfa_dcp_fast_exchange",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/triton/dcp/sfa_dcp_exchange.py:18",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "_pack_t1_peer"
+      ],
+      "allowed_output_tuples": [
+        [
+          "send:int32:ND"
+        ],
+        [
+          "send:int32:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "ae5e9a85eb5cf789c0abf16372a1d471c26125be57e84b83be9fca7c3f46fb2f",
+      "probe_domain_note": "A3 9362 CANN 9.3.0 v0.34.0rc1, two local packets, 32 heads, D=512, T=1. Signature over ordered profiler kernel names, types, I/O shapes, dtypes and formats. Bitwise pack and numerical LSE merge checked by test_dcp_exchange_live_npu.py.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a3_triton_sfa_dcp_tiled",
+      "abi_id": "_pack_token_peer_tiled",
+      "available_on_device": true,
+      "backend_kind": "triton",
+      "symbol_or_kernel": "_pack_token_peer_tiled",
+      "device_arch": "A3",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "dcp_exchange",
+      "dtype_tuple": [
+        [
+          "output_words:int32:ND:none::none",
+          "lse:fp32:ND:dense::none"
+        ],
+        [
+          "output_words:int32:ND:none::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "f76408ca5744871adfe43a15a31a458d973b45fd",
+        "relative_path": "vllm_ascend/ops/triton/dcp/sfa_dcp_exchange.py",
+        "source_sha256": "e16682dd200c41d9a4b4f90d8792218cd13313a8dfc62bb20c9b5d481c543da6"
+      },
+      "graph_motif": "sfa_dcp_fast_exchange",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/triton/dcp/sfa_dcp_exchange.py:104",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "_pack_token_peer_tiled"
+      ],
+      "allowed_output_tuples": [
+        [
+          "send:int32:ND"
+        ],
+        [
+          "send:int32:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "e6b0f843d3e02dfa1752cbc12cf133926627460c9d3c3c0b059bc3b6ce3f91e9",
+      "probe_domain_note": "A3 9362 CANN 9.3.0 v0.34.0rc1, two local packets, 128 heads, D=512, T=1,4. Ordered profiler kernel names, types, I/O shapes, dtypes and formats in test_dcp_exchange_live_npu.py.",
+      "min_cann_version": "9.3.0",
+      "max_cann_version": null,
+      "verified_cann_versions": [
+        "9.3.0"
+      ],
+      "optional_provider_pkg": null
+    },
+    {
+      "entry_id": "a3_triton_sfa_dcp_merge",
+      "abi_id": "_fused_merge_kernel",
+      "available_on_device": true,
+      "backend_kind": "triton",
+      "symbol_or_kernel": "_fused_merge_kernel",
+      "device_arch": "A3",
+      "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
+      "role": "dcp_exchange",
+      "dtype_tuple": [
+        [
+          "partial_out:bf16:ND:dense::none",
+          "partial_lse:fp32:ND:dense::none"
+        ]
+      ],
+      "shape_constraints": {
+        "k_min": 0,
+        "k_max_exclusive": 0,
+        "n_max_inclusive": 0,
+        "require_even_n": false,
+        "require_even_k_for_fp4": false,
+        "require_even_n_for_fp4_transb": false,
+        "require_m_divisible_by_ws": false,
+        "max_comm_bytes_formula": "none",
+        "hidden_allowed_set": [],
+        "hidden_range": [
+          0,
+          0
+        ],
+        "hidden_divisibility": 0,
+        "inter_min": 0,
+        "inter_max": 0,
+        "inter_divisibility": 0,
+        "topk_range": [
+          0,
+          0
+        ],
+        "max_shared_experts_per_rank": -1
+      },
+      "source_ref": {
+        "repository": "vllm-project/vllm-ascend",
+        "revision": "f76408ca5744871adfe43a15a31a458d973b45fd",
+        "relative_path": "vllm_ascend/ops/triton/dcp/sfa_dcp_merge.py",
+        "source_sha256": "25c90cd2f5374ecc8de5fae599e5f869eb802d1f6f7eda7687ff3bbb07943f6d"
+      },
+      "graph_motif": "sfa_dcp_fast_exchange",
+      "vllm_ascend_track": "merged",
+      "required_stack_pass_id": "",
+      "required_mechanism_id": "",
+      "vllm_ascend_ref": "vllm_ascend/ops/triton/dcp/sfa_dcp_merge.py:24",
+      "op_plugin_ref": "",
+      "cann_check_params_ref": "",
+      "device_kernel_expansion": [
+        "_fused_merge_kernel"
+      ],
+      "allowed_output_tuples": [
+        [
+          "out:fp32:ND"
+        ]
+      ],
+      "allowed_rank_placements": [
+        "local"
+      ],
+      "allowed_world_sizes": [
+        1
+      ],
+      "allowed_activations": [
+        "none"
+      ],
+      "allowed_model_scopes": [
+        "draft",
+        "target"
+      ],
+      "allow_bias": true,
+      "require_no_bias": false,
+      "probe_signature_sha256": "0211e5413db95abbeb041c67f8b50de9d326c895b31c48fce15eb7c901afc549",
+      "probe_domain_note": "A3 9362 CANN 9.3.0 v0.34.0rc1, two local packets, 32 heads, D=512, T=1,4. Signature over ordered profiler kernel names, types, I/O shapes, dtypes and formats. Bitwise pack and numerical LSE merge checked by test_dcp_exchange_live_npu.py.",
       "min_cann_version": "9.3.0",
       "max_cann_version": null,
       "verified_cann_versions": [
@@ -13418,6 +13814,16 @@
         [
           "output:fp16:ND:dense::none",
           "lse:fp32:ND:dense::none"
+        ],
+        [
+          "output:bf16:ND:dense::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
+        ],
+        [
+          "output:fp16:ND:dense::none",
+          "softmax_max:fp32:ND:dense::none",
+          "softmax_sum:fp32:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -13461,6 +13867,12 @@
         "_pack_dcp_output_lse_batched_kernel"
       ],
       "allowed_output_tuples": [
+        [
+          "send:bf16:ND"
+        ],
+        [
+          "send:fp16:ND"
+        ],
         [
           "send:bf16:ND"
         ],
@@ -22540,6 +22952,9 @@
         [
           "x1:bf16:ND",
           "x2:bf16:ND"
+        ],
+        [
+          ":bf16:ND"
         ]
       ],
       "shape_constraints": {
@@ -22597,6 +23012,10 @@
         ],
         [
           "y:bf16:ND"
+        ],
+        [
+          "conv_input:bf16:ND",
+          "gate_residual:bf16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -26242,6 +26661,9 @@
         [
           "x1:bf16:ND",
           "x2:bf16:ND"
+        ],
+        [
+          ":bf16:ND"
         ]
       ],
       "shape_constraints": {
@@ -26299,6 +26721,10 @@
         ],
         [
           "y:bf16:ND"
+        ],
+        [
+          "conv_input:bf16:ND",
+          "gate_residual:bf16:ND"
         ]
       ],
       "allowed_rank_placements": [
@@ -31115,6 +31541,12 @@
           "recv:fp16:ND:dense::none",
           "local_output:fp16:ND:dense::none",
           "local_lse:fp32:ND:dense::none"
+        ],
+        [
+          "recv:bf16:ND:dense::none"
+        ],
+        [
+          "recv:fp16:ND:dense::none"
         ]
       ],
       "shape_constraints": {
@@ -31158,6 +31590,12 @@
         "_fused_dcp_lse_combine_head_scatter_kernel"
       ],
       "allowed_output_tuples": [
+        [
+          "output:bf16:ND"
+        ],
+        [
+          "output:fp16:ND"
+        ],
         [
           "output:bf16:ND"
         ],

@@ -147,22 +147,22 @@ def _realize_unary_logical(
     if producer is None:
         return node, ()
     outputs = produced_values_logical(producer)
-    port = next((v for v in outputs if str(v["output"]) == str(source.output)), outputs[0] if source.output == 0 and outputs else None)
-    if port is None or "layout" not in port or not source.layout.elements:
+    port = next((v for v in outputs if str(v.output) == str(source.output)), outputs[0] if source.output == 0 and outputs else None)
+    if port is None or not source.layout.elements:
         return node, ()
-    parent, dense = port["layout"], TensorLayout.contiguous(source.layout.storage_shape)
-    if tuple(parent["shape"]) != dense.shape or tuple(parent["strides"]) != dense.strides or parent["offset"] != 0:
+    parent, dense = port.layout, TensorLayout.contiguous(source.layout.storage_shape)
+    if parent.shape != dense.shape or parent.strides != dense.strides or parent.offset != 0:
         return node, ()
     if not producer.ports.tensor_outputs and producer.ports.output_layout.present:
         ol = producer.ports.output_layout.value
         if (ol.strides and ol.strides != dense.strides) or ol.offset != 0:
             return node, ()
-    op_dtype = node_primary_dtype(node).value
-    if _canonical_dtype(source.dtype) != _canonical_dtype(port["dtype"]) or (
-        _canonical_dtype(source.dtype) != _canonical_dtype(op_dtype) and (destination is not None or not source.layout.is_contiguous)
+    op_dtype = node_primary_dtype(node)
+    if source.dtype != port.dtype or (
+        source.dtype != op_dtype and (destination is not None or not source.layout.is_contiguous)
     ):
         return node, ()
-    source_port = str(port["output"])
+    source_port = str(port.output)
     node = replace(node, ports=replace(
         node.ports, source_output=Slot.of(PortName(source_port)),
         input_bindings=Slot.of((PortBindingRecord(NodeId(source.producer), PortName(source_port)),)),
@@ -172,7 +172,7 @@ def _realize_unary_logical(
         return replace(node, ports=replace(node.ports, tensor_outputs=(replace(output, data_version=Slot.of(destination.state_version.value_or(0) + 1)),))), ()
     realization = AffinePortRealization(
         source_port, Slot.of(affine_index(source.layout, source.dtype)),
-        required_dtype=_port_dtype(port["dtype"]) if _canonical_dtype(source.dtype) == _canonical_dtype(op_dtype) else _port_dtype(op_dtype),
+        required_dtype=op_dtype,
         intent="dense_copy", materialize_as_strided=materialize_as_strided,
     )
     if destination is None:

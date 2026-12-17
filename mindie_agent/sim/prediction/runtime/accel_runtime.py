@@ -41,7 +41,6 @@ class NativeRuntime(Protocol):
     _native_active: int
     _native_seqs: set[int]
     _native_slots: dict[int, int]
-    _partial_placed_live: dict[str, int]
     _periodic_runs: dict[_RunId, _PeriodicRun]
     _placed_active: int
     _promises: dict[int, Event]
@@ -79,24 +78,3 @@ class NativeRuntime(Protocol):
     def _wake(self, event: Event, *, native: bool = False) -> None: ...
     def accel_status(self) -> JsonObject: ...
     def fifo_resource_names(self) -> frozenset[str]: ...
-
-
-def coupled_placement_proportional(engine: NativeRuntime, task: _Task) -> bool:
-    """True when multi-unit resources on a coupled task have proportional widths."""
-    if not (task.coupled and task.placement and len(task.remaining) > 1):
-        return True
-    partial_live = engine._partial_placed_live
-    first_u = first_tot = 0
-    for name in task.remaining:
-        res_obj = engine.resources[name]
-        if res_obj.units <= 1:
-            continue
-        units = task.placement.get(name)
-        if units is None and (not partial_live or name not in partial_live):
-            continue
-        u_len = res_obj.units if units is None else len(units)
-        if first_tot == 0:
-            first_u, first_tot = u_len, res_obj.units
-        elif u_len * first_tot != first_u * res_obj.units:
-            return False
-    return True

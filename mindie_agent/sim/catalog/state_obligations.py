@@ -430,7 +430,7 @@ def scheduled_call_outputs(
         by_replica.setdefault(call.replica, []).append(call)
     for replica, views in _request_batches(request):
         active = tuple(v for v in views if not v.padding and v.q_len > 0)
-        rows = sum(v.q_len for v in views if v.phase == "prefill")
+        rows = sum(v.q_len for v in active) if any(v.phase == "prefill" for v in active) else 0
         if chunk == 32 and parallel.pcp == 1 and rows and model.activation_dtype == "bf16":
             for layer in sorted(layers.intersection(range(len(plans)))):
                 plan = plans[layer]

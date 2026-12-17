@@ -46,8 +46,10 @@ from mindie_agent.sim.ir.logical_graph import (
     LogicalOpNode,
     LogicalRole,
     PortFourLayerGeometry,
+    SourceBoundaryKind,
     StateAliasSpec,
     StateTransactionOp,
+    TensorSpec,
 )
 from mindie_agent.sim.ir.op_semantics import (
     OpAlgebraicSemantics,
@@ -190,6 +192,7 @@ class NormParams:
     has_weight: bool = True
     has_norm_bias: bool = False
     output_dtype: Slot[DTypeCode] = EMPTY_SLOT
+    primary_output: PortName = _DEFAULT_OUTPUT_PORT
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +255,7 @@ class SparseIndexerParams:
     semantics: Slot[op_semantics.SparseIndexerSemantics] = EMPTY_SLOT
     native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT
     msa_head_major: bool = False
+    output_ports: Slot[tuple[PortName, PortName]] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +370,7 @@ class MoeRoutingParams:
     semantics: Slot[op_semantics.MoeRoutingSemantics] = EMPTY_SLOT
     native_call: Slot[op_domain_contracts.NativeCallDeclaration] = EMPTY_SLOT
     extra_outputs: tuple[op_domain_contracts.TensorGeometry, ...] = ()
+    primary_output: PortName = _DEFAULT_OUTPUT_PORT
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,18 +435,51 @@ class InferredTensor:
 
 
 @dataclass(frozen=True, slots=True)
-class _EmittedRecord:
-    node: LogicalOpNode
+class SsaOpSpec:
+    """Inputs to one SSA definition, before publication or graph admission.
+
+    A primitive owns its bindings and defaults. Stack-specific declarations
+    may refine them before the builder constructs the logical node. The
+    builder alone supplies placement, capture intent, transactions and
+    events. Source obligations and provenance belong to later admission.
+    """
+
+    op_id: str
+    semantic_kind: op_enums.KernelFamily
+    role: LogicalRole
+    logical_inputs: tuple[TensorSpec, ...]
+    logical_outputs: tuple[TensorSpec, ...]
+    data_deps: tuple[str, ...]
+    control_deps: tuple[str, ...]
+    quant_role: op_enums.QuantRole
+    semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT
+    input_producers: tuple[tuple[int, str, str], ...] = ()
+    logical_attrs: op_domain_contracts.LogicalOpAttributes = op_domain_contracts.EMPTY_LOGICAL_OP_ATTRIBUTES
+    ports: op_contracts.OpPortContract = op_contracts.EMPTY_OP_PORT_CONTRACT
+    quant: op_contracts.OpQuantContract = op_contracts.EMPTY_OP_QUANT_CONTRACT
+    sharding: op_contracts.OpShardingContract = op_contracts.EMPTY_OP_SHARDING_CONTRACT
+    execution: op_execution_contracts.OpExecutionContract = op_execution_contracts.EMPTY_OP_EXECUTION_CONTRACT
+    capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT
+    requests: tuple[str, ...] = ()
+    stream: str = ""
+    source_boundary: SourceBoundaryKind = ""
+    contraction_members: tuple[LogicalOpNode, ...] = ()
+    speculative_role: Slot[leaf_linkage.SpeculativeRole] = EMPTY_SLOT
+    port_geometries: tuple[PortFourLayerGeometry, ...] = ()
+    state_aliases: tuple[StateAliasSpec, ...] = ()
+    padding_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
+    is_component_exit: bool = False
+    published_call_output_port: Slot[str] = EMPTY_SLOT
+
+
+@dataclass(frozen=True, slots=True)
+class _PrimitiveCall:
+    spec: SsaOpSpec
     params: Slot[SsaPrimitiveParams]
     inputs: tuple[tuple[PortName, TensorValue], ...]
     outputs: tuple[TensorValue, ...]
     realizations: tuple[AffinePortRealization, ...]
     recipe: str
-    stream: str = ""
-    capture: Slot[op_contracts.PhysicalCaptureDeclaration] = EMPTY_SLOT
-    port_geometries: tuple[PortFourLayerGeometry, ...] = ()
-    state_aliases: tuple[StateAliasSpec, ...] = ()
     state_transactions: tuple[StateTransactionOp, ...] = ()
     cross_stream_events: tuple[CrossStreamEventSpec, ...] = ()
-    padding_plan: Slot[ExplicitPaddingPlan] = EMPTY_SLOT
     capture_intent: Slot[CaptureIntentSpec] = EMPTY_SLOT

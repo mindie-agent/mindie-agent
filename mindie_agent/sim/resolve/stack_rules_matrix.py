@@ -22,10 +22,25 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final, Literal
 
 StackTrackId = Literal["rc1", "nightly"]
+StackFrameworkId = Literal["vllm_ascend", "qwen4_a5", "diffusion_native", "ideal_target", "raw_eager"]
+StackReleaseId = Literal["legacy_rc1", "rc1", "nightly", "mounted_dev", "qwen4_preview"]
+PolicyMechanismKind = Literal[
+    "attention",
+    "mla",
+    "moe",
+    "linear",
+    "sp_norm",
+    "speculation",
+    "capture",
+    "quant_cache",
+]
+SourceBlobRole = Literal["caller_context", "communicator", "dispatcher", "config", "kernel"]
 ArchFamilyId = Literal["A2", "A3", "A5"]
 StackDomainId = Literal["llm", "vlm", "diffusion"]
 TraitKind = Literal[
@@ -139,6 +154,237 @@ class CommCapabilityRule:
     allows_pp_gt_1: bool
     aclnn_symbol: str
     source_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicabilityDomain:
+    """Static applicability domain selector: workload domain + Ascend arch family."""
+
+    workload_domain: StackDomainId = "llm"
+    arch_family: ArchFamilyId = "A3"
+
+
+@dataclass(frozen=True, slots=True)
+class StackPolicyKey:
+    """Versioned policy lookup key: ``(framework, release, applicability_domain)``."""
+
+    framework: StackFrameworkId
+    release: StackReleaseId
+    applicability_domain: ApplicabilityDomain
+
+
+@dataclass(frozen=True, slots=True)
+class SourceBlobAnchor:
+    """Git blob SHA-1 anchor for one source file in an upstream stack call chain."""
+
+    relative_path: str
+    blob_sha1: str
+    role: SourceBlobRole
+
+
+@dataclass(frozen=True, slots=True)
+class StackReleaseManifest:
+    """Immutable stack release metadata distinguishing pin, commit HEAD, and file blob anchors."""
+
+    framework: StackFrameworkId
+    release_id: StackReleaseId
+    release_pin: str
+    head_commit: str
+    upstream_version: str
+    parent_release_id: StackReleaseId | None
+    file_anchors: tuple[SourceBlobAnchor, ...]
+    source_ref: str
+    supports_fused_gdn_prepare: bool = True
+
+    def anchor_for(self, relative_path: str) -> SourceBlobAnchor | None:
+        """Return the ``SourceBlobAnchor`` registered for ``relative_path``, or None."""
+        for anchor in self.file_anchors:
+            if anchor.relative_path == relative_path:
+                return anchor
+        return None
+
+
+ASCEND_FORWARD_CONTEXT_PATH: Final[str] = "vllm_ascend/ascend_forward_context.py"
+NPU_COMMUNICATOR_PATH: Final[str] = "vllm_ascend/distributed/device_communicators/npu_communicator.py"
+TOKEN_DISPATCHER_PATH: Final[str] = "vllm_ascend/ops/fused_moe/token_dispatcher.py"
+ASCEND_FORWARD_CONTEXT_BLOB: Final[str] = "a7b71ec672fc24d4ce0470f87900af3f529fe149"
+MOUNTED_NPU_COMMUNICATOR_BLOB: Final[str] = "1badce14a93e00c6f387775dd9c9233bbe39b7da"
+MOUNTED_TOKEN_DISPATCHER_BLOB: Final[str] = "f7194cb092dcf303fa5729f0f74d3628c1c0b46d"
+MOUNTED_VLLM_ASCEND_HEAD: Final[str] = "90f2e7b9114a0708b1b5e559a8d10e472aaac88c"
+MOUNTED_VLLM_ASCEND_VERSION: Final[str] = "0.19.1rc2.dev4080+g90f2e7b91"
+
+_FWD_CONTEXT_SHARED_ANCHOR: Final[SourceBlobAnchor] = SourceBlobAnchor(
+    relative_path=ASCEND_FORWARD_CONTEXT_PATH,
+    blob_sha1=ASCEND_FORWARD_CONTEXT_BLOB,
+    role="caller_context",
+)
+
+STACK_RELEASE_MANIFESTS: Final[Mapping[tuple[StackFrameworkId, StackReleaseId], StackReleaseManifest]] = (
+    MappingProxyType({
+    # The original v0.19 profile is a version label only. It must never
+    # inherit the commit or capture capabilities of the newer RC1 image.
+    ("vllm_ascend", "legacy_rc1"): StackReleaseManifest(
+        framework="vllm_ascend",
+        release_id="legacy_rc1",
+        release_pin="v0.19.0rc1",
+        head_commit="",
+        upstream_version="0.19.0rc1",
+        parent_release_id=None,
+        file_anchors=(),
+        source_ref="vllm-ascend@v0.19.0rc1:vllm_ascend/ascend_config.py",
+        supports_fused_gdn_prepare=False,
+    ),
+    ("vllm_ascend", "rc1"): StackReleaseManifest(
+        framework="vllm_ascend",
+        release_id="rc1",
+        release_pin="v0.34.0rc1@f76408ca",
+        head_commit="f76408ca5744871adfe43a15a31a458d973b45fd",
+        upstream_version="0.34.0rc1",
+        parent_release_id=None,
+        file_anchors=(
+            _FWD_CONTEXT_SHARED_ANCHOR,
+            SourceBlobAnchor("vllm_ascend/ascend_config.py", "08e0a9ef9ce049fdb686d65706fa331409b8cf76", "config"),
+            SourceBlobAnchor("vllm_ascend/device/hardware_profile.py", "df261eedd0a5be79be5cfe123105fd23be887207", "config"),
+        ),
+        source_ref="vllm-ascend@f76408ca5744871adfe43a15a31a458d973b45fd:vllm_ascend/ascend_config.py",
+        supports_fused_gdn_prepare=False,
+    ),
+    ("vllm_ascend", "nightly"): StackReleaseManifest(
+        framework="vllm_ascend",
+        release_id="nightly",
+        release_pin="nightly-main@a28bbccfd",
+        head_commit="a28bbccfd",
+        upstream_version="main",
+        parent_release_id="rc1",
+        file_anchors=(_FWD_CONTEXT_SHARED_ANCHOR,),
+        source_ref="vllm-ascend@main:vllm_ascend/ascend_config.py",
+    ),
+    ("vllm_ascend", "mounted_dev"): StackReleaseManifest(
+        framework="vllm_ascend",
+        release_id="mounted_dev",
+        release_pin=MOUNTED_VLLM_ASCEND_VERSION,
+        head_commit=MOUNTED_VLLM_ASCEND_HEAD,
+        upstream_version=MOUNTED_VLLM_ASCEND_VERSION,
+        parent_release_id="nightly",
+        file_anchors=(
+            _FWD_CONTEXT_SHARED_ANCHOR,
+            SourceBlobAnchor(
+                relative_path=NPU_COMMUNICATOR_PATH,
+                blob_sha1=MOUNTED_NPU_COMMUNICATOR_BLOB,
+                role="communicator",
+            ),
+            SourceBlobAnchor(
+                relative_path=TOKEN_DISPATCHER_PATH,
+                blob_sha1=MOUNTED_TOKEN_DISPATCHER_BLOB,
+                role="dispatcher",
+            ),
+        ),
+        source_ref="vllm-ascend@90f2e7b91:vllm_ascend/ascend_forward_context.py",
+    ),
+    ("vllm_ascend", "qwen4_preview"): StackReleaseManifest(
+        framework="vllm_ascend",
+        release_id="qwen4_preview",
+        release_pin="qwen4-35b-a3b@cd01a021",
+        head_commit="cd01a021",
+        upstream_version="qwen4-preview",
+        parent_release_id="nightly",
+        file_anchors=(_FWD_CONTEXT_SHARED_ANCHOR,),
+        source_ref="vllm-ascend@cd01a021:vllm_ascend/ops/triton/qwen4_exp/hc.py",
+        supports_fused_gdn_prepare=False,
+    ),
+    ("qwen4_a5", "rc1"): StackReleaseManifest(
+        framework="qwen4_a5",
+        release_id="rc1",
+        release_pin="v0.34.0rc1@f76408ca",
+        head_commit="f76408ca",
+        upstream_version="0.19.0rc1",
+        parent_release_id=None,
+        file_anchors=(),
+        source_ref="vllm-ascend@main:vllm_ascend/ops/triton/qwen4_exp/hc.py",
+        supports_fused_gdn_prepare=False,
+    ),
+    ("qwen4_a5", "nightly"): StackReleaseManifest(
+        framework="qwen4_a5",
+        release_id="nightly",
+        release_pin="nightly-main@a28bbccfd",
+        head_commit="a28bbccfd",
+        upstream_version="main",
+        parent_release_id="rc1",
+        file_anchors=(),
+        source_ref="vllm-ascend@main:vllm_ascend/ops/triton/qwen4_exp/hc.py",
+    ),
+    ("qwen4_a5", "qwen4_preview"): StackReleaseManifest(
+        framework="qwen4_a5",
+        release_id="qwen4_preview",
+        release_pin="qwen4-35b-a3b@cd01a021",
+        head_commit="cd01a021",
+        upstream_version="qwen4-preview",
+        parent_release_id="nightly",
+        file_anchors=(),
+        source_ref="vllm-ascend@cd01a021:vllm_ascend/ops/triton/qwen4_exp/hc.py",
+        supports_fused_gdn_prepare=False,
+    ),
+    ("diffusion_native", "rc1"): StackReleaseManifest(
+        framework="diffusion_native",
+        release_id="rc1",
+        release_pin="mindie-sd@rc1",
+        head_commit="rc1",
+        upstream_version="1.0.0",
+        parent_release_id=None,
+        file_anchors=(),
+        source_ref="mindie-sd@main:mindiesd/layers/attention/sparse_attention.py",
+    ),
+    ("diffusion_native", "nightly"): StackReleaseManifest(
+        framework="diffusion_native",
+        release_id="nightly",
+        release_pin="mindie-sd@nightly",
+        head_commit="main",
+        upstream_version="1.0.0+nightly",
+        parent_release_id="rc1",
+        file_anchors=(),
+        source_ref="mindie-sd@main:mindiesd/layers/attention/sparse_attention.py",
+    ),
+    ("ideal_target", "rc1"): StackReleaseManifest(
+        framework="ideal_target",
+        release_id="rc1",
+        release_pin="ideal-target",
+        head_commit="ideal-target",
+        upstream_version="1.0.0",
+        parent_release_id=None,
+        file_anchors=(),
+        source_ref="vllm-ascend@main:vllm_ascend/ascend_config.py#ideal_target",
+    ),
+    ("ideal_target", "nightly"): StackReleaseManifest(
+        framework="ideal_target",
+        release_id="nightly",
+        release_pin="ideal-target",
+        head_commit="ideal-target",
+        upstream_version="1.0.0",
+        parent_release_id="rc1",
+        file_anchors=(),
+        source_ref="vllm-ascend@main:vllm_ascend/ascend_config.py#ideal_target",
+    ),
+    ("raw_eager", "rc1"): StackReleaseManifest(
+        framework="raw_eager",
+        release_id="rc1",
+        release_pin="raw-eager",
+        head_commit="raw-eager",
+        upstream_version="1.0.0",
+        parent_release_id=None,
+        file_anchors=(),
+        source_ref="torch_npu@main:torch_npu/npu/graphs.py",
+    ),
+    ("raw_eager", "nightly"): StackReleaseManifest(
+        framework="raw_eager",
+        release_id="nightly",
+        release_pin="raw-eager",
+        head_commit="raw-eager",
+        upstream_version="1.0.0",
+        parent_release_id="rc1",
+        file_anchors=(),
+        source_ref="torch_npu@main:torch_npu/npu/graphs.py",
+    ),
+}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -825,17 +1071,34 @@ STRUCTURAL_FAMILY_CAPABILITY_RULES: Final[tuple[StructuralFamilyCapabilityRule, 
 )
 
 __all__ = [
+    "ASCEND_FORWARD_CONTEXT_BLOB",
+    "ASCEND_FORWARD_CONTEXT_PATH",
     "COMM_CAPABILITY_RULES",
+    "MOUNTED_NPU_COMMUNICATOR_BLOB",
+    "MOUNTED_TOKEN_DISPATCHER_BLOB",
+    "MOUNTED_VLLM_ASCEND_HEAD",
+    "MOUNTED_VLLM_ASCEND_VERSION",
+    "NPU_COMMUNICATOR_PATH",
     "QUANT_CAPABILITY_RULES",
+    "STACK_RELEASE_MANIFESTS",
     "STRUCTURAL_FAMILY_CAPABILITY_RULES",
+    "TOKEN_DISPATCHER_PATH",
     "TRAIT_IMPLEMENTATION_RULES",
+    "ApplicabilityDomain",
     "ArchFamilyId",
     "CommCapabilityRule",
     "ConstraintKind",
     "ConstraintSeverity",
+    "PolicyMechanismKind",
     "QuantCapabilityRule",
     "RuleMinTrack",
+    "SourceBlobAnchor",
+    "SourceBlobRole",
     "StackDomainId",
+    "StackFrameworkId",
+    "StackPolicyKey",
+    "StackReleaseId",
+    "StackReleaseManifest",
     "StackTrackId",
     "StructuralFamilyCapabilityRule",
     "TraitImplementationRule",

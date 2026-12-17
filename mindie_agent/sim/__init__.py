@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from .resolve import (
         resolve_step as resolve_step,
     )
-    from .resolve.runtime_bridge import RuntimeBridgeBundle
+    from .resolve.deployment import Deployment
     from .schema.json_wire import JsonTree
     from .schema.runtime_contracts import Case
     from .schema.step import StepRequest
@@ -269,10 +269,10 @@ class _ExecutionSubpackage(_HookedSimModule):
 class _LazyDiffusionCapsule:
     """Lazy diffusion frontend capsule registered onto ``sim.frontend.driver`` on import."""
 
-    def build_diffusion_graph(self, step: ResolvedStep, bridge: RuntimeBridgeBundle) -> FrontendBuildResult:
+    def build_diffusion_graph(self, step: ResolvedStep, deployment: Deployment, request: StepRequest) -> FrontendBuildResult:
         from .frontend.diffusion import build_diffusion_graph
 
-        return build_diffusion_graph(step, bridge)
+        return build_diffusion_graph(step, deployment, request)
 
 
 def _default_solve_artifact_writer(

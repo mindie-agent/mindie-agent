@@ -42,7 +42,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.__main__ import main as cli_main
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.analyze.measured_supply import R35_IMAGE_SHA, R64_IMAGE_SHA

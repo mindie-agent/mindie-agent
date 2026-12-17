@@ -18,6 +18,14 @@ This repository (`Ascend/MindIE-Agent`) is licensed under the **Mulan Permissive
 - **Native C11 Boundary**: `mindie_agent/sim/prediction/runtime/_engine_accel.c` and `_engine_accel_{abi,core,coupled,rates,submit,terms}.h` (along with test sanitizer harnesses under `tests/sim/runtime/native/`) are 100% first-party C11 sources referencing only standard C/POSIX headers at runtime compilation time; zero prebuilt binaries (`.so`/`.dylib`/`.dll`/`.o`), CUDA sources, or third-party native headers are vendored in this repository or wheel.
 - **Stripped Archive Artifacts**: Tier-3 observation logs (`data/observations/**`), verification archives (`data/verification/**`), raw primitive captures (`data/primitives/captures/**`), legacy examples/tools/archives, and orphaned or host-specific test fixtures were excluded prior to convergence.
 
+## Framework control names
+
+The feature design catalog (`mindie_agent/feature_design/_data/controls.json`) records setting names,
+source locations and first-party mathematical classifications from two Apache-2.0 projects,
+[vLLM](https://github.com/vllm-project/vllm/tree/ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71)
+and [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend/tree/03f5fd86a677e95399dae791d0f5a34d8c60d715).
+No framework implementation, SDK header or binary is distributed with the catalog.
+
 ## Third-Party Dependencies
 
 The following external packages are declared in `pyproject.toml` (not vendored into the repository source tree). When bundled in offline wheelhouses, preserve each upstream distribution's original license and notice files (including YAJL under the `ISC` license where bundled in upstream `ijson` wheels):

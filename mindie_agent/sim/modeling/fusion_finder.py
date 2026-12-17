@@ -48,6 +48,11 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.matrix.dense_leaf import l0c_to_ub_legal
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedLeaf
 from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.sweep.mapreduce import (
+    MIN_GRANTED_WORKERS,
+    map_ordered,
+    resolve_parallel_workers,
+)
 
 from .contracts import FusionOpportunity, MegaKernelFeasibilityProof, ModelingExecution
 from .opportunity_engine import ModelingReplay, kernel_id
@@ -464,6 +469,13 @@ def replay_disjoint_fusions(execution: ModelingExecution, replay: ModelingReplay
     ))
 
 
+def _replay_fusion_pair(
+    task: tuple[PhysicalKernelPlan, FusedLeafProgram],
+) -> tuple[int, tuple[RecordedLeaf, ...]]:
+    plan, program = task
+    return CanonicalOriginSpine.replay_resident_phases(plan, (program,))
+
+
 def search_fusions(execution: ModelingExecution, replay: ModelingReplay) -> FusionSearch:
     candidates = _discover(execution, replay) if replay.discover else ()
     selected = candidates if replay.max_trials == "unlimited" else candidates[:replay.max_trials]
@@ -472,8 +484,16 @@ def search_fusions(execution: ModelingExecution, replay: ModelingReplay) -> Fusi
     total = _total_dram(baseline)
     hits: list[FusionOpportunity] = []
     settled: Mapping[tuple[OccurrenceKey, _Direction, str], int] | None = None
-    for pair in selected:
-        span, leaves = CanonicalOriginSpine.replay_resident_phases(replay.plan, (pair.program,))
+    workers = resolve_parallel_workers(replay.jobs, task_count=len(selected)) if len(selected) > 1 else MIN_GRANTED_WORKERS
+    if workers > MIN_GRANTED_WORKERS:
+        replayed = map_ordered(
+            _replay_fusion_pair,
+            tuple((replay.plan, pair.program) for pair in selected),
+            granted_workers=workers,
+        )
+    else:
+        replayed = [_replay_fusion_pair((replay.plan, pair.program)) for pair in selected]
+    for pair, (span, leaves) in zip(selected, replayed, strict=True):
         if span >= execution.trace.span_ns:
             continue
         after = {leaf.program.occurrence_key: leaf for leaf in leaves}

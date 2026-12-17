@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from itertools import pairwise
 from math import ceil, prod
 from typing import Literal
@@ -58,6 +59,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     RecurrentKernelSpec,
     VectorNormKernelSpec,
 )
+from mindie_agent.sim.ir.op_enums import StepRole
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError, dtype_bytes
@@ -155,6 +157,7 @@ class _Transfer:
     row_bytes: int
     rows: int = 1
     state: bool = False
+    indexed: bool = False
     operand_port: Slot[PortName] = EMPTY_SLOT
 
 
@@ -207,11 +210,17 @@ class _Service:
                 0 if l2 else self.sector_bytes, dram, pipe, operand_port=transfer.operand_port,
             ))
             if rate and dram:
-                state_rate = self.hw.gather_cold_bw(transfer.row_bytes).value_or(0.0) if transfer.state else 0.0
-                seconds += dram / (min(rate, state_rate) if state_rate else rate)
+                ceiling = rate
+                if transfer.state:
+                    surface = self.hw.gather_cold_bw(transfer.row_bytes, scatter=transfer.indexed)
+                    ceiling = min(rate, surface.value_or(rate))
+                seconds += dram / ceiling
                 dram_bytes += dram
         if seconds:
-            caps += (PipeCapTerm(hbm, dram_bytes / seconds / 1_000),)
+            # P01 and the gather surface describe the installed die, while
+            # each transfer is issued by only the current channel owners.
+            active = len(owners) / self.hw.microarch.value.aiv_count
+            caps += (PipeCapTerm(hbm, active * dram_bytes / seconds / MS_PER_SECOND),)
         work = ResourceWorkTerms(mte2_aiv_bytes=dma_bytes) if reading else ResourceWorkTerms(mte3_bytes=dma_bytes)
         return LeafStageSpec(name, work, latency_ms=flag_ns / 1e6, caps=caps,
                              placement=(PipePlacement(pipe, owners),), hbm_accesses=tuple(accesses))
@@ -311,22 +320,24 @@ def _channel_tiles(
         return _arch35_grid(
             params, tokens, batch, cores=len(service.owners), item=ceil(dtype_bytes(spec.dtype)),
             ub_bytes=hw.ub_bytes, line_bytes=hw.l2_sector_bytes,
-            indexed=bool(params.mode == "varlen" or spec.cache_indices or spec.has_initial_state or spec.speculative.present),
+            indexed=bool(params.mode == _ConvMode.VARLEN.value or spec.cache_indices or spec.has_initial_state or spec.speculative.present),
         )
-    if params.mode == "incremental":
+    # Arch22 retains five ring and two output rows in the activation
+    # precision. The rolling SET_FLAG layout also keeps FP32 working rows.
+    bytes_per_channel = (RING_SLOTS + OUT_SLOTS) * ceil(dtype_bytes(spec.dtype)) + CALC_SLOTS * 4
+    ub_limit = (service.hw.microarch.value.ub_bytes - FN_UB_RESERVED_BYTES) // bytes_per_channel
+    available = min(MAX_DIM_TILE_SIZE, ub_limit // DIM_ALIGN_ELEMS * DIM_ALIGN_ELEMS)
+    if available <= 0:
+        raise ValueError("causal_conv_insufficient_ub")
+    if params.mode == _ConvMode.INCREMENTAL.value:
         tile, _, _ = update_geometry(batch, channels, len(service.owners))
-    elif channels <= MAX_DIM_TILE_SIZE:
-        tile = channels
+        tile = min(tile, available)
     else:
-        # Arch22's varlen planner has an independent SET_FLAG buffer layout.
-        bytes_per_channel = (RING_SLOTS + OUT_SLOTS) * 2 + CALC_SLOTS * 4
-        ub_limit = (service.hw.microarch.value.ub_bytes - FN_UB_RESERVED_BYTES) // bytes_per_channel
-        tile = min(MAX_DIM_TILE_SIZE, ub_limit // DIM_ALIGN_ELEMS * DIM_ALIGN_ELEMS)
-        if tile <= 0:
-            raise ValueError("causal_conv_insufficient_ub")
+        tile = min(channels, available)
     tiles = tuple(min(tile, channels - start) for start in range(0, channels, tile))
     blocks = min(tokens, max(1, len(service.owners) // len(tiles)))
-    return _ConvGrid(tiles, blocks, ceil(tokens / blocks))
+    size = _align_up(max(tiles), DIM_ALIGN_ELEMS) * bytes_per_channel + FN_UB_RESERVED_BYTES
+    return _ConvGrid(tiles, blocks, ceil(tokens / blocks), size)
 
 
 def _wave_occupancy(batch: int, tiles: tuple[int, ...], owners: tuple[int, ...]) -> tuple[tuple[int, ...], float]:
@@ -351,7 +362,7 @@ def _rolling_phase(
     if params.has_residual_add:
         reads += (_Transfer(row, tokens, operand_port=residual_port),)
     convolution = service.compute("convolution", alu, owners, sfu=sfu, lane_ratio=lane_ratio)
-    if params.mode == "incremental" and not _uses_arch35(service.hw):
+    if params.mode == _ConvMode.INCREMENTAL.value and not _uses_arch35(service.hw):
         arch = service.hw.microarch.value
         cast_rate = service.hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
         # Cast the ring tap to FP32 before the dependent accumulator update.
@@ -402,48 +413,31 @@ def _fn_history(
     return warm_rows, input_rows
 
 
-def _conv_program(
-    op: PhysicalKernelOp, spec: RecurrentKernelSpec, params: CausalConvParams, service: _Service,
-    *, in_place_state_port: bool = False, kernel_floor_ms: float = 0.0,
-) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...], int, int, int]:
-    lengths = params.seq_lengths or spec.lengths
-    slots = tuple(index.value if index.present else None for index in spec.cache_indices) or (None,) * len(lengths)
-    initial = spec.has_initial_state or (params.mode == "incremental",) * len(lengths)
-    if params.channels < 1 or params.kernel_width < 1 or any(length < 0 for length in lengths):
-        raise ValueError("invalid_causal_conv_geometry")
-    skipped = {params.pad_slot_id, *params.null_block_id.entries}
-    active = Counter(params.active_lengths(spec.lengths, spec.cache_indices))
-    if not active:
-        return (), (), 0, 0, 1
+def _state_rows(
+    spec: RecurrentKernelSpec, tiles: tuple[int, ...], rows: int, port: Slot[PortName],
+) -> tuple[_Transfer, ...]:
+    """Each history row and each channel stripe is an independently addressed DMA."""
+    return tuple(
+        _Transfer(_row_bytes(channels, spec.state_dtype), rows * count, state=True,
+                  indexed=bool(spec.cache_indices), operand_port=port)
+        for channels, count in Counter(tiles).items() if rows
+    )
 
-    input_port = _operand_port(op.input_ports, "x", "input", "activation", "mixed_qkv", "output")
+
+class _ConvMode(StrEnum):
+    VARLEN = "varlen"
+    INCREMENTAL = "incremental"
+
+
+def _rolling_waves(
+    op: PhysicalKernelOp, spec: RecurrentKernelSpec, params: CausalConvParams, service: _Service,
+    active: Counter[int], total_tokens: int, ple_spec_writeback: bool, input_port: Slot[PortName], row: int,
+) -> tuple[_ConvGrid, tuple[int, ...], list[TileWaveSpec]]:
+    """Build separate PLE token waves, ragged Fn tails or rolling Update ownership."""
+    batch = active.total()
+    channels, width = params.channels, params.kernel_width
     output_port = _operand_port(op.output_ports, "y", "output", "out")
     residual_port = _operand_port(op.input_ports, "residual")
-    state_input = _operand_port(op.input_ports, "conv_states", "conv_state", "state", "cache")
-    state_output = _operand_port(op.output_ports, "conv_states", "conv_state", "state", "cache")
-    if in_place_state_port and not state_output.present:
-        state_output = state_input
-    channels, width = params.channels, params.kernel_width
-    row = _row_bytes(channels, spec.dtype)
-    state_row = _row_bytes(channels, spec.state_dtype)
-    history = width - 1
-    history_reads = sum(history for length, slot, has_state in zip(lengths, slots, initial, strict=True)
-                        if length and slot not in skipped and has_state)
-    batch = active.total()
-    verify = (spec.speculative.present and spec.speculative.value.step_role == "target_verify"
-              and params.mode == "incremental")
-    ple_spec_writeback = verify and params.write_state and params.has_residual_add
-    if params.write_state and params.state_history_slots < history:
-        raise ValueError("causal_conv_history_shorter_than_kernel")
-    state_windows = tuple(
-        _Transfer(state_row * min(params.state_history_slots, history + (length - 1 if verify else 0)),
-                  count, state=True, operand_port=state_output)
-        for length, count in active.items()
-    ) if params.write_state else ()
-
-    # Depthwise weights are shared across sequences. Each channel's weights
-    # and rolling state are retained by its AIV owner for the token loop.
-    total_tokens = sum(length * count for length, count in active.items())
     if ple_spec_writeback:
         # Triton _ple_conv_spec_kernel[(T, cdiv(C, BLOCK_C))] evaluates every
         # speculative token in parallel against immutable conv_state, followed
@@ -464,7 +458,7 @@ def _conv_program(
         grid = _channel_tiles(spec, params, total_tokens, batch, service)
         tiles, token_blocks = grid.tiles, grid.token_blocks
         available = service.owners[:grid.block_dim] if _uses_arch35(service.hw) else service.owners
-        if params.mode == "varlen":
+        if params.mode == _ConvMode.VARLEN.value:
             owners, lane_ratio = _wave_occupancy(token_blocks, tiles, available)
             repeats, tail = divmod(total_tokens, token_blocks)
             phases: tuple[WavePhaseSpec, ...] = (
@@ -488,27 +482,75 @@ def _conv_program(
                 # The template carries aggregate work and the stages carry the participating AIV mask.
                 waves.append(TileWaveSpec(len(waves), (active_owners[0],), (phase,), slots_depth=1))
                 start, live = length, live - completed
+    return grid, owners, waves
+
+
+def _conv_program(
+    op: PhysicalKernelOp, spec: RecurrentKernelSpec, params: CausalConvParams, service: _Service,
+    *, in_place_state_port: bool = False, kernel_floor_ms: float = 0.0,
+) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...], int, int, int]:
+    lengths = params.seq_lengths or spec.lengths
+    slots = tuple(index.value if index.present else None for index in spec.cache_indices) or (None,) * len(lengths)
+    initial = spec.has_initial_state or (params.mode == _ConvMode.INCREMENTAL.value,) * len(lengths)
+    if params.channels < 1 or params.kernel_width < 1 or any(length < 0 for length in lengths):
+        raise ValueError("invalid_causal_conv_geometry")
+    skipped = {params.pad_slot_id, *params.null_block_id.entries}
+    active = Counter(params.active_lengths(spec.lengths, spec.cache_indices))
+    if not active:
+        return (), (), 0, 0, 1
+
+    input_port = _operand_port(op.input_ports, "x", "input", "activation", "mixed_qkv", "output")
+    state_input = _operand_port(op.input_ports, "conv_states", "conv_state", "state", "cache")
+    state_output = _operand_port(op.output_ports, "conv_states", "conv_state", "state", "cache")
+    if in_place_state_port and not state_output.present:
+        state_output = state_input
+    channels, width = params.channels, params.kernel_width
+    row = _row_bytes(channels, spec.dtype)
+    state_row = _row_bytes(channels, spec.state_dtype)
+    history = width - 1
+    history_reads = sum(history for length, slot, has_state in zip(lengths, slots, initial, strict=True)
+                        if length and slot not in skipped and has_state)
+    batch = active.total()
+    verify = (spec.speculative.present and spec.speculative.value.step_role == StepRole.TARGET_VERIFY.value
+              and params.mode == _ConvMode.INCREMENTAL.value)
+    ple_spec_writeback = verify and params.write_state and params.has_residual_add
+    if params.write_state and params.state_history_slots < history:
+        raise ValueError("causal_conv_history_shorter_than_kernel")
+    saved_rows = tuple(
+        (min(params.state_history_slots, history + (length - 1 if verify else 0)), count)
+        for length, count in active.items()
+    ) if params.write_state else ()
+
+    # Depthwise weights are shared across sequences. Each channel's weights
+    # and rolling state are retained by its AIV owner for the token loop.
+    total_tokens = sum(length * count for length, count in active.items())
+    grid, owners, waves = _rolling_waves(
+        op, spec, params, service, active, total_tokens, ple_spec_writeback, input_port, row,
+    )
+    tiles, token_blocks = grid.tiles, grid.token_blocks
+    state_windows = _state_rows(spec, tiles, sum(size * count for size, count in saved_rows), state_output)
     workspace = restart_rows = 0
     arch35 = _uses_arch35(service.hw)
     prefix: tuple[LeafStageSpec, ...] = ()
     weight_port = _operand_port(op.input_ports, "weight", "weights")
     bias_port = _operand_port(op.input_ports, "bias")
-    if arch35 and params.mode == "varlen":
+    if arch35 and params.mode == _ConvMode.VARLEN.value:
         # Fn snapshots all warm histories on token block zero. Every
         # participating block then waits before reading its own ring seed.
         history_reads, restart_rows = _fn_history(lengths, slots, initial, skipped, grid, history)
         if spec.has_initial_state:
-            warm = sum(seed for seed, slot in zip(initial, slots, strict=True) if slot not in skipped)
+            warm = sum(seed for n, seed, slot in zip(lengths, initial, slots, strict=True) if n and slot not in skipped)
             lines = params.state_rows or max(len(lengths), max((i + 1 for i in slots if i is not None), default=0))
             area = params.state_history_slots * state_row
             workspace = lines * area
             first = owners[:len(tiles)]
             if warm:
-                snapshot = _Transfer(area, warm, state=True, operand_port=state_input)
+                rows = params.state_history_slots * warm
+                snapshot = _state_rows(spec, tiles, rows, state_input)
+                scratch = tuple(replace(t, indexed=False, operand_port=EMPTY_SLOT) for t in snapshot)
                 prefix = (
-                    service.copy("snapshot_read", "read", (snapshot,), first, flag_ns=service.load_flag_ns),
-                    service.copy("snapshot_write", "write", (replace(snapshot, operand_port=EMPTY_SLOT),), first,
-                                 flag_ns=service.store_flag_ns),
+                    service.copy("snapshot_read", "read", snapshot, first, flag_ns=service.load_flag_ns),
+                    service.copy("snapshot_write", "write", scratch, first, flag_ns=service.store_flag_ns),
                 )
             sync = service.hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
             prefix += (LeafStageSpec("snapshot_sync", latency_ms=sync / NS_PER_MS, keep_empty=True),)
@@ -519,7 +561,7 @@ def _conv_program(
     setup = service.copy("weights_and_history", "read", (
         _Transfer(width * row, operand_port=weight_port),
         _Transfer(row, int(params.has_bias), operand_port=bias_port),
-        _Transfer(state_row, history_reads, state=True, operand_port=state_input),
+        *_state_rows(spec, tiles, history_reads, state_input),
         _Transfer(row, restart_rows, operand_port=input_port),
     ), owners, flag_ns=service.load_flag_ns)
     loads = (*prefix, setup)
@@ -530,7 +572,7 @@ def _conv_program(
             _Transfer(width * row, token_blocks - 1, operand_port=weight_port),
             _Transfer(row, (token_blocks - 1) * params.has_bias, operand_port=bias_port),
         ), owners, l2=True),)
-    if params.mode == "incremental":
+    if params.mode == _ConvMode.INCREMENTAL.value:
         # Packed sequences have two boundary offsets. Cache index, initial
         # state flag and speculative accepted-token offset are optional GM reads.
         packed = any(port.logical_shape and len(port.logical_shape) == 2 and Slot.of(PortName(port.port_name)) == input_port
@@ -540,17 +582,17 @@ def _conv_program(
         scalar_ms = owner_waves * fields * _GM_LOAD_CYCLES * MS_PER_SECOND / service.hw.microarch.value.clock_hz
         loads = (LeafStageSpec("read_sequence_metadata", latency_ms=scalar_ms), *loads)
     if setup_work := params.setup_work(batch):
-        setup_stage = service.compute("rolling_setup", setup_work, owners)
-        if params.mode == "incremental":
-            _, setup_ratio = _wave_occupancy(batch, tiles, owners)
+        setup_owners, setup_ratio = _wave_occupancy(batch, tiles, owners)
+        setup_stage = service.compute("rolling_setup", setup_work, setup_owners, lane_ratio=setup_ratio)
+        if params.mode == _ConvMode.INCREMENTAL.value:
             cast = service.hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
             cast_ms = setup_work * dtype_bytes("fp32") * MS_PER_SECOND / (setup_ratio * cast.value) if cast.found else 0.0
             setup_stage = replace(setup_stage, latency_ms=cast_ms, latency_from_first_service=True)
         loads += (setup_stage,)
-    if ple_spec_writeback and any(transfer.row_bytes for transfer in state_windows):
+    if ple_spec_writeback and state_windows:
         wb_owners, _ = _wave_occupancy(batch, tiles, service.owners)
         wb_reads: tuple[_Transfer, ...] = (
-            _Transfer(state_row, batch * max(0, history - 1), state=True, operand_port=state_input),
+            *_state_rows(spec, tiles, batch * max(0, history - 1), state_input),
             _Transfer(row, total_tokens, operand_port=input_port),
         )
         wb_launch = LeafStageSpec("spec_writeback_launch", latency_ms=kernel_floor_ms, keep_empty=True)
@@ -570,10 +612,10 @@ def _conv_program(
         # Arch35 writes the dead ring slots directly. Arch22 reloads the retained window.
         reloads = tuple(replace(transfer, operand_port=state_input) for transfer in state_windows)
         loads += (service.copy("state_reload", "read", reloads, owners, flag_ns=service.load_flag_ns),)
-    if any(transfer.row_bytes for transfer in state_windows):
+    if state_windows:
         stage = service.copy("state_writeback", "write", state_windows, owners, flag_ns=service.store_flag_ns)
-        if params.mode == "incremental":
-            max_slots = max(transfer.row_bytes // state_row for transfer in state_windows)
+        if params.mode == _ConvMode.INCREMENTAL.value:
+            max_slots = max(size for size, _ in saved_rows)
             startup_ms = _MTE3_STARTUP_CYCLES * MS_PER_SECOND / service.hw.microarch.value.clock_hz
             # Flush the output queue before copying history rows, then drain
             # state writes before the next sequence can reuse the rolling ring.
@@ -599,6 +641,16 @@ def _commit_stages(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, service: _
         stages += (service.compute("state_cast", rows * channels, owners, lane_ratio=lane_ratio),)
     return (*stages, service.copy("state_write", "write", (_Transfer(spec.row_bytes, rows, operand_port=dest),), owners,
                                  l2=spec.dest_l2_resident))
+
+
+def _history_slots(port: TensorPortContract, channels: int) -> int:
+    """Both [slots, history, C] and the transposed [slots, C, history] view are used."""
+    left, right = port.logical_shape[-2:]
+    if right == channels:
+        return left
+    if left == channels:
+        return right
+    raise ValueError("causal_conv_state_channel_mismatch")
 
 
 def _derive_causal_conv_from_vector(
@@ -637,7 +689,7 @@ def _derive_causal_conv_from_vector(
     elif spec.reduction_extent > 0:
         kernel_width = spec.reduction_extent
     elif state_in is not None and len(state_in.logical_shape) >= 2:
-        kernel_width = state_in.logical_shape[-2] + 1
+        kernel_width = _history_slots(state_in, channels) + 1
     else:
         raise ValueError("causal_conv_requires_kernel_width")
 
@@ -660,9 +712,9 @@ def _derive_causal_conv_from_vector(
         lengths = (tokens,) if tokens else ()
 
     if state_in is not None and len(state_in.logical_shape) >= 2:
-        history_slots = state_in.logical_shape[-2]
+        history_slots = _history_slots(state_in, channels)
     elif state_out is not None and len(state_out.logical_shape) >= 2:
-        history_slots = state_out.logical_shape[-2]
+        history_slots = _history_slots(state_out, channels)
     else:
         history_slots = max(0, kernel_width - 1)
 

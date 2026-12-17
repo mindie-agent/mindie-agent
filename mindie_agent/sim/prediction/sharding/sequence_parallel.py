@@ -12,7 +12,8 @@
 
 [Role] Validate the source-selected sequence-parallel declaration, retain the
   local/global token split, and emit ordinary allgather, reduce-scatter and
-  view records for the existing graph/engine path.
+  view records for the existing graph/engine path. Forward shared sparse
+  token selections once across each required pipeline boundary.
 [Invariants] A plan is immutable and is never rescaled after graph construction.
   The explicit source branch keeps valid query rows separate from physical
   graph/SP padding. Allgather output is sliced to the incoming positions rows
@@ -42,6 +43,7 @@ from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.graph_rewriter import (
     PortRef,
     build_def_use_index,
+    replace_all_uses_with,
     replace_subgraph_nodes,
 )
 from mindie_agent.sim.ir.leaf_specs import sequence_right_pad_work
@@ -102,7 +104,7 @@ __all__ = (
     "close_output_logical", "derive_node_link_bytes", "emit_mc2_mask_pad_logical",
     "emit_reduce_scatter_pad_dual_logical", "emit_reduce_scatter_pad_logical",
     "input_shard_dual_logical", "input_shard_logical",
-    "logical_role", "mmrs_eligible", "output_trim_logical",
+    "logical_role", "lower_pipeline_selections", "mmrs_eligible", "output_trim_logical",
     "reduce_scatter_logical", "select", "sequence_parallel_enabled", "tensor_spec",
 )
 
@@ -1387,3 +1389,55 @@ def derive_node_link_bytes(node: LogicalOpNode) -> float:
     if shard_b > 0.0:
         return shard_b
     return _collective_link_bytes(node)
+
+
+def _send_selection(owner: str, source: LogicalOpNode, output: TensorSpec, stage: int) -> LogicalOpNode:
+    axis = Slot.of(AxisName("pp"))
+    return LogicalOpNode(
+        op_id=f"{owner}.pp{stage}_to_{stage + 1}.topk_transfer",
+        semantic_kind="cache_transfer", layer_idx=source.layer_idx, role=source.role,
+        logical_inputs=(output,), logical_outputs=(output,), data_deps=(source.op_id,),
+        control_deps=(), quant_role="collective", stage=stage, requests=source.requests,
+        input_producers=((0, source.op_id, output.name),),
+        logical_attrs=LogicalOpAttributes(group_axis=axis, world_size=Slot.of(2),
+                                          comm_dtype=Slot.of(output.dtype), destination_stage=Slot.of(stage + 1)),
+        sharding=OpShardingContract(
+            group_axis=axis, comm_axis=axis, comm_group_size=Slot.of(2),
+            source_stage=Slot.of(stage), destination_stage=Slot.of(stage + 1),
+            wire_bytes=Slot.of(float(output.logical_bytes)),
+        ),
+        capture_intent=source.capture_intent,
+    )
+
+
+def lower_pipeline_selections(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]:
+    """Forward each shared Top-K result through every boundary with a downstream use."""
+    by_id = {node.op_id: node for node in nodes}
+    destinations: dict[str, int] = {}
+    for consumer in nodes:
+        if consumer.semantic_kind == "cache_transfer":
+            continue
+        for _, producer, port in consumer.input_producers:
+            if port != "sparse_indices" or producer not in by_id:
+                continue
+            owner = by_id[producer]
+            if owner.semantic_kind == "indexer" and consumer.stage > owner.stage:
+                destinations[producer] = max(consumer.stage, destinations.get(producer, 0))
+
+    for producer, last_stage in destinations.items():
+        source = by_id[producer]
+        output = next((p for p in source.logical_outputs if p.name == "sparse_indices"), None)
+        if (output is None or output.dtype != DTypeCode.INT32
+                or not output.shape or output.shape[0] <= 0 or output.logical_bytes <= 0):
+            raise ModelingError(f"pipeline_selection_geometry:{producer}")
+        for stage in range(source.stage, last_stage):
+            send = _send_selection(producer, source, output, stage)
+            cut = next(i for i, n in enumerate(nodes) if n.stage > stage)
+            nodes = replace_all_uses_with(
+                (*nodes[:cut], send, *nodes[cut:]),
+                PortRef(NodeId(source.op_id), PortName(output.name)),
+                PortRef(NodeId(send.op_id), PortName(output.name)),
+                skip_op_ids=tuple(NodeId(n.op_id) for n in (*nodes, send) if n.stage <= stage),
+            )
+            source = send
+    return nodes

@@ -15,12 +15,20 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
+from mindie_agent.contracts.feature_trace import FeatureTraceReport as FeatureTraceReport
+from mindie_agent.contracts.feature_trace import TraceWindow as TraceWindow
 from mindie_agent.contracts.ir.capability import CapabilityGap
 from mindie_agent.contracts.sim_screen import SimScreenEntry as SimScreenEntry
 from mindie_agent.contracts.sim_screen import SimScreenResult as SimScreenResult
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
+
+from .feature_trace_reconcile import reconcile_feature_trace as reconcile_feature_trace
+from .feature_trace_reconcile import verify_feature_trace as verify_feature_trace
+
+JsonScalar: TypeAlias = None | bool | int | float | str
+PlainJsonValue: TypeAlias = JsonScalar | list["PlainJsonValue"] | dict[str, "PlainJsonValue"]
 
 DeploymentMode = Literal["colocated", "pd_disaggregated", "pd_prefill", "pd_decode"]
 
@@ -57,6 +65,22 @@ class ProfilerHardware:
     dies_per_package: int
     compute_peaks: Mapping[str, float]
     topology_preset: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AdvisorHardware:
+    """Physical per-die inventory and topology rates resolved from a Sim SKU."""
+
+    architecture: str
+    memory_bytes: int
+    hbm_bytes_per_s: float
+    vector_ops_per_s: float
+    l2_bytes_per_die: int
+    dies_per_package: int
+    compute_peaks: Mapping[str, float]
+    intra_node_bytes_per_s: float
+    inter_node_bytes_per_s: float
+    physical_ranks_per_node: int
 
 
 @dataclass(frozen=True, slots=True)

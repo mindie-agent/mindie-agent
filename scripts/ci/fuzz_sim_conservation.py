@@ -207,11 +207,11 @@ class Config:
 
     def compose(self, *, shared_expert_overlap: bool | None = None) -> tuple[Case, StepRequest]:
         from mindie_agent.sim.resolve import resolve_scenario
-        from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+        from mindie_agent.sim.resolve.deployment import resolve_deployment
         from mindie_agent.sim.schema.step import StepRequest
 
         scenario = resolve_scenario(self.to_spec(shared_expert_overlap=shared_expert_overlap))
-        case, _, _, _ = bridge_scenario_to_contracts(scenario)
+        case = resolve_deployment(scenario).as_case()
         has_context = self.phase == "decode"
         request = StepRequest(
             self.phase, tokens=self.proposals + 1 if has_context else self.seq_len,
@@ -235,8 +235,10 @@ class Config:
         scenario = resolve_scenario(self.to_spec(shared_expert_overlap=shared_expert_overlap))
         resolved_step = resolve_step(scenario, self._step_workload())
         compiled = compile_logical_step(resolved_step)
-        bridge = compiled.build_result.bridge
-        case = bridge.case
+        from mindie_agent.sim.resolve.deployment import deployment_primitives
+
+        built = compiled.build_result
+        case = built.deployment.as_case()
         if poisoned_legacy_overlap and case.runtime.spine_contract.present:
             receipt = case.runtime.spine_contract.value
             poisoned_notes = OpaqueProvenance.from_pairs((
@@ -254,20 +256,20 @@ class Config:
                     spine_contract=Slot.of(replace(receipt, requested_options=requested)),
                 ),
             )
-        table = bridge.primitive_table
+        table = deployment_primitives(built.step.scenario)
         table_slot = Slot.of(table) if table.sku == case.machine.sku else EMPTY_SLOT
         spine = CanonicalOriginSpine(case, primitive_table=table_slot, resource_fusion=False)
-        origin_receipt = spine.evaluate(compiled.physical_plan, scope=bridge.request.scope)
+        origin_receipt = spine.evaluate(compiled.physical_plan, scope=built.request.scope)
         step = project_origin_step(
             case,
-            bridge.request,
+            built.request,
             compiled.environment,
             compiled.physical_plan,
             origin_receipt,
             primitive_table=table,
             logical_nodes=compiled.verified_program.graph.nodes_by_rank,
         )
-        return case, bridge.request, step
+        return case, built.request, step
 
 
 # Front-load the export strata and all three TP=1 data-parallel widths.

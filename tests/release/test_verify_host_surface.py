@@ -377,7 +377,7 @@ def test_ascend_lease_always_releases_on_status_failure_and_blocks_shared_dir(
 @pytest.mark.tier1
 @pytest.mark.parametrize(("artifact", "keep_temp", "expected"), [
     ("missing", False, "does not exist"),
-    ("oversized", False, "exceeds 12 MiB"),
+    ("oversized", False, "exceeds 50 MiB"),
     ("invalid", True, "Offline wheel install failed"),
 ])
 def test_wheel_failure_guards_and_temp_cleanup(

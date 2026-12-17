@@ -11,6 +11,8 @@
 """Flagship decode contracts for index scales, draft exits, collectives, and capture."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from mindie_agent.contracts.reconciliation import execution_slice_for_capture_mode
 from mindie_agent.sim.frontend.driver import (
@@ -84,27 +86,43 @@ def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=8, ctx=4096)))
-    spine = CanonicalOriginSpine(compiled.build_result.bridge.case)
+    spine = CanonicalOriginSpine(compiled.build_result.deployment)
     physical_plan = compiled.physical_plan
     physical_plan.validate_executable_abis()
     assert physical_plan.verify_work_conservation().value.is_clean
-    for _, ops in physical_plan.kernels_by_rank:
+    by_replica = dict(compiled.build_result.step.requests_by_replica)
+    for rank, ops in physical_plan.kernels_by_rank:
         by_id = {op.occurrence_key[-1]: op for op in ops}
-        grouped = by_id["s0.l0.grouped_output_a"]
+        grouped = by_id["s0.l0.wo_a"]
         assert grouped.abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
         assert tuple(port.dtype for port in grouped.input_ports) == ("bf16", "bf16")
         for op_id, symbol in (
-            ("index_store", "_write_mxfp4_indexer_cache_kernel"),
+            ("index_cache_store", "_write_mxfp4_indexer_cache_kernel"),
             ("index_query_quantize", "_quantize_mxfp4_indexer_kernel"),
-            ("index_quant_lightning", "vllm_ascend::quant_lightning_indexer"),
+            ("indexer", "vllm_ascend::quant_lightning_indexer"),
         ):
             assert by_id[f"s0.l2.{op_id}"].abi_binding.aclnn_symbol == symbol
-        folded = by_id["s0.l24.index_quant_sparse_lightning"]
+        folded = by_id["s0.l24.indexer"]
         assert folded.abi_binding.aclnn_symbol == "vllm_ascend::quant_sparse_lightning_indexer"
         assert any(port.port_name == "index_scales" for port in folded.input_ports)
+        fold = by_id["s0.l20.index_cache_fold"]
+        fold_work = lower_physical_kernel(fold, physical_plan.hardware_env, spine.leaf_registry).source.total_work
+        assert fold.abi_binding.aclnn_symbol == "_fold_indexer_rows"
+        rows = sum(view.q_len for view in by_replica[rank])
+        assert (fold_work.mte2_aiv_bytes, fold_work.mte3_bytes) == (rows * (2 * 4 + 64 + 4), rows * (64 + 4))
+        inputs = {p.port_name: p for p in folded.input_ports}
+        assert inputs["folded_cache"].producer_op_id == fold.occurrence_key[-1]
+        assert inputs["folded_cache"].logical_shape[-1] == 8 * (64 + 4)
+        candidates = {p.port_name: p for p in by_id["s0.l20.indexer"].output_ports}
+        for name in ("candidate_block_indices", "candidate_block_length"):
+            assert (inputs[name].producer_op_id, inputs[name].producer_port_name) == ("s0.l20.indexer", name)
+            assert inputs[name].logical_shape == candidates[name].logical_shape
+        slots, keys, scales = fold.input_ports
+        with pytest.raises(ModelingError, match="fold_indexer_plane_source_mismatch"):
+            replace(fold, input_ports=(slots, keys, replace(scales, producer_op_id="s0.l2.index_cache_store")))
     l24_folded = next(
         op for op in physical_plan.kernels_by_rank[0][1]
-        if op.occurrence_key[-1] == "s0.l24.index_quant_sparse_lightning"
+        if op.occurrence_key[-1] == "s0.l24.indexer"
     )
     assert lower_physical_kernel(l24_folded, physical_plan.hardware_env, spine.leaf_registry).source.total_work.hbm_read_bytes > 0
 
@@ -122,8 +140,8 @@ def test_a5_fp8_decode_binds_grouped_output_and_packed_indexer() -> None:
     assert evaluation.evaluated_origin.present
     for _, ops in evaluation.physical_plan.kernels_by_rank:
         by_id = {op.occurrence_key[-1]: op for op in ops}
-        assert by_id["s0.l0.grouped_output_a"].abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
-        assert by_id["s0.l2.index_quant_lightning"].abi_binding.aclnn_symbol == "vllm_ascend::quant_lightning_indexer"
+        assert by_id["s0.l0.wo_a"].abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
+        assert by_id["s0.l2.indexer"].abi_binding.aclnn_symbol == "vllm_ascend::quant_lightning_indexer"
 
 
 @pytest.mark.parametrize(("model", "quant"), [("glm-5.3-flash", "w8a8"), ("deepseek-v3.2", "w4a8")])
@@ -140,7 +158,7 @@ def test_tp2_mtp_feature_projection_is_replicated(model: str, quant: str) -> Non
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     built = build_logical_graph(resolve_step(scenario, VerifyRequest(bs=2, ctx=512, proposal_tokens=3)))
-    case = built.bridge.case
+    case = built.deployment.as_case()
     hidden = case.model.auxiliary.value.mtp.value.hidden_size
     for _, ops in built.nodes_by_rank:
         features = [op for op in ops if op.op_id.endswith(".eh_proj")]
@@ -160,7 +178,7 @@ def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
             hardware=HardwareTarget(sku=_A3, num_devices=16),
             parallel=ParallelSpec(dp=4, tp=4, ep=16, pp=1),
             opt=OptimizationSpec(quant="w8a8", graph_capture=_CAPTURE_MODE, force_eplb=True),
-            speculation=SpeculationSpec(method=method, proposal_tokens=7, acceptance_length=4.0),  # type: ignore[arg-type]
+            speculation=SpeculationSpec(method=method, proposal_tokens=7, acceptance_length=4.0),
             workload=WorkloadSpec(prompt_tokens=256, output_tokens=32, concurrency=8),
             admission_tier="structural_probe",
         )
@@ -173,7 +191,7 @@ def test_dspark_markov_logits_satisfy_published_exit_obligations() -> None:
     compiled = compile_logical_step(
         resolve_step(scenario, VerifyRequest(bs=8 // scenario.parallel.dp, ctx=256, proposal_tokens=7))
     )
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     graph = compiled.verified_program.graph
     proposals = [entry for entry in graph.published_outputs if entry[3] == "proposals"]
     assert len(proposals) == case.runtime.parallel.dp
@@ -196,7 +214,7 @@ def test_engram_tp_reconstructs_embeddings_from_rank_shards() -> None:
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     evaluation = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=16, ctx=512)))
-    case = evaluation.build_result.bridge.case
+    case = evaluation.build_result.deployment.as_case()
     assert evaluation.evaluated_origin.present
     gathers = [
         op for _, ops in evaluation.physical_plan.kernels_by_rank for op in ops

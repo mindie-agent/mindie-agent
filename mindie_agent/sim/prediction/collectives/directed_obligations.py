@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, TypedDict, TypeGuard, TypeVar
 from mindie_agent.core.memo_scope import _bounded_lru_cache
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_SHARDING_CONTRACT
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.collectives.port_geometry import (
     CEIL_EPS as _CEIL_EPS,
 )
@@ -429,6 +429,50 @@ def _cached_ep_band_groups(
     )
 
 
+def _ep_groups_for_action(
+    topology: Topology, snapshot: _EpTopologySnapshot, replica: int, stage: int,
+    action: _EpExplicitActionSpec | ReshardAction, options: dict[str, JsonValue],
+    stack: str, dtype: str | None, expansion: str | None, algorithm: str | None,
+) -> tuple[str, tuple[BandCollectiveGroup, ...], str, int] | None:
+    groups = (action.group_ranks,) if action.group_ranks else tuple(
+        group for group in topology.groups(
+            "ep", replica, action.source_stage.value_or(stage),
+            sharding=EMPTY_OP_SHARDING_CONTRACT, metadata=options,
+        ) if len(group) > 1
+    )
+    return _cached_ep_band_groups(
+        snapshot, groups, action, stack, dtype, expansion, algorithm.strip() if algorithm else None,
+    )
+
+
+def single_ep_cut_ms(node: LogicalOpNode, topology: Topology, replica: int) -> Slot[float]:
+    """Use the same sealed global EP protocol when only one physical cut is requested."""
+    if (node.execution.moe.megamoe_geometry.present or not node.sharding.group_axis.present
+            or node.sharding.group_axis.value.value != "ep" or not _is_collective_node(node)):
+        return EMPTY_SLOT
+    stage = node.sharding.source_stage.value_or(node.stage)
+    ranks = topology.ranks(replica, stage)
+    if not ranks:
+        raise ModelingError(f"transport_stage_ranks_missing:{node.op_id}:r{replica}:s{stage}")
+    action = _reshard_for_collective_node_logical(node, topology.parallel, source_rank=ranks[0])
+    if action is None or action.axis != "ep" or action.kind in {"none", "local_slice", "p2p"}:
+        return EMPTY_SLOT
+    snapshot = _topology_ep_snapshot(topology)
+    if snapshot is None:
+        return EMPTY_SLOT
+    protocol = _collective_execution(node).protocol
+    groups = _ep_groups_for_action(
+        topology, snapshot, replica, stage, _ep_plan_action_key(action),
+        _collective_group_options(_group_sharding(node, topology.parallel)), "default",
+        protocol.value.dtype if protocol.present else _node_primary_dtype_text(node) or None,
+        _expansion_mode(node), protocol.value.algorithm if protocol.present else None,
+    )
+    # Overlapping cosets need the complete merged per-resource sum.
+    if groups is None or len(groups[1]) != 1:
+        return EMPTY_SLOT
+    return Slot.of(groups[1][0].lowered.physical_link_floor_ms)
+
+
 def project_directed_transport_obligations_logical(
     nodes: Sequence[LogicalOpNode], *, topology: Topology, replica: int = 0, source_rank: int | None = None,
     stack: str = "default", scope_to_replica: bool = False, bound_plan: BandCollectivePlan | None = None,
@@ -496,21 +540,9 @@ def project_directed_transport_obligations_logical(
                 if action.kind not in {"none", "local_slice", "p2p"}:
                     topo_snapshot = _topology_ep_snapshot(topology)
             if topo_snapshot is not None:
-                target_groups = (
-                    (tuple(int(rank) for rank in action.group_ranks),)
-                    if action.group_ranks else tuple(
-                        tuple(int(r) for r in grp)
-                        for grp in topology.groups(
-                            "ep", replica, action.source_stage.value_or(src_stage),
-                            sharding=EMPTY_OP_SHARDING_CONTRACT, metadata=group_options,
-                        )
-                        if len(grp) > 1
-                    )
-                )
-                resolved_algo = str(algorithm).strip() if algorithm else None
-                cached_groups = _cached_ep_band_groups(
-                    topo_snapshot, target_groups, action_key, stack,
-                    eff_dtype, expansion_mode, resolved_algo,
+                cached_groups = _ep_groups_for_action(
+                    topology, topo_snapshot, replica, src_stage, action_key, group_options,
+                    stack, eff_dtype, expansion_mode, algorithm,
                 )
                 plan = (
                     _BandCollectivePlan(

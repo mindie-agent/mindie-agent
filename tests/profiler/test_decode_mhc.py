@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.contracts.signatures import observed_contract, observed_contract_scope
 from mindie_agent.profiler.sources.normalized import kernel_rows
 

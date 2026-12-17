@@ -22,6 +22,7 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.modeling.opportunity_engine import ModelingReplay, validate_replay_pair
 from mindie_agent.sim.modeling.static_gamma import _edges, _prove, build_static_gamma_candidate
 from mindie_agent.sim.prediction.operators.vector.leaf import VECTOR_DESCRIPTOR
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.spec import DecodeRequest
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
 from tests.sim.modeling._helpers import build_modeling_spec, compile_modeling_step
@@ -67,16 +68,14 @@ def _resolve(batch=1, *, level=0, target="qwen3.6-35b-a3b", a3=False, layers=1):
         )
         req = DecodeRequest(bs=batch, ctx=4096)
     compiled = compile_modeling_step(spec, req)
-    bridge = compiled.bridge
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False)
+    built_graph = compiled.compiled.build_result
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False)
     inv = spine.resolve_invocation(
-        bridge.request,
+        built_graph.request,
         environment=compiled.compiled.environment,
         program=compiled.verified_program,
-        request_views=bridge.request_views,
-        scenario=bridge.scenario_contract,
-        quant_plan=bridge.quant_plan,
-        lowering=bridge.lowering_plan,
+        request_views=dict(built_graph.request.requests_by_replica),
+        scenario=built_graph.deployment.contract,
     )
     return spine, inv
 

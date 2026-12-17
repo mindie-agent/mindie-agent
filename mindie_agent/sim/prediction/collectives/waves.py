@@ -43,7 +43,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol, TypeVar, overload, runtime_checkable
 
 from mindie_agent.sim.ir.domain_types import AxisName, CommunicatorId
-from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_SHARDING_CONTRACT,
     OpShardingContract,
@@ -57,6 +56,7 @@ from mindie_agent.sim.prediction.runtime.engine_types import (
     EventCallback,
     TaskSubmissionFields,
 )
+from mindie_agent.sim.prediction.values.iteration_work import iteration_wire_bytes
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
 from mindie_agent.sim.schema.json_wire import normalize_json
@@ -179,17 +179,10 @@ def _physical_link_bytes(op: PhysicalKernelOp) -> float:
     return api
 
 
-def _logical_link_bytes(op: LogicalOpNode) -> float:
-    if op.sharding.wire_bytes.present:
-        return float(op.sharding.wire_bytes.value)
-    rw = op.execution.lowering.resource_work
-    return float(rw.value.hccl_bytes) if rw.present else 0.0
-
-
 def _collective_link_bytes(op: _CollectiveOp) -> float:
     if isinstance(op, PhysicalKernelOp):
         return _physical_link_bytes(op)
-    return _logical_link_bytes(op)
+    return iteration_wire_bytes(op)
 
 
 def _collective_api_bytes(op: _CollectiveOp) -> Slot[float]:

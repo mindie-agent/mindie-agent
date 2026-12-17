@@ -28,7 +28,7 @@ from typing import Final, Literal, Protocol
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, ResolvedAbiCapability
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -56,7 +56,8 @@ from mindie_agent.sim.ir.leaf_specs import (
     router_topk_work,
     sort32_topk_work,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.op_enums import AccessDirection, ComputeKind, OperandName, RateStatus
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalPort, PlanCaptureMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.prediction.operators.triton import (
     MOE_ROUTING_TRITON_KERNELS,
@@ -81,84 +82,36 @@ from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.runtime_features import split_routing_features
 
-SORT_BLOCK_ROWS = 32
-INDEX_BYTES = int(dtype_bytes("int32"))
+from .tiling import (
+    _ANY_DYNAMIC_QUANT_MODES,
+    COUTSORT_ALIGN_BLOCK_ELEMENTS,
+    DROP_PAD_MODE_DROPLESS,
+    DROP_PAD_MODE_DROPPAD,
+    EXPERT_TOKENS_TYPE_CUMSUM,
+    EXPERT_TOKENS_TYPE_KEY_VALUE,
+    MRG_SORT_FAN_IN,
+    QUANT_MODE_DYNAMIC,
+    QUANT_MODE_INT4_DYNAMIC,
+    QUANT_MODE_UNQUANT,
+    SORT_BLOCK_ROWS,
+)
+from .tiling import QUANT_MODE_STATIC as QUANT_MODE_STATIC
+from .tiling import MoeInitRoutingTilingDecision as MoeInitRoutingTilingDecision
+from .tiling import is_arch35_fullload_quant_mode as is_arch35_fullload_quant_mode
+from .tiling import select_moe_init_routing_tiling as select_moe_init_routing_tiling
+
 _MOE_ROUTING_TRITON_IDS = frozenset(kernel.value for kernel in MOE_ROUTING_TRITON_KERNELS)
 
 
-# CANN 9.3 ops-transformer/moe/moe_init_routing_v3/op_host/moe_init_routing_v3_tiling_arch35.{h,cpp}
-SIMT_DCACHE_BYTES = 64 * 1024
-SORT_API_MAX_REPEATS = 255
-SORT_API_MAX_ELEM = SORT_BLOCK_ROWS * SORT_API_MAX_REPEATS
-SORT_LOOP_UB_BYTES_PER_ELEM = 32
-SINGLE_CORE_SORT_BUFFERS = 6
-ROW_IDX_UB_BUFFERS = 3
-EXPERT_COUNT_UB_BUFFERS = 3
-INT64_ELEM_BYTES = 8
-FP32_ELEM_BYTES = 4
-UINT16_ELEM_BYTES = 2
-FULLLOAD_UB_RESERVE_BYTES = 1024
-STATIC_QUANT_FULLLOAD_COLS_BUFFERS = 5
-DYNAMIC_QUANT_FULLLOAD_COLS_BUFFERS = 9
-INT4_DYNAMIC_SMOOTH_SCALE_BUFFERS = 2
-BF16_TO_FP32_SCALE_FACTOR = 2
-DOUBLE_COUTSORT_FILTER_CHUNK_SIZE = 8192
-COUTSORT_FILTER_CHUNK_SIZE = 4096
-HALF_COUTSORT_FILTER_CHUNK_SIZE = 2048
-COUTSORT_MAX_ACTUAL_EXPERT_NUM = 256
-COUTSORT_ALIGN_BLOCK_ELEMENTS = 8
-COUTSORT_HIST_U8_REPEAT = 256
-COUTSORT_HIST_BIN_NUM = 256
-COUTSORT_UB_MARGIN_BYTES = 1024
-COUTSORT_FULLLOAD_MAX_EXPERTS = 32
-COUTSORT_CUTORIGIN_MAX_EXPERTS = 128
-COUTSORT_FULLLOAD_AGGR_MAX_EXPERTS = 128
-COUTSORT_MAX_EXPERT_NUM = 1024
-COUTSORT_DROPPAD_MIN_TOKENS = 512
-AGGR_BUF_BYTES_A5 = 10 * 1024
-MASK_STRIDE_ELEMS = 64
-CUTORIGIN_XDATA_SCALE = 2
-CUTORIGIN_UB_SCALE = 3
-MRG_SORT_FAN_IN = 4
-EXPERT_TOKENS_TYPE_CUMSUM = 0
-EXPERT_TOKENS_TYPE_KEY_VALUE = 2
-DROP_PAD_MODE_DROPLESS = 0
-DROP_PAD_MODE_DROPPAD = 1
-QUANT_MODE_UNQUANT = -1
-QUANT_MODE_STATIC = 0
-QUANT_MODE_DYNAMIC = 1
 QUANT_MODE_MXFP8_E5M2 = 2
 QUANT_MODE_MXFP8_E4M3FN = 3
 QUANT_MODE_FP8_GROUP_E5M2 = 4
 QUANT_MODE_FP8_GROUP_E4M3FN = 5
 QUANT_MODE_HIF8_CAST = 6
 QUANT_MODE_HIF8_PERTENSOR = 7
-QUANT_MODE_HIF8_PERTOKEN = 8
+QUANT_MODE_HIF8_PERTOKEN: Final = 8
 QUANT_MODE_MXFP4_E2M1 = 9
 QUANT_MODE_HIF4 = 10
-QUANT_MODE_INT4_DYNAMIC = 13
-_ARCH35_FULLLOAD_QUANT_MODES = frozenset({
-    QUANT_MODE_UNQUANT,
-    QUANT_MODE_STATIC,
-    QUANT_MODE_DYNAMIC,
-    QUANT_MODE_INT4_DYNAMIC,
-})
-_ARCH22_FULLLOAD_QUANT_MODES = frozenset({
-    QUANT_MODE_UNQUANT,
-    QUANT_MODE_STATIC,
-    QUANT_MODE_DYNAMIC,
-})
-_ANY_DYNAMIC_QUANT_MODES = frozenset({QUANT_MODE_DYNAMIC, QUANT_MODE_INT4_DYNAMIC})
-_MXFPX_NO_QUANT_DTYPES = frozenset({
-    "fp8_e5m2", "fp8_e4m3", "fp8_e4m3fn", "float8_e5m2", "float8_e4m3fn",
-    "fp4_e2m1", "fp4_e2m1fn", "float4_e2m1", "mxfp8", "mxfp4",
-})
-_ARCH22_EXPERT_COUNT_UB_BUFFERS = 2
-_ARCH22_COUTSORT_MIN_TOKENS = 256
-_ARCH22_COUTSORT_MAX_TOKENS = 1024 * 1024
-_ARCH22_COUTSORT_STATIC_DROPLESS_MIN_TOKENS = 2560
-_ARCH22_COUTSORT_MAX_ACTUAL_EXPERTS = 128
-_ARCH22_COUTSORT_FULLLOAD_TOP_K = 8
 _INIT_ROUTING_SORT_WORKSPACE_PAIR_BUFFERS = 6
 _INIT_ROUTING_SCATTER_WORKSPACE_BUFFERS = 1
 _INIT_ROUTING_SYNC_WORKSPACE_PAIRS = 2
@@ -178,575 +131,6 @@ _SIGMOID_SFU_OPS_PER_EXPERT = 2
 _SOFTMAX_ALU_OPS_PER_EXPERT = 2
 _SOFTMAX_TOPK_SFU_OPS_PER_EXPERT = 2
 _FINALIZE_DEFAULT_DEQUANT_GROUP = 32
-_COUNTING_SORT_FULLLOAD_DTYPES = frozenset({"int8", "fp16", "float16", "bf16", "bfloat16", "fp32", "float32"})
-_PHASE_A_INT32_BUFFERS = 3
-_PHASE_A_MASK_BUFFERS = 3
-_FULLLOAD_MASK_BUFFERS = 3
-_FULLLOAD_INDEX_BUFFERS = 3
-
-
-@dataclass(frozen=True)
-class MoeInitRoutingTilingDecision:
-    """Final emitted CANN 9.3 host tiling decision for ``MoeInitRoutingV3`` / ``V2``."""
-
-    arch_family: str
-    api_version: str
-    emitted_mode: str
-    is_fullload: bool
-    counting_sort_mode: str
-    counting_sort_rejected_reason: str
-    sort_core_num: int
-    gather_core_num: int
-    total_ub_bytes: int
-    avail_ub_bytes: int
-    sort_loop_max_elements: int
-    cutorigin_ub_required_bytes: int
-    ub_live_bytes: int
-
-
-def _align_elements(count: int, elem_size: int) -> int:
-    """Mirror CANN ``Align(count, elem_size)`` to 32-byte UB blocks."""
-    elems_per_block = max(1, UB_BLOCK_BYTES // max(1, elem_size))
-    return align_up(max(0, int(count)), elems_per_block)
-
-
-def _align_bytes(count: int, elem_size: int) -> int:
-    """Mirror CANN ``AlignBytes(count, elem_size)`` to 32-byte UB blocks."""
-    return align_up(max(0, int(count)) * max(1, int(elem_size)), UB_BLOCK_BYTES)
-
-
-def _is_dynamic_quant_mode(quant_mode: int) -> bool:
-    return quant_mode in _ANY_DYNAMIC_QUANT_MODES
-
-
-def is_arch35_fullload_quant_mode(quant_mode: int, input_dtype: str = "") -> bool:
-    """Mirror CANN ``MoeInitRoutingV3TilingArch35::IsSupportFullloadQuantMode``."""
-    if quant_mode not in _ARCH35_FULLLOAD_QUANT_MODES:
-        return False
-    return not (quant_mode == QUANT_MODE_UNQUANT and input_dtype.strip().lower() in _MXFPX_NO_QUANT_DTYPES)
-
-
-def _calc_arch22_fullload_remain_ub(
-    *,
-    total_length: int,
-    cols: int,
-    experts: int,
-    elem_bytes: int,
-    per_core_tokens: int,
-    ub_total_bytes: int,
-    quant_mode: int,
-) -> tuple[int, int]:
-    """Mirror ``MoeInitRountingV3TilingBase::IsFullLoad`` UB accounting on Arch22."""
-    tile_length = _align_elements(total_length, INDEX_BYTES)
-    sort_num = align_up(tile_length, SORT_BLOCK_ROWS)
-    sort_space = sort_num * INDEX_BYTES * SINGLE_CORE_SORT_BUFFERS
-    row_idx_space = sort_num * INDEX_BYTES * ROW_IDX_UB_BUFFERS
-    expert_space = align_up(experts * INT64_ELEM_BYTES, UB_BLOCK_BYTES) * _ARCH22_EXPERT_COUNT_UB_BUFFERS
-    gather_space = align_up(cols * elem_bytes, UB_BLOCK_BYTES) * per_core_tokens
-    used = sort_space + row_idx_space + expert_space + FULLLOAD_UB_RESERVE_BYTES
-    if quant_mode == QUANT_MODE_UNQUANT:
-        used += gather_space + UB_BLOCK_BYTES
-    elif quant_mode == QUANT_MODE_STATIC:
-        x_aligned_count = _align_elements(cols, 1)
-        quant_space = x_aligned_count * STATIC_QUANT_FULLLOAD_COLS_BUFFERS * per_core_tokens
-        used += gather_space + quant_space
-    elif quant_mode == QUANT_MODE_DYNAMIC:
-        quant_space = align_up(cols, UB_BLOCK_BYTES) * DYNAMIC_QUANT_FULLLOAD_COLS_BUFFERS
-        scale_space = UB_BLOCK_BYTES * INT4_DYNAMIC_SMOOTH_SCALE_BUFFERS
-        used += quant_space + scale_space
-    return ub_total_bytes - used, used
-
-
-def _calc_arch35_fullload_remain_ub(
-    *,
-    total_length: int,
-    cols: int,
-    experts: int,
-    elem_bytes: int,
-    per_core_tokens: int,
-    avail_ub_bytes: int,
-    quant_mode: int,
-) -> tuple[int, int]:
-    """Mirror ``MoeInitRoutingV3TilingArch35::CalcFullLoadRemainUb`` (`L2017-2055`)."""
-    tile_length = _align_elements(total_length, INDEX_BYTES)
-    sort_num = align_up(tile_length, SORT_BLOCK_ROWS)
-    sort_space = sort_num * INDEX_BYTES * SINGLE_CORE_SORT_BUFFERS
-    row_idx_space = sort_num * INDEX_BYTES * ROW_IDX_UB_BUFFERS
-    expert_space = align_up(experts * INT64_ELEM_BYTES, UB_BLOCK_BYTES) * EXPERT_COUNT_UB_BUFFERS
-    gather_space = align_up(cols * elem_bytes, UB_BLOCK_BYTES) * per_core_tokens
-    used = sort_space + row_idx_space + expert_space + FULLLOAD_UB_RESERVE_BYTES
-    if quant_mode == QUANT_MODE_UNQUANT:
-        used += gather_space + UB_BLOCK_BYTES
-    elif quant_mode == QUANT_MODE_STATIC:
-        x_aligned_count = _align_elements(cols, 1)
-        quant_space = x_aligned_count * STATIC_QUANT_FULLLOAD_COLS_BUFFERS * per_core_tokens
-        used += gather_space + quant_space
-    elif _is_dynamic_quant_mode(quant_mode):
-        if quant_mode == QUANT_MODE_INT4_DYNAMIC:
-            in_space = (
-                _align_bytes(cols, FP32_ELEM_BYTES)
-                if elem_bytes == FP32_ELEM_BYTES
-                else BF16_TO_FP32_SCALE_FACTOR * _align_bytes(cols, elem_bytes)
-            ) * INT4_DYNAMIC_SMOOTH_SCALE_BUFFERS
-            smooth_space = _align_bytes(cols, FP32_ELEM_BYTES)
-            out_space = _align_bytes(math.ceil(cols / 2), 1)
-            calc_space = _align_bytes(cols, FP32_ELEM_BYTES)
-            scale_space = UB_BLOCK_BYTES * INT4_DYNAMIC_SMOOTH_SCALE_BUFFERS
-            used += in_space + smooth_space + calc_space + out_space + scale_space
-        else:
-            x_aligned_count = _align_elements(cols, UB_BLOCK_BYTES)
-            quant_space = x_aligned_count * DYNAMIC_QUANT_FULLLOAD_COLS_BUFFERS
-            scale_space = UB_BLOCK_BYTES * INT4_DYNAMIC_SMOOTH_SCALE_BUFFERS
-            used += quant_space + scale_space
-    return avail_ub_bytes - used, used
-
-
-def _estimate_arch35_counting_sort_fullload_ub(
-    *,
-    per_core_tokens: int,
-    top_k: int,
-    cols: int,
-    experts: int,
-    actual_expert_num: int,
-    elem_bytes: int,
-    aiv_core_num: int,
-    quant_mode: int,
-    expert_tokens_num_type: int,
-    is_input_scale: bool,
-) -> int:
-    """Mirror ``EstimateArch35CountingSortFullLoadUB`` (`L2145-2220`)."""
-    if per_core_tokens <= 0:
-        return -1
-    core_entries = per_core_tokens * top_k
-    entries_aligned = align_up(core_entries, MASK_STRIDE_ELEMS)
-    mask_bytes = align_up(math.ceil(entries_aligned / COUTSORT_ALIGN_BLOCK_ELEMENTS), UB_BLOCK_BYTES)
-    expert_count_stride = align_up(actual_expert_num, COUTSORT_ALIGN_BLOCK_ELEMENTS)
-    cols_aligned = align_up(cols * elem_bytes, UB_BLOCK_BYTES) // max(1, elem_bytes)
-
-    total = align_up(per_core_tokens * cols_aligned * elem_bytes, UB_BLOCK_BYTES)
-    total += align_up(core_entries * INDEX_BYTES, UB_BLOCK_BYTES)
-    if is_input_scale and quant_mode == QUANT_MODE_UNQUANT:
-        total += align_up(per_core_tokens * UB_BLOCK_BYTES, UB_BLOCK_BYTES)
-    total += align_up(expert_count_stride * INDEX_BYTES, UB_BLOCK_BYTES)
-    total += align_up(aiv_core_num * expert_count_stride * INDEX_BYTES, UB_BLOCK_BYTES)
-    if expert_tokens_num_type == EXPERT_TOKENS_TYPE_KEY_VALUE:
-        et_elems = min(actual_expert_num + 1, experts) * 2
-        et_bytes = align_up(et_elems * INT64_ELEM_BYTES, UB_BLOCK_BYTES)
-    else:
-        et_bytes = align_up(actual_expert_num * INT64_ELEM_BYTES, UB_BLOCK_BYTES)
-        intlv_bytes = align_up((COUTSORT_HIST_BIN_NUM // 2) * INDEX_BYTES, UB_BLOCK_BYTES)
-        et_bytes = max(et_bytes, intlv_bytes)
-    total += et_bytes
-    total += align_up(expert_count_stride * INDEX_BYTES, UB_BLOCK_BYTES)
-    total += align_up(entries_aligned * 2 * INDEX_BYTES, UB_BLOCK_BYTES)
-    total += align_up(entries_aligned * FP32_ELEM_BYTES, UB_BLOCK_BYTES)
-    total += mask_bytes * _FULLLOAD_MASK_BUFFERS
-    total += align_up(entries_aligned * INDEX_BYTES, UB_BLOCK_BYTES) * _FULLLOAD_INDEX_BUFFERS
-    total += align_up(core_entries + COUTSORT_HIST_U8_REPEAT, UB_BLOCK_BYTES)
-    total += align_up(COUTSORT_HIST_BIN_NUM * UINT16_ELEM_BYTES, UB_BLOCK_BYTES)
-    total += align_up(min(expert_count_stride, COUTSORT_HIST_BIN_NUM) * INDEX_BYTES, UB_BLOCK_BYTES)
-    if quant_mode != QUANT_MODE_UNQUANT:
-        total += align_up(cols_aligned, UB_BLOCK_BYTES)
-        total += align_up(COUTSORT_ALIGN_BLOCK_ELEMENTS * FP32_ELEM_BYTES, UB_BLOCK_BYTES)
-        if quant_mode == QUANT_MODE_DYNAMIC and is_input_scale:
-            total += align_up(cols_aligned * FP32_ELEM_BYTES, UB_BLOCK_BYTES)
-    row_aligned_bytes = max(1, cols_aligned * elem_bytes)
-    aggr_out_rows = AGGR_BUF_BYTES_A5 // row_aligned_bytes
-    if (
-        aggr_out_rows >= 2
-        and actual_expert_num <= COUTSORT_FULLLOAD_AGGR_MAX_EXPERTS
-        and quant_mode == QUANT_MODE_UNQUANT
-    ):
-        total += align_up(core_entries * INDEX_BYTES, UB_BLOCK_BYTES)
-        total += align_up(actual_expert_num * INDEX_BYTES, UB_BLOCK_BYTES) * 2
-        total += align_up(AGGR_BUF_BYTES_A5, UB_BLOCK_BYTES)
-    return total
-
-
-def _arch35_cutorigin_ub_bytes(
-    *,
-    expert_count_stride: int,
-    need_core_num: int,
-    avail_ub_bytes: int,
-) -> tuple[int, int, int]:
-    """Mirror ``ComputeArch35CountingSortCutOriginBufSizes`` (`L2286-2309`)."""
-    chunk_aligned = align_up(COUTSORT_FILTER_CHUNK_SIZE, COUTSORT_ALIGN_BLOCK_ELEMENTS)
-    expert_count_align = align_up(expert_count_stride * INDEX_BYTES, UB_BLOCK_BYTES)
-    persistent_size = expert_count_align * 2
-    phase_a_size = align_up(chunk_aligned * INDEX_BYTES, UB_BLOCK_BYTES)
-    phase_a_size += align_up(chunk_aligned * FP32_ELEM_BYTES, UB_BLOCK_BYTES)
-    mask_bytes_a = math.ceil(chunk_aligned / COUTSORT_ALIGN_BLOCK_ELEMENTS)
-    phase_a_size += mask_bytes_a * _PHASE_A_MASK_BUFFERS
-    phase_a_size += align_up(chunk_aligned * INDEX_BYTES, UB_BLOCK_BYTES) * _PHASE_A_INT32_BUFFERS
-
-    max_batch_buf = avail_ub_bytes - persistent_size - 2 * expert_count_align - COUTSORT_UB_MARGIN_BYTES
-    all_cores_buf = align_up(need_core_num * expert_count_stride * INDEX_BYTES, UB_BLOCK_BYTES)
-    batch_buf_size = min(all_cores_buf, max(max_batch_buf, expert_count_align))
-    pairs_batch_slot = align_up(HALF_COUTSORT_FILTER_CHUNK_SIZE * INDEX_BYTES, UB_BLOCK_BYTES)
-    scatter_temp_size = pairs_batch_slot * 2 + UB_BLOCK_BYTES
-    phase_b_size = 2 * expert_count_align + batch_buf_size + scatter_temp_size
-    return persistent_size, phase_a_size, phase_b_size
-
-
-def _vbs_multicore_count(total_length: int, sort_loop_max: int, aiv_core_num: int) -> int:
-    """Mirror ``Tiling4VBSMultiCoreCompute`` (`L1385-1403`): ``min(4^ceil(log4(ceil(N/max))), aiv)``."""
-    raw_cores = math.ceil(max(1, total_length) / max(1, sort_loop_max))
-    if raw_cores <= 1:
-        return 1
-    levels = math.ceil(math.log(raw_cores, MRG_SORT_FAN_IN))
-    need_cores = min(int(math.pow(MRG_SORT_FAN_IN, levels)), max(1, aiv_core_num))
-    per_core = total_length // need_cores
-    floor_aligned = per_core - (per_core % SORT_BLOCK_ROWS)
-    last_core = total_length - (need_cores - 1) * floor_aligned
-    ceil_aligned = per_core + SORT_BLOCK_ROWS - (per_core % SORT_BLOCK_ROWS)
-    if last_core > ceil_aligned and ceil_aligned > 0:
-        return min(need_cores, math.ceil(total_length / ceil_aligned))
-    return need_cores
-
-
-def select_moe_init_routing_tiling(
-    *,
-    tokens: int,
-    top_k: int,
-    cols: int,
-    experts: int,
-    elem_bytes: int,
-    arch_family: str,
-    aiv_core_num: int,
-    total_ub_bytes: int,
-    api_version: str = "v3",
-    quant_mode: int = QUANT_MODE_UNQUANT,
-    drop_pad_mode: int = DROP_PAD_MODE_DROPLESS,
-    expert_start: int = 0,
-    expert_end: int | None = None,
-    expanded_dtype: str = "bf16",
-    expert_tokens_num_type: int = EXPERT_TOKENS_TYPE_CUMSUM,
-    is_input_scale: bool = False,
-    input_dtype: str = "",
-) -> MoeInitRoutingTilingDecision:
-    """[Cohesive-Pipeline] Bind the exact final emitted CANN 9.3 tiling mode for ``MoeInitRoutingV3``/``V2``."""
-    n_tok = max(0, int(tokens))
-    k_val = max(0, int(top_k))
-    total_length = n_tok * k_val
-    c_val = max(0, int(cols))
-    e_num = max(1, int(experts))
-    e_start = max(0, int(expert_start))
-    e_end = e_num if expert_end is None else int(expert_end)
-    actual_experts = max(0, e_end - e_start)
-    elem_b = max(1, int(elem_bytes))
-    cores = max(1, int(aiv_core_num))
-    ub_total = max(0, int(total_ub_bytes))
-    ver = str(api_version).strip().lower()
-    if ver not in {"v2", "v3"}:
-        raise ModelingError(f"moe_init_routing_unsupported_api_version:{api_version}")
-    arch = str(arch_family).strip().upper()
-    if not arch:
-        raise ModelingError(f"moe_init_routing_unsupported_architecture:{arch_family}")
-    gather_per_core = math.ceil(total_length / cores) if total_length > 0 else 0
-    gather_cores = math.ceil(total_length / gather_per_core) if gather_per_core > 0 else 0
-
-    if arch != "A5":
-        avail_a3 = max(0, ub_total - cores * UB_BLOCK_BYTES)
-        sort_max_a3 = max(
-            SORT_BLOCK_ROWS,
-            min(
-                (avail_a3 // SORT_LOOP_UB_BYTES_PER_ELEM) // SORT_BLOCK_ROWS * SORT_BLOCK_ROWS,
-                SORT_API_MAX_ELEM,
-            ),
-        )
-        if ver == "v3":
-            # 1. Arch22 ordinary FullLoad (moe_init_routing_v3_tiling.cpp::IsFullLoad).
-            if (
-                drop_pad_mode != DROP_PAD_MODE_DROPPAD
-                and c_val > 0
-                and 0 < total_length <= sort_max_a3
-                and quant_mode in _ARCH22_FULLLOAD_QUANT_MODES
-            ):
-                if e_start == 0 and e_end == e_num and quant_mode != QUANT_MODE_DYNAMIC:
-                    q_tok, rem_tok = divmod(n_tok, cores)
-                    per_core_tok = q_tok + (1 if rem_tok <= 1 else 2)
-                else:
-                    per_core_tok = 1
-                remain_a3, used_a3 = _calc_arch22_fullload_remain_ub(
-                    total_length=total_length,
-                    cols=c_val,
-                    experts=e_num,
-                    elem_bytes=elem_b,
-                    per_core_tokens=per_core_tok,
-                    ub_total_bytes=ub_total,
-                    quant_mode=quant_mode,
-                )
-                if remain_a3 > 0:
-                    return MoeInitRoutingTilingDecision(
-                        arch_family=arch,
-                        api_version=ver,
-                        emitted_mode="arch22_ordinary_fullload",
-                        is_fullload=True,
-                        counting_sort_mode="none",
-                        counting_sort_rejected_reason="ordinary_fullload_early_exit",
-                        sort_core_num=1,
-                        gather_core_num=gather_cores,
-                        total_ub_bytes=ub_total,
-                        avail_ub_bytes=avail_a3,
-                        sort_loop_max_elements=sort_max_a3,
-                        cutorigin_ub_required_bytes=0,
-                        ub_live_bytes=min(ub_total, used_a3),
-                    )
-            # 2. Arch22 CountingSort (moe_init_routing_v3_tiling.cpp::ComputeCountingSortTiling).
-            drop_pad_valid = (
-                (drop_pad_mode == DROP_PAD_MODE_DROPPAD and n_tok >= COUTSORT_DROPPAD_MIN_TOKENS)
-                or (drop_pad_mode == DROP_PAD_MODE_DROPLESS and actual_experts * 2 <= e_num)
-            )
-            a3_cs_applicable = (
-                _ARCH22_COUTSORT_MIN_TOKENS <= n_tok <= _ARCH22_COUTSORT_MAX_TOKENS
-                and c_val > 0
-                and e_num <= COUTSORT_MAX_EXPERT_NUM
-                and quant_mode in {QUANT_MODE_UNQUANT, QUANT_MODE_STATIC}
-                and 0 < actual_experts <= _ARCH22_COUTSORT_MAX_ACTUAL_EXPERTS
-                and drop_pad_valid
-                and not (
-                    n_tok <= _ARCH22_COUTSORT_STATIC_DROPLESS_MIN_TOKENS
-                    and drop_pad_mode == DROP_PAD_MODE_DROPLESS
-                    and quant_mode == QUANT_MODE_STATIC
-                )
-            )
-            if a3_cs_applicable and total_length > 0:
-                per_core_tok_cs = math.ceil(n_tok / cores)
-                need_cores_cs = math.ceil(n_tok / max(1, per_core_tok_cs))
-                est_ub_cs = _estimate_arch35_counting_sort_fullload_ub(
-                    per_core_tokens=per_core_tok_cs,
-                    top_k=k_val,
-                    cols=c_val,
-                    experts=e_num,
-                    actual_expert_num=actual_experts,
-                    elem_bytes=elem_b,
-                    aiv_core_num=cores,
-                    quant_mode=quant_mode,
-                    expert_tokens_num_type=expert_tokens_num_type,
-                    is_input_scale=is_input_scale,
-                )
-                cs_fullload = (
-                    0 < est_ub_cs <= ub_total - FULLLOAD_UB_RESERVE_BYTES
-                    and quant_mode == QUANT_MODE_UNQUANT
-                    and drop_pad_mode == DROP_PAD_MODE_DROPLESS
-                    and k_val == _ARCH22_COUTSORT_FULLLOAD_TOP_K
-                )
-                return MoeInitRoutingTilingDecision(
-                    arch_family=arch,
-                    api_version=ver,
-                    emitted_mode="arch22_counting_sort_fullload" if cs_fullload else "arch22_counting_sort_cutorigin",
-                    is_fullload=False,
-                    counting_sort_mode="fullload" if cs_fullload else "cutorigin",
-                    counting_sort_rejected_reason="",
-                    sort_core_num=need_cores_cs,
-                    gather_core_num=need_cores_cs,
-                    total_ub_bytes=ub_total,
-                    avail_ub_bytes=avail_a3,
-                    sort_loop_max_elements=sort_max_a3,
-                    cutorigin_ub_required_bytes=0,
-                    ub_live_bytes=min(ub_total, max(est_ub_cs, align_up(c_val * elem_b, UB_BLOCK_BYTES))),
-                )
-        sort_cores_a3 = 1 if total_length <= sort_max_a3 else _vbs_multicore_count(total_length, sort_max_a3, cores)
-        mode_a3 = "arch22_v2_pipeline" if ver == "v2" else "arch22_v3_pipeline"
-        return MoeInitRoutingTilingDecision(
-            arch_family=arch,
-            api_version=ver,
-            emitted_mode=mode_a3,
-            is_fullload=False,
-            counting_sort_mode="none",
-            counting_sort_rejected_reason="not_applicable" if ver == "v3" else "not_arch35_v3",
-            sort_core_num=sort_cores_a3 if total_length > 0 else 0,
-            gather_core_num=gather_cores,
-            total_ub_bytes=ub_total,
-            avail_ub_bytes=avail_a3,
-            sort_loop_max_elements=sort_max_a3,
-            cutorigin_ub_required_bytes=0,
-            ub_live_bytes=min(ub_total, align_up(c_val * elem_b, UB_BLOCK_BYTES) + UB_BLOCK_BYTES),
-        )
-
-    avail_ub = max(0, ub_total - SIMT_DCACHE_BYTES)
-    sort_loop_max = min(
-        (avail_ub // SORT_LOOP_UB_BYTES_PER_ELEM) // SORT_BLOCK_ROWS * SORT_BLOCK_ROWS,
-        SORT_API_MAX_ELEM,
-    )
-    sort_loop_max = max(SORT_BLOCK_ROWS, sort_loop_max)
-
-    if ver == "v2":
-        sort_cores_v2 = 1 if total_length <= sort_loop_max else _vbs_multicore_count(total_length, sort_loop_max, cores)
-        return MoeInitRoutingTilingDecision(
-            arch_family="A5",
-            api_version="v2",
-            emitted_mode="arch35_v2_pipeline",
-            is_fullload=False,
-            counting_sort_mode="none",
-            counting_sort_rejected_reason="not_arch35_v3",
-            sort_core_num=sort_cores_v2 if total_length > 0 else 0,
-            gather_core_num=gather_cores,
-            total_ub_bytes=ub_total,
-            avail_ub_bytes=avail_ub,
-            sort_loop_max_elements=sort_loop_max,
-            cutorigin_ub_required_bytes=0,
-            ub_live_bytes=min(avail_ub, align_up(c_val * elem_b, UB_BLOCK_BYTES) + UB_BLOCK_BYTES),
-        )
-
-    # 1. Ordinary full-load early exit gated strictly by IsSupportFullloadQuantMode ({-1, 0, 1, 13}).
-    is_fullload = False
-    fullload_ub_used = 0
-    if (
-        is_arch35_fullload_quant_mode(quant_mode, input_dtype)
-        and drop_pad_mode != DROP_PAD_MODE_DROPPAD
-        and c_val > 0
-        and 0 < total_length <= sort_loop_max
-    ):
-        if e_start == 0 and e_end == e_num and not _is_dynamic_quant_mode(quant_mode):
-            q_tok, rem_tok = divmod(n_tok, cores)
-            per_core_tok = q_tok + (1 if rem_tok <= 1 else 2)
-        else:
-            per_core_tok = 1
-        remain_ub, fullload_ub_used = _calc_arch35_fullload_remain_ub(
-            total_length=total_length,
-            cols=c_val,
-            experts=e_num,
-            elem_bytes=elem_b,
-            per_core_tokens=per_core_tok,
-            avail_ub_bytes=avail_ub,
-            quant_mode=quant_mode,
-        )
-        is_fullload = remain_ub > 0
-
-    if is_fullload:
-        return MoeInitRoutingTilingDecision(
-            arch_family="A5",
-            api_version="v3",
-            emitted_mode="arch35_ordinary_fullload",
-            is_fullload=True,
-            counting_sort_mode="none",
-            counting_sort_rejected_reason="ordinary_fullload_early_exit",
-            sort_core_num=1,
-            gather_core_num=gather_cores,
-            total_ub_bytes=ub_total,
-            avail_ub_bytes=avail_ub,
-            sort_loop_max_elements=sort_loop_max,
-            cutorigin_ub_required_bytes=0,
-            ub_live_bytes=min(avail_ub, fullload_ub_used),
-        )
-
-    # 2. CountingSort applicability + FullLoad priority + CutOrigin with final UB rejection (L2088-2360).
-    applicable = (
-        c_val > 0
-        and e_num <= COUTSORT_MAX_EXPERT_NUM
-        and quant_mode in {QUANT_MODE_UNQUANT, QUANT_MODE_STATIC}
-        and 0 < actual_experts <= COUTSORT_MAX_ACTUAL_EXPERT_NUM
-        and (drop_pad_mode != DROP_PAD_MODE_DROPPAD or n_tok >= COUTSORT_DROPPAD_MIN_TOKENS)
-    )
-    rejected_reason = "not_applicable"
-    cutorigin_ub_req = 0
-    if applicable and total_length > 0:
-        per_core_tokens_est = math.ceil(n_tok / cores)
-        need_core_num = math.ceil(n_tok / max(1, per_core_tokens_est))
-        est_ub = _estimate_arch35_counting_sort_fullload_ub(
-            per_core_tokens=per_core_tokens_est,
-            top_k=k_val,
-            cols=c_val,
-            experts=e_num,
-            actual_expert_num=actual_experts,
-            elem_bytes=elem_b,
-            aiv_core_num=cores,
-            quant_mode=quant_mode,
-            expert_tokens_num_type=expert_tokens_num_type,
-            is_input_scale=is_input_scale,
-        )
-        norm_exp_dt = expanded_dtype.strip().lower()
-        fullload_cond = (
-            0 < est_ub <= avail_ub - FULLLOAD_UB_RESERVE_BYTES
-            and quant_mode == QUANT_MODE_UNQUANT
-            and drop_pad_mode == DROP_PAD_MODE_DROPLESS
-            and actual_experts <= COUTSORT_FULLLOAD_MAX_EXPERTS
-            and norm_exp_dt in _COUNTING_SORT_FULLLOAD_DTYPES
-        )
-        if fullload_cond:
-            return MoeInitRoutingTilingDecision(
-                arch_family="A5",
-                api_version="v3",
-                emitted_mode="arch35_counting_sort_fullload",
-                is_fullload=False,
-                counting_sort_mode="fullload",
-                counting_sort_rejected_reason="",
-                sort_core_num=need_core_num,
-                gather_core_num=need_core_num,
-                total_ub_bytes=ub_total,
-                avail_ub_bytes=avail_ub,
-                sort_loop_max_elements=sort_loop_max,
-                cutorigin_ub_required_bytes=0,
-                ub_live_bytes=est_ub,
-            )
-        x_data_size = n_tok * c_val * elem_b
-        cutorigin_cond = (
-            x_data_size * CUTORIGIN_XDATA_SCALE >= ub_total * CUTORIGIN_UB_SCALE
-            and actual_experts <= COUTSORT_CUTORIGIN_MAX_EXPERTS
-            and total_length >= DOUBLE_COUTSORT_FILTER_CHUNK_SIZE
-        )
-        if cutorigin_cond:
-            expert_count_stride = align_up(actual_experts, COUTSORT_ALIGN_BLOCK_ELEMENTS)
-            persistent_sz, phase_a_sz, phase_b_sz = _arch35_cutorigin_ub_bytes(
-                expert_count_stride=expert_count_stride,
-                need_core_num=need_core_num,
-                avail_ub_bytes=avail_ub,
-            )
-            cutorigin_ub_req = persistent_sz + max(phase_a_sz, phase_b_sz)
-            if cutorigin_ub_req <= avail_ub:
-                return MoeInitRoutingTilingDecision(
-                    arch_family="A5",
-                    api_version="v3",
-                    emitted_mode="arch35_counting_sort_cutorigin",
-                    is_fullload=False,
-                    counting_sort_mode="cutorigin",
-                    counting_sort_rejected_reason="",
-                    sort_core_num=need_core_num,
-                    gather_core_num=gather_cores,
-                    total_ub_bytes=ub_total,
-                    avail_ub_bytes=avail_ub,
-                    sort_loop_max_elements=sort_loop_max,
-                    cutorigin_ub_required_bytes=cutorigin_ub_req,
-                    ub_live_bytes=cutorigin_ub_req,
-                )
-            rejected_reason = "cutorigin_ub_exceeded"
-        else:
-            rejected_reason = "below_cutorigin_threshold"
-
-    # 3. Normal VBS fallback (1-core when N <= sortLoopMaxElement_, else 4^k multi-core).
-    if total_length <= sort_loop_max:
-        return MoeInitRoutingTilingDecision(
-            arch_family="A5",
-            api_version="v3",
-            emitted_mode="arch35_vbs_one_core",
-            is_fullload=False,
-            counting_sort_mode="none",
-            counting_sort_rejected_reason=rejected_reason,
-            sort_core_num=1 if total_length > 0 else 0,
-            gather_core_num=gather_cores,
-            total_ub_bytes=ub_total,
-            avail_ub_bytes=avail_ub,
-            sort_loop_max_elements=sort_loop_max,
-            cutorigin_ub_required_bytes=cutorigin_ub_req,
-            ub_live_bytes=min(avail_ub, align_up(total_length * INDEX_BYTES, UB_BLOCK_BYTES)),
-        )
-    mc_cores = _vbs_multicore_count(total_length, sort_loop_max, cores)
-    return MoeInitRoutingTilingDecision(
-        arch_family="A5",
-        api_version="v3",
-        emitted_mode="arch35_vbs_multi_core",
-        is_fullload=False,
-        counting_sort_mode="none",
-        counting_sort_rejected_reason=rejected_reason,
-        sort_core_num=mc_cores,
-        gather_core_num=gather_cores,
-        total_ub_bytes=ub_total,
-        avail_ub_bytes=avail_ub,
-        sort_loop_max_elements=sort_loop_max,
-        cutorigin_ub_required_bytes=cutorigin_ub_req,
-        ub_live_bytes=min(avail_ub, align_up(sort_loop_max * INDEX_BYTES, UB_BLOCK_BYTES)),
-    )
 
 
 _INDEX_BYTES = 4
@@ -966,15 +350,26 @@ def _pack_spec(spec: MoeRoutingKernelSpec, op: PhysicalKernelOp) -> MoeRoutingKe
     if indices is None:
         return spec
     rows, top_k = indices.logical_shape
-    payload = next((port for port in op.input_ports if port is not indices and len(port.logical_shape) == 2
-                    and port.logical_shape[0] == rows), None)
+    payload = next((port for port in op.input_ports
+                    if port.port_name in {PhysicalPort.X.value, PhysicalPort.INPUT.value, OperandName.HIDDEN_STATES.value, PhysicalPort.ACTIVATION.value, PhysicalPort.NORM.value, PhysicalPort.OUTPUT.value}
+                    and len(port.logical_shape) == 2 and port.logical_shape[0] == rows), None)
     if payload is None:
         return replace(spec, tokens=rows, top_k=top_k)
     return replace(spec, tokens=rows, top_k=top_k, hidden_size=payload.logical_shape[1], dtype=payload.dtype)
 
 
+def _routing_row_bytes(width: int, dtype: DTypeCode, *, separate_scale: bool) -> int:
+    """Composite MX codes include scale storage in dtype_bytes, raw FP4/8 do not."""
+    if dtype in {DTypeCode.MXFP4, DTypeCode.MXFP8}:
+        payload = ceil(width / 2) if dtype == DTypeCode.MXFP4 else width
+        return payload if separate_scale else payload + align_up(ceil(width / _MXFP_QUANT_GROUP_WIDTH), 2)
+    return ceil(width * dtype_bytes(dtype))
+
+
 def _resolve_init_routing_quant_mode(spec: MoeRoutingKernelSpec, op: PhysicalKernelOp) -> int:
     """Resolve CANN integer quant_mode for MoeInitRoutingV3 tiling."""
+    if spec.output_dtype == DTypeCode.INT4 and spec.dtype != DTypeCode.INT4:
+        return QUANT_MODE_INT4_DYNAMIC
     if spec.quant_mode == "dynamic_int8":
         return QUANT_MODE_DYNAMIC
     if spec.quant_mode == "dynamic_mxfp8":
@@ -984,11 +379,13 @@ def _resolve_init_routing_quant_mode(spec: MoeRoutingKernelSpec, op: PhysicalKer
     if op.abi_binding.implementation_id == "ascend_moe_init_routing_v3_mxfp8":
         return QUANT_MODE_MXFP8_E4M3FN
     if (
-        spec.output_dtype in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2}
-        and spec.dtype not in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2}
+        spec.output_dtype in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2, DTypeCode.MXFP8}
+        and spec.dtype not in {DTypeCode.FP8_E4M3, DTypeCode.FP8_E5M2, DTypeCode.MXFP8}
     ):
         return QUANT_MODE_MXFP8_E5M2 if spec.output_dtype == DTypeCode.FP8_E5M2 else QUANT_MODE_MXFP8_E4M3FN
-    if spec.output_dtype == DTypeCode.FP4_E2M1 and spec.dtype != DTypeCode.FP4_E2M1:
+    if spec.output_dtype in {DTypeCode.FP4_E2M1, DTypeCode.MXFP4} and spec.dtype not in {
+        DTypeCode.FP4_E2M1, DTypeCode.MXFP4,
+    }:
         return QUANT_MODE_MXFP4_E2M1
     return QUANT_MODE_UNQUANT
 
@@ -1129,7 +526,7 @@ def _pack(
     )
     tiling = select_moe_init_routing_tiling(
         tokens=rows, top_k=spec.top_k, cols=width, experts=experts,
-        elem_bytes=ceil(dtype_bytes(spec.dtype)),
+        elem_bytes=_routing_row_bytes(1, spec.dtype, separate_scale=True),
         arch_family="A5" if a5 else hw.soc_arch,
         aiv_core_num=owners,
         total_ub_bytes=arch.ub_bytes,
@@ -1157,7 +554,8 @@ def _pack(
     reads = [assignments * _INDEX_BYTES]
     read_ports = [_port(op.input_ports, "expert_idx", "expert_ids", "ids", "topk_ids")]
     payload_port = _port(op.input_ports, "x", "input", "hidden_states", "activation", "norm", "output")
-    payload_reads = [packed * ceil(width * dtype_bytes(spec.dtype))]
+    row_bytes = _routing_row_bytes(width, spec.dtype, separate_scale=spec.has_input_scale)
+    payload_reads = [packed * row_bytes]
     counts = (2 * routing.active_experts_per_rank if routing else 2 * min(packed, local_experts)) \
         if spec.expert_tokens_num_type == "key_value" else local_experts
     count_bytes = next((int(dtype_bytes(p.dtype)) for p in op.output_ports
@@ -1165,7 +563,6 @@ def _pack(
                        _EXPERT_COUNT_BYTES if spec.variant == "moe_init_routing_v3" else _INDEX_BYTES)
     writes = [assignments * _INDEX_BYTES, counts * count_bytes]
     if a5 and packed:
-        row_bytes = ceil(width * dtype_bytes(spec.dtype))
         if ordinary and local_experts == experts and packed == assignments:
             # Each AIV loads the source span intersecting its flattened
             # assignment slice. Adjacent slices can share an input row.
@@ -1183,13 +580,15 @@ def _pack(
         payload_reads.clear()
     if payload_reads:
         read_ports.append(payload_port)
-    if spec.quant_mode == "none":
-        writes.append(packed * ceil(width * dtype_bytes(spec.output_dtype)))
+    if quant_mode_code == QUANT_MODE_UNQUANT:
+        writes.append(packed * _routing_row_bytes(width, spec.output_dtype, separate_scale=spec.has_input_scale))
         if spec.has_input_scale:
             # MoeInitRoutingV3 routes the quantized rows and their scales
             # with one permutation. Inactive capacity is not copied.
             scale = next((p for p in op.input_ports if p.port_name == "scale"), None)
-            routed = next((p for p in op.output_ports if p.port_name in {"activation_scales", "expanded_scale"}), None)
+            routed = next((p for p in op.output_ports if p.port_name in {
+                PhysicalPort.ACTIVATION_SCALES.value, OperandName.EXPANDED_SCALE.value, OperandName.DYNAMIC_SCALES.value, PhysicalPort.SCALES.value,
+            }), None)
             if (scale is None or routed is None or scale.dtype != routed.dtype
                     or scale.logical_shape != (rows, *routed.logical_shape[1:]) or routed.logical_shape[0] != packed):
                 raise ValueError("moe_init_routing_scale_geometry_mismatch")
@@ -1198,13 +597,16 @@ def _pack(
             payload_reads.append(scale_bytes)
             writes.append(scale_bytes)
     else:
-        is_mxfp = spec.quant_mode in {"dynamic_mxfp8", "dynamic_mxfp4"}
-        if spec.quant_mode == "dynamic_int8":
-            groups, scale_bytes, payload_bytes = 1, _FP32_BYTES, width
-        else:
+        is_mxfp = quant_mode_code in {QUANT_MODE_MXFP8_E4M3FN, QUANT_MODE_MXFP8_E5M2, QUANT_MODE_MXFP4_E2M1}
+        packed_four = quant_mode_code in {QUANT_MODE_MXFP4_E2M1, QUANT_MODE_INT4_DYNAMIC}
+        payload_bytes = ceil(width / 2) if packed_four else width
+        if is_mxfp:
             groups = ceil(width / _MXFP_QUANT_GROUP_WIDTH)
             scale_bytes = align_up(groups, 2)
-            payload_bytes = ceil(width / 2) if spec.quant_mode == "dynamic_mxfp4" else width
+        elif quant_mode_code in _ANY_DYNAMIC_QUANT_MODES:
+            groups, scale_bytes = 1, _FP32_BYTES
+        else:
+            raise ValueError("moe_init_routing_unknown_dynamic_quantization")
         if spec.has_input_scale:
             payload_reads.append(width * _FP32_BYTES)
             read_ports.append(_port(op.input_ports, "scale", "input_scale", "smooth_scale", "scales"))
@@ -1517,6 +919,59 @@ def _repeated_read(
     return (other,)
 
 
+def _routing_program(
+    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, abi: ResolvedAbiCapability, arch: DieMicroarchSpec,
+    stages: tuple[LeafStageSpec, ...], stream: StreamOverlapContract, extra_workspace_bytes: int,
+) -> LeafExecutionProgram:
+    edges = tuple(SyncEdge(before.stage_id, after.stage_id) for before, after in pairwise(stages))
+    accesses = tuple(access for stage in stages for access in stage.hbm_accesses)
+    hbm_read = int(sum(access.dram_service_bytes for access in accesses if access.direction == AccessDirection.READ.value))
+    hbm_write = int(sum(access.dram_service_bytes for access in accesses if access.direction == AccessDirection.WRITE.value))
+    miss_bytes = sum(access.miss_bytes for access in accesses)
+    l2_hits = sum(access.hit_bytes for access in accesses)
+    work = ResourceWorkTerms(
+        aiv_ops_by_dtype=tuple(term for stage in stages for term in stage.work.aiv_ops_by_dtype),
+        mte2_aiv_bytes=sum(access.aligned_bytes for access in accesses if access.direction == AccessDirection.READ.value),
+        mte3_bytes=sum(access.aligned_bytes for access in accesses if access.direction == AccessDirection.WRITE.value),
+        hbm_read_bytes=hbm_read, hbm_write_bytes=hbm_write, l2_bytes=l2_hits,
+    )
+    compute_us = work.vector_time_us(dict(hw.vector_peaks_tflops))
+    read_rate = max(arch.hbm_read_gbps, hw.hbm_peak_gbps) * 1_000
+    write_rate = max(arch.hbm_write_gbps, hw.hbm_peak_gbps) * 1_000
+    alpha = arch.hbm_rw_alpha
+    if hw.rate_overlay.present:
+        overlay = hw.rate_overlay.value
+        read_metric, write_metric, interleave = overlay.hbm_read_rate, overlay.hbm_write_rate, overlay.hbm_interleave_alpha
+        if read_metric.status == RateStatus.PRESENT.value:
+            read_rate = max(read_rate, read_metric.value / 1e6)
+        if write_metric.status == RateStatus.PRESENT.value:
+            write_rate = max(write_rate, write_metric.value / 1e6)
+        if interleave.status == RateStatus.PRESENT.value:
+            alpha = min(alpha, interleave.value)
+    read_us, write_us = hbm_read / read_rate, hbm_write / write_rate
+    hbm_us = max(read_us, write_us) + alpha * min(read_us, write_us)
+    l2_us = l2_hits * 1e6 / hw.l2_service_bytes_per_s if l2_hits else 0.0
+    memory_us = max(hbm_us, l2_us)
+    minimum_ms = max((ms for key, ms in arch.invocation_floors_ms if key == ComputeKind.VECTOR.value), default=0.0)
+    capture = op.capture_eligibility.value_or(CaptureEligibility(
+        True, op.capture_mode, "eager_host_dispatch" if op.capture_mode == PlanCaptureMode.EAGER.value else "aclgraph_replay",
+    ))
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "AIV",
+        capture, TheoreticalLowerBound(compute_us, memory_us, 0.0, l_star_us=max(compute_us, memory_us)),
+        hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, stream,
+        emitted_ports=op.output_ports, stages=stages, sync_edges=edges,
+        floor=LowerBoundFloor(minimum_ms, provenance="hardware_invocation"),
+        memory_delta=MemoryFootprintDelta(workspace_peak_bytes=max(op.workspace_bytes, extra_workspace_bytes),
+                                          l2_working_set_bytes=miss_bytes, l2_miss_bytes=miss_bytes,
+                                          l2_hit_bytes=l2_hits,
+                                          hbm_read_bytes=hbm_read, hbm_write_bytes=hbm_write),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MoeRoutingLeaf:
     dma_ramp: Callable[[ResolvedHardwareEnv], tuple[DmaRampPoints, DmaRampPoints]] | None = None
@@ -1651,53 +1106,7 @@ class MoeRoutingLeaf:
                       LeafStageSpec("store", latency_ms=copy_out_ms, latency_from_first_service=True,
                                     caps=store_caps, hbm_accesses=store,
                                     placement=(PipePlacement("mte3", active_store),)))
-        edges = tuple(SyncEdge(before.stage_id, after.stage_id) for before, after in pairwise(stages))
-        accesses = tuple(access for stage in stages for access in stage.hbm_accesses)
-        hbm_read = int(sum(access.dram_service_bytes for access in accesses if access.direction == "read"))
-        hbm_write = int(sum(access.dram_service_bytes for access in accesses if access.direction == "write"))
-        miss_bytes = sum(access.miss_bytes for access in accesses)
-        l2_hits = sum(access.hit_bytes for access in accesses)
-        work = ResourceWorkTerms(
-            aiv_ops_by_dtype=tuple(term for stage in stages for term in stage.work.aiv_ops_by_dtype),
-            mte2_aiv_bytes=sum(access.aligned_bytes for access in accesses if access.direction == "read"),
-            mte3_bytes=sum(access.aligned_bytes for access in accesses if access.direction == "write"),
-            hbm_read_bytes=hbm_read, hbm_write_bytes=hbm_write, l2_bytes=l2_hits,
-        )
-        compute_us = work.vector_time_us(dict(hw.vector_peaks_tflops))
-        read_rate = max(arch.hbm_read_gbps, hw.hbm_peak_gbps) * 1_000
-        write_rate = max(arch.hbm_write_gbps, hw.hbm_peak_gbps) * 1_000
-        alpha = arch.hbm_rw_alpha
-        if hw.rate_overlay.present:
-            overlay = hw.rate_overlay.value
-            read_metric, write_metric, interleave = overlay.hbm_read_rate, overlay.hbm_write_rate, overlay.hbm_interleave_alpha
-            if read_metric.status == "present":
-                read_rate = max(read_rate, read_metric.value / 1e6)
-            if write_metric.status == "present":
-                write_rate = max(write_rate, write_metric.value / 1e6)
-            if interleave.status == "present":
-                alpha = min(alpha, interleave.value)
-        read_us, write_us = hbm_read / read_rate, hbm_write / write_rate
-        hbm_us = max(read_us, write_us) + alpha * min(read_us, write_us)
-        l2_us = l2_hits * 1e6 / hw.l2_service_bytes_per_s if l2_hits else 0.0
-        memory_us = max(hbm_us, l2_us)
-        minimum_ms = max((ms for key, ms in arch.invocation_floors_ms if key == "vector"), default=0.0)
-        capture = op.capture_eligibility.value_or(CaptureEligibility(
-            True, op.capture_mode, "eager_host_dispatch" if op.capture_mode == "eager" else "aclgraph_replay",
-        ))
-        lineage = CaptureAndCalibrationLineage(
-            op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "AIV",
-            capture, TheoreticalLowerBound(compute_us, memory_us, 0.0, l_star_us=max(compute_us, memory_us)),
-            hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
-        )
-        return LeafExecutionProgram(
-            op.occurrence_key, op.family, abi.implementation_id, "dag", work, lineage, stream,
-            emitted_ports=op.output_ports, stages=stages, sync_edges=edges,
-            floor=LowerBoundFloor(minimum_ms, provenance="hardware_invocation"),
-            memory_delta=MemoryFootprintDelta(workspace_peak_bytes=max(op.workspace_bytes, extra_workspace_bytes),
-                                              l2_working_set_bytes=miss_bytes, l2_miss_bytes=miss_bytes,
-                                              l2_hit_bytes=l2_hits,
-                                              hbm_read_bytes=hbm_read, hbm_write_bytes=hbm_write),
-        )
+        return _routing_program(op, hw, abi, arch, stages, stream, extra_workspace_bytes)
 
 
 def kernel_moe_token_unpermute_work(

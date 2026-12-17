@@ -307,6 +307,9 @@ class ExpertRegistry:
         return ext
 
     def get(self, name: str) -> ExpertExtension:
+        return self[name]
+
+    def __getitem__(self, name: str) -> ExpertExtension:
         if name not in self._items:
             raise KeyError(f"expert_extension_not_found:{name}")
         return self._items[name]
@@ -336,7 +339,7 @@ def register_extension(ext: ExpertExtension) -> ExpertExtension:
 
 
 def get_extension(name: str) -> ExpertExtension:
-    return DEFAULT_EXPERT_REGISTRY.get(name)
+    return DEFAULT_EXPERT_REGISTRY[name]
 
 
 def list_extensions(

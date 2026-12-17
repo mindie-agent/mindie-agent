@@ -129,7 +129,7 @@ def test_ngp18_rejects_direct_compose_before_native_selection():
 @pytest.mark.parametrize(("gated", "effective"), [(False, 3), (True, 2)])
 def test_a3_int8_megamoe_level3_admits_and_contracts_the_eligible_branch(gated, effective):
     compiled = _compile_megamoe(_A3, "w8a8", gated)
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     plan = compiled.physical_plan
     assert plan.verify_work_conservation().value.is_clean
     kernels_by_rank = dict(plan.kernels_by_rank)
@@ -160,7 +160,7 @@ def test_a3_int8_megamoe_level3_admits_and_contracts_the_eligible_branch(gated, 
 @pytest.mark.parametrize(("gated", "effective"), [(False, 3), (True, 2)])
 def test_a5_mxfp_megamoe_shared_branch_work_is_counted_once(gated, effective):
     compiled = _compile_megamoe(_A5, "mxfp8", gated)
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     plan = compiled.physical_plan
     assert case.runtime.resolved_moe_comm.value == ResolvedMoeComm(effective, True)
     for _, kernels in plan.kernels_by_rank:

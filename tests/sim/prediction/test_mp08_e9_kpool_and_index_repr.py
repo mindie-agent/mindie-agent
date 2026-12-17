@@ -13,10 +13,11 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog import load_model
-from mindie_agent.sim.catalog.cache_format import cache_format
+from mindie_agent.sim.catalog.cache_format import resolve_layer_cache_abis
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
 from tests.sim.prediction._helpers import (
@@ -49,9 +50,11 @@ def test_glm52_index_format_is_independent_of_mxfp4_weight_scales(dtype):
     quant = replace(model.quant.value, weight_format="mxfp4", kv_dtype="bf16",
                     index_dtype=dtype, index_scale_dtype="fp16")
     patched = replace(model, quant=Slot.of(quant))
-    layer = next(layer for layer in patched.layer_plans if layer.index_dim)
-    fmt = cache_format(patched, "index_k", plan=Slot.of(layer), phase="decode")
-    assert fmt.dtype == dtype
+    layer = next(layer for layer in patched.layer_plans if layer.index_dim and layer.owns_index_k)
+    caches = resolve_layer_cache_abis(patched, layer, ParallelSpec(), phase="decode")
+    index, = (cache for cache in caches if cache.component_role == "index_k")
+    payload, = (plane for plane in index.planes if plane.plane_kind == "payload")
+    assert payload.dtype.value == dtype
 
 
 def test_a3_indexer_declares_the_sealed_v2_tuple():

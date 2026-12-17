@@ -9,7 +9,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Architecture governance ratchet gates (AG021-INH, AG022..AG027) for ``mindie_agent.sim``.
+"""Architecture governance ratchet gates (AG021-INH, AG022..AG028) for ``mindie_agent.sim``.
 
 [Role]
   Enforce downward-only AST ratchet gates across ``mindie_agent/sim/``:
@@ -46,6 +46,8 @@
     ``op_id.startswith(`` / ``op_id.endswith(`` string-matching patches, and
     soft module-count budgets for ``hub/abi/`` (<= 12) and
     ``hub/lowering/`` (<= 16).
+  * ``AG028``: Trace logical node sequences and verified programs through
+    frontend calls, rejecting post-emission patches and hardware branching.
 
 [Invariants]
   * Baselines decrease monotonically toward zero; unlisted files have an
@@ -69,15 +71,28 @@ import sys
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypedDict
 
 if TYPE_CHECKING or __package__:
-    from ._arch_governance_runtime import Violation, parse_cached_modules, resolve_sim_src_root
+    from ._arch_governance_runtime import (
+        Violation,
+        _breadth_first,
+        _walk_nodes,
+        parse_cached_modules,
+        resolve_sim_src_root,
+    )
 else:
-    from _arch_governance_runtime import Violation, parse_cached_modules, resolve_sim_src_root
+    from _arch_governance_runtime import (
+        Violation,
+        _breadth_first,
+        _walk_nodes,
+        parse_cached_modules,
+        resolve_sim_src_root,
+    )
 
 RULE_AG021: Final[str] = "AG021-INH"
 RULE_AG022: Final[str] = "AG022"
@@ -86,8 +101,9 @@ RULE_AG024: Final[str] = "AG024"
 RULE_AG025: Final[str] = "AG025"
 RULE_AG026: Final[str] = "AG026"
 RULE_AG027: Final[str] = "AG027"
+RULE_AG028: Final[str] = "AG028"
 ALL_RATCHET_RULES: Final[frozenset[str]] = frozenset(
-    {RULE_AG021, RULE_AG022, RULE_AG023, RULE_AG024, RULE_AG025, RULE_AG026, RULE_AG027}
+    {RULE_AG021, RULE_AG022, RULE_AG023, RULE_AG024, RULE_AG025, RULE_AG026, RULE_AG027, RULE_AG028}
 )
 FINGERPRINT_HEX_LEN: Final[int] = 16
 EXIT_OK: Final[int] = 0
@@ -117,6 +133,8 @@ _ABI_MANIFEST_REL: Final[str] = "mindie_agent/sim/_data/abi/abi_schema_manifest.
 _HUB_LOWERING_PREFIX: Final[str] = "mindie_agent/sim/hub/lowering/"
 _HUB_ABI_PREFIX: Final[str] = "mindie_agent/sim/hub/abi/"
 _SIM_IR_PREFIX: Final[str] = "mindie_agent/sim/ir/"
+_SIM_FRONTEND_DIR: Final[str] = "mindie_agent/sim/frontend"
+_SIM_ABI_JSON_DIR: Final[str] = "mindie_agent/sim/_data/abi"
 HUB_ABI_SOFT_MAX_MODULES: Final[int] = 12
 HUB_LOWERING_SOFT_MAX_MODULES: Final[int] = 16
 
@@ -218,7 +236,46 @@ _AG026_WRAPPER_TYPES: Final[frozenset[str]] = frozenset({
 _AG026_REFLECT_FUNCS: Final[frozenset[str]] = frozenset({
     "getattr", "setattr", "hasattr", "delattr",
 })
-_AG027_OP_ID_STRING_METHODS: Final[frozenset[str]] = frozenset({"endswith", "startswith"})
+_AG027_OP_ID_STRING_METHODS: Final[frozenset[str]] = frozenset({
+    "endswith",
+    "startswith",
+    "split",
+    "rsplit",
+    "partition",
+    "rpartition",
+    "removeprefix",
+    "removesuffix",
+    "lower",
+    "casefold",
+    "upper",
+})
+_AG027_OP_ID_ATTRS: Final[frozenset[str]] = frozenset({"op_id", "producer_op_id"})
+_AG027_DEPENDENCIES: Final = frozenset({"data_deps", "control_deps"})
+_AG027_BOUNDARY_SENTINELS: Final[frozenset[str]] = frozenset({"", "iteration_input"})
+_AG027_RE_FUNCS: Final[frozenset[str]] = frozenset({
+    "match", "search", "fullmatch", "findall", "finditer", "sub", "subn", "split",
+})
+_AG027_ABI_JSON_OP_ID_RE: Final[re.Pattern[str]] = re.compile(r'"(op_id|op_leaf|op_tail)"')
+
+_AG028_LOGICAL_NODE_KWARGS: Final[frozenset[str]] = frozenset({
+    "op_id", "semantic_kind", "role", "layer_idx", "phase",
+    "logical_inputs", "logical_outputs", "data_deps", "control_deps",
+    "input_producers", "ports", "sharding", "quant", "execution",
+    "logical_attrs", "stream", "capture", "capture_mode", "capture_intent",
+    "source_boundary", "is_component_entry", "is_component_exit", "semantics",
+})
+_AG028_NODE_SEQ_CONTAINERS: Final[tuple[str, ...]] = (
+    "Sequence", "list", "tuple", "Iterable", "Collection", "MutableSequence",
+)
+_AG028_FRONTEND_BANNED_ATTRS: Final[frozenset[str]] = frozenset({
+    "hw_sku", "arch_family", "stack_pin", "sku",
+})
+_AG028_FRONTEND_BANNED_NAMES: Final[frozenset[str]] = frozenset({
+    "hw_sku", "arch_family", "stack_pin", "StackReleasePin",
+})
+_AG028_FRONTEND_BANNED_TOKENS: Final[frozenset[str]] = frozenset({
+    "a3", "a5", "rc1", "nightly",
+})
 _AG027_BANNED_SYMBOLS: Final[frozenset[str]] = frozenset({
     "OpSpec", "_OpSpecFields", "RankOps", "IterationWork", "RoutingStats",
     "emit_op_spec_bridge", "logical_nodes_to_ops_bridge",
@@ -299,23 +356,13 @@ AG026_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
 
 AG027_MAX_TOTAL: Final[int] = 0
 AG027_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
-AG027_MAX_OP_ID_STRING_MATCH: Final[int] = 31
-AG027_MAX_OP_ID_STRING_MATCH_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({
-    "mindie_agent/sim/catalog/projection_roles.py": 3,
-    "mindie_agent/sim/frontend/ffn_moe.py": 2,
-    "mindie_agent/sim/hub/abi/port_projection.py": 1,
-    "mindie_agent/sim/hub/lowering/semantics.py": 1,
-    "mindie_agent/sim/hub/lowering/values.py": 1,
-    "mindie_agent/sim/hub/spine.py": 6,
-    "mindie_agent/sim/prediction/execution/layer_runs.py": 1,
-    "mindie_agent/sim/prediction/graph_analysis.py": 1,
-    "mindie_agent/sim/prediction/semantic_regions.py": 4,
-    "mindie_agent/sim/prediction/sharding/local_tp.py": 4,
-    "mindie_agent/sim/prediction/sharding/ports_helpers.py": 2,
-    "mindie_agent/sim/prediction/structure_graph.py": 2,
-    "mindie_agent/sim/prediction/structure_subgraph_abi.py": 1,
-    "mindie_agent/sim/prediction/transforms.py": 2,
-})
+AG027_MAX_OP_ID_STRING_MATCH: Final[int] = 0
+AG027_MAX_OP_ID_STRING_MATCH_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
+
+AG028_MAX_TOTAL: Final[int] = 0
+AG028_MAX_BY_FILE: Final[Mapping[str, int]] = MappingProxyType({})
+
+_STAGE2B_PENDING_MERGE_FILES: Final[Mapping[str, frozenset[str]]] = MappingProxyType({})
 
 _EMPTY_COUNTS: Final[Mapping[str, int]] = MappingProxyType({})
 _EMPTY_PAIRS: Final[Mapping[str, tuple[int, int]]] = MappingProxyType({})
@@ -346,6 +393,9 @@ class RatchetCeilings:
     ag027_max_op_id_string_match_by_file: Mapping[str, int] = field(
         default_factory=lambda: AG027_MAX_OP_ID_STRING_MATCH_BY_FILE
     )
+    ag028_max_total: int = AG028_MAX_TOTAL
+    ag028_max_by_file: Mapping[str, int] = field(default_factory=lambda: AG028_MAX_BY_FILE)
+    apply_stage2b_pending_waivers: bool = True
 
     @classmethod
     def zero(cls) -> RatchetCeilings:
@@ -368,6 +418,9 @@ class RatchetCeilings:
             ag027_max_by_file=_EMPTY_COUNTS,
             ag027_max_op_id_string_match=0,
             ag027_max_op_id_string_match_by_file=_EMPTY_COUNTS,
+            ag028_max_total=0,
+            ag028_max_by_file=_EMPTY_COUNTS,
+            apply_stage2b_pending_waivers=False,
         )
 
 
@@ -411,6 +464,13 @@ class Ag027Baseline(TypedDict):
     hub_lowering: HubBudgetTelemetry
 
 
+class Ag028Baseline(TypedDict):
+    total: int
+    by_file: dict[str, int]
+    post_construct_total: int
+    sku_arch_pin_total: int
+
+
 RatchetBaselines = TypedDict(
     "RatchetBaselines",
     {
@@ -421,6 +481,7 @@ RatchetBaselines = TypedDict(
         "AG025": Ag025Baseline,
         "AG026": ScalarBaseline,
         "AG027": Ag027Baseline,
+        "AG028": Ag028Baseline,
     },
 )
 
@@ -436,7 +497,8 @@ _AG025_TEXT_TOKENS: Final[tuple[str, ...]] = (
 )
 _ParsedCache = dict[Path, tuple[PurePosixPath, str, ast.Module | None]]
 _MAX_FINDINGS_CACHE: Final[int] = 4096
-_PER_FILE_FINDINGS_CACHE: dict[tuple[str, str, str], tuple[_Finding, ...]] = {}
+_PER_FILE_FINDINGS_CACHE: dict[str, tuple[str, dict[str, tuple[_Finding, ...]]]] = {}
+_AG028_SNAPSHOT: dict[tuple[tuple[Path, str], ...], tuple[tuple[_Finding, ...], tuple[_Finding, ...]]] = {}
 _NFKC_CACHE: dict[str, bool] = {}
 
 
@@ -459,21 +521,29 @@ def _has_nfkc_ascii_ident(text: str) -> bool:
     return found
 
 
+def _file_results(rel_str: str, text: str) -> dict[str, tuple[_Finding, ...]]:
+    # Count files, not (rule, file) pairs. A full scan must not evict its own
+    # early rules before the same sources are checked against a second ceiling.
+    entry = _PER_FILE_FINDINGS_CACHE.get(rel_str)
+    if entry is not None and entry[0] == text:
+        return entry[1]
+    if len(_PER_FILE_FINDINGS_CACHE) >= _MAX_FINDINGS_CACHE:
+        _PER_FILE_FINDINGS_CACHE.clear()
+    results: dict[str, tuple[_Finding, ...]] = {}
+    _PER_FILE_FINDINGS_CACHE[rel_str] = text, results
+    return results
+
+
 def _cached_file_findings(
     rule_key: str,
     rel_str: str,
     text: str,
     compute: Callable[[], list[_Finding]],
 ) -> tuple[_Finding, ...]:
-    key = (rule_key, rel_str, text)
-    cached = _PER_FILE_FINDINGS_CACHE.get(key)
-    if cached is not None:
-        return cached
-    computed = tuple(compute())
-    if len(_PER_FILE_FINDINGS_CACHE) >= _MAX_FINDINGS_CACHE:
-        _PER_FILE_FINDINGS_CACHE.clear()
-    _PER_FILE_FINDINGS_CACHE[key] = computed
-    return computed
+    results = _file_results(rel_str, text)
+    if rule_key not in results:
+        results[rule_key] = tuple(compute())
+    return results[rule_key]
 
 
 def _parse_files_cached(
@@ -672,12 +742,12 @@ def _scan_ag021(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
         else:
             rel, text, _tree = entry
         rel_str = rel.as_posix()
-        key = ("AG021", rel_str, text)
-        if (cached := _PER_FILE_FINDINGS_CACHE.get(key)) is not None:
+        results = _file_results(rel_str, text)
+        if (cached := results.get("AG021")) is not None:
             findings.extend(cached)
             continue
         if not (_has_nfkc_ascii_ident(text) or ("class" in text and "(" in text)):
-            _PER_FILE_FINDINGS_CACHE[key] = ()
+            results["AG021"] = ()
             continue
         uncached.append(path)
     for rel, tree in _parse_files_cached(src_root, uncached, cache=local_cache):
@@ -812,12 +882,12 @@ def _scan_ag022(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
         else:
             rel, text, _tree = entry
         rel_str = rel.as_posix()
-        key = ("AG022", rel_str, text)
-        if (cached := _PER_FILE_FINDINGS_CACHE.get(key)) is not None:
+        results = _file_results(rel_str, text)
+        if (cached := results.get("AG022")) is not None:
             findings.extend(cached)
             continue
         if not (_has_nfkc_ascii_ident(text) or "dataclass" in text):
-            _PER_FILE_FINDINGS_CACHE[key] = ()
+            results["AG022"] = ()
             continue
         uncached.append(path)
     for rel, tree in _parse_files_cached(src_root, uncached, cache=local_cache):
@@ -911,7 +981,7 @@ def _scan_ag023(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
                         stmt_stack.append(case.body)
 
         used_imported: set[str] = set()
-        for node in ast.walk(tree):
+        for node in _walk_nodes(tree):
             if (
                 isinstance(node, ast.Constant) and isinstance(node.value, str)
                 and id(node) not in doc_ids and node.value in _AG023_BANNED_LITERALS
@@ -1157,12 +1227,12 @@ def _scan_ag024(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
         else:
             rel, text, _tree = entry
         rel_str = rel.as_posix()
-        key = ("AG024", rel_str, text)
-        if (cached := _PER_FILE_FINDINGS_CACHE.get(key)) is not None:
+        results = _file_results(rel_str, text)
+        if (cached := results.get("AG024")) is not None:
             findings.extend(cached)
             continue
         if not (_has_nfkc_ascii_ident(text) or _ag024_text_wanted(rel, text)):
-            _PER_FILE_FINDINGS_CACHE[key] = ()
+            results["AG024"] = ()
             continue
         uncached_paths.append(path)
     for rel, tree in _parse_files_cached(src_root, uncached_paths, cache=local_cache, predicate=_ag024_text_wanted):
@@ -1194,7 +1264,7 @@ def _scan_ag025(src_root: Path, *, cache: _ParsedCache | None = None) -> tuple[l
     for rel, tree in _parse_files_cached(
         src_root, _rglob_py(src_root, _SIM_FRONTEND_SCAN_DIRS), cache=cache, text_tokens=_AG025_TEXT_TOKENS,
     ):
-        for node in ast.walk(tree):
+        for node in _walk_nodes(tree):
             if isinstance(node, ast.Call):
                 fn = node.func
                 fn_name = (
@@ -1679,12 +1749,12 @@ def _scan_ag026(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
         else:
             rel, text, _tree = entry
             rel_str = rel.as_posix()
-        key = ("AG026", rel_str, text)
-        if (cached := _PER_FILE_FINDINGS_CACHE.get(key)) is not None:
+        results = _file_results(rel_str, text)
+        if (cached := results.get("AG026")) is not None:
             findings.extend(cached)
             continue
         if not (_has_nfkc_ascii_ident(text) or _ag026_text_wanted(rel, text)):
-            _PER_FILE_FINDINGS_CACHE[key] = ()
+            results["AG026"] = ()
             continue
         uncached_paths.append(path)
     parsed = _parse_files_cached(src_root, uncached_paths, cache=local_cache, predicate=_ag026_text_wanted)
@@ -1778,7 +1848,7 @@ def _ag027_docstring_ids(tree: ast.Module) -> set[int]:
 def _ag027_scan_single_ssa(rel: PurePosixPath, tree: ast.Module, findings: list[_Finding]) -> None:
     if rel.as_posix() in _AG027_BANNED_FILES:
         findings.append(_Finding(rel, 1, f"retired module {rel.as_posix()} must stay deleted"))
-    for node in ast.walk(tree):
+    for node in _walk_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _ag027_matches_banned_module(alias.name):
@@ -1808,7 +1878,7 @@ def _ag027_scan_single_ssa(rel: PurePosixPath, tree: ast.Module, findings: list[
 def _ag027_scan_hub_private_imports(
     rel: PurePosixPath, tree: ast.Module, pkg_dot_prefix: str, findings: list[_Finding],
 ) -> None:
-    for node in ast.walk(tree):
+    for node in _walk_nodes(tree):
         if not isinstance(node, ast.ImportFrom):
             continue
         is_rel_sibling = node.level == 1 and node.module is not None
@@ -1826,7 +1896,7 @@ def _ag027_scan_hub_private_imports(
 
 def _ag027_scan_legacy_recipe_tokens(rel: PurePosixPath, tree: ast.Module, findings: list[_Finding]) -> None:
     doc_ids = _ag027_docstring_ids(tree)
-    for node in ast.walk(tree):
+    for node in _walk_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name in _AG027_LEGACY_RECIPE_NAMES:
                 findings.append(_Finding(rel, node.lineno, f"retired legacy recipe def {node.name}"))
@@ -1847,7 +1917,7 @@ def _ag027_scan_legacy_recipe_tokens(rel: PurePosixPath, tree: ast.Module, findi
 
 
 def _ag027_scan_dtype_literals(rel: PurePosixPath, tree: ast.Module, findings: list[_Finding]) -> None:
-    for node in ast.walk(tree):
+    for node in _walk_nodes(tree):
         if not isinstance(node, ast.Call) or not node.args:
             continue
         fn = node.func
@@ -1935,7 +2005,7 @@ def _measure_hub_budget(
     paths = sorted(pkg_dir.glob("*.py"))
     loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in paths)
     ast_if = sum(
-        sum(isinstance(node, ast.If) for node in ast.walk(tree))
+        sum(isinstance(node, ast.If) for node in _walk_nodes(tree))
         for _rel, tree in _parse_files_cached(src_root, paths, cache=cache)
     )
     return {
@@ -1978,11 +2048,7 @@ def _ag027_text_wanted(rel: PurePosixPath, text: str) -> bool:
 
 
 def _ag027_op_id_text_wanted(_rel: PurePosixPath, text: str) -> bool:
-    return (
-        "op_id" in text
-        and ("endswith" in text or "startswith" in text)
-        and _AG027_OP_ID_MATCH_RE.search(text) is not None
-    )
+    return "op_id" in text or "data_deps" in text or "control_deps" in text or "node_deps" in text
 
 
 def _scan_ag027(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_Finding]:
@@ -2010,12 +2076,12 @@ def _scan_ag027(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
         else:
             rel, text, _tree = entry
             rel_str = rel.as_posix()
-        key = ("AG027", rel_str, text)
-        if (cached := _PER_FILE_FINDINGS_CACHE.get(key)) is not None:
+        results = _file_results(rel_str, text)
+        if (cached := results.get("AG027")) is not None:
             findings.extend(cached)
             continue
         if not (_has_nfkc_ascii_ident(text) or _ag027_text_wanted(rel, text)):
-            _PER_FILE_FINDINGS_CACHE[key] = ()
+            results["AG027"] = ()
             continue
         uncached_paths.append(path)
     for rel, tree in _parse_files_cached(
@@ -2061,6 +2127,265 @@ def _scan_ag027(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_F
     return findings
 
 
+def _ag027_collect_static_tables(stmts: Sequence[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for stmt in stmts:
+        target: str | None = None
+        val: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target, val = stmt.targets[0].id, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            target, val = stmt.target.id, stmt.value
+        if target is None or val is None:
+            continue
+        inner: ast.expr = val
+        if (
+            isinstance(inner, ast.Call)
+            and isinstance(inner.func, ast.Name)
+            and inner.func.id in {"MappingProxyType", "frozenset", "set", "tuple", "dict"}
+            and inner.args
+        ):
+            inner = inner.args[0]
+        if (
+            isinstance(inner, ast.Dict)
+            and inner.keys
+            and all(k is not None and isinstance(k, ast.Constant) and isinstance(k.value, str) for k in inner.keys)
+        ) or (
+            isinstance(inner, (ast.Set, ast.Tuple, ast.List))
+            and inner.elts
+            and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in inner.elts)
+        ):
+            names.add(target)
+    return names
+
+
+def _ag027_collect_regex_vars(tree: ast.Module) -> set[str]:
+    # This module-wide set already includes every nested scope.
+    names: set[str] = set()
+    for node in _walk_nodes(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        name, rhs = _ag027_enum_alias_name_and_rhs(node)
+        if (
+            name is not None and isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Attribute)
+            and isinstance(rhs.func.value, ast.Name) and rhs.func.value.id == "re"
+            and rhs.func.attr == "compile"
+        ):
+            names.add(name)
+    return names
+
+
+def _ag027_bound_names(target: ast.AST) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, ast.Starred):
+        return _ag027_bound_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for elt in target.elts:
+            names.update(_ag027_bound_names(elt))
+        return names
+    return set()
+
+
+def _ag027_dependency_ids(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Attribute):
+        return expr.attr in _AG027_DEPENDENCIES
+    if isinstance(expr, ast.Call):
+        return (
+            isinstance(expr.func, ast.Name) and expr.func.id == "node_deps"
+            or isinstance(expr.func, ast.Attribute) and expr.func.attr == "node_deps"
+        )
+    return False
+
+
+def _ag027_is_id_source(expr: ast.AST, aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Attribute) and expr.attr in _AG027_OP_ID_ATTRS:
+        return True
+    if isinstance(expr, ast.Name) and expr.id in aliases:
+        return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr in _AG027_OP_ID_STRING_METHODS
+    ):
+        return _ag027_is_id_source(expr.func.value, aliases)
+    if isinstance(expr, ast.Subscript):
+        if _ag027_dependency_ids(expr.value):
+            return True
+        if (
+            isinstance(expr.value, ast.Call)
+            and isinstance(expr.value.func, ast.Attribute)
+            and expr.value.func.attr in {"split", "rsplit", "partition", "rpartition"}
+        ):
+            return _ag027_is_id_source(expr.value.func.value, aliases)
+        if isinstance(expr.value, ast.Name) and expr.value.id in aliases:
+            return True
+    return False
+
+
+def _ag027_is_static_lookup_target(expr: ast.expr, static_tables: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in static_tables
+    if (
+        isinstance(expr, ast.Dict)
+        and expr.keys
+        and all(k is not None and isinstance(k, ast.Constant) and isinstance(k.value, str) for k in expr.keys)
+    ):
+        return True
+    return bool(
+        isinstance(expr, (ast.Set, ast.Tuple, ast.List))
+        and expr.elts
+        and all(isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value not in _AG027_BOUNDARY_SENTINELS for e in expr.elts)
+    )
+
+
+def _ag027_scan_op_id_scope(
+    scope: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef,
+    module_tables: set[str],
+    module_regexes: set[str],
+    hits: set[tuple[int, str]],
+) -> None:
+    if isinstance(scope, ast.Module):
+        top_stmts = [
+            stmt
+            for stmt in scope.body
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ]
+        nodes_in_scope = [n for stmt in top_stmts for n in _breadth_first(stmt)]
+        param_aliases: set[str] = set()
+    else:
+        nodes_in_scope = _breadth_first(scope)
+        param_aliases = {
+            arg.arg
+            for arg in (*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs)
+            if arg.arg in _AG027_OP_ID_ATTRS
+        }
+
+    # A dependency edge also carries the predecessor's display id. Its
+    # spelling cannot determine scheduling, port selection or an ABI.
+    if not param_aliases and not any(
+        (isinstance(n, ast.Attribute) and n.attr in _AG027_OP_ID_ATTRS)
+        or _ag027_dependency_ids(n) for n in nodes_in_scope
+    ):
+        return
+    local_tables = module_tables if isinstance(scope, ast.Module) else (
+        module_tables | _ag027_collect_static_tables(scope.body)
+    )
+    assignments: list[tuple[ast.expr, set[str]]] = []
+    param_updates: dict[str, list[ast.expr]] = {}
+    for n in nodes_in_scope:
+        if isinstance(n, ast.Assign):
+            bound: set[str] = set()
+            for target in n.targets:
+                bound.update(_ag027_bound_names(target))
+                if isinstance(target, ast.Name) and target.id in param_aliases:
+                    param_updates.setdefault(target.id, []).append(n.value)
+            if bound:
+                assignments.append((n.value, bound))
+        elif isinstance(n, ast.AnnAssign) and n.value is not None and isinstance(n.target, ast.Name):
+            assignments.append((n.value, {n.target.id}))
+
+    # A non-id assignment shadows an id parameter unless another update
+    # explicitly carries an id. Iterate only over bindings, never the full tree.
+    non_id_assigned: set[str] = set()
+    aliases: set[str] = set(param_aliases)
+    sequences: set[str] = set()
+    for _ in range(3):
+        previous = aliases.copy()
+        for value, targets in assignments:
+            if _ag027_dependency_ids(value) or isinstance(value, ast.Name) and value.id in sequences:
+                sequences.update(targets)
+        for edge in nodes_in_scope:
+            if isinstance(edge, (ast.comprehension, ast.For)) and (
+                _ag027_dependency_ids(edge.iter) or isinstance(edge.iter, ast.Name) and edge.iter.id in sequences
+            ):
+                aliases.update(_ag027_bound_names(edge.target))
+        for value, targets in assignments:
+            if (
+                isinstance(value, ast.Subscript)
+                and isinstance(value.value, ast.Name)
+                and value.value.id in sequences
+            ) or _ag027_is_id_source(value, aliases):
+                aliases.update(targets)
+            else:
+                non_id_assigned.update(targets)
+        aliases -= (non_id_assigned & param_aliases) - {
+            name for name, values in param_updates.items()
+            if any(_ag027_is_id_source(value, aliases) for value in values)
+        }
+        if aliases == previous:
+            break
+
+    for n in nodes_in_scope:
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            attr = n.func.attr
+            if attr in _AG027_OP_ID_STRING_METHODS and _ag027_is_id_source(n.func.value, aliases):
+                hits.add((n.lineno, ast.unparse(n)))
+            elif isinstance(n.func.value, ast.Name) and n.func.value.id == "re" and attr in _AG027_RE_FUNCS:
+                target_arg = n.args[2] if attr in {"sub", "subn"} and len(n.args) > 2 else (n.args[1] if len(n.args) > 1 else None)
+                kw_target = next((kw.value for kw in n.keywords if kw.arg == "string"), None)
+                if (target_arg is not None and _ag027_is_id_source(target_arg, aliases)) or (
+                    kw_target is not None and _ag027_is_id_source(kw_target, aliases)
+                ):
+                    hits.add((n.lineno, ast.unparse(n)))
+            elif attr in _AG027_RE_FUNCS and attr != "split" and n.args and _ag027_is_id_source(n.args[0], aliases):
+                recv = n.func.value
+                is_regex_recv = (
+                    (isinstance(recv, ast.Name) and (recv.id in module_regexes or recv.id.isupper() or recv.id.endswith(("_re", "_RE"))))
+                    or isinstance(recv, ast.Attribute)
+                    or (isinstance(recv, ast.Call) and isinstance(recv.func, ast.Attribute) and recv.func.attr == "compile")
+                )
+                if is_regex_recv:
+                    hits.add((n.lineno, ast.unparse(n)))
+            elif (
+                attr == "get"
+                and n.args
+                and _ag027_is_id_source(n.args[0], aliases)
+                and isinstance(n.func.value, ast.expr)
+                and _ag027_is_static_lookup_target(n.func.value, local_tables)
+            ):
+                hits.add((n.lineno, ast.unparse(n)))
+        elif isinstance(n, ast.Subscript) and _ag027_is_id_source(n.slice, aliases):
+            if _ag027_is_static_lookup_target(n.value, local_tables):
+                hits.add((n.lineno, ast.unparse(n)))
+        elif isinstance(n, ast.Compare):
+            for op, comp in zip(n.ops, n.comparators, strict=True):
+                if isinstance(op, (ast.In, ast.NotIn)) and _ag027_is_id_source(comp, aliases):
+                    if isinstance(n.left, ast.Constant) and isinstance(n.left.value, str) and n.left.value:
+                        hits.add((n.lineno, ast.unparse(n)))
+                elif isinstance(op, (ast.In, ast.NotIn)) and _ag027_is_id_source(n.left, aliases):
+                    if _ag027_is_static_lookup_target(comp, local_tables):
+                        hits.add((n.lineno, ast.unparse(n)))
+                elif isinstance(op, (ast.Eq, ast.NotEq)) and (
+                    (
+                        _ag027_is_id_source(n.left, aliases)
+                        and isinstance(comp, ast.Constant)
+                        and isinstance(comp.value, str)
+                        and comp.value not in _AG027_BOUNDARY_SENTINELS
+                    )
+                    or (
+                        _ag027_is_id_source(comp, aliases)
+                        and isinstance(n.left, ast.Constant)
+                        and isinstance(n.left.value, str)
+                        and n.left.value not in _AG027_BOUNDARY_SENTINELS
+                    )
+                ):
+                    hits.add((n.lineno, ast.unparse(n)))
+
+
+def _ag027_scan_abi_json_op_ids(src_root: Path, findings: list[_Finding]) -> None:
+    abi_dir = src_root / _SIM_ABI_JSON_DIR
+    if not abi_dir.is_dir():
+        return
+    for json_path in sorted(abi_dir.glob("*.json")):
+        rel = PurePosixPath(f"{_SIM_ABI_JSON_DIR}/{json_path.name}")
+        for lineno, line in enumerate(json_path.read_text(encoding="utf-8").splitlines(), start=1):
+            match = _AG027_ABI_JSON_OP_ID_RE.search(line)
+            if match is not None:
+                findings.append(_Finding(rel, lineno, f"abi json op_id coupling key {match.group(0)}"))
+
+
 def _scan_ag027_op_id_string_matches(src_root: Path, *, cache: _ParsedCache | None = None) -> list[_Finding]:
     local_cache = cache if cache is not None else {}
     paths = _rglob_py(src_root, (_SIM_ROOT_DIR,))
@@ -2086,12 +2411,12 @@ def _scan_ag027_op_id_string_matches(src_root: Path, *, cache: _ParsedCache | No
         else:
             rel, text, _tree = entry
             rel_str = rel.as_posix()
-        key = ("AG027_OP_ID", rel_str, text)
-        if (cached := _PER_FILE_FINDINGS_CACHE.get(key)) is not None:
+        results = _file_results(rel_str, text)
+        if (cached := results.get("AG027_OP_ID")) is not None:
             findings.extend(cached)
             continue
         if not (_has_nfkc_ascii_ident(text) or _ag027_op_id_text_wanted(rel, text)):
-            _PER_FILE_FINDINGS_CACHE[key] = ()
+            results["AG027_OP_ID"] = ()
             continue
         uncached_paths.append(path)
     for rel, tree in _parse_files_cached(
@@ -2102,22 +2427,605 @@ def _scan_ag027_op_id_string_matches(src_root: Path, *, cache: _ParsedCache | No
         text = entry[1] if entry is not None else ""
 
         def _run(_rel: PurePosixPath = rel, _tree: ast.Module = tree) -> list[_Finding]:
-            file_hits: list[_Finding] = []
-            for node in ast.walk(_tree):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in _AG027_OP_ID_STRING_METHODS
-                    and (
-                        (isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "op_id")
-                        or (isinstance(node.func.value, ast.Name) and node.func.value.id == "op_id")
-                    )
-                ):
-                    file_hits.append(_Finding(_rel, node.lineno, ast.unparse(node)))
-            return file_hits
+            module_tables = _ag027_collect_static_tables(_tree.body)
+            module_regexes = _ag027_collect_regex_vars(_tree)
+            hits: set[tuple[int, str]] = set()
+            _ag027_scan_op_id_scope(_tree, module_tables, module_regexes, hits)
+            for node in _walk_nodes(_tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _ag027_scan_op_id_scope(node, module_tables, module_regexes, hits)
+            return [_Finding(_rel, ln, detail) for ln, detail in sorted(hits)]
 
         findings.extend(_cached_file_findings("AG027_OP_ID", rel_str, text, _run))
+    _ag027_scan_abi_json_op_ids(src_root, findings)
     return findings
+
+
+# ---------------------------------------------------------------------------
+# AG028: Behavioral post-construct/post-emit LogicalOpNode sequence mutation &
+# frontend zero hardware SKU / arch_family / stack_pin branching gate
+# ---------------------------------------------------------------------------
+
+_Ag028Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+class _Flow(Enum):
+    """Values crossing the frontend emission and admission boundaries."""
+
+    OTHER = auto()
+    PARAM = auto()  # Untyped frontend parameter, needs a logical field as corroboration.
+    ITEM = auto()
+    BUILDER = auto()
+    EMITTED = auto()
+    NODES = auto()
+    NODE = auto()
+    NODE_GROUPS = auto()
+    PROGRAM = auto()
+    PROGRAM_RESULT = auto()
+    NODES_RESULT = auto()
+    GRAPH = auto()
+    RANKS = auto()
+    RANK = auto()
+    WITNESS = auto()
+
+
+_AG028_ELEMENT: Final = {
+    _Flow.PARAM: _Flow.ITEM,
+    _Flow.NODES: _Flow.NODE,
+    _Flow.EMITTED: _Flow.NODE,
+    _Flow.NODE_GROUPS: _Flow.NODES,
+    _Flow.RANKS: _Flow.RANK,
+    _Flow.RANK: _Flow.NODES,
+}
+_AG028_RESULT: Final = {
+    _Flow.PROGRAM: _Flow.PROGRAM_RESULT,
+    _Flow.NODES: _Flow.NODES_RESULT,
+    _Flow.EMITTED: _Flow.NODES_RESULT,
+}
+_AG028_FIRST: Final = {_Flow.PROGRAM_RESULT: _Flow.PROGRAM, _Flow.NODES_RESULT: _Flow.NODES}
+_AG028_PROTECTED: Final = frozenset({_Flow.PROGRAM, _Flow.GRAPH, _Flow.RANKS, _Flow.RANK, _Flow.WITNESS})
+_AG028_REPLACE: Final = frozenset({"dataclasses.replace", "copy.replace", "replace"})
+_AG028_EDGE_FIELDS: Final = frozenset({
+    "data_deps", "control_deps", "logical_inputs", "logical_outputs", "input_producers",
+})
+
+
+def _ag028_symbol(expr: ast.AST, names: Mapping[str, str]) -> str:
+    if isinstance(expr, ast.Name):
+        return names.get(expr.id, expr.id)
+    if isinstance(expr, ast.Attribute):
+        return f"{_ag028_symbol(expr.value, names)}.{expr.attr}"
+    return ""
+
+
+def _ag028_annotation(ann: ast.AST | None, names: Mapping[str, str]) -> _Flow:
+    if ann is None:
+        return _Flow.OTHER
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return _Flow.OTHER
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        lhs = _ag028_annotation(ann.left, names)
+        return _ag028_annotation(ann.right, names) if lhs is _Flow.OTHER else lhs
+    if isinstance(ann, ast.Subscript):
+        container = _ag028_symbol(ann.value, names).split(".")[-1]
+        if container == "Optional":
+            return _ag028_annotation(ann.slice, names)
+        items = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        if container in _AG028_NODE_SEQ_CONTAINERS and items and all(
+            _ag028_symbol(item, names).split(".")[-1] == "LogicalOpNode"
+            or (isinstance(item, ast.Constant) and item.value is Ellipsis)
+            for item in items
+        ):
+            return _Flow.NODES
+        if container == "tuple" and len(items) == 2:
+            first = _ag028_annotation(items[0], names)
+            if isinstance(items[1], ast.Constant) and items[1].value is Ellipsis:
+                return _Flow.NODE_GROUPS if first is _Flow.NODES else _Flow.OTHER
+            return _AG028_RESULT.get(first, _Flow.OTHER)
+    if _ag028_symbol(ann, names).split(".")[-1] == "VerifiedLogicalProgram":
+        return _Flow.PROGRAM
+    if _ag028_symbol(ann, names).split(".")[-1] == "LogicalOpNode":
+        return _Flow.NODE
+    if _ag028_symbol(ann, names).split(".")[-1] == "LogicalGraphBuilder":
+        return _Flow.BUILDER
+    return _Flow.OTHER
+
+
+def _ag028_imports(rel: PurePosixPath, stmt: ast.Import | ast.ImportFrom) -> dict[str, str]:
+    if isinstance(stmt, ast.ImportFrom):
+        module = _ag027_resolve_import_from(rel, stmt.module, stmt.level)
+        return {a.asname or a.name: f"{module}.{a.name}" for a in stmt.names}
+    return {a.asname or a.name.split(".")[0]: a.name if a.asname else a.name.split(".")[0] for a in stmt.names}
+
+
+def _ag028_graph_transform(fn: _Ag028Function, names: Mapping[str, str]) -> bool:
+    """Recognize actual dependency joins and graph splits, not a module or helper name."""
+    indexed: set[str] = set()
+    looked_up: set[str] = set()
+    reads_edges = rewires = creates = False
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Attribute) and n.attr in {"data_deps", "input_producers", "control_deps"}:
+            reads_edges = True
+        elif isinstance(n, ast.arg) and isinstance(n.annotation, ast.Subscript):
+            if "Mapping" in ast.unparse(n.annotation.value) and "LogicalOpNode" in ast.unparse(n.annotation.slice):
+                indexed.add(n.arg)
+        elif isinstance(n, ast.Assign):
+            for target in n.targets:
+                pairs = zip(target.elts, n.value.elts, strict=False) if (
+                    isinstance(target, ast.Tuple) and isinstance(n.value, ast.Tuple)
+                ) else [(target, n.value)]
+                for dest, rhs in pairs:
+                    if (
+                        isinstance(dest, ast.Name) and isinstance(rhs, ast.DictComp)
+                        and isinstance(rhs.key, ast.Attribute) and rhs.key.attr == "op_id"
+                        and isinstance(rhs.value, ast.Name) and isinstance(rhs.key.value, ast.Name)
+                        and rhs.value.id == rhs.key.value.id
+                    ):
+                        indexed.add(dest.id)
+        elif isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and isinstance(n.ctx, ast.Load):
+            looked_up.add(n.value.id)
+        elif isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Attribute) and n.func.attr == "get" and isinstance(n.func.value, ast.Name):
+                looked_up.add(n.func.value.id)
+            symbol = _ag028_symbol(n.func, names)
+            fields = {kw.arg for kw in n.keywords}
+            if symbol.split(".")[-1] == "LogicalOpNode" and "data_deps" in fields:
+                creates = True
+            if symbol in _AG028_REPLACE and fields & _AG028_EDGE_FIELDS:
+                rewires = True
+    return reads_edges and rewires and (creates or bool(indexed & looked_up))
+
+
+class _Ag028Analysis:
+    """Follow frontend values across statically resolvable project calls.
+
+    Cache by callee and actual input kinds for this scan only. A helper can change
+    independently of its importer, so per-file result caching is unsound here.
+    """
+
+    def __init__(self, src_root: Path, cache: _ParsedCache) -> None:
+        self.src_root = src_root
+        self.cache = cache
+        self.modules: dict[str, dict[str, str]] = {}
+        self.owners: dict[_Ag028Function, str] = {}
+        self.functions: dict[str, tuple[PurePosixPath, _Ag028Function]] = {}
+        self.results: dict[tuple[_Ag028Function, tuple[_Flow, ...]], _Flow] = {}
+        self.hits: dict[tuple[PurePosixPath, int], str] = {}
+
+    def index(self, rel: PurePosixPath, tree: ast.Module) -> None:
+        module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
+        names: dict[str, str] = {}
+        self.modules[module] = names
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                names.update(_ag028_imports(rel, stmt))
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names[stmt.name] = f"{module}.{stmt.name}"
+                if isinstance(stmt, ast.ClassDef):
+                    for method in stmt.body:
+                        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            self.functions[f"{module}.{stmt.name}.{method.name}"] = rel, method
+                            self.owners[method] = names[stmt.name]
+                else:
+                    self.functions[names[stmt.name]] = rel, stmt
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and (alias := _ag028_symbol(stmt.value, names)):
+                        names[target.id] = alias
+
+    def resolve(self, symbol: str) -> tuple[PurePosixPath, _Ag028Function] | None:
+        if not symbol.startswith("mindie_agent.sim."):
+            return None
+        module, _, name = symbol.rpartition(".")
+        if symbol not in self.functions and module not in self.modules:
+            self.modules[module] = {}
+            path = self.src_root.joinpath(*module.split("."))
+            path = path.with_suffix(".py") if path.with_suffix(".py").is_file() else path / "__init__.py"
+            for rel, tree in _parse_files_cached(self.src_root, [path], cache=self.cache):
+                self.index(rel, tree)
+        return self.functions.get(self.modules.get(module, {}).get(name, symbol))
+
+    def scan(
+        self, rel: PurePosixPath, fn: _Ag028Function, args: tuple[_Flow, ...] = (),
+        kwargs: Mapping[str, _Flow] | None = None, *, parent: _Ag028Scope | None = None,
+    ) -> _Flow:
+        module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
+        names = dict(parent.names if parent else self.modules[module])
+        params = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+        inputs = dict(zip((p.arg for p in params), args, strict=False))
+        inputs.update(kwargs or {})
+        for p in params:
+            if inputs.get(p.arg) is _Flow.EMITTED:
+                inputs[p.arg] = _Flow.NODES
+            if inputs.get(p.arg, _Flow.OTHER) in {_Flow.OTHER, _Flow.PARAM}:
+                untyped = inputs.get(p.arg) is _Flow.PARAM or rel.is_relative_to(_SIM_FRONTEND_DIR)
+                inputs[p.arg] = _ag028_annotation(p.annotation, names)
+                if untyped and p.annotation is None and p.arg not in {"self", "cls"}:
+                    inputs[p.arg] = _Flow.PARAM
+        key = fn, tuple(inputs[p.arg] for p in params)
+        if key in self.results:
+            return self.results[key]
+        self.results[key] = _ag028_annotation(fn.returns, names)  # Also terminates recursive calls.
+        scope = _Ag028Scope(self, rel, names, fn, parent)
+        scope.values.update(inputs)
+        for stmt in fn.body:
+            scope.visit(stmt)
+        if scope.returned not in {_Flow.OTHER, _Flow.PARAM, _Flow.ITEM}:
+            self.results[key] = _Flow.NODES if scope.returned is _Flow.EMITTED else scope.returned
+        return self.results[key]
+
+
+class _Ag028Scope(ast.NodeVisitor):
+    def __init__(
+        self, analysis: _Ag028Analysis, rel: PurePosixPath, names: dict[str, str],
+        fn: _Ag028Function, parent: _Ag028Scope | None,
+    ) -> None:
+        self.analysis = analysis
+        self.rel = rel
+        self.names = names
+        self.values = dict(parent.values) if parent else {}
+        self.local = {s.name: s for s in fn.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        self.returned = _Flow.OTHER
+        self.fn = fn
+        self.transform: bool | None = None
+        self.rewiring = False
+        self.owners = {p.arg: _ag028_symbol(p.annotation, names) for p in fn.args.args if p.annotation}
+        if fn in analysis.owners:
+            self.owners["self"] = analysis.owners[fn]
+
+    def hit(self, site: ast.expr, detail: str) -> None:
+        self.analysis.hits[self.rel, site.lineno] = f"{detail}: {ast.unparse(site)[:100]}"
+
+    def value(self, expr: ast.expr | None) -> _Flow:
+        if expr is None or isinstance(expr, ast.Constant):
+            return _Flow.OTHER
+        if isinstance(expr, ast.Name):
+            return self.values.get(expr.id, _Flow.OTHER)
+        result = self.visit(expr)
+        return result if isinstance(result, _Flow) else _Flow.OTHER
+
+    def method(self, expr: ast.Attribute) -> tuple[PurePosixPath, _Ag028Function] | None:
+        if isinstance(expr.value, ast.Name) and (owner := self.owners.get(expr.value.id)):
+            return self.analysis.functions.get(f"{owner}.{expr.attr}")
+        return None
+
+    def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+        self.names.update(_ag028_imports(self.rel, node))
+
+    visit_ImportFrom = visit_Import
+
+    def visit_FunctionDef(self, node: _Ag028Function) -> None:
+        self.local[node.name] = node
+        self.analysis.scan(self.rel, node, parent=self)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Attribute(self, node: ast.Attribute) -> _Flow:
+        source = self.value(node.value)
+        if source is _Flow.BUILDER and node.attr == "nodes":
+            return _Flow.NODES
+        if node.attr == "verified_program":
+            return _Flow.PROGRAM
+        if node.attr == "nodes_by_rank":
+            return _Flow.RANKS
+        if source is _Flow.PROGRAM and node.attr == "graph":
+            return _Flow.GRAPH
+        if source in _AG028_PROTECTED:
+            return _Flow.WITNESS
+        return self.values.get(_ag028_symbol(node, self.names), _Flow.OTHER)
+
+    def visit_Subscript(self, node: ast.Subscript) -> _Flow:
+        source = self.value(node.value)
+        self.visit(node.slice)
+        if isinstance(node.slice, ast.Slice):
+            return source
+        if source in _AG028_FIRST and isinstance(node.slice, ast.Constant) and node.slice.value == 0:
+            return _AG028_FIRST[source]
+        if self.rewiring and source is _Flow.NODES:
+            return _Flow.OTHER
+        return _AG028_ELEMENT.get(source, _Flow.OTHER)
+
+    def visit_IfExp(self, node: ast.IfExp) -> _Flow:
+        self.visit(node.test)
+        left, right = self.value(node.body), self.value(node.orelse)
+        return left if left is not _Flow.OTHER else right
+
+    def visit_Return(self, node: ast.Return) -> None:
+        if isinstance(node.value, ast.Tuple) and len(node.value.elts) == 2:
+            result = _AG028_RESULT.get(self.value(node.value.elts[0]), _Flow.OTHER)
+            self.visit(node.value.elts[1])
+        else:
+            result = self.value(node.value)
+        if result is not _Flow.OTHER:
+            self.returned = result
+
+    def bind(self, target: ast.expr, value: _Flow, rhs: ast.expr | None = None) -> None:
+        if isinstance(target, ast.Name):
+            self.values[target.id] = value
+            if isinstance(rhs, (ast.Name, ast.Attribute)):
+                self.names[target.id] = _ag028_symbol(rhs, self.names)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(rhs, (ast.Tuple, ast.List)):
+                for t, expr in zip(target.elts, rhs.elts, strict=False):
+                    self.bind(t, self.value(expr), expr)
+            elif value is _Flow.RANK and len(target.elts) == 2:
+                self.bind(target.elts[1], _Flow.NODES)
+            elif value in _AG028_FIRST and len(target.elts) == 2:
+                self.bind(target.elts[0], _AG028_FIRST[value])
+            else:
+                for t in target.elts:
+                    self.bind(t, _AG028_ELEMENT.get(value, _Flow.OTHER))
+        elif isinstance(target, (ast.Subscript, ast.Attribute)):
+            source = self.value(target.value)
+            if source in _AG028_PROTECTED:
+                self.hit(target, "mutation of verified logical program")
+            elif source in {_Flow.EMITTED, _Flow.NODES, _Flow.NODE} or (
+                source is _Flow.PARAM and isinstance(target, ast.Subscript) and (
+                    isinstance(target.slice, ast.Slice) or value in {_Flow.ITEM, _Flow.NODE}
+                    or (isinstance(rhs, ast.Call) and _ag028_symbol(rhs.func, self.names).split(".")[-1] == "LogicalOpNode")
+                )
+            ):
+                self.hit(target, "post-construct LogicalOpNode mutation")
+            elif isinstance(target, ast.Attribute):
+                self.values[_ag028_symbol(target, self.names)] = value
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        unpack = isinstance(node.value, (ast.Tuple, ast.List)) and all(
+            isinstance(t, (ast.Tuple, ast.List)) and len(t.elts) == len(node.value.elts) for t in node.targets
+        )
+        value = _Flow.OTHER if unpack else self.value(node.value)
+        for target in node.targets:
+            self.bind(target, value, node.value)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        value = self.value(node.value)
+        if value is _Flow.OTHER:
+            value = _ag028_annotation(node.annotation, self.names)
+        self.bind(node.target, value, node.value)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> _Flow:
+        value = self.value(node.value)
+        self.bind(node.target, value, node.value)
+        return value
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self.bind(node.target, self.value(node.value), node.value)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        for target in node.targets:
+            self.bind(target, _Flow.OTHER)
+
+    def iterate(self, target: ast.expr, iterator: ast.expr, source: _Flow) -> None:
+        if (
+            isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+            and iterator.func.id == "enumerate" and isinstance(target, (ast.List, ast.Tuple)) and target.elts
+        ):
+            target = target.elts[-1]
+        self.bind(target, _AG028_ELEMENT.get(source, _Flow.OTHER))
+
+    def visit_For(self, node: ast.For) -> None:
+        source = self.value(node.iter)
+        prior = self.rewiring
+        # Only the loop rewiring the matched subgraph owns its nodes.
+        # A separate map over the same input is still a postpass.
+        if source in {_Flow.NODES, _Flow.EMITTED} and not self.rel.is_relative_to(_SIM_FRONTEND_DIR):
+            if self.transform is None:
+                self.transform = _ag028_graph_transform(self.fn, self.names)
+            self.rewiring = self.transform and any(
+                isinstance(n, ast.Call) and _ag028_symbol(n.func, self.names) in _AG028_REPLACE
+                and any(k.arg in _AG028_EDGE_FIELDS for k in n.keywords) for n in ast.walk(node)
+            )
+            if self.rewiring:
+                source = _Flow.OTHER
+        self.iterate(node.target, node.iter, source)
+        for stmt in (*node.body, *node.orelse):
+            self.visit(stmt)
+        self.rewiring = prior
+
+    def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp) -> _Flow:
+        saved = self.values.copy()
+        for gen in node.generators:
+            self.iterate(gen.target, gen.iter, self.value(gen.iter))
+            for condition in gen.ifs:
+                self.visit(condition)
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            result = self.value(node.value)
+        else:
+            result = self.value(node.elt)
+        self.values = saved
+        if result in {_Flow.NODES, _Flow.EMITTED}:
+            return _Flow.NODE_GROUPS
+        return _Flow.NODES if result is _Flow.NODE else _Flow.OTHER
+
+    visit_SetComp = visit_ListComp
+    visit_GeneratorExp = visit_ListComp
+    visit_DictComp = visit_ListComp
+
+    def invoke(
+        self, func: ast.expr, symbol: str, args: tuple[_Flow, ...], kwargs: dict[str, _Flow],
+    ) -> _Flow:
+        if symbol in self.local:
+            return self.analysis.scan(self.rel, self.local[symbol], args, kwargs, parent=self)
+        tracked = any(kind is not _Flow.OTHER for kind in (*args, *kwargs.values()))
+        if tracked and isinstance(func, ast.Attribute) and (method := self.method(func)):
+            return self.analysis.scan(*method, (_Flow.OTHER, *args), kwargs)
+        if target := self.analysis.resolve(symbol):
+            rel, fn = target
+            if rel.is_relative_to(_SIM_FRONTEND_DIR) or tracked:
+                return self.analysis.scan(rel, fn, args, kwargs)
+            module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
+            return _ag028_annotation(fn.returns, self.analysis.modules[module])
+        return _Flow.OTHER
+
+    def visit_Call(self, node: ast.Call) -> _Flow:
+        symbol = _ag028_symbol(node.func, self.names)
+        args = tuple(self.value(a) for a in node.args)
+        kwargs = {kw.arg or "": self.value(kw.value) for kw in node.keywords}
+        first = args[0] if args else _Flow.OTHER
+        if symbol in _AG028_REPLACE:
+            if first is _Flow.PROGRAM:
+                self.hit(node, "replacement of verified logical program bypasses admission")
+            elif first is _Flow.NODE or (first is _Flow.ITEM and _AG028_LOGICAL_NODE_KWARGS.intersection(kwargs)):
+                self.hit(node, "post-construct LogicalOpNode replacement")
+            return first
+        if symbol in {"setattr", "delattr", "object.__setattr__", "object.__delattr__"}:
+            if first in _AG028_PROTECTED or first in {_Flow.EMITTED, _Flow.NODE, _Flow.NODES}:
+                self.hit(node, "mutation of logical node or verified program")
+            return _Flow.OTHER
+        if symbol.split(".")[-1] == "emit_logical_nodes":
+            return _Flow.EMITTED
+        if symbol.split(".")[-1] == "LogicalOpNode":
+            return _Flow.NODE
+        if symbol.split(".")[-1] == "LogicalGraphBuilder":
+            return _Flow.BUILDER
+        if symbol.split(".")[-1] in {"admit_logical_graph", "VerifiedLogicalProgram"}:
+            return _Flow.PROGRAM
+        if symbol in {"list", "tuple", "iter", "enumerate", "reversed", "sorted"}:
+            return first
+        if symbol == "next":
+            return _AG028_ELEMENT.get(first, _Flow.OTHER)
+        if symbol == "map" and len(args) == 2:
+            item = _AG028_ELEMENT.get(args[1], _Flow.OTHER)
+            callback = node.args[0]
+            if isinstance(callback, ast.Lambda) and callback.args.args:
+                saved = self.values.copy()
+                self.values[callback.args.args[0].arg] = item
+                result = self.value(callback.body)
+                self.values = saved
+            else:
+                result = self.invoke(callback, _ag028_symbol(callback, self.names), (item,), {})
+            return _Flow.NODES if result is _Flow.NODE else _Flow.OTHER
+        if isinstance(node.func, ast.Attribute):
+            owner = self.value(node.func.value)
+            if node.func.attr in {"__setitem__", "__delitem__", "pop", "remove", "clear", "reverse", "sort"} and (
+                owner in _AG028_PROTECTED or owner in {_Flow.EMITTED, _Flow.NODES}
+            ):
+                self.hit(node, "post-construct sequence mutation")
+            if node.func.attr == "copy":
+                return owner
+        return self.invoke(node.func, symbol, args, kwargs)
+
+
+def _ag028_is_diagnostic_only(node: ast.AST, parent_map: dict[int, ast.AST]) -> bool:
+    cur: ast.AST = node
+    in_fstring = False
+    while id(cur) in parent_map:
+        par = parent_map[id(cur)]
+        if isinstance(par, (ast.If, ast.While, ast.IfExp)) and par.test is cur:
+            return False
+        if isinstance(par, (ast.Compare, ast.BoolOp)):
+            return False
+        if isinstance(par, ast.JoinedStr):
+            in_fstring = True
+        if isinstance(par, ast.Raise) and in_fstring:
+            return True
+        if (
+            isinstance(par, ast.Call)
+            and isinstance(par.func, ast.Attribute)
+            and par.func.attr == "add_node"
+            and isinstance(par.func.value, ast.Name)
+            and "explain" in par.func.value.id
+        ):
+            return True
+        if (
+            isinstance(par, ast.For)
+            and in_fstring
+            and any(
+                isinstance(c, ast.Call)
+                and isinstance(c.func, ast.Attribute)
+                and c.func.attr == "add_node"
+                and isinstance(c.func.value, ast.Name)
+                and "explain" in c.func.value.id
+                for c in ast.walk(par)
+            )
+        ):
+            return True
+        cur = par
+    return False
+
+
+def _ag028_scan_frontend_sku_arch_pin_tree(rel: PurePosixPath, tree: ast.Module) -> list[_Finding]:
+    docs = _ag027_docstring_ids(tree)
+    parent_map: dict[int, ast.AST] = {}
+
+    def diagnostic_only(node: ast.AST) -> bool:
+        # Most frontend modules have no SKU-sensitive candidates.
+        if not parent_map:
+            for parent in _walk_nodes(tree):
+                for child in ast.iter_child_nodes(parent):
+                    parent_map[id(child)] = parent
+        return _ag028_is_diagnostic_only(node, parent_map)
+
+    hits: set[tuple[int, str]] = set()
+    for n in _walk_nodes(tree):
+        if isinstance(n, ast.Attribute) and n.attr in _AG028_FRONTEND_BANNED_ATTRS:
+            if diagnostic_only(n):
+                continue
+            hits.add((n.lineno, f"frontend hw/stack attribute leak .{n.attr}: {ast.unparse(n)}"))
+        elif isinstance(n, ast.Name) and n.id in _AG028_FRONTEND_BANNED_NAMES:
+            hits.add((n.lineno, f"frontend hw/stack symbol leak {n.id}"))
+        elif isinstance(n, ast.arg) and n.arg in _AG028_FRONTEND_BANNED_NAMES:
+            hits.add((n.lineno, f"frontend hw/stack param leak {n.arg}"))
+        elif isinstance(n, ast.alias) and n.name in _AG028_FRONTEND_BANNED_NAMES:
+            hits.add((n.lineno, f"frontend hw/stack import leak {n.name}"))
+        elif (isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+              and n.value.strip().lower() in _AG028_FRONTEND_BANNED_TOKENS and not diagnostic_only(n)):
+            hits.add((n.lineno, f"frontend hw/stack token leak {n.value!r}"))
+    return [_Finding(rel, ln, detail) for ln, detail in sorted(hits)]
+
+
+def _scan_ag028(
+    src_root: Path, *, cache: _ParsedCache | None = None,
+) -> tuple[list[_Finding], list[_Finding]]:
+    local_cache = cache if cache is not None else {}
+    # AG026/AG027 have already read every Sim source in a full gate. Reuse
+    # interprocedural findings only on exact snapshot equality (including
+    # previously missing helpers). A standalone AG028 still loads on demand.
+    snapshot: tuple[tuple[Path, str], ...] = ()
+    if local_cache:
+        all_paths = _rglob_py(src_root, (_SIM_ROOT_DIR,))
+        if len(local_cache) == len(all_paths) and all(p in local_cache for p in all_paths):
+            snapshot = tuple((p, local_cache[p][1]) for p in all_paths)
+            if previous := _AG028_SNAPSHOT.get(snapshot):
+                return list(previous[0]), list(previous[1])
+    paths = _rglob_py(src_root, (_SIM_FRONTEND_DIR,))
+    analysis = _Ag028Analysis(src_root, local_cache)
+    sku_findings: list[_Finding] = []
+    for rel, tree in _parse_files_cached(src_root, paths, cache=local_cache):
+        analysis.index(rel, tree)
+        text = local_cache[src_root / rel][1]
+
+        def _run_sku(_r: PurePosixPath = rel, _t: ast.Module = tree) -> list[_Finding]:
+            return _ag028_scan_frontend_sku_arch_pin_tree(_r, _t)
+
+        sku_findings.extend(_cached_file_findings("AG028_SKU", rel.as_posix(), text, _run_sku))
+
+    # Snapshot frontend entry points before resolving calls into imported helpers.
+    for rel, fn in tuple(analysis.functions.values()):
+        analysis.scan(rel, fn)
+    post_findings = [_Finding(rel, line, detail) for (rel, line), detail in sorted(analysis.hits.items())]
+    if snapshot and len(local_cache) == len(snapshot):
+        _AG028_SNAPSHOT.clear()
+        _AG028_SNAPSHOT[snapshot] = tuple(post_findings), tuple(sku_findings)
+    return post_findings, sku_findings
+
+
+def _filter_pending_stage2b_waivers(
+    rule_id: str,
+    findings: Sequence[_Finding],
+    *,
+    apply_waivers: bool,
+) -> list[_Finding]:
+    if not apply_waivers:
+        return list(findings)
+    waived = _STAGE2B_PENDING_MERGE_FILES.get(rule_id)
+    if not waived:
+        return list(findings)
+    return [item for item in findings if item.path.as_posix() not in waived]
 
 
 # ---------------------------------------------------------------------------
@@ -2136,6 +3044,8 @@ def measure_ratchet_baselines(repo_root: Path) -> RatchetBaselines:
     ag026 = _scan_ag026(src_root, cache=cache)
     ag027 = _scan_ag027(src_root, cache=cache)
     ag027_op_id = _scan_ag027_op_id_string_matches(src_root, cache=cache)
+    ag028_post, ag028_sku = _scan_ag028(src_root, cache=cache)
+    ag028_all = [*ag028_post, *ag028_sku]
     shape_counts = _count_by_file(ag025_shapes)
     opspec_counts = _count_by_file(ag025_opspecs)
     return {
@@ -2166,6 +3076,12 @@ def measure_ratchet_baselines(repo_root: Path) -> RatchetBaselines:
                 src_root, _SIM_HUB_LOWERING_DIR, HUB_LOWERING_SOFT_MAX_MODULES, cache=cache
             ),
         },
+        "AG028": {
+            "total": len(ag028_all),
+            "by_file": _count_by_file(ag028_all),
+            "post_construct_total": len(ag028_post),
+            "sku_arch_pin_total": len(ag028_sku),
+        },
     }
 
 
@@ -2175,58 +3091,95 @@ def check_ratchet_gates(
     ceilings: RatchetCeilings | None = None,
     rules: frozenset[str] | None = None,
 ) -> list[Violation]:
-    """Run AG021-INH and AG022..AG027 AST ratchet governance gates against ``repo_root``."""
+    """Run AG021-INH and AG022..AG028 AST ratchet governance gates against ``repo_root``."""
     cfg = RatchetCeilings() if ceilings is None else ceilings
+    return check_ratchet_profiles(repo_root, (cfg,), rules=rules)[0]
+
+
+def check_ratchet_profiles(
+    repo_root: Path, profiles: Sequence[RatchetCeilings], *, rules: frozenset[str] | None = None,
+) -> tuple[list[Violation], ...]:
+    """Compare independent ceilings on one source snapshot and one set of raw findings."""
     active = ALL_RATCHET_RULES if rules is None else rules
     src_root = resolve_sim_src_root(repo_root.resolve())
     cache: _ParsedCache = {}
-    violations: list[Violation] = []
-
-    scalar_specs = (
-        (RULE_AG021, _scan_ag021, cfg.ag021_max_by_file, cfg.ag021_max_total, "concrete entity subclass"),
-        (RULE_AG022, _scan_ag022, cfg.ag022_max_by_file, cfg.ag022_max_total, "bare str precision/enum dataclass field"),
-        (RULE_AG023, _scan_ag023, cfg.ag023_max_by_file, cfg.ag023_max_total, "hand-emitted Slice/ViewCopy/InplaceCopy/TensorMove"),
-        (RULE_AG024, _scan_ag024, cfg.ag024_max_by_file, cfg.ag024_max_total, "OpSpec/declared_work legacy cost or shape read"),
-        (RULE_AG026, _scan_ag026, cfg.ag026_max_by_file, cfg.ag026_max_total, "retired config metadata bag/bridge"),
-        (RULE_AG027, _scan_ag027, cfg.ag027_max_by_file, cfg.ag027_max_total, "single-SSA/hygiene/DTypeCode lock"),
+    scalar_scanners = (
+        (RULE_AG021, _scan_ag021), (RULE_AG022, _scan_ag022), (RULE_AG023, _scan_ag023),
+        (RULE_AG024, _scan_ag024), (RULE_AG026, _scan_ag026), (RULE_AG027, _scan_ag027),
     )
-    for rule_id, scanner, by_file, total_cap, label in scalar_specs:
-        if rule_id in active:
+    scalars = {rule: scan(src_root, cache=cache) for rule, scan in scalar_scanners if rule in active}
+    shape_findings, opspec_findings = _scan_ag025(src_root, cache=cache) if RULE_AG025 in active else ([], [])
+    op_ids = _scan_ag027_op_id_string_matches(src_root, cache=cache) if RULE_AG027 in active else []
+    ag028_post, ag028_sku = _scan_ag028(src_root, cache=cache) if RULE_AG028 in active else ([], [])
+
+    def evaluate(cfg: RatchetCeilings) -> list[Violation]:
+        violations: list[Violation] = []
+
+        scalar_specs = (
+            (RULE_AG021, cfg.ag021_max_by_file, cfg.ag021_max_total, "concrete entity subclass"),
+            (RULE_AG022, cfg.ag022_max_by_file, cfg.ag022_max_total, "bare str precision/enum dataclass field"),
+            (RULE_AG023, cfg.ag023_max_by_file, cfg.ag023_max_total, "hand-emitted Slice/ViewCopy/InplaceCopy/TensorMove"),
+            (RULE_AG024, cfg.ag024_max_by_file, cfg.ag024_max_total, "OpSpec/declared_work legacy cost or shape read"),
+            (RULE_AG026, cfg.ag026_max_by_file, cfg.ag026_max_total, "retired config metadata bag/bridge"),
+            (RULE_AG027, cfg.ag027_max_by_file, cfg.ag027_max_total, "single-SSA/hygiene/DTypeCode lock"),
+        )
+        for rule_id, by_file, total_cap, label in scalar_specs:
+            if rule_id in active:
+                violations.extend(_evaluate_ratchet(
+                    rule_id, scalars[rule_id], max_by_file=by_file, max_total=total_cap, label=label,
+                ))
+
+        if RULE_AG025 in active:
             violations.extend(_evaluate_ratchet(
-                rule_id, scanner(src_root, cache=cache), max_by_file=by_file, max_total=total_cap, label=label,
+                RULE_AG025, shape_findings,
+                max_by_file={k: v[0] for k, v in cfg.ag025_max_by_file.items()},
+                max_total=cfg.ag025_max_parallel_shape_total,
+                label="legacy parallel shape field",
+            ))
+            violations.extend(_evaluate_ratchet(
+                RULE_AG025, opspec_findings,
+                max_by_file={k: v[1] for k, v in cfg.ag025_max_by_file.items()},
+                max_total=cfg.ag025_max_opspec_calls_total,
+                label="direct OpSpec(...) construction",
             ))
 
-    if RULE_AG025 in active:
-        shape_findings, opspec_findings = _scan_ag025(src_root, cache=cache)
-        violations.extend(_evaluate_ratchet(
-            RULE_AG025, shape_findings,
-            max_by_file={k: v[0] for k, v in cfg.ag025_max_by_file.items()},
-            max_total=cfg.ag025_max_parallel_shape_total,
-            label="legacy parallel shape field",
-        ))
-        violations.extend(_evaluate_ratchet(
-            RULE_AG025, opspec_findings,
-            max_by_file={k: v[1] for k, v in cfg.ag025_max_by_file.items()},
-            max_total=cfg.ag025_max_opspec_calls_total,
-            label="direct OpSpec(...) construction",
-        ))
+        if RULE_AG027 in active:
+            ag027_op_id_findings = _filter_pending_stage2b_waivers(
+                RULE_AG027,
+                op_ids,
+                apply_waivers=cfg.apply_stage2b_pending_waivers,
+            )
+            violations.extend(_evaluate_ratchet(
+                RULE_AG027,
+                ag027_op_id_findings,
+                max_by_file=cfg.ag027_max_op_id_string_match_by_file,
+                max_total=cfg.ag027_max_op_id_string_match,
+                label="op_id string match / ABI manifest coupling",
+            ))
 
-    if RULE_AG027 in active:
-        violations.extend(_evaluate_ratchet(
-            RULE_AG027,
-            _scan_ag027_op_id_string_matches(src_root, cache=cache),
-            max_by_file=cfg.ag027_max_op_id_string_match_by_file,
-            max_total=cfg.ag027_max_op_id_string_match,
-            label="op_id startswith/endswith string match",
-        ))
+        if RULE_AG028 in active:
+            ag028_findings = _filter_pending_stage2b_waivers(
+                RULE_AG028,
+                [*ag028_post, *ag028_sku],
+                apply_waivers=cfg.apply_stage2b_pending_waivers,
+            )
+            violations.extend(_evaluate_ratchet(
+                RULE_AG028,
+                ag028_findings,
+                max_by_file=cfg.ag028_max_by_file,
+                max_total=cfg.ag028_max_total,
+                label="frontend single-pass AG028 / zero-SKU invariant",
+            ))
 
-    violations.sort(key=lambda v: (v.path.as_posix(), v.line, v.rule, v.message))
-    return violations
+        violations.sort(key=lambda v: (v.path.as_posix(), v.line, v.rule, v.message))
+        return violations
+
+    return tuple(evaluate(cfg) for cfg in profiles)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="AG021-INH, AG022..AG027 MindIE-Sim AST ratchet governance gates"
+        description="AG021-INH, AG022..AG028 MindIE-Sim AST ratchet governance gates"
     )
     parser.add_argument("--root", type=Path, default=Path("."))
     parser.add_argument("--measure", action="store_true", help="print measured baselines as JSON and exit 0")
@@ -2241,7 +3194,7 @@ def main(argv: list[str] | None = None) -> int:
     violations = check_ratchet_gates(args.root, ceilings=ceilings)
     for item in violations:
         print(f"{item.rule} {item.path.as_posix()}:{item.line} [{item.fingerprint}] {item.message}")
-    print(f"AG021-INH..AG027 ratchet governance violations: {len(violations)}")
+    print(f"AG021-INH..AG028 ratchet governance violations: {len(violations)}")
     return EXIT_OK if not violations else EXIT_VIOLATIONS
 
 

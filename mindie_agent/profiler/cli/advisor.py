@@ -117,19 +117,18 @@ def _sim_facts() -> dict[str, Any]:
                 break
             except metadata.PackageNotFoundError:
                 continue
-        if version is None:
-            for ver_file in (package / "public" / "version.py", package / "__init__.py"):
-                parsed = _static_init_version(ver_file)
-                if parsed:
-                    version = parsed
-                    version_source = f"{ver_file.name} AST"
-                    break
+        if version is None and (parsed := _static_init_version(package / "__init__.py")):
+            version = parsed
+            version_source = "__init__.py AST"
     return {
         "installed": installed,
         "optional": True,
         "version": version if installed else None,
         "version_source": version_source if version and installed else None,
-        "structure_api_ready": installed and (package / "public" / "structure.py").is_file(),
+        "structure_api_ready": (
+            installed and (package / "structure" / "__init__.py").is_file()
+            and (package / "prediction" / "structure_graph.py").is_file()
+        ),
         "cohort_comparison_ready": installed and (package / "cohort_accuracy.py").is_file(),
     }
 

@@ -19,10 +19,10 @@ from mindie_agent.integrations.api import IntegrationTarget
 from mindie_agent.integrations.context import (
     default_hccl_expansion_mode,
     guard_resource_write,
-    parse_launch_script,
     placement_target,
 )
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.spec import from_launch
 
 pytestmark = pytest.mark.tier0
 
@@ -98,12 +98,12 @@ def test_launch_script_expands_shell_values_and_preserves_runtime_settings(tmp_p
     if from_file:
         source = tmp_path / "launch.sh"
         source.write_text(script, encoding="utf-8")
-    ingress = parse_launch_script(source)
-    assert ingress.model_ref == "qwen3-32b"
-    assert ingress.parallel.tp == 2
-    assert dict(ingress.runtime_limits)["max_model_len"] == 4096
-    env = dict(dict(ingress.raw_stack_flags)["env_vars"])
-    assert env["HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
+    spec, receipt = from_launch(source)
+    assert spec.model == "qwen3-32b"
+    assert spec.parallel.tp == 2
+    assert spec.workload.max_model_len == 4096
+    assert spec.env.hccl_op_expansion_mode == "CCU_SCHED"
+    assert receipt.spec_digest == spec.spec_digest
 
 
 @pytest.mark.parametrize(("arch", "mode"), [("A2", "AIV"), ("A3", "AIV"), ("A5", "CCU_SCHED")])

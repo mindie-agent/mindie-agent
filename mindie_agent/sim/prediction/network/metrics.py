@@ -19,11 +19,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, TypeAlias, TypeGuard
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeAlias
 
-from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import JsonTree
+from mindie_agent.sim.schema.json_wire import JsonTree, project_json, wire_mapping
 from mindie_agent.sim.schema.model import SloSpec
 from mindie_agent.sim.schema.scenario_contracts import (
     evaluate_macro_wall_trigger as evaluate_macro_wall_trigger,
@@ -63,71 +64,105 @@ _ServingValue: TypeAlias = (
 )
 
 
-def _has_itl_max(value: _ServingValue) -> TypeGuard[Mapping[str, _ServingValue]]:
-    return isinstance(value, Mapping) and "max_ms" in value
-
-
 def _number(value: _ServingValue) -> int | float:
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     raise ModelingError(f"serving_metric_requires_number:{value!r}")
 
 
-def _latency(value: _ServingValue) -> int | float | None:
-    return None if value is None else _number(value)
+def _latency(value: _ServingValue) -> Slot[float]:
+    if value is None or value is JsonNull.NULL:
+        return EMPTY_SLOT
+    return Slot.of(_number(value))
+
+
+@dataclass(frozen=True, slots=True)
+class _ServingRow:
+    request_id: str
+    served: bool
+    arrival_ms: float
+    end_ms: Slot[float]
+    generated_tokens: float
+    output_tokens: float
+    ttft: Slot[float]
+    tpot: Slot[float]
+    e2e: Slot[float]
+    itl_max: Slot[float]
+
+    @classmethod
+    def from_wire(
+        cls, require_itl: bool, /, *, status: _ServingValue, request_id: _ServingValue,
+        arrival_ms: _ServingValue, generated_tokens: _ServingValue, output_tokens: _ServingValue,
+        ttft_ms: _ServingValue, tpot_ms: _ServingValue, e2e_ms: _ServingValue,
+        last_token_abs_ms: _ServingValue = None, finish_ms: _ServingValue = None,
+        itl: _ServingValue = None, **_diagnostics: _ServingValue,
+    ) -> _ServingRow:
+        if not isinstance(request_id, str):
+            raise ModelingError("serving_metric_requires_request_id")
+        end = _latency(last_token_abs_ms)
+        itl_max: Slot[float] = EMPTY_SLOT
+        if require_itl:
+            intervals = wire_mapping(project_json(itl), "serving_itl_mapping_required")
+            itl_max = _latency(intervals["max_ms"])
+        return cls(
+            request_id, status == "served", _number(arrival_ms), end if end.present else _latency(finish_ms),
+            _number(generated_tokens), _number(output_tokens),
+            _latency(ttft_ms), _latency(tpot_ms), _latency(e2e_ms), itl_max,
+        )
+
+    def failures(self, slo: SloSpec) -> list[str]:
+        reasons = [] if self.served else ["unserved"]
+        for key, limit, value in (
+            ("ttft_ms", slo.ttft_ms, self.ttft), ("tpot_ms", slo.tpot_ms, self.tpot),
+            ("itl_ms", slo.itl_ms, self.itl_max), ("e2e_ms", slo.e2e_ms, self.e2e),
+        ):
+            if not limit.present:
+                continue
+            # A one-token response has no inter-token interval.
+            if not value.present and key in {"itl_ms", "tpot_ms"} and self.output_tokens == 1:
+                continue
+            if not value.present or value.value > limit.value:
+                reasons.append(key)
+        return reasons
 
 
 def summarize(
     rows: Sequence[Mapping[str, _ServingValue]], slo: SloSpec, *, now_ms: float | None = None,
 ) -> dict[str, JsonTree]:
-    served = [row for row in rows if row["status"] == "served"]
-    start = min((_number(row["arrival_ms"]) for row in rows), default=0)
-    finish = max((_number(row.get("last_token_abs_ms") or row.get("finish_ms") or start) for row in rows), default=start)
-    finish = max(finish, now_ms if now_ms is not None else finish)
+    requests = tuple(_ServingRow.from_wire(slo.itl_ms.present, **row) for row in rows)
+    served = sum(row.served for row in requests)
+    start = min((row.arrival_ms for row in requests), default=0)
+    finish = max((row.end_ms.value_or(start) for row in requests), default=start)
+    if now_ms is not None:
+        finish = max(finish, now_ms)
     seconds = (finish - start) / 1000
-    tokens = sum(_number(row["generated_tokens"]) for row in rows)
+    tokens = sum(row.generated_tokens for row in requests)
     configured = {
         key: limit.value for key, limit in (
             ("ttft_ms", slo.ttft_ms), ("tpot_ms", slo.tpot_ms),
             ("itl_ms", slo.itl_ms), ("e2e_ms", slo.e2e_ms),
         ) if limit.present
     }
-    passing: list[Mapping[str, _ServingValue]] = []
+    passing: list[_ServingRow] = []
     failures: dict[str, list[str]] = {}
-    for row in rows:
-        reasons = [] if row["status"] == "served" else ["unserved"]
-        for key, limit in configured.items():
-            if key == "itl_ms":
-                itl = row["itl"]
-                if not _has_itl_max(itl):
-                    raise KeyError("max_ms")
-                value = _latency(itl["max_ms"])
-            else:
-                value = _latency(row[key])
-            # A one-token response has no inter-token interval.
-            if value is None and key in {"itl_ms", "tpot_ms"} and row["output_tokens"] == 1:
-                continue
-            if value is None or value > limit:
-                reasons.append(key)
-        if not reasons:
-            passing.append(row)
+    for row in requests:
+        if reasons := row.failures(slo):
+            failures[row.request_id] = reasons
         else:
-            request_id = row["request_id"]
-            if not isinstance(request_id, str):
-                raise ModelingError("serving_metric_requires_request_id")
-            failures[request_id] = reasons
+            passing.append(row)
     return {
-        **{key: distribution([_number(row[key]) for row in rows if row[key] is not None])
-           for key in ("ttft_ms", "tpot_ms", "e2e_ms")},
+        "ttft_ms": distribution([row.ttft.value for row in requests if row.ttft.present]),
+        "tpot_ms": distribution([row.tpot.value for row in requests if row.tpot.present]),
+        "e2e_ms": distribution([row.e2e.value for row in requests if row.e2e.present]),
         "makespan_ms": finish - start, "window_start_ms": start, "window_end_ms": finish,
-        "total_requests": len(rows), "served_requests": len(served),
-        "unserved_requests": len(rows) - len(served),
+        "total_requests": len(rows), "served_requests": served,
+        "unserved_requests": len(rows) - served,
         "output_tokens": tokens, "output_tps": tokens / seconds if seconds > 0 else None,
-        "request_tps": len(served) / seconds if seconds > 0 else None,
+        "request_tps": served / seconds if seconds > 0 else None,
         "slo": {
             "limits": configured, "passing_requests": len(passing) if configured else None,
             "passing_fraction": len(passing) / len(rows) if configured and rows else None,
-            "goodput_tps": (sum(_number(row["generated_tokens"]) for row in passing) / seconds
+            "goodput_tps": (sum(row.generated_tokens for row in passing) / seconds
                             if configured and seconds > 0 else None),
             "failures": failures if configured else {},
         },
@@ -139,6 +174,7 @@ def serving_boundaries(
     client_delivery: bool = False,
 ) -> tuple[list[dict[str, JsonTree]], dict[str, JsonTree]]:
     """Keep output event windows separate from the legacy scheduler window."""
+    states = tuple(states)
     rows: list[dict[str, JsonTree]] = [dict(state.to_dict()) for state in states]
     metrics: dict[str, JsonTree] = {"device_token_commit": summarize(rows, slo)}
     fields = ("generated_tokens", "first_token_abs_ms", "last_token_abs_ms", "finish_ms",

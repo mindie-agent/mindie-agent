@@ -13,8 +13,8 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.contracts.signatures import observed_contract, observed_contract_diagnostic
+from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.profiler.sources.normalized import kernel_rows
 
 FIXTURE = Path(__file__).parent / 'fixtures/native_body_contracts/glm78_packed_prolog.csv'

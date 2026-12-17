@@ -14,7 +14,7 @@
 | 标准中文术语 | 标准英文术语 | 代码/协议标识 | 定义与设计意图 |
 | --- | --- | --- | --- |
 | **面向 AI Agent 的昇腾基础设施平台** | **Agent-Native AI Infrastructure Platform for Ascend** | `mindie-agent` | MindIE-Agent 的核心定位：将昇腾工程经验、远端 NPU 集群操控、性能剖析、因果仿真与精度排障注入主流 AI 编程助手，使其具备资深昇腾系统工程师的实战能力。 |
-| **宿主 AI 编程客户端** | **Host Coding Agent** | `codex`, `cc`, `agy`, `kimi`, `oc`, `dsh`, `wb`, `omp` | 开发者日常使用的终端或桌面 AI 编程环境，当前原生支持 OpenAI Codex CLI、Claude Code、Google Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy 与 OMP 八大宿主。 |
+| **宿主 AI 编程客户端** | **Host Coding Agent** | `codex`, `cc`, `agy`, `kimi`, `oc`, `dsh`, `wb`, `omp`, `zcode` | 开发者日常使用的终端或桌面 AI 编程环境，当前原生支持 OpenAI Codex CLI、Claude Code、Google Antigravity、Kimi CLI、OpenCode、DSH、WorkBuddy、OMP 与 ZCode 九大宿主。 |
 | **宿主方言适配器** | **Host-Dialect Adapter** | `HarnessAdapter` (`canonical`, `claude_wb`, `agy`, `codex`, `kimi`) | 位于 `mindie_agent/mcp/adapters.py` 的纯函数适配层，将统一的 11 个常驻工具自动映射为各宿主最习惯的工具命名风格与参数契约，同时严格控制工具列表体积（`<= 6,500 B`）。 |
 | **静默按需挂载（零唤醒口令）** | **Silent Default-On Progressive Disclosure** | `SKILL.md` (`<= 20` 行) | 插件注册后无需输入斜杠唤醒命令即可自动就绪；在非昇腾普通代码项目中保持零干扰，仅在识别到昇腾研发、调优或排障意图时按需展开上下文。 |
 | **零前置绑定 MCP 调用** | **Zero-Binding MCP Invocation** | `MCPStdioServer` | 标准 MCP `tools/call` 请求在首次调用时即可直接执行，无需前置生命周期钩子（Hook）、会话令牌（Nonce）或自定义 `_meta` 握手字段。 |
@@ -59,12 +59,12 @@ MindIE-Agent 内置结构化昇腾工程知识语料库（`mindie-corpus/3`）�
 | **统一算子 ABI 调用中间表示** | **Unified Operator ABI Invocation IR** | `AbiInvocationSpec` (`mindie-op-abi-registry/3`) | 纯标准库冻结契约，跨越 CANN `8.0–9.3` 统一描述 10 大算子生态（`aclnn`、`torch_npu`、`vllm_ascend`、`Triton`、`TileLang`、`AscendC`、`HCCL` 等）的输入输出张量逻辑/物理形状、排布格式与属性溯源（严禁伪造未观测属性）。 |
 | **五层因果性能仿真管线** | **Five-Layer Causal Performance Modeling Pipeline** | `mindie sim` (`PredictionSpine`) | 纯 CPU、零设备上下文的第一性原理性能仿真体系，依次贯穿：(1) 场景与精度契约层、(2) 硬件原语与模型目录层、(3) 离散事件与通信访存引擎层、(4) 算子族/分片与服务调度层、(5) 推理栈适配、图改写与 SLA/PD 部署求解层。 |
 | **四维硬件效率拆解** | **Four-Dimensional (4D) Efficiency Decomposition** | `mindie sim efficiency` | 将端到端步耗时拆解为矩阵计算利用率（`Cube_MFU`）、向量计算利用率（`Vec_MFU`）、高带宽显存带宽利用率（`MBU`）以及互联通信利用率与计算通信掩盖度（`Link_Util` / `CV_Overlap`）。 |
-| **预填充-解码分离与 SLA 帕累托求解** | **Prefill-Decode (PD) Disaggregation & SLA Pareto Solver** | `mindie sim solve` / `sla` | 在不消耗真机 NPU 卡时的前提下，联合搜索 `DP × TP × EP × PP × CP` 并行策略与 Prefill/Decode 实例配比，输出满足首字延迟（`TTFT`）与吐字间隔（`TPOT`）约束的帕累托最优硬件配置。 |
+| **预填充-解码分离与 SLA 帕累托求解** | **Prefill-Decode (PD) Disaggregation & SLA Pareto Solver** | `mindie sim ceiling` | 在不消耗真机 NPU 卡时的前提下，联合搜索 `DP × TP × EP × PP × CP` 并行策略与 Prefill/Decode 实例配比，输出满足首字延迟（`TTFT`）与吐字间隔（`TPOT`）约束的帕累托最优硬件配置。 |
 | **预检耗时准入与有界并发池** | **Pre-Flight ETA Admission & BoundedMapPool v2** | `local_compute_insufficient` / `BoundedMapPool` | 大规模仿真网格启动前探测 cgroup CPU、可用内存、Swap 压力与 C11 加速状态，对预估超 `120 s` 的受限/未加速运行快速返回退出码 `3` 与远端卸载建议；执行期通过单层有界进程池与跨三端父进程退出监控保证 `<= 2 s` 零孤儿清理。 |
 | **双层时间线与原子代际发布** | **2-Tier Trace & Atomic Generation Publish** | `.runs/<run_id>/` + `artifact_manifest.json` | 兼容 `msprof` / Perfetto 的双层因果时间线（Tier-A 全局执行/通信/计数器 + Tier-B 达芬奇核内流水轨，`< 25 MB`），与双语 `.xlsx`、离线 `.html` 及 `agent_brief.json` 一同经 `fsync` 与 SHA-256 校验后原子推进代际指针。 |
 | **零设备上下文故障分诊** | **Zero-Device-Context Fault Triage** | `mindie dbg decode-code` / `triage` | 不导入 `torch`/`torch_npu`、不初始化异常 NPU 上下文，直接流式解析 CANN `plog` 日志与错误码（如 `EZ9999`、`EI0006`、HCCL 超时），分离慢卡、慢链路与算子报错根因。 |
 | **零反序列化安全调试胶囊** | **Zero-Pickle Debug Capsule** | `Safe Capsule v2` (`mindie-capsule/2`) | 完全摒弃 `pickle`/`torch.load` 的算子现场快照格式，采用 `safetensors` 二进制张量分块、12 类 JSON 白名单结构编解码与前置 `SHA256SUMS` 完整性校验，彻底杜绝反序列化代码执行风险。 |
-| **可恢复工程战役工作流** | **Crash-Recoverable Engineering Campaigns** | `mindie workflow` (`CampaignKernel`) | 基于 SQLite WAL 与 SHA-256 回执链的多阶段自动化工程流（如 `profile-capture`、`calibrate-stack`、`model-advisor`、`model-ceiling`），支持中断后精确断点续跑（`resume`）与对账（`reconcile`）。 |
+| **可恢复工程战役工作流** | **Crash-Recoverable Engineering Campaigns** | `mindie workflow` (`CampaignKernel`) | 基于 SQLite WAL 与 SHA-256 回执链的多阶段硬件栈标定工作流（`calibrate-stack`），支持长时间实机标定中断后精确断点续跑（`resume`）与对账（`reconcile`）。 |
 | **科学双盲对照实验账本** | **Scientific AB/BA Experiment Ledger** | `mindie exp` | 记录算子或配置优化前后原生 `.so` 摘要、硬件环境与 AB/BA 交替复测结果的 SQLite 实验账本，自动拦截累乘虚报加速比与优化停滞，支持验证通过后晋升为知识单元（`promote-to-kb`）。 |
 
 ---

@@ -24,22 +24,21 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan
 from mindie_agent.sim.catalog.weights import mandatory_checkpoint_hbm_bytes
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.hardware import PhysicalRankMap
 from mindie_agent.sim.schema.json_wire import (
     PlainJsonValue,
     normalize_json_object,
     plain_json_value,
     project_json,
-    wire_array,
     wire_mapping,
 )
 from mindie_agent.sim.schema.memory import DieResidentReceipt, ResidentMemoryReceipt
 from mindie_agent.sim.schema.parallel import RankCoord
-from mindie_agent.sim.schema.runtime_contracts import Case
+from mindie_agent.sim.schema.runtime_contracts import Case, SparseKvOffloadBudgetSpec
+from mindie_agent.sim.schema.runtime_receipt import SparseKvOffloadOptions
 
 from .cache import _MemoryCacheMixin
-from .residency import _wire_int
 from .selections import (
     _MemorySelectionsMixin,
     _onchip_report,
@@ -83,7 +82,7 @@ def fleet_weight_capacity(case: Case, *, allocated_dies: int, role_copies: int) 
         return None
     offload = _resolve_offload_ratios(case, MemoryPolicy())
     required, basis = mandatory_checkpoint_hbm_bytes(
-        case.model, expert_offload_ratio=offload["expert_ddr_ratio"],
+        case.model, expert_offload_ratio=offload.expert_ddr_ratio,
         engram_offloaded=case.runtime.engram_cpu_offload,
     )
     installed = int(case.machine.dies[0].memory_bytes)
@@ -402,7 +401,7 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
             "budget_version": self.budget_version,
             "grant_bindings": [
                 {"replica": replica, "name": name, **self._binding_report(binding)}
-                for (replica, name), binding in sorted(self._grant_bindings.items())
+                for (replica, name), binding in sorted(self._grant_records.items())
             ],
             "onchip_effects": [
                 {"replica": replica, "stage": stage, "name": name, **_onchip_report(binding)}
@@ -446,12 +445,59 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
             "fallback": "none",
         }
 
+    def _sparse_offload_wire(self, budget: SparseKvOffloadBudgetSpec) -> JsonObject:
+        raw_opts = budget.options.value.to_wire_value() if budget.options.present else {}
+        opts_obj = {} if isinstance(raw_opts, bool) else wire_mapping(raw_opts, "memory_sparse_offload_options")
+        static_stage: list[JsonValue] = (
+            list(budget.static_npu_bytes_per_stage_rank.value)
+            if budget.static_npu_bytes_per_stage_rank.present
+            else [0.0] * self.case.runtime.parallel.pp
+        )
+        return {
+            "implementation": budget.implementation,
+            "options": opts_obj,
+            "tp": budget.tp,
+            "tp_groups": [list(group) for group in budget.tp_groups],
+            "offload_layers": list(budget.offload_layers),
+            "offload_layers_by_stage": [list(group) for group in budget.offload_layers_by_stage],
+            "full_indexer_layers": list(budget.full_indexer_layers),
+            "shared_indexer_layers": list(budget.shared_indexer_layers),
+            "kv_row_bytes": budget.kv_row_bytes,
+            "index_row_bytes": budget.index_row_bytes,
+            "kv_row_bytes_by_layer": {str(e.layer_index): e.value for e in budget.kv_row_bytes_by_layer},
+            "index_row_bytes_by_layer": {str(e.layer_index): e.value for e in budget.index_row_bytes_by_layer},
+            "block_size": budget.block_size,
+            "topk_buffer_size": budget.topk_buffer_size,
+            "copy_sfa_pool_capacity": budget.copy_sfa_pool_capacity,
+            "topk_buffer_rows": budget.topk_buffer_rows,
+            "topk_buffer_width": budget.topk_buffer_width,
+            "topk_buffer_bytes_per_layer": budget.topk_buffer_bytes_per_layer,
+            "lru_table_bytes_per_layer": budget.lru_table_bytes_per_layer,
+            "slot_map_bytes_per_layer": budget.slot_map_bytes_per_layer,
+            "static_npu_bytes_per_offload_layer": budget.static_npu_bytes_per_offload_layer,
+            "static_npu_bytes_per_stage_rank": static_stage,
+            "dram_pool_bytes_per_dp": budget.dram_pool_bytes_per_dp,
+            "dram_alignment_reserve_bytes": budget.dram_alignment_reserve_bytes,
+            "usable_dram_bytes_per_dp": budget.usable_dram_bytes_per_dp,
+            "usable_dram_bytes_per_layer": budget.usable_dram_bytes_per_layer,
+            "dram_block_bytes": budget.dram_block_bytes,
+            "dram_limit_blocks": budget.dram_limit_blocks,
+            "dram_max_tokens_per_dp": budget.dram_max_tokens_per_dp,
+            "workload_limit_blocks": budget.workload_limit_blocks,
+            "active_npu_kv_layers": budget.active_npu_kv_layers,
+            "h2d_effective_bw_gbps": budget.h2d_effective_bw_gbps,
+            "d2h_effective_bw_gbps": budget.d2h_effective_bw_gbps,
+            "h2d_alpha_us": budget.h2d_alpha_us,
+            "d2h_alpha_us": budget.d2h_alpha_us,
+        }
+
+
     def _max_model_len_report(self) -> Report:
         max_tokens = self.case.runtime.max_model_len
-        cache_allocation = self.cache_allocation(max_tokens, include_components=False)
+        cache_allocation = self._cache_allocation(max_tokens)
         gross_kv, resident_kv, staging_kv = self._kv_residency(max_tokens)
         section: Report = {
-            "cache_allocation_at_max_model_len": project_json(cache_allocation),
+            "cache_allocation_at_max_model_len": project_json(cache_allocation.to_wire(include_components=False)),
             "kv_offload_at_max_model_len": {
                 "kvc_hbm_ratio": self.kvc_hbm_ratio,
                 "gross_kv_bytes_per_stage_rank": gross_kv,
@@ -468,10 +514,10 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
                 "cache_hbm_resident_bytes_per_stage_rank": resident_kv,
                 "cache_staging_bytes_per_stage_rank": staging_kv,
                 "cache_unclassified_reserve_bytes_per_stage_rank":
-                    cache_allocation["allocated"]["reserve_bytes_per_stage_rank"],
+                    [stage.reserve for stage in cache_allocation.stages],
                 "cache_allocated_bytes_per_stage_rank": resident_kv,
                 "cache_valid_bytes_per_stage_rank":
-                    cache_allocation["valid"]["total_bytes_per_stage_rank"],
+                    [stage.valid_total for stage in cache_allocation.stages],
                 "resident_bytes_per_stage_rank": [
                     weight
                     + (float(self._prepared_persistent_by_stage[idx])
@@ -490,38 +536,30 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
         engram_host = list(self.engram_host_dram_bytes)
         if any(value > 0.0 for value in engram_host):
             section["engram_host_dram_bytes_per_stage_rank"] = engram_host
-        if any(value > 0.0 for value in self.offload.values()):
+        ratios = self.offload_ratios
+        if ratios.expert_ddr_ratio or ratios.kvc_ddr_ratio or ratios.kvc_ssd_ratio:
             section["offload"] = {
-                "expert_ddr_ratio": self.offload["expert_ddr_ratio"],
-                "kvc_ddr_ratio": self.offload["kvc_ddr_ratio"],
-                "kvc_ssd_ratio": self.offload["kvc_ssd_ratio"],
+                **ratios.to_wire(),
                 "kvc_hbm_ratio": self.kvc_hbm_ratio,
                 "gross_weights_bytes_per_stage_rank": self.gross_weights,
                 "routed_expert_bytes_per_stage_rank": self.routed_expert_bytes,
                 "expert_hbm_saved_bytes_per_stage_rank": self.expert_hbm_saved,
             }
-        if self.sparse_offload:
+        if self.sparse_budget.present:
             p = self.case.runtime.parallel
-            block_size = _wire_int(self.sparse_offload["block_size"])
-            options = wire_mapping(self.sparse_offload.get("options", {}), "memory_sparse_offload_options")
-            keep_device_kv = bool(options.get("keep_device_kv_cache", False))
+            budget = self.sparse_budget.value
+            block_size = budget.block_size
+            options = budget.options.value_or(SparseKvOffloadOptions())
+            keep_device_kv = options.keep_device_kv_cache.value_or(False)
             if keep_device_kv or self.pages.groups:
                 _gross_blk, res_blk, _stg_blk = self._kv_residency(block_size)
                 stage_per_block_list = [float(v) for v in res_blk]
             else:
-                idx_row_bytes = _wire_int(self.sparse_offload["index_row_bytes"])
-                kv_row_bytes = _wire_int(self.sparse_offload.get("kv_row_bytes", 0))
-                row_by_layer = wire_mapping(self.sparse_offload.get("kv_row_bytes_by_layer", {}), "memory_sparse_offload_rows")
-                offload_seq = tuple(_wire_int(lid) for lid in wire_array(self.sparse_offload.get("offload_layers", []), "memory_sparse_offload_layers"))
-                layerwise = bool(options.get("layerwise_kv_offload", False))
-                num_shared = max(0, _wire_int(options.get("num_shared_layers", 0)))
-                if layerwise:
-                    raw_stage_groups = self.sparse_offload.get("offload_layers_by_stage")
-                    if raw_stage_groups:
-                        stage_groups = tuple(
-                            tuple(_wire_int(lid) for lid in wire_array(stage_lids, "memory_sparse_offload_stage"))
-                            for stage_lids in wire_array(raw_stage_groups, "memory_sparse_offload_stages")
-                        )
+                offload_seq = budget.offload_layers
+                num_shared = max(0, options.num_shared_layers.value_or(0))
+                if options.layerwise_kv_offload.value_or(False):
+                    if budget.offload_layers_by_stage:
+                        stage_groups = budget.offload_layers_by_stage
                     else:
                         grouped: list[list[int]] = [[] for _ in range(p.pp)]
                         for lid in offload_seq:
@@ -532,7 +570,7 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
                             grouped[st].append(lid)
                         stage_groups = tuple(tuple(stage_lids) for stage_lids in grouped)
                     def layer_priority(layer: int) -> tuple[int, int]:
-                        return -_wire_int(row_by_layer.get(str(layer), kv_row_bytes)), layer
+                        return -budget.kv_row_bytes_for(layer), layer
 
                     zero_layers = {
                         lid for stage_lids in stage_groups
@@ -541,14 +579,13 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
                 else:
                     zero_layers = set(offload_seq)
                 stage_per_block_list = [0.0] * p.pp
-                for index in wire_array(self.sparse_offload["full_indexer_layers"], "memory_sparse_offload_indexer_layers"):
-                    lid = _wire_int(index)
+                for lid in budget.full_indexer_layers:
                     st = (
                         self.layer_stage[int(lid)]
                         if 0 <= int(lid) < len(self.layer_stage) else p.pp - 1
                     )
-                    stage_per_block_list[st] += float(block_size * idx_row_bytes)
-                if kv_row_bytes > 0 or row_by_layer:
+                    stage_per_block_list[st] += float(block_size * budget.index_row_bytes)
+                if budget.kv_row_bytes > 0 or budget.kv_row_bytes_by_layer:
                     for plan in self.case.model.layer_plans:
                         if int(plan.index) in zero_layers:
                             continue
@@ -557,7 +594,7 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
                                 self.layer_stage[int(plan.index)]
                                 if 0 <= int(plan.index) < len(self.layer_stage) else p.pp - 1
                             )
-                            row_b = _wire_int(row_by_layer.get(str(plan.index), kv_row_bytes))
+                            row_b = budget.kv_row_bytes_for(plan.index)
                             stage_per_block_list[st] += float(block_size * row_b)
                 stage_per_block_list = [v * self.kvc_hbm_ratio for v in stage_per_block_list]
             npu_limits = [
@@ -566,8 +603,8 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
                 if per_blk > 0.0
             ]
             npu_limit_blocks = min(npu_limits) if npu_limits else 0
-            dram_limit_blocks = _wire_int(self.sparse_offload["dram_limit_blocks"])
-            workload_limit_blocks = _wire_int(self.sparse_offload["workload_limit_blocks"])
+            dram_limit_blocks = budget.dram_limit_blocks
+            workload_limit_blocks = budget.workload_limit_blocks
             limits = {
                 "npu_hbm": npu_limit_blocks,
                 "host_dram": dram_limit_blocks,
@@ -575,7 +612,7 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
             }
             limiting_factor = min(limits, key=limits.__getitem__)
             section["sparse_kv_offload"] = {
-                **self.sparse_offload,
+                **self._sparse_offload_wire(budget),
                 "npu_limit_blocks": npu_limit_blocks,
                 "dram_limit_blocks": dram_limit_blocks,
                 "workload_limit_blocks": workload_limit_blocks,
@@ -627,7 +664,7 @@ class _MemoryReportingMixin(_MemoryCacheMixin, _MemorySelectionsMixin, Protocol)
             "budget_version": self.budget_version,
             "grant_bindings": [
                 {"replica": replica, "name": name, **self._binding_report(binding)}
-                for (replica, name), binding in sorted(self._grant_bindings.items())
+                for (replica, name), binding in sorted(self._grant_records.items())
             ],
             "onchip_effects": [
                 {"replica": replica, "stage": stage, "name": name, **_onchip_report(binding)}

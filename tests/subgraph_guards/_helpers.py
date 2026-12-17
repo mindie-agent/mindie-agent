@@ -33,11 +33,8 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
 from mindie_agent.sim.prediction.disaggregated.handoff import compute_pd_handoff_plan
 from mindie_agent.sim.resolve import ResolvedScenario, ResolvedStep, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    RuntimeBridgeBundle,
-    bridge_scenario_to_contracts,
-    bridge_step_to_runtime,
-)
+from mindie_agent.sim.resolve.deployment import Deployment, resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.scenario_contracts import ScenarioContract
 from mindie_agent.sim.schema.stack_contracts import RuntimeQuantPlan, StackLoweringPlan
@@ -273,9 +270,13 @@ def resolve_contracts(
     *,
     enforce_production_admission: bool = False,
 ) -> ResolvedContracts:
-    """Resolve static L2 scenario and bridge it to typed backend contracts."""
+    """Resolve static L2 scenario and deployment it to typed backend contracts."""
     scenario = resolve_scenario(spec, enforce_production_admission=enforce_production_admission)
-    case, sc, qp, lp = bridge_scenario_to_contracts(scenario)
+    deployment = resolve_deployment(scenario)
+    case = deployment.as_case()
+    sc = deployment.contract
+    qp = deployment.contract.quant_plan
+    lp = deployment.contract.lowering_plan
     return ResolvedContracts(
         spec=spec,
         scenario=scenario,
@@ -286,15 +287,15 @@ def resolve_contracts(
     )
 
 
-def _scope_dit_bridge(step: ResolvedStep, bridge: RuntimeBridgeBundle) -> RuntimeBridgeBundle:
+def _scope_dit_deployment(step: ResolvedStep, deployment: Deployment) -> Deployment:
     """Align ``dit_config`` stream counts when ``expert.layers`` slices a DiT model."""
-    model = bridge.case.model
+    model = deployment.contract.model
     if not model.lowering_hints.dit_config.present:
-        return bridge
+        return deployment
     dit = model.lowering_hints.dit_config.value
     total = dit.double_stream_layers + dit.single_stream_layers
     if total == model.layers:
-        return bridge
+        return deployment
     dual = min(dit.double_stream_layers, model.layers)
     single = max(0, model.layers - dual)
     scoped_dit = replace(dit, double_stream_layers=dual, single_stream_layers=single)
@@ -303,17 +304,14 @@ def _scope_dit_bridge(step: ResolvedStep, bridge: RuntimeBridgeBundle) -> Runtim
         lowering_hints=replace(model.lowering_hints, dit_config=Slot.of(scoped_dit)),
     )
     cleared_adm = replace(
-        bridge.case.runtime.admission,
+        deployment.runtime.admission,
         model_checkpoint_fingerprint="",
         effective_quant_class="",
     )
     return replace(
-        bridge,
-        case=replace(
-            bridge.case,
-            model=scoped_model,
-            runtime=replace(bridge.case.runtime, admission=cleared_adm),
-        ),
+        deployment,
+        contract=replace(deployment.contract, model=scoped_model),
+        runtime=replace(deployment.runtime, admission=cleared_adm),
     )
 
 
@@ -327,8 +325,8 @@ def build_clean_graph(
     scenario = resolve_scenario(spec, enforce_production_admission=enforce_production_admission)
     step = resolve_step(scenario, request)
     if step.phase == "denoise" or scenario.model_spec.lowering_hints.dit_config.present:
-        bridge = _scope_dit_bridge(step, bridge_step_to_runtime(step))
-        return build_diffusion_graph(step, bridge)
+        deployment = _scope_dit_deployment(step, resolve_deployment(step.scenario))
+        return build_diffusion_graph(step, deployment, resolve_step_request(step))
     return build_logical_graph(step)
 
 
@@ -343,8 +341,8 @@ def compile_clean_step(
     scenario = resolve_scenario(spec, enforce_production_admission=enforce_production_admission)
     step = resolve_step(scenario, request)
     if step.phase == "denoise" or scenario.model_spec.lowering_hints.dit_config.present:
-        bridge = _scope_dit_bridge(step, bridge_step_to_runtime(step))
-        return compile_diffusion_step(step, bridge, evaluate=evaluate)
+        deployment = _scope_dit_deployment(step, resolve_deployment(step.scenario))
+        return compile_diffusion_step(step, deployment, evaluate=evaluate)
     return admit_and_compile_step(step, evaluate=evaluate)
 
 
@@ -354,7 +352,7 @@ def evaluate_clean_modeling(
 ) -> tuple[FrontendCompiledStep, EvaluatedOriginReceipt, ModelingReport]:
     """Compile a step, record one real Engine execution, and derive its ``ModelingReport``."""
     compiled = compile_clean_step(spec, request, evaluate=False)
-    scope = compiled.build_result.bridge.request.scope
+    scope = compiled.build_result.request.scope
     receipt, execution = record_plan_execution(compiled.physical_plan, scope)
     report = build_modeling_report(execution)
     return replace(compiled, evaluated_origin=Slot.of(receipt)), receipt, report

@@ -27,7 +27,7 @@ from mindie_agent.integrations.sim_adapter import (
     load_catalog_config,
     validate_deployment_mode,
 )
-from mindie_agent.workflows.model_advisor import inspect_model_blueprint
+from mindie_agent.sim.model_catalog import load_model
 
 pytestmark = pytest.mark.tier0
 
@@ -41,9 +41,8 @@ def test_sim_catalog_config_and_advisor_agree_on_declared_geometry(model: str, l
     declared = json.loads(config.path.read_text(encoding="utf-8"))
     assert declared.get("text_config", declared)["num_hidden_layers"] == layers
 
-    blueprint = inspect_model_blueprint(model)
-    assert blueprint.source["kind"] == "catalog_config"
-    assert blueprint.architecture["num_hidden_layers"] == layers
+    sim_model = load_model(model)
+    assert sim_model.layers == layers
 
 
 def test_sim_catalog_identity_resolves_a_declared_alias() -> None:

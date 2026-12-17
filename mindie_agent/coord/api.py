@@ -103,6 +103,7 @@ A5_STATIC_FIRMWARE_HBM_MB_APPROX: int = 4800  # ~4.7 GiB informational baseline;
 
 DEFAULT_QUEUE_TTL_S: float = 3600.0
 DEFAULT_HEARTBEAT_TTL_S: float = 120.0
+MAX_HEARTBEAT_TTL_S: float = 600.0
 DEFAULT_HEARTBEAT_INTERVAL_S: float = 30.0
 DEFAULT_ESTIMATED_DURATION_S: float = 3600.0
 AGING_QUANTUM_S: float = 120.0
@@ -440,6 +441,11 @@ class LeaseRequest:
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{field_name} must be a finite number > 0, got {val!r}")
+        if self.heartbeat_ttl_s > MAX_HEARTBEAT_TTL_S:
+            raise ValueError(
+                f"heartbeat_ttl_s must be <= {MAX_HEARTBEAT_TTL_S:g}s (got {self.heartbeat_ttl_s!r}); "
+                "use `mindie-agent lease run` for automatic heartbeat and auto-release"
+            )
         if (
             isinstance(self.wait_s, bool)
             or not isinstance(self.wait_s, (int, float))
@@ -528,6 +534,7 @@ class LeaseReceipt:
     receipt_unconfirmed: bool = False
     receipt_warning: str | None = None
     next: ContinuationRoute | None = None
+    bound: bool = True
     health_warnings: tuple[str, ...] = ()
     busy_evidence: LeaseBusyEvidence | None = None
     last_heartbeat_at: float | None = None
@@ -575,6 +582,15 @@ class GangLeaseSpec:
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{field_name} must be a finite number > 0, got {val!r}")
+        for field_name, val in (
+            ("reservation_ttl_s", self.reservation_ttl_s),
+            ("heartbeat_ttl_s", self.heartbeat_ttl_s),
+        ):
+            if val > MAX_HEARTBEAT_TTL_S:
+                raise ValueError(
+                    f"{field_name} must be <= {MAX_HEARTBEAT_TTL_S:g}s (got {val!r}); "
+                    "use `mindie-agent lease run` for automatic heartbeat and auto-release"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,6 +606,7 @@ class CompileLeaseSpec:
     allow_queue: bool = True
     estimated_duration_s: float = DEFAULT_ESTIMATED_DURATION_S
     use_container: bool = True
+    container_override: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +628,7 @@ class ContainerProvisionSpec:
     device_test: bool = False  # Default False: zero-NPU metadata smoke only
     extra_mounts: tuple[str, ...] = ()
     owner: str = ""
+    bind: bool = True
 
     def __post_init__(self) -> None:
         if self.with_sshd and self.mode != "ssh":
@@ -639,3 +657,4 @@ class ContainerProvisionReceipt:
     receipt_unconfirmed: bool = False
     receipt_warning: str | None = None
     next: ContinuationRoute | None = None
+    bound: bool = True

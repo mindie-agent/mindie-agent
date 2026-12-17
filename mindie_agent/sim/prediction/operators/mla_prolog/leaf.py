@@ -21,7 +21,7 @@ from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
 from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -293,7 +293,8 @@ class _ChunkGraph:
             activation: tuple[AddressRun, ...] = (_plane(rows, width),)
             if self.token_runs and name in {"mm1_cq", "mm2_ckv_kr"}:
                 activation = tuple(_plane(count, width, offset=offset * width) for offset, count in self.token_runs)
-            weight = _weight(cols, k, dtype, k0)
+            issued_k = _align(k, 2 * MX_GROUP_SIZE) if dtype == DTypeCode.MXFP8.value else k
+            weight = _weight(cols, issued_k, dtype, k0)
             if name in {"mm4_w_uk", "mm3_wuk"}:
                 head_width = k if c.weight_quant_mode != WEIGHT_QUANT_BF16 else k + c.qk_rope_head_dim
                 stride = head_width * BF16_BYTES
@@ -319,14 +320,14 @@ class _ChunkGraph:
             )
             base_n, _, _ = _a5_matrix_tile(name, rows, k, dtype)
             repeats = ceil_div(cols, base_n) * batches
-            a_bytes = _align(rows, FRACTAL_MN) * k * (BF16_BYTES if dtype == "bf16" else 1) * repeats
+            a_bytes = _align(rows, FRACTAL_MN) * issued_k * (BF16_BYTES if dtype == DTypeCode.BF16.value else 1) * repeats
             b_bytes = sum(run.rows * run.row_bytes for run in weight_payload)
             scales = (sum(run.rows * run.row_bytes for run in weight_scales)
                       + _align(rows, FRACTAL_MN) * (width - k) * repeats) if dtype == "mxfp8" else 0
             panel = Slot.of(_MatrixPanel(rows, cols, k, batches, dtype, a_bytes, b_bytes, scales))
             reads.append(replace(access, panel=panel))
-            operands.append(_Demand(owner, "aic", Work(resources={"mte1": a_bytes + b_bytes}), panel=panel))
-            issues, issued = fractal_issues(rows, cols, k, k0)
+            operands.append(_Demand(owner, "aic", Work(resources={"mte1": a_bytes + b_bytes + scales}), panel=panel))
+            issues, issued = fractal_issues(rows, cols, issued_k, k0)
             cubes.append(_Demand(owner, "aic", Work(matrix={dtype: issued * batches}), (
                 ("logical_flops", 2 * rows * cols * k * batches), ("fractal_issues", issues * batches),
                 ("issued_flops", issued * batches), ("heads", batches),
@@ -510,6 +511,9 @@ class _ChunkGraph:
             kv_port = _operand_port(self.output_ports, "kv_cache_out", "kv_cache", "kv_cache_ref", "key", "kv")
             kr_port = _operand_port(self.output_ports, "kr_cache_out", "kr_cache", "kr_cache_ref", "key_rope", "kr")
         if name == "kv_cache" and (self.separate_cache_planes or kr_port.present):
+            # KV mode 3 stores FP32 per tile, independently of the weight
+            # MX mode. A dedicated scale output may alias the packed cache.
+            cache_scale = _operand_port(self.output_ports, "kv_cache_scale", "kv_scale", "scale_cache")
             packed_cache = self.contract.kv_cache_quant_mode == KV_QUANT_PER_TILE
             rope_bytes = self.contract.qk_rope_head_dim * BF16_BYTES
             scale_bytes = ceil_div(self.contract.kv_lora_rank, self.contract.tile_size) * FP32_BYTES if packed_cache else 0
@@ -519,7 +523,8 @@ class _ChunkGraph:
                 _repeat_demand(_transfer_operands(
                     owner, "aiv", "mte3", name, (
                         _TransferOperand("kv", (_plane(1 if paged else rows, payload_bytes),), kv_port),
-                        _TransferOperand("scale", (_plane(1 if paged else rows, scale_bytes),) if scale_bytes else (), kv_port),
+                        _TransferOperand("scale", (_plane(1 if paged else rows, scale_bytes),) if scale_bytes else (),
+                                         cache_scale if cache_scale.present else kv_port),
                         _TransferOperand("kr", (_plane(1 if paged else rows, rope_bytes),) if rope_bytes else (), kr_port),
                     ), write=True, l2=self.l2,
                 ), rows if paged else 1)
@@ -540,7 +545,7 @@ class _ChunkGraph:
                 payload_width = self.contract.q_lora_rank * BF16_BYTES
             elif self.contract.weight_quant_mode == WEIGHT_QUANT_MXFP8:
                 payload_width = self.contract.q_lora_rank
-                scale_width = ceil_div(payload_width, MX_GROUP_SIZE)
+                scale_width = 2 * ceil_div(payload_width, 2 * MX_GROUP_SIZE)
             elif self.contract.per_token_quant:
                 payload_width = self.contract.q_lora_rank
                 scale_width = FP32_BYTES
@@ -561,7 +566,7 @@ class _ChunkGraph:
         per_token = c.per_token_quant
         dequant_opt = _dequant_opt_enabled(c)
         if c.weight_quant_mode == WEIGHT_QUANT_MXFP8:
-            mx_scales = ceil_div(rank, MX_GROUP_SIZE)
+            mx_scales = 2 * ceil_div(rank, 2 * MX_GROUP_SIZE)
             # CANN always writes workspace deQuantScaleCqGm_ and adds optional
             # dequant_scale_q_norm_out when queryNormFlag == 1.
             norm_row = (

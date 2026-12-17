@@ -22,11 +22,13 @@
 from __future__ import annotations
 
 import heapq
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from math import prod
 from typing import TypeAlias, overload
 
+from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.affine_legalize import (
     BITS_PER_BYTE,
     AffinePortRealization,
@@ -44,6 +46,7 @@ from mindie_agent.sim.ir.bindings import (
     PortName,
 )
 from mindie_agent.sim.ir.cache_abi import dtype_bytes
+from mindie_agent.sim.ir.domain_types import OpFamilyId, SymbolName
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
     LogicalOpNode,
@@ -56,10 +59,28 @@ from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_PORT_CONTRACT,
     ControlEdgeRecord,
     OpPortContract,
+    OpQuantContract,
     PortBindingRecord,
 )
-from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    TensorGeometry,
+)
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpPointwiseContract,
+)
+from mindie_agent.sim.ir.op_semantics import (
+    ActivationScalarSpec,
+    NormPointwiseSemantics,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+
+
+class _OrderingBoundary(StrEnum):
+    EVENT = "event"
+    BARRIER = "barrier"
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +261,7 @@ def _redirect_geometry(
     geometry: TensorGeometry, redirects: _Redirects, *, removed_ids: frozenset[str] = frozenset(),
     available: Mapping[str, LogicalOpNode] | None = None,
     preserve_shape: bool = True, preserve_dtype: bool = True,
+    checked_ports: Collection[tuple[str, str]] = (),
 ) -> TensorGeometry:
     if not geometry.producer.present:
         return geometry
@@ -257,8 +279,12 @@ def _redirect_geometry(
     if updated is None:
         if old_op.value in removed_ids:
             raise ModelingError(f"unmapped_subgraph_source_view:{old_op.value}")
-        updated = geometry
-        target_port = geometry.producer_port.value.value if geometry.producer_port.present else geometry.port.value
+        return geometry
+    # A consumer can select rows or declare a padded physical view. When
+    # source and destination definitions have already matched, keep that
+    # view intact. Standalone contract rewrites still check the target.
+    if preserve_shape and preserve_dtype and (old_op.value, _strip_prefix(old_op.value, geometry.producer_port.value_or(geometry.port).value)) in checked_ports:
+        return updated
     if available is not None and updated.producer.value.value in available and target_port is not None:
         spec = _resolve_output_spec(available[updated.producer.value.value], target_port)
         if spec is not None:
@@ -320,6 +346,7 @@ def _rewire_single_node(
     node: LogicalOpNode, redirects: _Redirects, *, removed_ids: frozenset[str],
     available: Mapping[str, LogicalOpNode] | None = None,
     preserve_shape: bool = True, preserve_dtype: bool = True,
+    checked_ports: Collection[tuple[str, str]] = (),
 ) -> tuple[LogicalOpNode, bool]:
     port_aliases, node_aliases, node_targets = redirects
     node_id, new_inputs = _txt(node.op_id), list(node.logical_inputs)
@@ -345,7 +372,8 @@ def _rewire_single_node(
             spec = _resolve_output_spec(available[dst_op], dst_port)
             if spec is None:
                 raise ModelingError(f"{missing_tag}:{dst_op}:{dst_port}")
-            if 0 <= index < len(new_inputs):
+            if (mapped is not None and 0 <= index < len(new_inputs)
+                    and not (preserve_shape and preserve_dtype and (prod_str, _strip_prefix(prod_str, port_str)) in checked_ports)):
                 cur = new_inputs[index]
                 if spec.dtype != cur.dtype:
                     if preserve_dtype:
@@ -363,9 +391,9 @@ def _rewire_single_node(
     data_deps, data_chg = _remap_dep_list(node.data_deps, redirects, node_id=node_id, removed_ids=removed_ids, mapped_by_old=mapped_by_old, retained_old=frozenset(retained_old), error_tag="unmapped_subgraph_data_dep")
     ctrl_deps, ctrl_chg = _remap_dep_list(node.control_deps, redirects, node_id=node_id, removed_ids=removed_ids, mapped_by_old={}, retained_old=frozenset(), error_tag="unmapped_subgraph_control_dep")
     check_geo = bool(port_aliases or node_aliases or removed_ids or not preserve_shape or not preserve_dtype)
-    new_views = tuple(_redirect_geometry(v, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype) for v in node.logical_attrs.source_views) if (check_geo and node.logical_attrs.source_views) else node.logical_attrs.source_views
+    new_views = tuple(_redirect_geometry(v, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype, checked_ports=checked_ports) for v in node.logical_attrs.source_views) if (check_geo and node.logical_attrs.source_views) else node.logical_attrs.source_views
     new_bindings = tuple(_redirect_source_binding(b, node_aliases, node_targets, removed_ids) for b in node.source_bindings) if (node_aliases or removed_ids) else node.source_bindings
-    new_ports = _rewire_port_contract_core(node.ports, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype, node_input_producers=tuple(new_producers)) if node.ports is not EMPTY_OP_PORT_CONTRACT else node.ports
+    new_ports = _rewire_port_contract_core(node.ports, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype, node_input_producers=tuple(new_producers), checked_ports=checked_ports) if node.ports is not EMPTY_OP_PORT_CONTRACT else node.ports
     if not (changed or data_chg or ctrl_chg or new_views != node.logical_attrs.source_views or new_bindings != node.source_bindings or new_ports != node.ports):
         return node, False
     attrs = replace(node.logical_attrs, source_views=new_views) if new_views != node.logical_attrs.source_views else node.logical_attrs
@@ -450,9 +478,10 @@ def replace_all_uses_with(
 
     def _rewire_seq(seq: Sequence[LogicalOpNode]) -> tuple[tuple[LogicalOpNode, ...], dict[str, LogicalOpNode]]:
         by_id = {_txt(n.op_id): n for n in seq}
+        checked: frozenset[tuple[str, str]] = frozenset()
         if target_op_id in by_id:
-            _validate_redirect_targets(redirects, by_id, by_id, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)
-        return tuple(n if _txt(n.op_id) in skip_set else _rewire_single_node(n, redirects, removed_ids=empty, available=by_id, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)[0] for n in seq), by_id
+            checked = _validate_redirect_targets(redirects, by_id, by_id, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)
+        return tuple(n if _txt(n.op_id) in skip_set else _rewire_single_node(n, redirects, removed_ids=empty, available=by_id, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype, checked_ports=checked)[0] for n in seq), by_id
 
     if not isinstance(target, LogicalModelGraph):
         return _rewire_seq(target)[0]
@@ -481,7 +510,8 @@ def _extract_matched_ids(matched_nodes: MatchedNodeSpec) -> tuple[NodeId, ...]:
 def _validate_redirect_targets(
     redirects: _Redirects, old_by_id: Mapping[str, LogicalOpNode], available: Mapping[str, LogicalOpNode],
     *, preserve_shape: bool = True, preserve_dtype: bool = True,
-) -> None:
+) -> frozenset[tuple[str, str]]:
+    checked: set[tuple[str, str]] = set()
     port_aliases, node_aliases, _ = redirects
     pairs: list[tuple[str, str, str, str]] = [(o.op_id.value, o.port.value, n.op_id.value, n.port.value) for o, n in port_aliases.items()]
     for old_op, target_op in node_aliases.items():
@@ -503,6 +533,8 @@ def _validate_redirect_targets(
                 raise ModelingError(f"subgraph_redirect_dtype_mismatch:{old_op_s}:{old_spec.dtype}!={target_spec.dtype}")
             if preserve_shape and old_spec.shape != target_spec.shape:
                 raise ModelingError(f"subgraph_redirect_shape_mismatch:{old_op_s}:{old_spec.shape}!={target_spec.shape}")
+            checked.add((old_op_s, _strip_prefix(old_op_s, old_port_s)))
+    return frozenset(checked)
 
 
 def _check_convexity_and_toposort(
@@ -625,7 +657,7 @@ def _replace_subgraph_core(
             for tgt in targets:
                 if tgt.value not in available and tgt.value not in removed_ids and (ext := extra_available.get(tgt.value)) is not None:
                     available[tgt.value] = ext
-    _validate_redirect_targets(redirects, old_by_id, available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)
+    checked = _validate_redirect_targets(redirects, old_by_id, available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)
     old_preds = {n.op_id: _node_predecessors(n) for n in nodes}
     watch_ids = matched_set | rep_set | {k.op_id.value for k in redirects[0]} | {k.value for k in redirects[1]}
     rewired_surviving, rewired_ids, changed_set = list[LogicalOpNode](), list[NodeId](), set[str](rep_set)
@@ -638,7 +670,7 @@ def _replace_subgraph_core(
             for p in preds:
                 if p not in available and p not in removed_ids and (ext := extra_available.get(p)) is not None:
                     available[p] = ext
-        updated, changed = _rewire_single_node(node, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)
+        updated, changed = _rewire_single_node(node, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype, checked_ports=checked)
         rewired_surviving.append(updated)
         if changed:
             rewired_ids.append(_nid(updated.op_id))
@@ -696,6 +728,7 @@ def _rewire_port_contract_core(
     available: Mapping[str, LogicalOpNode] | None = None,
     preserve_shape: bool = True, preserve_dtype: bool = True,
     node_input_producers: tuple[tuple[int, str, str], ...] = (),
+    checked_ports: Collection[tuple[str, str]] = (),
 ) -> OpPortContract:
     port_aliases, node_aliases, node_targets = redirects
     if not port_aliases and not node_aliases and not removed_ids and available is None:
@@ -730,7 +763,7 @@ def _rewire_port_contract_core(
     op_renames = {old_p: next(iter(new_ps)) for old_p, new_ps in per_port.items() if len(new_ps) == 1}
     new_input_bindings = Slot.of(tuple({_bind(r): True for r in ports.input_bindings.value})) if ports.input_bindings.present else EMPTY_SLOT
     def _geo(g: TensorGeometry) -> TensorGeometry:
-        return _redirect_geometry(g, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype)
+        return _redirect_geometry(g, redirects, removed_ids=removed_ids, available=available, preserve_shape=preserve_shape, preserve_dtype=preserve_dtype, checked_ports=checked_ports)
 
     new_tensor_inputs = tuple(_geo(g) for g in ports.tensor_inputs)
     bound_specs: dict[str, TensorSpec] = {}
@@ -766,8 +799,11 @@ def _rewire_port_contract_core(
                     raise ModelingError(f"affine_write_target_dtype_mismatch:{wt.producer_op_id}:{write_spec.dtype}!={upd.required_dtype}")
                 if upd.destination.present:
                     _validate_bit_map_against_spec(upd.destination.value, write_spec, tag="affine_destination", check_injective=True)
-        if upd.operand_port and upd.operand_port in op_renames:
-            new_op = op_renames[upd.operand_port]
+        # Implicit operands name their source by the formal port. Keep
+        # that formal stable when a contraction changes the source name.
+        operand = upd.operand_port or upd.port_name
+        if operand in op_renames:
+            new_op = op_renames[operand]
             upd = replace(upd, operand_port="" if new_op == upd.port_name else new_op)
         src_spec = bound_specs.get(upd.operand_port or upd.port_name) or bound_specs.get(upd.port_name)
         if upd.source.present:
@@ -889,8 +925,373 @@ class SubgraphRewriteSession:
         return tuple(self.nodes)
 
 
+_NORM_REWRITE_DTYPES = frozenset({DTypeCode.BF16, DTypeCode.FP16})
+_ATTENTION_KERNEL_KINDS = frozenset({"mla", "gqa", "paged_attention", "flash_attention", "rotary"})
+
+
+@dataclass(frozen=True, slots=True)
+class NormTraitsHint:
+    """Pure-IR per-layer normalization/residual traits derived by frontend."""
+    eps: float
+    gamma_offset: float
+    standalone_gemma_rmsnorm: bool
+    has_sandwich_norm: bool
+    fp32_residual: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MlaLayerGeometryHint:
+    """Layer facts for checking latent MQA fusion eligibility."""
+    q_lora_rank: int
+    mla_variant: str = ""
+
+
+def _ir_tensor_bytes(shape: Sequence[int], dtype: DTypeCode) -> int:
+    return (prod(shape) * _dtype_bits(dtype) + 7) // 8 if shape else 0
+
+
+def _norm_pw(eps: float, width: int, *, gamma_offset: float, has_weight: bool) -> OpPointwiseContract:
+    return OpPointwiseContract(norm_type=Slot.of("rmsnorm"), norm_eps=Slot.of(eps), norm_weight_offset=Slot.of(gamma_offset), norm_has_weight=Slot.of(has_weight), norm_has_bias=Slot.of(False), hidden_size=Slot.of(width), reduction_width=Slot.of(width))
+
+
+def _norm_semantics(node: LogicalOpNode) -> NormPointwiseSemantics | None:
+    return node.semantics.value if (node.semantics.present and isinstance(node.semantics.value, NormPointwiseSemantics)) else None
+
+
+def _make_gamma_shift_node(
+    anchor: LogicalOpNode, width: int, dt: DTypeCode, gamma_source: DeclarationSource,
+) -> LogicalOpNode:
+    num_fmt = Slot.of(op_enums.parse_numeric_format(dt.value))
+    return LogicalOpNode(
+        op_id=f"{anchor.op_id}.gamma_shift",
+        semantic_kind="elementwise", layer_idx=anchor.layer_idx, role=anchor.role,
+        logical_inputs=(), logical_outputs=(TensorSpec("gamma", (width,), dt, _ir_tensor_bytes((width,), dt)),),
+        data_deps=(), control_deps=(), quant_role="vector", stage=anchor.stage,
+        requests=anchor.requests, stream=anchor.stream, capture=anchor.capture,
+        capture_intent=anchor.capture_intent, ports=EMPTY_OP_PORT_CONTRACT,
+        quant=OpQuantContract(input_format=num_fmt, output_format=num_fmt, weight_offset=Slot.of(1.0)),
+        execution=OpExecutionContract(lowering=OpLoweringContract(semantic_family=Slot.of(OpFamilyId("elementwise")), native_source=Slot.of(gamma_source))),
+    )
+
+
+def _capture_compatible(a: LogicalOpNode, b: LogicalOpNode) -> bool:
+    if a.capture_intent != b.capture_intent or a.capture.present != b.capture.present:
+        return False
+    if not a.capture.present:
+        return True
+    first, second = a.capture.value, b.capture.value
+    # Layer labels may differ in a cross-layer residual. All placement,
+    # replay, synchronization, generation and bucket facts must agree.
+    return first == second or replace(first, layer=second.layer) == second
+
+
+def _isolated_pair(session: SubgraphRewriteSession, first: LogicalOpNode, second: LogicalOpNode) -> bool:
+    """Reject a candidate before replacing any node if its boundaries cannot be preserved."""
+    if (first.stage != second.stage or first.role != second.role or first.stream != second.stream
+            or first.requests != second.requests or not _capture_compatible(first, second)
+            or session.pos[first.op_id] >= session.pos[second.op_id]):
+        return False
+    for member in (first, second):
+        if (member.control_deps or member.ports.control_edges.value_or(()) or member.cross_stream_events
+                or member.source_boundary or member.source_bindings or member.state_aliases or member.state_transactions
+                or member.ports.alias_of.present or member.ports.output_port_aliases or member.ports.affine_realizations
+                or member.is_component_exit or member.ports.component_exit.value_or(False)
+                or member.published_call_output_port.present or member.ports.published_call_output.present
+                or member.execution.lowering.structure_subgraphs or member.contraction_members):
+            return False
+        for user_id in session.users_of(member.op_id):
+            user = session.by_id[user_id]
+            if (user.ports.alias_of == Slot.of(NodeId(member.op_id)) or any(
+                r.write_target.present and r.write_target.value.producer_op_id == member.op_id
+                for r in user.ports.affine_realizations
+            )):
+                return False
+            if (member.op_id in user.control_deps or any(
+                edge.predecessor.value == member.op_id for edge in user.ports.control_edges.value_or(())
+            )):
+                return False
+            if user_id != second.op_id and session.pos[user_id] < session.pos[second.op_id]:
+                return False
+    return not any(
+        n.cross_stream_events or n.semantic_kind in {_OrderingBoundary.EVENT, _OrderingBoundary.BARRIER}
+        or n.state_transactions or n.state_aliases
+        for n in session.nodes[session.pos[first.op_id] + 1:session.pos[second.op_id]]
+    )
+
+
+def _ref(node: LogicalOpNode, port: str) -> PortRef:
+    return PortRef(NodeId(node.op_id), PortName(port))
+
+
+def _has_int4_quantize(work: Sequence[LogicalOpNode]) -> bool:
+    return any(n.semantic_kind == "quantize" and n.logical_outputs and n.logical_outputs[0].dtype in {DTypeCode.INT4, DTypeCode.FP4_E2M1} for n in work)
+
+
+def _feeds_msa_packed_qkv(q: LogicalOpNode, users: Mapping[str, list[str]], by_id: Mapping[str, LogicalOpNode]) -> bool:
+    return q.op_id in users and any(any(p.port.value == "index_query" for p in by_id[u].ports.packed_projection_slices) for u in users[q.op_id] if u in by_id)
+
+
+def _is_sp_pre_ffn_dep(dep_id: str, by_id: Mapping[str, LogicalOpNode]) -> bool:
+    src = by_id.get(dep_id)
+    if src is None:
+        return False
+    if src.execution.lowering.structure_block == Slot.of("ffn") and src.sharding.sequence_parallel.present:
+        return True
+    if src.semantic_kind == "view" and len(src.data_deps) == 1:
+        parent = by_id.get(src.data_deps[0])
+        return parent is not None and parent.execution.lowering.structure_block == Slot.of("ffn") and parent.sharding.sequence_parallel.present
+    return False
+
+
+def _apply_norm_quant_fusion(
+    work: list[LogicalOpNode], fuse_q: Mapping[str, str],
+    traits_of: Callable[[LogicalOpNode], NormTraitsHint | None],
+    gamma_source: DeclarationSource, mx_scale_fmt: Slot[op_enums.ScaleFormat], *, include_residual: bool,
+) -> list[LogicalOpNode]:
+    session = SubgraphRewriteSession(work)
+    for norm_id, quant_id in fuse_q.items():
+        norm, quant = session.by_id[norm_id], session.by_id[quant_id]
+        if not _isolated_pair(session, norm, quant) or len(quant.logical_outputs) != 2:
+            continue
+        if len(norm.logical_outputs) != (2 if include_residual else 1):
+            continue
+        if tuple((p, name) for _, p, name in quant.input_producers) != ((norm_id, norm.logical_outputs[0].name),):
+            continue
+        external = [session.by_id[uid] for uid in session.users_of(norm_id) if uid != quant_id]
+        if external and (not include_residual or not all(_reads_only_residual(n, norm_id) for n in external)):
+            continue
+        payload, scale = quant.logical_outputs
+        width, src_dt = norm.logical_outputs[0].shape[-1], norm.logical_outputs[0].dtype
+        is_mx = scale.dtype == DTypeCode.FP8_E8M0 or quant.quant.activation_scale_format == mx_scale_fmt
+        prefix = "AddRmsNormDynamic" if include_residual else "RmsNormDynamic"
+        native_name = f"{prefix}MxQuant" if is_mx else f"{prefix}Quant"
+        tr = traits_of(norm)
+        eps = tr.eps if tr is not None else norm.execution.pointwise.norm_eps.value_or(1e-6)
+        gamma_dt = norm.quant.norm_weight_dtype.value_or(src_dt)
+        deps, inputs, producers = norm.data_deps, norm.logical_inputs, norm.input_producers
+        before: tuple[LogicalOpNode, ...] = ()
+        if norm.execution.pointwise.norm_weight_offset == Slot.of(1.0) and not any(
+            producer in session.by_id and session.by_id[producer].execution.lowering.native_source == Slot.of(gamma_source)
+            for producer in deps
+        ):
+            shift = _make_gamma_shift_node(norm, width, gamma_dt, gamma_source)
+            before = (shift,)
+            deps = (*deps, shift.op_id)
+            producers = (*producers, (len(inputs), shift.op_id, "gamma"))
+            inputs = (*inputs, shift.logical_outputs[0])
+        fused_q = replace(quant.quant, source_dtype=Slot.of(src_dt), input_dtype=Slot.of(src_dt), norm_weight_dtype=Slot.of(gamma_dt))
+        low = replace(norm.execution.lowering, native_kind=Slot.of(SymbolName(native_name)))
+        sem = NormPointwiseSemantics(
+            "add_rmsnorm" if include_residual else "rmsnorm", Slot.of(eps), 0.0, True, False,
+            "pre_add_emit_both" if include_residual else "none", "none", EMPTY_SLOT, ActivationScalarSpec("none"), EMPTY_SLOT,
+        )
+        outputs = (payload, scale, *norm.logical_outputs[1:])
+        geometry = tuple(
+            TensorGeometry(PortName(out.name), Slot.of(out.dtype), Slot.of(out.shape)) for out in outputs
+        )
+        fused = replace(
+            norm, semantic_kind="add_rmsnorm_quant" if include_residual else "rmsnorm_quant",
+            data_deps=deps, logical_inputs=inputs, input_producers=producers, logical_outputs=outputs,
+            quant=fused_q, semantics=Slot.of(sem),
+            logical_attrs=replace(norm.logical_attrs, native_kind=low.native_kind, norm_weight_offset=Slot.of(0.0)),
+            ports=replace(norm.ports, primary_output=Slot.of(PortName(payload.name)), tensor_outputs=geometry),
+            execution=replace(norm.execution, lowering=low, pointwise=_norm_pw(eps, width, gamma_offset=0.0, has_weight=True)),
+        )
+        redirects = {_ref(quant, out.name): _ref(fused, out.name) for out in quant.logical_outputs}
+        if include_residual:
+            redirects[_ref(norm, "residual")] = _ref(fused, "residual")
+        session.replace_subgraph((norm, quant), (*before, fused), redirects)
+    return session.nodes
+
+
+def _reads_only_residual(node: LogicalOpNode, norm_id: str) -> bool:
+    ports = [p for _, src, p in node.input_producers if src == norm_id]
+    ports.extend(b.port.value for b in node.ports.input_bindings.value_or(()) if b.producer.value == norm_id)
+    contract = node.ports
+    views = (
+        *node.logical_attrs.source_views, *contract.tensor_inputs, *contract.source_views, *contract.input_port_versions,
+        *contract.native_tensor_views, *contract.native_tensor_view.entries,
+    )
+    ports.extend(g.producer_port.value.value if g.producer_port.present else "" for g in views if g.producer == Slot.of(NodeId(norm_id)))
+    return bool(ports) and all(port == "residual" for port in ports)
+
+
+def _fuse_add_rmsnorm_quant_ir(
+    work: list[LogicalOpNode], traits_of: Callable[[LogicalOpNode], NormTraitsHint | None], *,
+    gamma_source: DeclarationSource, static_quant_symbol: Slot[SymbolName],
+) -> list[LogicalOpNode]:
+    if _has_int4_quantize(work):
+        return work
+    by_id, users = {n.op_id: n for n in work}, dict[str, list[str]]()
+    for n in work:
+        for dep in (*n.data_deps, *n.control_deps):
+            users.setdefault(dep, []).append(n.op_id)
+    fuse_q: dict[str, str] = {}
+    mx_scale_fmt = Slot.of(op_enums.parse_scale_format(DTypeCode.FP8_E8M0.value))
+    for q in work:
+        if q.semantic_kind != "quantize" or q.source_boundary or q.control_deps or len(q.data_deps) != 1 or q.execution.lowering.native_kind == static_quant_symbol or len(q.logical_outputs) < 2 or q.logical_outputs[0].dtype in {DTypeCode.INT4, DTypeCode.FP4_E2M1}:
+            continue
+        norm = by_id.get(q.data_deps[0])
+        if (norm is None or norm.semantic_kind != "add_rmsnorm" or norm.source_boundary or norm.execution.lowering.native_implementation.present
+                or not norm.logical_outputs or len(norm.logical_outputs[0].shape) != 2 or norm.logical_outputs[0].dtype not in _NORM_REWRITE_DTYPES
+                or norm.logical_outputs[0].shape != q.logical_outputs[0].shape or norm.stage != q.stage or norm.stream != q.stream
+                or not _capture_compatible(norm, q) or norm.op_id in fuse_q or not any(s.name == "residual" for s in norm.logical_outputs)):
+            continue
+        tr = traits_of(norm)
+        offset = tr.gamma_offset if tr is not None else norm.execution.pointwise.norm_weight_offset.value_or(0.0)
+        is_mx = q.logical_outputs[1].dtype == DTypeCode.FP8_E8M0 or q.quant.activation_scale_format == mx_scale_fmt
+        if q.logical_outputs[0].dtype == DTypeCode.FP8_E4M3 and (not is_mx or (q.quant.activation_group_size.value_or(0) > 0 and offset == 0.0)):
+            continue
+        if offset not in {0.0, 1.0} or (offset != 0.0 and (_feeds_msa_packed_qkv(q, users, by_id) or any(_is_sp_pre_ffn_dep(d, by_id) for d in norm.data_deps))):
+            continue
+        fuse_q[norm.op_id] = q.op_id
+    return _apply_norm_quant_fusion(work, fuse_q, traits_of, gamma_source, mx_scale_fmt, include_residual=True) if fuse_q else work
+
+
+def _fuse_rmsnorm_dynamic_quant_ir(
+    work: list[LogicalOpNode], traits_of: Callable[[LogicalOpNode], NormTraitsHint | None], *,
+    hidden_size: int, has_gated_ring: bool, mla_layers: Mapping[int, MlaLayerGeometryHint],
+    gamma_source: DeclarationSource, static_quant_symbol: Slot[SymbolName],
+) -> list[LogicalOpNode]:
+    if _has_int4_quantize(work):
+        return work
+    pos, by_id, users = {n.op_id: idx for idx, n in enumerate(work)}, {n.op_id: n for n in work}, dict[str, list[str]]()
+    last_attn_pos: dict[tuple[int, int], int] = {}
+    for idx, n in enumerate(work):
+        for dep in (*n.data_deps, *n.control_deps):
+            users.setdefault(dep, []).append(n.op_id)
+        if n.semantic_kind in _ATTENTION_KERNEL_KINDS:
+            lk = (n.stage, n.layer_idx)
+            last_attn_pos[lk] = max(last_attn_pos[lk], idx) if lk in last_attn_pos else idx
+    mx_scale_fmt, inpl_rot_sym = Slot.of(op_enums.parse_scale_format(DTypeCode.FP8_E8M0.value)), Slot.of(SymbolName("InplacePartialRotaryMul"))
+    inpl_rot_counts, inverse_rot_layers = dict[tuple[int, int], int](), set[tuple[int, int]]()
+    for n in work:
+        if n.execution.lowering.native_kind == inpl_rot_sym:
+            lk = (n.stage, n.layer_idx)
+            inpl_rot_counts[lk] = (prev if (prev := inpl_rot_counts.get(lk)) is not None else 0) + 1
+            if n.execution.attention.inverse == Slot.of(True):
+                inverse_rot_layers.add(lk)
+    opaque_layers = frozenset(inverse_rot_layers) | frozenset(k for k, cnt in inpl_rot_counts.items() if cnt >= 3)
+    fuse_q: dict[str, str] = {}
+    for q in work:
+        if q.semantic_kind != "quantize" or q.source_boundary or q.control_deps or len(q.data_deps) != 1 or q.execution.lowering.native_kind == static_quant_symbol or len(q.logical_outputs) < 2:
+            continue
+        q_dt = q.logical_outputs[0].dtype
+        is_mx = q_dt == DTypeCode.FP8_E4M3 and (q.logical_outputs[1].dtype == DTypeCode.FP8_E8M0 or q.quant.activation_scale_format == mx_scale_fmt)
+        if q_dt != DTypeCode.INT8 and not is_mx:
+            continue
+        norm = by_id.get(q.data_deps[0])
+        if (norm is None or norm.semantic_kind != "rmsnorm" or norm.source_boundary or norm.execution.lowering.native_implementation.present
+                or not norm.logical_outputs or len(norm.logical_outputs[0].shape) != 2 or norm.logical_outputs[0].dtype not in _NORM_REWRITE_DTYPES
+                or norm.logical_outputs[0].shape != q.logical_outputs[0].shape or norm.stage != q.stage or norm.stream != q.stream
+                or not _capture_compatible(norm, q) or norm.op_id in fuse_q or not norm.execution.pointwise.norm_has_weight.value_or(True)
+                or norm.execution.pointwise.hc_mult.present or users.get(norm.op_id) != [q.op_id]):
+            continue
+        lkey = (q.stage, q.layer_idx)
+        attn_end = pos_val if (pos_val := last_attn_pos.get(lkey)) is not None else -1
+        in_attn = q.execution.lowering.structure_block == Slot.of("attention") or norm.execution.lowering.structure_block == Slot.of("attention") or pos[norm.op_id] < attn_end
+        if is_mx and lkey in opaque_layers and in_attn:
+            continue
+        if q_dt == DTypeCode.INT8:
+            q_users: Sequence[str] = qu if (qu := users.get(q.op_id)) is not None else ()
+            q_dst, width = (by_id.get(q_users[0]) if len(q_users) == 1 else None), norm.logical_outputs[0].shape[1]
+            hint = mla_layers.get(norm.layer_idx) if norm.role != "draft" else None
+            is_lat = width != hidden_size and q_dst is not None and q_dst.semantic_kind == "gemm" and bool(q_dst.logical_outputs) and q_dst.logical_outputs[0].shape[-1] == hidden_size
+            is_mqa_q = hint is not None and not has_gated_ring and hint.mla_variant == "latent_mqa" and hint.q_lora_rank > 0 and width == hint.q_lora_rank and q_dst is not None and q_dst.semantic_kind == "gemm"
+            if not (is_lat or is_mqa_q):
+                continue
+        tr = traits_of(norm)
+        offset = tr.gamma_offset if tr is not None else norm.execution.pointwise.norm_weight_offset.value_or(0.0)
+        if offset != 0.0 and not (is_mx and offset == 1.0 and not _feeds_msa_packed_qkv(q, users, by_id)):
+            continue
+        fuse_q[norm.op_id] = q.op_id
+    return _apply_norm_quant_fusion(work, fuse_q, traits_of, gamma_source, mx_scale_fmt, include_residual=False) if fuse_q else work
+
+
+def _fuse_add_rmsnorm_ir(
+    work: list[LogicalOpNode], traits_of: Callable[[LogicalOpNode], NormTraitsHint | None],
+    gamma_source: DeclarationSource, unit_native_source_class: Slot[op_enums.RmsNormSourceClass],
+) -> list[LogicalOpNode]:
+    session = SubgraphRewriteSession(work)
+    for candidate in work:
+        if candidate.semantic_kind != "rmsnorm":
+            continue
+        norm = session.by_id[candidate.op_id]
+        low, pw = norm.execution.lowering, norm.execution.pointwise
+        sem, traits = _norm_semantics(norm), traits_of(norm)
+        if ((traits is not None and (traits.standalone_gemma_rmsnorm or traits.has_sandwich_norm))
+                or (low.native_implementation.present and low.rms_norm_source_class != unit_native_source_class)
+                or len(norm.logical_outputs) != 1 or len(norm.logical_outputs[0].shape) != 2
+                or not pw.norm_has_weight.value_or(True) or pw.hc_mult.present
+                or sem is None or sem.op_kind != "rmsnorm" or not norm.data_deps):
+            continue
+        add = session.by_id.get(norm.data_deps[0])
+        if (add is None or add.semantic_kind != "add" or add.execution.moe.ffn_role.present
+                or len(add.data_deps) != 2 or len(add.logical_inputs) != 2 or len(add.logical_outputs) != 1
+                or len(add.input_producers) != 2 or not _isolated_pair(session, add, norm)):
+            continue
+        src, out = add.logical_outputs[0], norm.logical_outputs[0]
+        if (src.shape != out.shape or src.dtype != out.dtype or any(t.shape != src.shape for t in add.logical_inputs)
+                or not norm.input_producers or norm.input_producers[0] != (0, add.op_id, src.name)):
+            continue
+        add_traits = traits_of(add)
+        if add_traits is not None and add_traits.has_sandwich_norm:
+            continue
+        gamma = tuple(session.by_id[d] for d in norm.data_deps[1:] if d in session.by_id)
+        if (len(gamma) != len(norm.data_deps) - 1 or len(gamma) > 1
+                or any(g.execution.lowering.native_source != Slot.of(gamma_source) for g in gamma)):
+            continue
+        before: tuple[LogicalOpNode, ...] = ()
+        if not gamma and sem.gamma_offset == 1.0:
+            gamma = before = (_make_gamma_shift_node(norm, out.shape[-1], norm.quant.norm_weight_dtype.value_or(out.dtype), gamma_source),)
+        # A standalone unit-offset kernel becomes an ordinary residual norm
+        # consuming an explicit shifted weight when the add is contracted.
+        if low.rms_norm_source_class == unit_native_source_class:
+            low = replace(low, native_implementation=EMPTY_SLOT, native_kind=EMPTY_SLOT, rms_norm_source_class=EMPTY_SLOT)
+        if gamma:
+            low = replace(low, native_kind=Slot.of(SymbolName("AddRmsNorm")))
+        offset = 0.0 if gamma else sem.gamma_offset
+        residual = replace(src, name="residual")
+        semantic = replace(sem, op_kind="add_rmsnorm", residual_order="pre_add_emit_both", gamma_offset=offset)
+        ports = replace(
+            norm.ports, input_bindings=add.ports.input_bindings,
+            tensor_inputs=tuple(replace(g, port=PortName("x" if i == 0 else "residual")) for i, g in enumerate(add.ports.tensor_inputs)),
+            tensor_outputs=(*norm.ports.tensor_outputs, TensorGeometry(PortName("residual"), Slot.of(src.dtype), Slot.of(src.shape))),
+        )
+        fused = replace(
+            norm, semantic_kind="add_rmsnorm", data_deps=(*add.data_deps, *(g.op_id for g in gamma)),
+            logical_inputs=(*add.logical_inputs, *(g.logical_outputs[0] for g in gamma)),
+            input_producers=(*add.input_producers, *((2, g.op_id, g.logical_outputs[0].name) for g in gamma)),
+            logical_outputs=(out, residual), semantics=Slot.of(semantic), ports=ports,
+            logical_attrs=replace(norm.logical_attrs, native_kind=low.native_kind, norm_weight_offset=Slot.of(offset)),
+            execution=replace(norm.execution, lowering=low, pointwise=replace(pw, norm_weight_offset=Slot.of(offset))),
+        )
+        session.replace_subgraph((add, norm), (*before, fused), {
+            _ref(add, src.name): _ref(fused, residual.name),
+            _ref(norm, out.name): _ref(fused, out.name),
+        })
+    return session.nodes
+
+
+def canonicalize_norm_residual_graph_ir(
+    nodes: Sequence[LogicalOpNode], *, traits_of: Callable[[LogicalOpNode], NormTraitsHint | None],
+    hidden_size: int, has_gated_ring: bool,
+    mla_layers: Mapping[int, MlaLayerGeometryHint],
+    allow_norm_quant_fusion: bool, gamma_source: DeclarationSource,
+    unit_native_source_class: Slot[op_enums.RmsNormSourceClass], static_quant_symbol: Slot[SymbolName],
+) -> tuple[LogicalOpNode, ...]:
+    """Contract convex norm patterns before boundary binding and conservation admission."""
+    work = _fuse_add_rmsnorm_ir(list(nodes), traits_of, gamma_source, unit_native_source_class)
+    if allow_norm_quant_fusion:
+        work = _fuse_add_rmsnorm_quant_ir(work, traits_of, gamma_source=gamma_source, static_quant_symbol=static_quant_symbol)
+        work = _fuse_rmsnorm_dynamic_quant_ir(work, traits_of, hidden_size=hidden_size, has_gated_ring=has_gated_ring, mla_layers=mla_layers, gamma_source=gamma_source, static_quant_symbol=static_quant_symbol)
+    return tuple(work)
+
+
 __all__ = (
-    "MatchedNodeSpec", "OutputRedirectMap", "PortRef", "SubgraphRewriteReceipt", "SubgraphRewriteSession",
-    "build_def_use_index", "replace_all_uses_with", "replace_subgraph", "replace_subgraph_nodes",
-    "rewire_port_contract",
+    "MatchedNodeSpec", "MlaLayerGeometryHint", "NormTraitsHint",
+    "OutputRedirectMap", "PortRef", "SubgraphRewriteReceipt", "SubgraphRewriteSession",
+    "build_def_use_index",
+    "canonicalize_norm_residual_graph_ir", "replace_all_uses_with",
+    "replace_subgraph", "replace_subgraph_nodes", "rewire_port_contract",
 )

@@ -16,6 +16,7 @@ from mindie_agent.contracts import lookup_abi_signature
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.npu_checkpoints import normalize_model_key
+from mindie_agent.sim.catalog.weights import stage_parameter_placement_table
 from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
@@ -32,11 +33,15 @@ from mindie_agent.sim.ir.physical_plan import (
     HcclCommGroup,
     PhysicalKernelOp,
     implicit_weight_scale_demand,
+    kernel_work_totals,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives import CollectiveLeaf
 from mindie_agent.sim.prediction.operators.matrix.dense_leaf import DenseMatrixLeaf
-from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_host_v2 import source_dispatch
+from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_host_v2 import (
+    FIA_DECODE_KEY_TILE,
+    source_dispatch,
+)
 from mindie_agent.sim.schema.step import StepRequest
 from tests.profiler.live_npu_bench_support import require_live_npu
 from tests.sim.prediction._helpers import (
@@ -113,11 +118,40 @@ def test_terminus_resolves_catalog_and_mx_absorption():
         "admission_mode": _PROBE, "layers": 1, "quant": "w4a4_mxfp4", "tp": 8, "ep": 1,
     })
     request = StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE)
-    _, _, _, physical = compile_pred_step(case, request)
+    _, environment, _, physical = compile_pred_step(case, request)
+    ports = dict(environment.runtime_quant_plan.value.port_abis)
+    for owner in ("self_attn", "mla"):
+        assert ports[("target", 0, f"{owner}.kv_b_proj")].weight_dtype == "bf16"
+        assert ports[("target", 0, f"{owner}.q_a_proj")].weight_dtype == "fp4_e2m1"
     _, ops = physical.kernels_by_rank[0]
     (absorption,) = (op for op in ops if op.occurrence_key[-1].endswith(".q_absorb"))
     assert absorption.abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
     assert absorption.abi_binding.abi_verification_basis == "verified_shipping"
+    (expansion,) = (op for op in ops if op.occurrence_key[-1].endswith(".v_expand"))
+    assert expansion.abi_binding.aclnn_symbol == absorption.abi_binding.aclnn_symbol
+    # The loader splits the unquantized kv_b_proj into W_UK_T and W_UV.
+    # Together the two BMM weights must exactly exhaust its rank-local allocation.
+    placement = stage_parameter_placement_table(case.model, case.runtime.parallel, ranks=Slot.of((0,)))
+    resident = {row.parameter_id: row for row in placement.entries}
+    uk, uv = absorption.input_ports[-1], expansion.input_ports[-1]
+    assert uk.dtype == uv.dtype == DTypeCode.BF16
+    assert uk.logical_shape == (16, 128, 512)
+    assert uv.logical_shape == (16, 512, 128)
+    assert uk.scale_bytes == uv.scale_bytes == 0
+    assert resident["body:l0:kv_b"].backing_extent_bytes == uk.payload_bytes + uv.payload_bytes
+    for role in ("q_a", "q_b", "kv_a", "o_proj"):
+        (op,) = (k for k in ops if k.occurrence_key[-1].endswith(f".{role}"))
+        assert op.abi_binding.aclnn_symbol == "aclnnQuantMatmulV5"
+        x, scales, weight = op.input_ports
+        assert x.dtype == weight.dtype == DTypeCode.FP4_E2M1
+        assert scales.dtype == weight.scale_dtype == DTypeCode.FP8_E8M0
+        rows, width = weight.logical_shape
+        assert scales.payload_bytes == width // 32
+        assert weight.payload_bytes == rows * width // 2
+        assert weight.scale_bytes == rows * width // 32
+        allocation = resident[f"body:l0:{role}"]
+        assert allocation.physical_shape == weight.logical_shape
+        assert allocation.backing_extent_bytes == weight.payload_bytes + weight.scale_bytes
 
 
 def test_a3_switched_hccs_small_allreduce_pulls_every_rank():
@@ -180,7 +214,7 @@ def test_a5_transpose_batchmatmul_reads_activation_and_implicit_weight_scales():
     demand = implicit_weight_scale_demand(op, weight).value.required_physical_scale_bytes
     assert demand == 3072
     leaf = DenseMatrixLeaf().build_program(op, resolve_hardware_env(_A5))
-    scale_bytes = {}
+    scale_bytes: dict[str, int] = {}
     for stage, repeats in leaf.stage_runs():
         for access in stage.hbm_accesses:
             port = access.operand_port.value.value if access.operand_port.present else ""
@@ -199,14 +233,38 @@ def test_a3_v2_lite_128k_default_uses_source_split_core():
     request = StepRequest("decode", 1, context, 2, scope="model", admission_mode=_PROBE)
     _, _, _, physical = compile_pred_step(case, request)
     _, ops = physical.kernels_by_rank[0]
-    (attention,) = (op for op in ops if isinstance(op.spec, AttentionKernelSpec) and op.spec.paged.present)
+    # Both pins call FIA for direct-Q MLA. The retired paged_mla_attention
+    # lowering's split flag cannot certify the native FIA tiling.
+    (attention,) = (op for op in ops if isinstance(op.spec, AttentionKernelSpec))
     spec = attention.spec
     assert isinstance(spec, AttentionKernelSpec)
-    assert spec.paged.value.source_split_core
+    assert attention.abi_binding.aclnn_symbol == "aclnnFusedInferAttentionScore"
+    assert attention.abi_binding.abi_verification_basis == "verified_shipping"
+    assert spec.variant == "mla_decode" and spec.kv_layout == "PA_BBND"
+    assert spec.mla.value.absorbed and spec.mla.value.q_lora_rank == 0
+    assert (spec.num_q_heads, spec.num_kv_heads) == (8, 1)
+    assert (spec.head_dim, spec.v_head_dim) == (512 + 64, 512)
+    assert spec.sequences == ((1, context + 1),) * 2
+    head_pairs = 2 * (context + 1) * spec.num_q_heads
+    assert kernel_work_totals(attention) == (2 * (576 + 512) * head_pairs, 5 * head_pairs)
+
+    # Check the source host assignment independently. Include the last tile
+    # containing the current token and cover every merged head exactly once.
     cores = physical.hardware_env.microarch.value.aic_count
     dispatch = source_dispatch((context, context), spec.num_q_heads, cores)
     assert 2 < dispatch["native_host"]["used_aic"] <= cores
-    assert dispatch["aiv_merge_segments"]
+    for seq in range(2):
+        tiles = [
+            tile for owner in dispatch["aic_owner_segments"]
+            for request_id, start, length in owner if request_id == seq
+            for tile in range(start, start + length)
+        ]
+        assert tiles == list(range(context // FIA_DECODE_KEY_TILE + 1))
+        heads = [
+            head for request_id, start, length in dispatch["aiv_merge_segments"] if request_id == seq
+            for head in range(start, start + length)
+        ]
+        assert heads == list(range(spec.num_q_heads))
 
 
 @pytest.mark.live_npu

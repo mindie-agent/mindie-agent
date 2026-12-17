@@ -51,6 +51,7 @@ from mindie_agent.sim.ir.logical_graph import (
     ParallelTopology,
     SpeculativeContract,
 )
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -71,6 +72,9 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
 )
 from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.prediction.topology import Topology
+from mindie_agent.sim.prediction.values.contracts import LoweringValue
+from mindie_agent.sim.prediction.values.typed import typed_value
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import RequestView, commit_tokens_for_view
@@ -83,6 +87,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.runtime_contracts import Software
 
 _ROUTE_NORMALIZE_ROLE = Slot.of("route_normalize")
+_SHARED_DEQUANT = Slot.of("shared_dequant")
 
 
 class _LeafReplayEnvironment(Protocol):
@@ -124,6 +129,8 @@ class _ReplayLeafProgram:
 def isolate_for_replay_logical(node: LogicalOpNode) -> LogicalOpNode:
     """Strip graph-local producer links from one SSA ``LogicalOpNode`` for standalone replay."""
     ports = node.ports
+    if ports.input_bindings.present and swiglu_boundary_logical(node) != _SHARED_DEQUANT:
+        ports = replace(ports, input_bindings=EMPTY_SLOT)
     if ports.affine_realizations:
         ports = replace(ports, affine_realizations=())
     if any(port.producer.present for port in ports.tensor_inputs):
@@ -144,6 +151,21 @@ def isolate_for_replay_logical(node: LogicalOpNode) -> LogicalOpNode:
             execution.lowering, native_implementation=Slot.of(replace(native.value, inputs=stripped)),
         ))
     return replace(node, data_deps=(), control_deps=(), input_producers=(), ports=ports, execution=execution)
+
+
+def _replay_input(node: LogicalOpNode, port: TensorGeometry) -> LoweringValue:
+    """Bind a graph-local edge as an external SSA input with its declared view."""
+    layout = port.layout.value_or(TensorLayoutDeclaration())
+    if not port.dtype.present or not (port.shape.present or layout.shape.present):
+        raise ModelingError(f"isolated_replay_input_geometry_required:{node.op_id}:{port.port.value}")
+    shape = layout.shape.value_or(port.shape.value_or(()))
+    return typed_value(
+        producer="", output=port.port.value, role="input", source=f"{node.op_id}:{port.port.value}",
+        dtype=port.dtype.value.value, shape=shape, storage_shape=layout.storage_shape.value_or(shape),
+        strides=layout.strides or None, offset=layout.offset, layout_name=layout.format,
+        declared_bytes=port.storage_bytes.value if port.storage_bytes.present else None,
+        consumer_field=port.port.value,
+    )
 
 
 def speculative_contract_logical(
@@ -313,12 +335,18 @@ class LeafReplayPrograms:
             validate_standalone_leaf_family(isolated_node)
         if use_model_compile:
             prepared = prepare_rank_inputs(geometry.replica, (isolated_node,))
-            if swiglu_boundary_logical(isolated_node) == Slot.of("shared_dequant"):
-                affine = replace(prepared.affine, inputs={isolated_node.op_id: shared_swiglu_replay_inputs_logical(isolated_node)})
+            if swiglu_boundary_logical(isolated_node) == _SHARED_DEQUANT:
+                inputs = shared_swiglu_replay_inputs_logical(isolated_node)
+            elif not isolated_node.data_deps and isolated_node.ports.tensor_inputs:
+                inputs = tuple(_replay_input(isolated_node, port) for port in isolated_node.ports.tensor_inputs)
+            else:
+                inputs = ()
+            if inputs:
+                affine = replace(prepared.affine, inputs={isolated_node.op_id: inputs})
                 prepared = replace(prepared, affine=affine)
             physical, = compile_rank(
                 geometry.replica, (isolated_node,), self.hw, policy, self.snapshot, self.resolver, graph,
-                self.topology, self.feature_plan, self.model_case.value, requests,
+                self.topology, self.feature_plan, self.model_case.value.model, self.model_case.value.runtime, requests,
                 prepared=prepared, prepared_replica=geometry.replica,
             )
             if geometry.rank is not None:

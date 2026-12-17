@@ -1,0 +1,11 @@
+{
+  "name": "mindie-agent",
+  "version": "0.2.0",
+  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate (incl. CANN op-ABI inspect-op-abi).",
+  "license": "MulanPSL-2.0",
+  "author": {
+    "name": "MindIE Agent"
+  },
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json"
+}

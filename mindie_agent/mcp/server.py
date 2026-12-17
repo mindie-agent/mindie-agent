@@ -183,6 +183,7 @@ _SIM_POSITIONALS: Mapping[str, tuple[str, ...]] = {
     "sweep": (),
     "catalog": ("name",),
     "calibrate": (),
+    "ceiling": (),
 }
 _SIM_REPEATABLE_LIST_PARAMS: frozenset[str] = frozenset({"arm", "combine", "override", "fit"})
 _SIM_ADMISSION_FIELDS = (
@@ -190,39 +191,21 @@ _SIM_ADMISSION_FIELDS = (
     "safe_workers", "candidate_count", "estimated_local_eta_s",
 )
 _SIM_HEARTBEAT_NUMBERS = ("completed", "total", "elapsed_s", "eta_s", "active_workers", "rss_mb", "heartbeat_ts")
-_WORKFLOW_SHAPE_PAIR_RE = re.compile(r"^\s*(\d+)\s*[xX:]\s*(\d+)\s*$")
-_WORKFLOW_NAMES: frozenset[str] = frozenset(
-    {"profile-capture", "calibrate-stack", "model-ceiling", "model-advisor"}
-)
+_WORKFLOW_NAMES: frozenset[str] = frozenset({"calibrate-stack"})
 _WORKFLOW_CHOICES: Mapping[tuple[str, str], frozenset[str]] = {
     ("calibrate-stack", "profile"): frozenset({"quick", "standard", "full"}),
-    ("model-advisor", "deployment_mode"): frozenset({"colocated", "pd_disaggregated", "pd_prefill", "pd_decode"}),
-    ("model-ceiling", "deployment_mode"): frozenset(
-        {"colocated", "pd_disaggregated", "pd_prefill", "pd_decode", "compare_colocated_vs_pd"}
-    ),
-    ("model-ceiling", "stack"): frozenset({"vllm-ascend", "mindie-llm", "sglang", "ideal-target"}),
-    ("model-ceiling", "solve_mode"): frozenset({"analytical", "modeling", "simulation"}),
 }
 _WORKFLOW_POSITIVE_INT_PARAMS: Mapping[str, tuple[str, ...]] = {
-    "profile-capture": ("max_failures",),
     "calibrate-stack": ("max_failures",),
-    "model-advisor": ("num_cards", "num_nodes", "max_model_len", "max_num_seqs"),
-    "model-ceiling": ("max_failures",),
     "resume": ("max_failures",),
 }
 _WORKFLOW_BOOL_FLAGS: Mapping[str, frozenset[str]] = {
-    "profile-capture": frozenset({"dry_run"}),
     "calibrate-stack": frozenset(
         {"allow_cross_sku_overlay", "with_1layer", "enable_phase_b", "require_sim_alignment", "dry_run"}
     ),
-    "model-ceiling": frozenset({"allow_cross_sku_overlay", "analytical_preview", "retry_failed", "dry_run",
-                                "force_local", "no_auto_calibration"}),
-    "model-advisor": frozenset({"allow_cross_sku_overlay", "analytical_only", "dry_run",
-                                "force_local", "no_auto_calibration"}),
-    "resume": frozenset({"retry_failed", "reconcile_confirmed", "force_local"}),
+    "resume": frozenset({"retry_failed", "reconcile_confirmed"}),
 }
 _WORKFLOW_VALUE_FLAGS: Mapping[str, tuple[str, ...]] = {
-    "profile-capture": ("spec", "mode", "host", "command", "endpoint", "shapes", "out", "summary_out", "max_failures", "state_dir"),
     "calibrate-stack": (
         "framework",
         "cann",
@@ -237,51 +220,9 @@ _WORKFLOW_VALUE_FLAGS: Mapping[str, tuple[str, ...]] = {
         "from_stage",
         "state_dir",
     ),
-    "model-ceiling": (
-        "model",
-        "target",
-        "sku",
-        "skus",
-        "deployment_mode",
-        "num_devices",
-        "contexts",
-        "ttft_sla_ms",
-        "tpot_sla_ms",
-        "quant",
-        "kv_cache_dtype",
-        "stack",
-        "solve_mode",
-        "calibration_bundle",
-        "out",
-        "summary_out",
-        "max_failures",
-        "state_dir",
-    ),
-    "model-advisor": (
-        "model",
-        "host",
-        "target",
-        "sku",
-        "sku_memory_gb",
-        "num_cards",
-        "num_nodes",
-        "max_model_len",
-        "max_num_seqs",
-        "dtype",
-        "quant",
-        "kv_dtype",
-        "stack",
-        "calibration_bundle",
-        "deployment_mode",
-        "out",
-        "summary_out",
-        "state_dir",
-    ),
-    "resume": ("max_failures", "from_stage", "state_dir", "target"),
+    "resume": ("max_failures", "from_stage", "state_dir"),
 }
-_WORKFLOW_TARGET_ALIAS_WORKFLOWS: frozenset[str] = frozenset(
-    {"profile-capture", "calibrate-stack"}
-)
+_WORKFLOW_TARGET_ALIAS_WORKFLOWS: frozenset[str] = frozenset({"calibrate-stack"})
 _WORKFLOW_ACTION_ALLOWED_PARAMS: Mapping[str, frozenset[str]] = {
     "list": frozenset({"limit", "workflow_type", "state", "state_dir"}),
     "status": frozenset({"state_dir"}),
@@ -1064,8 +1005,6 @@ def _allowed_workflow_start_params(workflow: str) -> frozenset[str]:
     allowed.update({"sync", "campaign_id"})
     if workflow in _WORKFLOW_TARGET_ALIAS_WORKFLOWS:
         allowed.add("target")
-    if workflow == "model-ceiling":
-        allowed.add("host")
     return frozenset(allowed)
 
 
@@ -1103,9 +1042,7 @@ def _normalize_workflow_bools(params: dict[str, Any], bool_keys: frozenset[str])
 
 
 def _normalize_target_host_alias(params: dict[str, Any], *, workflow: str) -> None:
-    if workflow == "model-ceiling":
-        alias, canonical = "host", "target"
-    elif workflow in _WORKFLOW_TARGET_ALIAS_WORKFLOWS:
+    if workflow in _WORKFLOW_TARGET_ALIAS_WORKFLOWS:
         alias, canonical = "target", "host"
     else:
         return
@@ -1174,78 +1111,15 @@ def _parse_positive_int_param(raw: Any, *, field: str) -> str | None:
     return None
 
 
-def _validate_workflow_shapes_param(raw: Any) -> str | None:
-    if isinstance(raw, list):
-        if not raw or not all(isinstance(item, Mapping) for item in raw):
-            return "Parameter 'shapes' list payload must be a non-empty list of objects."
-        return None
-    if not isinstance(raw, str):
-        return "Parameter 'shapes' must be a '<batch>x<seq>' string or a JSON list of objects."
-    text = raw.strip()
-    if not text:
-        return "Parameter 'shapes' must not be empty."
-    if text.startswith("["):
-        try:
-            loaded = json.loads(text)
-        except ValueError as exc:
-            record_degraded("MCP_WORKFLOW_SHAPES_JSON_INVALID", f"{type(exc).__name__}: {exc}")
-            return f"Invalid JSON in 'shapes': {exc}"
-        if not isinstance(loaded, list) or not all(isinstance(item, dict) for item in loaded):
-            return "Parameter 'shapes' JSON payload must be a list of objects."
-        return None
-    for part in text.split(","):
-        match = _WORKFLOW_SHAPE_PAIR_RE.match(part)
-        if match is None:
-            return f"Invalid shape token {part!r} in 'shapes'; expected '<batch>x<seq>' pairs or JSON."
-        if int(match.group(1)) < 1 or int(match.group(2)) < 1:
-            return f"Shape dimensions in 'shapes' must be >= 1, got {part!r}."
-    return None
-
-
 def _validate_workflow_start_params(workflow: str, params: Mapping[str, Any]) -> tuple[str, str] | None:
     """Validate deterministic workflow arguments up front before spawning an async child CLI."""
-    if workflow in ("model-advisor", "model-ceiling"):
-        raw_model = params.get("model")
-        if not isinstance(raw_model, str) or not raw_model.strip():
-            return ("INVALID_ARGUMENTS", f"Missing required 'model' parameter for workflow '{workflow}'.")
-
     for field in _WORKFLOW_POSITIVE_INT_PARAMS.get(workflow, ()):
         err = _parse_positive_int_param(params.get(field), field=field)
         if err is not None:
             return ("INVALID_ARGUMENTS", err)
 
-    if workflow == "model-advisor" and params.get("sku_memory_gb") is not None:
-        raw_mem = params.get("sku_memory_gb")
-        if isinstance(raw_mem, bool):
-            return ("INVALID_ARGUMENTS", f"Parameter 'sku_memory_gb' must be a finite number > 0, got {raw_mem!r}.")
-        import math
-
-        try:
-            mem_val = float(raw_mem)
-        except (ValueError, TypeError):
-            return ("INVALID_ARGUMENTS", f"Parameter 'sku_memory_gb' must be a finite number > 0, got {raw_mem!r}.")
-        if not math.isfinite(mem_val) or mem_val <= 0.0:
-            return ("INVALID_ARGUMENTS", f"Parameter 'sku_memory_gb' must be a finite number > 0, got {raw_mem!r}.")
-
-    raw_dep = params.get("deployment_mode")
-    if raw_dep is not None and not (
-        workflow == "model-ceiling" and _parse_strict_bool(params.get("analytical_preview"), field="analytical_preview")
-    ):
-        dep_norm = str(raw_dep).strip().lower()
-        allowed_dep = _WORKFLOW_CHOICES.get((workflow, "deployment_mode"))
-        if allowed_dep is not None and dep_norm not in allowed_dep:
-            if workflow == "model-ceiling" and dep_norm == "auto":
-                return (
-                    "INVALID_DEPLOYMENT_MODE",
-                    "Explicit deployment_mode='auto' is forbidden for workflow 'model-ceiling'.",
-                )
-            return (
-                "INVALID_DEPLOYMENT_MODE",
-                f"Unsupported deployment_mode={raw_dep!r} for workflow '{workflow}'; expected one of {sorted(allowed_dep)}.",
-            )
-
     for (wf_key, param_name), allowed in _WORKFLOW_CHOICES.items():
-        if wf_key != workflow or param_name == "deployment_mode":
+        if wf_key != workflow:
             continue
         raw_val = params.get(param_name)
         if raw_val is not None and str(raw_val).strip() not in allowed:
@@ -1258,21 +1132,6 @@ def _validate_workflow_start_params(workflow: str, params: Mapping[str, Any]) ->
         stage_val = str(params["from_stage"]).strip()
         if not stage_val or not _WORKFLOW_SAFE_ID_RE.match(stage_val) or ".." in stage_val:
             return ("INVALID_ARGUMENTS", f"Invalid from_stage={params['from_stage']!r}.")
-
-    if workflow == "profile-capture" and params.get("mode") is not None:
-        cli_mod = importlib.import_module("mindie_agent." + "workflows.cli")
-        allowed_modes = frozenset(getattr(cli_mod, "_PROFILE_CAPTURE_MODES", ()))
-        raw_mode = str(params["mode"]).strip()
-        if allowed_modes and raw_mode not in allowed_modes:
-            return (
-                "INVALID_ARGUMENTS",
-                f"Unsupported mode={params['mode']!r} for workflow 'profile-capture'; expected one of {sorted(allowed_modes)}.",
-            )
-
-    if workflow == "profile-capture" and params.get("shapes") is not None:
-        shape_err = _validate_workflow_shapes_param(params["shapes"])
-        if shape_err is not None:
-            return ("INVALID_ARGUMENTS", shape_err)
 
     return None
 
@@ -1750,23 +1609,10 @@ def build_default_workflow_handler(*, data_home: Path | None = None) -> _Default
             else:
                 payload = recovered
         campaign = payload
-        analytical = (
-            action == "start" and workflow == "model-ceiling"
-            and isinstance(payload, dict)
-            and payload.get("schema") == "mindie-workflow.ceiling-analytical-preview/1"
-        )
-        if analytical and not dry_run:
-            campaign = payload.get("campaign")
         state: str
         persisted: bool
         if rc != 0 and payload is None and submission is SubmissionState.NOT_SENT:
             state, persisted = "FAILED", False
-        elif analytical and dry_run and (
-            payload.get("dry_run") is True and payload.get("persisted") is False
-            and "campaign_id" in payload and payload["campaign_id"] is None
-            and isinstance(payload.get("roofline"), dict) and payload["roofline"]
-        ):
-            state, persisted = "PREVIEW_READY", False
         elif (
             isinstance(campaign, dict) and campaign.get("schema") == "mindie-workflow-summary/1"
             and campaign.get("workflow_type") == workflow

@@ -37,8 +37,9 @@ from mindie_agent.sim.ir.leaf_specs import (
 from mindie_agent.sim.ir.leaf_specs import (
     TritonTransfer as TritonTransfer,
 )
+from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
 from mindie_agent.sim.ir.op_semantics import RotaryPositionalSemantics, SpeculationSamplingSemantics
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalTensorLayout
+from mindie_agent.sim.ir.physical_plan import LaunchPath, PhysicalKernelOp, PhysicalTensorLayout
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
@@ -110,6 +111,15 @@ def rope_requires_qk_clone(stack: SealedStackState | None) -> bool:
     )
 
 
+class _Activation(StrEnum):
+    SWISH = "swish"
+
+
+class _UnsignedIndex(StrEnum):
+    UINT32 = "uint32"
+    UINT64 = "uint64"
+
+
 class TritonKernel(StrEnum):
     ROPE = "_triton_rope"
     SPLIT_QKV = "split_qkv_rmsnorm_rope_kernel"
@@ -128,6 +138,8 @@ class TritonKernel(StrEnum):
     PACK_PROMPT_MASK = "_pack_prompt_bin_mask_kernel"
     BINCOUNT = "_bincount_kernel"
     PACK_T1_PEER = "_pack_t1_peer"
+    PACK_TOKEN_PEER = "_pack_token_peer"
+    PACK_TOKEN_PEER_TILED = "_pack_token_peer_tiled"
     PENALTIES = "_penalties_kernel"
 
 
@@ -171,6 +183,8 @@ ATTENTION_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
     TritonKernel.FUSED_MERGE,
     TritonKernel.DCP_LOCAL_SEQ_LENS,
     TritonKernel.PACK_T1_PEER,
+    TritonKernel.PACK_TOKEN_PEER,
+    TritonKernel.PACK_TOKEN_PEER_TILED,
 })
 RECURRENT_TRITON_KERNELS: Final[frozenset[TritonKernel]] = frozenset({
     TritonKernel.WRITE_OUTPUT,
@@ -243,6 +257,7 @@ class OutputGeometry:
     rows_per_program: int = 1
     destination_stride_bytes: int = 0
     index_bytes: Literal[4, 8] = 4
+    from_stats: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,7 +656,7 @@ def _layer_norm_gated(g: GatedLayerNormGeometry) -> TritonProgramSpec:
             alu += padded_elems
         if g.has_z:
             sfu += padded_elems
-            alu += (_GATED_LAYERNORM_SWISH_ALU_OPS if g.activation == "swish" else 1) * padded_elems
+            alu += (_GATED_LAYERNORM_SWISH_ALU_OPS if g.activation == _Activation.SWISH.value else 1) * padded_elems
         casts = padded_elems * (
             int(g.element_bytes < _FP32_BYTES)
             + int(g.has_z and g.element_bytes < _FP32_BYTES)
@@ -870,16 +885,20 @@ def _merge(g: MergeGeometry) -> TritonProgramSpec:
     ), buffers=2)
 
 
-def _pack_peer(g: OutputGeometry) -> TritonProgramSpec:
+def _pack_peer(kernel: TritonKernel, g: OutputGeometry) -> TritonProgramSpec:
     def build(count: int, masked: bool) -> TritonProgramWork:
-        # Pack one FP32 LSE word alongside the payload for each peer row.
+        # FROM_STATS forms max + log(sum) per token and head. A caller
+        # supplying an LSE needs only a bitwise copy of its FP32 word.
+        statistics = (TritonTransfer(count, _FP32_BYTES, masked=masked),) * (2 if g.from_stats else 1)
         return TritonProgramWork(
-            reads=(TritonTransfer(count, g.row_bytes), TritonTransfer(count, _FP32_BYTES, masked=masked)),
+            reads=(TritonTransfer(count, g.row_bytes), *statistics),
             writes=(TritonTransfer(count, g.row_bytes + _FP32_BYTES),),
-            ub_working_bytes=count * (g.row_bytes + _FP32_BYTES),
+            vector_ops=count if g.from_stats else 0,
+            sfu_ops=count if g.from_stats else 0,
+            ub_working_bytes=count * (g.row_bytes + len(statistics) * _FP32_BYTES),
         )
 
-    return _tiled(TritonKernel.PACK_T1_PEER, g.rows, g.rows_per_program, build)
+    return _tiled(kernel, g.rows, g.rows_per_program, build)
 
 
 def _penalties(g: PenaltyGeometry) -> TritonProgramSpec:
@@ -959,8 +978,8 @@ def profile_triton_kernel(kernel: TritonProfileKernel | str, geometry: TritonPro
             program = _split_qkvzba(geometry)
         case TritonKernel.FUSED_MERGE, MergeGeometry():
             program = _merge(geometry)
-        case TritonKernel.PACK_T1_PEER, OutputGeometry():
-            program = _pack_peer(geometry)
+        case TritonKernel.PACK_T1_PEER | TritonKernel.PACK_TOKEN_PEER | TritonKernel.PACK_TOKEN_PEER_TILED, OutputGeometry():
+            program = _pack_peer(TritonKernel(resolved), geometry)
         case TritonKernel.PENALTIES, PenaltyGeometry():
             program = _penalties(geometry)
         case _:
@@ -986,9 +1005,9 @@ def _element_bytes(layout: PhysicalTensorLayout) -> int:
 
 
 def _index_bytes(layout: PhysicalTensorLayout) -> Literal[4, 8]:
-    if layout.dtype in {"int32", "uint32"}:
+    if layout.dtype in {DTypeCode.INT32.value, _UnsignedIndex.UINT32.value}:
         return _WORD_BYTES
-    if layout.dtype in {"int64", "uint64"}:
+    if layout.dtype in {DTypeCode.INT64.value, _UnsignedIndex.UINT64.value}:
         return _INDEX64_BYTES
     raise ModelingError(f"triton_invalid_index_dtype:{layout.name}:{layout.dtype}")
 
@@ -1119,16 +1138,18 @@ def _physical_geometry(
                      for layout, out in ((q, tensor("query", output=True)), (k, tensor("key", output=True)))):
                 raise ModelingError("triton_invalid_inplace_rotary_geometry")
             elem_bytes = _element_bytes(q)
-            op_id = op.occurrence_key[-1]
-            in_ports = {port.port_name: port for port in op.input_ports}
-            q_moved = "query" in in_ports and in_ports["query"].producer_op_id.startswith(f"{op_id}.affine.before.query.")
-            k_moved = "key" in in_ports and in_ports["key"].producer_op_id.startswith(f"{op_id}.affine.before.key.")
+            def already_moved(role: Literal["query", "key"]) -> bool:
+                if role not in reads:
+                    return False
+                layout = reads[role]
+                return layout.affine_view.present and layout.affine_view.value.dense and layout.affine_version.present
+
             q_bytes = tokens * q_heads * head * elem_bytes
             k_bytes = tokens * kv_heads * head * elem_bytes
-            clone_query = kernel == TritonKernel.ROPE and not q_moved and (
+            clone_query = kernel == TritonKernel.ROPE and not already_moved("query") and (
                 include_clone or (nightly_packed and 0 < q_bytes <= _D2D_COPY_LIMIT_BYTES)
             )
-            clone_key = kernel == TritonKernel.ROPE and kv_heads > 0 and not k_moved and (
+            clone_key = kernel == TritonKernel.ROPE and kv_heads > 0 and not already_moved("key") and (
                 include_clone or (nightly_packed and 0 < k_bytes <= _D2D_COPY_LIMIT_BYTES)
             )
             return RopeGeometry(
@@ -1198,7 +1219,19 @@ def _physical_geometry(
             requests, depth, branches = scores.logical_shape
             return TreeWalkGeometry(requests, depth, branches, _element_bytes(scores),
                                     attrs.sample_probabilistic.value_or(isinstance(semantics, SpeculationSamplingSemantics) and semantics.consumes_rng))
-        case TritonKernel.WRITE_OUTPUT | TritonKernel.PACK_T1_PEER:
+        case TritonKernel.PACK_T1_PEER | TritonKernel.PACK_TOKEN_PEER | TritonKernel.PACK_TOKEN_PEER_TILED if "output_words" not in reads:
+            payload, *stats = op.inputs
+            if (payload.dtype != DTypeCode.BF16 or len(stats) not in (1, 2)
+                    or any(p.dtype != DTypeCode.FP32 or payload.logical_shape[:-1] != p.logical_shape for p in stats)
+                    or len(op.outputs) != 1 or op.outputs[0].dtype != DTypeCode.INT32):
+                raise ModelingError("triton_invalid_dcp_pack_ports")
+            rows = prod(stats[0].logical_shape)
+            row_bytes = payload.logical_shape[-1] * _element_bytes(payload)
+            peers, packet_words = op.outputs[0].logical_shape
+            if rows * (row_bytes + _FP32_BYTES) != peers * packet_words * _WORD_BYTES:
+                raise ModelingError("triton_invalid_dcp_packet_extent")
+            return OutputGeometry(rows, row_bytes, rows // peers, from_stats=len(stats) == 2)
+        case TritonKernel.WRITE_OUTPUT | TritonKernel.PACK_T1_PEER | TritonKernel.PACK_TOKEN_PEER | TritonKernel.PACK_TOKEN_PEER_TILED:
             payload = tensor("source" if kernel == TritonKernel.WRITE_OUTPUT else "output_words")
             rows, *row_shape = payload.logical_shape
             row_bytes = prod(row_shape) * _element_bytes(payload)
@@ -1229,6 +1262,17 @@ def _physical_geometry(
             ):
                 raise ModelingError("triton_invalid_packed_qkvzba_ports")
             return PackedQkvzbaGeometry(tokens, q_width, k_width, v_width, widths[1], widths[2], widths[3], _element_bytes(packed))
+        case TritonKernel.FUSED_MERGE if isinstance(op.spec, VectorNormKernelSpec) and op.spec.dcp_lse_merge.present:
+            # A packed AllToAll has one allocation, viewed as BF16 values
+            # with an FP32 LSE tail. Charge each view once at its true width.
+            merge = op.spec.dcp_lse_merge.value
+            recv, = op.inputs
+            out, = op.outputs
+            rows, width = prod(out.logical_shape[:-1]), out.logical_shape[-1]
+            if (not merge.fast or recv.dtype != DTypeCode.INT32 or out.dtype != DTypeCode.FP32
+                    or recv.logical_shape != (merge.partitions, rows * (width // 2 + 1))):
+                raise ModelingError("triton_invalid_merge_packet")
+            return MergeGeometry(rows, width, merge.partitions, _WORD_BYTES // 2, _FP32_BYTES)
         case TritonKernel.FUSED_MERGE:
             out = tensor("out", output=True)
             partial, lse = tensor("partial_out"), tensor("partial_lse")
@@ -1236,7 +1280,7 @@ def _physical_geometry(
             rows = prod(out.logical_shape[:-1])
             splits, rem = divmod(prod(partial.logical_shape), rows * width)
             if (rem or not splits or partial.logical_shape[-1] != width
-                    or prod(lse.logical_shape) != rows * splits or lse.dtype != "fp32"):
+                    or prod(lse.logical_shape) != rows * splits or lse.dtype != DTypeCode.FP32):
                 raise ModelingError("triton_invalid_merge_ports")
             return MergeGeometry(rows, width, splits, _element_bytes(partial), max(_element_bytes(out), _FP32_BYTES))
         case TritonKernel.PENALTIES:
@@ -1266,7 +1310,7 @@ def triton_program_for_op(
         else abi.implementation_id
     )
     kernel = _resolve_profile_kernel(kernel_name)
-    if abi.launch_path != "triton":
+    if abi.launch_path != LaunchPath.TRITON.value:
         raise ModelingError(f"triton_invalid_profile_binding:{op.occurrence_key}:{kernel}")
     geometry = _physical_geometry(kernel, op, launch, stack=stack)
     program = profile_triton_kernel(kernel, geometry).program

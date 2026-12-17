@@ -199,9 +199,11 @@ def test_product_routes_emit_v3(adapter, prefix, command, options, tmp_path, cap
     case = tmp_path / "case.json"
     capture = tmp_path / "capture.json"
     kernels = tmp_path / "kernel_details.csv"
-    case.write_text(json.dumps(profiler_adapter._sim_export_services().compose_case(
-        "qwen3-8b", hardware="Ascend910_9392", tp=1, layers=1,
-    )), encoding="utf-8")
+    # Both routes ingest a launch declaration and independently resolve the model.
+    case.write_text(json.dumps({
+        "model": "qwen3-8b", "hardware": {"sku": "Ascend910_9392", "num_devices": 1},
+        "tp": 1, "layers": 1, "enforce_eager": True,
+    }), encoding="utf-8")
     capture.write_text(json.dumps({
         "scope": "model", "capture_uri": "capture://audit", "capture_mode": "eager", "rank": 0,
         "accounting": {
@@ -221,12 +223,16 @@ def test_product_routes_emit_v3(adapter, prefix, command, options, tmp_path, cap
             "--tokens", "1", "--context", "32", "--phase", "prefill", *options, "--json",
         ))
     result = capsys.readouterr()
-    assert status == 0, (result.out, result.err)
     receipt = json.loads(result.out)
+    assert status == 0, (receipt.get("error_code"), receipt.get("message"), result.err)
     assert receipt["schema"] == "mindie.result/1"
     report = receipt["payload"]
     assert report["schema_version"] == RECONCILIATION_REPORT_SCHEMA_V3
-    if receipt["truncated"] and receipt["full_output_path"]:
+    if "--stdout-only" in options:
+        assert receipt["spill"] is None
+        assert "truncated" not in receipt and "full_output_path" not in receipt
+    elif receipt.get("truncated"):
+        assert receipt["full_output_path"]
         report = json.loads(Path(receipt["full_output_path"]).read_text(encoding="utf-8"))
     assert report["dvfs"]["dvfs_estimation_mode"] == "timestamped"
     assert (report["scorecard_3d"] is None) == ("--no-scorecard" in options)
@@ -260,33 +266,15 @@ def test_sim_describes_replay_options_and_reports_syntax_errors(capsys) -> None:
 
 
 def test_placed_sim_reconcile_forwards_replay_options(capsys) -> None:
-    from mindie_agent.sim.cli import _main
     from mindie_agent.sim.reconciliation.ruler import use_reconciliation_runtime
 
-    observed: list[tuple[tuple[str, ...], str, bool, bool]] = []
-
-    def run_placed(argv, host, *, force_local, as_json):
-        observed.append((argv, host, force_local, as_json))
-        return 0
-
+    forwarded = ("reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard")
+    argv = ("--target", "runner.example", *forwarded, "--json")
+    assert sim_adapter._sim_placement(argv) == (forwarded, "runner.example", False)
+    assert sim_adapter._sim_placement((*forwarded, "--target=runner.example")) == (forwarded, "runner.example", False)
+    assert sim_adapter._sim_placement((*forwarded, "--", "--target=runner.example")) is None
     with use_reconciliation_runtime(None):
-        rc = _main(
-            ("--target", "runner.example", "reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard"),
-            preflight=sim_adapter._preflight_cli,
-            run_placed=run_placed,
-            execute=sim_adapter._execute_cli,
-        )
-        # Also verify the public sim_adapter.run_cli entry point routes --target to placement (fails closed on unregistered host).
-        pub_rc = sim_adapter.run_cli((
-            "--target", "runner.example", "reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard", "--json",
-        ))
-    assert rc == 0
-    assert observed == [(
-        ("reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard"),
-        "runner.example",
-        False,
-        False,
-    )]
+        pub_rc = sim_adapter.run_cli(argv)
     assert pub_rc == 10
     pub_receipt = json.loads(capsys.readouterr().out)
     assert pub_receipt["schema"] == "mindie.result/1"
@@ -400,7 +388,7 @@ def test_bridge_reports_scalar_replay_hashes() -> None:
         use_reconciliation_runtime,
     )
     from mindie_agent.sim.resolve import resolve_scenario
-    from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+    from mindie_agent.sim.resolve.deployment import resolve_deployment
     from mindie_agent.sim.schema.step import SimulationAdmissionMode, StepRequest
     from mindie_agent.sim.spec import (
         ExpertOverrides,
@@ -424,7 +412,7 @@ def test_bridge_reports_scalar_replay_hashes() -> None:
         ),
         enforce_production_admission=False,
     )
-    case, *_ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     request = StepRequest(
         "decode", tokens=1, context=context_tokens, scope="model",
         admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
@@ -514,3 +502,30 @@ def test_inline_scorecard_uses_layer1_pipe_match(bound, counter, pipe, match, pe
     assert report.scorecard_3d is not None
     family, = report.scorecard_3d.families
     assert family.pipe_bottleneck_match_pct == percentage
+
+
+def test_capture_prediction_binds_private_model_across_same_name_replays() -> None:
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+    from mindie_agent.sim.model_catalog import customize_model_spec
+    from mindie_agent.sim.schema.step import StepRequest
+
+    api = reconciliation_bridge.default_capture_prediction_api()
+    request = StepRequest("decode", context=32, scope="model",
+                          admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE)
+    small, large = (
+        api.compose_case(replace(customize_model_spec(name, layers=1), name="private-capture"), "a3", options={})
+        for name in ("qwen3-8b", "qwen3-32b")
+    )
+    assert small.model.name == large.model.name and small.model.hidden_size != large.model.hidden_size
+    first, second, repeated = (api.evaluate_step(replace(case), request) for case in (small, large, small))
+    assert first.physical_plan.physical_plan_sha256 == repeated.physical_plan.physical_plan_sha256
+    assert first.evaluated_origin.summary.step_span_ns == repeated.evaluated_origin.summary.step_span_ns
+    assert first.physical_plan.physical_plan_sha256 != second.physical_plan.physical_plan_sha256
+    assert 0 < first.evaluated_origin.summary.step_span_ns < second.evaluated_origin.summary.step_span_ns
+    with pytest.raises(ValueError, match="capture_padded_tokens_mismatch"):
+        api.evaluate_step(small, replace(request, padded_tokens=2))
+    with pytest.raises(ValueError, match="invalid_capture_parallelism:dp"):
+        api.compose_case(small.model, "a3", options={"dp": 0})
+    for flag in ("sp", "enable_force_eplb", "enable_chunked_prefill"):
+        with pytest.raises(ValueError, match=f"capture_boolean_required:{flag}"):
+            api.compose_case(small.model, "a3", options={flag: "false"})

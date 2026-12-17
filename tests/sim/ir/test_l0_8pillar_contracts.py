@@ -945,3 +945,173 @@ def test_b3c2_final_leaf_specs_dtype_fields_reject_raw_str_smuggling():
             DiffusionKernelSpec(**{field_name: bad_val})
     diff = DiffusionKernelSpec(dtype=DTypeCode.FP8_E4M3, output_dtype=DTypeCode.BF16)
     assert (diff.dtype, diff.output_dtype) == (DTypeCode.FP8_E4M3, DTypeCode.BF16)
+
+
+def test_routing_realization_five_way_conservation_and_explicit_modes() -> None:
+    from mindie_agent.sim.hub.lowering.specs_matrix_attn import matrix_spec, routing_link
+    from mindie_agent.sim.ir.leaf_linkage import RoutingRealizationContract
+    from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+    from mindie_agent.sim.ir.op_domain_contracts import ExpertAssignmentLedger
+    from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpMoeContract
+    from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
+    from mindie_agent.sim.prediction.sharding.routing import (
+        continuous_balanced_ledger,
+        expert_assignment_ledger,
+    )
+
+    ledger = continuous_balanced_ledger(16, 4, 8, (1, 1, 1, 0), allocated_by_rank=(1, 1, 1, 1))
+    dedup_rows, dedup_red = ledger.deduplicated_peer_traffic()
+    peer_total = sum(sum(r) for r in ledger.peer_assignments)
+    dedup_total = sum(sum(r) for r in dedup_rows)
+    tail_contract = RoutingRealizationContract(
+        contract_id="0:0:decode:continuous_balanced_ep:4",
+        routing_policy="balanced",
+        ep_world_size=4,
+        num_logical_experts=16,
+        num_physical_experts=16,
+        redundant_slots=0,
+        top_k=8,
+        global_routed_tokens=24,
+        local_input_tokens=1,
+        local_received_tokens=6,
+        per_expert_token_counts=ledger.rank_expert_rows[0],
+        active_experts_per_rank=4,
+        mean_rank_received_tokens=6.0,
+        max_rank_received_tokens=6,
+        straggler_skew_ratio=1.0,
+        straggler_rank_token_counts=ledger.rank_expert_rows[0],
+        valid_tokens=3,
+        uniform_source_assignments=(8, 8, 8, 0),
+        peer_assignment_rows=ledger.peer_assignments,
+        deduplicated_peer_rows=dedup_rows,
+        deduplicated_combine_reductions=dedup_red,
+        source_valid_tokens=(1, 1, 1, 0),
+        source_allocated_tokens=(1, 1, 1, 1),
+        allocation_basis="continuous_balanced_cursor",
+        valid_slots=24,
+        source_valid_slots=(8, 8, 8, 0),
+        capacity_slots=32,
+        source_allocated_slots=(8, 8, 8, 8),
+        padded_transport_slots=32,
+        duplicate_send_slots=peer_total - dedup_total,
+        dropped_routed_tokens=0,
+        realization_mode="exact_routing",
+        applicability_scope="balanced_expert_ledger",
+    )
+    assert tail_contract.valid_slots == 24
+    assert tail_contract.capacity_slots == 32
+    assert tail_contract.padded_transport_slots == 32
+    assert tail_contract.duplicate_send_slots == peer_total - dedup_total
+    assert tail_contract.dropped_routed_tokens == 0
+
+    drop_pad_contract = RoutingRealizationContract(
+        contract_id="0:0:decode:drop_pad:4",
+        routing_policy="balanced",
+        ep_world_size=4,
+        num_logical_experts=16,
+        num_physical_experts=16,
+        redundant_slots=0,
+        top_k=8,
+        global_routed_tokens=20,
+        local_input_tokens=1,
+        local_received_tokens=5,
+        per_expert_token_counts=(2, 1, 1, 1),
+        active_experts_per_rank=4,
+        mean_rank_received_tokens=5.0,
+        max_rank_received_tokens=5,
+        straggler_skew_ratio=1.0,
+        straggler_rank_token_counts=(2, 1, 1, 1),
+        dispatch_capacity_rows=5,
+        drop_pad_mode="drop_pad",
+        valid_tokens=3,
+        uniform_source_assignments=(7, 7, 6, 0),
+        source_valid_tokens=(1, 1, 1, 0),
+        source_allocated_tokens=(1, 1, 1, 1),
+        allocation_basis="probabilistic_ep_estimate",
+        valid_slots=24,
+        source_valid_slots=(8, 8, 8, 0),
+        capacity_slots=20,
+        padded_transport_slots=32,
+        dropped_routed_tokens=4,
+        realization_mode="probabilistic_estimate",
+        applicability_scope="probabilistic_straggler_ep_bound",
+    )
+    assert drop_pad_contract.valid_slots - drop_pad_contract.dropped_routed_tokens == 20
+
+    with pytest.raises(ValueError, match="routing_global_valid_slots_conservation_mismatch"):
+        replace(tail_contract, peer_assignment_rows=(), uniform_source_assignments=(), deduplicated_peer_rows=(), duplicate_send_slots=0, valid_slots=0, global_routed_tokens=32)
+    with pytest.raises(ValueError, match="routing_uniform_assignments_source_valid_mismatch"):
+        replace(
+            tail_contract,
+            peer_assignment_rows=(),
+            deduplicated_peer_rows=(),
+            duplicate_send_slots=0,
+            uniform_source_assignments=(6, 6, 6, 6),
+        )
+    with pytest.raises(ValueError, match="routing_dropless_cannot_drop_tokens"):
+        replace(tail_contract, dropped_routed_tokens=1)
+    with pytest.raises(ValueError, match="routing_capacity_below_valid_slots"):
+        replace(tail_contract, source_allocated_slots=(), capacity_slots=16)
+    with pytest.raises(ValueError, match="routing_padded_transport_below_valid_slots"):
+        replace(tail_contract, padded_transport_slots=16)
+    with pytest.raises(ValueError, match="routing_duplicate_send_slots_mismatch"):
+        replace(tail_contract, duplicate_send_slots=tail_contract.duplicate_send_slots + 1)
+    with pytest.raises(ValueError, match="routing_probabilistic_cannot_carry_exact_peer_matrix"):
+        replace(tail_contract, realization_mode="probabilistic_estimate", allocation_basis="probabilistic_ep_estimate")
+    with pytest.raises(ValueError, match="routing_exact_mode_probabilistic_basis_mismatch"):
+        replace(tail_contract, peer_assignment_rows=(), deduplicated_peer_rows=(), duplicate_send_slots=0, allocation_basis="probabilistic_ep_estimate")
+
+    # Fail-closed routing_link & matrix_spec checks (no silent clear or lossy rebuild).
+    x = TensorSpec("x", (6, 64), DTypeCode.BF16, 6 * 64 * 2)
+    y = TensorSpec("y", (6, 64), DTypeCode.BF16, 6 * 64 * 2)
+    assign_ledger = expert_assignment_ledger(ledger).value
+    bad_assign_ledger = ExpertAssignmentLedger(
+        basis=assign_ledger.basis,
+        global_tokens=assign_ledger.global_tokens,
+        global_expert_rows=(2, 2, 2, 2) + assign_ledger.global_expert_rows[4:],
+        local_expert_rows=(2, 2, 2, 2),
+        rank_assignment_rows=(8, 6, 6, 6),
+        expert_placement=assign_ledger.expert_placement,
+        communication_assumption=assign_ledger.communication_assumption,
+    )
+    mismatch_node = LogicalOpNode(
+        op_id="s0.l0.expert_up",
+        semantic_kind="grouped_gemm",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(x,),
+        logical_outputs=(y,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="grouped_gemm",
+        execution=OpExecutionContract(
+            matrix=Slot.of(MatrixExecutionDeclaration(variant=Slot.of("grouped_gemm"))),
+            moe=OpMoeContract(
+                routing_realization=Slot.of(tail_contract),
+                assignment_ledger=Slot.of(bad_assign_ledger),
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="routing_realization_assignment_ledger_mismatch"):
+        routing_link(mismatch_node, ParallelTopology(tp=4, dp=1, ep=4, pp=1, sp=False), EMPTY_SLOT, grouped_matrix=True)
+
+    grp_mismatch_node = LogicalOpNode(
+        op_id="s0.l0.expert_up",
+        semantic_kind="grouped_gemm",
+        layer_idx=0,
+        role="decode",
+        logical_inputs=(x,),
+        logical_outputs=(y,),
+        data_deps=(),
+        control_deps=(),
+        quant_role="grouped_gemm",
+        execution=OpExecutionContract(
+            matrix=Slot.of(MatrixExecutionDeclaration(
+                variant=Slot.of("grouped_gemm"),
+                expert_rows=Slot.of((2, 2, 2, 0)),
+            )),
+            moe=OpMoeContract(routing_realization=Slot.of(tail_contract)),
+        ),
+    )
+    with pytest.raises(ValueError, match="routing_realization_group_rows_mismatch"):
+        matrix_spec(grp_mismatch_node, "bf16", Slot.of(tail_contract), "grouped_gemm")

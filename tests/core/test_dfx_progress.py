@@ -138,51 +138,51 @@ def _wait_for(check):
 
 
 @pytest.mark.case_timeout(60)
-def test_sim_study_live_heartbeat_and_stage_timings(tmp_path):
-    model = _REPO / "tests/sim/fixtures/hf-standard-families/deepseek-v2-lite.json"
-    case_path = tmp_path / "case.json"
-    composed = _cli("sim", "compose", "--model", model, "--hardware", "a3", "--layers", "4", "--prompt-tokens", "128",
-                    "--output-tokens", "8", "--output", case_path, "--json")
-    assert composed.exit_code == 0, (composed.stdout, composed.stderr)
-    assert json.loads(composed.stdout)["schema"] == "mindie.result/1"
-    case = json.loads(case_path.read_text(encoding="utf-8"))
-    manifest = tmp_path / "study.json"
-    candidates = [{"id": f"candidate-{i}", "case": case} for i in range(4)]
-    probes = [{"id": f"decode-{i}", "phase": "decode", "tokens": 1, "context": 128 * (i + 1)} for i in range(3)]
-    manifest.write_text(json.dumps({"candidates": candidates, "probes": probes}), encoding="utf-8")
+def test_sim_sweep_live_heartbeat_and_stage_timings(tmp_path):
     directory = tmp_path / "dfx"
     env = (("MINDIE_DFX_DIR", str(directory)), ("MINDIE_DFX_HEARTBEAT_INTERVAL_S", ".05"))
     with ThreadPoolExecutor(max_workers=1) as executor:
-        command = executor.submit(_cli, "sim", "study", manifest, "--json", env=env)
+        command = executor.submit(
+            _cli, "sim", "sweep", "--model", "qwen3-32b", "--hardware", "Ascend910_9392",
+            "--mode", "service", "--concurrency", "1,2,4", "--prompt-len", "128",
+            "--output-len", "8", "--tp", "4", "--dp", "1", "--ep", "1",
+            "--layers", "4", "--jobs", "1", "--admission-tier", "structural_probe",
+            "--format", "json", env=env,
+        )
+
         def live_status():
             if (directory / "status.json").exists():
                 return inspect_run_status(directory, tail_events=0)
             if command.done():
                 result = command.result()
-                pytest.fail(f"Sim study exited before publishing DFX: {result.stdout[:1000]!r} {result.stderr!r}")
+                pytest.fail(f"Sim sweep exited before publishing DFX: {result.stdout[:1000]!r} {result.stderr!r}")
             return None
 
         assert _wait_for(live_status)["classification"] == "running_active"
         result = command.result()
     assert result.exit_code == 0, (result.stdout[:1000], result.stderr)
-    assert result.stderr == b""
-    envelope = json.loads(result.stdout)
-    assert envelope["schema"] == "mindie.result/1"
-    receipt = envelope["payload"]
-    assert receipt["schema"] == "mindie-sim.study/1"
-    evaluation_count = len(candidates) * len(probes)
-    assert receipt["summary"]["modeled"] == evaluation_count, receipt["evaluations"][:1]
-    timings = receipt["dfx_stage_timings_ms"]
-    assert set(timings) >= {"load_model", "build_topology", "lower_subgraph", "evaluate_cases", "rank_pareto", "materialize_receipt"}
-    assert timings["evaluate_cases"] > 0
-    result = inspect_run_status(directory, tail_events=1000)
-    assert result["classification"] == "completed"
-    assert result["heartbeat_seq"] > 0
-    events = result["tail_events"]
-    assert any(event["event"] == "heartbeat" and event["stage"] in {"lower_subgraph", "evaluate_cases"} for event in events)
+    receipt = json.loads(result.stdout)
+    assert receipt["schema"] == "mindie-sim.sweep/2"
+    count = receipt["candidate_count"]
+    assert count == len(receipt["points"]) == 3
+    assert all(p["feasible"] and p["status"] == "ok" for p in receipt["points"])
+    assert receipt["recommended"] in receipt["pareto_labels"]
+    beats = [json.loads(line) for line in result.stderr.splitlines()]
+    assert beats[0]["completed"] == 0 and beats[0]["eta_s"] > 0
+    assert all(b["schema"] == "mindie-sim-heartbeat/1" and b["total"] == count for b in beats)
+    assert beats[-1]["completed"] == count and beats[-1]["eta_s"] == 0
+    status = inspect_run_status(directory, tail_events=1000)
+    assert status["classification"] == "completed"
+    assert status["heartbeat_seq"] == len(beats)
+    timing, = status["stage_timings"]
+    assert timing["stage"] == "sweep" and timing["duration_ms"] > 0
+    assert timing["items_done"] == timing["items_total"] == count
+    events = status["tail_events"]
+    emitted = [event for event in events if event["event"] == "heartbeat"]
+    assert all(event["stage"] == "sweep" for event in emitted)
+    assert [e["items_done"] for e in emitted] == [b["completed"] for b in beats]
     items = [event for event in events if event["event"] == "item_done"]
-    assert [event["items_done"] for event in items] == list(range(1, evaluation_count + 1))
-    assert items[-1]["current_item"] == f"{candidates[-1]['id']}/{probes[-1]['id']}"
+    assert [e["items_done"] for e in items] == list(range(1, count + 1))
     assert events[-1]["event"] == "completed"
 
 
@@ -252,7 +252,7 @@ with ProgressTracker('sim', 'solve', dfx_dir=sys.argv[1]) as progress:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="subreaper and job PID probes require /proc")
-def test_remote_job_status_reads_job_directory_and_worker_env(local_worker_pool, isolated_env):
+def test_remote_job_status_reads_job_directory_and_worker_env(local_worker_pool, isolated_env):  # noqa: F811
     pool, _, workspace = local_worker_pool
     directory = workspace / "dfx"
     release = workspace / "release"

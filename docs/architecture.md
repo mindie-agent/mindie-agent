@@ -2,7 +2,7 @@
 
 [English](./architecture.en.md) · [文档中心](./README.md) · [Agent 集成架构](./architecture/agent-integration.md) · [因果性能模拟器架构](./architecture/mindie-sim.md) · [CLI 与 MCP 参考](./cli-and-mcp.md) · [术语表](./glossary.md)
 
-**MindIE-Agent** 是面向华为昇腾（Ascend NPU）生态的 **Agent 原生 AI 基础设施研发平台**。它将 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy** 与 **OMP** 八大主流编程智能体以及开发者的本地终端连接至统一的昇腾工程能力底座，覆盖 **新模型 0-day 适配（Bring-up）、全栈性能仿真与实测调优、零污染故障与精度根因诊断** 三大核心研发场景。
+**MindIE-Agent** 是面向华为昇腾（Ascend NPU）生态的 **Agent 原生 AI 基础设施研发平台**。它将 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy**、**OMP** 与 **ZCode** 九大主流编程智能体以及开发者的本地终端连接至统一的昇腾工程能力底座，覆盖 **新模型 0-day 适配（Bring-up）、全栈性能仿真与实测调优、零污染故障与精度根因诊断** 三大核心研发场景。
 
 平台采用轻量化单包架构（`mindie_agent/`，`Python >= 3.11`，`MulanPSL-2.0` 开源许可），在保持零本地常驻守护进程与控制面零 `torch` / `torch_npu` 依赖的前提下，提供三大核心工程支柱：
 1. **可演进的昇腾工程记忆**：通过**四级工程知识单元**沉淀硬件公理、标准排障规程、研发工作流与实证调优模式，让智能体默认具备昇腾软硬件直觉；
@@ -17,9 +17,9 @@
 
 ```mermaid
 flowchart LR
-    DEV["开发者 / 8 大 AI 编程宿主"] --> GW["零前置绑定 MCP 网关 & 懒加载 CLI"]
+    DEV["开发者 / 9 大 AI 编程宿主"] --> GW["零前置绑定 MCP 网关 & 懒加载 CLI"]
     GW --> KB["1. 工程记忆检索 (kb_query / kb_explain)"]
-    KB --> SIM["2. 上卡前因果仿真与配比寻优 (sim / model-advisor)"]
+    KB --> SIM["2. 上卡前因果仿真与配比寻优 (sim / check checkpoint)"]
     SIM --> COORD["3. 远端集群探测与设备租约 (coord / HostQueue)"]
     COORD --> REM["4. 远端代码修改与受管作业 (remote)"]
     REM --> PROF["5. 原地只读流式剖析与故障定界 (profiler / debugger)"]
@@ -44,11 +44,11 @@ flowchart TD
     subgraph SURFACES["统一交互入口层 (Client & Protocol Surfaces)"]
         CLI["cli (22 个标准子命令, 毫秒级懒加载路由, mindie-agent / mindie)"]
         MCP["mcp (单 stdio 并发网关, 11 个默认常驻工具 + 按需 workflow 扩展面)"]
-        INS["install + plugins/ssot.yaml + mindie-host-js (8 端宿主单一真源集成)"]
+        INS["install + plugins/ssot.yaml + mindie-host-js (9 端宿主单一真源集成)"]
     end
 
     subgraph ORCH["协同编排与跨引擎桥接层 (Orchestration & Integration)"]
-        WFL["workflows (可恢复多阶段工作流: profile-capture / calibrate-stack / model-advisor / model-ceiling)"]
+        WFL["workflows (可恢复硬件栈标定工作流: calibrate-stack)"]
         EXP["exp (SQLite 科学实验台账与四阶 AB/BA 验证门禁)"]
         INT["integrations (唯一跨引擎桥接层, 函数体内按需懒导入双引擎)"]
     end
@@ -114,8 +114,8 @@ flowchart TD
 | **共享契约与核心底座** | `contracts/`、`core/` | `contracts/` **仅允许导入 Python 标准库**，定义算子 C-ABI 调用规格（`AbiInvocationSpec`，覆盖 `cann_aclnn`、`torch_npu`、`triton`、`tilelang`、`ascendc`、`hccl` 等 10 类昇腾算子生态、423 条签名模板，含规范模块 `contracts/abi_registry/cann_extended_ops.py` 与 `symbols.py`）、`Ascend 910B (A2)` / `Ascend 910C (A3)` 双 Die / `Ascend 950DT (A5)` 拓扑与跨模块不可变契约；`core/` 封装全仓唯一的子进程监管（`core.process`，含跨三端零孤儿清理、Linux `/proc` 退出竞态安全与 `SYS_pidfd_open=434` 兜底）、SQLite 打开门禁（`core.sqlite`，跳过冗余 WAL 写锁并带 `SQLITE_BUSY` 重试）、原子 I/O（`core.io`，含 Win32 NTFS 瞬态错误有界重试）、企业代理与严格 `http/https` 网络层（`core.net`）、双层脱敏（`core.redact`）及隐私授权（`core.consent`），严禁向上反向导入。 |
 | **领域服务层** | `remote/`、`coord/`、`knowledge/`、`diagnostics/`、`check/`、`debugger/`、`offload/` | 仅依赖底座与显式声明的横向协同边（`coord` / `diagnostics` / `check` / `debugger` -> `remote`；`offload` -> `remote, coord`）。负责远端 SSH 与路径/命令安全门禁、无守护进程集群协调、**四级工程知识单元**检索与提炼、自诊断环、零 NPU 权重/环境预检、目标负载故障与精度定位，以及自适应算力卸载。 |
 | **隔离双引擎层** | `profiler/`、`sim/` | 仅依赖 `contracts/`、`core/` 与引擎自身，**`profiler/` 与 `sim/` 之间严禁直接相互导入**。两者通过 `contracts/` 中的共享算子 ABI 契约、模型结构描述与实测观测契约实现数据级解耦对齐；`sim/` 经 `ir/stack_protocol.py` 将核心仿真物理（含 `L1_WORKLOAD` 与 `PlacedRecurrentLeaf`）与外层推理栈适配器彻底解耦，并由 `scripts/ci/sim/check_arch_governance.py`（`AG015`）与 `scripts/ci/check_release_host_safety.py` 强制守护。仿真引擎内部架构详见[因果性能模拟器架构](./architecture/mindie-sim.md)。 |
-| **协同编排与桥接层** | `integrations/`、`exp/`、`workflows/` | `integrations/` 是全仓唯一的双引擎桥接层，且必须在调用点函数体内懒导入 `profiler` 与 `sim`，确保常规 CLI/MCP 启动零重型模块开销；`exp/` 维护防伪造 SHA-256 证据链与四阶 AB/BA 统计门禁；`workflows/` 基于 SQLite WAL 提供断电可恢复的多阶段工程工作流（含 `model-ceiling` 预算封顶与部分续跑回执，以及 `model-advisor` 零 NPU 权重头分析与规范启动包发布）。 |
-| **统一交互入口层** | `cli/`、`mcp/`、`install/`（含 `plugins/ssot.yaml` 与 `packages/mindie-host-js/`） | `cli/main.py` 顶层仅导入 `importlib`、`os`、`sys`，实现 `< 25 ms` 冷启动；`mcp/` 提供单进程多通道并发 stdio 服务（守护线程池保证 EOF 瞬时退出）、五族宿主方言纯函数适配及 `mindie_workflow` 有界仿真与 `read_artifact` 通道；`install/` 从单一真源清单渲染 8 大编程宿主的原生配置与稳定入口垫片。宿主协同细节详见[Agent 集成架构](./architecture/agent-integration.md)。 |
+| **协同编排与桥接层** | `integrations/`、`exp/`、`workflows/` | `integrations/` 是全仓唯一的双引擎桥接层，且必须在调用点函数体内懒导入 `profiler` 与 `sim`，确保常规 CLI/MCP 启动零重型模块开销；`exp/` 维护防伪造 SHA-256 证据链与四阶 AB/BA 统计门禁；`workflows/` 基于 SQLite WAL 为长耗时实机硬件栈标定（`calibrate-stack`）提供断电可恢复与 SHA-256 封签流水线，而无状态多卡型 / PD-vs-混部上限求解（`ceiling`）与零 NPU 权重检查（`check checkpoint`）已解耦为可自由组合的原子命令。 |
+| **统一交互入口层** | `cli/`、`mcp/`、`install/`（含 `plugins/ssot.yaml` 与 `packages/mindie-host-js/`） | `cli/main.py` 顶层仅导入 `importlib`、`os`、`sys`，实现 `< 25 ms` 冷启动；`mcp/` 提供单进程多通道并发 stdio 服务（守护线程池保证 EOF 瞬时退出）、五族宿主方言纯函数适配及 `mindie_workflow` 有界仿真与 `read_artifact` 通道；`install/` 从单一真源清单渲染 9 大编程宿主的原生配置与稳定入口垫片。宿主协同细节详见[Agent 集成架构](./architecture/agent-integration.md)。 |
 
 ---
 
@@ -164,11 +164,11 @@ MindIE-Agent 严格践行**零本地常驻守护进程**与**无状态控制面*
 
 ### 4.1 无代际稳定入口垫片与双槽位原子切换
 
-为彻底消除“每次插件升级都要重写 8 个编程客户端配置文件、甚至打断正在运行的智能体会话”的运维痛点，`mindie_agent/install/` 将**宿主入口路径**与**底层运行时代际目录**物理分离：
+为彻底消除“每次插件升级都要重写 9 个编程客户端配置文件、甚至打断正在运行的智能体会话”的运维痛点，`mindie_agent/install/` 将**宿主入口路径**与**底层运行时代际目录**物理分离：
 
 ```mermaid
 flowchart LR
-    HOSTS["8 大宿主 MCP 配置 & PATH 命令 wrapper"] --> SHIM["无代际稳定入口垫片 ($MINDIE_DATA_HOME/current/mindie_shim.py, <50 行纯标准库)"]
+    HOSTS["9 大宿主 MCP 配置 & PATH 命令 wrapper"] --> SHIM["无代际稳定入口垫片 ($MINDIE_DATA_HOME/current/mindie_shim.py, <50 行纯标准库)"]
     SHIM --> PTR["原子指针文件 (runtime/pointers.json: current / previous)"]
     PTR --> CUR["当前激活槽位 (runtimes/<slot-B>/.venv + .inuse 共享文件锁)"]
     PTR -. "激活槽位异常时自动回退" .-> PREV["回滚备份槽位 (runtimes/<slot-A>/.venv + .inuse 共享文件锁)"]
@@ -215,7 +215,7 @@ MindIE-Agent 默认采用最严格的本地隐私保护姿态，所有安全检�
 
 ## 延伸阅读
 
-- [AI Agent 集成架构（AI-Agent-as-a-User）](./architecture/agent-integration.md)：8 大编程宿主适配、静默渐进式披露、零绑定 MCP 网关与 Token 预算控制。
+- [AI Agent 集成架构（AI-Agent-as-a-User）](./architecture/agent-integration.md)：9 大编程宿主适配、静默渐进式披露、零绑定 MCP 网关与 Token 预算控制。
 - [因果性能模拟器架构（MindIE-Sim）](./architecture/mindie-sim.md)：五层因果性能仿真管线、DaVinci 硬件原语、C11 加速引擎、SLA/PD 求解与架构双向同构清单。
 - [CLI、MCP 网关与知识检索参考](./cli-and-mcp.md)：完整命令行参数、工具方言对照表与结构化输出契约。
 - [安装、原子更新与多宿主接入](./install-and-update.md) · [隐私与安全架构](./privacy-and-security.md) · [多平台与实机端到端巡检验证](./verification.md)

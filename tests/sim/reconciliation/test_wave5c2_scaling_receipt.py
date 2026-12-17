@@ -35,7 +35,7 @@ from mindie_agent.sim.reconciliation import (
 )
 from mindie_agent.sim.reconciliation.contracts import TraceStep
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.runtime_policies import RuntimeShardingOverrides
 from mindie_agent.sim.spec import (
@@ -169,7 +169,7 @@ def test_reconciliation_composes_capture_ffn_and_expert_geometry(
         admission_tier="structural_probe",
     )
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     case = replace(
         case,
         model=scaled_model,

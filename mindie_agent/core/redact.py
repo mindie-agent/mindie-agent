@@ -782,6 +782,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
 )
 
 # --- r4 (27 Ascend & enterprise PII / intranet rules) ---
+_CONTAINER_ROLES = ("dev", "prod", "test", "ci", "train", "infer", "node", "pod")
 _R4_RULES: tuple[_RegexRule, ...] = (
     _RegexRule(
         "r4_corp_email",
@@ -840,7 +841,8 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_macos_user_path",
         "r4",
         "user_path",
-        re.compile(r"""(?<![A-Za-z]:)(/Users/)(?!\[REDACTED:)([^/\\\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
+        # Keep the literal prefix searchable and exclude the same Windows drive paths.
+        re.compile(r"""(/Users/)(?<![A-Za-z]:/Users/)(?!\[REDACTED:)([^/\\\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
         "[REDACTED:USER]",
         ("/users/",),
         prefix_group=1,
@@ -1008,11 +1010,13 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4",
         "container_name",
         re.compile(
-            r"(?ia)\b(?:ascend|mindie|vllm|cann|npu)[_-](?:dev|prod|test|ci|train|infer|node|pod)[_-][a-z0-9][a-z0-9._-]{2,}\b"
+            rf"(?ia)\b(?:ascend|mindie|vllm|cann|npu)[_-](?:{'|'.join(_CONTAINER_ROLES)})"
+            r"[_-][a-z0-9][a-z0-9._-]{2,}\b"
         ),
         "[REDACTED:CONTAINER_NAME]",
         ("ascend_", "ascend-", "mindie_", "mindie-", "vllm_", "vllm-", "cann_", "cann-", "npu_", "npu-"),
         validator=_validate_internal_container,
+        extra_needles=tuple(role + sep for role in _CONTAINER_ROLES for sep in "_-"),
     ),
     _RegexRule(
         "r4_k8s_pod_name",
@@ -1095,6 +1099,11 @@ _R4_RULES: tuple[_RegexRule, ...] = (
 )
 
 _ALL_REGEX_RULES: tuple[_RegexRule, ...] = _R2_RULES + _CLOUD_RULES + _R4_RULES
+_LINE_LOCAL_NEEDLES = all(
+    "\n" not in needle
+    for rule in _ALL_REGEX_RULES
+    for needle in (*rule.needles, *rule.extra_needles)
+) and all("\n" not in needle for needle in _PASSWORD_NEEDLES)
 
 _PASSWORD_LINE_RE = re.compile(
     r"(?i)"
@@ -1479,7 +1488,7 @@ def _is_benign_python_token(
 ) -> bool:
     """Recognize non-credential token values in source expressions."""
     from io import StringIO
-    from tokenize import NAME, STRING, TokenError, generate_tokens
+    from tokenize import NAME, NUMBER, STRING, TokenError, generate_tokens
 
     key_start = match.start(1)
     before = line[:key_start]
@@ -1512,11 +1521,19 @@ def _is_benign_python_token(
                     dict_key = token.type == STRING and cast(str, match[1]).rstrip().endswith(":")
                 continue
             if value_group == "bare":
+                if token.type == NUMBER and token.start[1] == rhs and key == "QUANT_MODE_HIF8_PERTOKEN":
+                    return value.isdecimal() and len(value) <= 2
                 return token.type == NAME and token.start[1] == rhs
             if not key or _PY_TOKEN_CREDENTIAL_RE.search(key):
                 return False
             if token.type != STRING or token.start[1] != rhs - 1 or token.end[1] != match.end(value_group) + 1:
                 return False
+            # Only literal quantization aliases in Python mappings, never free-form token values.
+            if dict_key and line[token.end[1]:].lstrip().startswith((",", "}")):
+                if key == value == "per_token":
+                    return True
+                if re.fullmatch(r"w[48]a8_pertoken", key):
+                    return value == key.removesuffix("pertoken") + "dynamic"
             if dict_key and key.endswith(" Token") and _PY_TITLE_RE.fullmatch(key):
                 return len(value) <= 24 and (
                     re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]+", value) is not None
@@ -1664,7 +1681,12 @@ def _redact_body_rules(
     # Redaction is monotonic (replacements never introduce new secrets), so
     # pre-gating on a single pre-redaction lowercased copy avoids repeated
     # full-text lowercasing and prevents [REDACTED:*] from triggering rules.
+    # Needle checks ask only whether a substring appears. On repetitive
+    # logs use each distinct line once for these checks. All substitutions,
+    # context checks and finding offsets still use the complete text.
     orig_lower = current.lower()
+    if _LINE_LOCAL_NEEDLES and len(orig_lower) >= 4096 and "\n" in orig_lower:
+        orig_lower = "\n".join({line: None for line in orig_lower.split("\n")})
     for rule in _ALL_REGEX_RULES:
         if not _has_any_needle(orig_lower, rule.needles):
             continue

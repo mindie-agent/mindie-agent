@@ -32,10 +32,11 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import time
 import zlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from functools import lru_cache
@@ -45,10 +46,14 @@ from typing import Any, Protocol
 
 from mindie_agent.check.api import (
     CheckpointPreflightReport,
+    HardwareArch,
+    HardwareArchSource,
     PreflightIssue,
+    QuantizationFamily,
     TensorRole,
     TensorRoleBreakdown,
 )
+from mindie_agent.contracts.ascend_identity import detect_chip_family
 from mindie_agent.core.io import safe_read_bounded
 from mindie_agent.core.platform import is_subpath
 from mindie_agent.core.safetensors_header import TensorMeta, read_safetensors_header
@@ -61,6 +66,8 @@ __all__ = (
     "build_remote_checkpoint_script",
     "check_checkpoint",
     "classify_tensor_role",
+    "normalize_hardware_arch",
+    "parse_npu_smi_chip_family",
     "parse_target_and_path",
     "scan_checkpoint_headers",
 )
@@ -120,30 +127,70 @@ _PACKED_PROJECTION_FACTORS: dict[str, tuple[int, ...]] = {"I32": (8, 4), "I8": (
 _QUANT_KEYWORDS: tuple[str, ...] = (
     "W8A8",
     "W4A8",
+    "W4A4",
     "W8A16",
     "W4A16",
     "INT8",
     "INT4",
     "FP8",
+    "FP4",
+    "MXFP",
+    "HIF8",
     "ASCEND_QUANT",
     "AWQ",
     "GPTQ",
     "SMOOTHQUANT",
 )
+_FP8_HEADER_DTYPES: frozenset[str] = frozenset({"F8_E4M3", "F8_E5M2", "F8_E8M0"})
+_FP8_SCHEME_TOKENS: tuple[str, ...] = ("FP8", "MXFP", "HIF8", "FP4", "E4M3", "E5M2", "E8M0")
+_INT8_SCHEME_TOKENS: tuple[str, ...] = ("INT8", "W8A8", "W4A8", "SMOOTHQUANT")
+_NON_QUANT_SCHEME_TAGS: frozenset[str] = frozenset({"FLOAT", "NOT_QUANT", "NONE", "FAQUANT", "FAKQUANT"})
+_INT8_ONLY_ARCHES: frozenset[HardwareArch] = frozenset({"A2", "A3", "310P"})
+_FP8_ONLY_ARCHES: frozenset[HardwareArch] = frozenset({"A5", "A6"})
+_VERSION_STRING_RE = re.compile(r"^\d+(?:\.\d+)+$")
+_NPU_SMI_ROW_RE = re.compile(r"^\|\s*(\d+)\s+(?:\|\s*)?([A-Za-z0-9_.\-]+)")
+_NPU_SMI_CHIP_COL_RE = re.compile(r"^\|\s*(\d+)\s+(\d+)\s+\|")
+_BOARD_FIELD_RE = re.compile(r"^\s*(?:Chip\s+Name|NPU\s+Name)\s*:\s*(\S+)", re.IGNORECASE)
+_NPU_SMI_TIMEOUT_S: float = 5.0
+_NPU_SMI_MAX_BYTES: int = 256 * 1024
 _ROUTED_SEG_RE = re.compile(r"(?:^|\.)(?:experts|w1|w2|w3)(?:\.|$)")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
-_SCALE_OR_BIAS_SUFFIXES: tuple[str, ...] = (
+_QUANT_PARAM_SUFFIXES: tuple[str, ...] = (
     ".scale",
+    ".scales",
+    ".scale_inv",
+    ".scale_bias",
     ".weight_scale",
+    ".weight_scale_inv",
+    ".weight_scale_second",
+    ".offset",
     ".weight_offset",
+    ".weight_offset_second",
     ".input_scale",
     ".input_offset",
     ".deq_scale",
     ".quant_bias",
-    ".bias",
+    ".act_scale",
+    ".kv_scale",
+    ".k_scale",
+    ".v_scale",
+    ".q_scale",
+    ".qzeros",
+    ".g_idx",
+    ".zero_point",
     "_scale",
+    "_scales",
+    "_scale_inv",
+    "_scale_second",
+    "_scale_bias",
     "_offset",
+    "_offset_second",
+    "_quant_bias",
+    "_qzeros",
+    "_zp",
+    "_zero_point",
 )
+_SCALE_OR_BIAS_SUFFIXES: tuple[str, ...] = (*_QUANT_PARAM_SUFFIXES, ".bias")
 
 RemoteCheckpointRunner = Callable[[str, str, dict[str, Any]], Mapping[str, Any]]
 
@@ -220,44 +267,287 @@ def _read_optional_json(path: Path) -> dict[str, Any] | None:
     return parsed
 
 
+def normalize_hardware_arch(raw: str | None) -> HardwareArch | None:
+    """Normalize an Ascend chip family or SoC token (`A2`/`A3`/`A5`/`A6`/`310P`)."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    compact = "".join(cleaned.split()).casefold()
+    stem = compact[6:] if compact.startswith("ascend") else compact
+    if stem.startswith(("a6", "960", "910_96")):
+        return "A6"
+    family = detect_chip_family(cleaned)
+    if family != "unknown":
+        return family
+    raise ValueError(
+        f"Unsupported Ascend hardware_arch {raw!r}; expected A2, A3, A5, A6, 310P, "
+        "or an Ascend SoC name (e.g. Ascend950DT, Ascend910_9391, Ascend910B4)."
+    )
+
+
+def _classify_arch_token(token: str, *, has_dual_die: bool = False) -> HardwareArch | None:
+    compact = "".join(token.split()).casefold()
+    if not compact:
+        return None
+    stem = compact[6:] if compact.startswith("ascend") else compact
+    if stem.startswith(("a6", "960", "910_96")):
+        return "A6"
+    family = detect_chip_family(token, has_dual_die=has_dual_die)
+    return None if family == "unknown" else family
+
+
+def parse_npu_smi_chip_family(npu_smi_output: str, board_output: str = "") -> HardwareArch | None:
+    """Extract Ascend hardware family (`A2`/`A3`/`A5`/`A6`/`310P`) from `npu-smi info` output."""
+    if board_output:
+        for line in board_output.splitlines():
+            match = _BOARD_FIELD_RE.match(line)
+            if match:
+                arch = _classify_arch_token(match.group(1))
+                if arch is not None:
+                    return arch
+
+    chip_ids_by_npu: dict[str, set[str]] = defaultdict(set)
+    candidate_names: list[str] = []
+    for line in npu_smi_output.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        chip_match = _NPU_SMI_CHIP_COL_RE.match(stripped)
+        if chip_match:
+            chip_ids_by_npu[chip_match.group(1)].add(chip_match.group(2))
+            continue
+        row_match = _NPU_SMI_ROW_RE.match(stripped)
+        if row_match:
+            token = row_match.group(2)
+            if token.lower() not in {"npu", "id", "name", "chip", "na", "ok", "no"}:
+                candidate_names.append(token)
+
+    has_dual_die = any(len(chips) >= 2 for chips in chip_ids_by_npu.values())
+    for name in candidate_names:
+        arch = _classify_arch_token(name, has_dual_die=has_dual_die)
+        if arch is not None:
+            return arch
+    return None
+
+
+def _probe_local_hardware_arch(*, allow_under_pytest: bool = False) -> HardwareArch | None:
+    """Detect local Ascend chip family via env or zero-context `npu-smi info`."""
+    for env_key in ("ASCEND_SOC_VERSION", "SOC_VERSION"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            arch = _classify_arch_token(env_val)
+            if arch is not None:
+                return arch
+
+    if not allow_under_pytest and "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    npu_smi = shutil.which("npu-smi")
+    if not npu_smi:
+        return None
+    if importlib.util.find_spec("mindie_agent.core.process") is None:
+        return None
+
+    from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
+
+    info = run_owned(
+        ProcessSpec(
+            argv=(npu_smi, "info"),
+            deadline=Deadline.from_timeout(_NPU_SMI_TIMEOUT_S),
+            max_capture_bytes=_NPU_SMI_MAX_BYTES,
+        )
+    )
+    info_out = info.stdout.decode("utf-8", errors="replace") if info.exit_code == 0 else ""
+    arch = parse_npu_smi_chip_family(info_out)
+    if arch is not None:
+        return arch
+
+    board = run_owned(
+        ProcessSpec(
+            argv=(npu_smi, "info", "-t", "board", "-i", "0"),
+            deadline=Deadline.from_timeout(_NPU_SMI_TIMEOUT_S),
+            max_capture_bytes=_NPU_SMI_MAX_BYTES,
+        )
+    )
+    board_out = board.stdout.decode("utf-8", errors="replace") if board.exit_code == 0 else ""
+    return parse_npu_smi_chip_family(info_out, board_output=board_out)
+
+
+def _resolve_target_hardware_arch(target: str) -> HardwareArch | None:
+    """Read target `machine_type` from `machines.json` when registered."""
+    if importlib.util.find_spec("mindie_agent.remote.target") is None:
+        return None
+    from mindie_agent.remote.target import load_machines_doc
+
+    doc = load_machines_doc()
+    machines = doc.get("machines")
+    if not isinstance(machines, Mapping):
+        return None
+    alias = target.strip().split("/", 1)[0]
+    for suffix in ("-host", "-docker"):
+        if alias.endswith(suffix) and alias[:-len(suffix)] in machines:
+            alias = alias[:-len(suffix)]
+            break
+    entry = machines.get(alias)
+    if not isinstance(entry, Mapping):
+        return None
+    mtype = entry.get("machine_type")
+    if isinstance(mtype, str) and mtype.strip():
+        return _classify_arch_token(mtype)
+    hw = entry.get("hardware")
+    if isinstance(hw, Mapping):
+        hw_mtype = hw.get("machine_type")
+        if isinstance(hw_mtype, str) and hw_mtype.strip():
+            return _classify_arch_token(hw_mtype)
+    return None
+
+
+def _extract_quantization_schemes(
+    config: Mapping[str, Any] | None,
+    quant_desc: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: object) -> None:
+        if not isinstance(raw, str):
+            return
+        val = raw.strip()
+        up = val.upper()
+        if not val or up in _NON_QUANT_SCHEME_TAGS or _VERSION_STRING_RE.match(val):
+            return
+        if up not in seen:
+            seen.add(up)
+            ordered.append(val)
+
+    def _collect_cfg(cfg: Mapping[str, Any]) -> None:
+        qcfg = cfg.get("quantization_config")
+        if isinstance(qcfg, Mapping):
+            for key in ("quant_method", "quant_type", "format", "model_quant_type", "expert_dtype", "scale_fmt"):
+                _add(qcfg.get(key))
+            bits = qcfg.get("bits")
+            if isinstance(bits, int) and not isinstance(bits, bool) and bits in (4, 8):
+                _add(f"INT{bits}")
+        elif isinstance(qcfg, str):
+            _add(qcfg)
+        for key in ("quantize", "quant_method", "model_quant_type"):
+            _add(cfg.get(key))
+
+    if config:
+        _collect_cfg(config)
+        for nested_key in ("text_config", "decoder_config"):
+            nested = config.get(nested_key)
+            if isinstance(nested, Mapping):
+                _collect_cfg(nested)
+
+    if quant_desc:
+        _add(quant_desc.get("model_quant_type"))
+        counts: Counter[str] = Counter()
+        canonical: dict[str, str] = {}
+        for key, val in quant_desc.items():
+            if key in {"version", "group_size", "fa_quant_type", "metadata"} or not isinstance(val, str):
+                continue
+            cleaned = val.strip()
+            up = cleaned.upper()
+            if not cleaned or up in _NON_QUANT_SCHEME_TAGS or _VERSION_STRING_RE.match(cleaned):
+                continue
+            counts[up] += 1
+            canonical.setdefault(up, cleaned)
+        for up, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
+            _add(canonical[up])
+
+    return tuple(ordered)
+
+
 def _detect_declared_quantization(
     config: Mapping[str, Any] | None,
     quant_desc: Mapping[str, Any] | None,
 ) -> str | None:
-    candidates: list[str] = []
-    if config:
-        qcfg = config.get("quantization_config")
-        if isinstance(qcfg, Mapping):
-            for key in ("quant_method", "quant_type", "format", "model_quant_type"):
-                val = qcfg.get(key)
-                if isinstance(val, str) and val.strip():
-                    candidates.append(val.strip())
-            bits = qcfg.get("bits")
-            if isinstance(bits, int) and not isinstance(bits, bool) and bits in (4, 8):
-                candidates.append(f"INT{bits}")
-        elif isinstance(qcfg, str) and qcfg.strip():
-            candidates.append(qcfg.strip())
-        for key in ("quantize", "quant_method", "model_quant_type"):
-            val = config.get(key)
-            if isinstance(val, str) and val.strip():
-                candidates.append(val.strip())
-
-    if quant_desc:
-        mqt = quant_desc.get("model_quant_type")
-        if isinstance(mqt, str) and mqt.strip():
-            candidates.append(mqt.strip())
-        for val in quant_desc.values():
-            if isinstance(val, str):
-                up = val.strip().upper()
-                if any(kw in up for kw in _QUANT_KEYWORDS):
-                    candidates.append(val.strip())
-                    break
-
-    for cand in candidates:
+    for cand in _extract_quantization_schemes(config, quant_desc):
         up = cand.upper()
         if any(kw in up for kw in _QUANT_KEYWORDS):
             return cand
     return None
+
+
+def _classify_quantization_family(
+    schemes: tuple[str, ...],
+    header_dtypes: frozenset[str],
+    projection_dtypes: frozenset[str],
+) -> QuantizationFamily:
+    has_fp8 = bool(header_dtypes & _FP8_HEADER_DTYPES) or any(
+        any(tok in scheme.upper() for tok in _FP8_SCHEME_TOKENS)
+        for scheme in schemes
+    )
+    has_int8 = any(
+        not any(ftok in scheme.upper() for ftok in _FP8_SCHEME_TOKENS)
+        and any(itok in scheme.upper() for itok in _INT8_SCHEME_TOKENS)
+        for scheme in schemes
+    )
+    if not has_fp8 and not has_int8 and not schemes and "I8" in projection_dtypes:
+        has_int8 = True
+    if has_fp8 and has_int8:
+        return "mixed"
+    if has_fp8:
+        return "fp8"
+    if has_int8:
+        return "int8"
+    return "float"
+
+
+def _check_hardware_compatibility(
+    hardware_arch: HardwareArch | None,
+    quant_family: QuantizationFamily,
+    schemes: tuple[str, ...],
+    header_dtypes: frozenset[str],
+    issues: list[PreflightIssue],
+) -> bool | None:
+    if hardware_arch is None:
+        return None
+    if quant_family == "float":
+        return True
+    fp8_dtypes = sorted(header_dtypes & _FP8_HEADER_DTYPES)
+    evidence_parts = list(schemes[:5])
+    if fp8_dtypes:
+        evidence_parts.append(f"dtypes={','.join(fp8_dtypes)}")
+    evidence = ", ".join(evidence_parts) if evidence_parts else quant_family
+
+    if hardware_arch in _INT8_ONLY_ARCHES and quant_family in {"fp8", "mixed"}:
+        issues.append(
+            PreflightIssue(
+                code="checkpoint_arch_incompatible",
+                severity="error",
+                detail=(
+                    f"Checkpoint uses FP8/MXFP quantization ({evidence}), which is incompatible "
+                    f"with Ascend {hardware_arch} (A2/A3/310P only support INT8 or unquantized BF16/FP16 checkpoints)."
+                ),
+                remediation=(
+                    f"Switch to an Ascend {hardware_arch}-compatible INT8 or BF16/FP16 checkpoint, "
+                    "or run this FP8/MXFP checkpoint on an Ascend A5+ host."
+                ),
+            )
+        )
+        return False
+
+    if hardware_arch in _FP8_ONLY_ARCHES and quant_family in {"int8", "mixed"}:
+        issues.append(
+            PreflightIssue(
+                code="checkpoint_arch_incompatible",
+                severity="error",
+                detail=(
+                    f"Checkpoint uses A2/A3 INT8 quantization ({evidence}), which is incompatible "
+                    f"with Ascend {hardware_arch} (A5+ uses FP8/MXFP quantized checkpoints or unquantized BF16/FP16)."
+                ),
+                remediation=(
+                    "Switch to an Ascend A5 FP8/MXFP checkpoint (e.g. *-mxfp / W4A8_MXFP / W8A8_MXFP8 / FP8) "
+                    "or unquantized BF16/FP16 weights, or run this INT8 checkpoint on an Ascend A2/A3 host."
+                ),
+            )
+        )
+        return False
+
+    return True
 
 
 def _language_config(config: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -534,12 +824,23 @@ def _check_checkpoint_local(
     ep_size: int,
     dtype: str | None,
     per_die_hbm_gb: float | None,
+    hardware_arch: HardwareArch | None = None,
+    hardware_arch_source: HardwareArchSource | None = None,
+    allow_local_probe: bool = True,
 ) -> CheckpointPreflightReport:
     t0 = time.perf_counter()
     issues: list[PreflightIssue] = []
     missing_shards: list[str] = []
     truncated_shards: list[str] = []
     hbm_limit = _capacity_bytes(per_die_hbm_gb, 95)
+
+    resolved_arch = hardware_arch
+    resolved_arch_source = hardware_arch_source
+    if resolved_arch is None and allow_local_probe:
+        probed = _probe_local_hardware_arch()
+        if probed is not None:
+            resolved_arch = probed
+            resolved_arch_source = "local_probe"
 
     if not model_dir.is_dir():
         issues.append(
@@ -577,6 +878,8 @@ def _check_checkpoint_local(
             ub_32b_aligned=None,
             role_breakdown=(),
             issues=tuple(issues),
+            hardware_arch=resolved_arch,
+            hardware_arch_source=resolved_arch_source,
         )
 
     root_resolved = model_dir.resolve()
@@ -597,6 +900,7 @@ def _check_checkpoint_local(
             )
         )
 
+    quant_schemes = _extract_quantization_schemes(config, quant_desc)
     declared_quant = _detect_declared_quantization(config, quant_desc)
     shard_names, _ = _discover_shards(model_dir, issues)
     if not shard_names and not any(i.severity == "error" for i in issues):
@@ -612,6 +916,8 @@ def _check_checkpoint_local(
     role_counts: dict[TensorRole, int] = defaultdict(int)
     role_bytes: dict[TensorRole, int] = defaultdict(int)
     role_dtype_bytes: dict[TensorRole, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    all_header_dtypes: set[str] = set()
+    projection_dtypes: set[str] = set()
     attention_tensors: list[TensorMeta] = []
     language_dtype_bytes: dict[str, int] = defaultdict(int)
     counted_shards = 0
@@ -714,6 +1020,9 @@ def _check_checkpoint_local(
         for tensor in header.tensors:
             start, end = tensor.data_offsets
             nbytes = end - start
+            all_header_dtypes.add(tensor.dtype)
+            if _is_routed_weight_projection(tensor):
+                projection_dtypes.add(tensor.dtype)
             role = classify_tensor_role(tensor.name)
             role_counts[role] += 1
             role_bytes[role] += nbytes
@@ -826,7 +1135,19 @@ def _check_checkpoint_local(
     structurally_valid = not any(item.severity == "error" for item in issues)
     totals_complete = bool(shard_names) and counted_shards == len(shard_names) and not truncated_shards
     fits_hbm = _check_capacity(total_per_die_bytes, totals_complete, per_die_hbm_gb, hbm_limit, issues)
-    valid = structurally_valid and fits_hbm is not False
+    quant_family = _classify_quantization_family(
+        quant_schemes,
+        frozenset(all_header_dtypes),
+        frozenset(projection_dtypes),
+    )
+    hw_compat = _check_hardware_compatibility(
+        resolved_arch,
+        quant_family,
+        quant_schemes,
+        frozenset(all_header_dtypes),
+        issues,
+    )
+    valid = structurally_valid and fits_hbm is not False and hw_compat is not False
     return CheckpointPreflightReport(
         schema="mindie-checkpoint-preflight/1",
         valid=valid,
@@ -854,19 +1175,55 @@ def _check_checkpoint_local(
         ub_32b_aligned=ub_32b_aligned,
         role_breakdown=tuple(breakdown),
         issues=tuple(issues),
+        hardware_arch=resolved_arch,
+        hardware_arch_source=resolved_arch_source,
+        quantization_family=quant_family,
+        quantization_schemes=quant_schemes,
+        hardware_compatible=hw_compat,
     )
 
 
 # Source modules bundled for the isolated, read-only checkpoint worker.
 _CHECKPOINT_RUNTIME_MODULES = (
-    "core.outcome", "core.platform", "core.io",
+    "contracts.ascend_identity", "core.outcome", "core.platform", "core.io",
     "core.safetensors_header", "check.api", "check.checkpoint",
 )
 _MAX_CHECKPOINT_RUNTIME_BYTES = 272 * 1024
 MAX_REMOTE_CHECKPOINT_SCRIPT_BYTES = 80 * 1024
 
 _REMOTE_CHECKPOINT_RUNTIME = """
-import base64, builtins, dataclasses, functools, hashlib, json, pathlib, sys, types, zlib
+import base64, builtins, dataclasses, functools, hashlib, json, os, pathlib, shutil, subprocess, sys, types, zlib
+
+def _probe_remote_arch(api):
+    for key in ("ASCEND_SOC_VERSION", "SOC_VERSION"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            arch = api._classify_arch_token(val)
+            if arch is not None:
+                return arch
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    npu_smi = shutil.which("npu-smi")
+    if not npu_smi:
+        return None
+    info_out = ""
+    try:
+        proc = subprocess.run([npu_smi, "info"], capture_output=True, text=True, timeout=5, check=False)
+        if proc.returncode == 0:
+            info_out = proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    arch = api.parse_npu_smi_chip_family(info_out)
+    if arch is not None:
+        return arch
+    board_out = ""
+    try:
+        proc = subprocess.run([npu_smi, "info", "-t", "board", "-i", "0"], capture_output=True, text=True, timeout=5, check=False)
+        if proc.returncode == 0:
+            board_out = proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return api.parse_npu_smi_chip_family(info_out, board_output=board_out)
 
 def run(payload):
     if sys.version_info < (3, 11):
@@ -905,10 +1262,19 @@ def run(payload):
     try:
         api = load("mindie_agent.check.checkpoint", fromlist=("check_checkpoint",))
         if _MODE == "preflight":
+            arch = payload.get("hardware_arch")
+            arch_source = payload.get("hardware_arch_source")
+            if arch is None:
+                arch = _probe_remote_arch(api)
+                if arch is not None:
+                    arch_source = "local_probe"
             report = api._check_checkpoint_local(
                 pathlib.Path(payload["model_dir"]), tp_size=payload["tp_size"],
                 ep_size=payload["ep_size"], dtype=payload["dtype"],
                 per_die_hbm_gb=payload["per_die_hbm_gb"],
+                hardware_arch=arch,
+                hardware_arch_source=arch_source,
+                allow_local_probe=False,
             )
             return dict(dataclasses.asdict(report), executed_remotely=True)
         report = api.scan_checkpoint_headers(
@@ -993,8 +1359,13 @@ def _decode_remote_checkpoint_report(
     ):
         raise ValueError("Invalid remote checkpoint preflight document")
 
-    if data["valid"] != (data["structurally_valid"] and data["fits_hbm"] is not False):
-        raise ValueError("Remote checkpoint verdict contradicts the structural or capacity result")
+    hw_compat = data.get("hardware_compatible")
+    if hw_compat is not None and type(hw_compat) is not bool:
+        raise ValueError("Invalid remote checkpoint hardware_compatible field")
+    if data["valid"] != (
+        data["structurally_valid"] and data["fits_hbm"] is not False and hw_compat is not False
+    ):
+        raise ValueError("Remote checkpoint verdict contradicts the structural, capacity, or hardware result")
     raw_issues = data["issues"]
     if not isinstance(raw_issues, (list, tuple)) or not all(isinstance(item, Mapping) for item in raw_issues):
         raise ValueError("Remote checkpoint preflight issues must be an array of objects")
@@ -1052,6 +1423,11 @@ def _decode_remote_checkpoint_report(
         ub_32b_aligned=data.get("ub_32b_aligned"),
         role_breakdown=breakdown,
         issues=issues,
+        hardware_arch=data.get("hardware_arch"),
+        hardware_arch_source=data.get("hardware_arch_source"),
+        quantization_family=data.get("quantization_family", "float"),
+        quantization_schemes=tuple(str(s) for s in data.get("quantization_schemes", ())),
+        hardware_compatible=hw_compat,
     )
 
 
@@ -1062,6 +1438,7 @@ def check_checkpoint(
     ep_size: int = 1,
     dtype: str | None = None,
     per_die_hbm_gb: float | None = None,
+    hardware_arch: str | None = None,
     remote_runner: RemoteCheckpointRunner | None = None,
 ) -> CheckpointPreflightReport:
     """Validate a local or remote `<target>:<dir>` safetensors checkpoint with 0 weight I/O."""
@@ -1073,6 +1450,8 @@ def check_checkpoint(
         raise ValueError(f"per_die_hbm_gb must be finite and > 0, got {per_die_hbm_gb}")
 
     _resolve_head_dim_elem_bytes(dtype, None, {})
+    explicit_arch = normalize_hardware_arch(hardware_arch)
+    explicit_source: HardwareArchSource | None = "explicit" if explicit_arch is not None else None
 
     if isinstance(model_spec, Path):
         return _check_checkpoint_local(
@@ -1081,6 +1460,8 @@ def check_checkpoint(
             ep_size=ep_size,
             dtype=dtype,
             per_die_hbm_gb=per_die_hbm_gb,
+            hardware_arch=explicit_arch,
+            hardware_arch_source=explicit_source,
         )
 
     target, path_str = parse_target_and_path(model_spec)
@@ -1091,7 +1472,17 @@ def check_checkpoint(
             ep_size=ep_size,
             dtype=dtype,
             per_die_hbm_gb=per_die_hbm_gb,
+            hardware_arch=explicit_arch,
+            hardware_arch_source=explicit_source,
         )
+
+    effective_arch = explicit_arch
+    effective_source = explicit_source
+    if effective_arch is None:
+        target_arch = _resolve_target_hardware_arch(target)
+        if target_arch is not None:
+            effective_arch = target_arch
+            effective_source = "machines_json"
 
     runner = remote_runner or _resolve_default_remote_runner()
     if runner is None:
@@ -1131,6 +1522,8 @@ def check_checkpoint(
             ub_32b_aligned=None,
             role_breakdown=(),
             issues=(issue,),
+            hardware_arch=effective_arch,
+            hardware_arch_source=effective_source,
         )
 
     payload = {
@@ -1139,6 +1532,8 @@ def check_checkpoint(
         "ep_size": ep_size,
         "dtype": dtype,
         "per_die_hbm_gb": per_die_hbm_gb,
+        "hardware_arch": effective_arch,
+        "hardware_arch_source": effective_source,
     }
     remote_data = runner(target, build_remote_checkpoint_script(), payload)
     return _decode_remote_checkpoint_report(
@@ -1153,44 +1548,27 @@ def check_checkpoint(
 
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h)\.(\d+)\.")
 _EXPERT_IDX_RE = re.compile(r"(?:^|\.)experts\.(\d+)\.")
-_BLUEPRINT_SCALE_SUFFIXES: tuple[str, ...] = (
-    ".weight_scale",
-    ".weight_scale_inv",
-    ".input_scale",
-    ".deq_scale",
-    ".weight_offset",
-    ".input_offset",
-    ".quant_bias",
-    ".qzeros",
-    ".scales",
-    ".g_idx",
-    ".act_scale",
-    ".scale_inv",
-    ".kv_scale",
-    ".k_scale",
-    ".v_scale",
-    ".q_scale",
-    ".scale",
-    "_scale",
-    "_scale_inv",
-    "_offset",
-    "_zp",
-    "_zero_point",
-)
+_BLUEPRINT_SCALE_SUFFIXES: tuple[str, ...] = _QUANT_PARAM_SUFFIXES
 _BLUEPRINT_SCALE_LEAF_NAMES: frozenset[str] = frozenset(
     {
+        "scale",
         "scales",
+        "offset",
         "qzeros",
         "g_idx",
         "weight_scale",
         "weight_scale_inv",
+        "weight_scale_second",
         "deq_scale",
         "input_scale",
         "weight_offset",
+        "weight_offset_second",
         "input_offset",
         "quant_bias",
+        "scale_bias",
         "act_scale",
         "scale_inv",
+        "zero_point",
     }
 )
 _LINEAR_ATTN_TOKENS: tuple[str, ...] = (

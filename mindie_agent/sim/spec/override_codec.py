@@ -44,6 +44,7 @@ from .types import (
     InlineModelConfig,
     MatrixComputePolicy,
     MoeCommModeKind,
+    MoeRoutingAssumptionKind,
     SimulationSpec,
     SpeculationMethod,
     TaskQueueLevelSpec,
@@ -56,6 +57,7 @@ from .validation import (
     HCCL_EXPANSION_MODES,
     MATRIX_COMPUTE_POLICIES,
     MOE_COMM_MODES,
+    MOE_ROUTING_ASSUMPTIONS,
     SPECULATION_METHOD_ALIASES,
     WORKLOAD_ROLES,
     as_str_map,
@@ -120,7 +122,7 @@ SECTION_VALID_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
         "prompt_tokens", "output_tokens", "concurrency", "prefix_tokens", "arrival_gap_ms",
         "block_size", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
         "chunked_prefill", "async_scheduling", "role", "ttft_slo_ms", "tpot_slo_ms",
-        "pd_kv_transfer", "prefix_cache",
+        "pd_kv_transfer", "prefix_cache", "moe_routing_assumption", "moe_routing_phase",
     }),
     "expert": frozenset({
         "layers", "n_routed_experts", "num_experts_per_tok", "promote_dense_to_moe",
@@ -284,6 +286,20 @@ def parse_collective_startup_mode(raw: str, path: str) -> CollectiveStartupMode:
     raise invalid_value_error(
         path, raw, reason=f"Unknown collective_startup_mode {raw!r}.",
         suggested_fix=f"Choose from: {', '.join(sorted(COLLECTIVE_STARTUP_MODES))}.",
+    )
+
+
+def parse_moe_routing_assumption(raw: str, path: str) -> MoeRoutingAssumptionKind:
+    norm = raw.strip().lower()
+    if norm == "probabilistic":
+        return "probabilistic"
+    if norm == "continuous_balanced":
+        return "continuous_balanced"
+    if norm == "grouped_balanced":
+        return "grouped_balanced"
+    raise invalid_value_error(
+        path, raw, reason=f"Unknown moe_routing_assumption {raw!r}.",
+        suggested_fix=f"Choose from: {', '.join(sorted(MOE_ROUTING_ASSUMPTIONS))}.",
     )
 
 
@@ -682,6 +698,10 @@ def _override_workload(spec: SimulationSpec, name: str, val: _V) -> SimulationSp
         return spec.with_workload(tpot_slo_ms=parse_float_token(val, path))
     if name == "pd_kv_transfer":
         return spec.with_workload(pd_kv_transfer=str(val))
+    if name == "moe_routing_assumption":
+        return spec.with_workload(moe_routing_assumption=parse_moe_routing_assumption(str(val), path))
+    if name == "moe_routing_phase":
+        return spec.with_workload(moe_routing_phase=parse_int_token(val, path))
     return spec.with_workload(prefix_cache=parse_bool_token(val, path))
 
 

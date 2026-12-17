@@ -52,7 +52,7 @@ from .accel_abi import MAX_R as MAX_R
 from .accel_abi import PROBE_GOLDEN as PROBE_GOLDEN
 from .accel_abi import bind_terms_abi
 from .accel_abi import install_signatures as install_signatures
-from .accel_runtime import NativeRuntime, coupled_placement_proportional
+from .accel_runtime import NativeRuntime
 from .contracts import MsimObsRecord
 from .engine_types import _EMPTY_FROZENSET as _ENGINE_EMPTY_FROZENSET
 from .engine_types import _EMPTY_METADATA as _ENGINE_EMPTY_METADATA
@@ -486,7 +486,7 @@ def pure_task(engine: NativeRuntime, task: _Task) -> bool:
             for unit in units:
                 if type(unit) is not int or unit < 0 or unit >= limit:
                     return False
-    return coupled_placement_proportional(engine, task)
+    return True
 
 #: Boundary kinds returned by ``msim_ctx_run``.
 B_NONE, B_CALLBACK, B_HORIZON, B_LATENCY, B_BUDGET, B_IDLE, B_RELEASE, B_STOP = range(8)

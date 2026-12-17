@@ -161,7 +161,7 @@ SNAPSHOT_TAIL_BYTES = 1024 * 1024
 SNAPSHOT_MAX_READ_BYTES = 8 * 1024 * 1024
 SNAPSHOT_MAX_ITEMS = 5
 
-SUPPORTED_HOSTS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
+SUPPORTED_HOSTS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode")
 
 _PUBLIC_EVENT_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -1183,6 +1183,7 @@ def _probe_hosts_readonly(home: Path) -> tuple[tuple[str, bool], ...]:
         "wb": (home / ".workbuddy" / "config.json",),
         "oc": (home / ".config" / "opencode" / "opencode.json",),
         "omp": (home / ".omp" / "config.json",),
+        "zcode": (home / ".zcode" / "cli" / "config.json",),
     }
     results: list[tuple[str, bool]] = []
     for host in SUPPORTED_HOSTS:

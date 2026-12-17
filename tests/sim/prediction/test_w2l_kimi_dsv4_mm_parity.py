@@ -87,7 +87,7 @@ def test_minimax_a5_mxfp8_megamoe_admits_swigluoai() -> None:
 def test_dsv4_weighted_pool_omits_post_compressor_rotary_and_keeps_a3_index_scatter() -> None:
     _, ops, kernels = _compile("deepseek-v4-flash", _A3, {"layers": 4, "quant": "w8a8", "tp": 4, "dp": 1, "ep": 4}, context=4096)
     assert not ({"s0.l2.compress_rotary", "s0.l2.index_compress_rotary", "s0.l2.index_key_hadamard"} & set(ops))
-    assert kernels["s0.l2.index_store"].abi_binding.device_kernel_expansion == ("ScatterNdUpdateSk",)
+    assert kernels["s0.l2.index_cache_store"].abi_binding.device_kernel_expansion == ("ScatterNdUpdateSk",)
     assert kernels["s0.l2.index_scale_store"].abi_binding.device_kernel_expansion == ("ScatterNdUpdateSk",)
     _, v41_ops, v41_k = _compile("deepseek-v4.1-flash", _A3, {"layers": 4, "quant": "w8a8", "tp": 4, "dp": 1, "ep": 4}, context=4096)
     assert v41_k["s0.l2.compress_rotary"].abi_binding.device_kernel_expansion == ("InplacePartialRotaryMul",) and "s0.l2.compress_rotary" in v41_ops

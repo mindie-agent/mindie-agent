@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Physical S1 groups and S2 ownership for LightningIndexer decode.
+"""Compression windows and physical S1/S2 ownership for LightningIndexer.
 
 [Role] Distinguish a V1 whole-row assignment from QLI V2 metadata splits.
 [Invariants] Only contiguous, nonempty panel ranges become Cube work. The
@@ -29,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.ir.total_values import Slot
 
 # V1 preserves an integral 8k candidate store per AIV. For k above 2k
 # the host assigns an entire query group to one Cube without an S2 cut.
@@ -74,6 +75,75 @@ class IndexSchedule:
 
 def _ceil(rows: int, width: int) -> int:
     return (rows + width - 1) // width
+
+
+@dataclass(frozen=True, slots=True)
+class CompressionWindow:
+    """CONTINUOUS cache mode. History counts D-wide streams, not full 2*coff rows."""
+
+    completed: int
+    history: int
+    groups: int
+    pages: int
+
+
+def compression_window(
+    *, tokens: int, ratio: int, expansion: int, page: int, batch: int,
+    spans: tuple[tuple[int, int], ...], declared: int, history: Slot[int],
+) -> CompressionWindow:
+    """CompressorBlockVector::ReadState / SaveState, including overlap.
+
+    As for index_schedule, each span gives query count and total length
+    *including* the current tokens. The first incomplete block needs the
+    suffix in the cache. With overlap the left block uses the other D-wide
+    half. Missing predecessors at the beginning of a request are zero-filled
+    on chip. A projected pool can carry just a completion count, in which
+    case charge only the history needed to complete those groups.
+    """
+    if min(tokens, ratio, expansion, page, batch) <= 0 or declared < 0:
+        raise ValueError("compressor_window_invalid_extent")
+    if not spans and history.present and batch == 1:
+        spans = ((tokens, history.value + tokens),)
+    if not spans:
+        previous = max(0, declared * ratio - tokens)
+        groups = max(_ceil(tokens, ratio), min(batch, tokens), declared)
+        return CompressionWindow(declared, previous * expansion, groups, max(min(batch, tokens), _ceil(tokens, page)))
+    if sum(q for q, _ in spans) != tokens or any(q < 0 or end < q for q, end in spans):
+        raise ValueError("compressor_request_span_mismatch")
+    completed = fetched = groups = pages = 0
+    for q, end in spans:
+        if not q:
+            continue
+        start = end - q
+        base = start // ratio * ratio
+        done = end // ratio - start // ratio
+        completed += done
+        groups += _ceil(end - base, ratio)
+        first = start
+        if done:
+            first = base
+            fetched += start - base
+            if expansion > 1:
+                first = max(0, base - ratio)
+                # A second completed group also uses the initial partial
+                # block's left-half channels, independent of its right half.
+                left_end = min(start, (end // ratio - 1) * ratio)
+                fetched += (expansion - 1) * (left_end - first)
+        pages += _ceil(end, page) - first // page
+    return CompressionWindow(completed, fetched, groups, pages)
+
+
+_FP32_BLOCK_ELEMENTS = 8   # 32 B DataCopy block
+_FP32_REPEAT_ELEMENTS = 64  # 256 B Vector repeat
+
+
+def compressor_vector_owners(groups: int, width: int, aivs: int, *, split_k: bool) -> int:
+    """Arch35 compressor_block_vec.h CalcGroupInfo / CalcTaskDistribution."""
+    max_columns = 1 << (aivs.bit_length() - 1)
+    columns = min(max_columns, 1 << (_ceil(aivs, groups) - 1).bit_length())
+    chunk = max(width // columns, _FP32_REPEAT_ELEMENTS if split_k else _FP32_BLOCK_ELEMENTS)
+    lanes = max(1, min(columns, width // chunk))
+    return lanes * min(aivs // lanes, groups)
 
 
 def _group_widths(

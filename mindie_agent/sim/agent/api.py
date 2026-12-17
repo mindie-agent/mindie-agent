@@ -27,11 +27,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, TypeVar, overload, runtime_checkable
 
+from mindie_agent.contracts.ir.spine import Mode, Phase
 from mindie_agent.sim.explain import (
     BackwardCauseResult,
     CalibrationBadgeStatus,
@@ -43,6 +45,7 @@ from mindie_agent.sim.explain import (
     TraceDiffReport,
     explain_against_trace,
     kernel_trace_from_plan,
+    load_kernel_details_csv,
     render_explain,
 )
 from mindie_agent.sim.frontend import (
@@ -63,6 +66,8 @@ from mindie_agent.sim.resolve import (
     resolve_scenario,
     resolve_step,
 )
+from mindie_agent.sim.resolve.modes import AdmissionTier
+from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.spec.overrides import is_set, resolve_or
@@ -75,8 +80,21 @@ from mindie_agent.sim.spec.types import (
     VerifyRequest,
 )
 
-from .analysis import run_step_analysis
-from .case_bridge import build_explain_map, case_and_request_to_resolved_step
+from .analysis import (
+    DEFAULT_OPPORTUNITY_TRIALS,
+    ObservedOpFloorDelta,
+    StepPhysicsProfile,
+    build_observed_op_deltas,
+    build_op_physics_summaries,
+    build_step_physics_profile,
+    run_step_analysis,
+)
+from .case_bridge import (
+    CheckpointInput,
+    build_explain_map,
+    case_and_request_to_resolved_step,
+    decode_checkpoint,
+)
 from .compare import (
     BaselineContext,
     CounterfactualEvaluator,
@@ -102,7 +120,7 @@ _NS_PER_US: Final[float] = 1_000.0
 _NS_PER_US_INT: Final[int] = 1_000
 _PERCENT_SCALE: Final[float] = 100.0
 _MS_PER_S: Final[float] = 1_000.0
-_CAL_BADGE_MAP: Final[Mapping[str, CalibrationBadgeStatus]] = {
+_CAL_BADGE_MAP: Final[MappingProxyType[str, CalibrationBadgeStatus]] = MappingProxyType({
     "calibrated": "calibrated",
     "partially_calibrated": "partial_calibrated",
     "partial_calibrated": "partial_calibrated",
@@ -110,7 +128,7 @@ _CAL_BADGE_MAP: Final[Mapping[str, CalibrationBadgeStatus]] = {
     "nominal_uncalibrated": "nominal_uncalibrated",
     "transferred": "transferred_analytical",
     "transferred_analytical": "transferred_analytical",
-}
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,12 +225,20 @@ class StepPrediction:
     explain_map: CausalExplainMap | None = None
     compared_step: ComparedStep | None = None
     resolved_step: ResolvedStep | None = None
+    verified_program: VerifiedLogicalProgram | None = None
 
     def __post_init__(self) -> None:
         if type(self.span_ns) is not int or self.span_ns <= 0:
             raise ModelingError("step_prediction_positive_span_required")
         if any(type(ns) is not int or ns < 0 for _, ns in self.bottlenecks):
             raise ModelingError("step_prediction_negative_bottleneck")
+
+    def summary(self) -> StepPrediction:
+        """Keep the complete prediction metrics and identities for cross-process ranking."""
+        return replace(
+            self, physical_plan=None, evaluated_origin=None, explain_map=None,
+            compared_step=None, resolved_step=None, verified_program=None,
+        )
 
     @property
     def step_time_ns(self) -> int:
@@ -289,6 +315,7 @@ class ExplainReport:
     forward_impact: ForwardImpactResult | None = None
     backward_cause: BackwardCauseResult | None = None
     trace_diff: TraceDiffReport | None = None
+    physics_profile: StepPhysicsProfile | None = None
 
     def forward_from_spec(self, spec_field: str) -> ForwardImpactResult:
         return self.explain_map.forward_from_spec(spec_field)
@@ -311,6 +338,7 @@ class ReconcileSummary:
     trace_diff: TraceDiffReport
     matched: bool
     rendered: str
+    observed_op_deltas: tuple[ObservedOpFloorDelta, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +399,22 @@ class AnalysisBackend(Protocol):
     def analyze_step(self, step_input: _TargetT) -> AnalysisReport: ...
 
 
+def inspect_checkpoint(
+    model: CheckpointInput, quant: str | None = None,
+) -> ModelSpec:
+    """Inspect checkpoint facts without inventing a serving platform or certifying execution."""
+    from mindie_agent.sim.catalog.loading import normalize_model
+    from mindie_agent.sim.catalog.model_facts import with_weight_facts
+    from mindie_agent.sim.catalog.serialization import apply_model_overrides
+
+    resolved = decode_checkpoint(model)
+    if quant is not None and quant != "auto":
+        if not quant.strip():
+            raise ValueError("empty_checkpoint_quantization")
+        resolved = with_weight_facts(apply_model_overrides(resolved, {"quantization": quant}))
+    return normalize_model(resolved)
+
+
 def _compiled_step_from_frontend(compiled: FrontendCompiledStep) -> CompiledStep:
     step = compiled.build_result.step
     return CompiledStep(
@@ -397,17 +441,18 @@ def _bottleneck_sort_key(item: tuple[Bottleneck, int]) -> tuple[int, str]:
     return (-item[1], item[0].value)
 
 
-def _prediction_from_compiled(compiled: FrontendCompiledStep) -> StepPrediction:
+def _prediction_from_compiled(compiled: FrontendCompiledStep, *, include_details: bool = True) -> StepPrediction:
     evaluated = evaluate_compiled_step(compiled)
     receipt, step = evaluated.evaluated_origin.value, evaluated.build_result.step
     scen, s = step.scenario, receipt.summary
     span_ns = s.step_span_ns if s.step_span_ns > 0 else max(1, round(s.step_span_us * _NS_PER_US_INT))
     bottlenecks = extract_bottlenecks_ns(receipt, span_ns)
     cal = scen.hardware.calibration_status
-    cal_status = _CAL_BADGE_MAP.get(cal.badge)
+    if cal.badge not in _CAL_BADGE_MAP:
+        raise ValueError(f"unknown_calibration_badge:{cal.badge}")
     badge = CalibrationBadge(
         sku=scen.hardware.sku,
-        status=cal_status if cal_status is not None else "nominal_uncalibrated",
+        status=_CAL_BADGE_MAP[cal.badge],
         calibrated_primitives=cal.calibrated_primitives, total_primitives=cal.total_primitives, warnings=cal.warnings,
     )
     mem_r = receipt.memory
@@ -434,8 +479,10 @@ def _prediction_from_compiled(compiled: FrontendCompiledStep) -> StepPrediction:
         calibration=badge, physical_plan=evaluated.physical_plan, evaluated_origin=receipt,
         admission_tier=scen.admission_tier, degraded_warnings=degraded,
         unconsumed_flags=tuple(entry.flag for entry in scen.receipt.unconsumed_flags),
-        explain_map=build_explain_map(evaluated),
-        compared_step=build_compared_step_from_compiled("baseline", evaluated), resolved_step=step,
+        explain_map=build_explain_map(evaluated) if include_details else None,
+        compared_step=build_compared_step_from_compiled("baseline", evaluated) if include_details else None,
+        resolved_step=step,
+        verified_program=evaluated.verified_program,
     )
 
 
@@ -459,10 +506,10 @@ def _resolve_target_to_step(target: _TargetT, request: _ReqT | None = None) -> R
         case ResolvedScenario():
             return resolve_step(target, _coerce_workload_request(target.spec, request))
         case SimulationSpec():
-            scen = resolve_scenario(target, enforce_production_admission=target.admission_tier == "certified_shipping")
+            scen = resolve_scenario(target, enforce_production_admission=target.admission_tier == AdmissionTier.CERTIFIED_SHIPPING.value)
             return resolve_step(scen, _coerce_workload_request(target, request))
         case Case():
-            if request is None or isinstance(request, (StepRequest, DecodeRequest, PrefillRequest, DenoiseRequest)):
+            if request is None or isinstance(request, (StepRequest, DecodeRequest, PrefillRequest, VerifyRequest, DenoiseRequest)):
                 return case_and_request_to_resolved_step(target, request)
             raise ModelingError(f"agent_unsupported_step_request:{type(request).__name__}")
         case _:
@@ -488,6 +535,46 @@ def _predict_step_default(
             return _prediction_from_compiled(compiled)
 
 
+def _service_request(spec: SimulationSpec, phase: Phase) -> PrefillRequest | DecodeRequest:
+    wl = spec.workload
+    prompt_len = resolve_or(wl.prompt_tokens, 1024)
+    if phase is Phase.PREFILL:
+        return PrefillRequest(bs=1, prompt_len=prompt_len, prefix_len=resolve_or(wl.prefix_tokens, 0))
+    return DecodeRequest(bs=resolve_or(wl.concurrency, 1), ctx=prompt_len, kv_hit_tokens=resolve_or(wl.prefix_tokens, 0))
+
+
+@dataclass(frozen=True, slots=True)
+class ServicePhaseResult:
+    """A completed service phase without the worker-local plan and execution DAG."""
+
+    scenario_digest: str
+    prediction: StepPrediction
+    batch_size: int
+    acceptance: float
+
+    @classmethod
+    def evaluate(
+        cls, spec: SimulationSpec, phase: Phase, *, kv_pool_num_blocks: int | None,
+    ) -> ServicePhaseResult:
+        step = _resolve_target_to_step(spec, _service_request(spec, phase))
+        compiled = admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False)
+        pred = _prediction_from_compiled(compiled, include_details=False)
+        return cls(
+            step.scenario.resolved_digest, pred.summary(), step.batch_size,
+            step.scenario.speculation.expected_acceptance_length,
+        )
+
+    def with_decode(self, spec: SimulationSpec, decode: ServicePhaseResult) -> ServicePrediction:
+        pre, dec = self.prediction, decode.prediction
+        if (pre.phase != Phase.PREFILL.value or dec.phase != Phase.DECODE.value
+                or self.scenario_digest != decode.scenario_digest or self.acceptance != decode.acceptance
+                or pre.spec_digest != spec.spec_digest or pre.spec_digest != dec.spec_digest
+                or pre.table_sha256 != dec.table_sha256
+                or pre.effective_table_sha256 != dec.effective_table_sha256):
+            raise ModelingError("service_phase_identity_mismatch")
+        return _assemble_service(spec, Mode.COLOCATED.value, self.acceptance, decode.batch_size, pre, dec)
+
+
 def _predict_service_default(
     target: _TargetT, *, kv_pool_num_blocks: int | None = None,
 ) -> ServicePrediction:
@@ -498,40 +585,50 @@ def _predict_service_default(
         case ResolvedScenario():
             scen = target
         case SimulationSpec():
-            scen = resolve_scenario(target, enforce_production_admission=target.admission_tier == "certified_shipping")
+            scen = resolve_scenario(
+                target, enforce_production_admission=target.admission_tier == AdmissionTier.CERTIFIED_SHIPPING.value,
+            )
         case _:
             raise ModelingError(f"agent_unsupported_service_target:{type(target).__name__}")
     wl = scen.spec.workload
-    prompt_len = resolve_or(wl.prompt_tokens, 1024)
-    prefix_len = resolve_or(wl.prefix_tokens, 0)
-    bs = resolve_or(wl.concurrency, 1)
-    role = resolve_or(wl.role, "colocated")
-    dep_mode: AgentDeploymentMode = (
-        "pd_prefill"
-        if role == "pd_prefill"
-        else "pd_decode"
-        if role == "pd_decode"
-        else "pd_disaggregated"
-        if role == "pd_disaggregated"
-        else "colocated"
+    role = resolve_or(wl.role, Mode.COLOCATED.value)
+    mode = next((item for item in Mode if role == item.value), Mode.COLOCATED)
+
+    def run_phase(phase: Phase) -> StepPrediction:
+        # Only the disaggregated deployment needs separate role-specific policies.
+        current = scen
+        if mode is Mode.PD:
+            phase_role = Mode.PREFILL if phase is Phase.PREFILL else Mode.DECODE
+            spec = replace(scen.spec, workload=replace(wl, role=phase_role.value))
+            current = resolve_scenario(
+                spec, enforce_production_admission=spec.admission_tier == AdmissionTier.CERTIFIED_SHIPPING.value,
+            )
+        step = resolve_step(current, _service_request(current.spec, phase))
+        return _predict_step_default(step, kv_pool_num_blocks=kv_pool_num_blocks)
+
+    prefill = run_phase(Phase.PREFILL) if mode is not Mode.DECODE else None
+    decode = run_phase(Phase.DECODE) if mode is not Mode.PREFILL else None
+    batch = (decode.resolved_step.batch_size if decode is not None and decode.resolved_step is not None
+             else resolve_or(wl.concurrency, 1))
+    return _assemble_service(
+        scen.spec, mode.value, scen.speculation.expected_acceptance_length, batch, prefill, decode,
     )
-    prefill_pred: StepPrediction | None = None
-    decode_pred: StepPrediction | None = None
-    if dep_mode != "pd_decode":
-        prefill_step = resolve_step(scen, PrefillRequest(bs=1, prompt_len=prompt_len, prefix_len=prefix_len))
-        prefill_pred = _predict_step_default(prefill_step, kv_pool_num_blocks=kv_pool_num_blocks)
-    if dep_mode != "pd_prefill":
-        decode_step = resolve_step(scen, DecodeRequest(bs=bs, ctx=prompt_len))
-        decode_pred = _predict_step_default(decode_step, kv_pool_num_blocks=kv_pool_num_blocks)
+
+
+def _assemble_service(
+    spec: SimulationSpec, dep_mode: AgentDeploymentMode, acceptance: float, batch: int,
+    prefill_pred: StepPrediction | None, decode_pred: StepPrediction | None,
+) -> ServicePrediction:
+    wl = spec.workload
+    prompt_len = resolve_or(wl.prompt_tokens, 1024)
     primary = decode_pred if decode_pred is not None else prefill_pred
     if primary is None:
         raise ModelingError("agent_service_prediction_missing_step")
     ttft_ms = prefill_pred.span_ms if prefill_pred is not None else None
-    accept_len = max(1.0, scen.speculation.expected_acceptance_length)
+    accept_len = max(1.0, acceptance)
     tpot_ms = (decode_pred.span_ms / accept_len) if decode_pred is not None else None
     if decode_pred is not None:
-        eff_bs = decode_pred.resolved_step.batch_size if decode_pred.resolved_step is not None else bs
-        throughput = (eff_bs * accept_len * _MS_PER_S) / decode_pred.span_ms
+        throughput = (batch * accept_len * _MS_PER_S) / decode_pred.span_ms
     else:
         assert prefill_pred is not None
         throughput = (prompt_len * _MS_PER_S) / prefill_pred.span_ms
@@ -692,6 +789,9 @@ def explain(
     against_trace: str | Path | Sequence[KernelTraceEntry] | None = None,
     fmt: RenderFormat = "text", backend: StepBackend | None = None,
     kv_pool_num_blocks: int | None = None,
+    include_opportunities: bool = False,
+    max_opportunity_trials: int = DEFAULT_OPPORTUNITY_TRIALS,
+    jobs: int | str | None = None,
 ) -> ExplainReport:
     """Explain one step bidirectionally (Spec -> Kernel -> Bottleneck) and optionally diff a trace."""
     prediction: StepPrediction
@@ -709,13 +809,29 @@ def explain(
         else (emap.backward_from_bottleneck(bottleneck) if bottleneck is not None else None)
     )
     diff: TraceDiffReport | None = None
+    observed_entries: Sequence[KernelTraceEntry] = ()
     if against_trace is not None:
         expected_trace = (
             kernel_trace_from_plan(prediction.physical_plan, prediction.evaluated_origin)
             if prediction.physical_plan is not None
             else ()
         )
-        diff = explain_against_trace(expected_trace, against_trace, explain_map=emap)
+        observed_entries = (
+            load_kernel_details_csv(against_trace)
+            if isinstance(against_trace, (str, Path))
+            else tuple(against_trace)
+        )
+        diff = explain_against_trace(expected_trace, observed_entries, explain_map=emap)
+    logical_graph = prediction.verified_program.graph if prediction.verified_program is not None else None
+    physics_profile = build_step_physics_profile(
+        prediction.physical_plan,
+        prediction.evaluated_origin,
+        logical_graph=logical_graph,
+        include_opportunities=include_opportunities,
+        max_opportunity_trials=max_opportunity_trials,
+        observed_entries=observed_entries,
+        jobs=jobs,
+    )
     rendered = render_explain(
         _explain_payload_from_prediction(
             prediction,
@@ -725,7 +841,7 @@ def explain(
         ),
         fmt=fmt,
     )
-    return ExplainReport(prediction, emap, rendered, fwd, back, trace_diff=diff)
+    return ExplainReport(prediction, emap, rendered, fwd, back, trace_diff=diff, physics_profile=physics_profile)
 
 
 def _baseline_from_prediction(
@@ -782,15 +898,26 @@ def reconcile(
         expected_trace = kernel_trace_from_plan(prediction.physical_plan, prediction.evaluated_origin)
     else:
         expected_trace = tuple(expected_kernels)
+    observed_entries: Sequence[KernelTraceEntry] = (
+        load_kernel_details_csv(observed_kernels, iteration_id=iteration_id, phase=phase)
+        if isinstance(observed_kernels, (str, Path))
+        else tuple(observed_kernels)
+    )
     diff = explain_against_trace(
         expected_trace,
-        observed_kernels,
+        observed_entries,
         explain_map=effective_map,
         iteration_id=iteration_id,
         phase=phase,
     )
+    op_deltas: tuple[ObservedOpFloorDelta, ...] = ()
+    if prediction.evaluated_origin is not None and observed_entries:
+        op_deltas = build_observed_op_deltas(
+            build_op_physics_summaries(prediction.evaluated_origin),
+            observed_entries,
+        )
     rendered = render_explain(_explain_payload_from_prediction(prediction, trace_diff=diff), fmt=fmt)
-    return ReconcileSummary(prediction, diff, diff.exact_order_match, rendered)
+    return ReconcileSummary(prediction, diff, diff.exact_order_match, rendered, observed_op_deltas=op_deltas)
 
 
 def _sweep_sort_key(point: SweepPoint, rank_by: SweepRankKey) -> tuple[int, float, str]:

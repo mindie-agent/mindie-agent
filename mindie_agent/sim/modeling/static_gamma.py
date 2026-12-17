@@ -217,8 +217,13 @@ def _replacement(
             or parameter.quant_already_materialized or parameter.scale_bytes or parameter.onchip_ub_resident
             or parameter.logical_shape != (norm.spec.width,) or parameter.logical_shape != parameter.physical_shape
             or parameter.dtype not in _ALLOWED or parameter.physical_bytes != norm.spec.width * dtype_bytes(parameter.dtype)
-            or gamma != replace(parameter, producer_op_id=add.occurrence_key[-1],
-                                producer_port_name=add.output_ports[0].port_name)):
+            or gamma != replace(
+                parameter,
+                producer_op_id=add.occurrence_key[-1],
+                producer_port_name=add.output_ports[0].port_name,
+                producer_kind=gamma.producer_kind,
+                producer_rank=gamma.producer_rank,
+            )):
         return False
     # Comparing the entire kernel also protects EPS, residual order, outputs,
     # device implementation, capture, side effects and all non-gamma metadata.

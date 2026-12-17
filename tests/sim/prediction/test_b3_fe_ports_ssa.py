@@ -422,10 +422,10 @@ def test_bind_contraction_operands_logical_pure_ssa_and_live_parity() -> None:
     bound = contraction_operands.bind_contraction_operands_logical((producer, gemm))
     assert "s0.l0.qkv" in bound
     bind_a, bind_b = bound["s0.l0.qkv"]
-    assert bind_a["role"] == "a" and bind_a["shape"] == (8, 256) and bind_a["producer"] == "s0.l0.norm1"
-    assert bind_b["role"] == "b" and bind_b["shape"] == (512, 256) and bind_b["layout_kind"] == "fractal_nz"
-    assert bind_b["block_shape"] == (16, 16) and bind_b["version"] == 3
-    assert "linear_role" in bind_b and "parameter_id" in bind_b
+    assert bind_a.role == "a" and bind_a.shape == (8, 256) and bind_a.producer == "s0.l0.norm1"
+    assert bind_b.role == "b" and bind_b.shape == (512, 256) and bind_b.layout_kind == "fractal_nz"
+    assert bind_b.block_shape == (16, 16) and bind_b.version == 3
+    assert bind_b.linear_role and bind_b.parameter_id
 
     case = compose_pred_case("glm-5.3-flash", _A5, options={
         "admission_mode": _PROBE, "layers": 1, "tp": 2, "dp": 1, "ep": 1,
@@ -437,4 +437,4 @@ def test_bind_contraction_operands_logical_pure_ssa_and_live_parity() -> None:
     by_logical = contraction_operands.bind_contraction_operands_logical(live_nodes)
     assert by_logical
     assert set(by_logical.keys()).issubset(live_ids)
-    assert all(pair[0]["role"] == "a" and pair[1]["role"] == "b" for pair in by_logical.values())
+    assert all(a.role == "a" and b.role == "b" for a, b in by_logical.values())

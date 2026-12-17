@@ -34,11 +34,9 @@ from mindie_agent.sim.hub.evaluator import (
     event_start,
     event_time,
 )
-from mindie_agent.sim.hub.lowering import (
-    _matrix_spec,
-    _matrix_transposes,
-    _uniform_moe_routing,
-)
+from mindie_agent.sim.hub.lowering.specs_domain import uniform_moe_routing
+from mindie_agent.sim.hub.lowering.specs_matrix_attn import matrix_spec
+from mindie_agent.sim.hub.lowering.types import matrix_transposes
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, canonical_json_value
 from mindie_agent.sim.ir.leaf_linkage import RoutingRealizationContract, TokenRouteWitness
@@ -67,6 +65,13 @@ from mindie_agent.sim.ir.op_semantics import LinearSemantics
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.collectives.directed_obligations import (
+    project_directed_transport_obligations_logical,
+    single_ep_cut_ms,
+)
+from mindie_agent.sim.prediction.collectives.protocol import lower_collective
+from mindie_agent.sim.prediction.collectives.topology import Topology
+from mindie_agent.sim.prediction.network.peaks import occurrence_transport_bound_ms
 from mindie_agent.sim.prediction.operators.mc2.leaf import _routing_traffic
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import _routed_traffic
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
@@ -80,6 +85,7 @@ from mindie_agent.sim.spec import (
     ParallelSpec,
     SimulationSpec,
 )
+from tests.sim._support.clean_step import compile_clean_step, compose_clean_case
 from tests.sim.hub._fixtures import compile_hub_step as compile_origin_step
 from tests.sim.hub._fixtures import compose_hub_case as compose_case
 
@@ -266,7 +272,7 @@ def test_uniform_routing_constructs_large_contract_directly() -> None:
     )
     start = perf_counter()
     for _ in range(100):
-        routing = _uniform_moe_routing(disp_node, "bf16", 46032, 2048, Slot.of(layer),
+        routing = uniform_moe_routing(disp_node, "bf16", 46032, 2048, Slot.of(layer),
                                        graph.parallel, EMPTY_SLOT).value
         assert routing.uniform_source_assignments == (46032,) * 4
         assert routing.ordered_routes == ()
@@ -300,7 +306,7 @@ def test_matrix_execution_cannot_override_resolved_precision_or_transposes() -> 
         ),
         provenance=OpaqueProvenance.from_diagnostic("transpose_a", "true"),
     )
-    spec = _matrix_spec(mat_node, "bf16", EMPTY_SLOT, "qkv_projection")
+    spec = matrix_spec(mat_node, "bf16", EMPTY_SLOT, "qkv_projection")
     assert (spec.dtype_a, spec.dtype_b, spec.output_dtype, spec.layout_b) == ("int8", "int8", "bf16", "NZ")
     assert (spec.transpose_a, spec.transpose_b) == (False, True)
     assert spec.mx_quant.value.epilogue_activation == "silu"
@@ -316,7 +322,7 @@ def test_group_list_type_prefers_the_semantic_declaration() -> None:
         execution=OpExecutionContract(matrix=Slot.of(MatrixExecutionDeclaration(group_list_values=Slot.of((2, 3))))),
         provenance=OpaqueProvenance.from_diagnostic("group_list_type", "cumsum"),
     )
-    grouped = _matrix_spec(grp_node, "bf16", EMPTY_SLOT, "grouped_gemm").grouped.value
+    grouped = matrix_spec(grp_node, "bf16", EMPTY_SLOT, "grouped_gemm").grouped.value
     assert (grouped.group_list_type, grouped.group_rows) == ("count", (2, 3))
 
 
@@ -332,7 +338,86 @@ def test_matrix_transposes_use_explicit_semantics(a_key: str, b_key: str) -> Non
             OpaqueProvenance.from_diagnostic(b_key, "true"),
         ),
     )
-    assert _matrix_transposes(mat_node) == (False, False)
+    assert matrix_transposes(mat_node) == (False, False)
+
+
+@pytest.mark.parametrize("variable", [False, True])
+def test_alltoall_framing_follows_each_directed_shard_and_skips_local_copies(variable: bool) -> None:
+    case = compose_clean_case(
+        "deepseek-v3", "Ascend950DT_9582", admission_mode=_PROBE, tp=4, ep=4, layers=4,
+    )
+    topology = Topology(case.machine, case.runtime.parallel)
+    group = (0, 1, 2, 3)
+    family = "alltoallv" if variable else "alltoall"
+    sizes = (0, 1, 4096, 4097)
+    matrix = tuple(sizes[src:] + sizes[:src] if variable else sizes for src in group)
+    plan = lower_collective(
+        family, group, topology, sum(sizes), group_axis="ep", dtype="bytes",
+        explicit_shards=None if variable else sizes, peer_matrix=matrix if variable else None,
+    )
+    assert dict(plan.self_copy_bytes_by_rank) == {i: matrix[i][i] for i in group}
+    edges = {(i, j): matrix[i][j] for i in group for j in group if i != j and matrix[i][j]}
+    phase, = plan.phases
+    assert len(phase.transfers) == len(edges)
+    mtu, frame = plan.band.payload_bytes_per_frame, plan.band.wire_bytes_per_frame
+    for edge in phase.transfers:
+        payload = edges.pop((edge.source, edge.destination))
+        frames = (payload + mtu - 1) // mtu
+        wire = frames * frame if plan.band.short_final_frame_policy == "pad_full_frame" else payload + frames * (frame - mtu)
+        assert (edge.payload_bytes, edge.frames, edge.wire_bytes) == (payload, frames, wire)
+        assert edge.hops[0].source == edge.source and edge.hops[-1].destination == edge.destination
+        caps = [h.flow_cap_bytes_per_ms for h in edge.hops if h.flow_cap_bytes_per_ms is not None]
+        assert edge.flow_cap_bytes_per_ms == min(caps, default=None)
+    assert not edges
+
+
+def test_sparse_ep_replay_preserves_busy_and_idle_schedules_and_local_signals() -> None:
+    case = compose_clean_case(
+        "deepseek-v3", "Ascend950DT_9582", admission_mode=_PROBE, tp=8, dp=4, ep=32,
+        layers=4, max_model_len=65, max_num_seqs=1, max_num_batched_tokens=1,
+        graph_capture_mode="none", moe_comm_mode="alltoall",
+    )
+    request = StepRequest("decode", 1, 64, (1, 0, 0, 0), scope="body", admission_mode=_PROBE)
+    spine, _, graph, plan = compile_clean_step(case, request)
+    topology = Topology(case.machine, case.runtime.parallel)
+    # Compare the streaming EP cut to the independently published full
+    # per-source resource receipt on both the live and the padding ranks.
+    cuts = []
+    for replica, nodes in graph.nodes_by_rank[:2]:
+        for node in nodes:
+            cut = single_ep_cut_ms(node, topology, replica)
+            if not cut.present:
+                continue
+            projected = project_directed_transport_obligations_logical((node,), topology=topology, replica=replica)
+            service = occurrence_transport_bound_ms(obligations=projected[node.op_id]["receipt"])
+            assert service is not None and cut.value == service[0]
+            cuts.append((replica, cut.value))
+    assert any(replica == 0 and ms > 0 for replica, ms in cuts)
+    assert any(replica == 1 and ms == 0 for replica, ms in cuts)
+
+    kernels = tuple(op for _, ops in plan.kernels_by_rank for op in ops)
+    submitted = spine._submit_independent(plan, kernels, primitive_table=spine.primitive_table)
+    assert submitted.replay_dies == {0: 0, 8: 8, 16: 8, 24: 8}
+    assert {replica for replica, _ in submitted.events} == {0, 1}
+    assert set(submitted.completion) == set(submitted.occurrences)
+    full = spine.evaluate(plan, scope=request.scope, reuse_periodic_lowering=False)
+    replay = spine.evaluate(plan, scope=request.scope, reuse_periodic_lowering=True)
+    assert full == replay
+    assert full.receipt_sha256 == replay.receipt_sha256
+
+    # Rewire a real idle wait to a different replica. Even with identical
+    # local leaf work, the dependency prevents independent replay.
+    leaves = dict(submitted.leaves)
+    key, leaf = next((k, v) for k, v in leaves.items() if k[0] == 2 and v.source.stream_overlap.wait_events)
+    overlap = leaf.source.stream_overlap
+    wait, = overlap.wait_events
+    other, = leaves[1, key[1]].source.stream_overlap.wait_events
+    assert wait.event_id != other.event_id
+    redirected = replace(overlap, wait_events=(replace(wait, event_id=other.event_id),))
+    leaves[key] = replace(leaf, source=replace(leaf.source, stream_overlap=redirected))
+    assert _replica_replay_sources(
+        submitted.occurrences, leaves, dict(plan.capture_declarations), submitted.cuts, submitted.engine.resources,
+    ) == {}
 
 
 def test_replica_replay_accepts_rank_local_buffers_only() -> None:
@@ -353,7 +438,7 @@ def test_replica_replay_accepts_rank_local_buffers_only() -> None:
         compiled = compile_logical_step(
             resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=1, ctx=244)),
         )
-        case_out = compiled.build_result.bridge.case
+        case_out = compiled.build_result.deployment.as_case()
         return case_out, CanonicalOriginSpine(case_out), compiled.physical_plan
 
     case, spine, plan = _compile_a2("alltoall")
@@ -374,23 +459,37 @@ def test_replica_replay_accepts_rank_local_buffers_only() -> None:
         for index, port in enumerate(op.input_ports) if port.producer_op_id == "r1:embedding_weight"
     )
     ports = list(op.input_ports)
-    ports[index] = replace(ports[index], producer_op_id="r0:embedding_weight")
+    ports[index] = replace(
+        ports[index],
+        producer_op_id="r0:embedding_weight",
+        producer_kind="persistent_buffer",
+        producer_rank=0,
+    )
     occurrences[key] = replace(op, input_ports=tuple(ports))
     replay_inputs = (submitted.leaves, dict(plan.capture_declarations), submitted.cuts, submitted.engine.resources)
     assert _replica_replay_sources(submitted.occurrences, *replay_inputs) == replay_dies
     assert _replica_replay_sources(occurrences, *replay_inputs) == {}
 
     local = {key: op for key, op in submitted.occurrences.items() if op.occurrence_key[2] in (1, 2)}
-    assert _replica_replay_sources(local, *replay_inputs) == {1: 1, 2: 1}
+    # The first submission may share the rank-zero service program. A subset
+    # that excludes its owner needs its own rank-local lowering before replay.
+    local_leaves = {key: spine.lower_kernel(op, plan.hardware_env) for key, op in local.items()}
+    local_inputs = (local_leaves, dict(plan.capture_declarations), submitted.cuts, submitted.engine.resources)
+    assert _replica_replay_sources(local, *local_inputs) == {1: 1, 2: 1}
     for field, port_index in (("input_ports", index), ("output_ports", 0)):
         foreign = local.copy()
         for die in (1, 2):
             peer_key = (die, key[1])
             peer = local[peer_key]
             ports = list(getattr(peer, field))
-            ports[port_index] = replace(ports[port_index], producer_op_id="r0:buffer")
+            ports[port_index] = replace(
+                ports[port_index],
+                producer_op_id="r0:buffer",
+                producer_kind="persistent_buffer",
+                producer_rank=0,
+            )
             foreign[peer_key] = replace(peer, **{field: tuple(ports)})
-        assert _replica_replay_sources(foreign, *replay_inputs) == {}
+        assert _replica_replay_sources(foreign, *local_inputs) == {}
 
     fresh = PhysicalKernelPlan(**{decl.name: getattr(plan, decl.name) for decl in fields(PhysicalKernelPlan) if decl.init})
     assert CanonicalOriginSpine(case).evaluate(fresh).receipt_sha256 == spine.evaluate(plan).receipt_sha256

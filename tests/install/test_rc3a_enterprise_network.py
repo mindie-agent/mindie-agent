@@ -40,6 +40,7 @@ from mindie_agent.core.platform import which_native
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.install import channel, installer, updater
 from mindie_agent.install import cli as install_cli
+from mindie_agent.install.api import ALL_HOST_IDS
 from mindie_agent.knowledge.snapshot import load_compact_feed_manifest
 
 from scripts import install as standalone_install
@@ -225,7 +226,7 @@ def test_standalone_reuses_verified_wheels_and_persists_partial_host_receipts(
     status, first = install(wheels)
     assert status == 1
     assert first["error_code"] == "HOST_REGISTRATION_FAILED" and "omp" in first["message"]
-    assert len([entry for entry in first["host_receipts"] if entry["outcome"] == "succeeded"]) == 7
+    assert len([entry for entry in first["host_receipts"] if entry["outcome"] == "succeeded"]) == len(ALL_HOST_IDS) - 1
     receipt_path = Path(first["receipt_path"])
     saved_receipt = json.loads(receipt_path.read_bytes())
     assert saved_receipt["host_receipts"] == first["host_receipts"]

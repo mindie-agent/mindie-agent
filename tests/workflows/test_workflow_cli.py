@@ -18,19 +18,14 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
-from unittest.mock import create_autospec
 
 import pytest
-from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
 from mindie_agent.core.io import atomic_write_text
 from mindie_agent.core.locks import FileLock
 from mindie_agent.core.outcome import ExitCode
-from mindie_agent.workflows import calibrate_stack, model_advisor, model_ceiling, profile_capture
 from mindie_agent.workflows.api import (
-    DEFAULT_WORKFLOW_REGISTRY,
     CampaignSpec,
     CampaignState,
-    CampaignSummary,
     FailureClass,
     StageSpec,
     UnitContext,
@@ -46,9 +41,6 @@ EXPECTED_SUBCOMMANDS: tuple[str, ...] = (
     "calibrate-stack",
     "inspect",
     "list",
-    "model-advisor",
-    "model-ceiling",
-    "profile-capture",
     "reconcile",
     "resume",
     "status",
@@ -56,22 +48,6 @@ EXPECTED_SUBCOMMANDS: tuple[str, ...] = (
 UNIFIED_EXIT_CODES: list[int] = [0, 1, 2, 3, 4, 10, 11, 130]
 
 SUBCOMMAND_REQUIRED_FLAGS: dict[str, set[str]] = {
-    "profile-capture": {
-        "--spec",
-        "--mode",
-        "--host",
-        "--command",
-        "--endpoint",
-        "--shapes",
-        "--out",
-        "--state-dir",
-        "--campaign-id",
-        "--resume",
-        "--max-failures",
-        "--dry-run",
-        "--json",
-        "--schema",
-    },
     "calibrate-stack": {
         "--framework",
         "--cann",
@@ -79,48 +55,13 @@ SUBCOMMAND_REQUIRED_FLAGS: dict[str, set[str]] = {
         "--host",
         "--profile",
         "--out",
+        "--summary-out",
         "--allow-cross-sku-overlay",
         "--state-dir",
         "--campaign-id",
         "--resume",
         "--max-failures",
         "--from-stage",
-        "--dry-run",
-        "--json",
-        "--schema",
-    },
-    "model-advisor": {
-        "--model",
-        "--host",
-        "--sku",
-        "--sku-memory-gb",
-        "--num-cards",
-        "--num-nodes",
-        "--max-model-len",
-        "--max-num-seqs",
-        "--dtype",
-        "--quant",
-        "--kv-dtype",
-        "--stack",
-        "--out",
-        "--state-dir",
-        "--campaign-id",
-        "--resume",
-        "--dry-run",
-        "--json",
-        "--schema",
-    },
-    "model-ceiling": {
-        "--model",
-        "--sku",
-        "--calibration-bundle",
-        "--allow-cross-sku-overlay",
-        "--solve-mode",
-        "--budget-s",
-        "--allow-slow-local",
-        "--out",
-        "--state-dir",
-        "--campaign-id",
         "--dry-run",
         "--json",
         "--schema",
@@ -192,14 +133,14 @@ def _parse_result_json(out_text: str, err_text: str) -> dict[str, Any]:
 def _seed_campaigns(state_dir: Path) -> dict[str, str]:
     kernel = CampaignKernel(state_dir=state_dir)
 
-    # 1. Succeeded profile-capture campaign
+    # 1. Succeeded calibrate-stack campaign
     spec_ok = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
-        campaign_id="camp-prof-ok",
+        workflow_type=WorkflowType.CALIBRATE_STACK,
+        campaign_id="camp-cal-ok",
         stages=(StageSpec(stage_id="S0_PREFLIGHT", stage_order=0),),
         units=(
-            WorkUnitSpec(unit_id="u1", stage_id="S0_PREFLIGHT", unit_order=0, params={"batch": 1}),
-            WorkUnitSpec(unit_id="u2", stage_id="S0_PREFLIGHT", unit_order=1, params={"batch": 4}),
+            WorkUnitSpec(unit_id="u1", stage_id="S0_PREFLIGHT", unit_order=0, params={"op": "matmul"}),
+            WorkUnitSpec(unit_id="u2", stage_id="S0_PREFLIGHT", unit_order=1, params={"op": "rmsnorm"}),
         ),
     )
 
@@ -231,7 +172,7 @@ def _seed_campaigns(state_dir: Path) -> dict[str, str]:
     )
 
     def _unk_exec(ctx: UnitContext) -> UnitExecutionResult:
-        ctx.register_pre_dispatch(remote_job_id="job-unk-1", metadata={"endpoint": "/start_profile"})
+        ctx.register_pre_dispatch(remote_job_id="job-unk-1", metadata={"endpoint": "/start_cal"})
         return UnitExecutionResult(
             state=UnitState.UNKNOWN_EXTERNAL,
             failure_class=FailureClass.UNKNOWN_EXTERNAL,
@@ -244,14 +185,14 @@ def _seed_campaigns(state_dir: Path) -> dict[str, str]:
     res_unk = kernel.run(spec_unk, _unk_exec, install_signal_handlers=False)
     assert res_unk.state is CampaignState.NEEDS_RECONCILE
 
-    # 3. Partial model-advisor campaign
+    # 3. Partial calibrate-stack campaign
     spec_partial = CampaignSpec(
-        workflow_type=WorkflowType.MODEL_ADVISOR,
-        campaign_id="camp-adv-partial",
+        workflow_type=WorkflowType.CALIBRATE_STACK,
+        campaign_id="camp-cal-partial",
         max_failures=1,
-        stages=(StageSpec(stage_id="S1_SCAN", stage_order=0),),
+        stages=(StageSpec(stage_id="S1_ENV", stage_order=0),),
         units=(
-            WorkUnitSpec(unit_id="u_scan", stage_id="S1_SCAN", unit_order=0, params={"m": "demo"}, max_retries=0),
+            WorkUnitSpec(unit_id="u_scan", stage_id="S1_ENV", unit_order=0, params={"op": "gmm"}, max_retries=0),
         ),
     )
 
@@ -266,11 +207,19 @@ def _seed_campaigns(state_dir: Path) -> dict[str, str]:
     res_partial = kernel.run(spec_partial, _retry_exec, install_signal_handlers=False)
     assert res_partial.state is CampaignState.PARTIAL
 
-    return {"ok": "camp-prof-ok", "unk": "camp-cal-unk", "partial": "camp-adv-partial"}
+    return {"ok": "camp-cal-ok", "unk": "camp-cal-unk", "partial": "camp-cal-partial"}
 
 
 @pytest.mark.tier0
 def test_root_and_subcommand_schemas_and_lazy_import_hygiene() -> None:
+    from tests.gates.isolated_python import check_in_fresh_python
+
+    check_in_fresh_python(
+        "from tests.workflows.test_workflow_cli import _check_schema_imports; _check_schema_imports()"
+    )
+
+
+def _check_schema_imports() -> None:
     rc, out, err = _invoke(["--schema"])
     assert rc == 0
     assert err == ""
@@ -329,7 +278,7 @@ def test_json_error_discipline_zero_stderr_and_input_repair() -> None:
     rc_h, out_h, err_h = _invoke(["--help"])
     assert rc_h == 0
     assert err_h == ""
-    assert "profile-capture" in out_h and "reconcile" in out_h
+    assert "calibrate-stack" in out_h and "reconcile" in out_h
 
 
 @pytest.mark.tier1
@@ -349,7 +298,7 @@ def test_status_list_inspect_reconcile_abort_against_real_kernel(tmp_path: Path)
     )
     assert rc_wf == 0
     doc_wf = _parse_result_json(out_wf, err_wf)
-    assert [c["campaign_id"] for c in doc_wf["payload"]["campaigns"]] == [ids["unk"]]
+    assert {c["campaign_id"] for c in doc_wf["payload"]["campaigns"]} == set(ids.values())
 
     rc_st, out_st, err_st = _invoke(
         ["list", "--state-dir", str(state_dir), "--state", "succeeded", "--json"]
@@ -475,248 +424,52 @@ def test_status_list_inspect_reconcile_abort_against_real_kernel(tmp_path: Path)
     assert rc_ltxt == 0 and err_ltxt == "" and ids["ok"] in out_ltxt
 
 
-@pytest.mark.tier1
-def test_model_ceiling_missing_runner_fails_closed_and_modeling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with monkeypatch.context() as patch:
-        patch.delattr(model_ceiling, "run_model_ceiling")
-        rc, out, err = _invoke(["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910_9392", "--json"])
-    assert rc == int(ExitCode.PRECONDITION_DENIED)
-    doc = _parse_result_json(out, err)
-    assert doc["outcome"] == "failed"
-    assert doc["is_error"] is True
-    assert doc["exit_code"] == 10
-    assert doc["error_code"] == "SIM_ENGINE_UNAVAILABLE"
-    assert doc["effect_state"] == "not_applied"
-    assert "mindie doctor" in (doc["remediation"] or "")
-
-    run_ceiling = model_ceiling.run_model_ceiling
-
-    def bounded_run(**kwargs):
-        options = kwargs["options"]
-        assert options.budget_s == 30 and options.allow_slow_local is True
-        return run_ceiling(**kwargs, solve_kwargs={"max_sequences_per_dp": 1, "jobs": 1})
-
-    model_dir = tmp_path / "demo_model"
-    model_dir.mkdir()
-    atomic_write_text(
-        model_dir / "config.json",
-        json.dumps(
+def _write_offline_fit_capture(path: Path, index: int) -> Path:
+    doc = {
+        "schema_version": "mindie-sim.primitive-fit-capture/1",
+        "capture_uri": f"capture://archive/cli/{str(index) * 64}",
+        "environment": {
+            "sku": "Ascend950DT_9582",
+            "cann_version": "9.3.0",
+            "driver_version": "25.6.rc1",
+            "env_fingerprint_id": "a5-cli-archive",
+            "calibration_clock_mhz": 1650,
+        },
+        "primitives": [
             {
-                "model_type": "llama",
-                "hidden_size": 512,
-                "intermediate_size": 1024,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 8,
-                "num_key_value_heads": 4,
-                "vocab_size": 1024,
-                "torch_dtype": "bfloat16",
+                "primitive": "P01_datacopy",
+                "metric": "hbm_read_bytes_per_s",
+                "value": 1e12 + index * 1e10,
+                "l2_cached": False,
+                "working_set_bytes": 1024**3,
             }
-        ),
-    )
-    out_file = tmp_path / "preview_out.json"
-    state_dir = tmp_path / "ceil_state"
-    with monkeypatch.context() as patch:
-        patch.setattr(model_ceiling, "run_model_ceiling", bounded_run)
-        rc_p, out_p, err_p = _invoke(
-            [
-                "model-ceiling",
-                "--model",
-                str(model_dir),
-                "--sku",
-                "Ascend910_9392",
-                "--solve-mode", "modeling",
-                "--budget-s", "30",
-                "--allow-slow-local",
-                "--target", "local",
-                "--num-devices", "1",
-                "--contexts", "32:8",
-                "--state-dir",
-                str(state_dir),
-                "--out",
-                str(out_file),
-                "--json",
-            ]
-        )
-    assert rc_p == 0, (out_p, err_p)
-    doc_p = _parse_result_json(out_p, err_p)
-    payload = doc_p["payload"]
-    assert payload["workflow_type"] == "model-ceiling"
-    assert payload["state"] == "SUCCEEDED" and payload["persisted"] is True
-    report = json.loads(out_file.read_text(encoding="utf-8"))
-    assert report["provenance"] == "sim-builtin-baseline"
-    assert report["solve_mode"] == "modeling"
-    assert "torch" not in sys.modules
-    assert "torch_npu" not in sys.modules
-
-    # 3. Calibration bundle SKU mismatch fails closed (exit 2 CALIBRATION_SKU_MISMATCH) without override.
-    bundle_path = tmp_path / "calibration_bundle.v1.json"
-    bundle = {
-        "schema_version": "mindie-calibration-bundle/1",
-        "phase": "phase_a_empirical",
-        "privacy_verified": True,
-        "artifacts": [],
-        "stack_fingerprint": "vllm-ascend@0.11+cann9.1+Ascend910B4",
-        "target_stack": {"sku": "Ascend910B4", "soc_arch": "A2", "driver_version": "25.5.0"},
-        "sim_alignment": {"present": False, "covered_families": ["matmul"]},
+            for _ in range(5)
+        ],
+        "fabric": [
+            {
+                "tier": "d2d_intra_node",
+                "collective": "allgather",
+                "wire_bytes": index * 1048576,
+                "duration_us": 10 + index * 20,
+                "qualified": True,
+                "timing_mode": "device_event",
+            }
+            for _ in range(5)
+        ],
     }
-    bundle["bundle_sha256"] = canonical_bundle_sha256(bundle)
-    atomic_write_text(bundle_path, json.dumps(bundle))
-    rc_mm, out_mm, err_mm = _invoke(
-        [
-            "model-ceiling",
-            "--model",
-            "deepseek-r1",
-            "--sku",
-            "Ascend950DT_9582",
-            "--calibration-bundle",
-            str(bundle_path),
-            "--solve-mode", "modeling",
-            "--dry-run",
-            "--json",
-        ]
-    )
-    assert rc_mm == int(ExitCode.USAGE_ERROR)
-    doc_mm = _parse_result_json(out_mm, err_mm)
-    assert doc_mm["error_code"] == "CALIBRATION_SKU_MISMATCH"
-
-    # 4. Same mismatched bundle WITH --allow-cross-sku-overlay succeeds with explicit warning provenance.
-    rc_ov, out_ov, err_ov = _invoke(
-        [
-            "model-ceiling",
-            "--model",
-            "deepseek-r1",
-            "--sku",
-            "Ascend950DT_9582",
-            "--calibration-bundle",
-            str(bundle_path),
-            "--allow-cross-sku-overlay",
-            "--solve-mode", "modeling",
-            "--dry-run",
-            "--json",
-        ]
-    )
-    assert rc_ov == 0
-    doc_ov = _parse_result_json(out_ov, err_ov)
-    ov_payload = doc_ov["payload"]
-    assert ov_payload["ephemeral_dry_run"] is True
-    cross = model_ceiling.validate_calibration_overlay(
-        bundle_path, skus=("Ascend950DT_9582",), allow_cross_sku_overlay=True,
-    )["Ascend950DT_9582"]
-    assert cross["cross_sku_overlay"] is True
-    assert any("cross_sku_calibration_overlay:" in w for w in cross["warnings"])
-
-    # 5. Matching SKU bundle succeeds without cross-SKU warning.
-    rc_match, out_match, err_match = _invoke(
-        [
-            "model-ceiling",
-            "--model",
-            "deepseek-r1",
-            "--sku",
-            "Ascend910B4",
-            "--calibration-bundle",
-            str(bundle_path),
-            "--solve-mode", "modeling",
-            "--dry-run",
-            "--json",
-        ]
-    )
-    assert rc_match == 0
-    doc_match = _parse_result_json(out_match, err_match)
-    assert doc_match["payload"]["ephemeral_dry_run"] is True
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
 
 
 @pytest.mark.tier1
-def test_lazy_dispatch_for_run_and_resume_subcommands(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_real_calibrate_stack_dispatch_dry_run_and_reconcile_guard(tmp_path: Path) -> None:
+    """Real calibrate-stack CLI dispatch, dry-run preview, retired command errors, and reconcile guard."""
     state_dir = tmp_path / "dispatch_state"
     ids = _seed_campaigns(state_dir)
 
-    run_profile = create_autospec(
-        profile_capture.run_profile_capture,
-        return_value=CampaignSummary(
-            campaign_id="prof-custom",
-            workflow_type=WorkflowType.PROFILE_CAPTURE,
-            state=CampaignState.SUCCEEDED,
-            exit_code=ExitCode.OK,
-            counts={"total": 2, "succeeded": 2},
-            dry_run=True,
-        ),
-    )
-    monkeypatch.setattr(profile_capture, "run_profile_capture", run_profile)
-
-    run_calibration = create_autospec(
-        calibrate_stack.run_calibrate_stack,
-        return_value=CampaignSummary(
-            campaign_id="cal-partial",
-            workflow_type=WorkflowType.CALIBRATE_STACK,
-            state=CampaignState.PARTIAL,
-            exit_code=ExitCode.DOMAIN_GATE_3,
-            counts={"total": 3, "succeeded": 2, "failed_retryable": 1},
-            error_code="MAX_FAILURES_REACHED",
-            resume_command="mindie-agent workflow resume cal-partial",
-        ),
-    )
-    monkeypatch.setattr(calibrate_stack, "run_calibrate_stack", run_calibration)
-
-    run_advisor = create_autospec(
-        model_advisor.run_model_advisor,
-        return_value=CampaignSummary(
-            campaign_id="adv-1",
-            workflow_type=WorkflowType.MODEL_ADVISOR,
-            state=CampaignState.SUCCEEDED,
-            exit_code=ExitCode.OK,
-            counts={"total": 3, "succeeded": 3},
-        ),
-    )
-    monkeypatch.setattr(model_advisor, "run_model_advisor", run_advisor)
-
-    resume_advisor = create_autospec(
-        model_advisor.resume_model_advisor,
-        return_value=CampaignSummary(
-            campaign_id=ids["partial"],
-            workflow_type=WorkflowType.MODEL_ADVISOR,
-            state=CampaignState.SUCCEEDED,
-            exit_code=ExitCode.OK,
-            counts={"total": 1, "succeeded": 1},
-        ),
-    )
-    monkeypatch.setattr(model_advisor, "resume_model_advisor", resume_advisor)
-
-    # 1. profile-capture dispatch
-    rc1, out1, err1 = _invoke(
-        [
-            "profile-capture",
-            "--mode",
-            "msprof",
-            "--host",
-            "atlas-a3",
-            "--command",
-            "python3 bench.py",
-            "--shapes",
-            "1x1024,4x2048",
-            "--campaign-id",
-            "prof-custom",
-            "--max-failures",
-            "2",
-            "--dry-run",
-            "--json",
-        ]
-    )
-    assert rc1 == 0
-    doc1 = _parse_result_json(out1, err1)
-    assert doc1["payload"]["campaign_id"] == "prof-custom"
-    assert run_profile.call_count == 1
-    profile_args = run_profile.call_args.kwargs
-    assert profile_args["options"].campaign_id == "prof-custom"
-    assert profile_args["options"].dry_run is True
-    assert profile_args["options"].max_failures == 2
-    assert profile_args["shapes"] == [{"batch": 1, "seq": 1024}, {"batch": 4, "seq": 2048}]
-
-    # 2. calibrate-stack dispatch returning ExitCode.DOMAIN_GATE_3 (PARTIAL)
-    rc2, out2, err2 = _invoke(
+    # 1. Dry-run preview with --from-stage and --allow-cross-sku-overlay creates zero campaign files.
+    dry_state = tmp_path / "dry_never_created"
+    rc_dry, out_dry, err_dry = _invoke(
         [
             "calibrate-stack",
             "--framework",
@@ -726,69 +479,31 @@ def test_lazy_dispatch_for_run_and_resume_subcommands(
             "--sku",
             "Ascend910_9392",
             "--profile",
-            "standard",
+            "quick",
             "--allow-cross-sku-overlay",
             "--from-stage",
             "l0_curves",
+            "--state-dir",
+            str(dry_state),
+            "--dry-run",
             "--json",
         ]
     )
-    assert rc2 == int(ExitCode.DOMAIN_GATE_3)
-    doc2 = _parse_result_json(out2, err2)
-    assert doc2["outcome"] == "failed"
-    assert doc2["retryable"] is True
-    assert run_calibration.call_count == 1
-    assert run_calibration.call_args.kwargs["allow_cross_sku_overlay"] is True
-    assert run_calibration.call_args.kwargs["options"].from_stage == "l0_curves"
+    assert rc_dry == 0
+    doc_dry = _parse_result_json(out_dry, err_dry)
+    assert doc_dry["payload"]["dry_run"] is True
+    assert doc_dry["payload"]["state"] == "PENDING"
+    assert doc_dry["payload"]["counts"]["would_execute"] > 0
+    assert not dry_state.exists()
 
-    # 3. model-advisor dispatch
-    rc3, out3, err3 = _invoke(
-        [
-            "model-advisor",
-            "--model",
-            "/models/demo",
-            "--sku",
-            "Ascend910B4-1",
-            "--sku-memory-gb",
-            "64",
-            "--num-cards",
-            "8",
-            "--num-nodes",
-            "2",
-            "--max-model-len",
-            "32768",
-            "--max-num-seqs",
-            "128",
-            "--dtype",
-            "bf16",
-            "--quant",
-            "w8a8",
-            "--kv-dtype",
-            "int8",
-            "--stack",
-            "vllm-ascend",
-            "--json",
-        ]
-    )
-    assert rc3 == 0
-    _parse_result_json(out3, err3)
-    assert run_advisor.call_count == 1
-    assert run_advisor.call_args.kwargs["sku_memory_gb"] == 64.0
-    assert run_advisor.call_args.kwargs["num_cards"] == 8
-    assert run_advisor.call_args.kwargs["num_nodes"] == 2
+    # 2. Removed legacy workflows are rejected as invalid CLI arguments.
+    for retired in ("model-advisor", "model-ceiling", "profile-capture"):
+        rc_ret, out_ret, err_ret = _invoke([retired, "--json"])
+        assert rc_ret == int(ExitCode.USAGE_ERROR)
+        doc_ret = _parse_result_json(out_ret, err_ret)
+        assert doc_ret["error_code"] == "INVALID_ARGUMENTS"
 
-    # 4. resume dispatches by persisted workflow_type (model-advisor)
-    rc4, out4, err4 = _invoke(
-        ["resume", ids["partial"], "--state-dir", str(state_dir), "--retry-failed", "--max-failures", "2", "--json"]
-    )
-    assert rc4 == 0
-    _parse_result_json(out4, err4)
-    assert resume_advisor.call_count == 1
-    assert resume_advisor.call_args.args == (ids["partial"],)
-    assert resume_advisor.call_args.kwargs["options"].retry_failed is True
-    assert resume_advisor.call_args.kwargs["options"].max_failures == 2
-
-    # 5. resume on NEEDS_RECONCILE campaign without --reconcile-confirmed fails closed with exit 11!
+    # 3. resume on NEEDS_RECONCILE campaign without --reconcile-confirmed fails closed with exit 11.
     rc5, out5, err5 = _invoke(["resume", ids["unk"], "--state-dir", str(state_dir), "--json"])
     assert rc5 == int(ExitCode.UNCERTAIN)
     doc5 = _parse_result_json(out5, err5)
@@ -797,104 +512,31 @@ def test_lazy_dispatch_for_run_and_resume_subcommands(
     assert doc5["retryable"] is False
     assert doc5["reconcile_command"]
 
-    # 6. Fallback to DEFAULT_WORKFLOW_REGISTRY when sibling entry points are unavailable.
-    monkeypatch.delattr(profile_capture, "run_profile_capture")
-    monkeypatch.delattr(profile_capture, "resume_profile_capture")
-    reg_called: list[str] = []
-    orig_runners = dict(DEFAULT_WORKFLOW_REGISTRY._runners)
-    try:
-        DEFAULT_WORKFLOW_REGISTRY.register(
-            WorkflowType.PROFILE_CAPTURE,
-            lambda opts, params: (
-                reg_called.append(str(opts.campaign_id)),
-                CampaignSummary(
-                    campaign_id=str(opts.campaign_id),
-                    workflow_type=WorkflowType.PROFILE_CAPTURE,
-                    state=CampaignState.SUCCEEDED,
-                    exit_code=ExitCode.OK,
-                    counts={"total": 1, "succeeded": 1},
-                ),
-            )[1],
-        )
-        rc6, out6, err6 = _invoke(["resume", ids["ok"], "--state-dir", str(state_dir), "--json"])
-        assert rc6 == 0
-        _parse_result_json(out6, err6)
-        assert reg_called == [ids["ok"]]
-
-        # 7. Missing runner without registry entry fails closed with WORKFLOW_MODULE_UNAVAILABLE.
-        DEFAULT_WORKFLOW_REGISTRY._runners.pop(WorkflowType.PROFILE_CAPTURE, None)
-        rc7, out7, err7 = _invoke(["profile-capture", "--mode", "msprof", "--json"])
-        assert rc7 == int(ExitCode.PRECONDITION_DENIED)
-        doc7 = _parse_result_json(out7, err7)
-        assert doc7["error_code"] == "WORKFLOW_MODULE_UNAVAILABLE"
-    finally:
-        DEFAULT_WORKFLOW_REGISTRY._runners.clear()
-        DEFAULT_WORKFLOW_REGISTRY._runners.update(orig_runners)
-
 
 @pytest.mark.tier1
 def test_workflow_subcommand_resume_flag_loads_persisted_spec_and_summary_out_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    """P1-3 + P1-6: `<workflow> --resume ID` loads persisted spec; `--summary-out` separates summary JSON."""
+    """`calibrate-stack --resume ID` loads persisted spec cleanly; `--summary-out` separates summary JSON."""
     state_dir = tmp_path / "cli_resume_state"
-    ids = _seed_campaigns(state_dir)
-    resume_profile = create_autospec(
-        profile_capture.resume_profile_capture,
-        return_value=CampaignSummary(
-            campaign_id=ids["ok"],
-            workflow_type=WorkflowType.PROFILE_CAPTURE,
-            state=CampaignState.SUCCEEDED,
-            exit_code=ExitCode.OK,
-            counts={"total": 2, "succeeded": 2},
-        ),
-    )
-    run_profile = create_autospec(profile_capture.run_profile_capture)
-    monkeypatch.setattr(profile_capture, "run_profile_capture", run_profile)
-    monkeypatch.setattr(profile_capture, "resume_profile_capture", resume_profile)
-
-    run_calibration = create_autospec(
-        calibrate_stack.run_calibrate_stack,
-        return_value=CampaignSummary(
-            campaign_id="cal-out-sep",
-            workflow_type=WorkflowType.CALIBRATE_STACK,
-            state=CampaignState.SUCCEEDED,
-            exit_code=ExitCode.OK,
-            counts={"total": 1, "succeeded": 1},
-        ),
-    )
-    monkeypatch.setattr(calibrate_stack, "run_calibrate_stack", run_calibration)
-
-    # 1. `profile-capture --resume <id>` dispatches to resume_profile_capture (persisted spec).
-    rc1, out1, err1 = _invoke(["profile-capture", "--resume", ids["ok"], "--state-dir", str(state_dir), "--json"])
-    assert rc1 == 0
-    _parse_result_json(out1, err1)
-    assert resume_profile.call_count == 1
-    assert resume_profile.call_args.args == (ids["ok"],)
-    assert resume_profile.call_args.kwargs["options"].state_dir == state_dir
-
-    # 2. `profile-capture --resume <calibrate_id>` fails closed with CAMPAIGN_WORKFLOW_MISMATCH (exit 2).
-    rc2, out2, err2 = _invoke(["profile-capture", "--resume", ids["unk"], "--state-dir", str(state_dir), "--json"])
-    assert rc2 == int(ExitCode.USAGE_ERROR)
-    doc2 = _parse_result_json(out2, err2)
-    assert doc2["error_code"] == "CAMPAIGN_WORKFLOW_MISMATCH"
-
-    # 3. `profile-capture --resume` without campaign ID fails closed with exit 2.
-    rc3, out3, err3 = _invoke(["profile-capture", "--resume", "--state-dir", str(state_dir), "--json"])
-    assert rc3 == int(ExitCode.USAGE_ERROR)
-    doc3 = _parse_result_json(out3, err3)
-    assert doc3["error_code"] == "INVALID_ARGUMENTS"
-    assert resume_profile.call_count == 1
-    run_profile.assert_not_called()
-
-    # 4. `calibrate-stack --out <dir> --summary-out <file>` cleanly separates bundle dir vs summary JSON path.
+    cap1 = _write_offline_fit_capture(tmp_path / "cap1.json", 1)
+    cap2 = _write_offline_fit_capture(tmp_path / "cap2.json", 2)
     bundle_dir = tmp_path / "bundle_target"
     summary_file = tmp_path / "custom_summary.json"
-    rc4, out4, err4 = _invoke(
+
+    # 1. `calibrate-stack --out <dir> --summary-out <file>` separates bundle dir vs summary JSON path.
+    rc_run, out_run, err_run = _invoke(
         [
             "calibrate-stack",
-            "--framework",
-            "vllm-ascend@0.11",
+            "--offline",
+            "--fit-capture",
+            str(cap1),
+            "--fit-capture",
+            str(cap2),
+            "--state-dir",
+            str(state_dir),
+            "--campaign-id",
+            "cal-out-sep",
             "--out",
             str(bundle_dir),
             "--summary-out",
@@ -902,102 +544,44 @@ def test_workflow_subcommand_resume_flag_loads_persisted_spec_and_summary_out_fl
             "--json",
         ]
     )
-    assert rc4 == 0
-    _parse_result_json(out4, err4)
-    assert run_calibration.call_count == 1
-    assert run_calibration.call_args.kwargs["out_dir"] == bundle_dir
-    assert run_calibration.call_args.kwargs["options"].out_path == summary_file
+    assert rc_run == 0, out_run
+    doc_run = _parse_result_json(out_run, err_run)
+    assert doc_run["payload"]["campaign_id"] == "cal-out-sep"
+    assert doc_run["payload"]["state"] == "SUCCEEDED"
+    assert (bundle_dir / "calibration_bundle.v2.json").is_file()
+    assert summary_file.is_file()
+    summary_payload = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert summary_payload["campaign_id"] == "cal-out-sep"
+    assert summary_payload["state"] == "SUCCEEDED"
 
-    # 5. Schema exposes --summary-out on all 4 workflow subcommands.
-    for wf_cmd in ("profile-capture", "calibrate-stack", "model-advisor", "model-ceiling"):
-        rc_s, out_s, err_s = _invoke([wf_cmd, "--schema"])
-        assert rc_s == 0 and err_s == ""
-        schema_doc = json.loads(out_s)
-        flags = {f for opt in schema_doc["options"] for f in opt.get("flags", [])}
-        assert "--summary-out" in flags, f"{wf_cmd} --schema missing --summary-out"
-
-
-@pytest.mark.tier1
-def test_p1_9_cli_resume_preserves_placement_and_forwards_explicit_overrides(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """P1-9: CLI resume routes omit default placement (so persisted intent wins) and forward explicit overrides."""
-    state_dir = tmp_path / "cli_p19_state"
-    ids = _seed_campaigns(state_dir)
-
-    # Also seed a model-ceiling campaign.
-    kernel = CampaignKernel(state_dir=state_dir)
-    spec_ceil = CampaignSpec(
-        workflow_type=WorkflowType.MODEL_CEILING,
-        campaign_id="camp-ceil-partial",
-        stages=(StageSpec(stage_id="ceiling_eval", stage_order=0),),
-        units=(WorkUnitSpec(unit_id="u_c1", stage_id="ceiling_eval", unit_order=0, params={"sku": "Ascend910_9392"}),),
+    # 2. `calibrate-stack --resume <id>` loads persisted spec cleanly and skips already-succeeded units.
+    rc1, out1, err1 = _invoke(
+        ["calibrate-stack", "--resume", "cal-out-sep", "--state-dir", str(state_dir), "--json"]
     )
-    kernel.run(
-        spec_ceil,
-        lambda _ctx: UnitExecutionResult(
-            state=UnitState.FAILED_RETRYABLE,
-            failure_class=FailureClass.RETRYABLE_TRANSIENT,
-            error_code="TRANSIENT",
-            message="transient",
-        ),
-        install_signal_handlers=False,
-    )
+    assert rc1 == 0, out1
+    doc1 = _parse_result_json(out1, err1)
+    assert doc1["payload"]["campaign_id"] == "cal-out-sep"
+    assert doc1["payload"]["state"] == "SUCCEEDED"
 
-    def _make_summary(cid: str, wf: WorkflowType) -> CampaignSummary:
-        return CampaignSummary(
-            campaign_id=cid,
-            workflow_type=wf,
-            state=CampaignState.SUCCEEDED,
-            exit_code=ExitCode.OK,
-            counts={"total": 1, "succeeded": 1},
-            resume_command=f"mindie-agent workflow resume {cid}",
-        )
-
-    resume_advisor = create_autospec(
-        model_advisor.resume_model_advisor,
-        return_value=_make_summary(ids["partial"], WorkflowType.MODEL_ADVISOR),
+    # 3. `resume <id> --retry-failed --max-failures 2` also resumes persisted campaign cleanly.
+    rc2, out2, err2 = _invoke(
+        ["resume", "cal-out-sep", "--state-dir", str(state_dir), "--retry-failed", "--max-failures", "2", "--json"]
     )
-    resume_ceiling = create_autospec(
-        model_ceiling.resume_model_ceiling,
-        return_value=_make_summary("camp-ceil-partial", WorkflowType.MODEL_CEILING),
-    )
-    monkeypatch.setattr(model_advisor, "resume_model_advisor", resume_advisor)
-    monkeypatch.setattr(model_ceiling, "resume_model_ceiling", resume_ceiling)
+    assert rc2 == 0, out2
+    doc2 = _parse_result_json(out2, err2)
+    assert doc2["payload"]["campaign_id"] == "cal-out-sep"
+    assert doc2["payload"]["state"] == "SUCCEEDED"
 
-    for command, campaign_id, flags, runner, placement in (
-        (["resume"], ids["partial"], [], resume_advisor, {}),
-        (["resume"], ids["partial"], ["--target", "gpu-box"], resume_advisor, {"target": "gpu-box"}),
-        (["resume"], "camp-ceil-partial", ["--local"], resume_ceiling, {"force_local": True}),
-        (["model-advisor", "--resume"], ids["partial"], [], resume_advisor, {}),
-        (["model-advisor", "--resume"], ids["partial"], ["--local"], resume_advisor, {"force_local": True}),
-        (["model-ceiling", "--resume"], "camp-ceil-partial", [], resume_ceiling, {}),
-        (
-            ["model-ceiling", "--resume"],
-            "camp-ceil-partial",
-            ["--target", "solver-host"],
-            resume_ceiling,
-            {"target": "solver-host"},
-        ),
-    ):
-        resume_advisor.reset_mock()
-        resume_ceiling.reset_mock()
-        rc, out, err = _invoke([*command, campaign_id, "--state-dir", str(state_dir), *flags, "--json"])
-        assert rc == ExitCode.OK, out
-        assert _parse_result_json(out, err)["payload"]["campaign_id"] == campaign_id
-        assert runner.call_count == 1
-        assert runner.call_args.args == (campaign_id,)
-        assert runner.call_args.kwargs["options"].state_dir == state_dir
-        overrides = {key: value for key, value in runner.call_args.kwargs.items() if key in ("target", "force_local")}
-        assert overrides == placement
-        assert resume_advisor.call_count + resume_ceiling.call_count == 1
+    # 4. `calibrate-stack --resume` without campaign ID fails closed with exit 2.
+    rc3, out3, err3 = _invoke(["calibrate-stack", "--resume", "--state-dir", str(state_dir), "--json"])
+    assert rc3 == int(ExitCode.USAGE_ERROR)
+    doc3 = _parse_result_json(out3, err3)
+    assert doc3["error_code"] == "INVALID_ARGUMENTS"
 
-    # 7. `workflow resume <profile-capture> --target gpu-box` rejects placement override cleanly (exit 2).
-    rc8, out8, err8 = _invoke(
-        ["resume", ids["ok"], "--state-dir", str(state_dir), "--target", "gpu-box", "--json"]
-    )
-    assert rc8 == int(ExitCode.USAGE_ERROR)
-    doc8 = _parse_result_json(out8, err8)
-    assert doc8["error_code"] == "INVALID_ARGUMENTS"
+    # 5. Schema exposes --summary-out on calibrate-stack.
+    rc_s, out_s, err_s = _invoke(["calibrate-stack", "--schema"])
+    assert rc_s == 0 and err_s == ""
+    schema_doc = json.loads(out_s)
+    flags = {f for opt in schema_doc["options"] for f in opt.get("flags", [])}
+    assert "--summary-out" in flags
 

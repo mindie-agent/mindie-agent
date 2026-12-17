@@ -18,9 +18,11 @@ from mindie_agent.sim.catalog.loading import load_model
 from mindie_agent.sim.catalog.quant import projection_quant
 from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.conservation import verify_state_and_event_invariants
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.projections import bind_gdn_projection_quant
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.model_types import LayerSequence
 from mindie_agent.sim.schema.step import StepRequest
@@ -65,6 +67,11 @@ def _compile(case, *, requests=()):
     if requests and proposals > 0:
         spec = _spec_from_case(case)
         scenario = resolve_scenario(spec, enforce_production_admission=False)
+        if case.model.layer_plans != scenario.model_spec.layer_plans:
+            scenario = replace(
+                scenario,
+                model_spec=replace(scenario.model_spec, layer_plans=case.model.layer_plans),
+            )
         workload_req = (
             VerifyRequest(
                 bs=len(requests), ctx=256, proposal_tokens=proposals,
@@ -74,14 +81,13 @@ def _compile(case, *, requests=()):
             else DecodeRequest(bs=len(requests), ctx=256, request_views=tuple(requests))
         )
         compiled = compile_logical_step(resolve_step(scenario, workload_req))
-        bridge = compiled.build_result.bridge
+        built_graph = compiled.build_result
         spine = CanonicalOriginSpine(
-            bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False,
+            built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)), resource_fusion=False,
         )
         inv = spine.resolve_invocation(
-            bridge.request, environment=compiled.environment, program=compiled.verified_program,
-            request_views=bridge.request_views, scenario=bridge.scenario_contract,
-            quant_plan=bridge.quant_plan, lowering=bridge.lowering_plan,
+            built_graph.request, environment=compiled.environment, program=compiled.verified_program,
+            request_views=dict(built_graph.request.requests_by_replica), scenario=built_graph.deployment.contract,
         )
         assert compiled.physical_plan.verify_work_conservation().value.is_clean
         return spine, compiled.environment, inv, compiled.physical_plan
@@ -139,25 +145,34 @@ def test_shipping_gdn_recoverssm_runs_device_verify_and_grouped_commit(revision,
                  recover_ssm=True, prefix_cache_mode=cache_mode, stack_version=revision.value)
     view = RequestView("req", 3, 256, True, "decode", state_slot=Slot.of(1),
                        draft_proposal_tokens=2, draft_advanced_tokens=2)
-    _, _, invocation, plan = _compile(case, requests=(view,))
+    spine, _, invocation, plan = _compile(case, requests=(view,))
     kernels = plan.kernels_by_rank[0][1]
     verify = [kernel for kernel in kernels if kernel.abi_binding.device_kernel_expansion == (_GDN_VERIFY_KERNEL,)]
     assert len(verify) == 2
-    (commit,) = [kernel for kernel in kernels
-                 if kernel.spec.kind == "recurrent" and kernel.spec.variant == "recover_ssm_commit"]
-    assert commit.spec.recover_ssm.value.num_layers == 2
-    assert commit.spec.state_dtype == state_dtype
-    assert commit.spec.recover_ssm.value.align_mode == ("mrv2_aligned" if cache_mode == "shared" else "none")
-    assert commit.abi_binding.device_kernel_expansion == (
-        "_commit_gdn_state_grouped_kernel" if hardware == _A5 else "_commit_gdn_state_kernel",
-    )
-    assert set(commit.data_deps) == {kernel.occurrence_key[-1] for kernel in verify}
-    assert all("l2norm" not in kernel.occurrence_key[-1] and "delta_gates" not in kernel.occurrence_key[-1]
-               for kernel in kernels)
-    assert sum(op.execution.recurrent.state_contract.text_or() == "state_publish"
-               for op in invocation.logical_graph.nodes_by_rank[0][1]) == 2
-    assert all(effect[0][1].endswith(".recover_ssm_commit") for effect in invocation.program.graph.state_effects
-               if effect[2] == "ssm")
+    for layer_idx, kernel in enumerate(verify):
+        assert kernel.occurrence_key[-1] == f"s0.l{layer_idx}.recover_ssm"
+        assert kernel.spec.kind == "recurrent" and kernel.spec.variant == "recover_ssm_verify"
+        assert kernel.spec.state_dtype == state_dtype
+        assert kernel.spec.recover_ssm.present
+        assert f"s0.l{layer_idx}.gdn" in kernel.data_deps
+    assert all("l2norm" not in kernel.occurrence_key[-1] for kernel in kernels)
+    assert [
+        kernel.abi_binding.device_kernel_expansion
+        for kernel in kernels
+        if kernel.occurrence_key[-1].endswith(".delta_gates")
+    ] == [("fused_gdn_gating_kernel",)] * 2
+    rank0_nodes = invocation.logical_graph.nodes_by_rank[0][1]
+    assert sum(
+        node.semantic_kind == "state_publish" and node.execution.lowering.launch_count.value_or(-1) == 0
+        for node in rank0_nodes
+    ) == 8
+    tx_receipt = verify_state_and_event_invariants(invocation.program.graph)
+    assert tx_receipt.transactions_rolled_back == 4
+    ssm_effects = {effect[0][1] for effect in invocation.program.graph.state_effects if effect[2] == "ssm"}
+    assert ssm_effects == {"s0.l0.recover_ssm", "s0.l1.recover_ssm"}
+    receipt = spine.evaluate(plan)
+    verify_receipts = [rk for rk in receipt.kernels if rk.occurrence_key[-1].endswith(".recover_ssm")]
+    assert len(verify_receipts) == 2 and all(rk.duration_us > 0 for rk in verify_receipts)
 
 
 def test_packed_gqa_output_gate_lowers_to_sigmoid_and_mul():
@@ -167,22 +182,30 @@ def test_packed_gqa_output_gate_lowers_to_sigmoid_and_mul():
     assert gate == [("Sigmoid",), ("Mul",)]
 
 
-@pytest.mark.parametrize(("shared_gate", "fused_level"), [(False, 3), (True, 2)])
-def test_a5_megamoe_mxfp4_conserves_pack_quantize_precision(shared_gate, fused_level):
-    model = load_model("qwen3.5-122b-a10b")
-    model = replace(model, layer_plans=LayerSequence.from_layers(
-        replace(layer, shared_expert_gate=shared_gate) for layer in model.layer_plans
-    ))
-    case = _case(_A5, model=model, layers=1, dp=2, ep=2, concurrency=2,
+@pytest.mark.parametrize(
+    ("model_name", "layers", "moe_layer", "shared_gate", "fused_level"),
+    [("deepseek-v3.2", 4, 3, False, 3), ("qwen3.5-122b-a10b", 1, 0, True, 2)],
+)
+def test_a5_megamoe_mxfp4_conserves_pack_quantize_precision(
+    model_name, layers, moe_layer, shared_gate, fused_level,
+):
+    model = load_model(model_name)
+    assert bool(model.layer_plans[moe_layer].shared_expert_gate) is shared_gate
+    case = _case(_A5, model=model, layers=layers, dp=2, ep=2, concurrency=2,
                  quant="w4a4_mxfp4", enable_fused_mc2=3, installed_providers=["cann_ops_transformer"],
                  stack_version=StackReleasePin.ASCEND_NIGHTLY.value)
     _, _, _, plan = _compile(case)
     for _, kernels in plan.kernels_by_rank:
-        (fused,) = [kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.MegaMoe]
+        fused = [kernel for kernel in kernels if kernel.abi_binding.aclnn_symbol == symbols.MegaMoe][-1]
         assert fused.spec.kind == "moe_dispatch"
         assert fused.spec.fused_mc2_mode == fused_level
         assert fused.spec.dispatch_dtype in {"fp4_e2m1", "mxfp4"}
-        assert any(source.endswith(".pack.quantize") for source in fused.source_logical_ids)
+        assert f"s0.l{moe_layer}.expert_up" in fused.source_logical_ids
+        assert any(
+            kernel.abi_binding.aclnn_symbol == symbols.DynamicMxQuant
+            and kernel.spec.output_dtype == "fp4_e2m1"
+            for kernel in kernels
+        )
 
 
 @pytest.mark.live_npu
@@ -231,8 +254,8 @@ def test_ngram_gdn_recover_ssm_evaluates_the_physical_commit(model):
                        draft_proposal_tokens=2, draft_advanced_tokens=2)
     spine, _, _, plan = _compile(case, requests=(view,))
     receipt = spine.evaluate(plan)
-    commit, = (kernel for kernel in receipt.kernels if kernel.occurrence_key[-1] == "s0.recover_ssm_commit")
-    assert commit.duration_us > 0
+    recover, = (kernel for kernel in receipt.kernels if kernel.occurrence_key[-1] == "s0.l0.recover_ssm")
+    assert recover.duration_us > 0
 
 
 def test_replayssm_opt_in_is_disabled_without_proposals():

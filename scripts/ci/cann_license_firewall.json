@@ -19,9 +19,9 @@
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
-      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "origin_commit": "1cf0eb8b7f46cc9b2ca20d7135314634d536e92f",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
-      "sha256": "02189b8876184cdb215bbeb54c5927e90241bc979c53457f4a3affb9ac797649",
+      "sha256": "bc5f4621e4830917e4e511318d500ed86d44218b65d54ce2f08e055effdbb899",
       "license": "MulanPSL-2.0",
       "clearance": "P0 OSS CANN clean-room review of the C11 simulator arena and event queues"
     },
@@ -43,9 +43,9 @@
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
-      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "origin_commit": "1cf0eb8b7f46cc9b2ca20d7135314634d536e92f",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_coupled.h",
-      "sha256": "c462d7d8a0cfc933c4a85ecc4c564b1be79e72753252b7b524006afa97a139a6",
+      "sha256": "485242b8ea491c272353724c1c384a69c1c2a5bb6f00079054464255f1bfe181",
       "license": "MulanPSL-2.0",
       "clearance": "P0 OSS CANN clean-room review of the C11 coupled resource solver"
     },
@@ -59,9 +59,9 @@
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
-      "origin_commit": "d8b4a0d906e45cd48986790fff03b0d0dd305727",
+      "origin_commit": "1cf0eb8b7f46cc9b2ca20d7135314634d536e92f",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
-      "sha256": "dfb2e6dc692f14baa0e463aee2f9831c9cc119d15b44d3c9087212bc76273592",
+      "sha256": "6f57e57f7f8cafe88214b90210efd8528c736b09a5f9ce5b39f0a336d34346c5",
       "license": "MulanPSL-2.0",
       "clearance": "P0 OSS CANN clean-room review of C11 resource rate calculations"
     },
@@ -104,6 +104,38 @@
       "sha256": "dd322f06ffd8641af5d6337b6f0ad51f58a0b645d4a9ae8bb3a289c6abc502c7",
       "license": "MulanPSL-2.0",
       "clearance": "Pinned first-party sanitizer harness test source"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
+      "sha256": "f95fc3479ac976fe88894932ce4fd38332637bdd19d105be6316bfdcd7b9cd13",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room engine-agnostic Direct-ELF aclrtStream dlopen/dlsym launcher (zero CANN headers)"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/cycle_timer.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/cycle_timer.hpp",
+      "sha256": "e39476630e6d2a60942f58258007ea205b37b2147f1f5c62e608230f74f9b7fa",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room compile-time-gated system-cycle ring recorder header"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/a5_tile_primitives.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/a5_tile_primitives.hpp",
+      "sha256": "c98b35a8234665c979bf044111062d8e12f44ccafaf9cc88851a46c96dbdd6f0",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room Ascend A5 64-bit addressing, ping-pong sync and MX UE8M0 helper header"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/schedule_skeletons.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/schedule_skeletons.hpp",
+      "sha256": "65ba250bce4103697abe873b005fd297d76504ab0978a860cf0f25ff3db72f4a",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room parameterized 4-Op x 5-Schedule MegaKernel control skeleton header"
     }
   ],
   "denied_exact_sha256": [],
@@ -145,6 +177,13 @@
   ],
   "denied_suffix": [
     ".a",
+    ".asc",
+    ".asc.in",
+    ".asc.j2",
+    ".asc.jinja",
+    ".asc.jinja2",
+    ".asc.template",
+    ".asc.tmpl",
     ".bin",
     ".c",
     ".cc",
@@ -171,7 +210,11 @@
     "mindie_agent/sim/prediction/runtime/_engine_accel_matrix.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_rates.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
-    "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h"
+    "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
+    "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
+    "mindie_agent/kernel/native/cycle_timer.hpp",
+    "mindie_agent/kernel/native/a5_tile_primitives.hpp",
+    "mindie_agent/kernel/native/schedule_skeletons.hpp"
   ],
   "terms_sha256": "89b1c114df62cfd183004f38d18d07f186436c3b37203dd69c3e84becf9d2282"
 }

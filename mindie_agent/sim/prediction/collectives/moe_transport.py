@@ -26,19 +26,29 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol, runtime_checkable
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.hub_contracts import (
     MoeTransportBindingContract,
     ResolvedAbiCapability,
 )
-from mindie_agent.sim.ir.leaf_linkage import RoutingRealizationContract
+from mindie_agent.sim.ir.leaf_linkage import (
+    RoutingAllocationBasis,
+    RoutingApplicabilityScope,
+    RoutingPolicyKind,
+    RoutingRealizationContract,
+    RoutingRealizationMode,
+)
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
 from mindie_agent.sim.ir.op_contracts import (
-    ControlEdgeRecord,
     OpQuantContract,
 )
-from mindie_agent.sim.ir.op_enums import MoeTransportKind, NumericFormat
+from mindie_agent.sim.ir.op_enums import (
+    MoeExpectedPairing,
+    MoeRoutingBasis,
+    MoeTransportKind,
+    NumericFormat,
+)
 from mindie_agent.sim.ir.op_extended_contracts import (
     LogicalAbiDeclaration,
     Mc2RoutingDeclaration,
@@ -46,8 +56,19 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.fusion_regions import lookup_or
-from mindie_agent.sim.prediction.sharding.routing import ExplicitTokenRouting, SourceForceEplb
+from mindie_agent.sim.prediction.sharding.routing import (
+    ContinuousBalancedRouting,
+    ExplicitTokenRouting,
+    GroupedBalancedRouting,
+    SourceForceEplb,
+    continuous_balanced_ledger,
+    grouped_balanced_ledger,
+)
+from mindie_agent.sim.prediction.sharding.routing import (
+    ledger as force_eplb_ledger,
+)
 from mindie_agent.sim.prediction.sharding.sequence_parallel import SequenceParallelPlan
+from mindie_agent.sim.prediction.ssa.params import SsaOpSpec
 from mindie_agent.sim.schema.common import (
     ModelingError,
     align_up,
@@ -89,16 +110,6 @@ class TokenPartitionView(Protocol):
     def valid_per_rank(self) -> tuple[int, ...]: ...
 
     def expected_traffic(self, top_k: int) -> SourceTrafficView: ...
-
-
-def _dedup_strs(items: Sequence[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(items, True))
-
-
-def _node_control_order(node: LogicalOpNode) -> tuple[str, ...]:
-    if node.ports.control_edges.present:
-        return tuple(edge.predecessor.value for edge in node.ports.control_edges.value)
-    return node.control_deps
 
 
 def bind_moe_transport_logical(node: LogicalOpNode, runtime: Software, abi: ResolvedAbiCapability) -> MoeTransportBindingContract:
@@ -149,46 +160,6 @@ def source_issuance(
     else:
         issued = tokens
     return source_traffic, issued
-
-
-def reorder_overlapped_shared_logical(nodes: Sequence[LogicalOpNode], *, staged_prefix: str = "") -> tuple[LogicalOpNode, ...]:
-    """Place shared SSA nodes at the routed milestones exposed by staged MC2."""
-    node_list = list(nodes)
-    shared_nodes = [n for n in node_list if n.stream == "shared_stream"]
-    if not shared_nodes:
-        return tuple(node_list)
-    routed = [n for n in node_list if n.stream != "shared_stream"]
-    shared_ids = {n.op_id for n in shared_nodes}
-    shared_ext_deps = {d for n in shared_nodes for d in n.data_deps if d not in shared_ids}
-    first_consumer = next((i for i, n in enumerate(routed) if any(d in shared_ids for d in n.data_deps)), len(routed))
-    last_producer = max((i for i, n in enumerate(routed) if n.op_id in shared_ext_deps), default=-1)
-    if last_producer >= first_consumer:
-        return tuple(node_list)
-    dispatch_index = next((i for i, n in enumerate(routed) if n.execution.moe.ffn_role == Slot.of("expert_dispatch") or n.semantic_kind == "alltoall"), len(routed))
-    insert_index = max(last_producer + 1, min(dispatch_index, first_consumer))
-    if not staged_prefix:
-        return tuple(routed[:insert_index] + shared_nodes + routed[insert_index:])
-    routed_indices = {n.op_id: i for i, n in enumerate(routed)}
-    prefix = staged_prefix + "."
-    gate, down = prefix + "shared.gate_up", prefix + "shared.down"
-    milestones = {gate: prefix + "router", down: prefix + "expert_down"}
-    ordered: list[LogicalOpNode] = []
-    cursor = 0
-    for node in shared_nodes:
-        milestone = milestones.get(node.op_id) or (prefix + "expert_act" if gate in node.data_deps else None)
-        index = routed_indices.get(milestone) if milestone is not None else None
-        if milestone is not None and index is not None and index < first_consumer:
-            insert_index = max(insert_index, index + 1)
-            if milestone not in _node_control_order(node):
-                node = replace(
-                    node, control_deps=_dedup_strs((*node.control_deps, milestone)),
-                    ports=replace(node.ports, control_edges=Slot.of((*node.ports.control_edges.value_or(()), ControlEdgeRecord(NodeId(milestone))))),
-                )
-        ordered.extend(routed[cursor:insert_index])
-        ordered.append(node)
-        cursor = insert_index
-    ordered.extend(routed[cursor:])
-    return tuple(ordered)
 
 
 def _moe_ancestors_and_descendants_logical(
@@ -320,13 +291,17 @@ class MoeEpTokenPartition:
     uses_right_to_tp: bool
 
 
+MoeAllocationLedger = SourceForceEplb | ContinuousBalancedRouting | GroupedBalancedRouting
+
+
 @dataclass(frozen=True, slots=True)
 class MoeEpLoadEstimate:
-    """Resolved EP received-row count and active-expert moment for grouped MoE."""
+    """Resolved EP received-row count, active-expert moment, and optional unified allocation ledger."""
 
     received_rows: int
     expected_active_experts: float
     is_probabilistic: bool
+    allocation_ledger: MoeAllocationLedger | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +323,13 @@ class Mc2StagedSpecBundle:
     scale_group: int
 
 
+def resolve_ep_owner(*, ep: int, dp: int, replica: int) -> int:
+    """Map a DP replica to the leading EP rank of its ordered TP lanes."""
+    if dp > 1 and ep > dp and ep % dp == 0:
+        return (replica * (ep // dp)) % ep
+    return replica % max(1, ep)
+
+
 def resolve_ep_token_partition(
     *,
     ep: int,
@@ -357,17 +339,24 @@ def resolve_ep_token_partition(
     active_tokens: int,
     capture_padded_tokens: int,
     views_by_replica: Mapping[int, tuple[RequestView, ...]] | None = None,
+    input_sharded: bool = False,
+    allocated_dp_rows: tuple[int, ...] = (),
 ) -> MoeEpTokenPartition:
     """Resolve per-rank token counts across DP-replicated and right-to-TP EP layouts."""
+    def valid_chunk_rows(valid: int, allocated: int) -> tuple[int, ...]:
+        # Runner padding after a ReduceScatter cannot move valid rows between TP lanes.
+        width = math.ceil(valid / tp) if input_sharded else allocated
+        return tuple(max(0, min(width, valid - lane * width)) for lane in range(tp))
+
     padded = max(active_tokens, capture_padded_tokens)
     if ep <= 1:
         return MoeEpTokenPartition(padded, active_tokens, active_tokens, (active_tokens,), (padded,), False)
     if dp <= 1 and tp > 1:
         local_alloc = max(1, math.ceil(padded / tp))
-        valid_tp = tuple(max(0, min(local_alloc, active_tokens - lane * local_alloc)) for lane in range(tp))
+        valid_tp = valid_chunk_rows(active_tokens, local_alloc)
         valid_ep = tuple(valid_tp[rank % tp] for rank in range(ep))
         alloc_ep = (local_alloc,) * ep
-        return MoeEpTokenPartition(local_alloc, valid_tp[replica % tp], active_tokens, valid_ep, alloc_ep, True)
+        return MoeEpTokenPartition(local_alloc, valid_tp[replica % tp], sum(valid_ep), valid_ep, alloc_ep, True)
     dp_rows: tuple[int, ...]
     if views_by_replica and len(views_by_replica) == dp:
         dp_rows = tuple(
@@ -376,21 +365,29 @@ def resolve_ep_token_partition(
         )
     else:
         dp_rows = (active_tokens,) * max(1, dp)
+    if allocated_dp_rows:
+        if (len(allocated_dp_rows) != dp or not 0 <= replica < dp or allocated_dp_rows[replica] != padded
+                or any(cap < count for cap, count in zip(allocated_dp_rows, dp_rows, strict=True))):
+            raise ModelingError(f"moe_invalid_dp_allocation:{replica}:{dp_rows}:{allocated_dp_rows}:{padded}")
+    else:
+        allocated_dp_rows = tuple(
+            max(padded, count) if rank == replica else count for rank, count in enumerate(dp_rows)
+        )
     if tp <= 1 or ep == dp:
-        valid_ep = dp_rows if len(dp_rows) == ep else tuple(dp_rows[rank % len(dp_rows)] for rank in range(ep))
-        alloc_ep = tuple(padded if rank == replica % ep else count for rank, count in enumerate(valid_ep))
-        return MoeEpTokenPartition(padded, active_tokens, sum(dp_rows), valid_ep, alloc_ep, False)
+        valid_ep = tuple(dp_rows[rank % dp] for rank in range(ep))
+        alloc_ep = tuple(allocated_dp_rows[rank % dp] for rank in range(ep))
+        local = replica % dp
+        return MoeEpTokenPartition(allocated_dp_rows[local], dp_rows[local], sum(valid_ep), valid_ep, alloc_ep, False)
     valid_list: list[int] = []
     alloc_list: list[int] = []
-    for rep_idx, rep_tokens in enumerate(dp_rows):
-        rep_alloc = max(1, math.ceil((padded if rep_idx == replica % dp else rep_tokens) / tp))
-        for lane in range(tp):
-            valid_list.append(max(0, min(rep_alloc, rep_tokens - lane * rep_alloc)))
-            alloc_list.append(rep_alloc)
+    for rep_tokens, allocation in zip(dp_rows, allocated_dp_rows, strict=True):
+        rep_alloc = max(1, math.ceil(allocation / tp))
+        valid_list.extend(valid_chunk_rows(rep_tokens, rep_alloc))
+        alloc_list.extend((rep_alloc,) * tp)
     valid_ep = tuple(valid_list[rank % len(valid_list)] for rank in range(ep))
     alloc_ep = tuple(alloc_list[rank % len(alloc_list)] for rank in range(ep))
-    my_rank = replica % ep
-    return MoeEpTokenPartition(alloc_ep[my_rank], valid_ep[my_rank], sum(dp_rows), valid_ep, alloc_ep, True)
+    my_rank = resolve_ep_owner(ep=ep, dp=dp, replica=replica)
+    return MoeEpTokenPartition(alloc_ep[my_rank], valid_ep[my_rank], sum(valid_ep), valid_ep, alloc_ep, True)
 
 
 def _straggler_ep_moments(
@@ -435,9 +432,68 @@ def resolve_ep_load_estimate(
     force_eplb_active: bool,
     total_redundant_slots: int,
     probabilistic_allowed: bool,
+    routing_assumption: Literal["probabilistic", "continuous_balanced", "grouped_balanced"] = "probabilistic",
+    routing_phase: int = 0,
+    ep_rank: int = 0,
+    physical_experts: int = 0,
 ) -> MoeEpLoadEstimate:
-    """Resolve slowest-rank received rows and active experts for grouped MoE."""
+    """Resolve slowest-rank received rows and unified integer allocation ledger for grouped MoE."""
     del model, schema_parallel
+    experts_n = physical_experts if physical_experts > 0 else (plan.num_experts + total_redundant_slots)
+    owner = ep_rank % max(1, ep)
+    can_build_ledger = (
+        ep > 1
+        and experts_n > 0
+        and experts_n % ep == 0
+        and 0 < top_k <= experts_n
+        and len(partition.valid_rows_by_rank) == ep
+        and len(partition.allocated_rows_by_rank) == ep
+    )
+    if can_build_ledger and force_eplb_active and partition.allocated_rows_by_rank[owner] > 0:
+        src_ledger = force_eplb_ledger(
+            experts_n, ep, top_k, partition.allocated_rows_by_rank[owner],
+            sum(partition.valid_rows_by_rank),
+            valid_by_rank=partition.valid_rows_by_rank,
+            allocated_by_rank=partition.allocated_rows_by_rank,
+            owner=owner,
+        )
+        return MoeEpLoadEstimate(
+            received_rows=sum(src_ledger.local_expert_rows),
+            expected_active_experts=float(src_ledger.active),
+            is_probabilistic=False,
+            allocation_ledger=src_ledger,
+        )
+    if can_build_ledger and not force_eplb_active and routing_assumption == "grouped_balanced":
+        groups_used = plan.router_group_topk if plan.router_group_topk > 0 else min(top_k, ep)
+        if top_k % groups_used != 0:
+            groups_used = min(top_k, ep)
+        max_groups = plan.router_group_topk if plan.router_group_topk > 0 else groups_used
+        grp_ledger = grouped_balanced_ledger(
+            experts_n, ep, top_k, partition.valid_rows_by_rank,
+            groups_used=groups_used,
+            max_groups=max_groups,
+            allocated_by_rank=partition.allocated_rows_by_rank,
+            owner=owner,
+        )
+        active_cnt = sum(1 for c in grp_ledger.local_expert_rows if c > 0)
+        return MoeEpLoadEstimate(
+            received_rows=sum(grp_ledger.local_expert_rows),
+            expected_active_experts=float(active_cnt),
+            is_probabilistic=False,
+            allocation_ledger=grp_ledger,
+        )
+    if can_build_ledger and not force_eplb_active and routing_assumption == "continuous_balanced":
+        bal_ledger = continuous_balanced_ledger(
+            experts_n, ep, top_k, partition.valid_rows_by_rank,
+            allocated_by_rank=partition.allocated_rows_by_rank,
+            phase=routing_phase, owner=owner,
+        )
+        return MoeEpLoadEstimate(
+            received_rows=sum(bal_ledger.local_expert_rows),
+            expected_active_experts=float(bal_ledger.active),
+            is_probabilistic=False,
+            allocation_ledger=bal_ledger,
+        )
     if ep > 1 and probabilistic_allowed and not force_eplb_active and total_redundant_slots == 0:
         local_experts = max(1, plan.num_experts // ep)
         recv_f, active_f = _straggler_ep_moments(plan.num_experts, top_k, ep, partition.global_valid_tokens, local_experts)
@@ -446,7 +502,20 @@ def resolve_ep_load_estimate(
             expected_active_experts=active_f,
             is_probabilistic=True,
         )
-    balanced_rows = max(1, partition.local_allocated_tokens * top_k)
+    if can_build_ledger and not force_eplb_active:
+        bal_ledger = continuous_balanced_ledger(
+            experts_n, ep, top_k, partition.valid_rows_by_rank,
+            allocated_by_rank=partition.allocated_rows_by_rank,
+            phase=routing_phase, owner=owner,
+        )
+        recv_rows = sum(bal_ledger.local_expert_rows)
+        return MoeEpLoadEstimate(
+            received_rows=recv_rows if sum(partition.valid_rows_by_rank) > 0 else max(1, recv_rows),
+            expected_active_experts=float(bal_ledger.active),
+            is_probabilistic=False,
+            allocation_ledger=bal_ledger,
+        )
+    balanced_rows = max(1, (partition.global_valid_tokens * top_k + max(1, ep) - 1) // max(1, ep))
     return MoeEpLoadEstimate(
         received_rows=balanced_rows,
         expected_active_experts=float(balanced_rows),
@@ -463,7 +532,7 @@ def _a5_framed_packet_bytes(payload_bytes: int, scale_bytes: int, *, is_dispatch
 
 def build_mc2_staged_bundle(
     *,
-    arch_family: str,
+    mc2_uses_v3: bool,
     ep: int,
     hidden: int,
     top_k: int,
@@ -476,9 +545,17 @@ def build_mc2_staged_bundle(
     is_mx: bool,
     partition: MoeEpTokenPartition,
     load: MoeEpLoadEstimate,
+    routing_contract: RoutingRealizationContract | None = None,
+    mc2_global_bs: int | None = None,
 ) -> Mc2StagedSpecBundle:
     """Build exact Arch35 fullmesh or Arch22 V2 MC2 routing declarations and buffer geometry."""
-    is_a5 = arch_family == "A5"
+    if partition.valid_rows_by_rank and sum(partition.valid_rows_by_rank) != partition.global_valid_tokens:
+        raise ModelingError("mc2_staged_partition_valid_tokens_conservation_mismatch")
+    if routing_contract is not None and partition.valid_rows_by_rank:
+        expected_slots = sum(partition.valid_rows_by_rank) * top_k
+        if routing_contract.drop_pad_mode == "dropless" and routing_contract.global_routed_tokens != expected_slots:
+            raise ModelingError("mc2_staged_routing_contract_valid_slots_mismatch")
+    is_a5 = mc2_uses_v3
     if is_a5 and is_mx and quant_act_dtype == DTypeCode.FP8_E4M3:
         d_quant: Mc2DispatchQuant = "mx"
         payload_dt = DTypeCode.FP8_E4M3
@@ -488,7 +565,12 @@ def build_mc2_staged_bundle(
     else:
         d_quant = "none"
         payload_dt = act_dtype
-    recv_rows = load.received_rows
+    exact_peers = (
+        routing_contract.peer_assignment_rows
+        if (routing_contract is not None and routing_contract.peer_assignment_rows)
+        else ()
+    )
+    recv_rows = routing_contract.local_received_tokens if (exact_peers and routing_contract is not None) else load.received_rows
     disp_payload_b = round(hidden * dtype_bytes(payload_dt.value))
     disp_scale_row_b = (hidden // _MX_DISPATCH_GROUP) if d_quant == "mx" else (_FP32_BYTES if d_quant == "per_token_int8" else 0)
     if is_a5:
@@ -496,22 +578,45 @@ def build_mc2_staged_bundle(
         d_pkt_b = _a5_framed_packet_bytes(disp_payload_b, disp_scale_row_b, is_dispatch=True)
         comb_payload_b = hidden if combine_mode == _MX_E4M3_COMBINE_MODE else round(hidden * dtype_bytes(act_dtype.value))
         c_pkt_b = _a5_framed_packet_bytes(comb_payload_b, 0, is_dispatch=False)
-        src_vals = tuple(float(rows * top_k) for rows in partition.valid_rows_by_rank)
-        total_src = sum(src_vals)
-        dst_vals = (total_src / float(ep),) * ep if total_src > 0.0 else (0.0,) * ep
-        fwd_mat = tuple(
-            tuple(
-                (src_vals[s] * dst_vals[d] / total_src * float(d_pkt_b)) if total_src > 0.0 else 0.0
-                for d in range(ep)
+        if exact_peers:
+            fwd_mat = tuple(
+                tuple(0.0 if s == d else float(exact_peers[s][d] * d_pkt_b) for d in range(ep))
+                for s in range(ep)
             )
-            for s in range(ep)
-        )
-        bwd_mat = tuple(
-            tuple(
-                (src_vals[d] * dst_vals[s] / total_src * float(c_pkt_b)) if total_src > 0.0 else 0.0
-                for d in range(ep)
+            bwd_mat = tuple(
+                tuple(0.0 if s == d else float(exact_peers[d][s] * c_pkt_b) for d in range(ep))
+                for s in range(ep)
             )
-            for s in range(ep)
+            basis_val: MoeRoutingBasis = (
+                "source_cursor_and_active_mask_exact_integer_matrix"
+                if (routing_contract is not None and routing_contract.routing_policy == "source_force_eplb")
+                else "continuous_cursor_exact_integer_matrix"
+            )
+            pairing_val: MoeExpectedPairing = "source"
+        else:
+            src_vals = tuple(float(rows * top_k) for rows in partition.valid_rows_by_rank)
+            total_src = sum(src_vals)
+            dst_vals = (total_src / float(ep),) * ep if total_src > 0.0 else (0.0,) * ep
+            fwd_mat = tuple(
+                tuple(
+                    (src_vals[s] * dst_vals[d] / total_src * float(d_pkt_b)) if total_src > 0.0 else 0.0
+                    for d in range(ep)
+                )
+                for s in range(ep)
+            )
+            bwd_mat = tuple(
+                tuple(
+                    (src_vals[d] * dst_vals[s] / total_src * float(c_pkt_b)) if total_src > 0.0 else 0.0
+                    for d in range(ep)
+                )
+                for s in range(ep)
+            )
+            basis_val = "uniform_peer_payload"
+            pairing_val = "conditional_uniform_destination"
+        eff_global_bs = (
+            mc2_global_bs
+            if mc2_global_bs is not None
+            else (0 if partition.valid_rows_by_rank != partition.allocated_rows_by_rank else partition.local_allocated_tokens * ep)
         )
         capacity = max(recv_rows, partition.local_allocated_tokens * ep * min(local_physical_experts, top_k))
         assist_words = max(partition.local_allocated_tokens * top_k, capacity * _MC2_ASSIST_WORDS_PER_SLOT)
@@ -531,25 +636,29 @@ def build_mc2_staged_bundle(
         fwd_phase = Mc2RoutingDeclaration(
             kind=Slot.of("dispatch"), width=Slot.of(hidden), dtype=Slot.of(act_dtype),
             payload_dtype=Slot.of(payload_dt), experts=Slot.of(logical_experts), ep=Slot.of(ep), top_k=Slot.of(top_k),
+            global_bs=Slot.of(eff_global_bs),
             source_tokens=Slot.of(float(partition.local_allocated_tokens)),
             valid_source_tokens=Slot.of(float(partition.local_valid_tokens)),
             source_assignments=Slot.of(float(partition.local_valid_tokens * top_k)),
             received_assignments=Slot.of(float(recv_rows)),
             dispatch_quant=Slot.of(d_quant), route_reverse=Slot.of(False),
-            payload_basis=Slot.of("uniform_peer_payload"),
-            moe_expected_pairing=Slot.of("conditional_uniform_destination"),
+            payload_basis=Slot.of(basis_val),
+            moe_expected_pairing=Slot.of(pairing_val),
+            route_matrix=exact_peers,
             route_matrix_bytes=fwd_mat,
         )
         bwd_phase = Mc2RoutingDeclaration(
             kind=Slot.of("combine"), width=Slot.of(hidden), dtype=Slot.of(act_dtype),
             experts=Slot.of(logical_experts), ep=Slot.of(ep), top_k=Slot.of(top_k),
+            global_bs=Slot.of(eff_global_bs),
             source_tokens=Slot.of(float(partition.local_valid_tokens)),
             valid_source_tokens=Slot.of(float(partition.local_valid_tokens)),
             source_assignments=Slot.of(float(recv_rows)),
             received_assignments=Slot.of(float(partition.local_valid_tokens * top_k)),
             comm_quant_mode=Slot.of(combine_mode), route_reverse=Slot.of(True),
-            payload_basis=Slot.of("uniform_peer_payload"),
-            moe_expected_pairing=Slot.of("conditional_uniform_destination"),
+            payload_basis=Slot.of(basis_val),
+            moe_expected_pairing=Slot.of(pairing_val),
+            route_matrix=exact_peers,
             route_matrix_bytes=bwd_mat,
         )
         disp_kind = op_enums.parse_moe_transport_kind(f"arch35_fullmesh_{d_quant}")
@@ -563,13 +672,24 @@ def build_mc2_staged_bundle(
 
     disp_wire_row = disp_payload_b + disp_scale_row_b + _A3_TRIPLE_META_BYTES
     comb_wire_row = round(hidden * dtype_bytes(act_dtype.value))
-    global_bs = partition.local_allocated_tokens * ep
-    capacity_a3 = max(recv_rows, global_bs * min(local_physical_experts, top_k))
+    alloc_global_bs = partition.local_allocated_tokens * ep
+    global_bs = mc2_global_bs if mc2_global_bs is not None else alloc_global_bs
+    capacity_a3 = max(recv_rows, alloc_global_bs * min(local_physical_experts, top_k))
     assist_a3 = max(partition.local_allocated_tokens * top_k, capacity_a3 * _MC2_ASSIST_WORDS_PER_SLOT)
-    fwd_peer = (float(partition.local_valid_tokens * top_k) / float(ep)) * float(disp_wire_row)
-    bwd_peer = (float(recv_rows) / float(ep)) * float(comb_wire_row)
-    fwd_mat_a3 = tuple(tuple(0.0 if s == d else fwd_peer for d in range(ep)) for s in range(ep))
-    bwd_mat_a3 = tuple(tuple(0.0 if s == d else bwd_peer for d in range(ep)) for s in range(ep))
+    if exact_peers:
+        fwd_mat_a3 = tuple(
+            tuple(0.0 if s == d else float(exact_peers[s][d] * disp_wire_row) for d in range(ep))
+            for s in range(ep)
+        )
+        bwd_mat_a3 = tuple(
+            tuple(0.0 if s == d else float(exact_peers[d][s] * comb_wire_row) for d in range(ep))
+            for s in range(ep)
+        )
+    else:
+        fwd_peer = (float(partition.local_valid_tokens * top_k) / float(ep)) * float(disp_wire_row)
+        bwd_peer = (float(recv_rows) / float(ep)) * float(comb_wire_row)
+        fwd_mat_a3 = tuple(tuple(0.0 if s == d else fwd_peer for d in range(ep)) for s in range(ep))
+        bwd_mat_a3 = tuple(tuple(0.0 if s == d else bwd_peer for d in range(ep)) for s in range(ep))
     if d_quant == "per_token_int8":
         sc_dt_a3: Slot[DTypeCode] = Slot.of(DTypeCode.FP32)
         sc_shape_a3: tuple[int, ...] = (recv_rows,)
@@ -585,7 +705,7 @@ def build_mc2_staged_bundle(
         valid_source_tokens=Slot.of(float(partition.local_valid_tokens)),
         source_assignments=Slot.of(float(partition.local_valid_tokens * top_k)),
         received_assignments=Slot.of(float(recv_rows)),
-        dispatch_quant=Slot.of(d_quant), route_matrix_bytes=fwd_mat_a3,
+        dispatch_quant=Slot.of(d_quant), route_matrix=exact_peers, route_matrix_bytes=fwd_mat_a3,
     )
     bwd_a3 = Mc2RoutingDeclaration(
         kind=Slot.of("combine"), width=Slot.of(hidden), input_dtype=Slot.of(act_dtype),
@@ -595,7 +715,7 @@ def build_mc2_staged_bundle(
         valid_source_tokens=Slot.of(float(partition.local_valid_tokens)),
         source_assignments=Slot.of(float(partition.local_valid_tokens * top_k)),
         received_assignments=Slot.of(float(recv_rows)),
-        dispatch_quant=Slot.of(d_quant), route_matrix_bytes=bwd_mat_a3,
+        dispatch_quant=Slot.of(d_quant), route_matrix=exact_peers, route_matrix_bytes=bwd_mat_a3,
     )
     return Mc2StagedSpecBundle(
         forward_phase=fwd_a3, backward_phase=bwd_a3,
@@ -606,8 +726,8 @@ def build_mc2_staged_bundle(
     )
 
 
-def patch_mc2_staged_node(
-    node: LogicalOpNode,
+def bind_mc2_staged_node_contracts(
+    node: SsaOpSpec,
     *,
     ep: int,
     ep_rank: int,
@@ -618,7 +738,7 @@ def patch_mc2_staged_node(
     bundle: Mc2StagedSpecBundle,
     act_dtype: DTypeCode,
     partition: MoeEpTokenPartition,
-) -> LogicalOpNode:
+) -> SsaOpSpec:
     """Attach canonical Arch22/Arch35 staged MC2 phase, quant, and port contracts."""
     nk = Slot.of(SymbolName(native_sym))
     base_abi = node.logical_attrs.abi.value_or(LogicalAbiDeclaration())
@@ -689,6 +809,203 @@ def patch_mc2_staged_node(
     )
 
 
+def _build_ledger_routing_realization(
+    *,
+    eff_ledger: MoeAllocationLedger,
+    stage: int,
+    layer_idx: int,
+    role: str,
+    ep: int,
+    owner: int,
+    logical_experts: int,
+    physical_experts: int,
+    total_redundant_slots: int,
+    top_k: int,
+    tokens: int,
+    verify_width: int,
+    padded_transport_tokens: int | None,
+) -> RoutingRealizationContract:
+    """Build exact-ledger ``RoutingRealizationContract`` preserving full five-way slot accounting."""
+    rank_banks = eff_ledger.rank_expert_rows
+    loc_group = rank_banks[owner]
+    loc_recv = sum(loc_group)
+    rank_totals = tuple(sum(bank) for bank in rank_banks)
+    global_routed = sum(rank_totals)
+    mean_recv = float(global_routed) / float(ep)
+    max_recv = max(rank_totals)
+    heaviest_idx = rank_totals.index(max_recv)
+    skew = (float(max_recv) / mean_recv) if mean_recv > 0.0 else 1.0
+    peer_rows = eff_ledger.peer_assignments
+    src_assigns = tuple(sum(row) for row in peer_rows)
+    dedup_rows, dedup_red = eff_ledger.deduplicated_peer_traffic()
+    src_valid = eff_ledger.valid_tokens_per_rank
+    src_alloc = eff_ledger.allocated_by_rank or (tokens,) * ep
+    valid_slots_vec = tuple(v * top_k for v in src_valid) if len(src_valid) == ep else src_assigns
+    valid_slots_total = sum(valid_slots_vec)
+    alloc_slots_vec = tuple(a * top_k for a in src_alloc) if len(src_alloc) == ep else ()
+    capacity_slots_total = sum(alloc_slots_vec)
+    padded_slots_total = (
+        padded_transport_tokens * top_k
+        if padded_transport_tokens is not None
+        else capacity_slots_total
+    )
+    dup_sends = max(0, sum(src_assigns) - sum(sum(row) for row in dedup_rows)) if (peer_rows and dedup_rows) else 0
+    policy: RoutingPolicyKind
+    alloc_basis: RoutingAllocationBasis
+    app_scope: RoutingApplicabilityScope
+    if isinstance(eff_ledger, SourceForceEplb):
+        policy = "source_force_eplb"
+        alloc_basis = "source_force_eplb_cursor"
+        app_scope = "force_eplb_source_ledger"
+        contract_id = f"{stage}:{layer_idx}:{role}:force_eplb:{ep}:r{total_redundant_slots}"
+    elif isinstance(eff_ledger, GroupedBalancedRouting):
+        policy = "balanced"
+        alloc_basis = "grouped_balanced_cursor"
+        app_scope = "balanced_expert_ledger"
+        suffix = f":r{total_redundant_slots}" if total_redundant_slots > 0 else ""
+        contract_id = f"{stage}:{layer_idx}:{role}:grouped_balanced_ep:{ep}{suffix}"
+    else:
+        policy = "balanced"
+        alloc_basis = "continuous_balanced_cursor"
+        app_scope = "balanced_expert_ledger"
+        suffix = f":r{total_redundant_slots}" if total_redundant_slots > 0 else ""
+        contract_id = f"{stage}:{layer_idx}:{role}:continuous_balanced_ep:{ep}{suffix}"
+    return RoutingRealizationContract(
+        contract_id=contract_id,
+        routing_policy=policy,
+        ep_world_size=ep,
+        num_logical_experts=logical_experts,
+        num_physical_experts=physical_experts,
+        redundant_slots=total_redundant_slots,
+        top_k=top_k,
+        global_routed_tokens=global_routed,
+        local_input_tokens=tokens,
+        local_received_tokens=loc_recv,
+        per_expert_token_counts=loc_group,
+        active_experts_per_rank=sum(1 for count in loc_group if count > 0),
+        mean_rank_received_tokens=mean_recv,
+        max_rank_received_tokens=max_recv,
+        straggler_skew_ratio=skew,
+        straggler_rank_token_counts=rank_banks[heaviest_idx],
+        is_draft_layer=role == "draft",
+        verify_width=verify_width,
+        valid_tokens=eff_ledger.valid_global_tokens,
+        uniform_source_assignments=valid_slots_vec,
+        peer_assignment_rows=peer_rows,
+        deduplicated_peer_rows=dedup_rows,
+        deduplicated_combine_reductions=dedup_red,
+        source_valid_tokens=src_valid,
+        source_allocated_tokens=src_alloc,
+        allocation_basis=alloc_basis,
+        valid_slots=valid_slots_total,
+        source_valid_slots=valid_slots_vec,
+        capacity_slots=capacity_slots_total,
+        source_allocated_slots=alloc_slots_vec,
+        padded_transport_slots=max(valid_slots_total, padded_slots_total),
+        duplicate_send_slots=dup_sends,
+        dropped_routed_tokens=0,
+        realization_mode="exact_routing",
+        applicability_scope=app_scope,
+    )
+
+
+def _build_probabilistic_or_uniform_routing_realization(
+    *,
+    stage: int,
+    layer_idx: int,
+    role: str,
+    ep: int,
+    logical_experts: int,
+    physical_experts: int,
+    total_redundant_slots: int,
+    top_k: int,
+    tokens: int,
+    group_rows: tuple[int, ...],
+    verify_width: int,
+    valid_rank_tokens: tuple[int, ...],
+    allocated_rank_tokens: tuple[int, ...],
+    padded_transport_tokens: int | None,
+    is_probabilistic: bool,
+    peak_groups: tuple[int, ...],
+) -> RoutingRealizationContract:
+    """Build globally valid-slot conserved ``RoutingRealizationContract`` without silent skewed uniformization."""
+    routed_rows = sum(group_rows)
+    active_experts = sum(1 for count in group_rows if count > 0)
+    source_valid = valid_rank_tokens if len(valid_rank_tokens) == ep else (tokens,) * ep
+    source_alloc = allocated_rank_tokens if len(allocated_rank_tokens) == ep else source_valid
+    valid_global = sum(source_valid)
+    valid_slots_vec = tuple(v * top_k for v in source_valid)
+    valid_slots_total = sum(valid_slots_vec)
+    alloc_slots_vec = tuple(a * top_k for a in source_alloc)
+    capacity_slots_total = sum(alloc_slots_vec)
+    padded_slots_total = (
+        padded_transport_tokens * top_k
+        if padded_transport_tokens is not None
+        else capacity_slots_total
+    )
+    mean_received = (float(valid_slots_total) / float(ep)) if ep > 0 else float(routed_rows)
+    max_received = max(routed_rows, sum(peak_groups), math.ceil(mean_received))
+    skew_ratio = (float(max_received) / mean_received) if mean_received > 0.0 else 1.0
+    is_uniform_exact = (
+        not is_probabilistic
+        and len(set(source_valid)) <= 1
+        and source_valid == source_alloc
+        and routed_rows * ep == valid_slots_total
+        and padded_slots_total == valid_slots_total
+    )
+    policy: RoutingPolicyKind
+    alloc_basis: RoutingAllocationBasis
+    realization_mode: RoutingRealizationMode
+    app_scope: RoutingApplicabilityScope
+    suffix = f":r{total_redundant_slots}" if total_redundant_slots > 0 else ""
+    if is_uniform_exact:
+        policy = "balanced"
+        alloc_basis = "uniform_balanced"
+        realization_mode = "exact_routing"
+        app_scope = "synthetic_uniform_test"
+        contract_id = f"{stage}:{layer_idx}:{role}:balanced_ep:{ep}{suffix}"
+    else:
+        policy = "skewed" if len(set(source_valid)) > 1 else "balanced"
+        alloc_basis = "probabilistic_ep_estimate"
+        realization_mode = "probabilistic_estimate"
+        app_scope = "probabilistic_straggler_ep_bound"
+        contract_id = f"{stage}:{layer_idx}:{role}:probabilistic_ep:{ep}{suffix}"
+    return RoutingRealizationContract(
+        contract_id=contract_id,
+        routing_policy=policy,
+        ep_world_size=ep,
+        num_logical_experts=logical_experts,
+        num_physical_experts=physical_experts,
+        redundant_slots=total_redundant_slots,
+        top_k=top_k,
+        global_routed_tokens=valid_slots_total,
+        local_input_tokens=tokens,
+        local_received_tokens=routed_rows,
+        per_expert_token_counts=group_rows,
+        active_experts_per_rank=active_experts,
+        mean_rank_received_tokens=mean_received,
+        max_rank_received_tokens=max_received,
+        straggler_skew_ratio=skew_ratio,
+        straggler_rank_token_counts=peak_groups or group_rows,
+        is_draft_layer=role == "draft",
+        verify_width=verify_width,
+        valid_tokens=valid_global,
+        uniform_source_assignments=valid_slots_vec,
+        source_valid_tokens=valid_rank_tokens if len(valid_rank_tokens) == ep else source_valid,
+        source_allocated_tokens=allocated_rank_tokens if len(allocated_rank_tokens) == ep else source_alloc,
+        allocation_basis=alloc_basis,
+        valid_slots=valid_slots_total,
+        source_valid_slots=valid_slots_vec,
+        capacity_slots=capacity_slots_total,
+        source_allocated_slots=alloc_slots_vec,
+        padded_transport_slots=max(valid_slots_total, padded_slots_total),
+        duplicate_send_slots=0,
+        dropped_routed_tokens=0,
+        realization_mode=realization_mode,
+        applicability_scope=app_scope,
+    )
+
+
 def build_ep_routing_realization(
     *,
     stage: int,
@@ -703,30 +1020,67 @@ def build_ep_routing_realization(
     tokens: int,
     group_rows: tuple[int, ...],
     verify_width: int,
+    ep_rank: int = 0,
+    source_ledger: MoeAllocationLedger | None = None,
+    valid_rank_tokens: tuple[int, ...] = (),
+    allocated_rank_tokens: tuple[int, ...] = (),
+    padded_transport_tokens: int | None = None,
+    is_probabilistic: bool = False,
+    peak_groups: tuple[int, ...] = (),
 ) -> RoutingRealizationContract:
-    """Build exact conserved ``RoutingRealizationContract`` for balanced or EPLB EP."""
-    routed_rows = sum(group_rows)
-    uniform_assigns = (routed_rows,) * ep
-    active_experts = sum(1 for count in group_rows if count > 0)
-    policy: Literal["balanced", "source_force_eplb", "skewed"]
+    """Build exact conserved ``RoutingRealizationContract`` driven by one unified allocation ledger."""
+    owner = ep_rank % max(1, ep)
+    eff_ledger = source_ledger
+    if (
+        eff_ledger is None
+        and force_eplb_active
+        and ep > 1
+        and physical_experts > 0
+        and physical_experts % ep == 0
+        and 0 < top_k <= physical_experts
+    ):
+        alloc = allocated_rank_tokens if len(allocated_rank_tokens) == ep else (tokens,) * ep
+        valid = valid_rank_tokens if len(valid_rank_tokens) == ep else alloc
+        if any(a > 0 for a in alloc):
+            eff_ledger = force_eplb_ledger(
+                physical_experts, ep, top_k, alloc[owner], sum(valid),
+                valid_by_rank=valid, allocated_by_rank=alloc, owner=owner,
+            )
+    if eff_ledger is not None:
+        return _build_ledger_routing_realization(
+            eff_ledger=eff_ledger,
+            stage=stage,
+            layer_idx=layer_idx,
+            role=role,
+            ep=ep,
+            owner=owner,
+            logical_experts=logical_experts,
+            physical_experts=physical_experts,
+            total_redundant_slots=total_redundant_slots,
+            top_k=top_k,
+            tokens=tokens,
+            verify_width=verify_width,
+            padded_transport_tokens=padded_transport_tokens,
+        )
     if force_eplb_active:
-        policy = "source_force_eplb"
-        contract_id = f"{stage}:{layer_idx}:{role}:force_eplb:{ep}:r{total_redundant_slots}"
-    else:
-        policy = "balanced"
-        suffix = f":r{total_redundant_slots}" if total_redundant_slots > 0 else ""
-        contract_id = f"{stage}:{layer_idx}:{role}:balanced_ep:{ep}{suffix}"
-    return RoutingRealizationContract(
-        contract_id=contract_id, routing_policy=policy, ep_world_size=ep,
-        num_logical_experts=logical_experts, num_physical_experts=physical_experts,
-        redundant_slots=total_redundant_slots, top_k=top_k,
-        global_routed_tokens=routed_rows * ep, local_input_tokens=tokens,
-        local_received_tokens=routed_rows, per_expert_token_counts=group_rows,
-        active_experts_per_rank=active_experts, mean_rank_received_tokens=float(routed_rows),
-        max_rank_received_tokens=routed_rows, straggler_skew_ratio=1.0,
-        straggler_rank_token_counts=group_rows, is_draft_layer=role == "draft",
-        verify_width=verify_width, valid_tokens=tokens * ep,
-        uniform_source_assignments=uniform_assigns,
+        raise ModelingError("source_force_eplb_requires_allocation_ledger")
+    return _build_probabilistic_or_uniform_routing_realization(
+        stage=stage,
+        layer_idx=layer_idx,
+        role=role,
+        ep=ep,
+        logical_experts=logical_experts,
+        physical_experts=physical_experts,
+        total_redundant_slots=total_redundant_slots,
+        top_k=top_k,
+        tokens=tokens,
+        group_rows=group_rows,
+        verify_width=verify_width,
+        valid_rank_tokens=valid_rank_tokens,
+        allocated_rank_tokens=allocated_rank_tokens,
+        padded_transport_tokens=padded_transport_tokens,
+        is_probabilistic=is_probabilistic,
+        peak_groups=peak_groups,
     )
 
 
@@ -750,8 +1104,8 @@ def megamoe_quant_contract(
     )
 
 
-def patch_ep_collective_node(
-    node: LogicalOpNode,
+def bind_ep_collective_node_contracts(
+    node: SsaOpSpec,
     *,
     ep: int,
     top_k: int,
@@ -763,7 +1117,7 @@ def patch_ep_collective_node(
     scale_shape: Sequence[int] | None = None,
     scale_bytes: int = 0,
     scale_group: int = 0,
-) -> LogicalOpNode:
+) -> SsaOpSpec:
     """Attach EP collective ABI, routing realization, and optional scale contract."""
     base_abi = node.logical_attrs.abi.value_or(LogicalAbiDeclaration())
     fusion = node.execution.fusion

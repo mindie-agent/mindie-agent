@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from math import ceil, isqrt, sqrt
+from itertools import groupby
+from math import ceil, gcd, isqrt, lcm, sqrt
 
+from mindie_agent.sim.ir.op_enums import PhysicalLayout
 from mindie_agent.sim.schema.common import ModelingError
 
 COST_M_WEIGHT = 6
@@ -175,6 +177,7 @@ class CorePartition:
     legacy: bool = False
     fd_used_vec_num: int = 0
     fai_fd_plan: Arch22FaiFdPlan | None = None
+    core_blocks: tuple[int, ...] = ()
 
 
 def _width_bucket_tag(dim: int) -> str:
@@ -231,16 +234,17 @@ class _RowSpec:
 
 def _eval_split_plan(
     rows: tuple[_RowSpec, ...], core_num: int, *, stream_k: bool, cost_limit: int | None = None,
-) -> tuple[int, int, int, tuple[tuple[int, int], ...]]:
-    """Replay CANN CalcSplitPlan; return (used_cores, max_cost, max_splits, fd_tasks)."""
+) -> tuple[int, int, int, tuple[tuple[int, int], ...], tuple[int, ...]]:
+    """Keep the actual CalcSplitPlan cuts, including the ragged last owner."""
     total_cost = sum(r.total_cost for r in rows)
     if core_num <= 0 or total_cost <= 0:
-        return 1, 0, 1, ()
+        return 1, 0, 1, (), ()
     max_row_cost = max((r.total_cost for r in rows), default=0)
     row_idx = tile_idx = used = max_cost = 0
     rem_row_tiles, rem_row_cost = rows[0].tiles, rows[0].total_cost
     unassigned = total_cost
     splits_per_row = [0] * len(rows)
+    blocks: list[int] = []
 
     def advance_row() -> None:
         nonlocal row_idx, tile_idx, rem_row_tiles, rem_row_cost
@@ -252,7 +256,7 @@ def _eval_split_plan(
     for c_idx in range(core_num):
         if cost_limit is not None and max_cost > cost_limit:
             fd_tasks = tuple((rows[i].m_rows, c) for i, c in enumerate(splits_per_row) if c > 1)
-            return used, max_cost, max(splits_per_row, default=1), fd_tasks
+            return used, max_cost, max(splits_per_row, default=1), fd_tasks, tuple(blocks)
         if row_idx >= len(rows) or unassigned <= 0:
             break
         avg = unassigned // (core_num - c_idx)
@@ -296,6 +300,7 @@ def _eval_split_plan(
                 cur_cost, cur_blocks = cur_cost + rem_row_cost, cur_blocks + rem_row_tiles
                 advance_row()
         used += 1
+        blocks.append(cur_blocks)
         max_cost = max(max_cost, cur_cost)
         unassigned -= cur_cost
 
@@ -303,7 +308,7 @@ def _eval_split_plan(
         max_cost = max(max_cost, unassigned)
     max_splits = max(1, max(splits_per_row, default=1))
     fd_tasks = tuple((rows[i].m_rows, c) for i, c in enumerate(splits_per_row) if c > 1)
-    return max(1, used), max_cost, max_splits, fd_tasks
+    return max(1, used), max_cost, max_splits, fd_tasks, tuple(blocks)
 
 
 def _arch22_fd_used_vecs(fd_tasks: tuple[tuple[int, int], ...], used_cores: int) -> int:
@@ -337,23 +342,407 @@ def _arch35_fd_used_vecs(fd_tasks: tuple[tuple[int, int], ...], used_cores: int)
 def _search_split_core(
     rows: tuple[_RowSpec, ...], aic_count: int, *, stream_k: bool,
     fd_tolerance_blocks: int, fd_least_blocks: int, full_block_cost: int,
-) -> tuple[int, int, int, bool, tuple[tuple[int, int], ...]]:
+) -> tuple[int, int, int, bool, tuple[tuple[int, int], ...], tuple[int, ...]]:
     total_blocks = sum(r.tiles for r in rows)
     if total_blocks <= 0:
-        return 1, 0, 1, False, ()
+        return 1, 0, 1, False, (), ()
     max_core = min(aic_count, total_blocks)
     best_used, best_cost, best_splits = 1, sys.maxsize, 1
     best_fd_tasks: tuple[tuple[int, int], ...] = ()
+    best_blocks: tuple[int, ...] = ()
     for cores in range(_min_search_cores(total_blocks, max_core), max_core + 1):
-        used, max_cost, max_splits, fd_tasks = _eval_split_plan(rows, cores, stream_k=stream_k, cost_limit=best_cost)
+        used, max_cost, max_splits, fd_tasks, blocks = _eval_split_plan(
+            rows, cores, stream_k=stream_k, cost_limit=best_cost,
+        )
         if max_cost < best_cost:
             best_used, best_cost, best_splits, best_fd_tasks = used, max_cost, max_splits, fd_tasks
+            best_blocks = blocks
     fd_enabled = stream_k and best_splits > 1
     if fd_enabled and (fd_tolerance_blocks > 0 or fd_least_blocks > 0):
-        no_used, no_cost, _, _ = _eval_split_plan(rows, best_used, stream_k=False)
+        no_used, no_cost, _, _, no_blocks = _eval_split_plan(rows, best_used, stream_k=False)
         if not (no_cost > fd_least_blocks * full_block_cost and (no_cost - fd_tolerance_blocks * full_block_cost) > best_cost):
-            return no_used, no_cost, 1, False, ()
-    return best_used, best_cost, best_splits, fd_enabled, best_fd_tasks if fd_enabled else ()
+            return no_used, no_cost, 1, False, (), no_blocks
+    return best_used, best_cost, best_splits, fd_enabled, best_fd_tasks if fd_enabled else (), best_blocks
+
+
+@dataclass(frozen=True, slots=True)
+class FiaSpan:
+    """One M rectangle, clipped to physical S2 commands rather than mask cells."""
+
+    rows: int
+    start: int
+    stop: int
+
+
+def fia_span(
+    q: int, kv: int, packed: int, first: int, rows: int, s2: int, window: int, causal: bool, is_s1g: bool,
+) -> FiaSpan:
+    last = first + rows - 1
+    if is_s1g:
+        lo, hi = first // packed, last // packed + 1
+    elif first // q == last // q:
+        lo, hi = first % q, last % q + 1
+    else:
+        lo, hi = 0, q
+    start = max(0, kv - q + lo - window + 1) if window else 0
+    stop = kv - q + hi if causal else min(kv, kv - q + hi + window - 1) if window else kv
+    return FiaSpan(rows, start // s2 * s2, min(kv, _align_up(stop, s2)))
+
+
+@dataclass(frozen=True, slots=True)
+class FiaBatch:
+    """Consecutive S2 iterations for a uniform owner, with one partial tail.
+
+    The first (tiles - 1) iterations are full. Tile boundaries must be
+    multiples of each requested operand quantum. Cumulative cuts also keep
+    a fractional sector or vector work item from disappearing at a join.
+    """
+
+    start: int
+    stop: int
+    tile: int
+    tokens: int
+
+    @property
+    def depth(self) -> int:
+        return ceil(self.tokens / self.tile)
+
+    def weights(
+        self, quantum: int = 1, *, per_key: int = 1, per_visit: int = 0, per_group: int = 0, group: int = 1,
+    ) -> tuple[int, int, int]:
+        def prefix(visits: int) -> int:
+            full = min(visits, self.depth - 1)
+            tail = self.tokens - full * self.tile if visits == self.depth else 0
+            cols = full * _align_up(self.tile, quantum) + _align_up(tail, quantum)
+            groups = full * ceil(self.tile / group) + ceil(tail / group)
+            return cols * per_key + visits * per_visit + groups * per_group
+
+        return prefix(self.start), prefix(self.stop), prefix(self.depth)
+
+    def share(self, amount: float, weights: tuple[int, int, int]) -> int:
+        lo, hi, total = weights
+        return int(amount) * hi // total - int(amount) * lo // total
+
+
+@dataclass(frozen=True, slots=True)
+class FiaPlane:
+    """Independent stripes of a page. Full pages have a closed-form cost."""
+
+    page: int
+    strips: int
+    group: int
+    packet: int
+
+    def traffic(self, start: int, stop: int, quantum: int) -> int:
+        """Count sectors or DRAM bursts intersecting the addressed token range."""
+        if start >= stop:
+            return 0
+        stride = ceil(self.page / self.group) * self.packet
+        full = _align_up(stride * self.strips, quantum)
+
+        def edge(lo: int, hi: int) -> int:
+            if lo == 0 and hi == self.page:
+                return full
+            low = lo // self.group * self.packet
+            high = ceil(hi / self.group) * self.packet
+            if stride % quantum == 0:
+                return self.strips * (_align_up(high, quantum) - low // quantum * quantum)
+            # Several short stripes can share a sector.
+            issued = end = 0
+            for lane in range(self.strips):
+                begin = (lane * stride + low) // quantum * quantum
+                stop_at = _align_up(lane * stride + high, quantum)
+                issued += max(0, stop_at - max(begin, end))
+                end = stop_at
+            return issued
+
+        first, lo = divmod(start, self.page)
+        last, hi = divmod(stop - 1, self.page)
+        if first == last:
+            return edge(lo, hi + 1)
+        return edge(lo, self.page) + (last - first - 1) * full + edge(0, hi + 1)
+
+
+@dataclass(frozen=True, slots=True)
+class FiaSchedule:
+    """Pipe-specific effective lane counts, without changing the executed work."""
+
+    active: int
+    depth: int
+    page_depth: int
+    critical_cells: int
+    split_rows: int
+    partial_rows: int
+    extra_shards: int
+    key_rows: int
+    value_rows: int
+    qk_lanes: float
+    pv_lanes: float
+    kv_lanes: float
+    score_lanes: float
+    update_lanes: float
+    merge_lanes: float
+
+
+def _reduce_lanes(tasks: list[tuple[int, int]], lanes: int) -> float:
+    """Arch35 SplitFD reserves at least one reducer per split output rectangle."""
+    if not tasks or not lanes:
+        return 0.0
+    work = sum(rows * splits for rows, splits in tasks)
+    target = ceil(work / lanes)
+    free = max(0, lanes - len(tasks))
+    loads = [0] * lanes
+    owner = 0
+    for rows, splits in tasks:
+        parts = min(free + 1, max(1, rows * splits // target))
+        step = ceil(rows / parts)
+        free -= ceil(rows / step) - 1
+        for start in range(0, rows, step):
+            loads[owner % lanes] += min(step, rows - start) * splits
+            owner += 1
+    return work / max(loads)
+
+
+def fia_schedule(
+    batches: tuple[tuple[int, tuple[FiaSpan, ...]], ...], *, owners: int, s2: int,
+    page: int, reduction: int, core_blocks: tuple[int, ...], split_limit: int,
+) -> FiaSchedule:
+    """Accumulate busiest *physical* AIC and its two vector sub-blocks.
+
+    SplitCore runs a contiguous cost-balanced itinerary. Legacy BN and
+    user-specified splits run independent, cyclic (row, shard) work items.
+    Repeated request shapes cost at most one owner period on that route.
+    """
+    if not owners or min(split_limit, reduction, s2) < 1:
+        raise ModelingError("fia_schedule_invalid_partition")
+    depths, pages, keys, values = [0] * owners, [0] * owners, [0] * owners, [0] * owners
+    qk, pv, cells, visits = [0] * owners, [0] * owners, [0] * owners, [0] * owners
+    vec_cells, vec_visits, kv = [0] * owners, [0] * owners, [0] * owners
+    shared = lcm(page, s2) if page else 0
+    tasks: list[tuple[int, int]] = []
+    owner = offset = 0
+    if core_blocks and (len(core_blocks) != owners or min(core_blocks) < 1):
+        raise ModelingError("fia_split_core_invalid_owner_count")
+    for count, spans in batches:
+        sizes = tuple(ceil((span.stop - span.start) / s2) for span in spans)
+        stride = sum(min(size, split_limit) for size in sizes)
+        period = count if core_blocks else owners // gcd(stride, owners)
+        cycles, remainder = divmod(count, period)
+        for idx in range(min(count, period)):
+            repeats = cycles + (idx < remainder)
+            for span, tiles in zip(spans, sizes, strict=True):
+                rows, pos = span.rows, span.start
+                cube_m = _align_up(rows, COST_M_GRANULARITY)
+                vec_m = ceil(rows / ARCH35_CV_RATIO)
+                parts = min(split_limit, tiles)
+                cuts = 0
+                while pos < span.stop:
+                    if core_blocks:
+                        if owner >= owners:
+                            raise ModelingError("fia_split_core_exhausted")
+                        take = min(ceil((span.stop - pos) / s2), core_blocks[owner] - depths[owner])
+                    else:
+                        owner = offset % owners
+                        take = tiles // parts + (cuts < tiles % parts)
+                        offset += 1
+                    end = min(span.stop, pos + take * s2)
+                    n = end - pos
+                    full, tail = divmod(n, s2)
+                    n_key = full * _align_up(s2, COST_M_GRANULARITY) + _align_up(tail, COST_M_GRANULARITY)
+                    n_val = full * _align_up(s2, reduction) + _align_up(tail, reduction)
+                    depths[owner] += repeats * take
+                    if page:
+                        touched = ceil(end / page) - pos // page
+                        shared_ends = (end - 1) // shared - pos // shared
+                        pages[owner] += repeats * (touched + take - 1 - shared_ends)
+                    keys[owner] += repeats * n_key
+                    values[owner] += repeats * n_val
+                    kv[owner] += repeats * n
+                    qk[owner] += repeats * cube_m * n_key
+                    pv[owner] += repeats * cube_m * n_val
+                    cells[owner] += repeats * rows * n
+                    visits[owner] += repeats * rows * take
+                    vec_cells[owner] += repeats * vec_m * n
+                    vec_visits[owner] += repeats * vec_m * take
+                    if core_blocks and depths[owner] == core_blocks[owner]:
+                        owner += 1
+                    pos = end
+                    cuts += 1
+                if cuts > 1:
+                    tasks.extend([(rows, cuts)] * repeats)
+        if not core_blocks:
+            offset += (count - min(count, period)) * stride
+    if core_blocks and tuple(depths) != core_blocks:
+        raise ModelingError("fia_split_core_unconsumed_blocks")
+    active = sum(d > 0 for d in depths)
+    partial_rows = sum(rows * parts for rows, parts in tasks)
+    return FiaSchedule(
+        active, max(depths), max(pages), max(cells),
+        partial_rows - sum(rows for rows, _ in tasks), partial_rows,
+        sum(parts - 1 for _, parts in tasks), sum(keys), sum(values),
+        sum(qk) / max(qk), sum(pv) / max(pv), sum(kv) / max(kv),
+        sum(cells) / max(vec_cells), sum(visits) / max(vec_visits),
+        _reduce_lanes(tasks, active * ARCH35_CV_RATIO),
+    )
+
+
+def selected_widths(
+    tokens: int, sequences: tuple[tuple[int, int], ...], pairs: int, causal: bool,
+    lists: tuple[tuple[int, ...], ...], limit: int,
+) -> tuple[int, ...]:
+    """Keep explicit valid pairs and reconstruct a common top-k cut for count-only producers."""
+    if tokens < 0 or pairs < 0 or (not tokens and pairs):
+        raise ModelingError("sparse_invalid_query_geometry")
+    if lists:
+        if len(lists) != tokens:
+            raise ModelingError("sparse_selection_count_mismatch")
+        return tuple(sum(addr >= 0 for addr in row[:limit]) for row in lists)
+    if not tokens:
+        return ()
+    widths = tuple(
+        max(0, kv - q + i + 1) if causal else kv
+        for q, kv in sequences for i in range(q)
+    )
+    if not widths or pairs > sum(widths):
+        # A rank-local pair budget can belong to a gathered CP view. Its
+        # source lengths need not describe the expanded logical queries.
+        base, extra = divmod(pairs, tokens)
+        return tuple(base + (i < extra) for i in range(tokens))
+    if sum(widths) == pairs:
+        return widths
+    lo, hi = 0, max(widths)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sum(min(width, mid) for width in widths) <= pairs:
+            lo = mid
+        else:
+            hi = mid - 1
+    extra = pairs - sum(min(width, lo) for width in widths)
+    visible = []
+    for width in widths:
+        add = width > lo and extra > 0
+        visible.append(min(width, lo) + add)
+        extra -= add
+    return tuple(visible)
+
+
+@dataclass(frozen=True, slots=True)
+class SparseTiles:
+    """Selected QK/PV rectangles and the single online softmax over all S2 tiles."""
+
+    schedule: FiaSchedule
+    issued_cells: int
+    query_rows: int
+    fixpipe_cells: int
+    value_rows: int
+    scores: int
+    softmax_ops: int
+    exponentials: int
+    output_ops: int
+
+
+def sparse_tiles(
+    widths: tuple[int, ...], *, heads: int, head_tile: int, s2: int, owners: int, value_dim: int,
+) -> SparseTiles:
+    """A query stays on its assigned owner through the selected list, including the last short panel."""
+    if min(heads, head_tile, s2, owners, value_dim) <= 0:
+        raise ModelingError("sparse_invalid_tile_geometry")
+    groups = tuple(min(head_tile, heads - first) for first in range(0, heads, head_tile))
+    batches = tuple(
+        (sum(1 for _ in run), tuple(FiaSpan(group, 0, width) for group in groups))
+        for width, run in groupby(widths) if width
+    )
+    if not batches:
+        empty = FiaSchedule(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        return SparseTiles(empty, 0, 0, 0, 0, 0, 0, 0, 0)
+    plan = fia_schedule(batches, owners=owners, s2=s2, page=s2, reduction=COST_M_GRANULARITY,
+                        core_blocks=(), split_limit=1)
+    mm_rows = sum(_align_up(group, COST_M_GRANULARITY) for group in groups)
+    fix_rows = sum(_align_up(group, ARCH35_CV_RATIO) for group in groups)
+    panel_rows = plan.key_rows // len(groups)
+    panels = sum(count * ceil(spans[0].stop / s2) for count, spans in batches)
+    output_rows = sum(count for count, _ in batches) * heads
+    joins = panels * heads - output_rows
+    scores = sum(widths) * heads
+    softmax, output_ops = online_attention_ops(scores, panels * heads, output_rows, value_dim)
+    return SparseTiles(plan, mm_rows * panel_rows, mm_rows * panels,
+                       fix_rows * panel_rows, fix_rows * panels, scores, softmax, scores + joins, output_ops)
+
+
+_SCORE_OPS = 5  # scale, max, shift, exp, sum
+_ONLINE_JOIN_OPS = 5  # max, subtract, exp, multiply, add
+
+
+def online_attention_ops(scores: int, panels: int, rows: int, width: int) -> tuple[int, int]:
+    # ProcessVec1 scales, reduces max, shifts, exponentiates and reduces
+    # sum. Each reduction starts with the first element. A subsequent panel
+    # updates running max, delta, exp(delta), old sum * scale + new sum.
+    joins = panels - rows
+    softmax = _SCORE_OPS * scores - 2 * panels + _ONLINE_JOIN_OPS * joins
+    # FlashUpdate accumulates P@V + alpha * previous. Divide once at the end.
+    return softmax, (2 * joins + rows) * width
+
+
+@dataclass(frozen=True, slots=True)
+class SparseBankRow:
+    """Two non-interleaved S2 runs belonging to one online output."""
+    original: int
+    compressed: int
+    tiles: int
+    splits: int
+    head_tile: int
+    query: int
+    request: int
+    start: int
+
+
+def sparse_bank_schedule(
+    rows: tuple[SparseBankRow, ...], *, heads: int, s2: int, owners: int, full_panels: bool, m_align: int,
+) -> FiaSchedule:
+    """SMLA SetRunInfo: each bank has its own tail, only an S2 split creates reducers."""
+    if not rows or min(heads, s2, owners, m_align) <= 0:
+        raise ModelingError("sparse_bank_invalid_schedule")
+    depth, issued = [0] * owners, [0] * owners
+    physical, reads = [0] * owners, [0] * owners
+    cells, scores, updates = [0] * owners, [0] * owners, [0] * owners
+    tasks: list[tuple[int, int]] = []
+    cursor = visits = 0
+    for row in rows:
+        first = (row.tiles - ceil(row.compressed / s2)) * s2
+        chunks, extra = divmod(row.tiles, row.splits)
+        for head in range(0, heads, row.head_tile):
+            group = min(row.head_tile, heads - head)
+            if row.splits > 1:
+                tasks.append((group, row.splits))
+            start = 0
+            for cut in range(row.splits):
+                owner = cursor % owners
+                cursor += 1
+                count = chunks + (cut < extra)
+                stop = start + count * s2
+                a = max(0, min(stop, row.original) - start)
+                b = max(0, min(stop, first + row.compressed) - max(start, first))
+                padded = (count * s2 if full_panels else
+                          _align_up(a, COST_M_GRANULARITY) + _align_up(b, COST_M_GRANULARITY))
+                half = ceil(group / ARCH35_CV_RATIO)
+                depth[owner] += count
+                issued[owner] += _align_up(group, m_align) * padded
+                physical[owner] += padded
+                reads[owner] += a + b
+                cells[owner] += group * (a + b)
+                scores[owner] += half * (a + b)
+                updates[owner] += half * count
+                visits += group * count
+                start = stop
+    active = sum(n > 0 for n in depth)
+    partial = sum(group * cuts for group, cuts in tasks)
+    lanes = sum(issued) / max(issued)
+    return FiaSchedule(
+        active, max(depth), max(depth), max(cells), partial - sum(group for group, _ in tasks), partial,
+        sum(cuts - 1 for _, cuts in tasks), sum(physical), sum(physical), lanes, lanes,
+        sum(reads) / max(reads), sum(cells) / max(scores), visits / max(updates),
+        _reduce_lanes(tasks, active * ARCH35_CV_RATIO),
+    )
 
 
 def _build_rows(
@@ -366,30 +755,16 @@ def _build_rows(
             continue
         total_m = q_len * group_size
         m_rects = ceil(total_m / m_tile)
-        eff_kv = min(kv_len, window) if (window > 0 and q_len == 1) else kv_len
-        full_tiles = ceil(eff_kv / s2_tile)
-        tail_s2 = eff_kv - (full_tiles - 1) * s2_tile
         for _ in range(num_kv_heads):
             for r_idx in range(m_rects):
                 m_first = r_idx * m_tile
                 m_rows = min(m_tile, total_m - m_first)
-                if causal:
-                    # Right-aligned causal upper bound per M-tile (isS1G vs BNSD).
-                    m_last = m_first + m_rows - 1
-                    s1_last = (
-                        m_last // group_size if is_s1g
-                        else (m_last % q_len if m_first // q_len == m_last // q_len else q_len)
-                    )
-                    s2_last = s1_last + (kv_len - q_len)
-                    if s2_last < 0:
-                        continue
-                    s2_span = min(s2_last, kv_len - 1) + 1
-                    if window > 0:
-                        s2_span = min(s2_span, window + max(0, q_len - 1))
-                    tiles = ceil(s2_span / s2_tile)
-                    row_tail_s2 = s2_span - (tiles - 1) * s2_tile
-                else:
-                    tiles, row_tail_s2 = full_tiles, tail_s2
+                span = fia_span(q_len, kv_len, group_size, m_first, m_rows, s2_tile, window, causal, is_s1g)
+                width = span.stop - span.start
+                if width <= 0:
+                    continue
+                tiles = ceil(width / s2_tile)
+                row_tail_s2 = width - (tiles - 1) * s2_tile
                 rows.append(_RowSpec(tiles, block_cost(m_rows, s2_tile), block_cost(m_rows, row_tail_s2), m_rows))
     return tuple(rows)
 
@@ -712,6 +1087,7 @@ def resolve_arch22_fia_gqa_tiling(
     pfa_merge, fd_used_vec_num = False, 0
     fai_fd_plan: Arch22FaiFdPlan | None = None
     max_blocks_per_core_override: int | None = None
+    core_blocks: tuple[int, ...] = ()
     if fai_route:
         if is_tnd_d256_fai_path and fai_fd_eligible:
             fai_fd_plan = plan_arch22_fai_fd(
@@ -744,7 +1120,7 @@ def resolve_arch22_fia_gqa_tiling(
         if splitfuse and is_decode_eff and (l1_req > l1_cap or l0c_req > l0c_cap or ub_req > ub_cap):
             raise ValueError("arch22_paged_fia_decode_tile_exceeds_sram")
         allow_stream_k = not splitfuse or len(sequences) * num_kv_heads < aic_count
-        used, max_cost, splits, fd_on, fd_tasks = _search_split_core(
+        used, max_cost, splits, fd_on, fd_tasks, core_blocks = _search_split_core(
             rows, aic_count, stream_k=allow_stream_k, fd_tolerance_blocks=0, fd_least_blocks=0,
             full_block_cost=block_cost(min(max_s1 * group, m_base), s_inner),
         )
@@ -753,7 +1129,7 @@ def resolve_arch22_fia_gqa_tiling(
     return CorePartition(
         m_tile=m_base, s2_tile=s_inner, used_cores=used, fd_splits_per_row=splits, fd_enabled=fd_on,
         s1_out_split=False, pfa_merge=pfa_merge, max_core_cost=max_cost, total_blocks=total_blocks,
-        max_blocks_per_core=max_bpc, ub_souter_rows=ub_souter_rows,
+        max_blocks_per_core=max(core_blocks, default=max_bpc), ub_souter_rows=ub_souter_rows, core_blocks=core_blocks,
         tiling_key=_tiling_key("arch22_fia", is_decode=is_decode_eff, head_dim=head_dim, v_head_dim=dv, dtype=dtype),
         c2_via_gm=True, l1_footprint_bytes=l1_req, ub_footprint_bytes=ub_req, l0_footprint_bytes=l0c_req,
         merge_group=merge_group, legacy=fai_route, fd_used_vec_num=fd_used_vec_num, fai_fd_plan=fai_fd_plan,
@@ -817,9 +1193,10 @@ def resolve_arch35_fia_gqa_tiling(
     max_cost = 0
     # Priority-28 and MXFP8 use split_core_v2 with different FD criteria.
     fd_used_vec_num = 0
+    core_blocks: tuple[int, ...] = ()
     if priority28 or mxfp8:
-        rows = _build_rows(sequences, streams, packed, m, inner, causal=causal, is_s1g=layout != "BNSD")
-        used, max_cost, splits, fd, fd_tasks = _search_split_core(
+        rows = _build_rows(sequences, streams, packed, m, inner, causal=causal, is_s1g=layout != PhysicalLayout.BNSD.value, window=window)
+        used, max_cost, splits, fd, fd_tasks, core_blocks = _search_split_core(
             rows, aic_count, stream_k=priority28 or qfa_merge,
             fd_tolerance_blocks=ARCH35_FD_TOLERANCE_BLOCKS if priority28 else ARCH35_MX_FD_TOLERANCE,
             fd_least_blocks=ARCH35_FD_LEAST_BLOCKS if priority28 else ARCH35_MX_FD_LEAST,
@@ -860,7 +1237,8 @@ def resolve_arch35_fia_gqa_tiling(
         m_tile=m, s2_tile=inner, used_cores=used, fd_splits_per_row=splits,
         fd_enabled=fd, s1_out_split=out_split, pfa_merge=pfa, merge_group=merge,
         legacy=not (priority28 or mxfp8), max_core_cost=max_cost, total_blocks=blocks,
-        max_blocks_per_core=ceil(blocks / max(1, used)), ub_souter_rows=outer,
+        max_blocks_per_core=max(core_blocks, default=ceil(blocks / max(1, used))), ub_souter_rows=outer,
+        core_blocks=core_blocks,
         tiling_key=_tiling_key("arch35_fia", is_decode=is_decode, head_dim=head_dim, v_head_dim=v_head_dim, dtype=dtype),
         c2_via_gm=wide,
         fd_used_vec_num=fd_used_vec_num,

@@ -150,8 +150,8 @@ def test_ssa_attention_mla_prolog_and_consumer_retirements() -> None:
     assert prolog_node.execution.attention.attention_contract.present
     assert prolog_node.logical_outputs[0].shape == (4, 1536 + 512 + 64)
     vals = produced_values_logical(mla_node)
-    assert tuple(vals[0]["logical_shape"]) == (4, 16, 128)
-    assert tuple(vals[0]["storage_shape"]) == (8, 32, 128)
+    assert vals[0].logical_shape == (4, 16, 128)
+    assert vals[0].storage_shape == (8, 32, 128)
     _, heads_w, qk_w, pv_w = _attention_work(mla_node)
     assert (heads_w, qk_w, pv_w) == (16, 192, 128)
 
@@ -430,7 +430,7 @@ def test_consumer_retirements_triton_guard_subgraph_obligations_and_grouped_int3
         ),
     )
     resized_vals = produced_values_logical(resized)
-    assert tuple(resized_vals[0]["logical_shape"]) == (12, 64)
+    assert resized_vals[0].logical_shape == (12, 64)
 
     # 3. subgraph_obligations.py reads ports.tensor_inputs[0] directly on LogicalOpNode
     router_node = LogicalOpNode(

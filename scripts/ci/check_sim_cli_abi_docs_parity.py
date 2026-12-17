@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from typing import NotRequired, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_COMMANDS = {
@@ -25,19 +26,27 @@ CANONICAL_COMMANDS = {
     "sweep",
     "catalog",
     "calibrate",
+    "ceiling",
+    "formula-score",
 }
 SCENARIO_INPUT_COMMANDS = {"explain", "predict", "compare", "reconcile", "sweep"}
-HOST_SAFETY_COMMANDS = {"sweep"}
+HOST_SAFETY_COMMANDS = {"sweep", "ceiling"}
 STDOUT_ONLY_COMMANDS = CANONICAL_COMMANDS
 UNIFIED_OUTPUT_FLAGS = {"--format", "--out", "--json", "--stdout-only", "--schema"}
 SCENARIO_INPUT_FLAGS = {"--from-script", "--model", "--hardware"}
 EXPLAIN_REQUIRED_FLAGS = {"--against-trace", "--spec-field", "--kernel-id", "--bottleneck"}
+FORMULA_REQUIRED_FLAGS = {"--formula-json", "--hardware", "--measured-us", "--tier"}
 PREDICT_REQUIRED_FLAGS = {"--step", "--service"}
 CLI_DOC_PATHS = (
     ROOT / "docs" / "cli-and-mcp.md",
     ROOT / "docs" / "cli-and-mcp.en.md",
 )
 UNIFIED_CODES = {0, 1, 2, 3, 4, 10, 11, 130}
+
+
+class _Option(TypedDict):
+    flags: list[str]
+    default: NotRequired[object]
 
 
 def _extract_documented_commands(doc_path: Path) -> set[str]:
@@ -61,7 +70,7 @@ def main() -> int:
     from mindie_agent.sim.cli import parser
 
     root = parser()
-    commands = set(build_parser_schema(root)["subcommands"])
+    commands = set(cast(list[str], build_parser_schema(root)["subcommands"]))
     errors: list[str] = []
 
     missing_cli = sorted(CANONICAL_COMMANDS - commands)
@@ -81,11 +90,12 @@ def main() -> int:
 
     for command in sorted(CANONICAL_COMMANDS & commands):
         leaf = build_parser_schema(resolve_subparser(root, (command,)))
-        options = {flag: option for option in leaf["options"] for flag in option["flags"]}
+        rows = cast(list[_Option], leaf["options"])
+        options = {flag: option for option in rows for flag in option["flags"]}
         if not options.keys() >= UNIFIED_OUTPUT_FLAGS:
             missing = sorted(UNIFIED_OUTPUT_FLAGS - options.keys())
             errors.append(f"{command} is missing unified output flags: {', '.join(missing)}")
-        if options.get("--format", {}).get("default") != "text":
+        if "--format" not in options or options["--format"].get("default") != "text":
             errors.append(f"{command} must default --format to 'text'")
         if command in SCENARIO_INPUT_COMMANDS and not options.keys() >= SCENARIO_INPUT_FLAGS:
             missing = sorted(SCENARIO_INPUT_FLAGS - options.keys())
@@ -95,6 +105,9 @@ def main() -> int:
         if command == "explain" and not options.keys() >= EXPLAIN_REQUIRED_FLAGS:
             missing = sorted(EXPLAIN_REQUIRED_FLAGS - options.keys())
             errors.append(f"explain is missing causal attribution flags: {', '.join(missing)}")
+        if command == "formula-score" and not options.keys() >= FORMULA_REQUIRED_FLAGS:
+            missing = sorted(FORMULA_REQUIRED_FLAGS - options.keys())
+            errors.append(f"formula-score is missing kernel scoring flags: {', '.join(missing)}")
         if command == "predict" and not options.keys() >= PREDICT_REQUIRED_FLAGS:
             missing = sorted(PREDICT_REQUIRED_FLAGS - options.keys())
             errors.append(f"predict is missing step/service mode flags: {', '.join(missing)}")

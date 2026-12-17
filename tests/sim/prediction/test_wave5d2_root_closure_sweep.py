@@ -9,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 import sys
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,10 +17,9 @@ from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.op_contracts import OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import project_native_dispatch_ports
 from mindie_agent.sim.prediction.runtime import accel_cache
 from mindie_agent.sim.schema.abi import validate_soc_arch
@@ -28,16 +27,6 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.scenario_contracts import resolve_layer_geometry
 from scripts.ci.check_sim_total_typing import scan_tree
-
-
-@dataclass(frozen=True, slots=True)
-class _LogicalDispatchPortView:
-    op_id: str
-    dtype: str
-    ports: OpPortContract
-    precision_abi: Slot[object]
-    quant: OpQuantContract
-    execution: OpExecutionContract
 
 ROOT = Path(__file__).resolve().parents[3]
 DENSE_LEAF = "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py"
@@ -67,24 +56,28 @@ def test_dispatch_ports_use_the_schema_arch_validator() -> None:
             tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(DTypeCode.BF16), Slot.of(shape)),),
         ),
     )
-    op = _LogicalDispatchPortView(
-        op_id=node.op_id, dtype="bf16", ports=node.ports, precision_abi=EMPTY_SLOT,
-        quant=node.quant, execution=node.execution,
-    )
-    baseline = project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="A5")
+    baseline = project_native_dispatch_ports(node, geom=geom, world_size=2, soc_arch="A5")
     assert baseline[0][0].shape == shape
-    assert project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="example-arch") == baseline
+    assert project_native_dispatch_ports(replace(node, logical_inputs=()), geom=geom, world_size=2, soc_arch="A5") == baseline
+    assert project_native_dispatch_ports(node, geom=geom, world_size=2, soc_arch="example-arch") == baseline
     code = "dispatch_ports_soc_arch_invalid"
     with pytest.raises(ModelingError, match=f"^{code}:") as schema_error:
         validate_soc_arch("invalid arch", code)
     with pytest.raises(ModelingError, match=f"^{code}:") as dispatch_error:
-        project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="invalid arch")
+        project_native_dispatch_ports(node, geom=geom, world_size=2, soc_arch="invalid arch")
     assert str(dispatch_error.value) == str(schema_error.value)
     assert isinstance(dispatch_error.value.__cause__, ModelingError)
     assert str(dispatch_error.value.__cause__) == str(schema_error.value.__cause__)
 
+    # An expanded payload can be quantized by Dispatch itself. Its dtype
+    # cannot establish the dtype of an absent source operand.
+    unbound = replace(node, logical_inputs=(), ports=OpPortContract())
+    with pytest.raises(ModelingError, match="moe_transport_dispatch_input_dtype_required"):
+        project_native_dispatch_ports(unbound, geom=geom, world_size=2, soc_arch="A5")
 
-@pytest.mark.case_timeout(90)
+
+# The cross-module type index scans the whole Sim tree, including the codec base.
+@pytest.mark.case_timeout(300)
 def test_dense_leaf_has_no_ast_typing_debt() -> None:
     scan = scan_tree(ROOT)
     assert DENSE_LEAF in scan.files

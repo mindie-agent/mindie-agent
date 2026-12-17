@@ -68,10 +68,7 @@ from mindie_agent.sim.prediction.sharding.routing import (
 from mindie_agent.sim.prediction.structure_types import LogicalIterationWork
 from mindie_agent.sim.reconciliation import ruler
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    bridge_scenario_to_contracts,
-    bridge_step_to_runtime,
-)
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
@@ -163,7 +160,7 @@ def test_p1_a_superkernel_ingest_and_reconciliation(tmp_path, name, raw_core, co
         reconcile_engine.reconcile_four_layer(plan, invalid, scope="body", step_selection=selection)
 
 
-def test_p1_a_superkernel_verifies_compiler_and_native_abi(region_inputs):  # noqa: F811
+def test_p1_a_superkernel_verifies_compiler_and_native_abi(region_inputs):
     _, hardware, region, core, query, _ = region_inputs
     snapshot = load_cann_abi_snapshot("A5")
     resolver = DefaultAbiCapabilityResolver()
@@ -177,7 +174,7 @@ def test_p1_a_superkernel_verifies_compiler_and_native_abi(region_inputs):  # no
         )
 
 
-def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):  # noqa: F811
+def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):
     # The repro used a half-SSD policy. Find a whole page mapped to SSD,
     # then replay the same access through the old no-staging route control.
     policy = _policy(kvc_ssd_ratio=0.5, kv_block_size=4)
@@ -211,7 +208,7 @@ def test_p2_a_ssd_payload_visits_ddr_rc_and_bounce(moe_case):  # noqa: F811
         )
 
 
-def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):  # noqa: F811
+def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):
     execution = _execution(moe_case, _policy(kvc_ddr_ratio=1))
     event = execution.engine.submit("real-producer")
     # offload/events.py anchors weakref registry on LogicalIterationWork.plan.
@@ -237,7 +234,7 @@ def test_p2_b_binding_lifetime_and_nonweak_work(moe_case):  # noqa: F811
     assert not execution._offload_access_batches
 
 
-def test_p2_c_expert_miss_fetches_an_integral_expert(moe_case):  # noqa: F811
+def test_p2_c_expert_miss_fetches_an_integral_expert(moe_case):
     execution = _execution(moe_case, _policy(expert_ddr_ratio=0.1))
     engine = execution.engine
     done = schedule_expert_layer_offload(execution, "expert", 0, 0, 0, 1, engine.submit("ready"))
@@ -281,8 +278,8 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
     )
     scenario = resolve_scenario(spec)
     step = resolve_step(scenario, DecodeRequest(bs=1, ctx=128))
-    bridge = bridge_step_to_runtime(step)
-    case = bridge.case
+    deployment = resolve_deployment(step.scenario)
+    case = deployment.as_case()
     built = build_logical_graph(step)
     base = resolve_abi_registry().get_snapshot("A3")
     catalog = AbiCatalogSnapshot.create(
@@ -300,16 +297,15 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
         spine = CanonicalOriginSpine(migrated, resource_fusion=False)
         env = spine.resolve_environment(
             request,
-            scenario=bridge.scenario_contract,
-            quant_plan=bridge.quant_plan,
-            lowering=bridge.lowering_plan,
+            scenario=deployment.contract,
         )
         prog = spine._admit_verified_program(
             spine.case,
             request,
             env,
             built.nodes_by_rank,
-            request_views=built.bridge.request_views,
+            hidden_outputs=dict(built.hidden_outputs),
+            request_views=dict(built.request.requests_by_replica),
             speculative=SpeculativeContract("none", 0, 1.0),
             lowering_binding_sha256=canonical_sha256(
                 (request, env.quant_plan_digest, env.lowering_plan_digest, env.feature_plan),
@@ -319,7 +315,7 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
             prog,
             environment=env,
             request=request,
-            request_views=built.bridge.request_views,
+            request_views=dict(built.request.requests_by_replica),
             resource_fusion=False,
         )
         receipt = spine.evaluate(plan, scope=request.scope)
@@ -350,7 +346,7 @@ def test_p2_e_fourth_arch_executes_ordinary_ffn_with_registered_symbols():
 
 
 @pytest.mark.parametrize(("rank_pair", "root", "span"), (((0, 1), "", 100), ((0, 0), "", 200), ((0, 1), "rc0", 200)))
-def test_p3_a_handoff_charges_both_dies_or_shared_root_complex(two_die_handoff, rank_pair, root, span):  # noqa: F811
+def test_p3_a_handoff_charges_both_dies_or_shared_root_complex(two_die_handoff, rank_pair, root, span):
     engine, execution, ranks = two_die_handoff
     connector = PDConnector({"link": {"capacity_bytes_per_ms": 1, "root_complex_id": root}},
                             nodes={0: 0, 1: 0, 2: 1, 3: 1})
@@ -377,7 +373,7 @@ def test_p3_a_handoff_charges_both_dies_or_shared_root_complex(two_die_handoff, 
                                      {**execution, "decode": execution["prefill"]}, ranks)
 
 
-def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):  # noqa: F811
+def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):
     case, view, origin = priced_step
     engine = Engine(())
     replay = _replay(case, engine, "prefill:")
@@ -405,7 +401,7 @@ def test_p3_c_public_sweep_consumes_every_context():
         expert=ExpertOverrides(layers=1),
         admission_tier="structural_probe",
     )
-    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec))
+    case = resolve_deployment(resolve_scenario(spec)).as_case()
     report = sweep_pd_disaggregation_ratios(
         case, case, admission_mode=_PROBE, total_dies=2, prompt_tokens=prompt, output_tokens=output,
         ttft_sla_ms=100, tpot_sla_ms=100,
@@ -488,7 +484,7 @@ def test_p4_b_public_a3_pipeline_force_eplb_and_incompatible_transport():
         admission_tier="structural_probe",
     )
     scenario = resolve_scenario(spec)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     assert case.runtime.parallel.pp == 2
     assert case.runtime.sharding_overrides.force_eplb_transport == "mc2"
     step = resolve_step(scenario, DecodeRequest(bs=4, ctx=512))
@@ -563,7 +559,7 @@ def test_frozen_force_eplb_public_eager_transport(hw, dp, tp, ep, concurrency, p
         admission_tier="structural_probe",
     )
     scenario = resolve_scenario(spec)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     step = resolve_step(scenario, DecodeRequest(bs=concurrency, ctx=prompt))
     compiled = admit_and_compile_step(step, evaluate=True)
     assert compiled.span_ms > 0
@@ -630,7 +626,7 @@ def test_force_eplb_explicit_transport_controls(transport):
         admission_tier="structural_probe",
     )
     scenario = resolve_scenario(spec)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     assert case.runtime.sharding_overrides.force_eplb_transport == transport
     assert case.runtime.sharding_overrides.moe_comm_mode == transport
     assert case.runtime.kernels["force_eplb_source"] == {"kind": f"ascend_{transport}_force_eplb", "global_bs": 0}
@@ -659,12 +655,14 @@ def test_qwen4exp_public_effective_length_sync(method, selector):
         admission_tier="structural_probe",
     )
     scenario = resolve_scenario(spec)
-    case, sc, qp, lp = bridge_scenario_to_contracts(scenario)
+    deployment = resolve_deployment(scenario)
+    case = deployment.as_case()
+    sc = deployment.contract
     request = StepRequest("decode", scope="model", requests=(
         RequestView("r", 4, 256, True, "decode", draft_proposal_tokens=3),
     ), admission_mode=_PROBE)
     plan = CanonicalOriginSpine(case).resolve_environment(
-        request, scenario=sc, quant_plan=qp, lowering=lp,
+        request, scenario=sc,
     ).qwen4_exp_length_sync.value
     assert plan.effective_selector is selector and plan.init_sync_required is selector
     assert plan.steady_copy_and_wait is not selector

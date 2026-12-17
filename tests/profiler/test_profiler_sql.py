@@ -13,10 +13,9 @@
 from __future__ import annotations
 
 import pytest
-from tests.profiler.test_profiler_core import build_db, rank0_events
-
 from mindie_agent.profiler.sources.events import ProfilerQueryError
 from mindie_agent.profiler.sources.sql import run_sql
+from tests.profiler.test_profiler_core import build_db, rank0_events
 
 
 @pytest.fixture()

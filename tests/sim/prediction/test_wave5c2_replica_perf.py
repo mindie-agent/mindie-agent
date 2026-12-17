@@ -16,6 +16,7 @@ from mindie_agent.sim.frontend import compile_logical_step
 from mindie_agent.sim.hub import spine
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.spec import (
     DecodeRequest,
     ExpertOverrides,
@@ -54,20 +55,20 @@ def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     req = VerifyRequest(bs=sum(counts), ctx=512, proposal_tokens=spec_k) if spec_k else DecodeRequest(bs=sum(counts), ctx=512)
     compiled = compile_logical_step(resolve_step(scenario, req))
-    bridge = compiled.build_result.bridge
-    shared_spine = spine.CanonicalOriginSpine(bridge.case, primitive_table=Slot.of(bridge.primitive_table))
+    built_graph = compiled.build_result
+    shared_spine = spine.CanonicalOriginSpine(built_graph.deployment, primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)))
     shared_plan = shared_spine.compile_logical_program(
         compiled.verified_program,
         environment=compiled.environment,
-        request=bridge.request,
-        request_views=bridge.request_views,
+        request=built_graph.request,
+        request_views=dict(built_graph.request.requests_by_replica),
         reuse_ranks=True,
     )
     independent_plan = shared_spine.compile_logical_program(
         compiled.verified_program,
         environment=compiled.environment,
-        request=bridge.request,
-        request_views=bridge.request_views,
+        request=built_graph.request,
+        request_views=dict(built_graph.request.requests_by_replica),
         reuse_ranks=False,
     )
 
@@ -78,8 +79,8 @@ def test_replica_graph_plan_and_receipt_equivalence(counts, spec_k, force_eplb):
     assert {entry.replica for entry in shared_plan.pre_contraction_demand.value.entries
             if entry.has_positive_work_demand} == set(range(len(counts)))
     assert shared_plan.verify_work_conservation() == independent_plan.verify_work_conservation()
-    shared_receipt = shared_spine.evaluate(shared_plan, bridge.request.scope)
-    independent_receipt = shared_spine.evaluate(independent_plan, bridge.request.scope)
+    shared_receipt = shared_spine.evaluate(shared_plan, built_graph.request.scope)
+    independent_receipt = shared_spine.evaluate(independent_plan, built_graph.request.scope)
     assert shared_receipt == independent_receipt
     assert shared_receipt.kernels == independent_receipt.kernels
     assert shared_receipt.receipt_sha256 == independent_receipt.receipt_sha256
@@ -487,7 +488,11 @@ def test_b4_exec1_layer_runs_pure_ssa_work_role_and_templates() -> None:
     from mindie_agent.sim.ir.domain_types import OpFamilyId
     from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
     from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
-    from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
+    from mindie_agent.sim.ir.op_contracts import (
+        OpQuantContract,
+        OpShardingContract,
+        PhysicalCaptureDeclaration,
+    )
     from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
     from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.prediction.execution.layer_runs import (
@@ -528,14 +533,16 @@ def test_b4_exec1_layer_runs_pure_ssa_work_role_and_templates() -> None:
     assert is_diff_node_safe_to_price_isolated_logical(comm_node) is False
 
     draft_seq = LogicalOpNode(
-        op_id="draft0.s1.l2.attn", semantic_kind="attention", layer_idx=2, role="draft",
+        op_id="opaque", semantic_kind="attention", layer_idx=2, role="draft", stage=1,
+        capture=Slot.of(PhysicalCaptureDeclaration(producer_scope="draft", draft_step=Slot.of(0), spec_module_idx=Slot.of(3))),
         logical_inputs=(), logical_outputs=(), data_deps=(), control_deps=(), quant_role="attention",
     )
     draft_prop = LogicalOpNode(
         op_id="draft_prefill_propose.s0.l0.attn", semantic_kind="attention", layer_idx=0, role="draft",
         logical_inputs=(), logical_outputs=(), data_deps=(), control_deps=(), quant_role="attention",
     )
-    assert body_layer_key_logical(draft_seq) == ("draft:draft0.s1", 2)
+    # Stage 2B keys drafts by module, step and PP stage. The op ID supplies none of them.
+    assert body_layer_key_logical(draft_seq) == ("draft:m3.s0.st1", 2)
     assert body_layer_key_logical(draft_prop) is None
 
     # Homogeneous runs on pure LogicalOpNode split cleanly on precision_abi_signature.

@@ -184,10 +184,17 @@ def _resolve_target_machine(
     reg = registry if registry is not None else load_machines()
     found = reg.get(host_alias)
     if found is None:
+        empty_reg = not reg.path.exists() or not reg.machines
+        remote_hint = (
+            " If you ran this inside `remote_Bash` on a target server, run `mindie-agent lease compile` "
+            "on the local coordinator workstation where `~/.mindie/machines.json` lives instead."
+            if empty_reg
+            else ""
+        )
         raise HostQueueError(
             "MACHINE_NOT_FOUND",
             f"Host alias {host_alias!r} is not registered in {reg.path}.",
-            f"Register it first with `mindie-agent host add {host_alias} --host <ip>`.",
+            f"Register it first with `mindie-agent host add {host_alias} --host <ip>`.{remote_hint}",
             exit_code=ExitCode.USAGE_ERROR,
         )
     return found
@@ -206,9 +213,15 @@ def acquire_compile_lease(
     owner = resolve_owner(spec.owner or None)
     hq_client = client if client is not None else HostQueueClient(registry=registry)
     rec = _resolve_target_machine(spec.host_alias, machine=machine, registry=registry)
-    container_name = (
-        rec.container.name if (spec.use_container and rec.container is not None) else None
-    )
+    override_name = (spec.container_override or "").strip() or None
+    if not spec.use_container:
+        container_name = None
+    elif override_name is not None:
+        container_name = override_name
+    elif rec.container is not None:
+        container_name = rec.container.name
+    else:
+        container_name = None
 
     request = LeaseRequest(
         host_alias=rec.alias,
@@ -257,13 +270,13 @@ def dispatch_compile_lease(
     owner = resolve_owner(spec.owner or None)
     hq_client = client if client is not None else HostQueueClient(registry=registry)
     rec = _resolve_target_machine(spec.host_alias, machine=machine, registry=registry)
-    use_container = spec.use_container and rec.container is not None
+    use_container = spec.use_container and (spec.container_override is not None or rec.container is not None)
     cwd = spec.cwd or "/tmp"
     command_str = (
         spec.command[0] if len(spec.command) == 1 else shlex.join(list(spec.command))
     )
     target, host_cwd, container_name, container_id, container_cwd = _resolve_leased_job_dispatch(
-        rec, cwd=cwd, use_container=use_container,
+        rec, cwd=cwd, use_container=use_container, container_override=spec.container_override,
     )
 
     # Step 1: Prepare gated job on remote subreaper_daemon.
@@ -308,7 +321,7 @@ def dispatch_compile_lease(
         allow_queue=spec.wait_s > 0.0,
         estimated_duration_s=spec.estimated_duration_s,
         expected_epoch="auto",
-        container_name=rec.container.name if use_container and rec.container else None,
+        container_name=container_name,
     )
     receipt = hq_client.submit_acquire(request, machine=rec, timeout_s=timeout_s)
     if receipt.submission_state == "uncertain":

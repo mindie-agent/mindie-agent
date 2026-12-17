@@ -16,6 +16,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import (
     SimulationAdmissionMode,
     StackReleasePin,
@@ -153,6 +154,9 @@ def test_superkernel_uses_grouped_member_scale_accesses(batch: int) -> None:
         opt=OptimizationSpec(
             quant="w8a8_dynamic",
             graph_capture="full_decode_only",
+            # Keep dispatch outside the grouped region. MC2 may place the
+            # producer and consumer together, making the scale an internal edge.
+            moe_comm_mode="alltoall",
             force_eplb=True,
             npugraph_ex=True,
             enable_super_kernel=True,
@@ -177,7 +181,22 @@ def test_superkernel_uses_grouped_member_scale_accesses(batch: int) -> None:
     assert x.scales.bound_port == fused.input_ports[index + 1].port_name
     assert len(fused.region_members) > 1
     if batch == 4:
-        assert x.port_name != original.port_name
+        # Both grouped GEMMs have split banks. The second member's duplicate
+        # names must be disambiguated and still resolve to its own work phase.
+        renamed = [
+            (port, fused.input_ports[i], member, owner_phase)
+            for i, (member, port, owner_phase) in bindings.items()
+            if port.port_name != fused.input_ports[i].port_name
+        ]
+        assert {src.port_name for src, _, _, _ in renamed} == {"weight_slice0", "weight_slice1"}
+        for src, boundary, member, owner_phase in renamed:
+            assert member.occurrence_key == owner_phase.occurrence_key
+            assert (boundary.dtype, boundary.logical_shape) == (src.dtype, src.logical_shape)
+        # Check the activation pair independently of duplicate weight names.
+        renamed_scale = replace(fused.input_ports[index + 1], port_name="renamed_scale")
+        renamed_x = replace(x, port_name="renamed_activation", scales=replace(x.scales, bound_port="renamed_scale"))
+        rebound = (*fused.input_ports[:index], renamed_x, renamed_scale, *fused.input_ports[index + 2:])
+        assert _superkernel_grouped_inputs(replace(fused, input_ports=rebound), region) == bindings
     broken = replace(x, scales=replace(x.scales, bound_port=fused.input_ports[0].port_name))
     ports = (*fused.input_ports[:index], broken, *fused.input_ports[index + 1:])
     with pytest.raises(ModelingError, match="grouped_scale_binding"):
@@ -198,7 +217,9 @@ def test_superkernel_includes_cache_quantization_alongside_typed_rotary_work() -
             npugraph_ex=True,
             enable_super_kernel=True,
             flashcomm1=True,
-            mlapo=True,
+            # Exercise the individual KV normalization, rotary and C8
+            # quantization calls instead of absorbing them into MLA prolog.
+            mlapo=False,
             multistream_shared_expert=True,
             fused_mc2=0,
         ),
@@ -208,8 +229,21 @@ def test_superkernel_includes_cache_quantization_alongside_typed_rotary_work() -
         admission_tier="structural_probe",
     )
     plan = _compile_spec(spec, VerifyRequest(bs=4, ctx=4096, proposal_tokens=1))
-    (store,) = (op for op in plan.kernels_by_rank[0][1] if op.occurrence_key[-1] == "s0.l3.kv_store")
-    phases = dict(plan.sealed_region_programs)[store.occurrence_key].phases
-    work = {phase.occurrence_key[-1]: phase.total_work for phase in phases}
-    assert work["s0.l3.kv_store"].total_aiv_ops > 0
-    assert work["s0.l3.rotary"].aiv_ops_by_dtype and work["s0.l3.kv_norm"].aiv_ops_by_dtype
+    kernels = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
+    regions = dict(plan.sealed_region_programs)
+    rotary = regions[kernels["s0.l3.q_rotary"].occurrence_key]
+    work = {phase.occurrence_key[-1]: phase.total_work for phase in rotary.phases}
+    assert work["s0.l3.rope"].aiv_ops_by_dtype and work["s0.l3.kv_norm"].aiv_ops_by_dtype
+    # The C8 block quantizer precedes the packed write. Its INT8 payload,
+    # FP32 scales and BF16 rotary tail share one 656-byte cache row.
+    quant = kernels["s0.l3.kv_c8_block_quant"]
+    packed = kernels["s0.l3.kv_c8_pack_concat"]
+    store = kernels["s0.l3.kv_cache_store"]
+    assert quant.abi_binding.aclnn_symbol == symbols.DynamicBlockQuantV2
+    assert quant.occurrence_key[-1] in packed.data_deps
+    assert store.data_deps == (packed.occurrence_key[-1],)
+    assert store.output_ports[0].logical_shape == (8, 512 + 4 * 4 + 64 * 2)
+    _, execution = record_plan_execution(plan, "model")
+    (leaf,) = (x.program for x in execution.trace.leaves if x.program.occurrence_key == quant.occurrence_key)
+    assert leaf.total_work.total_aiv_ops > 0
+    assert sum(p.total_work.total_aiv_ops for p in regions[store.occurrence_key].phases) == 0

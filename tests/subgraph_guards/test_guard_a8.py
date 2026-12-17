@@ -278,7 +278,7 @@ def test_a8_teacache_sparse_and_denoise_step_cost() -> None:
         base_res = compile_clean_step(base_spec, DenoiseRequest(bs=1, latent_tokens=IMAGE), evaluate=True)
         assert isfinite(base_res.span_ms) and base_res.span_ms > 0, sku
 
-        base_sched = plan_denoiser_schedule(base_res.build_result.step, base_res.build_result.bridge)
+        base_sched = plan_denoiser_schedule(base_res.build_result.step, base_res.build_result.deployment)
         assert base_sched.infer_steps >= 1
 
         cache_res = compile_clean_step(

@@ -71,6 +71,41 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Disable per-case wall-clock timeout enforcement.",
     )
+    # xdist workers parse options before nested conftests are discovered for tests/.
+    group = parser.getgroup("perf-regression")
+    group.addoption("--perf-events", type=Path, help="Write structured per-test performance events.")
+    group.addoption("--strict-cli-budget", action="store_true", default=True,
+                    help="Enforce the 150 ms CLI gates (always enabled).")
+    group = parser.getgroup("sharding")
+    group.addoption(
+        "--shard-index", action="store", type=int, default=0,
+        help="0-based shard index for deterministic CI sharding (default: 0)",
+    )
+    group.addoption(
+        "--num-shards", action="store", type=int, default=1,
+        help="Total number of deterministic CI shards (default: 1)",
+    )
+    camp = parser.getgroup("campaign")
+    camp.addoption(
+        "--campaign-manifest", action="append", default=[],
+        help="Path(s) to mindie-bench-campaign/1 JSON manifest(s) to reconcile",
+    )
+    camp.addoption(
+        "--campaign-dir", action="append", default=[],
+        help="Directory(ies) recursively searched for campaign_manifest.json / *.campaign.json",
+    )
+    camp.addoption(
+        "--campaign-sku", action="store", default=None,
+        help="Optional SKU filter for dynamically mounted campaigns",
+    )
+    camp.addoption(
+        "--campaign-cann-version", action="store", default=None,
+        help="Optional CANN version filter for dynamically mounted campaigns",
+    )
+    camp.addoption(
+        "--campaign-va-commit", action="store", default=None,
+        help="Optional vllm-ascend commit prefix filter for dynamically mounted campaigns",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:

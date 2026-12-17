@@ -164,6 +164,7 @@ static int32_t heap_pop(msim_ctx *c, int which)
     return top;
 }
 
+#include "_engine_accel_coupled.h"
 #include "_engine_accel_rates.h"
 
 /* Match Python ``components.items()`` order per resource so binary64 service
@@ -252,7 +253,6 @@ static int32_t build_order(msim_ctx *c, int32_t r, int32_t *n_out)
 
 #include "_engine_accel_submit.h"
 #include "_engine_accel_terms.h"
-#include "_engine_accel_coupled.h"
 #include "_engine_accel_abi.h"
 
 #include "_engine_accel_matrix.h"

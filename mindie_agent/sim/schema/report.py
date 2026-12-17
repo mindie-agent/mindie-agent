@@ -1947,8 +1947,9 @@ def bundle_step_int_ns(bundle: ExportBundle) -> int:
 DEPTH_VARY_REL_THRESHOLD = 0.01
 
 
-def _is_attnres_op(op_id: str, family: str = "") -> bool:
-    low = f"{op_id} {family}".lower()
+def _is_attnres_op(op_id: str = "", family: str = "") -> bool:
+    del op_id
+    low = family.lower()
     return any(tok in low for tok in ("attn_res", "attnres", "self_attention_res", "mlp_res"))
 
 
@@ -1960,11 +1961,13 @@ def format_attnres_depth_note(
     *,
     total_target_layers: int = 0,
     family: str = "",
+    layer: int | None = None,
+    block_role: str = "",
 ) -> str:
     """Format exact physical layer depth & ``valid_blocks`` progression note."""
-    low = op_id.lower()
-    is_attnres = _is_attnres_op(low, family)
-    if is_attnres and block_size > 0 and low.startswith("final."):
+    del op_id
+    is_attnres = _is_attnres_op("", family)
+    if is_attnres and block_size > 0 and (layer == -1 or block_role == "final"):
         n_layers = int(total_target_layers) or (max(layer_indices, default=0) + 1)
         v_final = (n_layers + int(block_size) - 1) // int(block_size)
         return f"final={n_layers}, valid_blocks={v_final}, repeats=1"
@@ -1975,7 +1978,7 @@ def format_attnres_depth_note(
     last_l, last_d = int(pairs[-1][0]), float(pairs[-1][1])
     if is_attnres and block_size > 0:
         bs = int(block_size)
-        if "mlp" in low or "ffn" in low:
+        if block_role in {"mlp", "ffn"}:
             v_min = (first_l // bs) + 1
             v_max = (last_l // bs) + 1
         else:

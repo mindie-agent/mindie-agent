@@ -24,8 +24,8 @@ _SKUS = ("Ascend910B4", "Ascend910B3", "Ascend910B2", "Ascend910_9392", "Ascend9
 _CANN_TAGS = ("8.2.RC1", "8.1.RC1", "8.0.RC3.alpha002", "8.3.0", "8.5.RC1", "9.0.RC1")
 _ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _HYPHEN_CHOICES = (
-    "publication-check", "model-dir", "step-window", "model-advisor",
-    "model-ceiling", "fabric-probe", "screen-import", "offline-bundle", "calibrate-stack",
+    "publication-check", "model-dir", "step-window", "fabric-probe",
+    "screen-import", "offline-bundle", "calibrate-stack", "deployment-mode",
 )
 
 
@@ -147,7 +147,7 @@ def gen_win_or_posix_path(rng: random.Random) -> dict[str, Any]:
 
 
 def gen_mcp_params(rng: random.Random) -> dict[str, Any]:
-    return {"action": rng.choice(("model-advisor", "model-ceiling", "profile-capture", "calibrate-stack")), "bool_str": rng.choice(("false", "0", "no", "off", "False", "FALSE")),
+    return {"action": "calibrate-stack", "bool_str": rng.choice(("false", "0", "no", "off", "False", "FALSE")),
             "sku": rng.choice(_SKUS), "unknown_key": f"bogus_param_{rng.randint(1, 999)}", "structured_val": {"shapes": [[rng.randint(1, 8), rng.choice((128, 512, 2048))]], "tags": ["a", "b"]}}
 
 

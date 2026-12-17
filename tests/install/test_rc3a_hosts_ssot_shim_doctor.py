@@ -29,6 +29,7 @@ from mindie_agent.core.platform import PlatformKind
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install import cli as install_cli
 from mindie_agent.install import doctor, hosts, plugins_gen, shim
+from mindie_agent.install.api import ALL_HOST_IDS
 
 from .test_install_and_updater import _host_command
 
@@ -66,7 +67,7 @@ def test_ug02_ssot_compiled_zero_dataclass_plain_mapping_and_dry_run_under_30ms(
 
     mod = importlib.import_module("mindie_agent.install._ssot_compiled")
     assert hasattr(mod, "HOST_PROFILES")
-    assert len(mod.HOST_PROFILES) == 8
+    assert len(mod.HOST_PROFILES) == len(ALL_HOST_IDS)
     ssot = plugins_gen.load_ssot()
     assert ssot.schema == "mindie-plugins-ssot/2"
     assert ssot.hosts["omp"].semver_range == ">=0.1.0,<30.0.0"

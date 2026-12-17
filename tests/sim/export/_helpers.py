@@ -48,10 +48,7 @@ from mindie_agent.sim.prediction.runtime.exposed_clocks import (
     ExposedClocks,
 )
 from mindie_agent.sim.resolve import ResolvedScenario, ResolvedStep, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    RuntimeBridgeBundle,
-    bridge_scenario_to_contracts,
-)
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.datapath import SourceRef, datapath_for_die
 from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.memory import WeightLedgerRow
@@ -104,7 +101,6 @@ class CleanStepResult:
     scenario: ResolvedScenario
     step: ResolvedStep
     compiled: FrontendCompiledStep
-    bridge: RuntimeBridgeBundle
     case: Case
     request: StepRequest
     physical_plan: PhysicalKernelPlan
@@ -329,7 +325,7 @@ def compose_clean_case(
         admission_tier=admission_tier,
     )
     scenario = resolve_scenario(spec, enforce_production_admission=(admission_tier == "certified_shipping"))
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     admission_mode = (
         SimulationAdmissionMode.CERTIFIED_SHIPPING
         if admission_tier == "certified_shipping"
@@ -391,7 +387,7 @@ def enrich_bundle_from_compiled(
 ) -> SurfaceExportBundle:
     """Attach exact evaluated kernel telemetry, logical/physical slots, and weight rows to a sealed bundle."""
     receipt = compiled.evaluated_origin.value
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     phys_by_key: dict[tuple[int, int, int, str], PhysicalKernelOp] = {
         k.occurrence_key: k
         for _, kernels in compiled.physical_plan.kernels_by_rank
@@ -402,7 +398,7 @@ def enrich_bundle_from_compiled(
         for replica, nodes in compiled.verified_program.graph.nodes_by_rank
         for node in nodes
     }
-    arch_family = resolve_arch_family_tag(bridge.case)
+    arch_family = resolve_arch_family_tag(built_graph.deployment.as_case())
 
     enriched_ops: list[OperatorExportRow] = []
     for row, kernel in zip(bundle.operators, receipt.kernels, strict=True):
@@ -541,7 +537,7 @@ def enrich_bundle_from_compiled(
     mem = bundle.memory_ledger
     if not mem.weight_rows and receipt.memory.weights_bytes > 0:
         w_bytes = float(receipt.memory.weights_bytes)
-        hidden_dim = bridge.case.model.hidden_size
+        hidden_dim = built_graph.deployment.contract.model.hidden_size
         mem = replace(
             mem,
             weight_rows=(WeightLedgerRow(
@@ -554,8 +550,8 @@ def enrich_bundle_from_compiled(
                 shard_axis="tp",
                 local_rows=hidden_dim,
                 local_cols=hidden_dim,
-                stage_repeats=bridge.case.model.layers,
-                max_stage_repeats=bridge.case.model.layers,
+                stage_repeats=built_graph.deployment.contract.model.layers,
+                max_stage_repeats=built_graph.deployment.contract.model.layers,
                 quant_format=mem.weight_quant,
                 payload_bytes=w_bytes,
                 scale_bytes=0.0,
@@ -568,7 +564,7 @@ def enrich_bundle_from_compiled(
         )
 
     active_w, kv_r, kv_w, model_mbu, eff_peak, traffic_ranks = _compute_model_traffic_kpis(
-        bridge.case, receipt, bridge.request,
+        built_graph.deployment.as_case(), receipt, built_graph.request,
     )
     kpis = replace(
         bundle.kpi_receipt.value,
@@ -587,9 +583,9 @@ def enrich_bundle_from_compiled(
         operators=tuple(enriched_ops),
         memory_ledger=mem,
         kpi_receipt=Slot.of(kpis),
-        graph_capture_mode=bridge.case.runtime.graph_capture_mode,
+        graph_capture_mode=built_graph.deployment.runtime.graph_capture_mode,
         case_digest=compiled.resolved_digest,
-        total_target_layers=bridge.case.model.layers,
+        total_target_layers=built_graph.deployment.contract.model.layers,
         modeling_report=modeling_report,
         dual_track_bounds=dual_track_bounds,
     )
@@ -604,7 +600,7 @@ def build_clean_modeling_report(
     alternative_steps: Sequence[tuple[OptimizationKind, FrontendCompiledStep]] = (),
 ) -> tuple[EvaluatedOriginReceipt, ModelingReport]:
     """Record one real Engine execution and build its verified ``ModelingReport``."""
-    scope = compiled.build_result.bridge.request.scope
+    scope = compiled.build_result.request.scope
     receipt, execution = record_plan_execution(compiled.physical_plan, scope)
     if not search and not alternative_steps:
         return receipt, build_modeling_report(execution)
@@ -621,7 +617,7 @@ def build_clean_modeling_report(
                 alt_spec,
                 enforce_production_admission=(spec.admission_tier == "certified_shipping"),
             )
-            req = compiled.build_result.bridge.request
+            req = compiled.build_result.request
             wl_req = (
                 PrefillRequest(bs=int(req.sequences) if isinstance(req.sequences, int) else 1, prompt_len=req.tokens)
                 if req.phase == "prefill"
@@ -735,7 +731,7 @@ def evaluate_clean_step(
     step = resolve_step(scenario, wl_req)
     compiled = admit_and_compile_step(step, evaluate=True)
     receipt = compiled.evaluated_origin.value
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
 
     m_slot: Slot[ModelingReport] = EMPTY_SLOT
     dt_slot: Slot[DualTrackBoundSummary] = EMPTY_SLOT
@@ -750,11 +746,11 @@ def evaluate_clean_step(
     bundle = project_sealed_winner(
         receipt,
         compiled.physical_plan,
-        bridge.request,
+        built_graph.request,
         deployment_mode=role,
         prompt_tokens=prompt_tokens,
         output_tokens=output_tokens,
-        model_name=bridge.case.model.name,
+        model_name=built_graph.deployment.contract.model.name,
     )
     if enrich:
         bundle = enrich_bundle_from_compiled(
@@ -769,9 +765,8 @@ def evaluate_clean_step(
         scenario=scenario,
         step=step,
         compiled=compiled,
-        bridge=bridge,
-        case=bridge.case,
-        request=bridge.request,
+        case=built_graph.deployment.as_case(),
+        request=built_graph.request,
         physical_plan=compiled.physical_plan,
         evaluated_origin=receipt,
         bundle=bundle,

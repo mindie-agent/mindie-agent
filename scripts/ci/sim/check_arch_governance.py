@@ -98,10 +98,12 @@ if __package__:
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from _arch_governance_ag012 import check_ag012
-    from _arch_governance_ag015 import check_ag015
-    from _arch_governance_ratchet import check_ratchet_gates
-    from _arch_governance_runtime import (  # noqa: F401
+    from check_sim_decouple import audit_ag021
+
+    from sim._arch_governance_ag012 import check_ag012
+    from sim._arch_governance_ag015 import check_ag015
+    from sim._arch_governance_ratchet import check_ratchet_gates
+    from sim._arch_governance_runtime import (  # noqa: F401
         _LEGACY_UPWARD_IMPORTS,
         AG002_NODE_TYPES,
         AG020_A_NODE_TYPES,
@@ -137,10 +139,9 @@ else:
         verify_ag007_discrimination,
         verify_ag011_engine_reachability,
     )
-    from _arch_governance_runtime import (
+    from sim._arch_governance_runtime import (
         _check_ag013_anti_hardcoding as _base_ag013_anti_hardcoding,
     )
-    from check_sim_decouple import audit_ag021
 
 SIM_PACKAGE_ROOT = "mindie_agent/sim"
 SIM_PARTS = ("mindie_agent", "sim")

@@ -105,7 +105,7 @@ def test_bug57_checkpoint_doctor_lease_and_workflow_specs_utf8_bom(tmp_path: Pat
     from mindie_agent.diagnostics.bundle_doctor import _read_machines_sanitized
     from mindie_agent.offload.router import _load_lease_json_file
     from mindie_agent.profiler.capture.lease_receipt import load_lease_file, load_lease_json
-    from mindie_agent.workflows.profile_capture import _read_spec_file
+    from mindie_agent.workflows.calibrate_stack import read_calibration_manifest
 
     # 1. check/checkpoint: BOM config.json + quant_model_description.json + model.safetensors.index.json
     ckpt = tmp_path / "ckpt"
@@ -149,13 +149,11 @@ def test_bug57_checkpoint_doctor_lease_and_workflow_specs_utf8_bom(tmp_path: Pat
     assert load_lease_file(lease_p)["lease_id"] == "lease-bom-1"
     assert load_lease_json("\ufeff" + json.dumps(lease_doc))["lease_id"] == "lease-bom-1"
 
-    # 4. workflows/profile_capture: BOM JSON and YAML spec files
+    # 4. workflows/calibrate_stack: BOM JSON calibration manifest files
     spec_json = tmp_path / "spec.json"
-    spec_json.write_bytes(_BOM + b'{"gear": "fast", "steps": 4}')
-    assert _read_spec_file(spec_json)["gear"] == "fast"
-    spec_yaml = tmp_path / "spec.yaml"
-    spec_yaml.write_bytes(_BOM + b"gear: fast\r\nsteps: 4\r\n")
-    assert _read_spec_file(spec_yaml)["gear"] == "fast"
+    spec_json.write_bytes(_BOM + b'{"schema_version": "mindie-calibration-bundle/1", "phase": "phase_a_empirical"}')
+    bundle_doc, bundle_manifest = read_calibration_manifest(spec_json, failure=ValueError)
+    assert bundle_doc["schema_version"] == "mindie-calibration-bundle/1" and bundle_manifest == spec_json
 
 
 @pytest.mark.tier0

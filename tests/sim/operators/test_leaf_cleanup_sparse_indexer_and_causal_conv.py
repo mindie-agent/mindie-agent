@@ -15,9 +15,11 @@ from __future__ import annotations
 from dataclasses import replace
 from inspect import getsource
 from math import prod
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.abi_registry.symbols import AbiLaunchPath
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
@@ -30,6 +32,7 @@ from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
     CacheCommitKernelSpec,
     CandidateMergeParams,
+    CandidateMergeRoute,
     CausalConvParams,
     LeafKernelSpec,
     QuantIndexerV2Reduction,
@@ -38,6 +41,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     VectorNormKernelSpec,
 )
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.op_enums import KernelFamily
 from mindie_agent.sim.ir.op_semantics import VectorSemantics, VectorTermBinding
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -62,12 +66,12 @@ def _port(name: str, shape: tuple[int, ...], dtype: str | DTypeCode = DTypeCode.
 
 
 def _op(
-    family: str,
+    family: KernelFamily,
     impl: str,
     symbol: str,
     spec: LeafKernelSpec,
     *,
-    launch: str = "aclnn",
+    launch: AbiLaunchPath = "aclnn",
     inputs: tuple[TensorPortContract, ...] = (),
     outputs: tuple[TensorPortContract, ...] = (),
     attrs: LogicalOpAttributes = _EMPTY_ATTRS,
@@ -196,7 +200,7 @@ def test_sparse_indexer_vector_ssa_prep_lowers_via_vector_term_stages() -> None:
 
 
 @pytest.mark.parametrize("route", ("owner_prefix", "presorted_merge", "full_sort"))
-def test_sparse_indexer_candidate_merge_emits_physical_stages(route: str) -> None:
+def test_sparse_indexer_candidate_merge_emits_physical_stages(route: CandidateMergeRoute) -> None:
     hw = resolve_hardware_env(_A5)
     merge = CandidateMergeParams(tile_rows=4, top_k=2048, peers=2, route=route, sort_casts=False)
     impl = "_merge_owner_prefix" if route == "owner_prefix" else "_merge_candidates"
@@ -252,12 +256,13 @@ def test_sparse_indexer_sharded_pack_and_cache_writers_emit_physical_stages() ->
             fp32_prog = SPARSE_INDEXER_LEAF.kernel.build_program(fp32_op, hw)
             assert fp32_prog.total_work.total_aiv_ops > prog.total_work.total_aiv_ops
 
-    for impl, kind in (
+    writers: tuple[tuple[str, Literal["mxfp4_quantize", "region_summary"]], ...] = (
         ("_write_mxfp4_indexer_cache_kernel", "mxfp4_quantize"),
         ("_update_decode", "region_summary"),
         ("_update_prefill", "region_summary"),
         ("_update_verify", "region_summary"),
-    ):
+    )
+    for impl, kind in writers:
         spec = CacheCommitKernelSpec(
             variant="index_cache_writer", state_plane="index_k", tokens=4, slot_count=4, row_bytes=64,
             source_dtype=DTypeCode.BF16,
@@ -318,6 +323,7 @@ def test_causal_conv_vector_spec_lowers_to_physical_rolling_waves() -> None:
     assert vec_prog.total_work == rec_prog.total_work
     assert _stage_map(vec_prog) == _stage_map(rec_prog)
 
+    assert isinstance(vec_fn.spec, VectorNormKernelSpec)
     no_act = CAUSAL_CONV_DESCRIPTOR.kernel.build_program(
         replace(vec_fn, spec=replace(vec_fn.spec, is_sfu=False)), hw,
     )
@@ -389,7 +395,9 @@ def test_sparse_indexer_a5_pr_falls_back_to_certified_upper_capacity() -> None:
     # Arch35 emits a 16-bit score key in Vec1. The second FP16 Cube
     # reduction belongs to the Arch22 template only.
     score, store = quant_prog.stages
-    assert score.work.aic_flops == (("int8", 2 * 32 * 64 * 128),)
+    # Dual-destination QLIV2 issues two G rows for a single S1 row.
+    assert score.work.aic_flops == ((DTypeCode.INT8, 2 * 32 * (2 * 64) * 128),)
+    assert quant_prog.useful_flops.value == ((DTypeCode.INT8, 2 * 32 * 64 * 128),)
     assert any(cap.pipe == "fixpipe" and cap.max_rate > 0 for cap in score.caps)
     assert score.latency_ms > 0 and store.stage_id == "store_index_output"
     assert sum(a.logical_bytes for a in store.hbm_accesses) == 512 * (4 + 4)

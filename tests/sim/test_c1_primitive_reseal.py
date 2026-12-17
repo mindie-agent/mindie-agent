@@ -10,12 +10,11 @@
 
 """Check the MP-10 C1 seal and its execution-mode boundaries."""
 
-import os
 
 import pytest
 from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir import RuntimeEnvSemantics
+from mindie_agent.sim.ir import PrimitiveId, RuntimeEnvSemantics
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.primitives.loader import (
     default_primitives_dir,
@@ -25,15 +24,17 @@ from mindie_agent.sim.primitives.loader import (
 )
 from mindie_agent.sim.primitives.schema import execution_band_mode, parse_primitive_table
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.json_wire import decode_json_object
+from mindie_agent.sim.schema.json_wire import decode_json_object, wire_mapping, wire_text
 from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
+from tests.sim._support.modes import live_npu_enabled
 
-_STARS = "P15_rts_stars"
-_DMA = "P20_host_dma_sync"
+_STARS: PrimitiveId = "P15_rts_stars"
+_DMA: PrimitiveId = "P20_host_dma_sync"
 _ISSUE = "issue_interval_ns"
+# Phase 1A replaces the C1 copy and async tiny-add medians only on directly probed SKUs.
 _CASES = {
     "Ascend910_9362": (
-        1_231_990_000_000, 851, 19_419, 184_620_000_000, 196_000_000_000, 60_510_000_000, 42_350_000_000,
+        1_240_516_936_037.0845, 1_045.937475, 19_419, 184_620_000_000, 196_000_000_000, 60_510_000_000, 42_350_000_000,
         (57_386_051_000, 40_665_784_000),
     ),
     "Ascend910_9382": (
@@ -41,14 +42,16 @@ _CASES = {
         (62_250_000_000, 42_170_000_000),
     ),
     "Ascend950DT_9582": (
-        3_239_350_000_000, 580, 7_176.25, 50_104_691_020.74305, 56_000_000_000, 43_980_000_000, 43_980_000_000,
+        3_287_353_909_217.703, 796.781271, 7_176.25, 50_104_691_020.74305, 56_000_000_000, 43_980_000_000, 43_980_000_000,
         (50_374_183_000, 50_373_854_000),
     ),
 }
 
 
-def _table_bytes(sku):
-    filename = load_manifest()["tables"][sku]["file"]
+def _table_bytes(sku: str) -> bytes:
+    tables = wire_mapping(load_manifest()["tables"], "tables")
+    entry = wire_mapping(tables[sku], sku)
+    filename = wire_text(entry["file"], "file")
     return (default_primitives_dir() / filename).read_bytes()
 
 
@@ -57,7 +60,9 @@ def _table_bytes(sku):
     ("Ascend910_9382", 1_494_449_356_232.2214, 1_415_948_188_955.914, 1_122_880_316_234.027),
     ("Ascend950DT_9582", 3_813_653_678_428.2827, 3_493_797_586_239.782, 3_244_764_628_430.672),
 ])
-def test_directional_and_mixed_bands_keep_native_measurements(sku, read, write, rw21):
+def test_directional_and_mixed_bands_keep_native_measurements(
+    sku: str, read: float, write: float, rw21: float,
+) -> None:
     table = load_primitives(sku)
     p01 = table.cell("P01_datacopy")
     assert p01.evidence_id == table.provenance.capture_uri
@@ -69,7 +74,7 @@ def test_directional_and_mixed_bands_keep_native_measurements(sku, read, write, 
 
 
 @pytest.mark.parametrize("sku", _CASES)
-def test_approved_c1_values_and_active_queue_binding(sku):
+def test_approved_c1_values_and_active_queue_binding(sku: str) -> None:
     hbm, async_ns, sync_ns, peer, peer_cap, h2d, d2h, sustained = _CASES[sku]
     table = load_primitives(sku)
     assert resolve_primitive_rate(table, "P01_datacopy", "hbm_rw11_bytes_per_s") == (hbm, ())
@@ -104,7 +109,7 @@ def test_approved_c1_values_and_active_queue_binding(sku):
                     resolve_primitive_rate(table, _DMA, metric, mode=Slot.of(mode))
 
 
-def test_missing_or_unqualified_execution_bands_fail_closed():
+def test_missing_or_unqualified_execution_bands_fail_closed() -> None:
     sku = "Ascend910_9362"
     table = load_primitives(sku)
     for primitive, metric in ((_STARS, _ISSUE), (_DMA, "host_h2d_bytes_per_s")):
@@ -117,7 +122,10 @@ def test_missing_or_unqualified_execution_bands_fail_closed():
         resolve_hardware_env(sku, capture_mode="aclgraph_full")
 
     raw = decode_json_object(_table_bytes(sku).decode())
-    del raw["primitives"][_STARS]["modes"]["sync_queue"]["metrics"][_ISSUE]
+    cell = raw
+    for key in ("primitives", _STARS, "modes", "sync_queue", "metrics"):
+        cell = wire_mapping(cell[key], key)
+    del cell[_ISSUE]
     incomplete = parse_primitive_table(raw, verify_envelope=False, source=table.source)
     with pytest.raises(ModelingError, match="primitive_metric_unknown:.*:sync_queue:issue_interval_ns"):
         resolve_primitive_rate(incomplete, _STARS, _ISSUE, mode=Slot.of("sync_queue"), allow_uncalibrated_declaration=True)
@@ -128,8 +136,8 @@ def test_missing_or_unqualified_execution_bands_fail_closed():
 
 @pytest.mark.live_npu
 @pytest.mark.case_timeout(85)
-@pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="requires an assigned live NPU")
-def test_c1_copy_directions_on_assigned_die():
+@pytest.mark.skipif(not live_npu_enabled(), reason="requires an assigned live NPU")
+def test_c1_copy_directions_on_assigned_die() -> None:
     visible_live_phy_ids()
     torch, _torch_npu = require_live_npu()
     ordinal = torch.npu.current_device()

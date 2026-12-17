@@ -22,7 +22,7 @@ from math import ceil
 from typing import Literal
 
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName, parse_dtype_code
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.leaf_linkage import (
     TensorPortContract,
 )
@@ -38,6 +38,7 @@ from mindie_agent.sim.ir.leaf_specs import (
     visible_index_pairs,
     visible_index_rows,
 )
+from mindie_agent.sim.ir.op_enums import AccessDirection, OperandName, OperandTag
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import align_up, dtype_bytes
@@ -133,6 +134,9 @@ def _aligned_key_extent(spec: SparseIndexerKernelSpec, rows: int, key_row: int, 
 
 def _scan(spec: SparseIndexerKernelSpec, sharded: bool, l2_bytes: int, key_row: int,
           sector: int, aiv_count: int, sort_tile: int) -> _Scan:
+    paged = spec.layout_key.startswith("PA_")
+    if paged and spec.page_size <= 0:
+        raise ValueError("sparse_indexer_invalid_page_size")
     if spec.request_spans:
         spans = spec.request_spans
     else:
@@ -170,7 +174,8 @@ def _scan(spec: SparseIndexerKernelSpec, sharded: bool, l2_bytes: int, key_row: 
         keys += rows * key_row
         extent = _aligned_key_extent(spec, rows, key_row, sector)
         aligned_keys += extent
-        pages += _ceil_div(rows, spec.page_size)
+        if paged:
+            pages += _ceil_div(rows, spec.page_size)
         if spec.shared_prefix and not sharded:
             reused += _aligned_key_extent(spec, min(retained_rows, rows), key_row, sector)
             retained_rows = max(retained_rows, rows) if extent <= l2_bytes else 0
@@ -228,6 +233,7 @@ def _access(die: int, direction: Literal["read", "write"], size: int, sector: in
 
 def _input_metadata(
     op: PhysicalKernelOp, die: int, sector: int, weights: int, pages: int,
+    *, inline_scales: bool = True,
 ) -> tuple[DirectionalHbmAccess, ...]:
     ports = op.input_ports
     sizes: defaultdict[Slot[PortName], int] = defaultdict(int)
@@ -235,11 +241,92 @@ def _input_metadata(
         (weights, _operand_port(ports, "weights", "head_weights", "index_weights")),
         (pages, _operand_port(ports, "block_table", "page_table")),
         # Inline scales are sideband storage outside the payload's address range.
-        (sum(port.scale_bytes for port in ports if not port.onchip_ub_resident), EMPTY_SLOT),
+        (sum(port.scale_bytes for port in ports if inline_scales and not port.onchip_ub_resident), EMPTY_SLOT),
     ):
         sizes[port] += size
     return tuple(access for port, size in sizes.items()
                  for access in _access(die, "read", size, sector, operand_port=port))
+
+
+def compressor_transfer(
+    die: int, arch: DieMicroarchSpec, port: TensorPortContract | None,
+    direction: Literal["read", "write"], size: int, *, copies: int = 1, reusable: bool = False,
+    cube: bool = False,
+) -> tuple[DirectionalHbmAccess, ...]:
+    """One logical plane with its own sector and burst boundaries.
+
+    The input state can be an entire paged allocation. The operator
+    addresses only its requested ranges, also on an in-place write.
+    """
+    if not size or not copies or (port is not None and port.onchip_ub_resident):
+        return ()
+    sector = arch.l2_sector_bytes
+    aligned = align_up(size, sector)
+    cold = 1 if reusable else copies
+    pipe: PipeName = "mte3" if direction == AccessDirection.WRITE.value else "mte2_aic" if cube else "mte2_aiv"
+    return (DirectionalHbmAccess(
+        die, direction, size * copies, aligned * copies, aligned * (copies - cold), aligned * cold,
+        sector, align_up(size, arch.hbm_burst_granule_bytes) * cold, pipe,
+        operand_port=Slot.of(PortName(port.port_name)) if port is not None else EMPTY_SLOT,
+    ),)
+
+
+def compressor_metadata(
+    op: PhysicalKernelOp, arch: DieMicroarchSpec, pages: int, batch: int,
+) -> tuple[DirectionalHbmAccess, ...]:
+    accesses: list[DirectionalHbmAccess] = []
+    names = {p.port_name for p in op.input_ports}
+    bound = {p.scales.bound_port for p in op.input_ports if p.scales.bound_port and p.scale_bytes}
+    for port in op.input_ports:
+        name = port.port_name
+        if name in {OperandName.STATE_BLOCK_TABLE.value, OperandName.BLOCK_TABLE.value, OperandName.PAGE_TABLE.value}:
+            size = pages * _INDEX_BYTES
+        elif name in {OperandName.START_POS.value, OperandName.SEQUSED.value, OperandName.SEQ_USED.value, OperandName.CU_SEQLENS.value}:
+            size = (batch + (name == OperandName.CU_SEQLENS.value)) * _INDEX_BYTES
+        elif OperandTag.SCALE.value in name or name in bound:
+            size = port.payload_bytes
+        elif port.scales.bound_port in names or f"{name}_scale" in names or f"{name}_descale" in names:
+            continue
+        else:
+            size = port.scale_bytes
+        accesses.extend(compressor_transfer(op.occurrence_key[2], arch, port, "read", size))
+    return tuple(accesses)
+
+
+def pool_scale_traffic(
+    op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, arch: DieMicroarchSpec, pairs: int,
+) -> tuple[DirectionalHbmAccess, ...]:
+    """CANN PoolKeyIndexer FP8 takes FP32 per-head/per-pool descales, INT8 takes FP16."""
+    if spec.query_dtype not in {DTypeCode.FP8_E4M3, DTypeCode.INT8}:
+        return ()
+    width = _ACC_BYTES if spec.query_dtype == DTypeCode.FP8_E4M3 else _ACC_BYTES // 2
+    reads: list[DirectionalHbmAccess] = []
+    for key, name, elements in (("q", "query", spec.query_tokens * spec.index_heads), ("k", "key", pairs)):
+        aliases = {f"{key}_descale", f"{key}_scale", f"{name}_scale"}
+        operand = next((p for p in op.input_ports if p.port_name in {key, name, f"index_{key}"}), None)
+        if operand is not None and operand.scales.bound_port:
+            aliases.add(operand.scales.bound_port)
+        scale = next((p for p in op.input_ports if p.port_name in aliases), None)
+        if scale is None and operand is not None and operand.onchip_ub_resident and operand.scale_bytes:
+            continue
+        reads.extend(compressor_transfer(op.occurrence_key[2], arch, scale, "read", elements * width))
+    return tuple(reads)
+
+
+def compressor_pool_caps(
+    hw: ResolvedHardwareEnv, arch: DieMicroarchSpec, active: int, work: int, exps: int,
+) -> tuple[PipeCapTerm, ...]:
+    """Serial pointwise work and exponentiation in SoftmaxDnVF.
+
+    D lanes hold independent heads. The reductions across the compressed
+    rows are vector max/add instructions, not a horizontal row reduction.
+    """
+    alu = _primitive_rate(hw, "P07_vec_alu", "vec_alu_ops_per_s_per_aiv")
+    sfu = _primitive_rate(hw, "P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv")
+    if not (work and exps and sfu and alu):
+        return _aiv_alu_caps(hw, arch, active)
+    service = (work - exps) / alu + exps / sfu
+    return (PipeCapTerm("aiv", active * work / (service * MS_PER_SECOND)),)
 
 
 _SCORE_PORT_NAMES = ("candidate_scores", "sparse_values", "values", "scores")

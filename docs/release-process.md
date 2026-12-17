@@ -14,17 +14,17 @@ MindIE-Agent 采用 `hatchling>=1.25.0` 构建跨平台 `py3-none-any` 纯 Pytho
 | 制品与约束项 | 规范标准 | 工程价值 |
 | --- | --- | --- |
 | **运行时核心依赖** | 严格锁定 **`PyYAML>=6.0,<7`** 与 **`packaging>=24.0`** 两项 | 控制面零 `torch` / `torch_npu` 依赖，企业私有镜像白名单准入极简 |
-| **Wheel 体积上限** | 压缩态 `<= 12 MiB` / 解压态 `<= 45 MiB` | 秒级下载与双槽位切换，杜绝测试夹具或重型二进制意外混入 |
-| **内置宿主与技能资产** | `plugins/ssot.yaml`、`SKILL.md.tmpl`、零依赖 `@mindie-agent/host-js` 及按需技能 | 单 Wheel 自包含支持全部 8 大 AI 编程宿主编译与注册 |
+| **Wheel 体积上限** | 压缩态 `<= 50 MiB` / 解压态 `<= 200 MiB` | 秒级下载与双槽位切换，杜绝测试夹具或重型二进制意外混入 |
+| **内置宿主与技能资产** | `plugins/ssot.yaml`、`SKILL.md.tmpl`、零依赖 `@mindie-agent/host-js` 及按需技能 | 单 Wheel 自包含支持全部 9 大 AI 编程宿主编译与注册 |
 | **制品纯净度黑名单** | 严禁混入 `tests/`、`docs/`、`scripts/`、`corpora/`、`AGENTS.md`、`__pycache__`、本地绝对路径或私钥块 | 构建脚本自动逐文件扫描，命中任何违禁条目立即终止打包 |
 | **标准五文件离线发布包** | `install.py` + `SHA256SUMS` + `release-channel.json` + `*-wheelhouse.tar.gz` + `mindie-corpora-*.tar.gz` | 同时满足在线一键安装与物理隔离网（Air-Gap）零外网部署 |
 
 ---
 
-## 语义化版本与八端宿主前向兼容策略
+## 语义化版本与九端宿主前向兼容策略
 
 - **语义化版本与单调通道修订号**：遵循语义化版本规范（SemVer），同时在 `release-channel.json` 中维护单调递增的整数 `revision`，客户端仅接受版本或修订号严格前向递增的升级，防止重放降级攻击。
-- **八端宿主兼容范围声明**：`release-channel.json`（严格限制在 `< 30` 行以内、仅允许 `https://` 发布地址）直接从 `plugins/ssot.yaml` 同步全部 8 大 AI 编程宿主（`codex`、`cc`、`agy`、`dsh`、`kimi`、`wb`、`oc`、`omp`）的兼容 SemVer 区间。
+- **九端宿主兼容范围声明**：`release-channel.json`（严格限制在 `< 30` 行以内、仅允许 `https://` 发布地址）直接从 `plugins/ssot.yaml` 同步全部 9 大 AI 编程宿主（`codex`、`cc`、`agy`、`dsh`、`kimi`、`wb`、`oc`、`omp`、`zcode`）的兼容 SemVer 区间。
 - **语料与本地经验无损演进**：公开知识库归档包通过原子替换更新 `feeds/`，用户通过 `mindie kb distill` 在本地沉淀的 `local/` 私有知识单元在升级过程中完全保留。
 
 ---
@@ -90,7 +90,7 @@ node --test packages/mindie-host-js/test.mjs
 pytest -q -m "not live_npu and not live_host"
 ```
 
-> **四级测试标记（`pyproject.toml`）**：`tier0`（`< 5 s` 纯内存单测与黄金夹具）、`tier1`（`< 15 s` 本地进程/SQLite/文件系统集成测试）、`live_npu`（`< 25 s` 实机昇腾 A2/A3/A5 硬件验证）、`live_host`（`< 90 s` 实机 8 端宿主 CLI 冒烟验证）。
+> **四级测试标记（`pyproject.toml`）**：`tier0`（`< 5 s` 纯内存单测与黄金夹具）、`tier1`（`< 15 s` 本地进程/SQLite/文件系统集成测试）、`live_npu`（`< 25 s` 实机昇腾 A2/A3/A5 硬件验证）、`live_host`（`< 90 s` 实机 9 端宿主 CLI 冒烟验证）。
 
 ---
 

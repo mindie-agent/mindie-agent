@@ -9,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 
-"""Place profiler analysis and return bounded in-place workflow rollups."""
+"""Place profiler analysis and return bounded in-place analysis rollups."""
 
 from __future__ import annotations
 

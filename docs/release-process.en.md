@@ -14,17 +14,17 @@ MindIE-Agent builds with `hatchling>=1.25.0` as a universal `py3-none-any` wheel
 | Artifact / Constraint | Specification | Engineering Rationale |
 | --- | --- | --- |
 | **Core Runtime Dependencies** | Strictly **`PyYAML>=6.0,<7`** and **`packaging>=24.0`** | Zero control-plane `torch` / `torch_npu` imports; trivial enterprise mirror approval |
-| **Wheel Size Ceilings** | `<= 12 MiB` compressed / `<= 45 MiB` unpacked | Fast downloads and sub-second slot switches; blocks accidental fixture bloat |
-| **Bundled Host & Skill Assets** | `plugins/ssot.yaml`, `SKILL.md.tmpl`, zero-dep `@mindie-agent/host-js`, and on-demand skills | Single wheel compiles and registers all 8 AI coding hosts offline |
+| **Wheel Size Ceilings** | `<= 50 MiB` compressed / `<= 200 MiB` unpacked | Fast downloads and sub-second slot switches; blocks accidental fixture bloat |
+| **Bundled Host & Skill Assets** | `plugins/ssot.yaml`, `SKILL.md.tmpl`, zero-dep `@mindie-agent/host-js`, and on-demand skills | Single wheel compiles and registers all 9 AI coding hosts offline |
 | **Forbidden Wheel Contents** | Rejects `tests/`, `docs/`, `scripts/`, `corpora/`, `AGENTS.md`, `__pycache__`, local home paths, or private keys | Audited entry-by-entry during `build_release.py` before emitting artifacts |
 | **Five-File Offline Bundle** | `install.py` + `SHA256SUMS` + `release-channel.json` + `*-wheelhouse.tar.gz` + `mindie-corpora-*.tar.gz` | Identical artifacts power both 1-line online installs and zero-network air-gapped drops |
 
 ---
 
-## Semantic Versioning & Eight-Host Compatibility Policy
+## Semantic Versioning & Nine-Host Compatibility Policy
 
 - **Monotonic SemVer & Channel Revisions**: Follows Semantic Versioning alongside a monotonically increasing integer `revision` inside `release-channel.json`, preventing rollback/downgrade replay attacks on untrusted networks.
-- **Forward-Compatible Eight-Host Ranges**: `release-channel.json` (`< 30` lines, strictly `https://` URLs) embeds verified SemVer compatibility ranges sourced directly from `plugins/ssot.yaml` for all 8 AI coding hosts (`codex`, `cc`, `agy`, `dsh`, `kimi`, `wb`, `oc`, `omp`).
+- **Forward-Compatible Nine-Host Ranges**: `release-channel.json` (`< 30` lines, strictly `https://` URLs) embeds verified SemVer compatibility ranges sourced directly from `plugins/ssot.yaml` for all 9 AI coding hosts (`codex`, `cc`, `agy`, `dsh`, `kimi`, `wb`, `oc`, `omp`, `zcode`).
 - **Non-Destructive Corpus Updates**: Public corpus archives atomically refresh `feeds/` while preserving user-distilled private units under `local/`.
 
 ---
@@ -90,7 +90,7 @@ node --test packages/mindie-host-js/test.mjs
 pytest -q -m "not live_npu and not live_host"
 ```
 
-> **Four-Tier Pytest Markers (`pyproject.toml`)**: `tier0` (`< 5 s` pure in-memory unit tests & golden fixtures), `tier1` (`< 15 s` isolated local process/SQLite/filesystem integration), `live_npu` (`< 25 s` live Ascend A2/A3/A5 hardware tests), and `live_host` (`< 90 s` live 8-host CLI smoke tests).
+> **Four-Tier Pytest Markers (`pyproject.toml`)**: `tier0` (`< 5 s` pure in-memory unit tests & golden fixtures), `tier1` (`< 15 s` isolated local process/SQLite/filesystem integration), `live_npu` (`< 25 s` live Ascend A2/A3/A5 hardware tests), and `live_host` (`< 90 s` live 9-host CLI smoke tests).
 
 ---
 

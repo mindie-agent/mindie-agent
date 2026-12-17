@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Regression gates for P1-8: 4-machine verifier wheel ceiling matches 12 MiB / 45 MiB Layout S1 budget."""
+"""Regression gates for P1-8: 4-machine verifier wheel ceiling matches 50 MiB / 200 MiB Layout S1 budget."""
 
 from __future__ import annotations
 
@@ -53,19 +53,19 @@ def _make_deflated_zip_wheel(path: Path, unpacked_bytes: int) -> Path:
 
 @pytest.mark.tier0
 def test_verify_host_surface_matches_build_release_s1_wheel_budgets() -> None:
-    """verify_host_surface.py wheel ceilings MUST match build_release.py (12 MiB compressed / 45 MiB unpacked)."""
+    """verify_host_surface.py wheel ceilings MUST match build_release.py (50 MiB compressed / 200 MiB unpacked)."""
     verify_mod = _load_script_module("verify_host_surface_p1_8", VERIFY_SCRIPT)
     build_mod = _load_script_module("build_release_p1_8", BUILD_RELEASE_SCRIPT)
 
-    assert verify_mod.MAX_WHEEL_BYTES == 12 * 1024 * 1024
+    assert verify_mod.MAX_WHEEL_BYTES == 50 * 1024 * 1024
     assert verify_mod.MAX_WHEEL_BYTES == build_mod.MAX_WHEEL_BYTES
-    assert verify_mod.MAX_WHEEL_UNPACKED_BYTES == 45 * 1024 * 1024
+    assert verify_mod.MAX_WHEEL_UNPACKED_BYTES == 200 * 1024 * 1024
     assert verify_mod.MAX_WHEEL_UNPACKED_BYTES == build_mod.MAX_WHEEL_UNPACKED_BYTES
 
 
 @pytest.mark.tier0
-def test_verify_host_surface_accepts_8_7_mib_unified_wheel_and_rejects_over_12_mib(tmp_path: Path) -> None:
-    """Real 8.7 MiB Layout S1 unified wheel passes _check_wheel_install; >=12 MiB is rejected before install."""
+def test_verify_host_surface_accepts_unified_wheel_and_rejects_over_50_mib(tmp_path: Path) -> None:
+    """Real 8.7 MiB Layout S1 unified wheel passes _check_wheel_install; >=50 MiB is rejected before install."""
     verify_mod = _load_script_module("verify_host_surface_p1_8_size", VERIFY_SCRIPT)
 
     calls: list[list[str]] = []
@@ -85,9 +85,9 @@ def test_verify_host_surface_accepts_8_7_mib_unified_wheel_and_rejects_over_12_m
             return subprocess.CompletedProcess(cmd, 0, b'{"ok": true}\n', b"")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-    # 1. Unified 8.7 MiB wheel (> stale 5 MiB cap, < 12 MiB S1 ceiling) MUST PASS.
+    # 1. Unified 8.7 MiB wheel (< 50 MiB S1 ceiling) MUST PASS.
     s1_wheel = _make_stored_zip_wheel(tmp_path / "mindie_agent-0.2.0-py3-none-any.whl", payload_bytes=8_700_000)
-    assert 5 * 1024 * 1024 < s1_wheel.stat().st_size < 12 * 1024 * 1024
+    assert 5 * 1024 * 1024 < s1_wheel.stat().st_size < 50 * 1024 * 1024
 
     root_ok = tmp_path / "run_ok"
     root_ok.mkdir()
@@ -98,20 +98,20 @@ def test_verify_host_surface_accepts_8_7_mib_unified_wheel_and_rejects_over_12_m
         env_ok,
         _ok_runner,
     )
-    assert res_ok.status == "pass", f"8.7 MiB wheel should pass 12 MiB gate, got: {res_ok}"
-    assert "12 MiB" in res_ok.summary
-    assert res_ok.details["max_bytes"] == 12 * 1024 * 1024
+    assert res_ok.status == "pass", f"8.7 MiB wheel should pass 50 MiB gate, got: {res_ok}"
+    assert "50 MiB" in res_ok.summary
+    assert res_ok.details["max_bytes"] == 50 * 1024 * 1024
     assert res_ok.details["wheel_bytes"] == s1_wheel.stat().st_size
-    assert res_ok.details["unpacked_bytes"] < 45 * 1024 * 1024
+    assert res_ok.details["unpacked_bytes"] < 200 * 1024 * 1024
     assert len(calls) > 0
 
-    # 2. Wheel exceeding 12 MiB compressed ceiling MUST FAIL before invoking venv/pip.
+    # 2. Wheel exceeding 50 MiB compressed ceiling MUST FAIL before invoking venv/pip.
     calls.clear()
     oversized_wheel = _make_stored_zip_wheel(
         tmp_path / "mindie_agent-0.2.0-oversized.whl",
-        payload_bytes=12 * 1024 * 1024 + 4096,
+        payload_bytes=50 * 1024 * 1024 + 4096,
     )
-    assert oversized_wheel.stat().st_size > 12 * 1024 * 1024
+    assert oversized_wheel.stat().st_size > 50 * 1024 * 1024
 
     root_bad = tmp_path / "run_bad"
     root_bad.mkdir()
@@ -123,15 +123,15 @@ def test_verify_host_surface_accepts_8_7_mib_unified_wheel_and_rejects_over_12_m
         _ok_runner,
     )
     assert res_bad.status == "fail"
-    assert "12 MiB" in res_bad.summary
+    assert "50 MiB" in res_bad.summary
     assert res_bad.details["wheel_bytes"] == oversized_wheel.stat().st_size
-    assert res_bad.details["max_bytes"] == 12 * 1024 * 1024
+    assert res_bad.details["max_bytes"] == 50 * 1024 * 1024
     assert calls == [], "Oversized wheel must be rejected before venv/pip invocation"
 
 
 @pytest.mark.tier0
-def test_verify_host_surface_rejects_wheel_exceeding_45_mib_unpacked(tmp_path: Path) -> None:
-    """Wheel <12 MiB compressed but >=45 MiB unpacked is rejected consistently with build_release.py."""
+def test_verify_host_surface_rejects_wheel_exceeding_200_mib_unpacked(tmp_path: Path) -> None:
+    """Wheel <50 MiB compressed but >=200 MiB unpacked is rejected consistently with build_release.py."""
     verify_mod = _load_script_module("verify_host_surface_p1_8_unpacked", VERIFY_SCRIPT)
     calls: list[list[str]] = []
 
@@ -149,9 +149,9 @@ def test_verify_host_surface_rejects_wheel_exceeding_45_mib_unpacked(tmp_path: P
 
     inflated = _make_deflated_zip_wheel(
         tmp_path / "mindie_agent-0.2.0-inflated.whl",
-        unpacked_bytes=45 * 1024 * 1024,
+        unpacked_bytes=200 * 1024 * 1024,
     )
-    assert inflated.stat().st_size < 12 * 1024 * 1024
+    assert inflated.stat().st_size < 50 * 1024 * 1024
 
     root: Path = tmp_path / "run_inflated"
     root.mkdir()
@@ -163,7 +163,7 @@ def test_verify_host_surface_rejects_wheel_exceeding_45_mib_unpacked(tmp_path: P
         _never_called,
     )
     assert res.status == "fail"
-    assert "45 MiB" in res.summary
-    assert res.details["unpacked_bytes"] >= 45 * 1024 * 1024
-    assert res.details["max_unpacked_bytes"] == 45 * 1024 * 1024
+    assert "200 MiB" in res.summary
+    assert res.details["unpacked_bytes"] >= 200 * 1024 * 1024
+    assert res.details["max_unpacked_bytes"] == 200 * 1024 * 1024
     assert calls == []

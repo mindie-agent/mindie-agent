@@ -20,6 +20,7 @@ from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.spec.overrides import UNSET
 from mindie_agent.sim.spec.requests import DecodeRequest
 from mindie_agent.sim.spec.types import (
@@ -74,7 +75,7 @@ def _eval(model: str, sku: str, options: dict[str, object], *, cann: str, enable
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     step = resolve_step(scenario, DecodeRequest(bs=4, ctx=4096))
     compiled = compile_logical_step(step)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     fopts = (
         Slot.of(FeatureRequestOptions(
             enable_super_kernel=Override.of(True),
@@ -87,26 +88,24 @@ def _eval(model: str, sku: str, options: dict[str, object], *, cann: str, enable
         else EMPTY_SLOT
     )
     spine = CanonicalOriginSpine(
-        bridge.case,
-        primitive_table=Slot.of(bridge.primitive_table),
+        built_graph.deployment,
+        primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)),
         feature_options=fopts,
         resource_fusion=False,
     )
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
+    env = spine.resolve_environment(built_graph.request, scenario=built_graph.deployment.contract)
     raw_plan = spine.compile_logical_program(
         compiled.verified_program,
         environment=env,
-        request=bridge.request,
-        request_views=bridge.request_views,
+        request=built_graph.request,
+        request_views=dict(built_graph.request.requests_by_replica),
         resource_fusion=False,
     )
     plan, _ = audit_post_lowering_capture(
         capture_intent=compiled.build_result.capture_intent,
         verified_program=compiled.verified_program,
         physical_plan=raw_plan,
-        bridge=bridge,
+        deployment=built_graph.deployment, request_views=dict(built_graph.request.requests_by_replica),
         env=env,
     )
     plan.validate_executable_abis()

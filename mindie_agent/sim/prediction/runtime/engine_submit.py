@@ -22,9 +22,10 @@ from __future__ import annotations
 import heapq
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, runtime_checkable
 
-from mindie_agent.sim.ir.leaf_program import StageRole
+from mindie_agent.sim.ir.leaf_program import LeafStageSpec, StageRole
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.device_input import MemoryAccessSpec
 
@@ -56,6 +57,7 @@ from .engine_types import (
 from .execution_trace import ExecutionRecorder
 from .l2_residency import (
     AdmissionMemoryView,
+    DirtyWriteback,
     _access_plan,
     _cov_bytes,
     _cov_overlap,
@@ -152,6 +154,32 @@ def _coalesce_deliveries(deliveries: Iterable[tuple[str, float]]) -> tuple[tuple
     return tuple(totals.items())
 
 
+class _SubmitField(StrEnum):
+    ORIGIN = "execution_origin"
+    BLOCKING = "blocking"
+    COLD = "cold_read_rtt_ms"
+    EMBEDDED = "embedded_rtt_ms"
+
+
+def _access_rtt(options: _BoundAccessOptions) -> _RttOptions:
+    rtt: _RttOptions = {}
+    if _SubmitField.BLOCKING in options:
+        rtt["blocking"] = options["blocking"]
+    if _SubmitField.COLD in options:
+        rtt["cold_read_rtt_ms"] = options["cold_read_rtt_ms"]
+    if _SubmitField.EMBEDDED in options:
+        rtt["embedded_rtt_ms"] = options["embedded_rtt_ms"]
+    return rtt
+
+
+def _dirty_entries(pending: Sequence[DirtyWriteback]) -> tuple[_WritebackEntry, ...]:
+    return tuple(
+        (item.die, item.key.backing_allocation, item.key.tensor_version,
+         item.coverage if not item.coverage.empty else SectorCoverage(intervals=item.ranges), item.bytes)
+        for item in pending
+    )
+
+
 def _backing_identity(pattern: MemoryAccessPattern) -> tuple[int, str, int]:
     """Return canonical ``(die, backing_allocation, tensor_version)`` for coherence."""
     if pattern.reuse_key.present:
@@ -210,7 +238,6 @@ class _EngineSubmitMixin(RuntimeState):
     _ready_seen: set[int]
     _releases: list[tuple[float, int]]
     _native_seqs: set[int]
-    _partial_placed_live: dict[str, int]
     _delivery_live: int
     _hbm_acct_live: int
     _fifo_live: int
@@ -224,6 +251,53 @@ class _EngineSubmitMixin(RuntimeState):
     occurrence_metrics: dict[str, _OccurrenceMetrics]
     _inflight_writebacks: dict[_AccessIdentity, dict[Event, SectorCoverage]]
     _inflight_l2_fills: dict[_AccessIdentity, dict[Event, tuple[SectorCoverage, SectorCoverage]]]
+
+    def _observe_submission(
+        self, wave_rec: EngineObserver, task: _Task, after: Event | Iterable[Event], owner: str,
+        pending_one: Event | None, pending: tuple[Event, ...] | None, needs_hbm_split: bool, origin: LeafStageSpec | StageRole,
+    ) -> None:
+        """Bind the recorded dependencies and publish any physical HBM split children."""
+        event = task.event
+        name = event.name
+        preds = (
+            (pending_one.sequence,) if pending_one is not None
+            else (tuple(p.sequence for p in pending) if pending is not None else ())
+        )
+        if isinstance(wave_rec, ExecutionRecorder):
+            wave_rec.bind(task, after, origin)
+        occurrence_details: _SubmitObservation = {
+            "aliases": (owner,) if owner else (),
+            "predecessors": preds,
+        }
+        if task.occurrence.present:
+            occurrence_details["occurrence"] = task.occurrence.value
+        if task.op_occurrence.present:
+            occurrence_details["op_occ"] = task.op_occurrence.value
+        wave_rec.on_submit(
+            event.sequence, name,
+            **occurrence_details,
+        )
+        if needs_hbm_split:
+            occurrence_details["parent_task_id"] = event.sequence
+            pre_children = []
+            for c_name in _hbm_split_child_names(name, task.remaining, task.hbm_accounting):
+                self._sequence += 1
+                c_ev = Event(self._sequence, c_name, runtime_uid=self.uid)
+                pre_children.append(c_ev)
+                wave_rec.on_submit(
+                    c_ev.sequence, c_name,
+                    **occurrence_details,
+                )
+            task.split_children = tuple(pre_children)
+
+    def _queue_unblocked(self, event: Event, release: float, now: float, priority: int) -> None:
+        if release <= now:
+            sequence = event.sequence
+            if sequence not in self._ready_seen:
+                self._ready_seen.add(sequence)
+                heapq.heappush(self._ready_heap, (priority, sequence))
+        else:
+            heapq.heappush(self._releases, (release, event.sequence))
 
     def _submit_prepared(
         self, prepared: _PreparedTask, name: str, **options: Unpack[_PreparedOptions],
@@ -271,13 +345,8 @@ class _EngineSubmitMixin(RuntimeState):
         acq = prepared.acquire if acquire_override is None else acquire_override
         fr = prepared.free if free_override is None else free_override
         alloc_demands = prepared.allocation_demands
-        # Only a task that really participates in memory accounting retains the
-        # ledger and pools.  A pure compute/comm row must stay inert so a
-        # serving Engine that owns one global ``Memory`` ledger does not
-        # disable native execution for the whole decode frontier.
-        # Only the ledger is dropped for a non-accounting row.  The declared
-        # pool set is retained verbatim: callers may hold a reference to it and
-        # an explicit caller pool must keep the row in Python.
+        # A compute-only task must not retain a global ledger and disable native execution.
+        # Preserve explicit caller pools, which still require Python accounting.
         task_ledger = (ledger if (acq or fr or alloc_demands
                                   or bindings is not None) else None)
         self._sequence += 1
@@ -315,24 +384,6 @@ class _EngineSubmitMixin(RuntimeState):
         if needs_hbm_split and not task.start_callback.present:
             task.start_callback = Slot.of(_hbm_bus_split_start_hook)
         tasks[event.sequence] = task
-        partial_res = prepared.partial_placed_resources
-        if partial_res:
-            live_partial = self._partial_placed_live
-            newly_partial: set[str] = set()
-            for rname in partial_res:
-                prev_cnt = live_partial.get(rname, 0)
-                live_partial[rname] = prev_cnt + 1
-                if prev_cnt == 0:
-                    newly_partial.add(rname)
-            if newly_partial and self._accel.present and self._native_seqs:
-                for live_seq in self._native_seqs:
-                    live_t = tasks.get(live_seq)
-                    if (live_t is not None and live_t.coupled and live_t.placement
-                            and len(live_t.remaining) > 1
-                            and any(r in newly_partial and r not in live_t.placement
-                                    for r in live_t.remaining)):
-                        self._accel.value._handback_mixed(self)
-                        break
         ledger_state = self.state_ledger.value if self.state_ledger.present else None
         if (ledger_state is not None and after
                 and (ledger_state._event_commits or ledger_state._causal_stack)):
@@ -342,37 +393,10 @@ class _EngineSubmitMixin(RuntimeState):
         if prepared.hbm_accounting:
             self._hbm_acct_live += 1
         if wave_rec is not None:
-            preds = (
-                (pending_one.sequence,) if pending_one is not None
-                else (tuple(p.sequence for p in pending) if pending is not None else ())
+            self._observe_submission(
+                wave_rec, task, after, owner, pending_one, pending, needs_hbm_split,
+                options["execution_origin"] if _SubmitField.ORIGIN in options else StageRole.WORK,
             )
-            if isinstance(wave_rec, ExecutionRecorder):
-                origin = options.get("execution_origin") or StageRole.WORK
-                wave_rec.bind(task, after, origin)
-            occurrence_details: _SubmitObservation = {
-                "aliases": (owner,) if owner else (),
-                "predecessors": preds,
-            }
-            if task.occurrence.present:
-                occurrence_details["occurrence"] = task.occurrence.value
-            if task.op_occurrence.present:
-                occurrence_details["op_occ"] = task.op_occurrence.value
-            wave_rec.on_submit(
-                event.sequence, name,
-                **occurrence_details,
-            )
-            if needs_hbm_split:
-                occurrence_details["parent_task_id"] = event.sequence
-                pre_children = []
-                for c_name in _hbm_split_child_names(name, task.remaining, task.hbm_accounting):
-                    self._sequence += 1
-                    c_ev = Event(self._sequence, c_name, runtime_uid=self.uid)
-                    pre_children.append(c_ev)
-                    wave_rec.on_submit(
-                        c_ev.sequence, c_name,
-                        **occurrence_details,
-                    )
-                task.split_children = tuple(pre_children)
         if self.task_uses_fifo(task):
             self._fifo_live += 1
         if self.task_blocks_native(task):
@@ -417,13 +441,7 @@ class _EngineSubmitMixin(RuntimeState):
             accel.note_external_predecessors(
                 self, (pending_one,) if pending_one is not None else pending or ())
         if pending_one is None and pending is None:
-            if release <= now:
-                sequence = event.sequence
-                if sequence not in self._ready_seen:
-                    self._ready_seen.add(sequence)
-                    heapq.heappush(self._ready_heap, (prepared.priority, sequence))
-            else:
-                heapq.heappush(self._releases, (release, event.sequence))
+            self._queue_unblocked(event, release, now, prepared.priority)
         if len(tasks) > self.peak_tasks:
             self.peak_tasks = len(tasks)
         return event
@@ -743,6 +761,25 @@ class _EngineSubmitMixin(RuntimeState):
                     on_complete=publish, native_hook=True)
         return done
 
+    def _wait_for_dirty_sectors(
+        self, name: str, memory_state: AdmissionMemoryView, bus: HbmBusSpec, event: Event,
+        identity: tuple[int, str, int], coverage: SectorCoverage, resident: SectorCoverage,
+        owner: str, priority: int, burst_rules: tuple[BurstTurnRule, ...],
+        writeback_observer: Slot[_WritebackObserver],
+    ) -> tuple[int, tuple[Event, ...]]:
+        """Start outstanding evictions and wait only for overlapping nonresident sectors."""
+        wb_die, wb_alloc, wb_ver = identity
+        pending = memory_state.pop_matching_writebacks(wb_die, wb_alloc, wb_ver, coverage)
+        if pending:
+            self._launch_access_writebacks(
+                name + ":dirty_writeback", _dirty_entries(pending), (event,),
+                memory_state, bus, owner, priority, burst_rules=burst_rules, writeback_observer=writeback_observer,
+            )
+        active = self._inflight_writebacks
+        row = (memory_state, wb_die, wb_alloc, wb_ver)
+        waits = _overlapping_writebacks(active[row], coverage, resident) if row in active else ()
+        return sum(item.bytes for item in pending), waits
+
     def submit_bound_access(
         self, name: str, bound: BoundAccess, *, after: Sequence[Event] = (),
         owner: str = "", priority: int = 0, **options: Unpack[_BoundAccessOptions],
@@ -756,13 +793,7 @@ class _EngineSubmitMixin(RuntimeState):
         on_delivery = options.get("on_delivery")
         on_writeback_service = options.get("on_writeback_service")
         writeback_observer = Slot.of(on_writeback_service) if on_writeback_service is not None else EMPTY_SLOT
-        rtt_options: _RttOptions = {}
-        if "blocking" in options:
-            rtt_options["blocking"] = options["blocking"]
-        if "cold_read_rtt_ms" in options:
-            rtt_options["cold_read_rtt_ms"] = options["cold_read_rtt_ms"]
-        if "embedded_rtt_ms" in options:
-            rtt_options["embedded_rtt_ms"] = options["embedded_rtt_ms"]
+        rtt_options = _access_rtt(options)
         if memory_state is None or pattern is None:
             return self._submit_access_flow(name, bound, after=after, release=release,
                                             owner=owner, priority=priority)
@@ -786,22 +817,11 @@ class _EngineSubmitMixin(RuntimeState):
             coverage, working_set = memory_state.access_geometry(pat, Slot.of(pat_aligned))
             wb_die, wb_alloc, wb_ver = _backing_identity(pat)
             if pat.direction == "read" and not coverage.empty:
-                pending_wbs = memory_state.pop_matching_writebacks(wb_die, wb_alloc, wb_ver, coverage)
-                if pending_wbs:
-                    wb_entries = tuple(
-                        (item.die, item.key.backing_allocation, item.key.tensor_version,
-                         item.coverage if not item.coverage.empty else SectorCoverage(intervals=item.ranges),
-                         item.bytes)
-                        for item in pending_wbs
-                    )
-                    admit_extra += sum(item.bytes for item in pending_wbs)
-                    self._launch_access_writebacks(
-                        name + ":dirty_writeback", wb_entries, (event,),
-                        memory_state, bus, owner, priority, burst_rules=burst_rules,
-                        writeback_observer=writeback_observer)
-                wbs = self._inflight_writebacks
-                wb_pending = wbs.get((memory_state, wb_die, wb_alloc, wb_ver)) if wbs else None
-                wb_waits = _overlapping_writebacks(wb_pending, coverage, resident) if wb_pending else ()
+                extra, wb_waits = self._wait_for_dirty_sectors(
+                    name, memory_state, bus, event, (wb_die, wb_alloc, wb_ver), coverage, resident,
+                    owner, priority, burst_rules, writeback_observer,
+                )
+                admit_extra += extra
                 if wb_waits:
                     def retry_wb(ready: Event) -> None:
                         resolved = pat
@@ -875,10 +895,7 @@ class _EngineSubmitMixin(RuntimeState):
                 entries = []
                 if extra_self:
                     entries.append((wb_die, wb_alloc, wb_ver, coverage, extra_self))
-                for item in drained:
-                    item_cov = item.coverage if not item.coverage.empty else SectorCoverage(intervals=item.ranges)
-                    entries.append((item.die, item.key.backing_allocation, item.key.tensor_version,
-                                    item_cov, item.bytes))
+                entries.extend(_dirty_entries(drained))
                 extra = sum(amt for _, _, _, _, amt in entries)
                 if entries:
                     self._launch_access_writebacks(

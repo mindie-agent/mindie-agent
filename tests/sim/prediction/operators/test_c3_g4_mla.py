@@ -114,7 +114,7 @@ def test_batch_metadata_is_shared_only_across_equivalent_geometry(a3_decode: Phy
     # compression group is incomplete, but 132 completed rows remain.
     selected = {p.port_name: p for p in layers[2].input_ports}
     assert selected["cmp_kv"].logical_shape == (4, 128, 1, 512)
-    assert selected["cmp_sparse_indices"].producer_port_name == "indices"
+    assert selected["cmp_sparse_indices"].producer_port_name == "sparse_indices"
     assert selected["cmp_block_table"].logical_shape == (2, 2)
     assert selected["ori_block_table"].logical_shape == (2, 5)
     assert {p.port_name for p in layers[3].input_ports} == set(selected) - {"cmp_sparse_indices"}

@@ -21,16 +21,17 @@ from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.frontend.driver import audit_post_lowering_capture, compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot
 from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
-from mindie_agent.sim.hub.lowering import _declared_abi_port
+from mindie_agent.sim.hub.lowering.types import port
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine, ResolvedStepEnvironment
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import (
-    bridge_scenario_to_contracts,
-    bridge_step_to_runtime,
+from mindie_agent.sim.resolve.deployment import (
+    Deployment,
+    deployment_primitives,
+    resolve_deployment,
 )
 from mindie_agent.sim.schema.abi import AbiQueryKey
 from mindie_agent.sim.schema.hardware import Hardware
@@ -175,6 +176,7 @@ def _build_spec_from_options(
     ep = _as_optional_int(merged.get("ep", par_map.get("ep")))
     pp = _as_optional_int(merged.get("pp", par_map.get("pp")))
     dcp = _as_optional_int(merged.get("dcp", par_map.get("dcp")))
+    sharded_indexer = _as_optional_bool(merged.get("sfa_dcp_sharded_indexer"))
     pcp = _as_optional_int(merged.get("pcp", par_map.get("pcp")))
     sp = _as_optional_bool(merged.get("sp", par_map.get("sp")))
 
@@ -240,6 +242,7 @@ def _build_spec_from_options(
         ),
         opt=OptimizationSpec(
             quant=raw_quant if raw_quant is not None else UNSET,
+            sfa_dcp_sharded_indexer=sharded_indexer if sharded_indexer is not None else UNSET,
             kv_cache_dtype=kv_cache_dtype if kv_cache_dtype is not None else UNSET,
             indexer_kv_dtype=indexer_kv_dtype if indexer_kv_dtype is not None else UNSET,
             graph_capture=graph_capture,
@@ -287,7 +290,7 @@ def compose_hub_case(
     model_name = model.name if isinstance(model, ModelSpec) else model
     spec, admission_mode = _build_spec_from_options(model_name, hardware, merged)
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    case = bridge_scenario_to_contracts(scenario)[0]
+    case = resolve_deployment(scenario).as_case()
     if isinstance(model, ModelSpec) and (delta := _catalog_model_overrides(model)):
         case = replace(case, model=replace(case.model, **delta))
 
@@ -393,13 +396,11 @@ def resolve_hub_environment(
     spec = _spec_from_case(case)
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     resolved_step = resolve_step(scenario, _dynamic_request_from_step(case, request))
-    bridge = bridge_step_to_runtime(resolved_step)
+    deployment = resolve_deployment(resolved_step.scenario)
     spine = CanonicalOriginSpine(case, feature_options=feature_options)
     return spine.resolve_environment(
         request,
-        scenario=bridge.scenario_contract,
-        quant_plan=bridge.quant_plan,
-        lowering=bridge.lowering_plan,
+        scenario=deployment.contract,
     )
 
 
@@ -437,29 +438,29 @@ def build_mqsmla_abi_query(
     abi_id = "tilelang_dsl.mixed_quant_sparse_flash_mla" if is_dsl else "MixedQuantSparseFlashMla"
     motif = "mixed_quant_sparse_flash_mla_dsl" if is_dsl else "mixed_quant_sparse_flash_mla"
     if is_dsl:
-        ori = _declared_abi_port("ori_kv", "fp8_e4m3fn", (pages, page_size, 1, 544), "PA_BBND")
-        cmp_kv = _declared_abi_port("cmp_kv", "fp4_e2m1", (pages, page_size, 1, 320), "PA_BBND")
+        ori = port("ori_kv", "fp8_e4m3fn", (pages, page_size, 1, 544), "PA_BBND")
+        cmp_kv = port("cmp_kv", "fp4_e2m1", (pages, page_size, 1, 320), "PA_BBND")
     else:
         kv_bytes = 584 if quant_mode == "mxfp8" else 608
-        ori = _declared_abi_port("ori_kv", "fp8_e4m3fn", (pages, page_size, 1, kv_bytes), "PA_BBND")
-        cmp_kv = _declared_abi_port("cmp_kv", "fp8_e4m3fn", (pages, page_size, 1, kv_bytes), "PA_BBND")
-    bt = _declared_abi_port("ori_block_table", "int32", (batch, pages), "ND")
-    cuq = _declared_abi_port("cu_seqlens_q", "int32", (batch + 1,), "ND")
-    sqo = _declared_abi_port("seqused_ori_kv", "int32", (batch,), "ND")
-    snk = _declared_abi_port("sinks", "fp32", (heads,), "ND")
-    meta = _declared_abi_port("metadata", "int32", (16,), "ND")
+        ori = port("ori_kv", "fp8_e4m3fn", (pages, page_size, 1, kv_bytes), "PA_BBND")
+        cmp_kv = port("cmp_kv", "fp8_e4m3fn", (pages, page_size, 1, kv_bytes), "PA_BBND")
+    bt = port("ori_block_table", "int32", (batch, pages), "ND")
+    cuq = port("cu_seqlens_q", "int32", (batch + 1,), "ND")
+    sqo = port("seqused_ori_kv", "int32", (batch,), "ND")
+    snk = port("sinks", "fp32", (heads,), "ND")
+    meta = port("metadata", "int32", (16,), "ND")
     tail = [ori]
     if compressed_cache:
         tail.append(cmp_kv)
         if topk_present and topk > 0:
-            tail.append(_declared_abi_port("cmp_sparse_indices", "int32", (active_q, 1, topk), "ND"))
-        tail.extend((bt, _declared_abi_port("cmp_block_table", "int32", (batch, pages), "ND"), cuq, sqo))
-        tail.append(_declared_abi_port("seqused_cmp_kv", "int32", (batch,), "ND"))
+            tail.append(port("cmp_sparse_indices", "int32", (active_q, 1, topk), "ND"))
+        tail.extend((bt, port("cmp_block_table", "int32", (batch, pages), "ND"), cuq, sqo))
+        tail.append(port("seqused_cmp_kv", "int32", (batch,), "ND"))
         tail.extend((snk, meta))
     else:
         tail.extend((bt, cuq, sqo, snk, meta))
-    operands = (_declared_abi_port("q", "bf16", (active_q, heads, head_dim), "ND"), *tail)
-    outputs = (_declared_abi_port("attn_out", "bf16", (active_q, heads, head_dim), "ND"),)
+    operands = (port("q", "bf16", (active_q, heads, head_dim), "ND"), *tail)
+    outputs = (port("attn_out", "bf16", (active_q, heads, head_dim), "ND"),)
     return AbiQueryKey.create(
         soc_arch=soc_arch,
         sku_id=sku_id,
@@ -508,33 +509,29 @@ def compile_hub_step(
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     resolved_step = resolve_step(scenario, _dynamic_request_from_step(case, request))
     compiled = compile_logical_step(resolved_step)
-    bridge = compiled.build_result.bridge
+    built_graph = compiled.build_result
     spine = CanonicalOriginSpine(
         case,
-        primitive_table=Slot.of(bridge.primitive_table),
+        primitive_table=Slot.of(deployment_primitives(built_graph.step.scenario)),
         feature_options=feature_options,
         resource_fusion=False,
     )
-    if not feature_options.present and case == bridge.case and request.scope == bridge.request.scope:
+    if not feature_options.present and case == built_graph.deployment.as_case() and request.scope == built_graph.request.scope:
         return spine, compiled.environment, compiled.verified_program.graph, compiled.physical_plan
-    environment = spine.resolve_environment_from_contracts(
-        request,
-        bridge.scenario_contract,
-        bridge.quant_plan,
-        bridge.lowering_plan,
-    )
+    environment = spine.resolve_environment(request, scenario=built_graph.deployment.contract)
     raw_plan = spine.compile_logical_program(
         compiled.verified_program,
         environment=environment,
         request=request,
-        request_views=bridge.request_views,
+        request_views=dict(built_graph.request.requests_by_replica),
         resource_fusion=False,
     )
     physical_plan, _ = audit_post_lowering_capture(
         capture_intent=compiled.build_result.capture_intent,
         verified_program=compiled.verified_program,
         physical_plan=raw_plan,
-        bridge=replace(bridge, case=case),
+        deployment=Deployment(replace(built_graph.deployment.contract, hardware=case.machine, model=case.model), case.runtime),
+        request_views=dict(built_graph.request.requests_by_replica),
         env=environment,
     )
     return spine, environment, compiled.verified_program.graph, physical_plan

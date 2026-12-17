@@ -214,7 +214,7 @@ def test_healthy_darwin_dynamic_swap_allows_force_local_and_auto() -> None:
     probe = _probe_darwin(pressure_level=1, swap_total_gib=4, swap_used_gib=3.29)
 
     force = OffloadPolicy(
-        tier=WorkloadTier.T1, command_domain="workflow", command_name="model-ceiling", force_local=True,
+        tier=WorkloadTier.T1, command_domain="sim", command_name="ceiling", force_local=True,
     )
     decision = _route_with_darwin_memory(force, probe, ())
     assert decision.location == "local"
@@ -264,7 +264,7 @@ def test_darwin_force_local_enforces_memory_safety(
         swap_used_gib=swap_used_gib, available_gib=available_gib,
     )
     policy = OffloadPolicy(
-        tier=WorkloadTier.T1, command_domain="workflow", command_name="model-ceiling", force_local=True,
+        tier=WorkloadTier.T1, command_domain="sim", command_name="ceiling", force_local=True,
     )
 
     with pytest.raises(LocalRamCircuitBreakerError) as exc:

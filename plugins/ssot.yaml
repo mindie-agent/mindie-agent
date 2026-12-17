@@ -232,3 +232,16 @@ hosts:
       default_config_rel_posix: [".omp"]
       default_config_rel_win: [".omp"]
       win_uses_appdata: false
+  zcode:
+    family: claude_wb
+    tier: 2
+    semver_range: ">=0.1.0,<10.0.0"
+    mcp_transport: static_json_abs_path
+    skill_frontmatter: {}
+    hooks: []
+    extra:
+      binary_names: ["zcode"]
+      config_env_vars: ["ZCODE_HOME"]
+      default_config_rel_posix: [".zcode"]
+      default_config_rel_win: [".zcode"]
+      win_uses_appdata: false

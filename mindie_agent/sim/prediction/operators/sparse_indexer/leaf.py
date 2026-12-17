@@ -33,8 +33,8 @@ from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import (
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
 from mindie_agent.contracts.ir.hardware import hbm_service_time
 from mindie_agent.sim.ir import DieMicroarchSpec, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
-from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
     CaptureEligibility,
@@ -64,8 +64,26 @@ from mindie_agent.sim.ir.leaf_specs import (
     VectorNormKernelSpec,
     sort32_topk_work,
 )
+from mindie_agent.sim.ir.op_enums import (
+    FabricScope,
+    IndexStage,
+    IndexWrite,
+    NativeImplementation,
+    OperandName,
+    PhysicalLayout,
+    StateDirection,
+    TransferPipe,
+)
 from mindie_agent.sim.ir.op_semantics import VectorSemantics
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.physical_plan import (
+    CachePlane,
+    CacheWrite,
+    KernelVariant,
+    PhysicalKernelOp,
+    PhysicalPort,
+    PlanCaptureMode,
+    ScaleFormat,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     DirectedPeerFlow,
@@ -75,6 +93,7 @@ from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
     resolve_fabric_route,
     resolve_hccl_executor,
 )
+from mindie_agent.sim.prediction.operators.matrix.dense_leaf import matrix_load_cap
 from mindie_agent.sim.prediction.operators.vector.leaf import (
     vector_program_ub_peak,
     vector_term_stages,
@@ -82,6 +101,12 @@ from mindie_agent.sim.prediction.operators.vector.leaf import (
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError, align_up, dtype_bytes
 from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
 
+from .compressor import (
+    _COMPRESSOR_POOL_REDUCTIONS,
+    _QUANT_COMPRESSOR_IDS,
+    _compressor,
+    _find_port,
+)
 from .index_traffic import (
     _ACC_BYTES,
     _CUBE_ROW_ALIGNMENT,
@@ -105,23 +130,32 @@ from .index_traffic import (
     _operand_port,
     _payload_bytes,
     _precision,
-    _primitive_rate,
     _running_sort_passes,
     _Scan,
     _scan,
     _sort_latency_ms,
+    compressor_metadata,
+    compressor_pool_caps,
+    compressor_transfer,
+    pool_scale_traffic,
 )
 from .lightning import (
     ARCH35_V1_RADIX_PASSES,
+    TRITON_POOL_SCORE,
     _arch22_lightning,
-    _arch35_groups,
     _arch35_lightning,
     _arch35_trunk_len,
     _cube_read_caps,
+    _paged_gather_caps,
     _quant_v2_reduction_score,
     _radix_topk_ops,
+    quant_v2_cube_reduction,
+    triton_pool_score,
 )
-from .scheduling import V1_TOPK_LIMIT
+from .scheduling import (
+    V1_TOPK_LIMIT,
+    compression_window,
+)
 
 HOST_BUFFER_POOLS: Final = 3
 _HOST_ALIGNMENT_SLAB_BYTES: Final = 2 * 1024 ** 2
@@ -170,10 +204,6 @@ _METADATA_SCALAR_INPUT_PORTS = frozenset({"cu_seqlens_q", "seqused_ori_kv", "seq
 _METADATA_BATCH_SCALARS: Final = 2
 _KEYPOOL_IDS = frozenset({"KeyPool", cann_symbols.KeyPool})
 _COMPRESSOR_IDS = frozenset({"Compressor", cann_symbols.Compressor})
-_QUANT_COMPRESSOR_IDS = frozenset({
-    "QuantCompressor",
-    f"{cann_symbols.CANN_ENTRY_PREFIX}QuantCompressor",
-})
 _ALL_COMPRESSOR_IDS = _COMPRESSOR_IDS | _QUANT_COMPRESSOR_IDS
 _FUSED_TOPK_INDEXER_IDS = frozenset(
     template.abi_id for template in CANN_ATTENTION_MLA_TEMPLATES
@@ -201,7 +231,8 @@ _CACHE_WRITER_IDS = frozenset(
     template.abi_id for template in CANN_NORM_QUANT_VEC_TEMPLATES
     if {"IndexerQuantCache", "KvCompressEpilog"}.intersection(template.aliases)
 ) | {
-    "cann_indexer_quant_cache_c8", "_cache_update_kernel", "_write_keypool_caches_kernel", "index_scale_scatter",
+    "cann_indexer_quant_cache_c8", "indexer_compress_epilog_v2",
+    "_cache_update_kernel", "_write_keypool_caches_kernel", "index_scale_scatter",
     "_update_decode", "_update_prefill", "_update_verify", "_write_mxfp4_indexer_cache_kernel",
 } | _PAGED_KV_STORE_IDS
 _CACHE_EXCHANGE_ID = "OffloadKVExchangeKernel"
@@ -210,7 +241,8 @@ _REMAP_ID = "_remap_sort"
 # Native KeyPool MM1 tiles and per-element ring normalization arithmetic.
 _KEYPOOL_M_TILE = 256
 _KEYPOOL_N_TILE = 128
-_KEYPOOL_RING_OPS = 8
+_KEYPOOL_RING_OPS = 8  # APE plus seven normalized weighted-sum passes
+_KEYPOOL_NORM_OPS = 7  # mean, centered variance, normalization, affine scale and bias
 _POOL_HEAD_SCORE_OPS = 3  # ReLU, head weight and head accumulation.
 _POOL_GM_LOAD_CYCLES = 200  # Compiler HardwareConfig scalar GM load response.
 _BYTES_PER_GB = 1_000_000_000
@@ -226,28 +258,6 @@ _SHARDED_RADIX_GATHER_STREAMS = 2
 _CANDIDATE_BLOCK_OPS_PER_ELEM = 2
 _QSA_PACK_OPS_PER_ELEM = 1
 _INDEX_PREP_TILE_ELEMS = 64
-
-# Fused Compressor / QuantCompressor tiling, workspace, and arithmetic constants
-# (ops-transformer/experimental/attention/{compressor,quant_compressor}).
-_COMPRESSOR_A3_FULL_M_BASE = 128
-_COMPRESSOR_A5_M_BASE = 256
-_COMPRESSOR_A3_NORMAL_D_BASE = 64
-_COMPRESSOR_A5_NORMAL_D_BASE_NUM = 128
-_COMPRESSOR_FULL_LOAD_N_BASE = 256
-_COMPRESSOR_DB_RATIO = 2
-_COMPRESSOR_N_SYNC_BLOCKS = 2
-_COMPRESSOR_RING_OPS = 8
-_COMPRESSOR_RMSNORM_OPS = 6
-_COMPRESSOR_ROPE_OPS = 6
-_COMPRESSOR_DEQUANT_OPS = 2
-_COMPRESSOR_PAIR_STREAMS = 2
-_COMPRESSOR_FULL_LOAD_MAX_SEQ_A3 = 16
-_COMPRESSOR_FULL_LOAD_MAX_TOK_A3 = 128
-_COMPRESSOR_FULL_LOAD_MAX_SEQ_A5 = 4
-_COMPRESSOR_FULL_LOAD_MAX_TOK_A5 = 256
-_COMPRESSOR_INT8_K_ALIGN = 32
-_COMPRESSOR_DEFAULT_RATIO = 4
-_COMPRESSOR_DUAL_GEMM_FLOP_FACTOR = 4  # 2 GEMMs (w_kv + w_gate) x 2 FLOPs/MAC.
 
 
 def _sort(stage_id: str, items: int, width: int, independent_rows: int,
@@ -484,7 +494,7 @@ def _arch22_score(
             *_access(die, "read", query_refills, sector, cube=True, hit=query_refills if query_resident else 0),
             *_access(die, "read", scan.pairs * key_row, sector, cube=True, aligned_bytes=schedule.key_aligned_bytes,
                      hit=key_hit, operand_port=_operand_port(op.input_ports, "key", "k", "cache", "index_k")),
-            *_input_metadata(op, die, sector, weights, pages),
+            *_input_metadata(op, die, sector, weights, pages, inline_scales=not spec.pool_indexer.present),
             *(replace(access, copy_pipe="fixpipe") for access in handoff),
             *_access(die, "read", fixpipe, sector, aligned_bytes=schedule.handoff_aligned_bytes, hit=handoff_hit),
             *_access(die, "write", pair_bytes, sector, aligned_bytes=schedule.merge_aligned_bytes, hit=merge_hit),
@@ -536,359 +546,97 @@ def _metadata(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> tuple[LeafStageS
     )
 
 
-def _find_port(ports: tuple[TensorPortContract, ...], *names: str) -> TensorPortContract | None:
-    return next((port for port in ports if port.port_name in names), None)
-
-
-def _compressor(
-    op: PhysicalKernelOp, spec: SparseIndexerKernelSpec | VectorNormKernelSpec,
-    hw: ResolvedHardwareEnv, arch: DieMicroarchSpec,
-) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta, tuple[tuple[ComputePrecision, float], ...]]:
-    """Fused Cube+Vector Compressor / QuantCompressor (and AIV-only pool fallback) physics."""
-    quantized = (
-        op.abi_binding.implementation_id in _QUANT_COMPRESSOR_IDS
-        or op.abi_binding.aclnn_symbol in _QUANT_COMPRESSOR_IDS
-    )
-    if quantized and not arch.has_l0c_to_ub:
-        raise UnmodeledCapabilityError(
-            capability="QuantCompressor", entry=op.occurrence_key[3],
-            code="quant_compressor_requires_arch35",
-            message="QuantCompressor requires Ascend A5 (Arch35) hardware",
-        )
-    die, sector = op.occurrence_key[2], arch.l2_sector_bytes
-    stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
-    aics = stream.aic_core_partition or tuple(range(arch.aic_count))
-    aivs = stream.aiv_core_partition or tuple(range(arch.aiv_count))
-    wkv_port = _find_port(op.input_ports, "w_kv", "wkv", "weight_kv")
-    wgate_port = _find_port(op.input_ports, "w_gate", "wgate", "weight_gate")
-    x_port = _find_port(op.input_ports, "x", "input", "hidden_states")
-    out_port = _find_port(op.output_ports, "cmp_kv", "compressed_out", "output", "out")
-    state_in_port = _find_port(op.input_ports, "state_cache", "state", "ring_state")
-    state_out_port = _find_port(op.output_ports, "state_cache", "cache_out", "kv_cache")
-    ape_port = _find_port(op.input_ports, "ape")
-    norm_port = _find_port(op.input_ports, "norm_weight", "gamma")
-    rope_sin_port = _find_port(op.input_ports, "rope_sin", "sin")
-    rope_cos_port = _find_port(op.input_ports, "rope_cos", "cos")
-
-    pool_params = None
-    spec_output_dtype = spec.output_dtype
-    match spec:
-        case SparseIndexerKernelSpec():
-            tokens = spec.query_tokens
-            head_dim = spec.index_dim
-            hidden = (
-                x_port.logical_shape[-1] if x_port is not None and x_port.logical_shape
-                else wkv_port.logical_shape[-1] if wkv_port is not None and len(wkv_port.logical_shape) >= 2
-                else spec.scanned_rows
-            )
-            coff = (
-                max(1, wkv_port.logical_shape[0] // max(1, head_dim))
-                if wkv_port is not None and len(wkv_port.logical_shape) >= 2
-                else max(1, spec.index_heads)
-            )
-            cmp_ratio = max(1, spec.compress_ratio)
-            batch = max(1, len(spec.request_spans) or spec.batch_size)
-            completed_rows = (
-                prod(out_port.logical_shape[:-1]) if out_port is not None and len(out_port.logical_shape) >= 2
-                else sum((ctx + q) // cmp_ratio - ctx // cmp_ratio for q, ctx in spec.request_spans)
-                if spec.request_spans else max(1, _ceil_div(tokens, cmp_ratio))
-            )
-            in_dtype = str(spec.query_dtype)
-            weight_dtype = str(wkv_port.dtype if wkv_port is not None else (spec.cache_dtype if quantized else spec.query_dtype))
-            out_dtype = str(out_port.dtype if out_port is not None else (spec.query_dtype if spec_output_dtype == "int32" else spec_output_dtype))
-            fused_cube = hidden > 0
-        case VectorNormKernelSpec():
-            pool_params = spec.compression_pool.value if spec.compression_pool.present else None
-            tokens = (
-                prod(x_port.logical_shape[:-1]) if x_port is not None and len(x_port.logical_shape) >= 2
-                else max(spec.rows, pool_params.completed_rows if pool_params is not None else 0)
-            )
-            head_dim = pool_params.width if pool_params is not None else spec.width
-            hidden = (
-                x_port.logical_shape[-1] if x_port is not None and len(x_port.logical_shape) >= 2 and wkv_port is not None
-                else wkv_port.logical_shape[-1] if wkv_port is not None and len(wkv_port.logical_shape) >= 2
-                else 0
-            )
-            coff = (
-                pool_params.expansion if pool_params is not None
-                else max(1, wkv_port.logical_shape[0] // max(1, head_dim))
-                if wkv_port is not None and len(wkv_port.logical_shape) >= 2 else 1
-            )
-            cmp_ratio = pool_params.ratio if pool_params is not None else _COMPRESSOR_DEFAULT_RATIO
-            batch = max(
-                1,
-                x_port.logical_shape[0] if x_port is not None and len(x_port.logical_shape) == 3
-                else op.logical_attrs.sequence_count.value_or(1),
-            )
-            completed_rows = (
-                pool_params.completed_rows if pool_params is not None
-                else prod(out_port.logical_shape[:-1]) if out_port is not None and len(out_port.logical_shape) >= 2
-                else max(1, tokens)
-            )
-            in_dtype = str(spec.input_dtype)
-            weight_dtype = str(wkv_port.dtype if wkv_port is not None else spec.input_dtype)
-            out_dtype = str(out_port.dtype if out_port is not None else spec_output_dtype)
-            fused_cube = hidden > 0 and wkv_port is not None
-
-    if min(tokens, head_dim, coff, cmp_ratio) <= 0:
-        raise ValueError("compressor_requires_positive_geometry")
-
-    paired_ms = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0) / NS_PER_MS
-    aiv_barrier_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / NS_PER_MS
-    aic_barrier_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aic_barrier_ns").value_or(aiv_barrier_ms * NS_PER_MS) / NS_PER_MS
-
-    if not fused_cube:
-        # Projection-decoupled Compressor (AIV ring-pool + RMSNorm + HBM read/write).
-        owners = _aiv_owners(op, arch, max(1, completed_rows, tokens))
-        active_aiv = len(owners)
-        ring_bytes = max(1, completed_rows) * cmp_ratio * _COMPRESSOR_PAIR_STREAMS * coff * head_dim * _ACC_BYTES
-        reads = _port_accesses(tuple((PortName(p.port_name), p) for p in op.input_ports), die, "read", sector)
-        if not reads:
-            reads = _access(die, "read", _bytes(tokens, coff * head_dim * _COMPRESSOR_PAIR_STREAMS, in_dtype), sector)
-        if state_in_port is None:
-            reads += _access(die, "read", ring_bytes, sector)
-        writes = _port_accesses(tuple((PortName(p.port_name), p) for p in op.output_ports), die, "write", sector)
-        if not writes:
-            writes = _access(die, "write", _bytes(completed_rows, head_dim, out_dtype), sector)
-        if state_out_port is None:
-            writes += _access(die, "write", ring_bytes, sector)
-        pool_ops = float(pool_params.arithmetic()) if pool_params is not None else float(
-            tokens * cmp_ratio * coff * head_dim * _COMPRESSOR_RING_OPS
-        )
-        norm_ops = float(0 if quantized else completed_rows * head_dim * _COMPRESSOR_RMSNORM_OPS)
-        aiv_read_caps = _aiv_copy_caps(hw, arch, "read", active_aiv)
-        aiv_write_caps = _aiv_copy_caps(hw, arch, "write", active_aiv)
-        aiv_alu_caps = _aiv_alu_caps(hw, arch, active_aiv)
-        stages_aiv = (
-            LeafStageSpec(
-                "compressor_ring_pool",
-                ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", pool_ops + norm_ops),)),
-                hbm_accesses=(*reads, *writes),
-                placement=(PipePlacement("mte2_aiv", owners), PipePlacement("aiv", owners), PipePlacement("mte3", owners)),
-                caps=(*aiv_read_caps, *aiv_alu_caps, *aiv_write_caps),
-            ),
-            LeafStageSpec("compressor_vec_sync", stage_role=StageRole.SYNC, latency_ms=aiv_barrier_ms),
-        )
-        return stages_aiv, MemoryFootprintDelta(), ()
-
-    # Full fused Cube + Vector Compressor / QuantCompressor (A3 & A5).
-    precision = _precision(in_dtype)
-    used_aic = len(aics)
-    seq_per_req = _ceil_div(tokens, batch)
-    full_load = (
-        (seq_per_req <= _COMPRESSOR_FULL_LOAD_MAX_SEQ_A5 and tokens <= _COMPRESSOR_FULL_LOAD_MAX_TOK_A5)
-        if arch.has_l0c_to_ub
-        else (seq_per_req <= _COMPRESSOR_FULL_LOAD_MAX_SEQ_A3 and tokens <= _COMPRESSOR_FULL_LOAD_MAX_TOK_A3)
-    )
-    m_base = (
-        _COMPRESSOR_A5_M_BASE if arch.has_l0c_to_ub
-        else (_COMPRESSOR_A3_FULL_M_BASE if full_load or coff == 2 else _COMPRESSOR_A5_M_BASE)
-    )
-    d_base_raw = (
-        _COMPRESSOR_FULL_LOAD_N_BASE // (coff * 2) if full_load
-        else (_COMPRESSOR_A5_NORMAL_D_BASE_NUM // coff if arch.has_l0c_to_ub else _COMPRESSOR_A3_NORMAL_D_BASE)
-    )
-    d_base = max(1, min(head_dim, d_base_raw))
-    d_base_num = _ceil_div(head_dim, d_base)
-    m_base_num = _ceil_div(tokens, m_base)
-    core_group_num = max(1, used_aic // d_base_num)
-    k_base_num = core_group_num if (d_base_num * m_base_num < used_aic and d_base_num <= used_aic) else 1
-    m_loop_num = 1 if k_base_num > 1 else _ceil_div(m_base_num, core_group_num)
-    active_aic = min(used_aic, d_base_num * (k_base_num if k_base_num > 1 else m_base_num))
-    active_aiv = min(len(aivs), max(1, 2 * active_aic))
-    cube_owners = aics[:active_aic]
-    vec_owners = aivs[:active_aiv]
-
-    k_align = _COMPRESSOR_INT8_K_ALIGN if _payload_bytes(1, in_dtype) == 1 else _CUBE_ROW_ALIGNMENT
-    useful_flops = float(_COMPRESSOR_DUAL_GEMM_FLOP_FACTOR * tokens * hidden * coff * head_dim)
-    cube_flops = float(
-        _COMPRESSOR_DUAL_GEMM_FLOP_FACTOR * align_up(tokens, _CUBE_ROW_ALIGNMENT)
-        * align_up(hidden, k_align)
-        * align_up(coff * head_dim, _CUBE_ROW_ALIGNMENT)
-    )
-
-    # Both A3 and A5 route Cube MM1 (KV + Gate) partials through FP32 GM workspace.
-    mm1_per_group_bytes = m_base * head_dim * coff * _ACC_BYTES
-    mm1_ws_peak = 2 * _COMPRESSOR_DB_RATIO * core_group_num * mm1_per_group_bytes
-    tail_cache_peak = (2 * _COMPRESSOR_DB_RATIO * cmp_ratio * head_dim * _ACC_BYTES) if coff == 2 else 0
-    vec1_res_peak = (
-        0 if quantized
-        else _COMPRESSOR_DB_RATIO * core_group_num * m_base * head_dim * _COMPRESSOR_N_SYNC_BLOCKS * _ACC_BYTES
-    )
-    ws_peak = mm1_ws_peak + tail_cache_peak + vec1_res_peak
-
-    mm1_handoff_bytes = 2 * k_base_num * tokens * coff * head_dim * _ACC_BYTES
-    vec1_handoff_bytes = 0 if quantized else completed_rows * head_dim * _ACC_BYTES
-
-    x_bytes = x_port.physical_bytes if x_port is not None else _bytes(tokens, hidden, in_dtype)
-    w_kv_bytes = wkv_port.physical_bytes if wkv_port is not None else _bytes(coff * head_dim, hidden, weight_dtype)
-    w_gate_bytes = wgate_port.physical_bytes if wgate_port is not None else _bytes(coff * head_dim, hidden, weight_dtype)
-    scale_bytes = sum(p.physical_bytes for p in op.input_ports if "scale" in p.port_name)
-    ring_bytes = (
-        state_in_port.physical_bytes if state_in_port is not None
-        else tokens * cmp_ratio * _COMPRESSOR_PAIR_STREAMS * coff * head_dim * _ACC_BYTES
-    )
-    ape_bytes = ape_port.physical_bytes if ape_port is not None else cmp_ratio * coff * head_dim * _ACC_BYTES
-    norm_weight_bytes = (
-        0 if quantized else (norm_port.physical_bytes if norm_port is not None else _bytes(1, head_dim, out_dtype))
-    )
-    has_rope = (not quantized) and (rope_sin_port is not None or rope_cos_port is not None)
-    rope_bytes = (
-        (rope_sin_port.physical_bytes if rope_sin_port is not None else 0)
-        + (rope_cos_port.physical_bytes if rope_cos_port is not None else 0)
-    ) if has_rope else 0
-    out_bytes = out_port.physical_bytes if out_port is not None else _bytes(completed_rows, head_dim, out_dtype)
-
-    l2_cap = _l2_residency_bytes(arch)
-    ws_live = mm1_handoff_bytes + vec1_handoff_bytes
-    inputs_total = x_bytes + w_kv_bytes + w_gate_bytes + scale_bytes
-    ws_resident = (ws_live + inputs_total) <= l2_cap
-    ws_hit = mm1_handoff_bytes if ws_resident else 0
-    vec1_hit = vec1_handoff_bytes if ws_resident else 0
-
-    cube_caps = _cube_read_caps(hw, active_aic)
-    fix_rate = _primitive_rate(hw, "P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic")
-    if fix_rate > 0:
-        cube_caps += (PipeCapTerm("fixpipe", fix_rate * active_aic / MS_PER_SECOND),)
-    fix_setup_ms = _primitive_rate(hw, "P03_fixpipe", "setup_ns") / NS_PER_MS
-    aiv_read_caps = _aiv_copy_caps(hw, arch, "read", active_aiv)
-    aiv_write_caps = _aiv_copy_caps(hw, arch, "write", active_aiv)
-    aiv_alu_caps = _aiv_alu_caps(hw, arch, active_aiv)
-
-    x_op_port = Slot.of(PortName(x_port.port_name)) if x_port is not None else EMPTY_SLOT
-    wkv_op_port = Slot.of(PortName(wkv_port.port_name)) if wkv_port is not None else EMPTY_SLOT
-    wgate_op_port = Slot.of(PortName(wgate_port.port_name)) if wgate_port is not None else EMPTY_SLOT
-    state_in_op_port = Slot.of(PortName(state_in_port.port_name)) if state_in_port is not None else EMPTY_SLOT
-    state_out_op_port = Slot.of(PortName(state_out_port.port_name)) if state_out_port is not None else EMPTY_SLOT
-    ape_op_port = Slot.of(PortName(ape_port.port_name)) if ape_port is not None else EMPTY_SLOT
-    norm_op_port = Slot.of(PortName(norm_port.port_name)) if norm_port is not None else EMPTY_SLOT
-    out_op_port = Slot.of(PortName(out_port.port_name)) if out_port is not None else EMPTY_SLOT
-
-    splitk_reduce_ops = (k_base_num - 1) * 2 * tokens * coff * head_dim
-    dequant_ops = (_COMPRESSOR_DEQUANT_OPS * tokens * coff * head_dim) if quantized else 0
-    ring_ops = tokens * cmp_ratio * coff * head_dim * _COMPRESSOR_RING_OPS
-    vec1_ops = float(splitk_reduce_ops + dequant_ops + ring_ops)
-    vec2_ops = 0.0 if quantized else float(
-        completed_rows * head_dim * (_COMPRESSOR_RMSNORM_OPS + (_COMPRESSOR_ROPE_OPS if has_rope else 0))
-    )
-
-    cube_stage = LeafStageSpec(
-        "compressor_cube_proj",
-        ResourceWorkTerms(
-            aic_flops=((precision, cube_flops),),
-            mte1_bytes=x_bytes * d_base_num + w_kv_bytes + w_gate_bytes,
-            fixpipe_bytes=mm1_handoff_bytes,
-        ),
-        hbm_accesses=(
-            *_access(die, "read", x_bytes, sector, cube=True, operand_port=x_op_port),
-            *_access(die, "read", w_kv_bytes, sector, cube=True, operand_port=wkv_op_port),
-            *_access(die, "read", w_gate_bytes, sector, cube=True, operand_port=wgate_op_port),
-            *(replace(a, copy_pipe="fixpipe") for a in _access(die, "write", mm1_handoff_bytes, sector, hit=ws_hit)),
-        ),
-        placement=(PipePlacement("aic", cube_owners), PipePlacement("mte1", cube_owners),
-                   PipePlacement("mte2_aic", cube_owners), PipePlacement("fixpipe", cube_owners)),
-        caps=cube_caps,
-        latency_ms=m_loop_num * fix_setup_ms, latency_from_first_service=True,
-    )
-    cv_sync_stage = LeafStageSpec(
-        "compressor_cv_sync",
-        stage_role=StageRole.SYNC,
-        latency_ms=m_loop_num * (aic_barrier_ms + paired_ms + aiv_barrier_ms + paired_ms),
-    )
-    vec1_writes = (
-        *_access(die, "write", ring_bytes, sector, operand_port=state_out_op_port),
-        *(
-            _access(die, "write", out_bytes, sector, operand_port=out_op_port)
-            if quantized else _access(die, "write", vec1_handoff_bytes, sector, hit=vec1_hit)
-        ),
-    )
-    vec1_stage = LeafStageSpec(
-        "compressor_ring_pool",
-        ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", vec1_ops),)),
-        hbm_accesses=(
-            *_access(die, "read", mm1_handoff_bytes, sector, hit=ws_hit),
-            *_access(die, "read", scale_bytes, sector),
-            *_access(die, "read", ring_bytes, sector, operand_port=state_in_op_port),
-            *_access(die, "read", ape_bytes, sector, operand_port=ape_op_port),
-            *vec1_writes,
-        ),
-        placement=(PipePlacement("mte2_aiv", vec_owners), PipePlacement("aiv", vec_owners),
-                   PipePlacement("mte3", vec_owners)),
-        caps=(*aiv_read_caps, *aiv_alu_caps, *aiv_write_caps),
-    )
-    stages: list[LeafStageSpec] = [cube_stage, cv_sync_stage, vec1_stage]
-    if not quantized:
-        sync_rounds = max(1, _ceil_div(m_loop_num, _COMPRESSOR_N_SYNC_BLOCKS))
-        stages.append(LeafStageSpec(
-            "compressor_vec_sync", stage_role=StageRole.SYNC, latency_ms=sync_rounds * aiv_barrier_ms,
-        ))
-        stages.append(LeafStageSpec(
-            "compressor_norm_rope",
-            ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", vec2_ops),)) if vec2_ops else ResourceWorkTerms(),
-            hbm_accesses=(
-                *_access(die, "read", vec1_handoff_bytes, sector, hit=vec1_hit),
-                *_access(die, "read", norm_weight_bytes, sector, operand_port=norm_op_port),
-                *_access(die, "read", rope_bytes, sector),
-                *_access(die, "write", out_bytes, sector, operand_port=out_op_port),
-            ),
-            placement=(PipePlacement("mte2_aiv", vec_owners), PipePlacement("aiv", vec_owners),
-                       PipePlacement("mte3", vec_owners)),
-            caps=(*aiv_read_caps, *aiv_alu_caps, *aiv_write_caps),
-        ))
-    useful: tuple[tuple[ComputePrecision, float], ...] = ((precision, useful_flops),)
-    return tuple(stages), MemoryFootprintDelta(
-        workspace_peak_bytes=ws_peak,
-        l2_working_set_bytes=ws_live if ws_resident else 0,
-    ), useful
-
-
 def _key_pool(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHardwareEnv,
               arch: DieMicroarchSpec) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta]:
+    """KeyPool: two independent projections, per-key LayerNorm and gated pooling."""
     rows, width, hidden, pool = spec.query_tokens, spec.index_dim, spec.scanned_rows, spec.compress_ratio
     if min(rows, width, hidden, pool) <= 0:
         raise ValueError("key_pool_requires_projection_geometry")
-    # The state gather supplies one FP32 [pool, key + gate] ring per request.
-    batch = next((port.logical_shape[0] for port in op.input_ports
-                  if port.logical_shape[1:] == (pool, 2 * width)), spec.batch_size)
+    # prepare_keypool_state gathers [requests, pool, 2*D] FP32 rows.
+    # Native lowering can retain the default ratio while binding this exact tensor.
+    state = next((p for p in op.input_ports if len(p.logical_shape) == 3 and p.logical_shape[-1] == 2 * width
+                  and p.dtype == DTypeCode.FP32), None)
+    batch = len(spec.request_spans) or spec.batch_size
+    if state is not None:
+        batch, bound_pool, _ = state.logical_shape
+        if (pool != 1 and pool != bound_pool) or (spec.request_spans and len(spec.request_spans) != batch):
+            raise ValueError("key_pool_state_geometry_mismatch")
+        pool = bound_pool
+    if min(batch, pool) <= 0:
+        raise ValueError("key_pool_invalid_state")
+    base, extra = divmod(rows, batch)
+    lengths = tuple(q for q, _ in spec.request_spans) or tuple(base + (i < extra) for i in range(batch))
+    window = compression_window(
+        tokens=rows, ratio=pool, expansion=1, page=pool, batch=batch, spans=spec.request_spans,
+        declared=sum(q // pool for q in lengths), history=op.logical_attrs.history_tokens,
+    )
     stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
     aics = stream.aic_core_partition or tuple(range(arch.aic_count))
     aivs = stream.aiv_core_partition or tuple(range(arch.aiv_count))
-    tiles = 2 * _ceil_div(rows, _KEYPOOL_M_TILE) * _ceil_div(width, _KEYPOOL_N_TILE)
-    cube, vector = aics[:tiles], aivs[:min(rows, batch)]
+    m_tiles, n_tiles = _ceil_div(rows, _KEYPOOL_M_TILE), _ceil_div(width, _KEYPOOL_N_TILE)
+    tiles = 2 * m_tiles * n_tiles
+    cube, vector = aics[:tiles], aivs[:sum(q > 0 for q in lengths)]
     die, sector = op.occurrence_key[2], arch.l2_sector_bytes
-    read = _bytes(rows + 2 * width, hidden, spec.query_dtype)
+    m, n, k = (align_up(size, _CUBE_ROW_ALIGNMENT) for size in (rows, width, hidden))
     partials = rows * 2 * width * _ACC_BYTES
-    flops = 2 * align_up(rows, _CUBE_ROW_ALIGNMENT) * hidden * 2 * align_up(width, _CUBE_ROW_ALIGNMENT)
-    read_rate = next((rate for name, rate in arch.service_mode_rates_per_s if name == "mte2_aic_dram"),
-                     hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(arch.hbm_read_gbps * _BYTES_PER_GB))
+    flops = 2 * m * k * 2 * n
+    elem = spec.query_dtype
+    x_l0 = _bytes(2 * m * n_tiles, k, elem)
+    w_l0 = _bytes(2 * n * m_tiles, k, elem)
+    load_cap = matrix_load_cap(hw, arch, len(cube), a_bytes=x_l0, b_bytes=w_l0, transpose_b=True)
+    fraction = tiles / (_ceil_div(tiles, len(cube)) * len(cube))
+    x = next((p for p in op.input_ports if p.logical_shape == (rows, hidden)), None)
+    x_bytes = _bytes(rows, hidden, elem)
+    weights = _bytes(width, hidden, elem)
+    l2 = _l2_residency_bytes(arch)
+    hot = x_bytes + 2 * weights + partials <= l2
+    inputs = (
+        *compressor_transfer(die, arch, x, "read", x_bytes, copies=2 * n_tiles, reusable=x_bytes <= l2, cube=True),
+        *(a for name in ("key_weight", "gate_weight") for a in compressor_transfer(
+            die, arch, _find_port(op.input_ports, name), "read", weights, copies=m_tiles, reusable=hot, cube=True)),
+    )
+    handoff = _access(die, "write", partials, sector, hit=partials if hot else 0)
+    projection = LeafStageSpec(
+        "key_gate_projection", ResourceWorkTerms(
+            aic_flops=((_precision(elem), flops),), fixpipe_bytes=partials,
+            mte1_bytes=x_l0 + w_l0,
+        ), hbm_accesses=(*inputs, *(replace(a, copy_pipe="fixpipe") for a in handoff)),
+        placement=(PipePlacement("aic", cube), PipePlacement("mte1", cube),
+                   PipePlacement("mte2_aic", cube), PipePlacement("fixpipe", cube)),
+        caps=(*_cube_read_caps(hw, len(cube)), PipeCapTerm("aic", fraction * len(cube) / arch.aic_count),
+              replace(load_cap, max_rate=load_cap.max_rate * fraction)),
+    )
+    # Mean, variance and affine normalization are per key. APE and
+    # softmax-weighted pooling run only on complete groups.
+    norm = rows * (_KEYPOOL_NORM_OPS * width + 2)
+    exps = window.completed * pool * width
+    work = norm + window.completed * width * (_KEYPOOL_RING_OPS * pool - _COMPRESSOR_POOL_REDUCTIONS)
+    stride = 2 * width * _ACC_BYTES
+    metadata = compressor_metadata(op, arch, window.pages, batch)
+    tails = sum(min(pool, q) for q in lengths)
+    coeffs = tuple(a for name in ("norm_weight", "norm_bias") for a in compressor_transfer(
+        die, arch, _find_port(op.input_ports, name), "read", _bytes(1, width, elem)))
+    ring = LeafStageSpec(
+        "advance_token_ring", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work),)),
+        placement=(PipePlacement("aiv", vector), PipePlacement("mte2_aiv", vector), PipePlacement("mte3", vector)),
+        hbm_accesses=(
+            *(replace(a, direction="read", copy_pipe="mte2_aiv") for a in handoff), *metadata, *coeffs,
+            *compressor_transfer(die, arch, state, "read", window.history * stride),
+            *compressor_transfer(die, arch, _find_port(op.input_ports, "ape"), "read", pool * width * _ACC_BYTES,
+                                 copies=window.completed, reusable=hot),
+            *compressor_transfer(die, arch, state, "write", tails * stride),
+            *compressor_transfer(die, arch, _find_port(op.output_ports, "output", "out"), "write",
+                                 _bytes(window.completed, width, elem)),
+        ),
+        caps=(*compressor_pool_caps(hw, arch, len(vector), work, exps),
+              *_aiv_copy_caps(hw, arch, "read", len(vector)), *_aiv_copy_caps(hw, arch, "write", len(vector))),
+    )
     paired = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0)
     vec_barrier = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
     cube_barrier = hw.primitive_band("P13_crosscore_sync", "mode0_aic_barrier_ns").value_or(vec_barrier)
-    ring_bytes = rows * pool * 2 * width * _ACC_BYTES
-    # One owner advances each request in token order. Weighted normalization
-    # reduces the gates, exponentiates them, and accumulates projected keys.
-    work = rows * pool * width * _KEYPOOL_RING_OPS
-    rate = hw.primitive_band("P07_vec_alu", "vec_alu_ops_per_s_per_aiv").value_or(
-        arch.chip_pipe_rate("vector", active_units=Slot.of(1)))
-    critical = _ceil_div(rows, len(vector)) * pool * width * _KEYPOOL_RING_OPS
-    completed_pools = (sum((ctx + q) // pool - ctx // pool for q, ctx in spec.request_spans)
-                       if spec.request_spans else batch * ((rows // max(1, batch)) // pool))
-    writes = ring_bytes + _bytes(completed_pools, width, spec.query_dtype)
     stages = (
-        LeafStageSpec("key_gate_projection", ResourceWorkTerms(
-            aic_flops=((_precision(spec.query_dtype), flops),), mte1_bytes=read, fixpipe_bytes=partials),
-            hbm_accesses=(*_access(die, "read", read, sector, cube=True),
-                          *(replace(a, copy_pipe="fixpipe") for a in _access(die, "write", partials, sector))),
-            placement=(PipePlacement("aic", cube), PipePlacement("mte1", cube),
-                       PipePlacement("mte2_aic", cube), PipePlacement("fixpipe", cube)),
-            caps=(PipeCapTerm("hbm_r", read_rate * len(cube) / arch.aic_count / MS_PER_SECOND),)),
-        LeafStageSpec("projection_barrier", latency_ms=cube_barrier / NS_PER_MS),
-        LeafStageSpec("projection_ready", latency_ms=paired / NS_PER_MS),
-        LeafStageSpec("advance_token_ring", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", work),)),
-            placement=(PipePlacement("aiv", vector), PipePlacement("mte2_aiv", vector), PipePlacement("mte3", vector)),
-            hbm_accesses=(*_access(die, "read", partials + ring_bytes, sector),
-                          *_access(die, "write", writes, sector)),
-            latency_ms=critical * MS_PER_SECOND / rate, latency_from_first_service=True),
+        projection, LeafStageSpec("projection_barrier", latency_ms=cube_barrier / NS_PER_MS),
+        LeafStageSpec("projection_ready", latency_ms=paired / NS_PER_MS), ring,
         LeafStageSpec("ring_complete", latency_ms=vec_barrier / NS_PER_MS),
     )
     return stages, MemoryFootprintDelta(workspace_peak_bytes=partials)
@@ -917,58 +665,75 @@ def _pool_score(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: Resolve
                                                  tuple[tuple[ComputePrecision, float], ...]]:
     pool = spec.pool_indexer.value
     widths = _pool_widths(spec)
-    score = replace(spec, topk_items=pool.sparse_count, causal=False, compress_ratio=1,
-                    request_spans=tuple((1, width) for width in widths))
+    if len(widths) != pool.physical_rows or pool.physical_rows != spec.query_tokens:
+        raise ValueError("pool_indexer_row_count_mismatch")
+    # cann_keypool.pool_key_indexer_nonempty appends one physical row and
+    # maps empty histories to a single pool. Packing drops those candidates.
+    padded = bool(spec.request_spans and spec.request_spans[-1] == (1, 0) and spec.query_dtype != DTypeCode.INT8)
+    score = replace(spec, topk_items=max(1, pool.sparse_count), causal=False, compress_ratio=1,
+                    scanned_rows=max(int(padded), spec.scanned_rows),
+                    request_spans=tuple((1, max(int(padded), width)) for width in widths))
     die, sector = op.occurrence_key[2], arch.l2_sector_bytes
     key_row, query_row = _bytes(1, score.index_dim, score.cache_dtype), _bytes(1, score.index_dim, score.query_dtype)
     scan = _scan(score, False, _l2_residency_bytes(arch), key_row, sector, arch.aiv_count, 0)
     precision = _precision(score.query_dtype)
     heads = score.index_heads
-    useful = ((precision, 2 * scan.pairs * heads * score.index_dim),) if scan.pairs else ()
+    useful = ((precision, 2 * sum(widths) * heads * score.index_dim),) if any(widths) else ()
     output = pool.physical_rows * pool.index_columns * _INDEX_BYTES
     values = pool.physical_rows * pool.sparse_count * _ACC_BYTES if pool.return_values else 0
     # Each owner builds its split from cumulative Q and pooled KV lengths.
-    # Arch35 differences adjacent GM entries; Arch22 caches each length once.
     requests = len(spec.request_spans) or spec.batch_size
     offsets = 2 * (2 * requests - 1 if arch.has_l0c_to_ub else requests)
     setup_ms = max(0, offsets) * _POOL_GM_LOAD_CYCLES * MS_PER_SECOND / arch.clock_hz
-    stages = [LeafStageSpec("partition_requests", latency_ms=setup_ms)]
-    scoring: tuple[LeafStageSpec, ...]
+    stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
+    vector = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+    stages = [LeafStageSpec("partition_requests", latency_ms=setup_ms, hbm_accesses=_access(
+        die, "read", 2 * requests * _INDEX_BYTES, sector, aligned_bytes=align_up(2 * requests * _INDEX_BYTES, sector),
+    ), placement=(PipePlacement("mte2_aiv", vector[:requests]),))]
     if arch.has_l0c_to_ub:
-        group = _arch35_groups(scan, score, hw, arch, query_row, key_row, cores=arch.aic_count)
-        score_stage = LeafStageSpec("scan_score_tiles", ResourceWorkTerms(
-            aic_flops=((precision, 2 * scan.issued_rows * align_up(heads, _CUBE_ROW_ALIGNMENT) * score.index_dim),),
-            aiv_ops_by_dtype=(("fp32", _POOL_HEAD_SCORE_OPS * scan.pairs * heads),), fixpipe_bytes=scan.pairs * heads * _ACC_BYTES),
-            latency_ms=group.score_ms, latency_from_first_service=True,
-            hbm_accesses=(*_access(die, "read", scan.key_bytes, sector, cube=True),
-                          *_access(die, "read", score.query_tokens * heads * query_row, sector, cube=True),
-                          *_input_metadata(op, die, sector, score.query_tokens * heads * _ACC_BYTES,
-                                           scan.page_entries * _INDEX_BYTES)))
-        store = LeafStageSpec("store_index_output", hbm_accesses=_index_output(
-            op, die, sector, output + values, fused=True, value_bytes=values))
-        memory = MemoryFootprintDelta()
-        scoring = (score_stage,)
+        # The pool selector consumes the same score and GM handoff as
+        # Lightning. It replaces the token selector and publishes pool IDs.
+        tiled, memory, _ = _arch35_lightning(op, score, hw, arch, scan, v2=False)
+        scoring = tuple(stage for stage in tiled if stage.stage_id in {IndexStage.SCAN_SCORE_TILES.value, IndexStage.LOAD_SCORES.value})
     else:
-        tiled, memory = _arch22_score(op, score, hw, arch, scan, _arch22_ub_tile(score, arch),
-            precision, query_row, key_row, 2 * align_up(heads, _CUBE_ROW_ALIGNMENT) * score.index_dim,
-            _POOL_HEAD_SCORE_OPS * heads, score.query_tokens * heads * _ACC_BYTES, scan.page_entries * _INDEX_BYTES, output + values, values)
-        scoring, store = tiled[:-1], tiled[-1]
-    gather = hw.gather_cold_bw(key_row)
-    caps = (PipeCapTerm("hbm_r", gather.value / MS_PER_SECOND),) if gather.found else ()
-    stages.extend(replace(stage, caps=(*stage.caps, *caps)) for stage in scoring)
-    sync = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0)
-    stages.append(LeafStageSpec("scores_ready", latency_ms=sync / NS_PER_MS))
+        tiled, memory = _arch22_score(
+            op, score, hw, arch, scan, _arch22_ub_tile(score, arch), precision, query_row, key_row,
+            2 * align_up(heads, _CUBE_ROW_ALIGNMENT) * score.index_dim,
+            _POOL_HEAD_SCORE_OPS * heads - 1, _bytes(score.query_tokens, heads, score.head_weight_dtype),
+            scan.page_entries * _INDEX_BYTES, output + values, values,
+        )
+        scoring = tiled[:-1]
+    scales = pool_scale_traffic(op, score, arch, scan.pairs)
+    for stage in scoring:
+        if stage.stage_id == IndexStage.SCAN_SCORE_TILES.value:
+            work = stage.work
+            if score.query_dtype in {DTypeCode.FP8_E4M3, DTypeCode.INT8}:
+                operations = work.total_aiv_ops + scan.pairs * (heads + 1)
+                work = replace(work, aiv_ops_by_dtype=(("fp32", operations),))
+            active = next(len(p.units) for p in stage.placement if p.pipe == TransferPipe.AIC.value)
+            extra_caps = () if arch.has_l0c_to_ub else _paged_gather_caps(hw, arch, key_row, active)
+            stage = replace(stage, work=work, caps=(*stage.caps, *extra_caps), hbm_accesses=(*stage.hbm_accesses, *scales))
+        stages.append(stage)
+    if scoring:
+        sync = hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0)
+        stages.append(LeafStageSpec("scores_ready", latency_ms=sync / NS_PER_MS))
     selected = tuple(width for width in widths if width and width >= pool.sparse_count > 0)
     if selected:
-        sort_rate = hw.primitive_band("P10_sort_topk", "sort_elems_per_s_per_aiv")
-        owners = min(len(selected), arch.aiv_count)
-        passes = ARCH35_V1_RADIX_PASSES
-        critical = max(sum(selected[owner::owners]) for owner in range(owners))
+        owners = vector[:len(selected)]
+        critical = max(sum(selected[i::len(owners)]) for i in range(len(owners)))
         ops = sum(_radix_topk_ops(width, pool.sparse_count, _arch35_trunk_len(pool.sparse_count)) for width in selected)
+        latency = _sort_latency_ms(critical * ARCH35_V1_RADIX_PASSES, hw, arch, 1)
         stages.append(LeafStageSpec("pool_radix_topk", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", ops),)),
-            latency_ms=critical * passes * MS_PER_SECOND / sort_rate.value if sort_rate.found else 0.0,
-            latency_from_first_service=True))
-    stages.append(replace(store, work=ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", 2 * pool.physical_rows * pool.index_columns),))))
+            latency_ms=latency, latency_from_first_service=True, placement=(PipePlacement("aiv", owners),),
+            caps=_aiv_alu_caps(hw, arch, len(owners))))
+    # One lane expands a winning pool to token IDs and fills tail/sentinel slots.
+    publishers = vector[:pool.physical_rows]
+    stages.append(LeafStageSpec(
+        "store_index_output", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", 2 * pool.physical_rows * pool.index_columns),)),
+        hbm_accesses=_index_output(op, die, sector, output + values, fused=True, value_bytes=values),
+        placement=(PipePlacement("aiv", publishers), PipePlacement("mte3", publishers)),
+        caps=(*_aiv_alu_caps(hw, arch, len(publishers)), *_aiv_copy_caps(hw, arch, "write", len(publishers))),
+    ))
     return tuple(stages), memory, useful
 
 
@@ -987,6 +752,36 @@ def _aiv_alu_stage(
         placement=(PipePlacement("aiv", owners),), caps=_aiv_alu_caps(hw, arch, len(owners)),
         latency_ms=latency_ms, latency_from_first_service=bool(latency_ms),
     )
+
+
+def bind_quant_indexer_reduction(
+    spec: SparseIndexerKernelSpec, abi: ResolvedAbiCapability, arch: DieMicroarchSpec,
+) -> SparseIndexerKernelSpec:
+    """Bind the selected hardware reduction before sealing per-precision work."""
+    if (not spec.fused_topk or spec.pool_indexer.present or not spec.has_head_weights
+            or spec.topk_items <= 0 or _SHARDED in abi.active_feature_flags
+            or spec.query_dtype != "int8" or spec.head_weight_dtype != "fp16"
+            or abi.implementation_id not in {
+                QLI_V2_ABI, cann_symbols.CANN_QUANT_LIGHTNING_INDEXER_V2_ARCH35,
+                "VllmAscendQuantLightningIndexerV2",
+            }):
+        return spec
+    if arch.has_l0c_to_ub:
+        if spec.quant_v2_reduction.present:
+            raise ValueError("quant_lightning_indexer_reduction_arch_mismatch")
+        return replace(spec, quant_v2_vector_reduction=True)
+    if spec.quant_v2_vector_reduction:
+        raise ValueError("quant_lightning_indexer_reduction_arch_mismatch")
+    if spec.index_heads != _QLI_ARCH22_REDUCTION_HEADS or not spec.request_spans:
+        return spec
+    # Clipping the visible count to 1 counts live queries. Clipping it to
+    # topk counts non-sentinel output positions. Both sums are O(requests).
+    active = replace(spec, scanned_rows=min(spec.scanned_rows, 1)).visible_pairs()
+    retained = replace(spec, scanned_rows=min(spec.scanned_rows, spec.topk_items)).visible_pairs()
+    reduction = quant_v2_cube_reduction(spec, pairs=spec.visible_pairs(), active_rows=active, retained=retained)
+    if spec.quant_v2_reduction.present and spec.quant_v2_reduction.value != reduction:
+        raise ValueError("quant_indexer_reduction_disagrees_with_visibility")
+    return replace(spec, quant_v2_reduction=Slot.of(reduction))
 
 
 def _score(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHardwareEnv,
@@ -1155,17 +950,104 @@ def _arch35_dual_queues(spec: CacheCommitKernelSpec, arch: DieMicroarchSpec, slo
     return spec.cache_layout in {"ND", "PA_BSND"} and row * _SCATTER_KV_PLANES < arch.ub_bytes - _SCATTER_ARCH35_RESERVED_UB
 
 
+def _transfer_cache(
+    op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwareEnv, die: int, sector: int,
+) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta]:
+    transfer = spec.transfer.value
+    if not op.hccl_group.present or not hw.fabric.present or op.hccl_group.value.fabric_tier == FabricScope.INFER.value:
+        raise ValueError("sparse_indexer_transfer_requires_fabric_group")
+    group = op.hccl_group.value
+    if not hw.fabric.value.tier(group.fabric_tier).found:
+        raise ValueError(f"sparse_indexer_transfer_fabric_tier_missing:{group.fabric_tier}")
+    route, wire = resolve_fabric_route(hw, group, local_die=die), transfer.wire_bytes
+    source_port = _operand_port(op.input_ports, transfer.state_plane, "sparse_indices", "kv_cache", "cache")
+    target_port = _operand_port(op.output_ports, transfer.state_plane, "sparse_indices", "kv_cache", "cache")
+    is_tx = die in transfer.src_ranks and transfer.direction != StateDirection.HOST_TO_HBM.value
+    is_rx = die in transfer.dst_ranks and transfer.direction != StateDirection.HBM_TO_HOST.value
+    read = _access(die, "read", wire, sector, operand_port=source_port) if is_tx else ()
+    write = _access(die, "write", wire, sector, operand_port=target_port) if is_rx else ()
+    fallback_peer = next((r for r in route.ranks if r != die), die)
+    tx_peer = next((r for r in transfer.dst_ranks if r in route.ranks and r != die), fallback_peer)
+    rx_peer = next((r for r in transfer.src_ranks if r in route.ranks and r != die), fallback_peer)
+    tx_flows = (DirectedPeerFlow(route.ranks.index(tx_peer), wire),) if (wire > 0 and (is_tx or not is_rx)) else ()
+    rx_flows = (DirectedPeerFlow(route.ranks.index(rx_peer), wire),) if (wire > 0 and is_rx) else ()
+    executor = resolve_hccl_executor(op, hw, route, collective="state_transfer", payload_bytes=wire, dtype=transfer.prefill_dtype)
+    rd = WireRoundTraffic("transfer_index_cache", tx_flows, rx_flows, busiest_pair_bytes=wire,
+                          busiest_endpoint_bytes=wire, wire_bytes=wire * (bool(tx_flows) + bool(rx_flows)))
+    em = emit_wire_exchange_stages(route, executor, (rd,), WireExchangeOptions(
+        collective="state_transfer", captured=(op.capture_mode == PlanCaptureMode.ACLGRAPH_FULL.value),
+        charge_startup=False, charge_memory_copy=False,
+    ))
+    return (LeafStageSpec("load_cache_transfer", hbm_accesses=read), *em.stages,
+            LeafStageSpec("land_cache_transfer", hbm_accesses=write)), MemoryFootprintDelta(workspace_peak_bytes=wire if write else 0)
+
+
+def _cache_targets(
+    op: PhysicalKernelOp, spec: CacheCommitKernelSpec, arch: DieMicroarchSpec, output: int, hit: int,
+    *, paged_pair: bool, index_scatter: bool,
+) -> tuple[DirectionalHbmAccess, ...]:
+    die, sector = op.occurrence_key[2], arch.l2_sector_bytes
+    target_port = _operand_port(
+        op.output_ports, spec.state_plane, "cache", "kv_cache", "index_cache", "key_cache", "key", "output",
+    )
+    if paged_pair and spec.cache_layout == PhysicalLayout.C8_MXFP.value and spec.tokens:
+        # attention_c8_mxfp.py: scatter_pa_kv_cache writes only the two
+        # payloads. K descale has its own scatter, V descale is prefilled.
+        key_source = next((p for p in op.input_ports if p.port_name in {PhysicalPort.KEY.value, PhysicalPort.K.value}), None)
+        payload = spec.tokens * spec.row_bytes
+        # Each destination element occupies one byte, independent of
+        # the source's width and of padding on its storage allocation.
+        key_bytes = prod(key_source.logical_shape) if key_source is not None else payload // _SCATTER_KV_PLANES
+        if not 0 < key_bytes < payload:
+            raise ValueError("scatter_pa_mx_key_payload_extent_invalid")
+        key_target = _operand_port((*op.output_ports, *op.input_ports), "key_cache", "key_out")
+        val_target = _operand_port((*op.output_ports, *op.input_ports), "value_cache", "value_out")
+        scales = output - payload
+        target = (
+            *_access(die, "write", key_bytes, sector, hit=min(key_bytes, hit),
+                     operand_port=key_target if key_target.present else target_port),
+            *_access(die, "write", payload - key_bytes, sector, hit=min(payload - key_bytes, max(0, hit - key_bytes)),
+                     operand_port=val_target),
+            *_access(die, "write", scales, sector, hit=max(0, hit - payload),
+                     operand_port=_operand_port(op.output_ports, "key_scale", "scale_cache")),
+        )
+    elif (spec.index_write_kind in {IndexWrite.QUANTIZE.value, IndexWrite.MXFP4_QUANTIZE.value} and spec.scale_bytes_per_token
+            and not spec.index_tail_rows):
+        # Two independent page strides. In particular, a 128-channel MXFP4
+        # index row stores 64 packed data bytes and four E8M0 group scales.
+        payload = spec.tokens * spec.row_bytes
+        scales = spec.tokens * spec.scale_bytes_per_token
+        scale_port = _operand_port(op.output_ports, "scale_cache", "index_scales", "scales")
+        if len(op.output_ports) == 1 and op.output_ports[0].scale_plane == ScaleFormat.PER_TOKEN_FP32.value:
+            if op.output_ports[0].scale_bytes != scales:
+                raise ValueError("index_cache_writer_scale_extent_mismatch")
+            scale_port = target_port
+        target = (
+            *_access(die, "write", payload, sector, hit=min(payload, hit), operand_port=target_port),
+            *_access(die, "write", scales, sector, hit=max(0, hit - payload), operand_port=scale_port),
+        )
+    else:
+        target = _access(die, "write", output, sector, hit=hit, operand_port=target_port)
+    if index_scatter or spec.index_write_kind == IndexWrite.MXFP4_QUANTIZE.value or (paged_pair and spec.cache_layout == PhysicalLayout.C8_MXFP.value):
+        # Slots can be discontiguous. Preserve the actual copy size on MTE3,
+        # charging transaction granularity only on a cold HBM service.
+        target = tuple(replace(
+            access, dram_service_bytes=align_up(access.miss_bytes, arch.hbm_burst_granule_bytes),
+        ) for access in target)
+    return target
+
+
 def _cache(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwareEnv,
            arch: DieMicroarchSpec) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta]:
     die, sector = op.occurrence_key[2], arch.l2_sector_bytes
     roles = {port.port_name for port in op.input_ports}
     index_scatter = (
-        op.abi_binding.implementation_id == "ScatterNdUpdateSk"
-        and {"key_cache", "slot_mapping"} <= roles
+        op.abi_binding.implementation_id == NativeImplementation.SCATTER_ND_UPDATE_SK.value
+        and {PhysicalPort.KEY_CACHE.value, PhysicalPort.SLOT_MAPPING.value} <= roles
         and op.logical_attrs.kv_plane_count == Slot.of(1)
     )
-    single_plane = index_scatter or op.abi_binding.implementation_id == "ScatterPaCache" or (
-        spec.state_plane == "index_k" and spec.index_write_kind == "scatter"
+    single_plane = index_scatter or op.abi_binding.implementation_id == NativeImplementation.SCATTER_PA_CACHE.value or (
+        spec.state_plane == CachePlane.INDEX_K.value and spec.index_write_kind == CacheWrite.SCATTER.value
         and op.logical_attrs.kv_plane_count == Slot.of(1)
     )
     if single_plane and (spec.tokens < 0 or (spec.tokens and spec.row_bytes <= 0)):
@@ -1175,74 +1057,28 @@ def _cache(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwa
         output += ceil(spec.index_tail_rows * spec.index_payload_width * dtype_bytes(spec.source_dtype))
     l2_limit = _l2_residency_bytes(arch)
     if spec.transfer.present:
-        transfer = spec.transfer.value
-        if not op.hccl_group.present or not hw.fabric.present or op.hccl_group.value.fabric_tier == "infer":
-            raise ValueError("sparse_indexer_transfer_requires_fabric_group")
-        group = op.hccl_group.value
-        if not hw.fabric.value.tier(group.fabric_tier).found:
-            raise ValueError(f"sparse_indexer_transfer_fabric_tier_missing:{group.fabric_tier}")
-        route, wire = resolve_fabric_route(hw, group, local_die=die), transfer.wire_bytes
-        source_port = _operand_port(op.input_ports, transfer.state_plane, "kv_cache", "cache")
-        target_port = _operand_port(op.output_ports, transfer.state_plane, "kv_cache", "cache")
-        is_tx = die in transfer.src_ranks and transfer.direction != "host_to_hbm"
-        is_rx = die in transfer.dst_ranks and transfer.direction != "hbm_to_host"
-        read = _access(die, "read", wire, sector, operand_port=source_port) if is_tx else ()
-        write = _access(die, "write", wire, sector, operand_port=target_port) if is_rx else ()
-        fallback_peer = next((r for r in route.ranks if r != die), die)
-        tx_peer = next((r for r in transfer.dst_ranks if r in route.ranks and r != die), fallback_peer)
-        rx_peer = next((r for r in transfer.src_ranks if r in route.ranks and r != die), fallback_peer)
-        tx_flows = (DirectedPeerFlow(route.ranks.index(tx_peer), wire),) if (wire > 0 and (is_tx or not is_rx)) else ()
-        rx_flows = (DirectedPeerFlow(route.ranks.index(rx_peer), wire),) if (wire > 0 and is_rx) else ()
-        executor = resolve_hccl_executor(op, hw, route, collective="state_transfer", payload_bytes=wire, dtype=transfer.prefill_dtype)
-        rd = WireRoundTraffic("transfer_index_cache", tx_flows, rx_flows, busiest_pair_bytes=wire,
-                              busiest_endpoint_bytes=wire, wire_bytes=wire * (bool(tx_flows) + bool(rx_flows)))
-        em = emit_wire_exchange_stages(route, executor, (rd,), WireExchangeOptions(
-            collective="state_transfer", captured=(op.capture_mode == "aclgraph_full"),
-            charge_startup=False, charge_memory_copy=False,
-        ))
-        return (LeafStageSpec("load_cache_transfer", hbm_accesses=read), *em.stages,
-                LeafStageSpec("land_cache_transfer", hbm_accesses=write)), MemoryFootprintDelta(workspace_peak_bytes=wire if write else 0)
+        return _transfer_cache(op, spec, hw, die, sector)
     resident = spec.folded_with_prolog or (_CSA2 in op.abi_binding.active_feature_flags and
                                           any(port.onchip_ub_resident for port in op.input_ports))
-    paged_pair = not single_plane and spec.state_plane == "gqa_kv" and spec.variant == "scatter_pa_kv_cache"
+    paged_pair = not single_plane and spec.state_plane == CachePlane.GQA_KV.value and spec.variant == KernelVariant.SCATTER_PA_KV_CACHE.value
     sources = tuple(
         (port.physical_bytes + port.scale_bytes, Slot.of(PortName(port.port_name))) for port in op.input_ports
-        if (not single_plane or port.port_name not in {"cache", "kv_cache", "key_cache"})
-        and (not paged_pair or port.port_name not in {"key_cache", "value_cache"})
+        if (not single_plane or port.port_name not in {OperandName.CACHE.value, OperandName.KV_CACHE.value, PhysicalPort.KEY_CACHE.value})
+        and (not paged_pair or port.port_name not in {PhysicalPort.KEY_CACHE.value, PhysicalPort.VALUE_CACHE.value})
         and (not port.onchip_ub_resident or not resident)
     )
     port_bytes = sum(size for size, _ in sources)
     source_bytes = port_bytes if op.input_ports else output if not resident else 0
-    if spec.index_write_kind == "mxfp4_quantize" and not any(name in roles for name in ("slot_mapping", "slot_indices", "slots")):
+    slot_roles = {PhysicalPort.SLOT_MAPPING.value, OperandName.SLOT_INDICES.value, OperandName.SLOTS.value}
+    if spec.index_write_kind == IndexWrite.MXFP4_QUANTIZE.value and roles.isdisjoint(slot_roles):
         # Each input row reads [page, offset] even if the mask suppresses
         # both writes. The op graph may carry this implicit slot table.
         source_bytes += spec.slot_count * SLOT_INDEX_BYTES
     hit = min(output, l2_limit) if spec.dest_l2_resident else 0
-    target_port = _operand_port(
-        op.output_ports, spec.state_plane, "cache", "kv_cache", "index_cache", "key_cache", "key", "output",
-    )
-    if (spec.index_write_kind in {"quantize", "mxfp4_quantize"} and spec.scale_bytes_per_token
-            and not spec.index_tail_rows):
-        # Two independent page strides. In particular, a 128-channel MXFP4
-        # index row stores 64 packed data bytes and four E8M0 group scales.
-        payload = spec.tokens * spec.row_bytes
-        scales = spec.tokens * spec.scale_bytes_per_token
-        scale_port = _operand_port(op.output_ports, "scale_cache", "index_scales", "scales")
-        target = (
-            *_access(die, "write", payload, sector, hit=min(payload, hit), operand_port=target_port),
-            *_access(die, "write", scales, sector, hit=max(0, hit - payload), operand_port=scale_port),
-        )
-    else:
-        target = _access(die, "write", output, sector, hit=hit, operand_port=target_port)
-    if index_scatter or spec.index_write_kind == "mxfp4_quantize":
-        # Slots can be discontiguous. Preserve the actual copy size on MTE3,
-        # charging transaction granularity only on a cold HBM service.
-        target = tuple(replace(
-            access, dram_service_bytes=align_up(access.miss_bytes, arch.hbm_burst_granule_bytes),
-        ) for access in target)
+    target = _cache_targets(op, spec, arch, output, hit, paged_pair=paged_pair, index_scatter=index_scatter)
     source = tuple(access for size, port in sources for access in _access(die, "read", size, sector, operand_port=port))
     conversion = spec.conversion_work()
-    arithmetic = (LeafStageSpec("quantize_cache", ResourceWorkTerms(aiv_ops=conversion)),) if conversion else ()
+    arithmetic: tuple[LeafStageSpec, ...] = (LeafStageSpec("quantize_cache", ResourceWorkTerms(aiv_ops=conversion)),) if conversion else ()
     if output and (single_plane or (spec.state_plane == "gqa_kv"
                                      and op.abi_binding.implementation_id in _PAGED_KV_STORE_IDS)):
         planes = 1 if single_plane else _SCATTER_KV_PLANES
@@ -1303,6 +1139,9 @@ def _cache(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwa
         flag_ms = hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(cycle_ms * NS_PER_MS) / NS_PER_MS
         if not arch.simt_supported:
             entry_ms += ARCH22_UNPIPELINED_ROW_TURN_FLAGS * flag_ms
+        if paged_pair and spec.cache_layout == PhysicalLayout.C8_MXFP.value:
+            planes = len(target)
+            arithmetic = tuple(replace(stage, placement=(PipePlacement("aiv", owners),)) for stage in arithmetic)
         row_ms = planes * SCATTER_COPYOUT_SLOT_ISSUE_FLAGS_PER_ROW_PLANE * flag_ms
         return (
             LeafStageSpec("load_index_cache_source", hbm_accesses=reads,
@@ -1587,6 +1426,8 @@ class SparseIndexerLeaf:
             case SparseIndexerKernelSpec() as spec if op.abi_binding.aclnn_symbol in _KEYPOOL_IDS or implementation in _KEYPOOL_IDS:
                 stages, memory = _key_pool(op, spec, hw, arch)
                 useful = ((_precision(spec.query_dtype), 4 * spec.query_tokens * spec.index_dim * spec.scanned_rows),)
+            case SparseIndexerKernelSpec() as spec if implementation == TRITON_POOL_SCORE:
+                stages, memory = triton_pool_score(op, spec, hw, arch)
             case (SparseIndexerKernelSpec() | VectorNormKernelSpec()) as comp_spec if (
                 implementation in _ALL_COMPRESSOR_IDS or op.abi_binding.aclnn_symbol in _ALL_COMPRESSOR_IDS
             ):
@@ -1607,9 +1448,9 @@ class SparseIndexerLeaf:
 SPARSE_INDEXER_LEAF = LeafKernelDescriptor(
     family_name="sparse_indexer", supported_spec_kinds=frozenset({"sparse_indexer", "cache_commit", "vector_norm"}),
     owned_implementation_ids=_SCORE_IDS | _CACHE_WRITER_IDS | _INDEX_PREPARATION_IDS | _ALL_COMPRESSOR_IDS | {
-        _REMAP_ID, _CACHE_EXCHANGE_ID, "_glm5_next_lightning_indexer_score_kernel",
+        _REMAP_ID, _CACHE_EXCHANGE_ID, TRITON_POOL_SCORE,
     },
     kernel=SparseIndexerLeaf(), declared_feature_flags=frozenset({_SHARDED, _ONLINE_TOPK, _CSA2, "sparse_kv_offload"}),
     upstream_sources=("ops-transformer/attention/lightning_indexer", "ops-transformer/attention/quant_lightning_indexer",
-                      "ops/triton/sparse_index_remap.py"),
+                      "ops/triton/sparse_index_remap.py", "ops/triton/glm5_next_lightning_indexer.py"),
 )

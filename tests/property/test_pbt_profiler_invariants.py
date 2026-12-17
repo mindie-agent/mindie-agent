@@ -31,6 +31,7 @@ from mindie_agent.profiler.bench.campaign_runner import (
 )
 from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from tests.gates.import_graph import import_edges
 
 from ._pbt import for_all
 
@@ -238,10 +239,13 @@ def test_pbt_s2a_p1_5_abi_probe_honesty_across_failure_modes() -> None:
         assert receipt["degraded"] is True
         assert len(receipt["abi_errors"]) >= len(modes) >= 1
 
-        summary = abi.collect_abi_summary(abi_receipt=receipt)
-        assert summary["status"] != "ok"
-        assert summary["degraded"] is True
-        assert int(summary["abi_error_count"]) >= len(modes) >= 1
+        # Operator summaries count schema failures and failed canaries separately.
+        # Device errors belong to the enclosing receipt and must also be visible.
+        summary = abi.collect_abi_summary(operators=receipt["operators"], canaries=receipt["canaries"])
+        device_failures = sum(error["stage"] == "device" for error in receipt["abi_errors"])
+        assert (summary["status"] != "ok" or device_failures) and receipt["status"] == "degraded"
+        assert summary["degraded"] or device_failures
+        assert summary["abi_error_count"] + summary["failed_canaries"] + device_failures >= len(modes) >= 1
 
         # Direct run_numeric_canary mismatch check across arbitrary magnitudes & tolerances.
         exp_val = float(case["expected_canary"])
@@ -541,7 +545,7 @@ def _build_profiler_internal_import_graph(root: Path) -> tuple[dict[str, Path], 
             continue
         if rel.name == "__init__.py":
             mod = (
-                "mindie_profiler"
+                "mindie_agent.profiler"
                 if len(rel.parts) == 1
                 else 'mindie_agent.profiler.' + ".".join(rel.parts[:-1])
             )
@@ -552,59 +556,16 @@ def _build_profiler_internal_import_graph(root: Path) -> tuple[dict[str, Path], 
     graph: dict[str, set[str]] = {m: set() for m in modules}
     for mod, path in modules.items():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        is_pkg = path.name == "__init__.py"
-        pkg_parts = mod.split(".") if is_pkg else mod.split(".")[:-1]
-        edges = graph[mod]
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in modules and alias.name != mod:
-                        edges.add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                lvl = node.level or 0
-                if lvl > 0:
-                    base = pkg_parts[: len(pkg_parts) - (lvl - 1)]
-                    target_base = ".".join(
-                        base + (node.module.split(".") if node.module else [])
-                    )
-                else:
-                    target_base = node.module or ""
-                if target_base in modules and target_base != mod:
-                    edges.add(target_base)
-                for alias in node.names:
-                    cand = f"{target_base}.{alias.name}" if target_base else alias.name
-                    if cand in modules and cand != mod:
-                        edges.add(cand)
+        package = mod if path.name == "__init__.py" else mod.rpartition(".")[0]
+        graph[mod].update(import_edges(tree, package, modules).at_load.intersection(modules) - {mod})
     return modules, graph
 
 
 def _collect_top_level_forbidden_imports(path: Path, forbidden: frozenset[str]) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    hits: list[str] = []
-
-    def _walk_module_scope(node: ast.AST) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return
-        if isinstance(node, ast.If):
-            test = node.test
-            if (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
-                isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
-            ):
-                return
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root_pkg = alias.name.split(".", 1)[0]
-                if root_pkg in forbidden:
-                    hits.append(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root_pkg = node.module.split(".", 1)[0]
-            if root_pkg in forbidden:
-                hits.append(node.module)
-        for child in ast.iter_child_nodes(node):
-            _walk_module_scope(child)
-
-    _walk_module_scope(tree)
-    return hits
+    module = ".".join(path.relative_to(REPO_ROOT).with_suffix("").parts)
+    imports = import_edges(tree, module.rpartition(".")[0], ()).at_load
+    return sorted(target for target in imports if target.partition(".")[0] in forbidden)
 
 
 @pytest.mark.tier0
@@ -643,7 +604,7 @@ def test_pbt_wave_p1a_profiler_ast_dag_acyclicity_root_hygiene_and_zero_torch() 
     modules, graph = _build_profiler_internal_import_graph(PROFILER_ROOT)
     assert len(modules) >= 100
     cyclic_sccs = _tarjan_cyclic_sccs(graph)
-    assert cyclic_sccs == [], 'Cyclic SCCs found in mindie_agent/profiler/: '
+    assert cyclic_sccs == [], f"Cyclic SCCs found in mindie_agent/profiler/: {cyclic_sccs}"
 
     # 3. Root directory must contain STRICTLY 2 `.py` files: `__init__.py` and `__main__.py`.
     root_py_files = sorted(p.name for p in PROFILER_ROOT.glob("*.py"))

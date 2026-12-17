@@ -133,19 +133,13 @@ _HEAVY_CPU_COMMANDS: frozenset[str] = frozenset(
         "matrix",
         "screen",
         "optimize",
-        "model-ceiling",
-        "model-advisor",
         "ceiling",
-        "advisor",
     }
 )
 _HEAVY_MULTI_CELL_COMMANDS: frozenset[str] = frozenset(
-    {"sweep", "matrix", "solve", "optimize", "model-ceiling"}
+    {"sweep", "matrix", "solve", "optimize", "ceiling"}
 )
-_EXPOSED_FAST_MODE_FLAGS: Mapping[tuple[str, str], tuple[str, ...]] = {
-    ("workflow", "model-ceiling"): ("--analytical-only", "--analytical-preview"),
-    ("workflow", "model-advisor"): ("--analytical-only", "--analytical-preview"),
-}
+_EXPOSED_FAST_MODE_FLAGS: Mapping[tuple[str, str], tuple[str, ...]] = {}
 _FAST_MODE_CANDIDATE_FLAGS: tuple[str, ...] = ("--analytical-only", "--fast", "--analytical-preview")
 
 
@@ -1301,9 +1295,6 @@ def _resolve_requested_jobs(requested_jobs: int | str, cpu_count: int) -> int:
 
 def _requested_worker_count(policy: OffloadPolicy, cpu_count: int) -> int:
     requested = _resolve_requested_jobs(policy.requested_jobs, cpu_count)
-    if policy.command_domain == "workflow" and policy.command_name.strip().lower() == "model-ceiling":
-        # Each serialized cell owns a candidate pool that caps itself by its task count.
-        return max(1, min(requested, cpu_count, MAX_AUTO_POOL_WORKERS))
     return max(1, min(requested, policy.work_units, MAX_AUTO_POOL_WORKERS))
 
 
@@ -1375,7 +1366,7 @@ def _is_heavy_multi_cell_workload(policy: OffloadPolicy) -> bool:
     cmd = policy.command_name.strip().lower()
     if policy.tier is WorkloadTier.T2:
         return True
-    if cmd == "model-ceiling" and policy.work_units >= 2:
+    if cmd == "ceiling" and policy.work_units >= 2:
         return True
     return cmd in _HEAVY_MULTI_CELL_COMMANDS and policy.work_units >= REMOTE_FIRST_WORK_UNIT_THRESHOLD
 

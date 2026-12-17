@@ -13,7 +13,7 @@
 from dataclasses import replace
 
 import pytest
-from _support.clean_step import build_clean_spec, compose_clean_case
+from _support.clean_step import build_clean_spec
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.frontend.driver import compile_logical_step
@@ -25,14 +25,10 @@ from mindie_agent.sim.resolve.stack_solvers import (
     solve_moe_comm_and_overlap,
 )
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from mindie_agent.sim.spec import (
     DecodeRequest,
-    HardwareTarget,
-    OptimizationSpec,
-    ParallelSpec,
     SimulationSpec,
     VerifyRequest,
 )
@@ -64,27 +60,12 @@ def _resolve(model: str, hardware: str, *, step: StepRequest | None = None, **op
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     req = step or StepRequest("decode", 1, 512, (1,) * scenario.parallel.dp, scope="model", admission_mode=_PROBE)
     compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=max(1, scenario.parallel.dp), ctx=req.context)))
-    case = compiled.build_result.bridge.case
+    case = compiled.build_result.deployment.as_case()
     return case, compiled.environment, compiled.verified_program.graph, compiled.physical_plan
 
 
-def _resolve_with_additional_config(case: Case, additional_config: dict[str, int | str]):
-    par = case.runtime.parallel
-    spec = SimulationSpec(
-        model=case.model.name,
-        hardware=HardwareTarget(sku=case.machine.sku, num_devices=max(len(case.machine.dies), par.world_size, 1)),
-        parallel=ParallelSpec(tp=par.tp, dp=par.dp, ep=par.ep, pp=par.pp, dcp=par.cp),
-        opt=OptimizationSpec(
-            force_eplb=bool(additional_config.get("enable_force_eplb", False)),
-            fused_mc2=int(additional_config["enable_fused_mc2"])
-            if "enable_fused_mc2" in additional_config
-            else 0,
-        ),
-        admission_tier="structural_probe",
-    )
+def _resolve_with_constraints(spec: SimulationSpec, joint: JointOffloadAndEplbConstraints):
     scenario = resolve_scenario(spec, enforce_production_admission=False)
-    alg = str(additional_config.get("mc2_comm_alg", "default"))
-    joint = JointOffloadAndEplbConstraints(mc2_comm_alg=alg)  # type: ignore[arg-type]
     return solve_moe_comm_and_overlap(
         scenario.model_traits, spec.opt, scenario.parallel, spec.env,
         scenario.stack_profile, scenario.hardware.arch_family,
@@ -222,13 +203,13 @@ def test_a3_colocated_dense_mla_int8_kv_and_mc2_hardware_guards():
     )
     assert sparse_env.feature_plan is not None
 
-    base = compose_clean_case("deepseek-v3.2", _A3, options={
+    base = build_clean_spec("deepseek-v3.2", _A3, options={
         "admission_mode": _PROBE, "layers": 4, "n_routed_experts": 64,
         "tp": 4, "ep": 4, "sp": True, "enable_flashcomm1": True,
         "enable_fused_mc2": 0, "enable_force_eplb": True, "quant": "w8a8_dynamic",
         "stack_version": StackReleasePin.ASCEND_NIGHTLY.value,
     })
-    with pytest.raises(ModelingError, match="combine_quant_mode"):
-        _resolve_with_additional_config(base, {"combine_quant_mode": 4})
-    with pytest.raises(ModelingError, match="hierarchy"):
-        _resolve_with_additional_config(base, {"mc2_comm_alg": "hierarchy", "enable_fused_mc2": 0})
+    with pytest.raises(ModelingError, match="combine_quant_mode_unsupported_arch:a3:mode=4"):
+        _resolve_with_constraints(base, JointOffloadAndEplbConstraints(combine_quant_mode=4))
+    with pytest.raises(ModelingError, match="mc2_comm_alg_hierarchy_requires_ep16_aligned:a3:ep=4"):
+        _resolve_with_constraints(base, JointOffloadAndEplbConstraints(mc2_comm_alg="hierarchy"))

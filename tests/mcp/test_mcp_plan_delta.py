@@ -290,6 +290,8 @@ def test_host_detect_layer1_overrides_spoofed_client_info() -> None:
         ("omp", "omp", "canonical", "omp"),
         ("oh-my-pi", "omp", "canonical", "omp"),
         ("omp-runner", "omp", "canonical", "omp"),
+        ("zcode", "zcode", "claude_wb", "zcode"),
+        ("zcode-cli", "zcode", "claude_wb", "zcode"),
     ],
 )
 def test_host_detect_layer2_client_info_signatures(

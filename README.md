@@ -25,12 +25,12 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MulanPSL--2.0-2563EB.svg" alt="License MulanPSL-2.0"></a>
   <a href="./pyproject.toml"><img src="https://img.shields.io/badge/Python-%3E%3D3.11-3776AB.svg" alt="Python >=3.11"></a>
   <a href="./docs/architecture.md"><img src="https://img.shields.io/badge/Ascend_NPU-910B_(A2)_%7C_910C_(A3)_%7C_950DT_(A5)-C7000B.svg" alt="Ascend NPU A2 A3 A5"></a>
-  <a href="./docs/architecture/agent-integration.md"><img src="https://img.shields.io/badge/AI_Coding_Hosts-8_Native_Clients-10A37F.svg" alt="8 AI Coding Hosts"></a>
-  <a href="./corpora/README.md"><img src="https://img.shields.io/badge/Ascend_Corpus-535_Graded_Units-D97706.svg" alt="535 Graded Knowledge Units"></a>
+  <a href="./docs/architecture/agent-integration.md"><img src="https://img.shields.io/badge/AI_Coding_Hosts-9_Native_Clients-10A37F.svg" alt="9 AI Coding Hosts"></a>
+  <a href="./corpora/README.md"><img src="https://img.shields.io/badge/Ascend_Corpus-542_Graded_Units-D97706.svg" alt="542 Graded Knowledge Units"></a>
 </p>
 
 <p align="center">
-  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="#quickstart">⚡ 30 秒上手</a> · <a href="#why">🩹 装前 vs 装后</a> · <a href="#showcase">🔥 实战场景</a> · <a href="#capabilities">✨ 能力矩阵</a> · <a href="#architecture">🏗️ 架构全景</a> · <a href="#hosts">🔌 8 大客户端</a> · <a href="#docs">📚 文档中心</a> · <a href="#contributing">🤝 参与贡献</a>
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="#quickstart">⚡ 30 秒上手</a> · <a href="#why">🩹 装前 vs 装后</a> · <a href="#showcase">🔥 实战场景</a> · <a href="#capabilities">✨ 能力矩阵</a> · <a href="#architecture">🏗️ 架构全景</a> · <a href="#hosts">🔌 9 大客户端</a> · <a href="#docs">📚 文档中心</a> · <a href="#contributing">🤝 参与贡献</a>
 </p>
 
 ---
@@ -43,8 +43,8 @@
 
 | 没有 MindIE-Agent 时的真实痛点 | 接入 MindIE-Agent 后的研发体验 |
 | --- | --- |
-| **CUDA 经验硬套昇腾，踩过的坑换个会话又重踩**：通用大模型凭印象编造 `torch_npu` / `AscendC` / `HCCL` 接口；上次好不容易定位的内存对齐、图捕获（`ACLGraph`）与集合通信死锁问题，新开窗口又从零猜起 | **可进化的昇腾集体工程记忆**：内置覆盖 `vLLM-Ascend`、`xLLM`、`MindIE-SD`、算子开发与分布式推理 9 大领域的 **535 个四级工程知识单元**（硬件与软件公理契约 `L1` · 标准排障规程 `L2` · 端到端研发工作流 `L3` · 实证调优模式 `L4`）及 **117 份实证记录**，按芯片型号与 CANN 版本亚毫秒级精准匹配，还可以把团队新验证的解法沉淀到本地或回馈社区 |
-| **频繁切终端手敲 SSH / `scp` / `docker exec` 同步跑测**：每连一台开发机都要翻 IP、找容器、抢空闲卡，多 Agent 并行跑实验经常互相把显存打爆或撞端口 | **一句话远端 NPU 协同研发**：8 款主流 AI 编程客户端自动获得符合各自原生习惯的远端文件读写、补丁、检索、命令与后台作业能力；内置 `< 0.2 ms` 远端高危命令拦截守卫，并通过**无守护进程设备租约队列（`HostQueue`）**与单调围栏令牌协调多 Agent 独占卡、编译槽位与多机联跑 |
+| **CUDA 经验硬套昇腾，踩过的坑换个会话又重踩**：通用大模型凭印象编造 `torch_npu` / `AscendC` / `HCCL` 接口；上次好不容易定位的内存对齐、图捕获（`ACLGraph`）与集合通信死锁问题，新开窗口又从零猜起 | **可进化的昇腾集体工程记忆**：内置覆盖 `vLLM-Ascend`、`xLLM`、`MindIE-SD`、算子开发与分布式推理 9 大领域的 **542 个四级工程知识单元**（硬件与软件公理契约 `L1` · 标准排障规程 `L2` · 端到端研发工作流 `L3` · 实证调优模式 `L4`）及 **117 份实证记录**，按芯片型号与 CANN 版本亚毫秒级精准匹配，还可以把团队新验证的解法沉淀到本地或回馈社区 |
+| **频繁切终端手敲 SSH / `scp` / `docker exec` 同步跑测**：每连一台开发机都要翻 IP、找容器、抢空闲卡，多 Agent 并行跑实验经常互相把显存打爆或撞端口 | **一句话远端 NPU 协同研发**：9 款主流 AI 编程客户端自动获得符合各自原生习惯的远端文件读写、补丁、检索、命令与后台作业能力；内置 `< 0.2 ms` 远端高危命令拦截守卫，并通过**无守护进程设备租约队列（`HostQueue`）**与单调围栏令牌协调多 Agent 独占卡、编译槽位与多机联跑 |
 | **拍脑袋调并行参数，靠烧真机卡时试错**：部署大模型前算不清该用混部还是 Prefill-Decode（`PD`）分离、`TP × DP × PP × EP` 怎么切最优；几十 GB 的 `msprof` 性能数据拉回本地慢如蜗牛 | **先因果推演、再原地流式剖析**：未占一张 NPU 卡前，先用纯 CPU **五层因果性能仿真管线（`mindie sim`）**推演 `Ascend 910B (A2)` / `910C (A3)` / `950DT (A5)` 下的吞吐、时延 SLA 与四维硬件效率；真机采集后通过**远端原地只读流式剖析（零原始大文件回传）**秒级定位瓶颈并导出冷 L2 独立算子复现脚本 |
 | **几千行 CANN `plog` 盲猜根因，企业内网安装处处受阻**：遇到 `EI0006` / `EZ9999` 或精度发散无从下手；不少工具强制要求公网登录或常驻后台守护进程，在内网寸步难行 | **零上下文污染故障分诊 + 本地优先隐私安全**：不初始化额外设备上下文即可解码报错、流式分诊日志，并通过**零反序列化安全调试胶囊（`Safe Capsule v2`）**逐层比对精度；全栈**零本地常驻守护进程**，默认 `local-only` 纯本地隐私模式，原生支持企业代理、自定义根证书与纯离线（Air-Gap）一键部署 |
 
@@ -58,7 +58,7 @@ MindIE-Agent 同时服务于 **AI 编程助手用户** 与 **昇腾底层开发�
 
 ### 路径 A：交给你的 AI 编程助手（自然语言一键接入）
 
-打开你正在使用的 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy** 或 **OMP**，直接发送这句话：
+打开你正在使用的 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy**、**OMP** 或 **ZCode**，直接发送这句话：
 
 ```text
 帮我安装并配置 MindIE-Agent（https://gitcode.com/Ascend/MindIE-Agent），自动接入当前客户端并运行一次 mindie doctor 环境体检。
@@ -70,7 +70,7 @@ MindIE-Agent 同时服务于 **AI 编程助手用户** 与 **昇腾底层开发�
 
 > 帮我优化 Qwen4 在单卡 A5 上的稳态 Decode 吞吐。8 路并发，6 条输入 256 token，2 条输入 2048 token，每条输出 96 token。服务器是已登记的 `inference-a`，启动脚本在 `/srv/model/start.sh`，Profiling 在 `/srv/traces/run-1`。保持模型精度，允许使用子代理。
 
-[优化 Skill](skills/mindie-optimize/SKILL.md) 指导执行者先用已有数据和小样筛选，再用独立整网对照验收。需要自己复核时，参阅[任务分发、远端执行与指标口径](docs/cli-and-mcp.md#多宿主优化任务交接)。
+[优化编排 Skill（`mindie-swarm`，手动触发）](skills/mindie-swarm/SKILL.md) 指导执行者先用已有数据和小样筛选，再用独立整网对照验收。需要自己复核时，参阅[任务分发、远端执行与指标口径](docs/cli-and-mcp.md#多宿主优化任务交接)。
 
 <details>
 <summary>🤖 <b>AI Agent 自动安装执行协议（点击展开 / Agent 读取本页时自动执行）</b></summary>
@@ -117,7 +117,7 @@ Invoke-WebRequest -Uri https://gitcode.com/Ascend/MindIE-Agent/releases/latest/d
 **企业内网离线包（Air-Gap，零外网访问）或 Python 包直接安装：**
 
 ```bash
-# 离线发布包一键安装（含离线 wheelhouse 与 535 单元昇腾知识语料）
+# 离线发布包一键安装（含离线 wheelhouse 与 542 单元昇腾知识语料）
 sh install.sh --airgap --bundle-dir ./mindie-bundle --host auto
 
 # 或通过标准 pip / 源码安装并执行零副作用健康自检
@@ -141,7 +141,7 @@ mindie doctor
 我们准备在 32 张 Ascend 910C (A3) 上上线 Qwen3 / DeepSeek 推理服务，要求 TPOT <= 20 ms。帮我推演混部与 PD 分离哪种吞吐更高、显存余量多少，并给出可直接启动的 vLLM-Ascend 配置单。
 ```
 
-- **底层协同过程**：Agent 无需占用任何 NPU，直接在本地通过 `mindie workflow model-advisor`（仅流式读取 `safetensors` 8 字节文件头即可完成百 GB 权重显存核算）与 `mindie sim report` 启动**五层因果性能仿真管线**，在数秒内完成并行策略寻优、Cube/Vector/内存带宽/通信四维效率拆解，并经 `.runs/<run_id>/` 原子发布双语工作簿（`*_en.xlsx` / `*_zh.xlsx`）、零 CDN 离线交互式看板（`.html`）、双层 `trace_view.json` 时间线与 `< 8 KB` 的 `agent_brief.json` 决策摘要。
+- **底层协同过程**：Agent 无需占用任何 NPU，直接在本地通过 `mindie check checkpoint`（仅流式读取 `safetensors` 8 字节文件头即可完成百 GB 权重显存核算）与 `mindie sim ceiling` 启动**五层因果性能仿真管线**，在数秒内完成多卡型 / 混部与 PD 分离帕累托寻优、Cube/Vector/内存带宽/通信四维效率拆解，并输出 `< 8 KB` 的 `agent_brief.json` 决策摘要；配合 `mindie sim sweep --override-grid` 与 `compare` 完成配置比较后，亦可按需导出双语工作簿（`*_en.xlsx` / `*_zh.xlsx`）、零 CDN 离线交互式看板（`.html`）与双层 `trace_view.json` 时间线。
 
 ### 场景 2：一句话连上远端昇腾容器，防冲突申请空闲 NPU 跑通算子与精度测试
 
@@ -177,13 +177,13 @@ MindIE-Agent 将**高频低延迟操作**收敛为 **11 个零前置绑定常驻
 
 | 能力域 | 入口（MCP 工具 / CLI 命令） | 核心工程价值 |
 | --- | --- | --- |
-| **🧠 昇腾分级知识引擎** | MCP: `kb_query`, `kb_explain`<br>CLI: `mindie kb` | 基于 **535 个四级工程知识单元**与 **117 份实证记录**的亚毫秒级条件检索，支持 `known_refs` 会话去重、Token 预算控制、本地经验蒸馏（`kb distill`）与离线同步（`kb sync`） |
+| **🧠 昇腾分级知识引擎** | MCP: `kb_query`, `kb_explain`<br>CLI: `mindie kb` | 基于 **542 个四级工程知识单元**与 **117 份实证记录**的亚毫秒级条件检索，支持 `known_refs` 会话去重、Token 预算控制、本地经验蒸馏（`kb distill`）与离线同步（`kb sync`） |
 | **⚡ 远端 NPU 研发操作** | MCP: 9 个宿主原生方言 `remote_*` 工具<br>CLI: `mindie remote` | 跨 SSH 主机与容器的原子文件读写、补丁沙盒、全文检索、流式大产物传输（阻断 Zip-Slip/符号链接/Win11 NTFS 联接点越界）、跨连接后台作业与 `< 0.2 ms` 高危命令前置拦截 |
 | **🎯 无守护集群协调与租约** | CLI: `mindie host`, `probe`, `container`, `lease` | 共享 `~/.mindie/machines.json` 资产表，支持 A2 / A3 双 Die / A5 拓扑探测与 `cann:<version>` 镜像识别、1-RTT 容器绑定复用，以及实行三级健康准入（`OK > Warning > Alarm`）的 `HostQueue` 租约 |
 | **📐 因果性能仿真引擎** | CLI: `mindie sim`<br>可选 MCP: `mindie_workflow` (`workflow: "sim"`) | 纯 CPU **五层因果性能仿真管线**（56 个内置模型 + 5 类工作负载画像），支持混部/PD 分离求解、双语 `.xlsx`/离线 `.html`/2-Tier `trace_view.json` 原子导出、`--stdout-only` 零落盘及预检耗时准入与 `<= 2 s` 零孤儿并发池 |
 | **🔬 原地性能剖析与算子 ABI** | CLI: `mindie profiler` (`prof`) | 受控 `msprof` 采集、远端原地只读流式剖析（`sql` 强制单条只读守卫、全量 56 模型 `export-sim-case`、macOS `/var` 符号链接安全锚定、UTF-8 BOM/CRLF 兼容）、免头文件 `181` 算子 ABI 查询及冷 L2 独立算子复现生成 |
 | **🪲 零污染调试与环境预检** | CLI: `mindie dbg` (`debug`), `mindie check` | 零 `torch` 导入的 CANN/RTS 错误码速查（`decode-code`）、流式 `plog` 根因分诊（`triage`）、`ACLGraph` 捕获守卫、`Safe Capsule v2` 精度定位，以及 8 字节 `safetensors` 头显存与 HCCL 预检 |
-| **🔄 可恢复工作流与科学实验账本** | CLI: `mindie workflow` (`wf`), `mindie exp`<br>可选 MCP: `mindie_workflow` | 断点可恢复四大流水线（`model-ceiling` 支持 `--budget-s` / `--allow-slow-local` 与部分进度续跑回执、`model-advisor` 零 NPU 权重头分析与启动包发布）及四阶段 AB/BA 科学实验账本 |
+| **🔄 可恢复标定工作流与实验账本** | CLI: `mindie workflow` (`wf`), `mindie exp`<br>可选 MCP: `mindie_workflow` | 针对耗时数十分钟至数小时的实机栈标定保留 SQLite 断点续跑（`calibrate-stack`）与 SHA-256 产物封签；多卡型 Pareto 求解已收口至无状态 `mindie sim ceiling`，搭配四阶段 AB/BA 科学实验账本 |
 | **🛡️ 自诊断、可观测与生命周期** | CLI: `mindie doctor`, `diag`, `dfx`, `install`, `update`, `sharing` | 零写入全局体检（`doctor`）、写时自动脱敏的 `4 × 1 MiB` 本地故障环与 `<= 1 MiB` 离线诊断包（`diag bundle`）、实时任务进度透视（`dfx status`），以及双槽位原子升级与秒级回滚 |
 
 ---
@@ -196,18 +196,18 @@ MindIE-Agent `v0.2.0` 将全部控制面能力整合为**单一纯 Python 发行
 
 ```mermaid
 flowchart TB
-  subgraph Hosts["🧑‍💻 8 款主流 AI 编程客户端与开发者终端"]
-    H1["Claude Code · Codex CLI · Antigravity · Kimi CLI"]
+  subgraph Hosts["🧑‍💻 9 款主流 AI 编程客户端与开发者终端"]
+    H1["Claude Code · Codex CLI · Antigravity · Kimi CLI · ZCode"]
     H2["OpenCode · DSH · WorkBuddy · OMP · Developer Shell"]
   end
 
   subgraph Surface["🔌 零前置绑定统一入口层 (Single Stable Entry Shim)"]
     MCP["聚合 MCP 网关 (11 个常驻原生方言工具 + 可选 workflow)"]
-    CLI["超轻量懒加载 CLI (mindie / mindie-agent · 23 个子命令)"]
+    CLI["超轻量懒加载 CLI (mindie / mindie-agent · 24 个子命令)"]
   end
 
   subgraph Core["⚙️ 单包无环核心服务与双引擎 (Zero Daemon · Zero Control-Plane torch)"]
-    KB["🧠 四级工程知识引擎 (535 单元 · 条件匹配 · 脱敏蒸馏)"]
+    KB["🧠 四级工程知识引擎 (542 单元 · 条件匹配 · 脱敏蒸馏)"]
     Svc["🎯 远端与集群协同服务 (remote · coord HostQueue · check · debugger · diag)"]
     Eng["📐 隔离性能双引擎与编排 (mindie sim 五层因果仿真 · mindie profiler · exp · workflow)"]
   end
@@ -257,9 +257,9 @@ MindIE-Agent `v0.2.0` 的因果性能仿真与对账体系已在昇腾 **A2 / A3
 
 <a id="hosts"></a>
 
-## 🔌 八大 AI 编程客户端原生支持
+## 🔌 九大 AI 编程客户端原生支持
 
-同一套运行时底座通过纯函数方言适配器自动匹配 **8 款 AI 编程客户端**的工具命名规范与配置体系，首次调用即可直接工作——无需前置 Hook 握手、无需激活命令、对非昇腾项目零侵入：
+同一套运行时底座通过纯函数方言适配器自动匹配 **9 款 AI 编程客户端**的工具命名规范与配置体系，首次调用即可直接工作——无需前置 Hook 握手、无需激活命令、对非昇腾项目零侵入：
 
 | 客户端 | 标识 (`--host`) | 工具方言族 | 集成亮点 |
 | --- | :---: | :---: | --- |
@@ -271,6 +271,7 @@ MindIE-Agent `v0.2.0` 的因果性能仿真与对账体系已在昇腾 **A2 / A3
 | **DeepSeek Harness (DSH)** | `dsh` | `canonical` | Cordis YAML 动态数组补丁与环境前缀隔离，开箱静默挂载全部远端与知识工具 |
 | **Tencent WorkBuddy** | `wb` | `claude_wb` | 支持多账号事务性备份与回滚配置，自动探测 macOS `/Applications/WorkBuddy.app` 与 Windows 客户端 |
 | **OMP** | `omp` | `canonical` | 原生 `./index.ts` 扩展与 `omp plugin link` 事务挂载，完整通过跨平台安全与超时门禁 |
+| **ZCode** | `zcode` | `claude_wb` | 原子写入 `~/.zcode/cli/config.json`（`mcp.servers`）与 `~/.zcode/skills/`，自动识别 CLI 与 macOS `/Applications/ZCode.app` |
 
 完整协议细节与多端适配原理请参阅 **[AI 编程助手集成架构](./docs/architecture/agent-integration.md)** 与 **[安装、升级与多宿主配置指南](./docs/install-and-update.md)**。
 
@@ -285,13 +286,13 @@ MindIE-Agent `v0.2.0` 的因果性能仿真与对账体系已在昇腾 **A2 / A3
 | 文档主题 | 简体中文（默认） | English | 适合读者与核心内容 |
 | --- | --- | --- | --- |
 | **文档中心与阅读路线** | [文档中心首页](./docs/README.md) | [Documentation Portal](./docs/README.en.md) | AI 助手用户、昇腾研发、性能建模工程师与开源贡献者的分角色学习路径 |
-| **安装、升级与 8 大客户端** | [安装与客户端集成](./docs/install-and-update.md) | [Install & Host Setup](./docs/install-and-update.en.md) | 一键安装、双槽位原子升级/回滚、目录布局与 8 款客户端配置 |
+| **安装、升级与 9 大客户端** | [安装与客户端集成](./docs/install-and-update.md) | [Install & Host Setup](./docs/install-and-update.en.md) | 一键安装、双槽位原子升级/回滚、目录布局与 9 款客户端配置 |
 | **企业内网、代理与离线部署** | [企业网络与离线指南](./docs/install/enterprise-network.md) | [Enterprise & Air-Gap](./docs/install/enterprise-network.en.md) | 企业 HTTP(S) 代理、自定义 PEM 根证书、内网镜像与纯离线包部署 |
-| **CLI 与 MCP 完整参考手册** | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | 自然语言提示词配方、11 个 MCP 工具、23 个 CLI 子命令与标准退出码 |
+| **CLI 与 MCP 完整参考手册** | [CLI 与 MCP 手册](./docs/cli-and-mcp.md) | [CLI & MCP Reference](./docs/cli-and-mcp.en.md) | 自然语言提示词配方、11 个 MCP 工具、24 个 CLI 子命令与标准退出码 |
 | **系统总体架构** | [系统架构说明](./docs/architecture.md) | [System Architecture](./docs/architecture.en.md) | 单包无环分层、核心契约、远端与集群控制面、可观测与生命周期设计 |
 | **AI 助手原生集成架构** | [Agent 集成架构](./docs/architecture/agent-integration.md) | [Agent Integration](./docs/architecture/agent-integration.en.md) | 零前置绑定 MCP 网关、静默按需挂载、Token 预算治理与原生逃生通道 |
 | **因果性能仿真架构** | [MindIE-Sim 架构](./docs/architecture/mindie-sim.md) | [MindIE-Sim Architecture](./docs/architecture/mindie-sim.en.md) | 五层因果性能仿真管线、硬件原语、C11 编译加速、实测校准与配比求解 |
-| **昇腾分级知识语料库** | [知识语料库说明](./corpora/README.md) | [Knowledge Corpus](./corpora/README.en.md) | 9 大昇腾技术领域、535 个四级工程知识单元结构与检索/贡献方式 |
+| **昇腾分级知识语料库** | [知识语料库说明](./corpora/README.md) | [Knowledge Corpus](./corpora/README.en.md) | 9 大昇腾技术领域、542 个四级工程知识单元结构与检索/贡献方式 |
 | **隐私模式与安全架构** | [隐私与安全白皮书](./docs/privacy-and-security.md) | [Privacy & Security](./docs/privacy-and-security.en.md) | 五档共享授权、写时与双层外发脱敏、SSH 安全守卫与安全调试胶囊 |
 | **官方术语表** | [中英术语与概念参考](./docs/glossary.md) | [Glossary & Concepts](./docs/glossary.en.md) | 核心架构概念、知识分级、算力卸载层级与昇腾领域术语统一定义 |
 | **多平台与实机验证体系** | [质量与验证方法论](./docs/verification.md) | [Quality & Verification](./docs/verification.en.md) | 四级自动化测试、跨操作系统宿主验证与昇腾 A2/A3/A5 真机端到端验证 |

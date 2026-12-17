@@ -25,6 +25,7 @@ from mindie_agent.sim.ir.workload_distribution import PrefixLineage, WorkloadDis
 from mindie_agent.sim.prediction.engine import Engine, Event
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+from mindie_agent.sim.sweep.resize import _PcpAttention
 from mindie_agent.sim.workload.prefix_cache import PrefixCacheModel
 from mindie_agent.sim.workload.sampler import (
     sample_prefill_snapshot,
@@ -67,7 +68,7 @@ class StratifiedWorkloadEvaluator:
         # used only for phase lookup. Keep every row but share its geometry.
         share_geometry = (
             proposals == 0 and not self.case.runtime.routing
-            and not any(layer.attention not in {"gqa", "mla"}
+            and not any(layer.attention not in {_PcpAttention.GQA, _PcpAttention.MLA}
                         or layer.kv_owner_layer_id not in (-1, layer.index)
                         or layer.recurrent_state_elements or layer.engram
                         for layer in self.case.model.layer_plans)

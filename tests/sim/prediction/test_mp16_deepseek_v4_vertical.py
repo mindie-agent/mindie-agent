@@ -19,6 +19,8 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.draft_spec import optional_draft_spec
+from mindie_agent.sim.frontend.driver import compile_logical_step
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.conservation import (
     DSA_INDEX_CARRY,
     StateTransitionObligation,
@@ -26,12 +28,16 @@ from mindie_agent.sim.ir.conservation import (
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime.host_submission import is_zero_kernel_view
+from mindie_agent.sim.resolve import resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec.requests import DecodeRequest
 from tests.sim.prediction._helpers import (
     compile_pred_step,
     compose_pred_case,
     resolve_pred_invocation,
+    resolve_pred_scenario,
 )
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -44,48 +50,61 @@ _V41 = "deepseek-v4.1-flash"
 @pytest.mark.parametrize(("hardware", "quant"), [(_A3, "w8a8"), (_A5, "fp8")])
 @pytest.mark.parametrize("context", [512, 515])
 def test_v4_flash_index_publication(hardware: str, quant: str, context: int) -> None:
-    case = compose_pred_case(_V4, hardware, options={
+    scenario = resolve_pred_scenario(_V4, hardware, options={
         "layers": 8, "quant": quant, "prompt_tokens": context, "output_tokens": 8,
         "concurrency": 1, "admission_mode": _PROBE,
     })
-    invocation = resolve_pred_invocation(
-        case,
-        StepRequest("decode", 1, context, 1, scope="body", admission_mode=_PROBE, state_version=7),
-    )
-    graph = invocation.logical_graph
-    ledger = invocation.program.ledger
+    step = resolve_step(scenario, DecodeRequest(bs=1, ctx=context), state_version=7)
+    compiled = compile_logical_step(step, scope="body")
+    graph = compiled.verified_program.graph
+    ledger = compiled.verified_program.ledger
     assert Counter(StateTransitionObligation(replica, *effect)
                    for (replica, _), *effect in graph.state_effects) == Counter(ledger.state_transitions)
     index_effects = tuple(effect for effect in graph.state_effects if effect[2] == "dsa_index")
     assert {effect[1] for effect in index_effects} == {2, 4, 6}
-    ops = {op.op_id: op for op in invocation.logical_graph.nodes_by_rank[0][1]}
-    nodes = {node.op_id: node for _, rank_nodes in graph.nodes_by_rank for node in rank_nodes}
+    ops = {op.op_id: op for op in graph.nodes_by_rank[0][1]}
+    plan = compiled.physical_plan
+    kernels = {kernel.occurrence_key[-1]: kernel for kernel in plan.kernels_by_rank[0][1]}
+    spine = CanonicalOriginSpine.from_deployment(compiled.build_result.deployment, deployment_primitives(scenario))
+    # The V4 cache spec declares 128 one-byte keys and a single scale per group.
+    # A3 scatters the FP16 scale separately. A5 stores FP32 in the packed page.
+    row_bytes = 128 + (2 if hardware == _A3 else 4)
     for (_, owner), native, resident, written, before, after in (
         (key, native, resident, written, before, after)
         for key, native, _, resident, written, before, after in index_effects
     ):
-        assert after == before + 1
+        assert (before, after) == (7, 8)
         op = ops[owner]
         if context == 512:
-            assert (resident, written, before) == (16640, 0, 7)
-            if hardware == _A3:
-                write_bytes = sum(a.bytes for a in op.execution.memory.memory_accesses if a.direction == "write")
-                assert op.execution.attention.cache_kind == Slot.of("index_store") and write_bytes > 0
-                assert op.execution.memory.slot_table_bytes.value > 0
-                assert not is_zero_kernel_view(op)
-            else:
-                assert nodes[owner].logical_attrs.cache_store_kind == Slot.of(DSA_INDEX_CARRY)
+            assert (resident, written) == (128 * row_bytes, 0)
+            if hardware == _A5:
+                assert op.logical_attrs.cache_store_kind == Slot.of(DSA_INDEX_CARRY)
                 assert is_zero_kernel_view(op)
+                assert owner not in kernels
                 assert op.execution.lowering.launch_count.value == op.logical_outputs[0].logical_bytes == 0
-                (backing,) = (source.binding for source in nodes[owner].source_bindings
+                (backing,) = (source.binding for source in op.source_bindings
                               if source.binding.plane_kind == "dsa_index")
                 assert backing.source_id.value.endswith(f".layer{native}.dsa_index")
                 assert backing.read_version == before
+                continue
         else:
-            write_bytes = sum(a.bytes for a in op.execution.memory.memory_accesses if a.direction == "write")
-            assert written > 0 and write_bytes > 0
-            assert op.execution.memory.slot_table_bytes.value > 0
-            assert not is_zero_kernel_view(op)
+            assert written == row_bytes
+        assert op.execution.attention.cache_kind == Slot.of("index_store")
+        assert not is_zero_kernel_view(op)
+        # A masked A3 slot is still read, but no CopyOut reaches HBM unless
+        # the compression group publishes a row.
+        stores = (kernels[owner],)
+        if hardware == _A3:
+            stores += (kernels[f"s0.l{native}.index_scale_store"],)
+        writes = []
+        for store in stores:
+            slot, = (p for p in store.input_ports if p.port_name == "slot_mapping")
+            assert slot.physical_bytes > 0
+            leaf = spine.lower_kernel(store, plan.hardware_env).source
+            assert leaf.total_work.mte2_aiv_bytes >= slot.physical_bytes
+            writes.append(leaf.total_work.mte3_bytes)
+        assert writes == ([128, 2] if hardware == _A3 else [132]) if written else writes == [0, 0]
+        assert sum(writes) == written
     if context == 512:
         with pytest.raises(ModelingError, match="logical_obligation_bijection_mismatch:state_transitions"):
             admit_logical_graph(
@@ -137,16 +156,21 @@ def test_v41_native_declarations_and_engram_batch_grid() -> None:
     runtime = replace(runtime, kernels={**runtime.kernels, "lowerings": {
         **lowerings, "mqsmla_attention": "cann_mixed_quant_sparse_flash_mla",
     }})
-    invocation = resolve_pred_invocation(
+    _, _, graph, plan = compile_pred_step(
         replace(case, runtime=runtime),
         StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE),
     )
-    ops = invocation.logical_graph.nodes_by_rank[0][1]
+    ops = graph.nodes_by_rank[0][1]
     calls = [op.execution.lowering.native_call.value for op in ops if op.execution.lowering.native_call.present]
-    sparse = [call for call in calls if call.native_kinds == ("SparseFlashMla",)]
-    assert len(sparse) == 16
-    assert all(call.abi_id.present and call.inputs[0].producer.present for call in sparse)
-    assert all(call.inputs[1].port.value == "ori_kv" and call.inputs[1].producer.present for call in sparse)
+    sparse = [op for op in ops if op.semantic_kind == "mla"]
+    assert [op.layer_idx for op in sparse] == list(range(16))
+    kernels = {op.occurrence_key[-1]: op for op in plan.kernels_by_rank[0][1]}
+    for op in sparse:
+        assert op.execution.attention.attention_contract.value.abi.value == cann_symbols.SparseFlashMla
+        assert kernels[op.op_id].abi_binding.device_kernel_expansion == ("SparseFlashMla",)
+        inputs = {g.port.value: g for g in op.ports.tensor_inputs}
+        assert inputs["q"].producer.present and inputs["k"].producer.present
+        assert any(g.port.value == "ori_kv" and g.direction == "input" for g in op.port_geometries)
     routers = [call for call in calls if call.native_kinds == ("MoeGatingTopKHash",)]
     assert len(routers) == 16
     assert all(call.inputs[0].port.value == "x" and call.inputs[0].producer.present for call in routers)

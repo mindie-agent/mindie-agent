@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from ..abi_invocation import AbiAttrKind, AbiScalarValue
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiAttrTemplate,
     AbiSignatureTemplate,
     AbiSlotTemplate,

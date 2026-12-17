@@ -101,8 +101,8 @@ def test_swap_saturation_reader_and_ram_circuit_breaker(tmp_path: Path) -> None:
     remote = RemoteHostCandidate("ascend-a2", "ascend-a2", cpu_cores=64, ram_gib=256.0, available_ram_gib=256.0, c11_accel_cached=True)
     p_local = OffloadPolicy(
         tier=WorkloadTier.T1,
-        command_domain="workflow",
-        command_name="model-advisor",
+        command_domain="sim",
+        command_name="ceiling",
         target="local",
         work_units=2,
     )
@@ -150,8 +150,8 @@ def test_tier_a_and_tier_b_relative_selection_and_remote_first_notice() -> None:
     # Remote-first auto-offload for heavy workflow job -> CPU-only (0 NPU lease) + exact 1-line notice.
     p_wf = OffloadPolicy(
         tier=WorkloadTier.T1,
-        command_domain="workflow",
-        command_name="model-ceiling",
+        command_domain="sim",
+        command_name="ceiling",
         target="auto",
         work_units=4,
     )
@@ -174,8 +174,8 @@ def test_heavy_local_workload_guard_and_force_local_override() -> None:
     )
     p_ceil = OffloadPolicy(
         tier=WorkloadTier.T1,
-        command_domain="workflow",
-        command_name="model-ceiling",
+        command_domain="sim",
+        command_name="ceiling",
         target="auto",
         work_units=6,
     )
@@ -186,14 +186,19 @@ def test_heavy_local_workload_guard_and_force_local_override() -> None:
     assert err.error_code == "HEAVY_LOCAL_WORKLOAD_GUARD"
     full_text = f"{err} {err.remediation or ''}"
     assert "mindie host add" in full_text
-    assert "--analytical-only" in full_text
     assert "--force-local" in full_text
+
+    # When resolve_heavy_guard_fast_flag sees an exposed analytical flag, it surfaces it cleanly.
+    from mindie_agent.offload.router import resolve_heavy_guard_fast_flag
+
+    assert resolve_heavy_guard_fast_flag("sim", "ceiling") is None
+    assert resolve_heavy_guard_fast_flag("sim", "ceiling", supported_flags=("--analytical-only", "--force-local")) == "--analytical-only"
 
     # --force-local overrides the guard and clamps local workers safely.
     p_forced = OffloadPolicy(
         tier=WorkloadTier.T1,
-        command_domain="workflow",
-        command_name="model-ceiling",
+        command_domain="sim",
+        command_name="ceiling",
         target="auto",
         force_local=True,
         work_units=6,

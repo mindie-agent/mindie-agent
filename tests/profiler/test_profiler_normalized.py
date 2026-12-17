@@ -20,7 +20,6 @@ from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.profiler.analyze.segment import find_csv_candidates
 from mindie_agent.profiler.sources.events import ProfilerSchemaError, Window
 from mindie_agent.profiler.sources.normalized import kernel_rows, row_from_event

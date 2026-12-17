@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 from ..abi_invocation import AbiAttrKind
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiArityVariant,
     AbiAttrTemplate,
     AbiSignatureTemplate,

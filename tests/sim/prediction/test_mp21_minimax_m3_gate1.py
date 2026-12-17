@@ -15,14 +15,19 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.sim.prediction.runtime.host_submission import is_zero_kernel_view
+from mindie_agent.sim.resolve import resolve_step
+from mindie_agent.sim.resolve.scenario import resolve_bound_scenario
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.model_types import category_overrides_from_mapping
 from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.spec.requests import DecodeRequest
+from mindie_agent.sim.spec.types import ExpertOverrides
 from tests.profiler.live_npu_bench_support import require_live_npu
-from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
+from tests.sim.prediction._helpers import build_pred_spec, compile_pred_step, compose_pred_case
 
 _A3 = "Ascend910_9382"
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
@@ -33,14 +38,19 @@ pytestmark = pytest.mark.tier0
 
 @pytest.mark.parametrize("model", ("minimax-m3", "minimax-m3.1"))
 def test_mixed_index_qk_is_packed_and_pp2_tp2_ep2_conserves_work(model: str) -> None:
-    case = compose_pred_case(model, _A3, options={
+    options = {
         "layers": 8, "pp": 2, "tp": 2, "ep": 2, "sp": False, "quant": "w8a8",
-    })
+    }
+    case = compose_pred_case(model, _A3, options=options)
     quant = replace(case.model.quant.value, category_overrides=category_overrides_from_mapping({
         "indexer": {"weight_format": "bf16", "activation_format": "bf16"},
     }))
-    case = replace(case, model=replace(case.model, quant=Slot.of(quant)))
-    _, _, logical_graph, physical = compile_pred_step(case, _DECODE)
+    # Pass the mixed checkpoint into Resolve. Its layer slice is already bound.
+    mixed = replace(case.model, quant=Slot.of(quant))
+    spec, _ = build_pred_spec(model, _A3, options=options)
+    scenario = resolve_bound_scenario(replace(spec, model=mixed.name, expert=ExpertOverrides()), mixed)
+    compiled = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=1, ctx=4096)))
+    logical_graph, physical = compiled.verified_program.graph, compiled.physical_plan
     physical.validate_executable_abis()
     receipt = physical.verify_work_conservation().value
     assert receipt.checked_entries > 0

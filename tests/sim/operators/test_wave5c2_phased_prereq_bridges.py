@@ -32,7 +32,6 @@ from mindie_agent.sim.hub.abi_resolver import (
     resolve_abi_registry,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.hub.lowering.ssa_ops import _LogicalDispatchPortView
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     DTypePeakEntry,
@@ -71,7 +70,8 @@ from mindie_agent.sim.prediction.operators.rotary import ROTARY_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.triton import TritonKernel
 from mindie_agent.sim.prediction.operators.triton.profiles import triton_program_for_op
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot, AbiQueryKey, OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -122,25 +122,26 @@ def hardware(extension_catalog: AbiCatalogSnapshot) -> tuple[ResolvedHardwareEnv
     return legacy, replace(legacy, soc_arch=extension_catalog.device_arch, canonical_sku=extension_catalog.sku_id)
 
 
+@pytest.mark.parametrize("sku", ("Ascend910_9362", "Ascend950DT_9582"))
 @pytest.mark.parametrize(("model_key", "ffn"), (("qwen3-32b", "dense"), ("kimi-k3.1", "moe")))
-def test_ordinary_ffn_routes_and_grounds_activation(extension_catalog, model_key, ffn):
+def test_ordinary_ffn_routes_and_grounds_activation(extension_catalog, model_key, ffn, sku):
     assert _ARCH in registered_soc_archs()
     spec = SimulationSpec(
         model=model_key,
-        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
+        hardware=HardwareTarget(sku=sku, num_devices=1),
         parallel=SpecParallelSpec(tp=1),
         expert=ExpertOverrides(layers=4),
         admission_tier="structural_probe",
     )
     step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=2, ctx=64))
-    bridge = bridge_step_to_runtime(step)
+    step_request = resolve_step_request(step)
     rctx = _make_replica_context(
-        step, bridge, 0, bridge.request_views[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
+        step, resolve_deployment(step.scenario), step_request, 0, dict(step_request.requests_by_replica)[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
     )
     plan = next(layer for layer in rctx.model.layer_plans if layer.ffn == ffn)
     hidden_in = TensorValue("input", rctx.act_dtype, TensorLayout.contiguous((2, rctx.model.hidden_size)), output="out")
     swiglu_plan = replace(plan, ffn_activation="silu", swiglu_limit=0.0)
-    clipped_plan = replace(plan, ffn_activation="silu", swiglu_limit=7.0)
+    clipped_plan = replace(plan, ffn_activation="swigluoai", swiglu_limit=7.0)
 
     swiglu_ops, _ = build_ffn_layer(
         LayerBuildContext(rctx, plan.index, swiglu_plan, 0, "ffn"), hidden_in, hidden_in, ExplainAccumulator(),
@@ -154,9 +155,23 @@ def test_ordinary_ffn_routes_and_grounds_activation(extension_catalog, model_key
         op for op in clipped_ops
         if tuple(k.value for k in op.execution.lowering.native_kinds) == (symbols.ClippedSwiglu,)
     ]
-    assert clipped
-    if ffn == "moe":
-        assert any(op.op_id.startswith("ffn.expert_swiglu") for op in clipped)
+    stem = "ffn.expert_swiglu" if ffn == "moe" else "ffn.swiglu"
+    if sku == "Ascend910_9362":
+        assert any(op.op_id == stem for op in clipped)
+    else:
+        # Ascend 950 DeviceOperator.clipped_swiglu clamps the two slices
+        # separately and computes gate * sigmoid(alpha * gate) * (up + beta).
+        assert not clipped
+        chain = [op for op in clipped_ops if op.op_id == stem or op.op_id.startswith(stem + ".")]
+        assert [op.execution.lowering.aclnn_symbol.value.value for op in chain] == [
+            symbols.Clamp, symbols.Clamp, symbols.Muls, symbols.Sigmoid, symbols.Mul, symbols.Adds, symbols.Mul,
+        ]
+        gate, up, scaled, sigmoid, gated, shifted, result = chain
+        assert gate.data_deps == up.data_deps
+        assert scaled.data_deps == (gate.op_id,) and sigmoid.data_deps == (scaled.op_id,)
+        assert gated.data_deps == (gate.op_id, sigmoid.op_id)
+        assert shifted.data_deps == (up.op_id,)
+        assert result.data_deps == (gated.op_id, shifted.op_id)
     snapshot = load_cann_abi_snapshot(_ARCH)
     assert snapshot.manifest_sha256 == extension_catalog.payload_sha256
     assert symbols.ClippedSwiglu in snapshot.available_symbols
@@ -188,14 +203,11 @@ def test_native_dispatch_ports_use_extension_architecture(extension_catalog):
     layer = next(layer for layer in model.layer_plans if layer.ffn == "moe")
     geom = resolve_layer_geometry(model, ParallelSpec(), layer.index)
     node = _logical("dispatch", "moe_dispatch", (2, geom.hidden_size))
-    op = _LogicalDispatchPortView(
-        op_id=node.op_id, dtype="bf16", ports=node.ports, precision_abi=EMPTY_SLOT, quant=node.quant, execution=node.execution,
-    )
-    projected = project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch=extension_catalog.device_arch)
-    assert projected == project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="A5")
+    projected = project_native_dispatch_ports(node, geom=geom, world_size=2, soc_arch=extension_catalog.device_arch)
+    assert projected == project_native_dispatch_ports(node, geom=geom, world_size=2, soc_arch="A5")
     assert projected[0][0].shape == (2, geom.hidden_size)
     with pytest.raises(ModelingError, match="dispatch_ports_soc_arch_invalid"):
-        project_native_dispatch_ports(op, geom=geom, world_size=2, soc_arch="invalid arch")
+        project_native_dispatch_ports(node, geom=geom, world_size=2, soc_arch="invalid arch")
 
 
 def _abi_query(

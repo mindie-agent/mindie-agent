@@ -30,6 +30,7 @@ import getpass
 import json
 import math
 import os
+import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from mindie_agent.coord.api import (
     DEFAULT_HOST_STATE_DIR,
     GANG_RESERVATION_TTL_S,
     MACHINES_SCHEMA_VERSION,
+    MAX_HEARTBEAT_TTL_S,
     OUTPUT_SPILL_THRESHOLD_BYTES,
     PROBE_GLOBAL_DEADLINE_S,
     SERVICE_PORT_MAX,
@@ -75,6 +77,7 @@ from mindie_agent.coord.container_provision import (
     provision_container,
     remove_container,
     setup_host_mesh,
+    unbind_container,
 )
 from mindie_agent.coord.continuation import lazy_cleanup_stale_files
 from mindie_agent.coord.fleet_probe import (
@@ -102,12 +105,14 @@ from mindie_agent.coord.lease_manager import (
     run_with_managed_lease,
 )
 from mindie_agent.coord.machines import (
+    MachinesRegistry,
     MachinesRegistryError,
     default_legacy_endpoints_path,
     default_machines_path,
     inspect_legacy_endpoints,
     load_machines,
     machine_to_dict,
+    machine_to_target_spec,
     migrate_legacy_endpoints,
     remove_machine,
     upsert_machine,
@@ -143,6 +148,7 @@ from mindie_agent.core.cli_kit import (
 )
 from mindie_agent.core.outcome import normalize_exit_code
 from mindie_agent.core.result import build_error_result
+from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.remote.api import RemoteError
 from mindie_agent.remote.auth import setup_access
 from mindie_agent.remote.target import resolve_ssh_config, validate_proxy_jump
@@ -540,6 +546,61 @@ def _resolve_alias_or_default(alias: str, machines_path: Path) -> str:
     return alias
 
 
+def _resolve_lease_target(
+    raw_alias: str,
+    reg: MachinesRegistry,
+    machines_path: Path,
+    *,
+    container_flag: str | None = None,
+    host_only_flag: bool = False,
+) -> tuple[str, str | None, bool]:
+    """Parse `<alias>`, `<alias>-host`, `<alias>/<container>`, or `default` (`MINDIE_TASK_TARGET`)."""
+    token = raw_alias.strip()
+    if token == "default":
+        task_bound = resolve_task_target(None)
+        token = task_bound if task_bound else _resolve_alias_or_default("default", machines_path)
+
+    parsed_container: str | None = None
+    parsed_host_only = False
+    if "/" in token:
+        host_part, c_part = token.split("/", 1)
+        host_part = host_part.strip()
+        c_part = c_part.strip()
+        if not host_part or not c_part or "/" in c_part or ":" in c_part or "\x00" in c_part or any(ch.isspace() for ch in c_part):
+            raise _CliArgumentError(
+                f"Invalid container target {raw_alias!r}; expected `<alias>/<container>`."
+            )
+        if host_part.endswith("-host") and reg.get(host_part) is None and reg.get(host_part[:-5]) is not None:
+            host_part = host_part[:-5]
+        host_alias = host_part
+        parsed_container = c_part
+    elif token.endswith("-host") and reg.get(token) is None and reg.get(token[:-5]) is not None:
+        host_alias = token[:-5]
+        parsed_host_only = True
+    else:
+        host_alias = token
+
+    flag_container: str | None = None
+    if container_flag is not None:
+        cleaned = container_flag.strip()
+        if not cleaned or "/" in cleaned or ":" in cleaned or "\x00" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise _CliArgumentError(f"Invalid --container name {container_flag!r}.")
+        flag_container = cleaned
+
+    if host_only_flag and (flag_container is not None or parsed_container is not None):
+        raise _CliArgumentError("Cannot combine `--host-only` with `--container` or `<alias>/<container>`.")
+    if flag_container is not None and parsed_container is not None and flag_container != parsed_container:
+        raise _CliArgumentError(
+            f"Conflicting containers {parsed_container!r} (target) and {flag_container!r} (--container)."
+        )
+    if parsed_host_only and flag_container is not None:
+        parsed_host_only = False
+
+    final_container = flag_container or parsed_container
+    use_container = not (host_only_flag or parsed_host_only)
+    return (host_alias, final_container, use_container)
+
+
 def _requested_device_ids(raw: str | Sequence[int] | None, *, flag_name: str) -> tuple[int, ...]:
     selection = raw.strip() if isinstance(raw, str) else raw
     try:
@@ -566,7 +627,7 @@ def _add_lease_heartbeat_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--target", default=None, help="Host alias override")
     parser.add_argument("--fence-token", type=int, default=None, help="Lease monotonic fence token")
     parser.add_argument("--epoch", default=None, help="HostQueue coordination epoch UUID")
-    parser.add_argument("--ttl", type=float, help="New heartbeat TTL in seconds")
+    parser.add_argument("--ttl", type=float, help=f"New heartbeat TTL in seconds (max {MAX_HEARTBEAT_TTL_S:g}s)")
     _add_lease_common_flags(parser)
 
 
@@ -839,6 +900,20 @@ def build_coord_parser(
         action="store_true",
         help="Bypass cached host preflight inspection before creating container",
     )
+    p_c_create.add_argument(
+        "--mount",
+        "-v",
+        action="append",
+        default=[],
+        dest="mounts",
+        help="Bind mount HOST:CONTAINER[:ro|rw] into the container (repeatable)",
+    )
+    p_c_create.add_argument(
+        "--no-bind",
+        action="store_true",
+        default=False,
+        help="Create or reuse container without updating the host's default bound container",
+    )
     p_c_create.add_argument("--owner", default="", help="Owner label attached to managed container")
     p_c_create.add_argument("--timeout", type=float, default=120.0, help="Provisioning timeout in seconds")
     _add_common_flags(p_c_create)
@@ -860,6 +935,13 @@ def build_coord_parser(
         help="Verified Python interpreter path inside container (auto-detected if omitted)",
     )
     _add_common_flags(p_c_bind)
+
+    p_c_unbind = cont_sub.add_parser(
+        "unbind",
+        help="Clear the default container binding in machines.json without removing any container",
+    )
+    p_c_unbind.add_argument("alias", help="Target registered host alias or 'default'")
+    _add_common_flags(p_c_unbind)
 
     p_c_list = cont_sub.add_parser("list", help="List running Docker containers on a host")
     p_c_list.add_argument("alias", nargs="?", default="default", help="Registered host alias or 'default'")
@@ -899,7 +981,7 @@ def build_coord_parser(
         help=f"Service port ('auto', 'auto:N', or comma-separated integers in {SERVICE_PORT_MIN}..{SERVICE_PORT_MAX})",
     )
     p_l_acq.add_argument("--shared", action="store_true", help="Acquire a shared (non-exclusive) NPU lease")
-    p_l_acq.add_argument("--ttl", type=float, default=DEFAULT_HEARTBEAT_TTL_S, help="Lease heartbeat TTL in seconds")
+    p_l_acq.add_argument("--ttl", type=float, default=DEFAULT_HEARTBEAT_TTL_S, help=f"Lease heartbeat TTL in seconds (max {MAX_HEARTBEAT_TTL_S:g}s; prefer `lease run`)")
     p_l_acq.add_argument(
         "--estimated-duration",
         type=float,
@@ -923,8 +1005,22 @@ def build_coord_parser(
     )
     _add_lease_common_flags(p_l_st)
 
-    p_l_list = lease_sub.add_parser("list", help="List locally indexed active and cached leases")
+    p_l_list = lease_sub.add_parser("list", help="List locally indexed unreleased leases (pass --all for history)")
     p_l_list.add_argument("--active-only", action="store_true", help="Show only non-expired active leases")
+    p_l_list.add_argument(
+        "--all",
+        "--include-history",
+        dest="include_history",
+        action="store_true",
+        help="Include historical released leases in list output",
+    )
+    p_l_list.add_argument(
+        "--host",
+        "--target",
+        dest="host_alias",
+        default=None,
+        help="Filter leases to a specific registered host alias",
+    )
     _add_lease_common_flags(p_l_list)
 
     _add_lease_heartbeat_args(lease_sub.add_parser("heartbeat", help="Renew lease heartbeat TTL"))
@@ -943,7 +1039,12 @@ def build_coord_parser(
         "run",
         help="Run a command under a managed NPU lease (`lease run <target> --count N [--background] -- <cmd>`)",
     )
-    p_l_run.add_argument("alias", help="Target registered host alias or 'default'")
+    p_l_run.add_argument(
+        "alias",
+        help="Target host alias, `<alias>-host`, `<alias>/<container>`, or 'default'",
+    )
+    p_l_run.add_argument("--container", default=None, help="Run inside a specific Docker container without changing machines.json")
+    p_l_run.add_argument("--host-only", action="store_true", help="Run directly on the bare host, ignoring any bound container")
     p_l_run.add_argument("--lease-id", help="Adopt an existing active NPU lease")
     p_l_run.add_argument("--count", type=int, help="Number of NPU dies to allocate")
     p_l_run.add_argument("--devices", default=None, help="Explicit comma-separated physical NPU IDs")
@@ -961,7 +1062,7 @@ def build_coord_parser(
         help="Start command in background with automatic lease heartbeat",
     )
     p_l_run.add_argument("--cwd", default=None, help="Remote working directory")
-    p_l_run.add_argument("--ttl", type=float, help="Lease heartbeat TTL in seconds")
+    p_l_run.add_argument("--ttl", type=float, help=f"Lease heartbeat TTL in seconds (max {MAX_HEARTBEAT_TTL_S:g}s; auto-renewed while running)")
     p_l_run.add_argument(
         "--heartbeat-interval",
         type=float,
@@ -974,10 +1075,17 @@ def build_coord_parser(
     p_l_run.add_argument("command", nargs="*", help="Command and arguments to execute under the lease")
 
     p_l_comp = lease_sub.add_parser("compile", help="Acquire 0-NPU compile slot lease")
-    p_l_comp.add_argument("alias", help="Target registered host alias or 'default'")
+    p_l_comp.add_argument(
+        "alias",
+        help="Target host alias, `<alias>-host`, `<alias>/<container>`, or 'default'",
+    )
+    p_l_comp.add_argument("--container", default=None, help="Run compile inside a specific Docker container without changing machines.json")
+    p_l_comp.add_argument("--host-only", action="store_true", help="Run compile on the bare host, ignoring any bound container")
     p_l_comp.add_argument("--slots", type=int, default=1, help="Number of host compile slots to acquire")
     p_l_comp.add_argument("--max-jobs", type=int, default=None, help="Override parallel build job count (-j)")
     p_l_comp.add_argument("--wait", type=float, default=0.0, help="Maximum seconds to wait for compile slot")
+    p_l_comp.add_argument("--background", action="store_true", help="Dispatch compile command in background and return immediately without waiting for exit")
+    p_l_comp.add_argument("--timeout", type=float, default=3600.0, help="Compile execution wait timeout in seconds (default 3600)")
     p_l_comp.add_argument("--cwd", default=None, help="Remote build working directory")
     p_l_comp.add_argument("--owner", default="", help="Lease owner identity string")
     _add_lease_common_flags(p_l_comp)
@@ -1000,8 +1108,12 @@ def build_coord_parser(
     p_l_gang.add_argument("--prefill-count", type=int, default=0, help="Prefill die count for PD gang")
     p_l_gang.add_argument("--decode-count", type=int, default=0, help="Decode die count for PD gang")
     p_l_gang.add_argument("--per-die-hbm-mb", type=int, default=0, help="Required free HBM per die in MiB")
-    p_l_gang.add_argument("--service-port", default="auto", help="Service port ('auto' or explicit integer)")
-    p_l_gang.add_argument("--ttl", type=float, default=GANG_RESERVATION_TTL_S, help="Gang reservation TTL in seconds")
+    p_l_gang.add_argument(
+        "--service-port",
+        default="auto",
+        help="Service port count per node ('auto' for 1, or positive integer count)",
+    )
+    p_l_gang.add_argument("--ttl", type=float, default=GANG_RESERVATION_TTL_S, help=f"Gang reservation TTL in seconds (max {MAX_HEARTBEAT_TTL_S:g}s)")
     p_l_gang.add_argument("--owner", default="", help="Lease owner identity string")
     p_l_gang.add_argument("--refresh", action="store_true", help="Refresh fleet probe before gang planning")
     _add_lease_common_flags(p_l_gang)
@@ -1420,10 +1532,16 @@ def _handle_host(
             "alias": rec.alias,
             "machine": machine_to_dict(rec),
         }
+        human_lines = [f"{rec.alias}: {rec.ssh_user}@{rec.ssh_host}:{rec.ssh_port} ({rec.machine_type})"]
+        if rec.container is not None:
+            ct = rec.container
+            human_lines.append(
+                f"  container: {ct.name} (mode={ct.mode}, privileged={ct.privileged}, image={ct.image})"
+            )
         _emit_result(
             payload,
             as_json=ns.as_json,
-            human_text=f"{rec.alias}: {rec.ssh_user}@{rec.ssh_host}:{rec.ssh_port} ({rec.machine_type})",
+            human_text="\n".join(human_lines),
             stdout=stdout,
             data_home=deps.data_home,
         )
@@ -1731,7 +1849,9 @@ def _handle_container(
             device_ids=dev_ids,
             fresh_cache=bool(ns.fresh_cache),
             device_test=bool(ns.device_test),
+            extra_mounts=tuple(ns.mounts or ()),
             owner=str(ns.owner or ""),
+            bind=not bool(ns.no_bind),
         )
         receipt = provision_container(
             spec,
@@ -1743,10 +1863,11 @@ def _handle_container(
         )
         payload = {"ok": True, "command": "container create", "receipt": receipt}
         verb = "Reused" if receipt.reused else "Created"
+        bind_suffix = "" if receipt.bound else " [no-bind]"
         _emit_result(
             payload,
             as_json=ns.as_json,
-            human_text=f"{verb} container {receipt.container_name} on {receipt.host_alias} ({receipt.mode})",
+            human_text=f"{verb} container {receipt.container_name} on {receipt.host_alias} ({receipt.mode}){bind_suffix}",
             stdout=stdout,
             data_home=deps.data_home,
         )
@@ -1775,57 +1896,102 @@ def _handle_container(
         )
         return int(ExitCode.OK)
 
-    if action == "inspect":
+    if action == "unbind":
         resolved_a = _resolve_alias_or_default(ns.alias, mpath)
-        res = inspect_container(
+        unbind_res = unbind_container(
             resolved_a,
-            container_name=ns.name,
             registry=reg,
-            runner=deps.command_runner,
             machines_path=mpath,
             config_home=deps.config_home,
         )
-        payload = {"ok": res.exists, "command": "container inspect", "container": res}
+        payload = {"ok": True, "command": "container unbind", "receipt": unbind_res}
         _emit_result(
             payload,
             as_json=ns.as_json,
             human_text=(
-                f"{res.container_name}: running={res.running} image={res.image} mode={res.mode}"
-                if res.exists
-                else f"{res.container_name}: not found"
+                f"Unbound container {unbind_res.container_name} from {unbind_res.host_alias}"
+                if unbind_res.binding_cleared
+                else f"No container was bound on {unbind_res.host_alias}"
             ),
-            stdout=stdout,
-            data_home=deps.data_home,
-        )
-        return int(ExitCode.OK if res.exists else ExitCode.RUNTIME_ERROR)
-
-    if action == "remove":
-        resolved_a = _resolve_alias_or_default(ns.alias, mpath)
-        res = remove_container(
-            resolved_a,
-            container_name=ns.name,
-            registry=reg,
-            runner=deps.command_runner,
-            machines_path=mpath,
-            config_home=deps.config_home,
-        )
-        payload = {"ok": True, "command": "container remove", "receipt": res}
-        _emit_result(
-            payload,
-            as_json=ns.as_json,
-            human_text=f"Removed container {res.container_name} from {res.host_alias}",
             stdout=stdout,
             data_home=deps.data_home,
         )
         return int(ExitCode.OK)
 
-    raise _CliArgumentError("Missing `container` subcommand (create|bind|list|inspect|remove).")
+    if action in ("inspect", "remove"):
+        raw_alias = str(ns.alias or "").strip()
+        target_name = ns.name
+        if "/" in raw_alias:
+            alias_part, _, ctr_part = raw_alias.partition("/")
+            ctr_part = ctr_part.strip()
+            if not alias_part.strip() or not ctr_part:
+                raise _CliArgumentError(f"Invalid container target {raw_alias!r}; expected <alias>/<container>.")
+            if target_name is not None and str(target_name).strip() != ctr_part:
+                raise _CliArgumentError(
+                    f"Conflicting container names: target {raw_alias!r} specifies {ctr_part!r} "
+                    f"but --name specifies {target_name!r}."
+                )
+            raw_alias = alias_part.strip()
+            target_name = ctr_part
+        resolved_a = _resolve_alias_or_default(raw_alias, mpath)
+        if action == "inspect":
+            res = inspect_container(
+                resolved_a,
+                container_name=target_name,
+                registry=reg,
+                runner=deps.command_runner,
+                machines_path=mpath,
+                config_home=deps.config_home,
+            )
+            payload = {"ok": res.exists, "command": "container inspect", "container": res}
+            _emit_result(
+                payload,
+                as_json=ns.as_json,
+                human_text=(
+                    f"{res.container_name}: running={res.running} image={res.image} mode={res.mode}"
+                    if res.exists
+                    else f"{res.container_name}: not found"
+                ),
+                stdout=stdout,
+                data_home=deps.data_home,
+            )
+            return int(ExitCode.OK if res.exists else ExitCode.RUNTIME_ERROR)
+        rm_res = remove_container(
+            resolved_a,
+            container_name=target_name,
+            registry=reg,
+            runner=deps.command_runner,
+            machines_path=mpath,
+            config_home=deps.config_home,
+        )
+        payload = {"ok": True, "command": "container remove", "receipt": rm_res}
+        _emit_result(
+            payload,
+            as_json=ns.as_json,
+            human_text=f"Removed container {rm_res.container_name} from {rm_res.host_alias}",
+            stdout=stdout,
+            data_home=deps.data_home,
+        )
+        return int(ExitCode.OK)
+
+    raise _CliArgumentError("Missing `container` subcommand (create|bind|unbind|list|inspect|remove).")
 
 
 def _require_positive_finite(value: float, *, flag: str) -> float:
     if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
         raise _CliArgumentError(f"{flag} must be a finite number > 0 (got {value!r}).")
     return float(value)
+
+
+def _require_heartbeat_ttl(value: float, *, flag: str = "--ttl") -> float:
+    ttl = _require_positive_finite(value, flag=flag)
+    if ttl > MAX_HEARTBEAT_TTL_S:
+        raise _CliArgumentError(
+            f"{flag} must be <= {MAX_HEARTBEAT_TTL_S:g}s (got {value!r}). "
+            "Do not hoard long manual leases; use `mindie-agent lease run --count K --timeout S -- <cmd>` "
+            "for automatic heartbeat renewal and release on exit."
+        )
+    return ttl
 
 
 def _require_nonnegative_finite(value: float, *, flag: str) -> float:
@@ -1879,14 +2045,19 @@ def _handle_lease(
     action = ns.action
 
     if action == "acquire":
-        resolved_a = _resolve_alias_or_default(ns.alias, mpath)
+        resolved_a, container_override, _ = _resolve_lease_target(ns.alias, reg, mpath)
         devices = _requested_device_ids(ns.devices, flag_name="--devices")
+        if devices and ns.count is not None and int(ns.count) != len(devices):
+            raise _CliArgumentError(
+                f"--count ({ns.count}) disagrees with --devices ({len(devices)} device(s)); "
+                "pass either --count or --devices."
+            )
         count = int(ns.count) if ns.count is not None else len(devices)
         if count <= 0 and not devices:
             raise _CliArgumentError("lease acquire requires `--count <N>` or `--devices <id,id>`.")
         service_port_count, requested_ports = _parse_service_port_spec(ns.service_port)
 
-        ttl_s = _require_positive_finite(float(ns.ttl), flag="--ttl")
+        ttl_s = _require_heartbeat_ttl(float(ns.ttl), flag="--ttl")
         est_s = _require_positive_finite(float(ns.estimated_duration), flag="--estimated-duration")
         wait_s = _require_nonnegative_finite(float(ns.wait), flag="--wait")
         mode: HostQueueLeaseMode = "shared" if ns.shared else "exclusive"
@@ -1905,6 +2076,7 @@ def _handle_lease(
             expected_epoch="auto",
             wait_s=wait_s,
             allow_queue=wait_s > 0.0,
+            container_name=container_override,
         )
         receipt = client.submit_acquire(req)
         code = _exit_code_for_receipt(receipt)
@@ -1928,20 +2100,34 @@ def _handle_lease(
         return code
 
     if action == "list":
+        include_history = bool(ns.include_history)
+        host_filter = str(ns.host_alias).strip() if ns.host_alias else None
         entries = list_lease_entries(
-            active_only=bool(getattr(ns, "active_only", False)),
+            active_only=bool(ns.active_only),
+            include_released=include_history,
+            host_alias=host_filter,
             data_home=deps.data_home,
         )
         items = [e.to_dict() for e in entries]
-        payload = {"ok": True, "command": "lease list", "count": len(items), "leases": items}
+        list_payload: dict[str, Any] = {"ok": True, "command": "lease list", "count": len(items), "leases": items}
+        if host_filter is not None:
+            list_payload["host_alias"] = host_filter
         lines = [
             f"{e.lease_id} host={e.host_alias} npus={list(e.npu_ids)} released={bool(e.released_at)}"
             for e in entries
         ]
+        if host_filter and not include_history:
+            empty_msg = f"No active/unreleased leases indexed for host '{host_filter}' (pass --all for history)."
+        elif host_filter:
+            empty_msg = f"No locally indexed leases for host '{host_filter}'."
+        elif not include_history:
+            empty_msg = "No active/unreleased leases indexed (pass --all for history)."
+        else:
+            empty_msg = "No locally indexed leases."
         _emit_result(
-            payload,
+            list_payload,
             as_json=ns.as_json,
-            human_text="\n".join(lines) if lines else "No locally indexed leases.",
+            human_text="\n".join(lines) if lines else empty_msg,
             stdout=stdout,
             data_home=deps.data_home,
         )
@@ -1955,10 +2141,16 @@ def _handle_lease(
         if explicit_dir is not None:
             client = _rebind_hq_client_if_needed(client, deps, reg, explicit_dir)
         # 1-arg `lease status <lease_id>` when arg is not a known machine alias and no --lease-id given.
-        if explicit_lid is None and raw_arg != "default" and reg.get(raw_arg) is None:
+        normalized_arg = raw_arg
+        if raw_arg != "default":
+            candidate_host, _, _ = _resolve_lease_target(raw_arg, reg, mpath)
+            if reg.get(candidate_host) is not None:
+                normalized_arg = candidate_host
+        if explicit_lid is None and raw_arg != "default" and reg.get(normalized_arg) is None:
+            explicit_host = _resolve_lease_target(explicit_target, reg, mpath)[0] if explicit_target else None
             resolved = resolve_lease_target(
                 raw_arg,
-                host_alias=_resolve_alias_or_default(explicit_target, mpath) if explicit_target else None,
+                host_alias=explicit_host,
                 host_state_dir=explicit_dir,
                 client=client,
                 registry=reg,
@@ -1968,7 +2160,7 @@ def _handle_lease(
             resolved_a = resolved.host_alias
             lid_query: str | None = resolved.lease_id
         else:
-            resolved_a = _resolve_alias_or_default(explicit_target or raw_arg, mpath)
+            resolved_a = _resolve_lease_target(explicit_target or normalized_arg, reg, mpath)[0]
             lid_query = explicit_lid
             if explicit_lid is not None and explicit_dir is None:
                 idx_entry = lookup_lease_entry(explicit_lid, data_home=deps.data_home)
@@ -2004,7 +2196,7 @@ def _handle_lease(
         return int(ExitCode.OK if st["ok"] else ExitCode.RUNTIME_ERROR)
 
     if action == "heartbeat":
-        ttl = _require_positive_finite(float(ns.ttl), flag="--ttl") if ns.ttl is not None else None
+        ttl = _require_heartbeat_ttl(float(ns.ttl), flag="--ttl") if ns.ttl is not None else None
         alias_in = _resolve_alias_or_default(ns.target, mpath) if ns.target else None
         resolved = resolve_lease_target(
             ns.lease_id,
@@ -2080,7 +2272,13 @@ def _handle_lease(
         return int(ExitCode.OK if receipt.resources_released else ExitCode.RUNTIME_ERROR)
 
     if action == "run":
-        resolved_a = _resolve_alias_or_default(ns.alias, mpath)
+        resolved_a, container_override, use_container = _resolve_lease_target(
+            ns.alias,
+            reg,
+            mpath,
+            container_flag=ns.container,
+            host_only_flag=bool(ns.host_only),
+        )
         if ns.lease_id is not None:
             if any(value is not None for value in (ns.count, ns.devices, ns.per_die_hbm_mb, ns.service_port, ns.wait, ns.shared, ns.ttl)):
                 raise _CliArgumentError("--lease-id cannot be combined with --count, --devices, --per-die-hbm-mb, --service-port, --wait, --shared, or --ttl.")
@@ -2095,15 +2293,20 @@ def _handle_lease(
             cmd_tokens = cmd_tokens[1:]
         ttl_s = (
             DEFAULT_HEARTBEAT_TTL_S if ns.ttl is None
-            else _require_positive_finite(float(ns.ttl), flag="--ttl")
+            else _require_heartbeat_ttl(float(ns.ttl), flag="--ttl")
         )
         hb_interval_s = _require_positive_finite(float(ns.heartbeat_interval), flag="--heartbeat-interval")
         timeout_s = _require_positive_finite(float(ns.timeout), flag="--timeout")
+        if devices and ns.count is not None and int(ns.count) != len(devices):
+            raise _CliArgumentError(
+                f"--count ({ns.count}) disagrees with --devices ({len(devices)} device(s)); "
+                "pass either --count or --devices."
+            )
         run_res = run_with_managed_lease(
             resolved_a,
             cmd_tokens,
             lease_id=ns.lease_id,
-            count=1 if ns.count is None else int(ns.count),
+            count=len(devices) if (ns.count is None and devices) else (1 if ns.count is None else int(ns.count)),
             devices=devices,
             per_die_hbm_mb=int(ns.per_die_hbm_mb or 0),
             service_port_count=service_port_count,
@@ -2121,6 +2324,8 @@ def _handle_lease(
             subreaper_bridge=deps.subreaper_bridge,
             host_state_dir=ns.host_state_dir,
             data_home=deps.data_home,
+            use_container=use_container,
+            container_override=container_override,
         )
         payload = {
             "ok": run_res.ok,
@@ -2138,6 +2343,17 @@ def _handle_lease(
             "stderr": run_res.stderr,
             "receipt": run_res.lease.to_receipt_dict(),
         }
+        if run_res.background and run_res.job_id:
+            host_target = f"{resolved_a}-host"
+            wait_cmd = f"mindie-agent remote job wait --target {shlex.quote(host_target)} --job-id {shlex.quote(run_res.job_id)} --json"
+            payload["automatic_notification"] = False
+            payload["host_wakeup"] = False
+            payload["wait_command"] = wait_cmd
+            payload["wakeup_note"] = (
+                "Remote background jobs do NOT auto-wake an ended agent turn. "
+                "Run wait_command inside your host's native background shell for automatic host wakeup "
+                "(or omit --background and run `mindie-agent lease run` inside your host's native background shell)."
+            )
         if run_res.receipt_warning:
             payload["receipt_warning"] = run_res.receipt_warning
             payload["receipt_unconfirmed"] = True
@@ -2153,7 +2369,13 @@ def _handle_lease(
         return normalize_coord_exit_code(run_res.exit_code)
 
     if action == "compile":
-        resolved_a = _resolve_alias_or_default(ns.alias, mpath)
+        resolved_a, container_override, use_container = _resolve_lease_target(
+            ns.alias,
+            reg,
+            mpath,
+            container_flag=ns.container,
+            host_only_flag=bool(ns.host_only),
+        )
         cmd_tokens = list(ns.command or [])
         if cmd_tokens and cmd_tokens[0] == "--":
             cmd_tokens = cmd_tokens[1:]
@@ -2167,6 +2389,8 @@ def _handle_lease(
             user_max_jobs=ns.max_jobs,
             wait_s=comp_wait_s,
             allow_queue=comp_wait_s > 0.0,
+            use_container=use_container,
+            container_override=container_override,
         )
         if cmd_tokens:
             if deps.subreaper_bridge is None:
@@ -2181,12 +2405,81 @@ def _handle_lease(
                 client=client,
                 registry=reg,
             )
+            host_target = f"{resolved_a}-host"
+            wait_cmd = f"mindie-agent remote job wait --target {shlex.quote(host_target)} --job-id {shlex.quote(dispatched.job_id)} --json"
+            if ns.background:
+                payload = {
+                    "ok": True,
+                    "command": "lease compile",
+                    "background": True,
+                    "job_id": dispatched.job_id,
+                    "submission_state": "confirmed",
+                    "released": False,
+                    "automatic_notification": False,
+                    "host_wakeup": False,
+                    "wait_command": wait_cmd,
+                    "wakeup_note": (
+                        "Remote background compile jobs do NOT auto-wake an ended agent turn. "
+                        "Run wait_command inside your host's native background shell for automatic host wakeup "
+                        "(or omit --background and run `mindie-agent lease compile` directly inside your host's native background shell)."
+                    ),
+                    "clamped_jobs": dispatched.clamped_jobs,
+                    "compile_env": dict(dispatched.compile_env),
+                    "receipt": dispatched.receipt.to_receipt_dict(),
+                }
+                _emit_result(
+                    payload,
+                    as_json=ns.as_json,
+                    human_text=f"Dispatched background compile job {dispatched.job_id} (MAX_JOBS={dispatched.clamped_jobs}; await via: {wait_cmd})",
+                    stdout=stdout,
+                    data_home=deps.data_home,
+                )
+                return int(ExitCode.OK)
+
+            comp_timeout_s = _require_nonnegative_finite(float(ns.timeout), flag="--timeout")
+            rec_for_wait = reg.get(resolved_a)
+            if rec_for_wait is None:
+                raise HostQueueError(
+                    "compile_host_missing",
+                    f"Host {resolved_a!r} disappeared from machines registry before awaiting compile job {dispatched.job_id}.",
+                    wait_cmd,
+                    exit_code=ExitCode.UNCERTAIN,
+                )
+            wait_target = machine_to_target_spec(rec_for_wait, cwd=ns.cwd or "/tmp")
+            try:
+                obs = deps.subreaper_bridge.wait_with_receipt(
+                    wait_target, dispatched.job_id, timeout_s=comp_timeout_s
+                )
+            except TimeoutError as exc:
+                raise HostQueueError(
+                    "compile_wait_timeout",
+                    f"Timed out waiting for compile job {dispatched.job_id} after {comp_timeout_s:.1f}s.",
+                    wait_cmd,
+                    exit_code=ExitCode.UNCERTAIN,
+                    details={
+                        "job_id": dispatched.job_id,
+                        "submission_state": "confirmed",
+                        "released": False,
+                        "timed_out": True,
+                        "automatic_notification": False,
+                        "host_wakeup": False,
+                        "wait_command": wait_cmd,
+                        "receipt": dispatched.receipt.to_receipt_dict(),
+                    },
+                ) from exc
+            obs_rc = obs.exit_code if obs.exit_code is not None else int(ExitCode.RUNTIME_ERROR)
             payload = {
-                "ok": True,
+                "ok": obs_rc == 0,
                 "command": "lease compile",
+                "background": False,
+                "exit_code": obs_rc,
                 "job_id": dispatched.job_id,
                 "submission_state": "confirmed",
-                "released": False,
+                "released": bool(obs.drained_clean),
+                "drained_clean": obs.drained_clean,
+                "exit_hooks_receipt": obs.exit_hooks_receipt,
+                "stdout": obs.stdout,
+                "stderr": obs.stderr,
                 "clamped_jobs": dispatched.clamped_jobs,
                 "compile_env": dict(dispatched.compile_env),
                 "receipt": dispatched.receipt.to_receipt_dict(),
@@ -2194,11 +2487,11 @@ def _handle_lease(
             _emit_result(
                 payload,
                 as_json=ns.as_json,
-                human_text=f"Dispatched compile job {dispatched.job_id} (MAX_JOBS={dispatched.clamped_jobs})",
+                human_text=obs.stdout or f"Compile job {dispatched.job_id} finished (rc={obs_rc}, MAX_JOBS={dispatched.clamped_jobs})",
                 stdout=stdout,
                 data_home=deps.data_home,
             )
-            return int(ExitCode.OK)
+            return normalize_coord_exit_code(obs_rc)
 
         acq = acquire_compile_lease(spec, client=client, registry=reg)
         code = _exit_code_for_receipt(acq.receipt)
@@ -2242,7 +2535,7 @@ def _handle_lease(
         else:
             raise _CliArgumentError(f"Invalid --service-port {ns.service_port!r} for lease gang.")
 
-        gang_ttl_s = _require_positive_finite(float(ns.ttl), flag="--ttl")
+        gang_ttl_s = _require_heartbeat_ttl(float(ns.ttl), flag="--ttl")
         spec = GangLeaseSpec(
             hosts=hosts_tuple,
             total_count=int(ns.count),
@@ -2367,6 +2660,7 @@ def _emit_coord_failure(
         case HostQueueError():
             payload.update({key: exc.details[key] for key in (
                 "receipt", "release_receipt", "job_id", "released", "submission_state", "allow_blind_resubmit", "next",
+                "timed_out", "automatic_notification", "host_wakeup", "wait_command",
             ) if key in exc.details})
             if "submission_state" in exc.details:
                 payload["submission"] = exc.details["submission_state"]

@@ -21,6 +21,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import pytest
+from tests.gates.import_graph import import_edges
 
 SUBSYSTEMS: tuple[str, ...] = (
     "remote",
@@ -52,31 +53,13 @@ def _module_name_for_path(py_path: Path) -> str:
     return ".".join(parts)
 
 
-def _extract_mindie_imports(py_path: Path, current_module: str) -> set[str]:
-    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-    imports: set[str] = set()
-    is_pkg = py_path.name == "__init__.py"
-    pkg_parts = current_module.split(".") if is_pkg else current_module.split(".")[:-1]
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "mindie_agent" or alias.name.startswith("mindie_agent."):
-                    imports.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level > 0:
-                base_parts = pkg_parts[: len(pkg_parts) - (node.level - 1)]
-                if node.module:
-                    target = ".".join((*base_parts, node.module))
-                else:
-                    target = ".".join(base_parts)
-                if target == "mindie_agent" or target.startswith("mindie_agent."):
-                    imports.add(target)
-            elif node.module and (
-                node.module == "mindie_agent" or node.module.startswith("mindie_agent.")
-            ):
-                imports.add(node.module)
-    return imports
+def _subsystem(module: str) -> str:
+    # The installer generates plugins from the MCP protocol. Only the server
+    # consumes installer state. Keep both directions in the graph, including
+    # deferred imports, so the protocol itself must remain independent.
+    if module in {"mindie_agent.mcp.schemas", "mindie_agent.mcp.api", "mindie_agent.mcp.host_detect"}:
+        return "mcp.protocol"
+    return module.partition(".")[2].partition(".")[0]
 
 
 def _find_cycle(graph: dict[str, set[str]]) -> list[str] | None:
@@ -177,6 +160,27 @@ def test_all_contract_dataclasses_are_frozen_with_slots() -> None:
     assert checked_count >= 100
 
 
+def test_module_dag_tracks_class_bodies_and_type_guard_else_and_keeps_layer_edges() -> None:
+    tree = ast.parse("""
+if typing.TYPE_CHECKING:
+    from . import annotations
+else:
+    from . import loader
+class Contract:
+    try:
+        from .types import Data
+    except ImportError:
+        import plugin
+    def dispatch(self):
+        from mindie_agent.sim import api
+""")
+    known = {"pkg.annotations", "pkg.loader", "pkg.types", "mindie_agent.sim.api"}
+    imports = import_edges(tree, "pkg", known)
+    assert imports.at_load == {"pkg.loader", "pkg.types", "plugin"}
+    assert imports.all_targets == known | {"plugin"}
+    assert _find_cycle({"pkg": set(imports.at_load), "pkg.loader": {"pkg"}}) == ["pkg", "pkg.loader", "pkg"]
+
+
 def test_cross_layer_import_dag_acyclic_and_core_zero_upward_imports() -> None:
     py_files = sorted(p for p in PKG_ROOT.rglob("*.py") if "__pycache__" not in p.parts)
     known_modules = {_module_name_for_path(p): p for p in py_files}
@@ -184,20 +188,22 @@ def test_cross_layer_import_dag_acyclic_and_core_zero_upward_imports() -> None:
     subsystem_graph: dict[str, set[str]] = defaultdict(set)
 
     for mod_name, py_path in known_modules.items():
-        imports = _extract_mindie_imports(py_path, mod_name)
-        parts = mod_name.split(".")
-        src_sub = parts[1] if len(parts) >= 2 else ""
+        package = mod_name if py_path.name == "__init__.py" else mod_name.rpartition(".")[0]
+        edges = import_edges(ast.parse(py_path.read_bytes(), filename=str(py_path)), package, known_modules)
+        src_sub = _subsystem(mod_name)
 
-        for imp in imports:
-            imp_parts = imp.split(".")
-            dst_sub = imp_parts[1] if len(imp_parts) >= 2 else ""
-
+        for imp in edges.all_targets:
+            if imp.partition(".")[0] != "mindie_agent":
+                continue
+            dst_sub = _subsystem(imp)
+            if src_sub == "mcp.protocol":
+                assert dst_sub not in {"mcp", "install"}, f"Protocol depends on client code: {imp}"
             if src_sub == "core":
                 assert dst_sub in ("", "core", "contracts"), (
                     f"core module {mod_name} has forbidden upward import: {imp}"
                 )
 
-            if imp in known_modules and imp != mod_name:
+            if imp in edges.at_load and imp in known_modules and imp != mod_name:
                 module_graph[mod_name].add(imp)
             if src_sub and dst_sub and dst_sub != src_sub:
                 subsystem_graph[src_sub].add(dst_sub)

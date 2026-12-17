@@ -55,7 +55,6 @@ RETIRED_MODULE_NAMES = {
         "validate_vllm_ascend_dcp_codomain", "legal_vllm_ascend_dcp_values",
     ),
     "mindie_agent/sim/schema/report.py": ("PENDING_KIND_TO_IMPLEMENT",),
-    "mindie_agent/workflows/model_ceiling.py": ("_sim_case_report", "_materialized_workflow_hardware"),
 }
 RETIRED_SOURCE_NAMES = {
     **RETIRED_MODULE_NAMES,

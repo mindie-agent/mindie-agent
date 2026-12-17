@@ -888,7 +888,17 @@ def test_analyze_windows_corrupt_db_loud_fails_vs_missing_table(tmp_path):
 def test_subgraph_same_outputs_reraises_runtime_faults(tmp_path, monkeypatch):
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
+    from tests.gates.isolated_python import check_in_fresh_python
+
+    check_in_fresh_python(
+        "from tests.profiler.test_dfx_locks_and_streaming import _check_output_faults; _check_output_faults()"
+    )
+
+
+def _check_output_faults():
+    import torch
+
     cpu = torch.ones(2, dtype=torch.bfloat16)
     without_storage = torch.empty(2, dtype=torch.bfloat16, device="meta")
     with pytest.raises(RuntimeError, match="device"):

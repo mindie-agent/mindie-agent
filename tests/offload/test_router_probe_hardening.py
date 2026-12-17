@@ -459,34 +459,17 @@ def test_p2_5_heavy_local_workload_guard_flags_match_real_cli_contracts() -> Non
         assert "--fast" not in opts
         assert "--analytical-only" not in opts
 
-    # 2. workflow model-ceiling & model-advisor expose --analytical-only (never --fast) in real parsers!
-    wf_parsers = {
-        "model-ceiling": workflows_cli._build_model_ceiling_parser(),
-        "model-advisor": workflows_cli._build_model_advisor_parser(),
+    # 2. calibrate-stack rejects unsupported fast flags cleanly; --fast only resolves when explicitly exposed!
+    cal_opts = {
+        o for a in workflows_cli._build_calibrate_stack_parser()._actions for o in a.option_strings
     }
-    for wf_cmd, parser in wf_parsers.items():
-        exposed_opts = {o for a in parser._actions for o in a.option_strings}
-        assert "--analytical-only" in exposed_opts
-        assert "--fast" not in exposed_opts
-
-        policy = OffloadPolicy(tier=WorkloadTier.T2, command_domain="workflow", command_name=wf_cmd, work_units=8)
-        with pytest.raises(OffloadRoutingError) as exc_info:
-            route_workload(policy, local_probe=small_mac, machines=())
-        err = exc_info.value
-        all_text = " ".join(
-            [
-                str(err),
-                err.remediation or "",
-                *(f"{h.field} {h.expected} {h.suggestion} {h.example}" for h in err.input_repair),
-            ]
-        )
-        assert "--analytical-only" in all_text
-        assert "--fast" not in all_text
+    assert "--fast" not in cal_opts
+    assert "--analytical-only" not in cal_opts
 
     # 3. Direct contract resolver only returns --fast when explicitly exposed.
+    assert resolve_heavy_guard_fast_flag("sim", "ceiling") is None
     assert resolve_heavy_guard_fast_flag("sim", "matrix") is None
     assert resolve_heavy_guard_fast_flag("workflow", "calibrate-stack") is None
-    assert resolve_heavy_guard_fast_flag("workflow", "model-ceiling") == "--analytical-only"
     assert resolve_heavy_guard_fast_flag("sim", "custom", supported_flags=("--target", "--fast")) == "--fast"
     assert resolve_heavy_guard_fast_flag("sim", "custom", supported_flags=("--target", "--force-local")) is None
 

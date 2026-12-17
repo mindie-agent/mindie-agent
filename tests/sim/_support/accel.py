@@ -25,8 +25,6 @@
 """
 from __future__ import annotations
 
-from mindie_agent.sim.ir.total_values import Slot
-
 import base64
 import csv
 import ctypes
@@ -34,7 +32,6 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import random
 import shutil
 import struct
@@ -44,12 +41,15 @@ import time
 import warnings
 import weakref
 import zipfile
+from pathlib import Path
 
-from _support.tempdirs import tempdir
 from mindie_agent.sim.backends.ascend import profiles
-from mindie_agent.sim.prediction.engine import Allocation, Engine, Resource
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime import accel_bridge, accel_build
 from mindie_agent.sim.prediction.runtime.accel_tables import Arena, install_signatures
+
+from _support.tempdirs import tempdir
 
 ROOT = Path(__file__).resolve().parents[3]
 RUNTIME = ROOT / "mindie_agent" / "sim" / "prediction" / "runtime"

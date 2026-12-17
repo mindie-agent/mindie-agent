@@ -10,6 +10,10 @@
 
 """Offline microbenchmark fitting and calibration bundle publication."""
 
+from .bundle import calibrated_solver_hardware, load_bound_primitives, load_calibration_bundle
 from .primitive_fitter import fit_primitives, seal_calibration_bundle
 
-__all__ = ["fit_primitives", "seal_calibration_bundle"]
+__all__ = [
+    "calibrated_solver_hardware", "fit_primitives", "load_bound_primitives",
+    "load_calibration_bundle", "seal_calibration_bundle",
+]

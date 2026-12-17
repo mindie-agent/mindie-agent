@@ -205,28 +205,28 @@ def _rpc_server(args, out, **kwargs):
 
 
 @pytest.mark.case_timeout(60)
-def test_mcp_advisor_flags_and_uncertain_sync_receipt(tmp_path, monkeypatch):
+def test_mcp_workflow_flags_and_uncertain_sync_receipt(tmp_path, monkeypatch):
     from mindie_agent.coord.api import HostProbeResult, MachineRecord
     from mindie_agent.coord.fleet_probe import _write_probe_cache, default_probe_cache_path
     from mindie_agent.coord.machines import upsert_machine
     from mindie_agent.workflows.api import FailureClass, UnitExecutionResult, UnitState
+    from mindie_agent.workflows.calibrate_stack import build_calibrate_stack_campaign_spec
     from mindie_agent.workflows.kernel import CampaignKernel
-    from mindie_agent.workflows.model_advisor import build_model_advisor_campaign_spec
 
     monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path))
     campaigns = tmp_path / "campaigns"
     compute = MachineRecord(alias="compute-host", ssh_host="192.0.2.12", ssh_user="tester")
     upsert_machine(compute)
-    spec = build_model_advisor_campaign_spec(
-        model="/models/checkpoint", host="checkpoint-host", target=compute.alias,
-        campaign_id="run-7", auto_calibration=False,
+    spec = build_calibrate_stack_campaign_spec(
+        framework="vllm-ascend@0.11", sku="Ascend910B4-1", host=compute.alias,
+        profile="quick", enable_phase_b=True, campaign_id="run-7",
     )
 
     def checkpoint_dispatch_lost(ctx):
         ctx.register_pre_dispatch(remote_job_id="checkpoint-read")
         return UnitExecutionResult(
             state=UnitState.UNKNOWN_EXTERNAL, failure_class=FailureClass.UNKNOWN_EXTERNAL,
-            error_code="CHECKPOINT_DISPATCH_LOST", message="Checkpoint host disconnected after dispatch",
+            error_code="CHECKPOINT_DISPATCH_LOST", message="Remote calibration host disconnected after dispatch",
             reconcile_hint={"job": "checkpoint-read"},
         )
 
@@ -254,15 +254,16 @@ def test_mcp_advisor_flags_and_uncertain_sync_receipt(tmp_path, monkeypatch):
 
         request(1, "initialize", {"clientInfo": {"name": "dsh"}})
         arguments = {
-            "action": "start", "workflow": "model-advisor", "campaign_id": "run-7",
-            "params": {"model": "/models/checkpoint", "host": "checkpoint-host", "target": "compute-host",
-                       "sync": True, "force_local": True, "no_auto_calibration": True, "state_dir": str(campaigns)},
+            "action": "start", "workflow": "calibrate-stack", "campaign_id": "run-7",
+            "params": {"framework": "vllm-ascend@0.11", "sku": "Ascend910B4-1", "profile": "quick",
+                       "host": "other-host", "target": "compute-host", "sync": True,
+                       "enable_phase_b": True, "state_dir": str(campaigns)},
         }
-        assert "--no-auto-calibration" in server._build_workflow_cli_flags("model-advisor", arguments["params"])
+        assert "--enable-phase-b" in server._build_workflow_cli_flags("calibrate-stack", arguments["params"])
         conflict = request(2, "tools/call", {"name": "mindie_workflow", "arguments": arguments})
         assert conflict["isError"]
         conflict_body = _tool_result(conflict)
-        assert conflict_body["error_code"] == "CONFLICTING_TARGET_FLAGS", conflict_body
+        assert conflict_body["error_code"] == "invalid_argument", conflict_body
         assert "compute-host" in conflict_body["message"]
 
         # Give the valid request fresh capacity evidence without relying on the farm's local swap.
@@ -272,7 +273,7 @@ def test_mcp_advisor_flags_and_uncertain_sync_receipt(tmp_path, monkeypatch):
             probed_at=probe_time.isoformat(), latency_ms=1, cpu_cores=32,
             memory_total_mb=65536, memory_avail_mb=32768,
         ),), probe_time.timestamp())
-        arguments["params"]["force_local"] = False
+        arguments["params"].pop("host")
         response = request(3, "tools/call", {"name": "mindie_workflow", "arguments": arguments})
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0, stderr.result(timeout=5)
@@ -309,7 +310,7 @@ def test_mcp_watchdog_flushes_once_before_sending_timeout(tmp_path):
     out = Output()
     register_trace_sink(snapshots.append)
     try:
-        srv = _rpc_server({"action": "start", "workflow": "model-advisor"}, out, data_home=tmp_path,
+        srv = _rpc_server({"action": "start", "workflow": "calibrate-stack"}, out, data_home=tmp_path,
                           workflow_handler=blocked, watchdog_override_s=(0.05, 0.15), eof_drain_s=1)
         assert srv.serve() == 0
     finally:

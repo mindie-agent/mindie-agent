@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Literal, Protocol
 
 from mindie_agent.sim.ir.bindings import OpFamilyId, domain_id_text
@@ -257,7 +258,7 @@ def _role_from_name_category(name: str, category: str) -> str:
 def role_from_category(category: str) -> str:
     """Map a declared quant category to its dense projection role."""
     name = str(category or "").strip().lower()
-    if name in {"mla.q_a", "mla.q_b", "mla.q_proj", "mla.kv_a", "mla.g", "attn.qkv", "attn.gate"}:
+    if name in {"mla.q_a", "mla.qkv_a", "mla.q_b", "mla.q_proj", "mla.kv_a", "mla.g", "attn.qkv", "attn.gate"}:
         return ROLE_ATTENTION_INPUT
     if name in {"attn.o", "mla.o", "mla.o_a", "mla.o_b"}:
         return ROLE_ATTENTION_OUTPUT
@@ -354,11 +355,29 @@ def parameter_node(
     )
 
 
+_VISION_SEMANTIC_PARAM_NAMES = MappingProxyType({
+    "vision_patch_embedding": "vision_patch",
+    "vision_position_embedding": "vision_pos",
+    "vision_qkv_projection": "vision_qkv",
+    "vision_output_projection": "vision_wo",
+    "vision_mlp_fc0": "vision_fc0",
+    "vision_mlp_fc1": "vision_fc1",
+})
+_FAMILY_PARAM_TERMS = MappingProxyType({
+    "qkv_projection": "qkv",
+    "output_projection": "o_proj",
+    "gate_up_projection": "gate_up",
+    "down_projection": "down",
+    "logits": "lm_head",
+    "lm_head": "lm_head",
+    "embedding": "embedding",
+})
+
+
 def linear_parameter_metadata(
-    op_id: str, category: str, *, layer: int, scope: str = "body", family: str = "",
+    term_name: str, category: str, *, layer: int, scope: str = "body", family: str = "", instance_tag: str = "",
 ) -> tuple[tuple[str, str], ...]:
-    name = op_id.rsplit(":", 1)[-1]
-    leaf = name.rsplit(".", 1)[-1]
+    leaf = term_name
     scope = _SCOPES.get(scope, scope)
     if scope == "body":
         if family in {"logits", "lm_head"}:
@@ -366,16 +385,20 @@ def linear_parameter_metadata(
         elif family == "embedding":
             scope, leaf = "embed", "embedding"
     if scope == "vision":
-        leaf = {
+        vision_leaf_map = {
             "patch_embed": "vision_patch", "pos_embed": "vision_pos", "qkv": "vision_qkv",
             "wo": "vision_wo", "fc0": "vision_fc0", "fc1": "vision_fc1",
-        }.get(leaf, leaf)
+            **_VISION_SEMANTIC_PARAM_NAMES,
+        }
+        mapped_leaf = vision_leaf_map.get(leaf)
+        if mapped_leaf is not None:
+            leaf = mapped_leaf
     if category in _ATTENTION_PARAMETER_NAMES and (leaf == "out" or category.startswith("gdn.")):
         leaf = _ATTENTION_PARAMETER_NAMES[category]
     if category.startswith("kda."):
         leaf = "kda_" + category.removeprefix("kda.")
     if category in {"vision", "projector", "dit"}:
-        role = projection_role(EMPTY_SLOT, name, category=category, scope=scope)
+        role = projection_role(EMPTY_SLOT, term_name, category=category, scope=scope)
     else:
         role = projection_role(EMPTY_SLOT, leaf, category=category, scope=scope)
     if role.startswith("dense_mlp.") and leaf in {"gate", "up", "gate_up", "down"}:
@@ -383,13 +406,8 @@ def linear_parameter_metadata(
     elif role.startswith("moe.shared.") and leaf in {"gate", "up", "gate_up", "down"}:
         leaf = f"shared_{leaf}"
     instance = "*" if scope in {"head", "embed"} else f"l{layer}"
-    if scope == "diffusion":
-        if name.startswith("dit.final.") or leaf == "noise_prediction":
-            instance = "*"
-        elif ".dual.image." in name:
-            instance += ".img"
-        elif ".dual.text." in name:
-            instance += ".txt"
+    if instance_tag:
+        instance = instance_tag
     elif scope == "vision" and (role in {LinearRole.VISION_PATCH, LinearRole.EMBEDDING,
                                          LinearRole.MULTIMODAL_PROJECTOR}):
         instance = "*"
@@ -397,8 +415,9 @@ def linear_parameter_metadata(
 
 
 def _tagged_parameter_execution(
-    op_id: str, family: str, layer: int, *, is_draft: bool, quant: OpQuantContract,
+    term_name: str, family: str, layer: int, *, is_draft: bool, quant: OpQuantContract,
     execution: OpExecutionContract, scope: str = "body", category: str = "",
+    op_role: str = "", instance_tag: str = "",
 ) -> Slot[OpExecutionContract]:
     lowering, token_work = execution.lowering, execution.token_work
     if lowering.linear_role.present and token_work.parameter_id.present:
@@ -407,13 +426,24 @@ def _tagged_parameter_execution(
         return EMPTY_SLOT
     if not category and execution.matrix.present:
         category = domain_id_text(execution.matrix.value.quant_category)
-    if op_id.startswith("draft") or is_draft:
+    sem_fam = domain_id_text(lowering.semantic_family)
+    if is_draft or op_role == "draft":
         scope = "draft"
-    elif op_id.startswith(("vision", "media")) or category in {"vision", "projector"}:
+    elif (
+        op_role == "vision_encode" or category in {"vision", "projector", "vision_pos"}
+        or family.startswith("vision") or sem_fam.startswith(("vision", "media", "aligner")) or "merger" in sem_fam
+    ):
         scope = "vision"
-    elif op_id.startswith("dit.") or category == "dit":
+    elif op_role == "denoise" or category == "dit" or sem_fam.startswith("dit"):
         scope = "diffusion"
-    (_, role), (_, parameter) = linear_parameter_metadata(op_id, category, layer=layer, scope=scope, family=family)
+    sem_leaf_val = _VISION_SEMANTIC_PARAM_NAMES.get(sem_fam)
+    sem_leaf = "" if sem_leaf_val is None else sem_leaf_val
+    fam_term_val = _FAMILY_PARAM_TERMS.get(family)
+    fam_term = family if fam_term_val is None else fam_term_val
+    effective_term = term_name or sem_leaf or sem_fam or fam_term
+    (_, role), (_, parameter) = linear_parameter_metadata(
+        effective_term, category, layer=layer, scope=scope, family=family, instance_tag=instance_tag,
+    )
     return Slot.of(replace(
         execution,
         lowering=lowering if lowering.linear_role.present else replace(lowering, linear_role=Slot.of(OpFamilyId(role))),
@@ -423,7 +453,21 @@ def _tagged_parameter_execution(
 
 def _tag_parameter_node(node: LogicalOpNode, *, scope: str = "body", category: str = "") -> LogicalOpNode:
     """Attach semantic linear role and parameter identity directly on a pure SSA node."""
-    updated = _tagged_parameter_execution(node.op_id, node.semantic_kind, node.layer_idx, is_draft=node.role == "draft", quant=node.quant, execution=node.execution, scope=scope, category=category)
+    low, tw, moe = node.execution.lowering, node.execution.token_work, node.execution.moe
+    sem_fam = domain_id_text(low.semantic_family)
+    lr = domain_id_text(low.linear_role)
+    ffn = moe.ffn_role.text_or("")
+    emb = tw.embedding_role.text_or("")
+    sem_hint_val = _VISION_SEMANTIC_PARAM_NAMES.get(sem_fam)
+    sem_hint = "" if sem_hint_val is None else sem_hint_val
+    sk_hint_val = _FAMILY_PARAM_TERMS.get(node.semantic_kind)
+    sk_hint = "" if sk_hint_val is None else sk_hint_val
+    hint = lr or sem_hint or sem_fam or ffn or emb or sk_hint
+    inst = "*" if (node.role == "denoise" and node.layer_idx < 0) else ""
+    updated = _tagged_parameter_execution(
+        hint, node.semantic_kind, node.layer_idx, is_draft=node.role == "draft", quant=node.quant,
+        execution=node.execution, scope=scope, category=category, op_role=node.role, instance_tag=inst,
+    )
     return replace(node, execution=updated.value) if updated.present else node
 
 

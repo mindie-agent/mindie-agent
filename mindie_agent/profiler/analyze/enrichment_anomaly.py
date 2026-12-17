@@ -51,12 +51,11 @@ from .anomaly_discovery import (
 )
 from .measured_supply import (
     SELECTION_LIMITATION_CODES,
-    MatrixSupplyAccumulator,
     is_matrix_supply_event,
     measured_supply_event_record,
 )
 from .measured_supply_sparse import SparseSupplyAccumulator, build_measured_supply_summary
-from .measured_supply_summary import PmuEventDeduplicator
+from .measured_supply_summary import MatrixSupplyAccumulator, PmuEventDeduplicator
 from .pmu_derivation import derive_pmu_evidence, metric_units
 from .wait_provenance import attach_wait_anchor
 

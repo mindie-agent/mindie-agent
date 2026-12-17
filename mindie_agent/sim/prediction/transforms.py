@@ -12,12 +12,12 @@
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import (
     ResolvedFeaturePlan,
     op_contracts,
@@ -74,7 +74,103 @@ _STATIC_ROLE_BY_CATEGORY: Mapping[str, str] = MappingProxyType({
     "mla.q_a": "mla.q_a_proj", "mla.kv_a": "mla.kv_a_proj_with_mqa",
     "mla.q_b": "mla.q_b_proj", "mla.o": "mla.o_proj", "indexer.wq": "mla.q_b_proj",
 })
-_PHASE_DEP = re.compile(r"^(.*)\.(?:prefill|decode)_(\d+)(?:\.(.*))?$")
+_NORM_SEMANTIC_KINDS = frozenset({"rmsnorm", "add_rmsnorm", "layernorm", "rmsnorm_quant", "add_rmsnorm_quant"})
+_ATTN_SEMANTIC_KINDS = frozenset({"mla", "attention", "paged_attention", "flash_attention", "latent_attention", "dsa", "compressed_attention"})
+_COMPRESSED_STORE_SEMANTIC_KINDS = frozenset({"cache_store", "kv_cache_write"})
+
+
+def _node_linear_role(node: LogicalOpNode) -> str:
+    return domain_id_text(node.execution.lowering.linear_role) or domain_id_text(node.logical_attrs.linear_role)
+
+
+def _wire_dsa_kv_stream_mhc_controls(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]:
+    by_id = {n.op_id: n for n in nodes}
+    hc_by_root: dict[str, str] = {}
+    for n in nodes:
+        if n.stream != "dsa_kv_stream":
+            continue
+        for dep in n.data_deps:
+            norm = by_id.get(dep)
+            if norm is None or norm.stream == "dsa_kv_stream" or norm.semantic_kind not in _NORM_SEMANTIC_KINDS:
+                continue
+            if not norm.data_deps:
+                continue
+            hc = by_id.get(norm.data_deps[0])
+            if hc is not None and hc.semantic_kind == "mhc" and hc.layer_idx == n.layer_idx and hc.stage == n.stage:
+                hc_by_root[n.op_id] = hc.op_id
+                break
+    if not hc_by_root:
+        return nodes
+    return tuple(
+        _append_control_deps_logical(n, (hc_by_root[n.op_id],)) if n.op_id in hc_by_root else n
+        for n in nodes
+    )
+
+
+def _wire_dsa_kv_stream_joins(nodes: tuple[LogicalOpNode, ...]) -> tuple[LogicalOpNode, ...]:
+    groups: dict[tuple[int, int, str], list[LogicalOpNode]] = {}
+    for n in nodes:
+        if n.stream == "dsa_kv_stream":
+            groups.setdefault((n.stage, n.layer_idx, n.role), []).append(n)
+    if not groups:
+        return nodes
+    tails: dict[tuple[int, int, str], list[str]] = {}
+    for gkey, gnodes in groups.items():
+        g_ids = {n.op_id for n in gnodes}
+        non_weight_ids: set[str] = set()
+        store_ids: list[str] = []
+        for n in gnodes:
+            if n.semantic_kind in _COMPRESSED_STORE_SEMANTIC_KINDS:
+                store_ids.append(n.op_id)
+                non_weight_ids.add(n.op_id)
+            elif _node_linear_role(n) == "mla.kv_a" or n.semantic_kind == "rotary" or domain_id_text(n.logical_attrs.native_kind) == cann_symbols.Compressor:
+                non_weight_ids.add(n.op_id)
+        # Propagate forward from kv_a/compressor and backward into cache_store within dsa_kv_stream
+        # so the remaining branch (if any) is solely the indexer weight subchain.
+        changed = True
+        while changed:
+            changed = False
+            for n in gnodes:
+                if n.op_id in non_weight_ids:
+                    for dep in n.data_deps:
+                        if dep in g_ids and dep not in non_weight_ids:
+                            non_weight_ids.add(dep)
+                            changed = True
+                elif any(dep in non_weight_ids for dep in n.data_deps):
+                    non_weight_ids.add(n.op_id)
+                    changed = True
+        consumed_in_group = {dep for n in gnodes for dep in n.data_deps if dep in g_ids}
+        weight_tails = [
+            n.op_id for n in gnodes
+            if n.op_id not in non_weight_ids and n.op_id not in consumed_in_group
+            and n.semantic_kind in {"gemm", "cast", "elementwise", "mul", "view"}
+        ]
+        layer_tails: list[str] = [*store_ids, *weight_tails[-1:]]
+        if layer_tails:
+            tails[gkey] = layer_tails
+    if not tails:
+        return nodes
+    attn_ids = {n.op_id for n in nodes if n.semantic_kind in _ATTN_SEMANTIC_KINDS}
+    inv_groups = {
+        (n.stage, n.layer_idx, n.role)
+        for n in nodes
+        if n.stream != "dsa_kv_stream" and n.semantic_kind == "rotary" and any(d in attn_ids for d in n.data_deps)
+    }
+    seen: set[tuple[int, int, str]] = set()
+    joined: list[LogicalOpNode] = []
+    for n in nodes:
+        gkey = (n.stage, n.layer_idx, n.role)
+        if gkey in tails and gkey not in seen and n.stream != "dsa_kv_stream":
+            is_target = (
+                (n.semantic_kind == "rotary" and any(d in attn_ids for d in n.data_deps))
+                if gkey in inv_groups
+                else (_node_linear_role(n) in {"mla.o_a", "mla.o"})
+            )
+            if is_target:
+                seen.add(gkey)
+                n = _append_control_deps_logical(n, tails[gkey])
+        joined.append(n)
+    return tuple(joined)
 _SCALE_PORTS = frozenset({"activation_scales", "scale"})
 _NON_ACTIVATION_PORTS = frozenset({"activation_scales", "scale", "group_list"})
 _ROUTING_OUTPUT_PORTS = frozenset({"weights", "probs", "ids", "expert_idx", "inverse_indices", "group_list"})
@@ -237,7 +333,8 @@ def _resolve_matmul_input_logical(
             raise ModelingError("activation_concat_requires_native_tensor_shape")
         logical, storage, joined = *_row_shape_logical(node, view.value.shape.value), True
     elif not joined and not payload_prod and len(act_deps) > 1 and (
-        _PHASE_DEP.fullmatch(dep) or (node.role == "mixed" and domain_id_text(node.execution.matrix.value_or(op_extended_contracts.MatrixExecutionDeclaration()).quant_category) == "mla.o")
+        {"prefill", "decode"} <= {by_id[d].role for d in act_deps if d in by_id}
+        or (node.role == "mixed" and domain_id_text(node.execution.matrix.value_or(op_extended_contracts.MatrixExecutionDeclaration()).quant_category) == "mla.o")
     ):
         joined = all(by_id.get(d) is not None and bool(by_id[d].logical_outputs) for d in dict.fromkeys(act_deps, False))
     strides: tuple[int, ...]
@@ -327,7 +424,7 @@ def activation_quantization_logical(
         {m.value for it in nodes if it.execution.lowering.native_call.present
          and "MlaPreprocess" in it.execution.lowering.native_call.value.native_kinds
          for sg in it.execution.lowering.structure_subgraphs
-         if sg.role.text_or("") == "mla_prolog" and sg.key.endswith(".mla_prolog") for m in sg.member_ids}
+         if sg.role.text_or("") == "mla_prolog" for m in sg.member_ids}
         if static_roles else set()
     )
     for node in nodes:
@@ -464,41 +561,14 @@ def insert_representations_logical(nodes: Sequence[LogicalOpNode], runtime: Soft
         for n in nodes
     )
     if any(n.stream == "dsa_kv_stream" for n in result):
-        by_id = {n.op_id: n for n in result}
-        result = tuple(
-            _append_control_deps_logical(n, (hc_id,))
-            if (n.stream == "dsa_kv_stream" and n.op_id.endswith((".kv_a", ".index_weights", ".compress_input_cast", ".compress_values", ".compress_gates"))
-                and (norm := by_id.get(f"{n.op_id.rsplit('.', 1)[0]}.norm1")) is not None and norm.data_deps
-                and (hc_id := norm.data_deps[0]).endswith(".attention.hc_mix") and hc_id in by_id)
-            else n for n in result
-        )
+        result = _wire_dsa_kv_stream_mhc_controls(result)
     static_roles = frozenset(k.removeprefix(_STATIC_ACT_QUANT_PREFIX) for k, v in runtime.tensor_layouts.items()
                              if isinstance(k, str) and k.startswith(_STATIC_ACT_QUANT_PREFIX) and v == "static_per_tensor")
     for name in runtime.lowering_passes:
         if name == "activation_quantization":
             result, inserted = activation_quantization_logical(result, source_dtype, static_roles=static_roles), True
     if any(n.stream == "dsa_kv_stream" for n in result):
-        tails: dict[str, list[str]] = {}
-        weights: dict[str, str] = {}
-        for n in result:
-            if n.stream == "dsa_kv_stream":
-                pfx, _, sfx = n.op_id.rpartition(".")
-                if sfx in {"index_weights", "index_weights_fp32", "index_weights_fp16", "index_weights_scale"}:
-                    weights[pfx] = n.op_id
-                elif sfx in {"kv_store", "compressed_store"}:
-                    tails.setdefault(pfx, []).append(n.op_id)
-        for pfx, w_id in weights.items():
-            tails.setdefault(pfx, []).append(w_id)
-        if tails:
-            has_inv = {n.op_id.rpartition(".")[0] for n in result if n.op_id.endswith(".output_inverse_rotary")}
-            seen, joined = set[str](), list[LogicalOpNode]()
-            for n in result:
-                pfx, _, sfx = n.op_id.rpartition(".")
-                if (sfx == "output_inverse_rotary" if pfx in has_inv else sfx in {"grouped_output_a", "o_proj"}) and pfx in tails and pfx not in seen:
-                    seen.add(pfx)
-                    n = _append_control_deps_logical(n, tails[pfx])
-                joined.append(n)
-            result = tuple(joined)
+        result = _wire_dsa_kv_stream_joins(result)
     return result, inserted
 
 

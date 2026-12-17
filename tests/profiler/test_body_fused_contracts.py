@@ -16,7 +16,6 @@ from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.contracts.fusion import (
     KIMI_NORM_GATE,
     NORM_GATE,

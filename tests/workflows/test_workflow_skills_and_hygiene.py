@@ -8,15 +8,15 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Verify workflow skill metadata, architecture links, and retirement of obsolete scripts.
+"""Verify workflow subtraction, active guides hygiene, and retirement of obsolete scripts.
 
 [Role] Enforce three static documentation and source-tree invariants:
   1. None of the 95 retired scripts from the removal inventory exist under
      `scripts/` or `tools/`, while all 6 governed `scripts/ci/sim/*` files remain intact.
-  2. The workflow skill meets its line budget, declares valid frontmatter, and documents
-     each workflow listed by the workflow API.
-  3. The skill and architecture docs pass publication hygiene checks and the architecture
-     page links to the governed Sim architecture document.
+  2. The retired workflow guide (`mindie_agent/_guides/workflows.md`) and removed workflow
+     wrappers stay absent while `calibrate-stack` remains the sole workflow in `WorkflowType`.
+  3. All active guides (`mindie_agent/_guides/*.md`), `skills/mindie-swarm/SKILL.md`, and
+     architecture docs pass publication hygiene checks and link cleanly to Sim architecture docs.
 [Invariants] Strictly read-only Tier 0 static checks; zero subprocesses, zero disk writes,
 zero `torch`/`torch_npu` imports.
 [Timeouts & Locks] Pure filesystem reads (<0.1s); zero locks.
@@ -29,15 +29,15 @@ import re
 from pathlib import Path
 
 import pytest
-import yaml
+from mindie_agent.cli.guide import GUIDE_TOPICS, load_guide
 from mindie_agent.workflows.api import WorkflowType
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SKILL_PATH = REPO_ROOT / "skills" / "mindie-workflows" / "SKILL.md"
+WORKFLOW_GUIDE_PATH = REPO_ROOT / "mindie_agent" / "_guides" / "workflows.md"
+ACTIVE_GUIDES_DIR = REPO_ROOT / "mindie_agent" / "_guides"
+SWARM_SKILL_PATH = REPO_ROOT / "skills" / "mindie-swarm" / "SKILL.md"
 ARCH_DOC_PATH = REPO_ROOT / "docs" / "architecture.md"
 SIM_ARCH_DOC_PATH = REPO_ROOT / "docs" / "architecture" / "mindie-sim.md"
-
-MAX_SKILL_LINES: int = 120
 
 BANNED_ENT004_RE = re.compile(
     r"(?:--ca-bundle|--airgap|--bundle-dir|\bHTTPS_PROXY\b|\bHTTP_PROXY\b|\bSSL_CERT_FILE\b|"
@@ -50,7 +50,6 @@ INTERNAL_CLUSTER_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-WORKFLOW_HEADING_RE = re.compile(r"^\d+\. \*\*.*\(`([a-z-]+)`\)\*\*$", re.MULTILINE)
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]\n]+\]\(([^()\n]+)\)")
 
 # Exhaustive 44 Category-C retired scripts from Blueprint 02 §1.3 (rows 52-95).
@@ -163,26 +162,42 @@ def _read_publication(path: Path) -> str:
 
 @pytest.mark.tier0
 def test_phase_b_skill_md_sections_budgets_and_hygiene() -> None:
-    publication_text = _read_publication(SKILL_PATH)
-    lines = publication_text.splitlines()
-    assert len(lines) <= MAX_SKILL_LINES, (
-        f"skills/mindie-workflows/SKILL.md has {len(lines)} lines (limit <= {MAX_SKILL_LINES})"
+    assert not (REPO_ROOT / "skills" / "mindie-workflows").exists(), (
+        "skills/mindie-workflows/ must remain absent"
     )
+    assert not WORKFLOW_GUIDE_PATH.exists(), (
+        "mindie_agent/_guides/workflows.md was removed in the workflow subtraction refactor"
+    )
+    assert [workflow.value for workflow in WorkflowType] == ["calibrate-stack"]
+    guide_names = {name for name, _ in GUIDE_TOPICS}
+    assert "workflows" not in guide_names
+    with pytest.raises(ValueError, match="Unknown guide topic"):
+        load_guide("workflows")
 
-    assert lines and lines[0] == "---", "SKILL.md must open with a YAML frontmatter delimiter"
-    assert "---" in lines[1:], "SKILL.md must close its YAML frontmatter"
-    end_fm = lines.index("---", 1)
-    frontmatter = yaml.safe_load("\n".join(lines[1:end_fm]))
-    assert isinstance(frontmatter, dict)
-    assert frontmatter["name"] == SKILL_PATH.parent.name
-    description = frontmatter["description"]
-    assert isinstance(description, str) and description.strip()
+    for guide_name in sorted(guide_names):
+        publication_text = _read_publication(ACTIVE_GUIDES_DIR / f"{guide_name}.md")
+        assert publication_text == load_guide(guide_name)
+        assert BANNED_ENT004_RE.search(publication_text) is None, (
+            f"Banned ENT004 token found in {guide_name} guide"
+        )
+        for retired_ref in (
+            "guide show workflows",
+            "model-advisor",
+            "profile-capture",
+            "model-ceiling",
+        ):
+            assert retired_ref not in publication_text, (
+                f"Retired workflow guidance {retired_ref!r} leaked into {guide_name} guide"
+            )
 
-    headings = WORKFLOW_HEADING_RE.findall("\n".join(lines[end_fm + 1:]))
-    assert sorted(headings) == sorted(workflow.value for workflow in WorkflowType)
-    assert BANNED_ENT004_RE.search(publication_text) is None, "Banned ENT004 token found in SKILL.md"
+    swarm_text = _read_publication(SWARM_SKILL_PATH)
+    assert BANNED_ENT004_RE.search(swarm_text) is None, "Banned ENT004 token found in mindie-swarm skill"
+    for retired_ref in ("guide show workflows", "model-advisor", "profile-capture", "model-ceiling"):
+        assert retired_ref not in swarm_text, (
+            f"Retired workflow guidance {retired_ref!r} leaked into mindie-swarm skill"
+        )
     for banned_jargon in ("DEV-ZERO-CTX", "S-EXIT-1", "Phase A", "Phase B", "HAR-33", "use_sim=False"):
-        assert banned_jargon not in publication_text, f"Internal jargon {banned_jargon!r} leaked into SKILL.md"
+        assert banned_jargon not in swarm_text, f"Internal jargon {banned_jargon!r} leaked into mindie-swarm skill"
 
 
 @pytest.mark.tier0
@@ -190,4 +205,5 @@ def test_architecture_md_links_to_governed_sim_architecture() -> None:
     publication_text = _read_publication(ARCH_DOC_PATH)
     assert SIM_ARCH_DOC_PATH.is_file(), f"Missing mindie-sim architecture doc: {SIM_ARCH_DOC_PATH}"
     links = MARKDOWN_LINK_RE.findall(publication_text)
-    assert SIM_ARCH_DOC_PATH.relative_to(ARCH_DOC_PATH.parent).as_posix() in links
+    normalized_links = {link[2:] if link.startswith("./") else link for link in links}
+    assert SIM_ARCH_DOC_PATH.relative_to(ARCH_DOC_PATH.parent).as_posix() in normalized_links

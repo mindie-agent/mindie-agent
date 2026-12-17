@@ -12,7 +12,6 @@
   "mcpServers": "./.mcp.json",
   "skills": [
     "./skills/mindie-agent",
-    "./skills/mindie-optimize",
-    "./skills/mindie-workflows"
+    "./skills/mindie-swarm"
   ]
 }

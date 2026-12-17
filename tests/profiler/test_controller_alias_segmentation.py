@@ -15,7 +15,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.sources.normalized import kernel_rows, shapes
 
 pytestmark = pytest.mark.archive_integration

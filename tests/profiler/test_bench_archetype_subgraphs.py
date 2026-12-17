@@ -950,7 +950,16 @@ def test_detach_recurses_into_tuples_and_lists(cpu_torch):
 
 
 def test_same_outputs_rejects_shape_mismatch_and_allclose_errors(cpu_torch):
-    torch = cpu_torch
+    from tests.gates.isolated_python import check_in_fresh_python
+
+    # Torch initializes a process-lifetime compilation workspace on meta dispatch.
+    check_in_fresh_python(
+        "from tests.profiler.test_bench_archetype_subgraphs import _check_outputs; _check_outputs()"
+    )
+
+
+def _check_outputs():
+    import torch
     assert (
         subgraph_runtime._same_outputs(
             (torch.zeros(1), torch.zeros(2)), (torch.zeros(1), torch.zeros(3)), torch

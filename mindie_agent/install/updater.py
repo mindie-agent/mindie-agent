@@ -131,6 +131,7 @@ __all__ = (
     "UpdateApplyResult",
     "UpdateCheckResult",
     "UpdateState",
+    "apply_install_hosts_in_slot",
     "apply_update",
     "backoff_seconds",
     "build_candidate_slot",
@@ -1057,6 +1058,7 @@ def build_candidate_slot(
                 "pip",
                 "install",
                 "--offline",
+                "--no-cache",
                 "--no-python-downloads",
                 "--native-tls",
                 "--python",
@@ -1141,6 +1143,7 @@ def build_candidate_slot(
                         "-m",
                         "pip",
                         "install",
+                        "--no-cache-dir",
                         "--no-index",
                         "--find-links",
                         str(wh_path),
@@ -1341,6 +1344,7 @@ def probe_slot_interpreter(
                 ),
                 deadline=Deadline.from_timeout(budget_s, cleanup_grace_s=0.1),
                 env_overrides=env,
+                env_unset=("MINDIE_SHIM_ACTIVE_SLOT", "MINDIE_GENERATION_DIR", "MINDIE_INUSE_FD"),
                 max_capture_bytes=64 * 1024,
             )
         )
@@ -1438,6 +1442,7 @@ def probe_candidate_slot(
                 ),
                 deadline=Deadline.from_timeout(probe_b_budget_s, cleanup_grace_s=0.1),
                 env_overrides=env,
+                env_unset=("MINDIE_SHIM_ACTIVE_SLOT", "MINDIE_GENERATION_DIR", "MINDIE_INUSE_FD"),
                 stdin_bytes=_PROBE_MCP_STDIN,
                 max_capture_bytes=256 * 1024,
             )
@@ -1961,6 +1966,277 @@ def _capture_host_refresh(data_home: Path, platform_kind: PlatformKind | None) -
     return tuple(targets)
 
 
+_HOST_REFRESH_DELEGATED_ENV = "_MINDIE_HOST_REFRESH_DELEGATED"
+
+_SLOT_HOST_REFRESH_CODE = (
+    "import contextlib, json, sys\n"
+    "from pathlib import Path\n"
+    "from mindie_agent.core.outcome import Deadline\n"
+    "from mindie_agent.core.platform import PlatformKind\n"
+    "from mindie_agent.install.updater import (\n"
+    "    PendingHostRefresh, _HostRefreshTarget, _refresh_registered_hosts,\n"
+    ")\n"
+    "req = json.loads(sys.stdin.read())\n"
+    "plat = PlatformKind(req['platform_kind']) if req['platform_kind'] is not None else None\n"
+    "pending = PendingHostRefresh(\n"
+    "    req['slot_id'],\n"
+    "    int(req['channel_revision']),\n"
+    "    tuple(_HostRefreshTarget(t['host_id'], t['surface']) for t in req['targets']),\n"
+    ")\n"
+    "real_out = sys.stdout\n"
+    "with contextlib.redirect_stdout(sys.stderr):\n"
+    "    res = _refresh_registered_hosts(\n"
+    "        data_home=Path(req['data_home']),\n"
+    "        shim_path=Path(req['shim_path']),\n"
+    "        signed_python=Path(req['signed_python']),\n"
+    "        pending=pending,\n"
+    "        platform_kind=plat,\n"
+    "        deadline=Deadline.from_timeout(max(1.0, float(req['remaining_s'])), cleanup_grace_s=1.0),\n"
+    "    )\n"
+    "payload = {\n"
+    "    'registry_error': res.registry_error,\n"
+    "    'receipts': [\n"
+    "        {\n"
+    "            'host_id': r.host_id,\n"
+    "            'outcome': r.outcome.value,\n"
+    "            'written_paths': [str(p) for p in r.written_paths],\n"
+    "            'verified': r.verified,\n"
+    "            'message': r.message,\n"
+    "            'receipt_unconfirmed': r.receipt_unconfirmed,\n"
+    "            'receipt_warning': r.receipt_warning,\n"
+    "            'native_discovery': r.native_discovery,\n"
+    "            'skipped': r.skipped,\n"
+    "        }\n"
+    "        for r in res.receipts\n"
+    "    ],\n"
+    "}\n"
+    "real_out.write(json.dumps(payload, ensure_ascii=False) + '\\n')\n"
+    "real_out.flush()\n"
+)
+
+_SLOT_INSTALL_HOSTS_CODE = (
+    "import contextlib, json, sys\n"
+    "from pathlib import Path\n"
+    "from mindie_agent.core.observability import record_degraded\n"
+    "from mindie_agent.core.outcome import Deadline, MindieCoreError, OutcomeState\n"
+    "from mindie_agent.core.platform import PlatformKind\n"
+    "from mindie_agent.install.api import HostInstallReceipt\n"
+    "from mindie_agent.install.hosts import get_host_installers\n"
+    "req = json.loads(sys.stdin.read())\n"
+    "plat = PlatformKind(req['platform_kind']) if req['platform_kind'] is not None else None\n"
+    "shim_path = Path(req['shim_path'])\n"
+    "signed_python = Path(req['signed_python'])\n"
+    "surface = str(req['surface'])\n"
+    "deadline = Deadline.from_timeout(max(1.0, float(req['remaining_s'])), cleanup_grace_s=1.0)\n"
+    "real_out = sys.stdout\n"
+    "receipts = []\n"
+    "with contextlib.redirect_stdout(sys.stderr):\n"
+    "    drivers = get_host_installers(platform_kind=plat)\n"
+    "    for hid in req['host_ids']:\n"
+    "        if deadline.is_expired():\n"
+    "            receipt = HostInstallReceipt(hid, OutcomeState.UNKNOWN, (), False, 'Host registration deadline expired.')\n"
+    "        else:\n"
+    "            try:\n"
+    "                drv = drivers[hid]\n"
+    "                det = drv.detect()\n"
+    "                plan = drv.plan(det, shim_path=shim_path, signed_python=signed_python, surface=surface)\n"
+    "                receipt = drv.apply(plan, deadline=deadline)\n"
+    "            except TimeoutError as exc:\n"
+    "                record_degraded('INSTALL_HOST_REGISTRATION_TIMEOUT', f'{hid}: {exc}')\n"
+    "                receipt = HostInstallReceipt(hid, OutcomeState.UNKNOWN, (), False, str(exc))\n"
+    "            except (OSError, MindieCoreError, ValueError, KeyError) as exc:\n"
+    "                receipt = HostInstallReceipt(hid, OutcomeState.FAILED, (), False, str(exc))\n"
+    "        receipts.append(receipt)\n"
+    "payload = {\n"
+    "    'registry_error': None,\n"
+    "    'receipts': [\n"
+    "        {\n"
+    "            'host_id': r.host_id,\n"
+    "            'outcome': r.outcome.value,\n"
+    "            'written_paths': [str(p) for p in r.written_paths],\n"
+    "            'verified': r.verified,\n"
+    "            'message': r.message,\n"
+    "            'receipt_unconfirmed': r.receipt_unconfirmed,\n"
+    "            'receipt_warning': r.receipt_warning,\n"
+    "            'native_discovery': r.native_discovery,\n"
+    "            'skipped': r.skipped,\n"
+    "        }\n"
+    "        for r in receipts\n"
+    "    ],\n"
+    "}\n"
+    "real_out.write(json.dumps(payload, ensure_ascii=False) + '\\n')\n"
+    "real_out.flush()\n"
+)
+
+
+def _slot_install_package_root(slot_dir: Path) -> Path | None:
+    """Return a slot's installed `mindie_agent` dir when it ships the full install modules."""
+    ready_ok, _ = _validate_slot_ready_marker(slot_dir)
+    if not ready_ok:
+        return None
+    ready = _read_slot_ready_marker(slot_dir)
+    if ready is not None:
+        pkg_root = (slot_dir / ready["pkg"]).parent
+    else:
+        hits = sorted((slot_dir / ".venv").rglob("mindie_agent/__init__.py"))
+        if not hits:
+            return None
+        pkg_root = hits[0].parent
+    if not (pkg_root / "install" / "updater.py").is_file() or not (pkg_root / "install" / "hosts.py").is_file():
+        return None
+    return pkg_root.resolve()
+
+
+def _slot_refresh_python(
+    data_home: Path,
+    slot_id: str,
+    platform_kind: PlatformKind | None,
+) -> tuple[Path, Path] | None:
+    """Return `(slot_dir, slot_python)` when host refresh must delegate to the activated slot."""
+    if os.environ.get(_HOST_REFRESH_DELEGATED_ENV) == slot_id:
+        return None
+    slot_dir = _runtime_paths(data_home)[1] / slot_id
+    slot_pkg_root = _slot_install_package_root(slot_dir)
+    if slot_pkg_root is None:
+        return None
+    current_pkg_root = Path(__file__).resolve().parents[1]
+    if slot_pkg_root == current_pkg_root:
+        return None
+    plat = current_platform() if platform_kind is None else platform_kind
+    cand_py = slot_python_path(slot_dir, platform_kind=plat)
+    if not cand_py.is_file():
+        return None
+    return slot_dir, cand_py
+
+
+def _decode_host_refresh_payload(raw_bytes: bytes) -> HostRefreshResult:
+    raw = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    if not isinstance(raw, dict):
+        raise ValueError("Host refresh payload is not a JSON object.")
+    reg_err_obj = raw["registry_error"]
+    if reg_err_obj is not None and not isinstance(reg_err_obj, str):
+        raise ValueError("Invalid registry_error field.")
+    raw_receipts = raw["receipts"]
+    if not isinstance(raw_receipts, list):
+        raise ValueError("Invalid receipts list.")
+    receipts: list[HostInstallReceipt] = []
+    for item in raw_receipts:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid host receipt entry.")
+        host_id = item["host_id"]
+        if host_id not in ALL_HOST_IDS:
+            raise ValueError(f"Unknown host_id {host_id!r} in delegated receipt.")
+        raw_paths = item["written_paths"]
+        if not isinstance(raw_paths, list) or any(not isinstance(p, str) for p in raw_paths):
+            raise ValueError("Invalid written_paths list.")
+        raw_warn = item["receipt_warning"]
+        if raw_warn is not None and not isinstance(raw_warn, str):
+            raise ValueError("Invalid receipt_warning field.")
+        raw_disc = item["native_discovery"]
+        if raw_disc not in ("verified", "unverified"):
+            raise ValueError(f"Invalid native_discovery {raw_disc!r}.")
+        receipts.append(
+            HostInstallReceipt(
+                host_id=host_id,
+                outcome=OutcomeState(str(item["outcome"])),
+                written_paths=tuple(Path(p) for p in raw_paths),
+                verified=bool(item["verified"]),
+                message=str(item["message"]),
+                receipt_unconfirmed=bool(item["receipt_unconfirmed"]),
+                receipt_warning=raw_warn,
+                native_discovery=raw_disc,
+                skipped=bool(item["skipped"]),
+            )
+        )
+    return HostRefreshResult(receipts=tuple(receipts), registry_error=reg_err_obj)
+
+
+def _run_delegated_host_script(
+    *,
+    slot_id: str,
+    slot_dir: Path,
+    slot_py: Path,
+    code: str,
+    request_payload: dict[str, object],
+    deadline: Deadline,
+    timeout_event: str,
+) -> HostRefreshResult:
+    if deadline.is_expired():
+        return HostRefreshResult((), "Host refresh deadline expired.")
+    stdin_bytes = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
+    try:
+        proc = run_owned(
+            ProcessSpec(
+                argv=(str(slot_py), "-I", "-B", "-X", "utf8", "-c", code),
+                cwd=slot_dir,
+                deadline=deadline,
+                stdin_bytes=stdin_bytes,
+                env_overrides=(
+                    ("PYTHONNOUSERSITE", "1"),
+                    ("PYTHONPATH", ""),
+                    (_HOST_REFRESH_DELEGATED_ENV, slot_id),
+                ),
+                env_unset=("MINDIE_SHIM_ACTIVE_SLOT", "MINDIE_GENERATION_DIR", "MINDIE_INUSE_FD"),
+                max_capture_bytes=2 * 1024 * 1024,
+            )
+        )
+    except TimeoutError as exc:
+        record_degraded(timeout_event, f"{slot_id}: {exc}")
+        return HostRefreshResult((), f"Active slot {slot_id} host refresh timed out: {exc}")
+    except OSError as exc:
+        return HostRefreshResult((), f"Could not execute active slot {slot_id} host refresh: {exc}")
+    if proc.outcome is not OutcomeState.SUCCEEDED:
+        err_txt = _format_proc_error(proc)
+        return HostRefreshResult(
+            (),
+            f"Active slot {slot_id} host refresh failed (exit={proc.exit_code}): {err_txt}",
+        )
+    try:
+        return _decode_host_refresh_payload(proc.stdout)
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        return HostRefreshResult((), f"Active slot {slot_id} returned invalid host refresh receipt: {exc}")
+
+
+def apply_install_hosts_in_slot(
+    *,
+    data_home: Path,
+    slot_id: str,
+    host_ids: tuple[HostId, ...],
+    shim_path: Path,
+    signed_python: Path,
+    surface: str,
+    platform_kind: PlatformKind | None,
+    deadline: Deadline,
+) -> tuple[HostInstallReceipt, ...] | None:
+    """Run host registration inside the newly activated slot when it differs from the caller's package."""
+    delegated = _slot_refresh_python(data_home, slot_id, platform_kind)
+    if delegated is None:
+        return None
+    slot_dir, slot_py = delegated
+    res = _run_delegated_host_script(
+        slot_id=slot_id,
+        slot_dir=slot_dir,
+        slot_py=slot_py,
+        code=_SLOT_INSTALL_HOSTS_CODE,
+        request_payload={
+            "host_ids": list(host_ids),
+            "shim_path": str(shim_path),
+            "signed_python": str(signed_python),
+            "surface": surface,
+            "platform_kind": platform_kind.value if platform_kind is not None else None,
+            "remaining_s": deadline.remaining_s(),
+        },
+        deadline=deadline,
+        timeout_event="INSTALL_HOST_REGISTRATION_TIMEOUT",
+    )
+    if res.registry_error is not None:
+        return tuple(
+            HostInstallReceipt(hid, OutcomeState.FAILED, (), False, res.registry_error)
+            for hid in host_ids
+        )
+    return res.receipts
+
+
 def _refresh_registered_hosts(
     *,
     data_home: Path,
@@ -1970,7 +2246,29 @@ def _refresh_registered_hosts(
     platform_kind: PlatformKind | None = None,
     deadline: Deadline,
 ) -> HostRefreshResult:
-    """Apply the recorded registration plans and retain only outstanding hosts."""
+    """Apply the recorded registration plans using the activated slot and retain only outstanding hosts."""
+    delegated = _slot_refresh_python(data_home, pending.slot_id, platform_kind)
+    if delegated is not None:
+        slot_dir, slot_py = delegated
+        return _run_delegated_host_script(
+            slot_id=pending.slot_id,
+            slot_dir=slot_dir,
+            slot_py=slot_py,
+            code=_SLOT_HOST_REFRESH_CODE,
+            request_payload={
+                "data_home": str(data_home),
+                "shim_path": str(shim_path),
+                "signed_python": str(signed_python),
+                "slot_id": pending.slot_id,
+                "channel_revision": pending.channel_revision,
+                "targets": [{"host_id": t.host_id, "surface": t.surface} for t in pending.targets],
+                "platform_kind": platform_kind.value if platform_kind is not None else None,
+                "remaining_s": deadline.remaining_s(),
+            },
+            deadline=deadline,
+            timeout_event="UPDATE_HOST_REFRESH_TIMEOUT",
+        )
+
     from mindie_agent.install.hosts import get_host_installers, read_registered_surface
 
     drivers = get_host_installers(platform_kind=platform_kind)
@@ -2353,7 +2651,7 @@ def apply_update(
                 not reuse_offline
                 and prior is not None
                 and not is_monotonic_upgrade(cur_ver, cur_rev, target_version, target_revision)
-                and not (effective_allow_same and _is_version_equal(cur_ver, target_version))
+                and not ((effective_allow_same or wheelhouse_dir is not None) and _is_version_equal(cur_ver, target_version))
             ):
                 return UpdateApplyResult(
                     outcome=OutcomeState.FAILED,

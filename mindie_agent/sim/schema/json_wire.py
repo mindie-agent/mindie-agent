@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import json
+import re
+import struct
 from collections.abc import Callable, Mapping, Sequence, Set
 from fractions import Fraction
 from math import isfinite
@@ -24,6 +26,7 @@ from typing import (
     TypeAlias,
     TypeGuard,
     TypeVar,
+    final,
     get_args,
     runtime_checkable,
 )
@@ -221,6 +224,217 @@ def decode_metric_v1(
 
 
 T = TypeVar("T")
+_Literal = TypeVar("_Literal", bound=str)
+
+
+def is_json_object(value: JsonValue) -> TypeGuard[JsonObject]:
+    """Narrow a validated JSON token when the grammar permits several shapes."""
+    return isinstance(value, dict)
+
+
+def is_json_record(
+    value: Mapping[str, T] | Sequence[JsonTree] | JsonNull | None | bool | int | float,
+) -> TypeGuard[Mapping[str, T]]:
+    """Recognize read-only records in Python wire trees, including frozen mappings."""
+    return isinstance(value, Mapping)
+
+
+def is_json_tree_object(value: JsonTree) -> TypeGuard[dict[str, JsonTree]]:
+    """Narrow a Python wire tree to its concrete JSON record form."""
+    return isinstance(value, dict)
+
+
+def is_plain_object(value: PlainJsonValue) -> TypeGuard[dict[str, PlainJsonValue]]:
+    """Recognize mutable records after projection to the standard JSON types."""
+    return isinstance(value, dict)
+
+
+def require_wire_record(value: Mapping[str, T], label: str) -> Mapping[str, T]:
+    """Check a Python record without projecting its already bound section values."""
+    if not isinstance(value, Mapping):
+        raise ModelingError(label)
+    return value
+
+
+def named_wire_fields(pairs: JsonValue, path: str) -> JsonObject:
+    if not isinstance(pairs, list):
+        raise ModelingError(f"invalid_record_fields:{path}")
+    result: JsonObject = {}
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str) or not pair[0]:
+            raise ModelingError(f"invalid_record_pair:{path}")
+        name, value = pair[0], pair[1]
+        if name in result:
+            raise ModelingError(f"duplicate_record_field:{path}.{name}")
+        result[name] = value
+    return result
+
+
+def unpack_wire_slot(value: JsonValue, path: str) -> Slot[JsonValue]:
+    """Canonical wire uses v. Persisted C7 envelopes can also spell it value."""
+    if is_wire_null(value):
+        return EMPTY_SLOT
+    if not isinstance(value, dict) or "$slot" not in value:
+        return Slot.of(value)
+    present = value["$slot"]
+    if present is False and len(value) == 1:
+        return EMPTY_SLOT
+    if present is not True or set(value) not in ({"$slot", "v"}, {"$slot", "value"}):
+        raise ModelingError(f"invalid_slot_envelope:{path}")
+    item = value["v"] if "v" in value else value["value"]
+    if is_wire_null(item):
+        raise ModelingError(f"null_present_slot:{path}")
+    return Slot.of(item)
+
+
+def strict_wire_integer(value: JsonValue, path: str) -> int:
+    if type(value) is not int:
+        raise ModelingError(f"integer_required:{path}")
+    return value
+
+
+def wire_flag(value: JsonValue, path: str) -> bool:
+    if type(value) is not bool:
+        raise ModelingError(f"boolean_required:{path}")
+    return value
+
+
+def wire_text(value: JsonValue, path: str) -> str:
+    if not isinstance(value, str):
+        raise ModelingError(f"string_required:{path}")
+    return value
+
+
+def finite_wire_number(value: JsonValue, path: str) -> float:
+    match value:
+        case dict() if value.keys() == {"$f64"}:
+            token = wire_text(value["$f64"], path)
+            if not re.fullmatch(r"0x[0-9a-f]{16}", token):
+                raise ModelingError(f"invalid_canonical_float:{path}")
+            decoded: tuple[float] = struct.unpack(">d", bytes.fromhex(token[2:]))
+            number = decoded[0]
+        case int() | float() if type(value) is not bool:
+            try:
+                number = float(value)
+            except OverflowError as exc:
+                raise ModelingError(f"finite_number_required:{path}") from exc
+        case _:
+            raise ModelingError(f"finite_number_required:{path}")
+    if not isfinite(number):
+        raise ModelingError(f"finite_number_required:{path}")
+    return number
+
+
+def wire_items(value: JsonValue, path: str) -> list[JsonValue]:
+    if isinstance(value, dict) and set(value) == {"$tuple"}:
+        value = value["$tuple"]
+    if not isinstance(value, list):
+        raise ModelingError(f"array_required:{path}")
+    return value
+
+
+def canonical_wire_tree(value: JsonValue, path: str) -> JsonValue:
+    """Decode the map, tuple and number tags inside canonical JSON-valued fields."""
+    if isinstance(value, list):
+        return [canonical_wire_tree(item, path) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"$f64"}:
+        return finite_wire_number(value, path)
+    if set(value) == {"$tuple"}:
+        return [canonical_wire_tree(item, path) for item in wire_items(value, path)]
+    if set(value) != {"$map"}:
+        raise ModelingError(f"invalid_canonical_map:{path}")
+    return {name: canonical_wire_tree(item, path) for name, item in named_wire_fields(value["$map"], path).items()}
+
+
+@final
+class WireFields:
+    """Transient parser over a normalized wire record. Never part of the bound graph."""
+
+    __slots__ = ("_data", "_path")
+
+    def __init__(self, data: JsonObject, path: str) -> None:
+        self._data = data
+        self._path = path
+
+    @classmethod
+    def from_tree(cls, data: Mapping[str, JsonTree], path: str, *, fields: tuple[str, ...] = ()) -> WireFields:
+        """Project the requested columns of a Python wire record once, including tuples and nulls."""
+        keys = fields or tuple(data)
+        return cls({key: project_json(data[key]) for key in keys if key in data}, path)
+
+    @property
+    def data(self) -> JsonObject:
+        return self._data
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def declared(self, name: str) -> Slot[JsonValue]:
+        """Preserve an explicit wire null when forwarding a declaration to a section codec."""
+        return Slot.of(self.data[name]) if name in self.data else EMPTY_SLOT
+
+    def only(self, allowed: frozenset[str]) -> None:
+        extra = self.data.keys() - allowed
+        if extra:
+            raise ModelingError(f"unexpected_{self.path}_fields:{','.join(sorted(extra))}")
+
+    def require_absent(self, *names: str) -> None:
+        for name in names:
+            if name in self.data and unpack_wire_slot(self.data[name], f"{self.path}.{name}").present:
+                raise ModelingError(f"unsupported_wire_field:{self.path}.{name}")
+
+    def field(self, name: str, decode: Callable[[JsonValue, str], T], default: T) -> T:
+        if name not in self.data:
+            return default
+        return decode(self.data[name], f"{self.path}.{name}")
+
+    def optional(self, name: str, decode: Callable[[JsonValue, str], T]) -> Slot[T]:
+        if name not in self.data:
+            return EMPTY_SLOT
+        path = f"{self.path}.{name}"
+        item = unpack_wire_slot(self.data[name], path)
+        return Slot.of(decode(item.value, path)) if item.present else EMPTY_SLOT
+
+    def section(self, name: str) -> JsonObject:
+        if name not in self.data:
+            return {}
+        value = wire_mapping(self.data[name], f"invalid_{self.path}_{name}")
+        if "$map" in value:
+            return wire_mapping(canonical_wire_tree(value, name), f"invalid_{self.path}_{name}")
+        return value
+
+    def integer(self, name: str, default: int = 0, *, minimum: int = 0) -> int:
+        value = self.field(name, strict_wire_integer, default)
+        if value < minimum:
+            raise ModelingError(f"invalid_{self.path}_{name}:{value}")
+        return value
+
+    def flag(self, name: str, default: bool = False) -> bool:
+        return self.field(name, wire_flag, default)
+
+    def number(self, name: str, default: float = 0.0) -> float:
+        return self.field(name, finite_wire_number, default)
+
+    def text(self, name: str, default: str = "") -> str:
+        return self.field(name, wire_text, default)
+
+    def alias_text(self, name: str, alias: str, default: str = "") -> str:
+        if alias not in self.data:
+            return self.text(name, default)
+        value = self.text(alias)
+        if name in self.data and self.text(name) != value:
+            raise ModelingError(f"{self.path}.{name}_{alias}_conflict")
+        return value
+
+    def choice(self, name: str, choices: tuple[_Literal, ...], default: str = "") -> _Literal:
+        token = self.text(name, default)
+        for choice in choices:
+            if token == choice:
+                return choice
+        raise ModelingError(f"invalid_{self.path}_{name}:{token}")
 
 
 class WireEncoder(Protocol):

@@ -36,7 +36,7 @@ def _load_runner():
 def test_live_npu_runner_exports_mindie_live_npu_and_stages_inside_container() -> None:
     runner = _load_runner()
     default_pytest_args = [
-        "tests/workflows/test_profile_capture_live_npu.py",
+        "tests/workflows/test_calibrate_stack_live_npu.py",
         "tests/profiler",
         "tests/sim/test_stage_e_foundation_live_npu.py",
         "tests/sim/runtime/test_math_constraints_live_npu.py",

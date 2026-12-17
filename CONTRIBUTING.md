@@ -15,13 +15,13 @@ MindIE-Agent 致力于构建**面向 AI Agent 的昇腾（Ascend）基础设施�
 | 贡献方向 | 目标目录 | 典型贡献内容 |
 | --- | --- | --- |
 | **沉淀昇腾工程知识** | `corpora/` | 新增或完善四级工程知识单元（硬件/框架公理契约、标准排障规程、端到端研发工作流、实证调优模式）及结构化实测证据。 |
-| **演进平台服务与多宿主集成** | `mindie_agent/` (`remote`, `coord`, `mcp`, `install`, `debugger`, `diagnostics`) | 增强远端 NPU 操作、无守护进程设备租约（`HostQueue`）、8 大 AI 编程宿主适配或跨平台安装体验。 |
+| **演进平台服务与多宿主集成** | `mindie_agent/` (`remote`, `coord`, `mcp`, `install`, `debugger`, `diagnostics`) | 增强远端 NPU 操作、无守护进程设备租约（`HostQueue`）、9 大 AI 编程宿主适配或跨平台安装体验。 |
 | **扩展剖析器与因果性能仿真** | `mindie_agent/{contracts,profiler,sim}/` | 补充跨 CANN 版本的算子 ABI 签名模板、原地流式剖析能力、新模型结构目录或硬件原语建模。 |
 | **完善双语文档与验证用例** | `docs/`, `tests/`, `scripts/` | 补充实战场景指南、跨平台隔离测试用例与自动化防漂移门禁。 |
 
 ### 一句话交给你的 AI 编程助手发起贡献
 
-MindIE-Agent 本身就是 **Agent-Native 代码库**。打开 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy** 或 **OMP**，可直接粘贴以下提示词开始开发：
+MindIE-Agent 本身就是 **Agent-Native 代码库**。打开 **Claude Code**、**OpenAI Codex CLI**、**Google Antigravity**、**Kimi CLI**、**OpenCode**、**DSH**、**WorkBuddy**、**OMP** 或 **ZCode**，可直接粘贴以下提示词开始开发：
 
 ```text
 我想为 MindIE-Agent 贡献一个改进：<用一句话描述你想新增的特性、修复的缺陷或补充的昇腾工程知识>。

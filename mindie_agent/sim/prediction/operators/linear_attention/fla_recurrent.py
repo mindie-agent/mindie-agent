@@ -74,10 +74,15 @@ def recurrent_grid(spec: RecurrentKernelSpec, *, aiv_count: int, ub_capacity: in
     base, remainder = divmod(tasks, blocks)
     # Physical metadata contains graph padding. Index only the live states
     # when translating the assigned tasks back to the request declarations.
-    logical = {seq: i for i, seq in enumerate(j for j, n in enumerate(lengths) if n)}
+    if spec.cache_indices and len(spec.cache_indices) != len(spec.lengths):
+        raise ValueError("fla_gdn_invalid_cache_indices")
+    requests = (seq for seq, length in enumerate(lengths) if length)
+    live = (seq for row, seq in enumerate(requests)
+            if not spec.cache_indices or spec.cache_indices[row].value_or(0) >= 0)
+    logical = {seq: i for i, seq in enumerate(live)}
     groups = []
     for i in range(blocks):
         first = i * base + min(i, remainder)
         owned = range(i, tasks, blocks) if arch35 else range(first, first + base + (i < remainder))
-        groups.append(tuple(logical[t // g.hv] for t in owned if lengths[t // g.hv]))
+        groups.append(tuple(logical[t // g.hv] for t in owned if t // g.hv in logical))
     return FlaRecurrentGrid(tuple(groups), size, _ARCH35_WINDOW if arch35 else _ARCH22_WINDOW)

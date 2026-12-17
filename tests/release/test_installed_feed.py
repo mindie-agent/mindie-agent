@@ -44,7 +44,10 @@ def test_wheel_and_sdist_keep_the_checkout_feed(tmp_path: Path, backend: str) ->
     def hatch_build(root: Path, output: Path, target: str) -> None:
         result = run_owned(ProcessSpec(
             (sys.executable, "-B", "-X", "utf8", "-m", "hatchling", "build", "-t", target, "-d", str(output)),
-            Deadline.from_timeout(30), cwd=root, env_unset=("PYTHONPATH", "PYTHONHOME"),
+            # Pass only the backend's import root, keeping the original checkout
+            # out of the isolated sdist rebuild even with a --target installation.
+            Deadline.from_timeout(30), cwd=root, env_unset=("PYTHONHOME",),
+            env_overrides=(("PYTHONPATH", str(Path(hatchling.__file__).resolve().parents[1])),),
         ))
         assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode()
 
@@ -52,7 +55,7 @@ def test_wheel_and_sdist_keep_the_checkout_feed(tmp_path: Path, backend: str) ->
     rebuilt = tmp_path / "rebuilt"
     extracted = tmp_path / "source"
     if backend == "hatch":
-        pytest.importorskip("hatchling")
+        hatchling = pytest.importorskip("hatchling")
         hatch_build(_REPO, output, "wheel")
         hatch_build(_REPO, output, "sdist")
     else:
@@ -78,7 +81,7 @@ def test_wheel_and_sdist_keep_the_checkout_feed(tmp_path: Path, backend: str) ->
             *units, *evidence,
         ]
     }
-    assert len(units) == 535 and len(projection) == 658
+    assert len(units) == 542 and len(projection) == 665
     assert not (source / "corpora").exists()
     bundled_corpus = (source / _BUNDLED_CORPUS).read_bytes()
     assert bundled_corpus[4:8] == b"\0" * 4
@@ -123,7 +126,7 @@ def test_installed_feed_query_and_explain_use_only_the_bundled_cache(tmp_path: P
         return json.loads(proc.stdout)
 
     report = read_kb("doctor")["payload"]
-    assert report["unit_count"] == 535 and report["db_health"] == "missing"
+    assert report["unit_count"] == 542 and report["db_health"] == "missing"
     kb_home = data_home / "kb"
     assert not kb_home.exists()
     cards = read_kb("query", "207008")["payload"]["cards"]

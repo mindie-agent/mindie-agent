@@ -26,7 +26,7 @@ from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationA
 from mindie_agent.sim.frontend.driver import build_logical_graph, compile_logical_step
 from mindie_agent.sim.hub.abi_resolver import load_cann_abi_snapshot
 from mindie_agent.sim.hub.graph_rewrite import bind_affine_transfer
-from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.ir.affine_legalize import (
     AffinePortRealization,
     AffineTransfer,
@@ -249,7 +249,12 @@ def test_glm53_flash_a3_and_a5_kda_mla_mtp_and_indexer_weight_guards() -> None:
         "glm-5.3-flash", _A3_9362, a3_opts,
         StepRequest("decode", 1, _DECODE_CONTEXT, _SINGLE_ROW, scope="model", admission_mode=_PROBE),
     )
-    assert _affine_map(a3_bs1) == {}
+    # The KPool caller streams FP32 head weights on both pinned stacks.
+    kpool_casts = {
+        "s0.l3.index_weights.affine.before.norm.0": ("Cast",),
+        "s0.l3.index_weights_scale.affine.before.output.0": ("Cast",),
+    }
+    assert _affine_map(a3_bs1) == kpool_casts
 
     _, a3_bs4 = _evaluate_and_verify_vector_physics(
         "glm-5.3-flash", _A3_9362, a3_opts,
@@ -262,11 +267,12 @@ def test_glm53_flash_a3_and_a5_kda_mla_mtp_and_indexer_weight_guards() -> None:
     assert a3_aff["s0.l0.kda_beta_slice.affine.before.output.0"] == ("Slice",)
     assert a3_aff["s0.l3.q_a_slice.affine.before.output.0"] == ("Slice",)
     assert a3_aff["s0.l3.kv_norm.affine.before.output.0"] == ("Slice",)
-    # Guard #3 (gate_rank > 0 -> no AsStrided), Guard #5 (NoPE -> no q_nope/q_rope), Guard #6 (BF16 weights -> no cast/scale).
+    # Guard #3 (gate_rank > 0 -> no AsStrided), Guard #5 (NoPE -> no q_nope/q_rope), Guard #6 (FP32 KPool weights).
     assert not any(exp == ("AsStrided",) for exp in a3_aff.values())
     assert not any(".q_nope." in op_id or ".q_rope." in op_id for op_id in a3_aff)
-    assert not any("index_weights" in op_id for op_id in a3_aff)
-    assert not any(k.occurrence_key[-1].endswith(".index_weights_scale") for k in a3_bs4)
+    assert {name: exp for name, exp in a3_aff.items() if "index_weights" in name} == kpool_casts
+    scale, = (k for k in a3_bs4 if k.occurrence_key[-1].endswith(".index_weights_scale"))
+    assert scale.abi_binding.aclnn_symbol == cann_symbols.Mul
 
     _, a5_bs1 = _evaluate_and_verify_vector_physics(
         "glm-5.3-flash", _A5_9582, a5_opts,
@@ -432,7 +438,7 @@ def test_quantized_indexer_guard7_and_keypool_rollback_fp32_output() -> None:
     built = build_logical_graph(resolve_step(scenario, DecodeRequest(bs=2, ctx=_ROLLBACK_CONTEXT, request_views=views)))
     rank_nodes = built.nodes_by_rank[0][1]
     assert any(op.semantic_kind == "indexer" for op in rank_nodes)
-    rank_inputs = _rank_inputs(0, rank_nodes)
+    rank_inputs = prepare_rank_inputs(0, rank_nodes)
     assert isinstance(rank_inputs.affine.transfers, dict)
 
 
@@ -450,7 +456,7 @@ def test_analytic_index_pool_honors_native_layer_norm_without_unsliced_cast() ->
     built = build_logical_graph(resolve_step(scenario, DecodeRequest(bs=2, ctx=_ROLLBACK_CONTEXT, request_views=views)))
     rank_nodes = built.nodes_by_rank[0][1]
     assert any(op.op_id.endswith(".index_k_norm") or op.op_id.endswith(".index_norm") for op in rank_nodes)
-    rank_inputs = _rank_inputs(0, rank_nodes)
+    rank_inputs = prepare_rank_inputs(0, rank_nodes)
     assert not any(
         op_id.startswith("s0.l3.index_norm.affine.") and transfer.kind == "Cast"
         for op_id, transfer in rank_inputs.affine.transfers.items()

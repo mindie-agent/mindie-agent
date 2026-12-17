@@ -427,16 +427,17 @@ def test_routing_skill_requires_an_identified_remote_host(host: str) -> None:
 
 
 @pytest.mark.tier0
-def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None:
-    """Validate lean optimize Skill, progressive worker guides, live CLI parsing, and 8-host sync."""
+def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
+    """Validate lean manual swarm Skill, progressive worker guides, live CLI parsing, and multi-host sync."""
     from mindie_agent.cli.guide import GUIDE_TOPICS, _build_guide_parser, list_guides, load_guide
     from mindie_agent.coord.cli import build_coord_parser
     from mindie_agent.exp.cli import build_parser as build_exp_parser
     from mindie_agent.profiler.cli.capture import build_capture_parser
     from mindie_agent.profiler.cli.compare import _parser as compare_parser
     from mindie_agent.profiler.cli.main import _analyze_parser, _correlate_parser, _inventory_parser
+    from mindie_agent.sim.cli.parser import build_parser as build_sim_parser
 
-    src_skill = (REPO_ROOT / "skills" / "mindie-optimize" / "SKILL.md").read_text(encoding="utf-8")
+    src_skill = (REPO_ROOT / "skills" / "mindie-swarm" / "SKILL.md").read_text(encoding="utf-8")
     assert "mindie-agent guide show" in src_skill
     assert "Coordinator" in src_skill
     assert "work/BOARD.md" in src_skill
@@ -450,11 +451,20 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
 
     listed = list_guides()
     assert len(listed) == 6
-    assert [item["topic"] for item in listed] == ["bootstrap", "profile", "model", "stack", "replay", "verify"]
+    assert [item["topic"] for item in listed] == [
+        "bootstrap",
+        "profile",
+        "model",
+        "stack",
+        "replay",
+        "verify",
+    ]
     assert all(isinstance(item["summary"], str) and len(item["summary"]) > 15 for item in listed)
 
     guide_texts = {topic: load_guide(topic) for topic, _ in GUIDE_TOPICS}
     assert set(guide_texts) == {"bootstrap", "profile", "model", "stack", "replay", "verify"}
+    assert "model-advisor" not in guide_texts["model"]
+    assert "sim ceiling" in guide_texts["model"]
     assert "work/BOTTLENECKS.md" in guide_texts["bootstrap"]
     assert "acc_holdout" in guide_texts["bootstrap"]
     assert "disjoint request slices" in guide_texts["bootstrap"]
@@ -466,7 +476,10 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
     assert "non-contiguous" in guide_texts["replay"]
     assert "slim-moe" in guide_texts["replay"]
     assert "evaluate_formula_kernel" in guide_texts["model"]
+    assert "score_measured_kernel" in guide_texts["model"]
     assert "kb_query" in guide_texts["model"]
+    assert "--tpot-slo-ms" in guide_texts["model"]
+    assert "--tpot-sla-ms" not in guide_texts["model"]
     assert "https://gitcode.com/cann/ops-transformer.git" in guide_texts["stack"]
     assert "https://gitcode.com/cann/hccl.git" in guide_texts["stack"]
     assert "https://gitcode.com/Ascend/AscendNPU-IR.git" in guide_texts["stack"]
@@ -480,7 +493,7 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
     assert "No-Black-Box-Surrender" in guide_texts["stack"]
     assert "--pr-ab-file" in guide_texts["verify"]
     assert "mindie-bench-pr-ab/1" in guide_texts["verify"]
-    assert "mindie profiler capture --lease-file lease.json" in guide_texts["verify"]
+    assert "mindie-agent profiler capture --lease-file lease.json" in guide_texts["verify"]
     assert "acc_holdout" in guide_texts["verify"]
     assert "Batch-and-Gate" in guide_texts["verify"]
     assert "Binary-Search" in guide_texts["verify"]
@@ -490,14 +503,33 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
     guide_parser = _build_guide_parser()
     exp_parser = build_exp_parser()
     coord_parser = build_coord_parser()
+    sim_parser = build_sim_parser()
     commands: set[str] = set()
     subs = dict(
         TRACE_DIR="/trace",
+        trace="/trace",
         TIMINGS_DIR="/timings",
         OUT="/out",
         BEGIN_NS=5000,
         END_NS=8000,
         KERNEL="MatMulV2",
+        KERNEL_CSV="/trace/kernel_details.csv",
+        MODEL_DIR="/model",
+        MODEL="qwen3-8b",
+        SKU="Ascend910_9362",
+        SKU_HINT="a3",
+        MODEL_HINT="qwen",
+        CARDS=8,
+        PROMPT_TOK=1024,
+        OUT_TOK=128,
+        TPOT_SLO=50.0,
+        TP=2,
+        DP=4,
+        EP=8,
+        PP=1,
+        QUANT="w8a8",
+        BATCH=16,
+        CTX=1024,
         slots=2,
         devices="2,3",
         seconds=600,
@@ -572,7 +604,7 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
                 args = _inventory_parser().parse_args(argv[3:])
                 assert args.phases is True
                 assert args.root == "/trace"
-                assert args.decode_requests == "/timings"
+                assert args.decode_requests in (None, "/timings")
                 commands.add("profiler inventory")
             elif argv[1:3] == ["profiler", "analyze"]:
                 args = _analyze_parser().parse_args(argv[3:])
@@ -603,8 +635,18 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
             elif argv[1:3] == ["profiler", "capture"]:
                 args = build_capture_parser().parse_args(argv[3:])
                 assert args.lease_file == "lease.json"
-                assert args.command == ["--", "$replay"]
+                assert args.command == ["--", "bash", "$replay"]
                 commands.add("profiler capture")
+            elif argv[1] == "sim":
+                if len(argv) <= 2 or (len(argv) == 4 and argv[2:4] == ["sweep", "--override-grid"]):
+                    continue
+                sargs = sim_parser.parse_args(argv[2:])
+                assert sargs.command in {"ceiling", "catalog", "predict", "explain", "compare", "sweep", "reconcile", "formula-score"}
+                if sargs.command == "formula-score":
+                    assert sargs.formula_json == "kernel.json"
+                    assert sargs.hardware == "Ascend910_9362" and sargs.measured_us == 330
+                    assert sargs.tier == "deepseek_strict"
+                commands.add(f"sim {sargs.command}")
 
     expected = {
         "profiler inventory",
@@ -614,6 +656,14 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
         "profiler compare client",
         "profiler compare reports",
         "profiler capture",
+        "sim ceiling",
+        "sim formula-score",
+        "sim catalog",
+        "sim predict",
+        "sim explain",
+        "sim compare",
+        "sim sweep",
+        "sim reconcile",
         "lease acquire",
         "lease run",
         "lease release",
@@ -623,14 +673,24 @@ def test_p1_13_mindie_optimize_skill_includes_required_lease_file_flag() -> None
         "exp record",
         "exp verify",
         "exp status",
+        "exp journal",
     }
     assert expected <= commands, f"Missing parsed commands: {expected - commands}"
 
-    # Ensure compiled copy across all 8 hosts stays in sync with source skill.
+    # Ensure compiled copy across all hosts stays in sync with source skill + per-host manual-only policy.
     for hid in ALL_HOST_IDS:
-        matches = list((GENERATED_ROOT / hid).rglob("mindie-optimize/SKILL.md"))
-        assert len(matches) == 1, f"{hid} missing mindie-optimize/SKILL.md"
-        assert matches[0].read_bytes() == src_skill.encode("utf-8")
+        matches = list((GENERATED_ROOT / hid).rglob("mindie-swarm/SKILL.md"))
+        assert len(matches) == 1, f"{hid} missing mindie-swarm/SKILL.md"
+        expected_skill = plugins_gen._render_on_demand_skill_for_host(hid, "mindie-swarm", src_skill)
+        assert matches[0].read_bytes() == expected_skill.encode("utf-8")
+        if hid in ("agy", "cc", "wb", "dsh", "zcode", "omp"):
+            assert "disable-model-invocation: true\n" in expected_skill
+        else:
+            assert matches[0].read_bytes() == src_skill.encode("utf-8")
+        if hid == "codex":
+            openai_yaml = GENERATED_ROOT / "codex" / "plugins/mindie-agent/skills/mindie-swarm/agents/openai.yaml"
+            assert openai_yaml.is_file()
+            assert "allow_implicit_invocation: false" in openai_yaml.read_text(encoding="utf-8")
 
 
 @pytest.mark.tier0

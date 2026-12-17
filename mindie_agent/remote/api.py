@@ -108,6 +108,7 @@ class GrepOutputMode(StrEnum):
 class JobAction(StrEnum):
     STATUS = "status"
     OUTPUT = "output"
+    WAIT = "wait"
     STDIN = "stdin"
     STOP = "stop"
     LIST = "list"

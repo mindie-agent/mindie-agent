@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+from _support.clean_step import build_clean_spec
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.backends.abi_registry import (
     AbiQueryKey,
@@ -44,6 +45,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.spec import (
+    DecodeRequest,
     ExpertOverrides,
     HardwareTarget,
     OptimizationSpec,
@@ -115,18 +117,13 @@ def _resolve_abi(inv, op: LogicalOpNode, abi_query: Slot[AbiQueryKey] = EMPTY_SL
 def _compile_and_eval(
     model: str, hw: str, *, tokens: int, context: int, options: dict[str, object],
 ):
-    case = compose_case(model, hw, **options)
-    step = StepRequest(
-        phase="decode",
-        tokens=tokens,
-        context=context,
-        sequences=tokens,
-        scope="model",
-        admission_mode=_PROBE,
-    )
-    spine = CanonicalOriginSpine(case)
-    inv = spine.resolve_invocation(step)
-    plan = spine.compile_physical_plan(inv.program, inv)
+    # Resolve the declared recipe once. The resolved mixed-precision name is
+    # a description of the component formats, not a selectable recipe.
+    spec = build_clean_spec(model, hw, options=options, admission_mode=_PROBE)
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    plan = compile_logical_step(resolve_step(scenario, DecodeRequest(bs=tokens, ctx=context))).physical_plan
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
     evaluate_physical_plan(plan)
     return plan
 
@@ -143,18 +140,20 @@ def test_w4a4_laos_end_to_end_and_int4_conservation() -> None:
             "quant": "w4a4_dynamic", "kv_cache_dtype": "bf16",
             "layers": 4, "enable_flashcomm1": True, "sp": False,
             "stack_version": "v0.34.0rc1@f76408ca",
-            "graph_capture_mode": "decode_only_graph_capture",
+            "graph_capture_mode": "full_decode_only",
             "prompt_tokens": 4096, "output_tokens": 24, "concurrency": 1,
             "max_model_len": 8192, "max_num_seqs": 16, "max_num_batched_tokens": 4096,
         },
     )
     _, kernels = plan.kernels_by_rank[0]
     by_id = {op.occurrence_key[3]: op for op in kernels}
-    assert by_id["s0.l0.qkv.quantize"].abi_binding.aclnn_symbol == "torch_npu.npu_dynamic_quant"
+    assert by_id["s0.l0.qkv_quant"].abi_binding.aclnn_symbol == "torch_npu.npu_dynamic_quant"
+    assert by_id["s0.l0.qkv"].input_ports[0].producer_op_id == "s0.l0.qkv_quant"
     assert by_id["s0.l0.qkv"].abi_binding.aclnn_symbol == cann_symbols.QuantMatmulV5
     assert by_id["s0.l0.qkv"].input_ports[0].dtype == DTypeCode.INT8
     assert by_id["s0.l0.qkv"].output_ports[0].dtype == DTypeCode.BF16
-    assert by_id["s0.l0.gate_up.quantize"].abi_binding.aclnn_symbol == "torch_npu.npu_dynamic_quant"
+    assert by_id["s0.l0.gate_up_quant"].abi_binding.aclnn_symbol == "torch_npu.npu_dynamic_quant"
+    assert by_id["s0.l0.gate_up"].input_ports[0].producer_op_id == "s0.l0.gate_up_quant"
     assert by_id["s0.l0.gate_up"].abi_binding.aclnn_symbol == cann_symbols.QuantMatmulV5
     payload_port = by_id["s0.l0.gate_up"].input_ports[0]
     assert payload_port.dtype == DTypeCode.INT4
@@ -191,8 +190,8 @@ def test_w4a4_laos_rejects_unmaterialized_bf16_activation() -> None:
         _resolve_abi(inv, op, Slot.of(query))
 
 
-def test_dflash_draft_rope_routes_to_split_qkv_rmsnorm_mrope_kernel() -> None:
-    """Fused split_qkv_rmsnorm_mrope_fused is not hijacked by stale _triton_rope native_kind."""
+def test_dflash_keeps_multimodal_qkv_fusion_on_the_verify_model() -> None:
+    """Only multimodal Qwen verification has the packed Q, gate, K, V layout."""
     spec = SimulationSpec(
         model="qwen3.8-27b",
         hardware=HardwareTarget(sku=_A3_SKU, num_devices=2),
@@ -216,9 +215,53 @@ def test_dflash_draft_rope_routes_to_split_qkv_rmsnorm_mrope_kernel() -> None:
     )
     plan = compiled.physical_plan
     evaluate_physical_plan(plan)
-    _, kernels = plan.kernels_by_rank[0]
-    draft_rope = next(op for op in kernels if op.occurrence_key[3] == "draft0.s0.l0.rope")
-    assert draft_rope.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    # patch_qwen3_5.py:128-157 predicates the fused call on mrope_section.
+    # Qwen3 DFlash has plain Q/K rotations and a separate V slice.
+    nodes_by_rank = dict(compiled.verified_program.graph.nodes_by_rank)
+    assert nodes_by_rank and {r for r, _ in plan.kernels_by_rank} == set(nodes_by_rank)
+    for rank, kernels in plan.kernels_by_rank:
+        by_id = {op.occurrence_key[-1]: op for op in kernels}
+        rotations = [n for n in nodes_by_rank[rank] if n.semantic_kind == "rotary"]
+        verify, = (n for n in rotations if n.role == "verify")
+        fused = by_id[verify.op_id]
+        assert fused.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"
+        assert fused.input_ports[0].logical_shape == (16, (2 * 12 + 2 * 2) * 256)
+        assert [(p.port_name, p.logical_shape) for p in fused.output_ports] == [
+            ("query", (16, 12, 256)), ("key", (16, 2, 256)), ("value", (16, 2, 256)),
+        ]
+        drafts = [n for n in rotations if n.role == "draft"]
+        assert [n.layer_idx for n in drafts] == list(range(5))
+        for node in drafts:
+            rope = by_id[node.op_id]
+            assert rope.abi_binding.aclnn_symbol != fused.abi_binding.aclnn_symbol
+            q, k = rope.input_ports
+            assert [p.logical_shape for p in (q, k)] == [(16, 10, 256), (16, 2, 256)]
+            assert node.data_deps == (q.producer_op_id, k.producer_op_id)
+            norm_nodes = tuple(next(n for n in nodes_by_rank[rank] if n.op_id == p.producer_op_id) for p in (q, k))
+            q_view, k_view = (norm.ports.affine_realizations[0].source.value for norm in norm_nodes)
+            assert (q_view.base_offset_bits, k_view.base_offset_bits) == (0, 10 * 256 * 16)
+            assert q_view.stride_bits == k_view.stride_bits == (14 * 256 * 16, 256 * 16, 16)
+            packed, = norm_nodes[0].data_deps
+            assert norm_nodes[1].data_deps == (packed,)
+            assert by_id[packed].output_ports[0].logical_shape == (16, (10 + 2 * 2) * 256)
+            for p in (q, k):
+                norm = by_id[p.producer_op_id]
+                assert norm.family == "rmsnorm" and p.producer_port_name == "output"
+                source, = by_id[norm.input_ports[0].producer_op_id].input_ports
+                assert source.producer_op_id == packed
+                assert (source.logical_shape, source.physical_shape) == (p.logical_shape, (16, 3584))
+            assert [(p.port_name, p.logical_shape) for p in rope.output_ports] == [
+                ("q_embed", q.logical_shape), ("k_embed", k.logical_shape),
+            ]
+            attention, = (op for op in kernels if op.spec.kind == "attention"
+                          and op.input_ports[0].producer_op_id == node.op_id)
+            assert [(p.producer_op_id, p.producer_port_name) for p in attention.input_ports[:2]] == [
+                (node.op_id, "q_embed"), (node.op_id, "k_embed"),
+            ]
+            value, = by_id[attention.input_ports[2].producer_op_id].input_ports
+            assert (value.producer_op_id, value.logical_shape) == (packed, (16, 2, 256))
 
 
 def test_gemma4_a3_router_softmax_and_int64_gather() -> None:
@@ -232,7 +275,7 @@ def test_gemma4_a3_router_softmax_and_int64_gather() -> None:
             "tp": 2, "dp": 1, "pp": 1, "ep": 2,
             "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 4,
             "stack_version": "nightly-main@a28bbccfd",
-            "graph_capture_mode": "decode_only_graph_capture",
+            "graph_capture_mode": "full_decode_only",
             "prompt_tokens": 512, "output_tokens": 16, "concurrency": 4,
             "max_model_len": 4096, "max_num_seqs": 16, "max_num_batched_tokens": 2048,
         },
@@ -259,14 +302,27 @@ def test_pp2_cache_transfer_binds_hccl_send_and_rejects_non_pp() -> None:
         op for _, rks in plan.kernels_by_rank for op in rks
         if op.occurrence_key[3].endswith(".topk_transfer")
     ]
-    assert transfer_ops
-    assert all(
-        op.abi_binding.implementation_id == "OffloadKVExchangeKernel"
-        and op.abi_binding.aclnn_symbol == "HcclSend"
-        for op in transfer_ops
-    )
+    transfer, = transfer_ops
+    ops = {k.occurrence_key[-1]: k for _, kernels in plan.kernels_by_rank for k in kernels}
+    lengths = ops["s1.l4.topk_lengths_transfer"]
+    prepared = "s0.l2.prepare_indexer_indices"
+    assert ops[prepared].data_deps == ("s0.l2.indexer",)
+    for send, width in ((transfer, 512), (lengths, 1)):
+        assert send.family == "pp_p2p"
+        assert (send.abi_binding.abi_id, send.abi_binding.aclnn_symbol) == ("hcom_send_", "HcclSend")
+        assert send.data_deps == (prepared,)
+        assert send.spec.kind == "collective" and send.spec.comm_axis == "pp" and send.spec.collective == "send"
+        assert send.hccl_group.value.ranks == (0, 1)
+        assert send.spec.dtype == DTypeCode.INT32
+        assert send.spec.payload_bytes == 4 * width * 4
+        for tensor in (*send.input_ports, *send.output_ports):
+            assert tensor.logical_shape == (4, width) and tensor.dtype == DTypeCode.INT32
+    assert prepared in ops["s0.l3.attn"].data_deps
+    for layer in range(4, 8):
+        readers = ops[f"s1.l{layer}.attn"].data_deps
+        assert transfer.occurrence_key[-1] in readers and "s0.l2.indexer" not in readers
 
-    case = compose_case("deepseek-v4.1-flash", _A3_SKU, tp=2, pp=1, layers=4)
+    case = compose_case("deepseek-v4.1-flash", _A3_SKU, tp=2, pp=1, layers=4, quant="bf16", kv_cache_dtype="bf16")
     spine = CanonicalOriginSpine(case)
     inv = spine.resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model", admission_mode=_PROBE))
     bad_op = _logical_op(
@@ -372,7 +428,7 @@ def test_kda_a3_nd_and_gate_up_flat_residual_end_to_end() -> None:
             "tp": 2, "dp": 1, "pp": 1, "dcp": 2, "ep": 2,
             "quant": "bf16", "kv_cache_dtype": "bf16", "layers": 4,
             "stack_version": "nightly-main@a28bbccfd",
-            "graph_capture_mode": "decode_only_graph_capture",
+            "graph_capture_mode": "full_decode_only",
             "enable_flashcomm1": False, "sp": False, "enable_force_eplb": False,
         },
     )
@@ -385,7 +441,7 @@ def test_kda_a3_nd_and_gate_up_flat_residual_end_to_end() -> None:
             "tp": 2, "dp": 1, "pp": 1, "ep": 1,
             "quant": "w8a8", "kv_cache_dtype": "bf16", "layers": 4,
             "stack_version": "nightly-main@a28bbccfd",
-            "graph_capture_mode": "decode_only_graph_capture",
+            "graph_capture_mode": "full_decode_only",
             "enable_flashcomm1": False, "sp": False, "enable_force_eplb": False,
         },
     )
@@ -403,7 +459,7 @@ def test_a5_mxfp8_index_scale_store_and_qli_v2_end_to_end() -> None:
             "quant": "w4a8_mxfp", "kv_cache_dtype": "bf16", "layers": 16,
             "n_routed_experts": 256, "num_experts_per_tok": 6,
             "stack_pin": "v0.34.0rc1@f76408ca",
-            "graph_capture_mode": "decode_only_graph_capture",
+            "graph_capture_mode": "full_decode_only",
             "enable_flashcomm1": False, "sp": False, "enable_force_eplb": True,
             "prompt_tokens": 4096, "output_tokens": 24, "concurrency": 1,
             "max_model_len": 131608, "max_num_seqs": 16, "max_num_batched_tokens": 8192,
@@ -474,3 +530,23 @@ def test_norm_and_fia_queries_reject_mismatched_shapes_and_dtypes() -> None:
     )
     with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
         _resolve_abi(inv, bad_fia_op, Slot.of(bad_fia_query))
+
+
+def test_shared_topk_is_forwarded_once_per_adjacent_pipeline_stage() -> None:
+    plan = _compile_and_eval(
+        "deepseek-v4.1-flash", _A3_SKU, tokens=4, context=512,
+        options={"tp": 1, "dp": 1, "pp": 4, "ep": 1, "layers": 8, "quant": "bf16", "kv_cache_dtype": "bf16"},
+    )
+    kernels = {k.occurrence_key[-1]: k for _, group in plan.kernels_by_rank for k in group}
+    sends = sorted((k for k in kernels.values() if k.occurrence_key[-1].endswith(".topk_transfer")), key=lambda k: k.occurrence_key[1])
+    assert [k.hccl_group.value.ranks for k in sends] == [(1, 2), (2, 3)]
+    first, second = sends
+    assert first.data_deps == ("s1.l2.prepare_indexer_indices",)
+    assert kernels[first.data_deps[0]].data_deps == ("s1.l2.indexer",)
+    assert second.data_deps == (first.occurrence_key[-1],)
+    for send, stage in zip(sends, (2, 3), strict=True):
+        assert send.family == "pp_p2p" and send.abi_binding.aclnn_symbol == "HcclSend"
+        assert send.spec.kind == "collective" and send.spec.comm_axis == "pp"
+        assert send.spec.payload_bytes == 4 * 512 * 4
+        for layer in (2 * stage, 2 * stage + 1):
+            assert send.occurrence_key[-1] in kernels[f"s{stage}.l{layer}.attn"].data_deps

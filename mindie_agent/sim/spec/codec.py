@@ -59,6 +59,7 @@ from .override_codec import (
     parse_hccl_mode,
     parse_matrix_compute_policy,
     parse_moe_comm,
+    parse_moe_routing_assumption,
     parse_role,
     parse_spec_method,
     parse_task_queue_level,
@@ -276,6 +277,8 @@ def spec_to_dict(spec: SimulationSpec) -> JsonObject:
         ("ttft_slo_ms", w.ttft_slo_ms), ("tpot_slo_ms", w.tpot_slo_ms),
         ("pd_kv_transfer", w.pd_kv_transfer), ("prefix_cache", w.prefix_cache),
         ("recompute_scheduler_enable", w.recompute_scheduler_enable),
+        ("moe_routing_assumption", w.moe_routing_assumption),
+        ("moe_routing_phase", w.moe_routing_phase),
     ))
 
     x = spec.expert
@@ -401,6 +404,15 @@ def spec_from_dict(data: Mapping[str, _V]) -> SimulationSpec:
         pd_kv_transfer=opt_str(w, "pd_kv_transfer", "workload.pd_kv_transfer"),
         prefix_cache=opt_bool(w, "prefix_cache", "workload.prefix_cache"),
         recompute_scheduler_enable=opt_bool(w, "recompute_scheduler_enable", "workload.recompute_scheduler_enable"),
+        moe_routing_assumption=(
+            UNSET
+            if is_absent(w, "moe_routing_assumption")
+            else parse_moe_routing_assumption(
+                req_str(w, "moe_routing_assumption", "workload.moe_routing_assumption"),
+                "workload.moe_routing_assumption",
+            )
+        ),
+        moe_routing_phase=opt_int(w, "moe_routing_phase", "workload.moe_routing_phase"),
     )
     x = _section_map(data, "expert")
     expert = ExpertOverrides(

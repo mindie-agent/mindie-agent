@@ -45,6 +45,7 @@ _NON_SIM_PKGS = frozenset(
         "cli",
         "install",
         "integrations",
+        "kernel",
     }
 )
 _SIM_RUNTIME_HEAVY = "tests/sim/runtime/test_formal_lean_locks.py"
@@ -234,6 +235,13 @@ def select_tests(
             deferred.append(rel)
 
     for rel in changed:
+        if rel in {
+            "mindie_agent/contracts/kernel.py", "mindie_agent/integrations/kernel_bridge.py",
+            "mindie_agent/cli/kernel.py", "mindie_agent/exp/ledger.py",
+            "scripts/ci/cann_license_firewall.json",
+        } or rel.startswith("mindie_agent/kernel/"):
+            add("tests/kernel/")
+            add("tests/exp/test_device_elf.py")
         formal_change = rel.startswith(("formal/", "docs/architecture/mindie-sim-closure-spec",
                                         "tests/sim/spec_oracle/")) or rel == "scripts/check_lean_no_sorry.py"
         sim_change = rel.startswith("mindie_agent/sim/")

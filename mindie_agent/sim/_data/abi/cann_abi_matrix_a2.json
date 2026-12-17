@@ -3,7 +3,7 @@
   "device_arch": "A2",
   "sku_id": "ascend910b4",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "77150bd7c271c73371c511085d4b9c658b88a3a642bfe5e156b15e0f0e99cab4",
+  "payload_sha256": "a781da111c8053f5318254d752ef8fc5077964141a52c3868722be752b1f8f7b",
   "entries": [
     {
       "entry_id": "a2_hccl_agmm_v2_dense",
@@ -21057,6 +21057,9 @@
         [
           "x1:bf16:ND",
           "x2:bf16:ND"
+        ],
+        [
+          ":bf16:ND"
         ]
       ],
       "shape_constraints": {
@@ -21114,6 +21117,10 @@
         ],
         [
           "y:bf16:ND"
+        ],
+        [
+          "conv_input:bf16:ND",
+          "gate_residual:bf16:ND"
         ]
       ],
       "allowed_rank_placements": [

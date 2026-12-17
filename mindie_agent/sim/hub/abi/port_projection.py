@@ -143,7 +143,7 @@ def _layernorm_query(call: AbiCallContext, _abi: AbiDescriptor, query: AbiQueryK
             ins.append(dense_port(hit, role))
         elif width > 0 and decl.value_or(False):
             ins.append(OperandPortSig.create(role, param_dt, "ND", False, (width,), "dense", (), "none", ()))
-    return query if params and not (call.op.op_id.startswith("dit.") and len(ins) == 1 and len(params) == 1) else replace(
+    return query if params and not (call.op.role == "denoise" and len(ins) == 1 and len(params) == 1) else replace(
         query, operands=tuple(ins), outputs=(replace(query.outputs[0], role="y"), *query.outputs[1:]),
     )
 

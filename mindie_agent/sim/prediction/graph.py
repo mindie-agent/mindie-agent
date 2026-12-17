@@ -43,6 +43,7 @@ from mindie_agent.sim.ir.op_contracts import PhysicalCaptureDeclaration
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.fusion_regions import (
+    node_capture,
     node_matrix_shape,
     node_primary_shape,
 )
@@ -179,12 +180,6 @@ def _capture_invocation(
     return f"{invocation_id}.{eff_phase}.step_{step}"
 
 
-def _clear_mutable_task_update_logical(node: LogicalOpNode) -> LogicalOpNode:
-    if node.capture.present and node.capture.value.requires_mutable_task_update.present:
-        return replace(node, capture=Slot.of(replace(node.capture.value, requires_mutable_task_update=EMPTY_SLOT)))
-    return node
-
-
 class GraphPolicy:
     @staticmethod
     def boundary(runtime: Software) -> CaptureBoundaryPolicy | None:
@@ -301,11 +296,26 @@ class GraphPolicy:
         invocation_id: str = "body",
         phase: str | None = None,
     ) -> tuple[LogicalOpNode, ...]:
+        """Bind capture on an unadmitted graph for the implementation selector."""
+        declarations = self.declarations(
+            ops, scope, runtime, pool_key=pool_key, invocation_id=invocation_id, phase=phase,
+        )
+        return tuple(replace(node, capture=Slot.of(cap)) for node, cap in zip(ops, declarations, strict=True))
+
+    def declarations(
+        self, ops: Sequence[LogicalOpNode], scope: str, runtime: Software, *,
+        pool_key: str = "body", invocation_id: str = "body", phase: str | None = None,
+        active_rows: int = 0, physical_rows: int = 0,
+    ) -> tuple[PhysicalCaptureDeclaration, ...]:
+        """Resolve replay segments without writing into admitted SSA nodes."""
         nodes = tuple(ops)
         if not nodes:
             return ()
         if scope == "none":
-            return tuple(_clear_mutable_task_update_logical(node) for node in nodes)
+            return tuple(replace(
+                node_capture(node), graph_captured=Slot.of(False), mode=Slot.of("eager"),
+                segment=EMPTY_SLOT, graph_replay_scope=Slot.of("none"), requires_mutable_task_update=EMPTY_SLOT,
+            ) for node in nodes)
         policy = self.boundary(runtime)
         split = set(runtime.splitting_ops.value) if runtime.splitting_ops.present else {
             "attention", "attention_qk", "attention_pv", "attention_softmax", "attention_merge",
@@ -365,10 +375,10 @@ class GraphPolicy:
                 admissions[node.op_id] = selected, mode, blocked, item, allowed
         overrides = {op_id: region for region in policy.region_overrides for op_id in region.member_op_ids} if policy else {}
         segment, previous = 0, None
-        result: list[LogicalOpNode] = []
+        result: list[PhysicalCaptureDeclaration] = []
         for node in nodes:
             invocation, mode, full_blocked, item, allowed = admissions[node.op_id]
-            capture = node.capture.value_or(_EMPTY_CAPTURE)
+            capture = node_capture(node)
             family = node.semantic_kind
             split_tokens = _capture_split_tokens_logical(node, capture)
             captured = not full_blocked and allowed and (mode == "full" or split.isdisjoint(split_tokens))
@@ -387,19 +397,17 @@ class GraphPolicy:
             paged_decode = (mode == "full" and (phase or node.role) == "decode" and family == "attention"
                             and view_kind in ("paged_gqa", "paged_latent", "dense_paged_latent"))
             mutable = captured and (item.requires_mutable_task_update or paged_decode)
-            capture = replace(
+            result.append(replace(
                 capture,
+                bucket=capture.bucket if capture.bucket.present or not physical_rows else Slot.of(physical_rows),
+                graph_active_query_rows=Slot.of(active_rows) if active_rows else capture.graph_active_query_rows,
+                graph_physical_query_rows=Slot.of(physical_rows) if physical_rows else capture.graph_physical_query_rows,
                 graph_captured=Slot.of(captured),
-                segment=Slot.of(capture_key),
+                segment=Slot.of(capture_key) if captured else EMPTY_SLOT,
                 requires_mutable_task_update=Slot.of(True) if mutable else EMPTY_SLOT,
-            )
-            if policy is not None:
-                capture = replace(
-                    capture,
-                    mode=Slot.of(("aclgraph_full" if mode == "full" else "aclgraph_piecewise") if captured else "eager"),
-                    graph_replay_scope=Slot.of(op_enums.parse_graph_replay_scope("none" if full_blocked else mode)),
-                )
-            result.append(replace(node, capture=Slot.of(capture)))
+                mode=Slot.of(("aclgraph_full" if mode == "full" else "aclgraph_piecewise") if captured else "eager"),
+                graph_replay_scope=Slot.of(op_enums.parse_graph_replay_scope(mode if captured else "none")),
+            ))
             previous = boundary
         return tuple(result)
 

@@ -218,7 +218,7 @@ def test_mcp_probe_campaign_summary_clean_wal_readonly_zero_sidecars(
 
     state_dir = tmp_path / "wf_state"
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="mcp-ro-1",
         env_fingerprint_id="env-ro",
         stages=(StageSpec(stage_id="S1", stage_order=0),),

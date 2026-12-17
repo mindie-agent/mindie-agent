@@ -10,8 +10,8 @@
 
 """Clean-sheet permanent CLI package for ``mindie sim`` (zero legacy shells).
 
-[Role] Expose the canonical 7-subcommand CLI (``explain``, ``predict``,
-  ``compare``, ``reconcile``, ``sweep``, ``catalog``, ``calibrate``) and its
+[Role] Expose the canonical 9-subcommand CLI (``explain``, ``predict``,
+  ``compare``, ``reconcile``, ``sweep``, ``catalog``, ``calibrate``, ``ceiling``, ``formula-score``) and its
   typed parser/runner entry points for ``mindie_agent.sim.__main__``,
   ``mindie_agent.cli.main``, and ``mindie_agent.integrations.sim_adapter``.
 [Invariants] Strictly L7 surface; zero imports of deleted ``compose/``,
@@ -44,6 +44,14 @@ def _load_export(name: str) -> object:
             from .commands import run_catalog
 
             return run_catalog
+        case "run_ceiling":
+            from .commands import run_ceiling
+
+            return run_ceiling
+        case "run_formula_score":
+            from .commands import run_formula_score
+
+            return run_formula_score
         case "run_compare":
             from .commands import run_compare
 
@@ -94,6 +102,8 @@ __all__ = [
     "run",
     "run_calibrate",
     "run_catalog",
+    "run_ceiling",
+    "run_formula_score",
     "run_cli",
     "run_compare",
     "run_explain",

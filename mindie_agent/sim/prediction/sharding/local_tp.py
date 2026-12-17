@@ -510,6 +510,7 @@ def resolve_vocab_parallel_plan(
     model: ModelSpec | None = None,
     machine: Hardware | None = None,
     total_head_tp: int | None = None,
+    model_scope: Literal["target", "draft"] = "target",
 ) -> VocabParallelPlan:
     """Resolve ``embedding`` or ``lm_head`` sharding strictly by prefix, scope, and parallel groups."""
     p = runtime.parallel
@@ -535,7 +536,7 @@ def resolve_vocab_parallel_plan(
         and model.tie_word_embeddings
         and p.pp == 1
         and not model.is_standalone_draft
-        and not prefix.startswith("draft")
+        and model_scope != "draft"
         and (is_token_embedding or is_lm_head)
     ):
         other_scope: Literal["embedding", "lmhead"] = "lmhead" if scope == "embedding" else "embedding"
@@ -650,8 +651,16 @@ def _node_output_dtype(node: LogicalOpNode) -> str:
     return node.quant.output_dtype.value.value if node.quant.output_dtype.present else _node_primary_dtype(node)
 
 
+def _draft_proposal_head(node: LogicalOpNode) -> bool:
+    """Recognize the direct draft vocabulary projection by its published port."""
+    return (
+        node.semantic_kind == "gemm" and node.role == "draft" and node.speculative_role == Slot.of("draft_step")
+        and node.is_component_exit and node.ports.primary_output == Slot.of(PortName("proposals"))
+    )
+
+
 def _is_vocab_logits_exit(node: LogicalOpNode) -> bool:
-    return node.semantic_kind == "logits" and node.execution.token_work.vocab_size.present
+    return _draft_proposal_head(node) or (node.semantic_kind == "logits" and node.execution.token_work.vocab_size.present)
 
 
 _FFN_ROLE_MAP: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
@@ -661,9 +670,12 @@ _FFN_ROLE_MAP: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
 
 
 def _role_logical(node: LogicalOpNode) -> str:
+    if _draft_proposal_head(node):
+        return ROLE_DRAFT_LOGITS
     if (mapped := _FFN_ROLE_MAP.get((node.execution.moe.ffn_role.text_or(""), node.execution.moe.ffn_category.text_or("")))) is not None:
         return mapped
-    role = role_from_category(_category_logical(node)) or domain_id_text(node.execution.lowering.linear_role)
+    lr = domain_id_text(node.execution.lowering.linear_role)
+    role = role_from_category(_category_logical(node) or lr) or lr
     return "" if role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS} and _node_matrix_dims(node) is None else role
 
 
@@ -676,12 +688,53 @@ def _partition_kind_logical(role: str, node: LogicalOpNode) -> _Partition:
     return ROLE_ROW if role in {"attention_output", "linear_output", ROLE_DENSE_MLP_DOWN, ROLE_SHARED_EXPERT_DOWN} else ROLE_COLUMN
 
 
+def _is_draft_scope_logical(node: LogicalOpNode) -> bool:
+    rewrite = node.execution.rewrite
+    return bool(
+        node.role == "draft"
+        or node.speculative_role in (Slot.of("draft_step"), Slot.of("cache_commit"))
+        or (node.capture.present and node.capture.value.producer_scope == "draft")
+        or (rewrite.present and rewrite.value.model_scope.text_or("") == "draft")
+    )
+
+
+def _is_vision_scope_logical(node: LogicalOpNode, category: str) -> bool:
+    semantic_family = domain_id_text(node.execution.lowering.semantic_family)
+    return bool(
+        category in {"vision", "projector"}
+        or category.startswith("vision.")
+        or node.role == "vision_encode"
+        or node.execution.lowering.structure_block == Slot.of("vision")
+        or node.semantic_kind in {"vision_patch_embed", "vision_merge", "vision_projector"}
+        or semantic_family.startswith("vision_")
+        or node.ports.vision_slice_shape.present
+    )
+
+
 def _is_globally_replicated_logical(
     node: LogicalOpNode, role: str, runtime: Software | None, model: ModelSpec | None,
 ) -> bool:
-    cat = _category_logical(node).lower()
+    cat = (
+        _category_logical(node)
+        or domain_id_text(node.execution.lowering.linear_role)
+        or domain_id_text(node.logical_attrs.linear_role)
+    ).lower()
     if role == ROLE_ATTENTION_INPUT:
-        return cat in {"mla.q_a", "mla.kv_a"} or node.op_id.endswith((".q_a", ".kv_a", ".wkv"))
+        if cat in {"mla.q_a", "mla.kv_a", "mla.wkv"}:
+            return True
+        if node.execution.lowering.structure_role.text_or("") in {"q_a", "kv_a", "wkv"}:
+            return True
+        dims = _node_matrix_dims(node)
+        if (
+            not cat and model is not None and dims is not None and model.hidden_size > 0
+            and dims[2] == model.hidden_size and 0 <= node.layer_idx < len(model.layer_plans)
+        ):
+            plan = model.layer_plans[node.layer_idx]
+            if plan.q_lora_rank > 0 and dims[1] == plan.q_lora_rank:
+                return True
+            if plan.kv_lora_rank > 0 and dims[1] == plan.kv_lora_rank + plan.qk_rope_head_dim:
+                return True
+        return False
     if role in {ROLE_SHARED_EXPERT_UP, ROLE_SHARED_EXPERT_DOWN}:
         return runtime is not None and runtime.sharding_overrides.enable_shared_expert_dp
     if role in {"logits", "draft_logits"} and model is not None:
@@ -698,13 +751,18 @@ def _tag_parameter_logical(node: LogicalOpNode, *, scope: str, category: str) ->
     if (not category and not node.quant.packed_weight_bytes.value_or(0)
             and node.semantic_kind not in {"embedding", "logits", "lm_head", "engram_gather"}):
         return domain_id_text(lowering.linear_role), domain_id_text(token_work.parameter_id)
-    cat = category or _category_logical(node)
+    cat = (
+        category
+        or _category_logical(node)
+        or domain_id_text(lowering.linear_role)
+        or domain_id_text(node.logical_attrs.linear_role)
+    )
     resolved_scope = scope
-    if node.op_id.startswith("draft") or node.role == "draft":
+    if _is_draft_scope_logical(node):
         resolved_scope = "draft"
-    elif node.op_id.startswith(("vision", "media")) or cat in {"vision", "projector"}:
+    elif _is_vision_scope_logical(node, cat):
         resolved_scope = "vision"
-    elif node.op_id.startswith("dit.") or cat == "dit":
+    elif node.role == "denoise" or cat == "dit" or cat.startswith("dit."):
         resolved_scope = "diffusion"
     (_, role), (_, param) = linear_parameter_metadata(
         node.op_id, cat, layer=node.layer_idx, scope=resolved_scope, family=node.semantic_kind,
@@ -754,6 +812,10 @@ def _effective_factor_logical(
             return width, stride
         if policy.strict_total_coverage:
             raise ModelingError(f"local_tp_unmatched_parameter:{parameter_id or node.op_id}")
+    if _draft_proposal_head(node):
+        head = resolve_vocab_parallel_plan(runtime, scope="lmhead", model=model, model_scope="draft")
+        if head.fg_factor > 1:
+            return head.fg_factor, head.stride
     width = _width(runtime, role)
     if width <= 1:
         return 1, 1
@@ -999,9 +1061,17 @@ def _column_restore_reshard_bytes(
 
 def publish_logits_logical(
     node: LogicalOpNode, *, rows: int, vocab: int, storage_rows: int, storage_vocab: int,
+    proposal: LogicalOpNode | None = None,
 ) -> LogicalOpNode:
     """Expose valid local logits in the producer's padded row-major buffer on pure SSA ``LogicalOpNode``."""
-    port, shape, storage = PortName("logits"), (rows, vocab), (storage_rows, storage_vocab)
+    port = PortName("logits") if proposal is None else proposal.ports.primary_output.value
+    shape, storage = (rows, vocab), (storage_rows, storage_vocab)
+    if proposal is not None:
+        node = replace(
+            node, speculative_role=proposal.speculative_role, published_call_output_port=proposal.published_call_output_port,
+            ports=replace(node.ports, published_call_output=proposal.ports.published_call_output),
+            execution=replace(node.execution, speculation=proposal.execution.speculation),
+        )
     dt = parse_dtype_code(_node_output_dtype(node))
     layout = TensorLayoutDeclaration(shape=Slot.of(shape), storage_shape=Slot.of(storage), strides=(storage_vocab, 1), offset=0)
     view = TensorGeometry(port, Slot.of(dt), Slot.of(shape), Slot.of(layout))
@@ -1011,7 +1081,7 @@ def publish_logits_logical(
         lowering = replace(lowering, linear_role=Slot.of(OpFamilyId(role)))
     return replace(
         node,
-        logical_outputs=(_storage_tensor_spec("logits", shape, dt, storage_shape=storage),),
+        logical_outputs=(_storage_tensor_spec(port.value, shape, dt, storage_shape=storage),),
         is_component_exit=True,
         ports=replace(
             node.ports, primary_output=Slot.of(port), component_exit=Slot.of(True), output_layout=Slot.of(layout),
@@ -1169,6 +1239,12 @@ def _rewrite_matrix_logical(
         dequant, dequant_ops, dequant_elems = Slot.of("groupwise_fused"), Slot.of(ops_per_weight), Slot.of(local_elems)
     act_dt, out_dt = parse_dtype_code(_node_activation_dtype(node)), parse_dtype_code(_node_output_dtype(node))
     bindings = node.ports.input_bindings.value_or(())
+    if bindings and any(rec.producer.value not in dep_ids for rec in bindings):
+        # Resharding replaces the activation producer. Keep the payload
+        # and any scale edges on the same received quantizer.
+        if len(dep_ids) != 1 or len({rec.producer for rec in bindings}) != 1:
+            raise ModelingError(f"local_tp_ambiguous_matrix_binding:{node.op_id}")
+        bindings = tuple(replace(rec, producer=NodeId(dep_ids[0])) for rec in bindings)
     producers = (
         tuple((idx, rec.producer.value, rec.port.value) for idx, rec in enumerate(bindings))
         if bindings else (((0, dep_ids[0], "output"),) if dep_ids else ())
@@ -1190,7 +1266,10 @@ def _rewrite_matrix_logical(
         logical_inputs=(tensor_spec("x", (m, k), act_dt),),
         logical_outputs=out_specs,
         data_deps=dep_ids, control_deps=(), input_producers=producers,
-        ports=replace(node.ports, tensor_outputs=resized_outs) if resized_outs != node.ports.tensor_outputs else node.ports,
+        ports=replace(
+            node.ports, tensor_outputs=resized_outs,
+            input_bindings=Slot.of(bindings) if bindings else node.ports.input_bindings,
+        ),
         logical_attrs=replace(node.logical_attrs, matrix_geometry=Slot.of(LogicalMatrixGeometry(m, n, k))),
         sharding=replace(node.sharding, local_tp_width=Slot.of(width), local_tp_applied=Slot.of(True),
                          local_tp_partition=Slot.of(partition)),
@@ -1592,8 +1671,16 @@ def _rewrite_paired_ffn_logical(
     is_split, w_ratio = len(paired.producers) > 1, float(local_w) / float(max(1, inter_w))
     act_dep_ids: list[str] = []
     for prod, bcast in zip(paired.producers, paired.branch_casts, strict=True):
-        if column_pre is not None:
-            prod = replace(prod, ports=replace(prod.ports, input_bindings=column_input.ports.input_bindings, activation_producer=column_input.ports.activation_producer))
+        prod = replace(
+            prod,
+            ports=replace(
+                prod.ports,
+                input_bindings=column_input.ports.input_bindings,
+                activation_producer=column_input.ports.activation_producer,
+                payload_producer=column_input.ports.payload_producer,
+                source_output=column_input.ports.source_output,
+            ),
+        )
         p_gemm = _rewrite_matrix_logical(prod, gemm_id=f"{prod.op_id}:local_tp:gemm", rows=gathered_tok, cols=local_w if is_split else 2 * local_w, reduced=hidden, partition=ROLE_COLUMN, width=factor, dep_ids=column_input.data_deps, weight_ratio=w_ratio, quant=quant)
         emitted.append(p_gemm)
         if bcast is not None:
@@ -1628,9 +1715,9 @@ def _logits_tp_gather_logical(
     for uid in users.get(NodeId(node.op_id)) or ():
         cand = by_id.get(uid.value)
         if (cand is not None and cand.semantic_kind == "allgather"
-                and cand.op_id == f"{node.op_id}_gather"
                 and _node_deps(cand) == (node.op_id,)
-                and cand.sharding.group_axis == Slot.of(AxisName("tp"))):
+                and cand.sharding.group_axis == Slot.of(AxisName("tp"))
+                and cand.layer_idx == node.layer_idx):
             return cand
     return None
 
@@ -1642,7 +1729,7 @@ def _localize_logits_shard_ports_logical(
         PortName("output"), Slot.of(parse_dtype_code(_node_output_dtype(node))), Slot.of((col_rows, local_n)),
     )
     return replace(
-        ports, primary_output=EMPTY_SLOT, component_exit=EMPTY_SLOT, output_layout=EMPTY_SLOT,
+        ports, primary_output=EMPTY_SLOT, component_exit=EMPTY_SLOT, output_layout=EMPTY_SLOT, published_call_output=EMPTY_SLOT,
         tensor_outputs=(shard_output,), source_views=(),
     )
 
@@ -1730,7 +1817,7 @@ def _tp_logits_gather_logical(
         )),
         input_producers=((0, dep_id, "output"),),
         logical_attrs=LogicalOpAttributes(
-            group_axis=Slot.of(AxisName("tp")), world_size=Slot.of(tp), comm_dtype=Slot.of(dt),
+            group_axis=Slot.of(AxisName("tp")), world_size=Slot.of(tp), comm_dtype=Slot.of(dt), dim=Slot.of(1),
         ),
         ports=EMPTY_OP_PORT_CONTRACT, quant=OpQuantContract(payload_dtype=anchor.quant.payload_dtype),
         sharding=sharding, execution=OpExecutionContract(), capture=anchor.capture,
@@ -1754,12 +1841,13 @@ def _rewrite_column_projection_logical(
         scale_binding, scale_identity, gather_bindings, gather_deps = _resolve_scale_identity_logical(node, by_id)
     gemm_id, full_n, vocab = f"{node.op_id}:local_tp:gemm", n, n
     is_logits, is_logits_exit, token_work = role in {ROLE_LOGITS, ROLE_DRAFT_LOGITS}, _is_vocab_logits_exit(node), node.execution.token_work
+    proposal = node if _draft_proposal_head(node) else None
     tp_gather: LogicalOpNode | None = None
     if is_logits:
         tp_gather = _logits_tp_gather_logical(node, by_id, users)
         if tp_gather is not None:
             full_n = _node_output_shape(tp_gather)[-1]
-        elif stride > 1 and not _is_globally_replicated_logical(node, role, None, model):
+        elif proposal is None and stride > 1 and not _is_globally_replicated_logical(node, role, None, model):
             full_n = n * stride
         full_n = token_work.vocab_padded_size.value_or(full_n)
         vocab = token_work.vocab_size.value_or(model.vocab_size if _layer_scope_logical(node) != "draft" and model is not None else full_n)
@@ -1783,6 +1871,7 @@ def _rewrite_column_projection_logical(
             clear_exit = True
     localized = replace(
         node, is_component_exit=False if clear_exit else node.is_component_exit,
+        published_call_output_port=EMPTY_SLOT if clear_exit else node.published_call_output_port,
         ports=ports, execution=replace(node.execution, token_work=token_work),
     )
     gather_key = None if is_logits else (
@@ -1817,10 +1906,13 @@ def _rewrite_column_projection_logical(
             scale_binding = PortBindingRecord(NodeId(scale_gather.op_id), PortName("activation_scales"))
     localized = _column_gemm_input_logical(localized, column_pre, gather_id, col_rows, factor, emitted, scale_binding)
     gemm = _rewrite_matrix_logical(localized, gemm_id=gemm_id, rows=col_rows, cols=local_n, reduced=k, partition=ROLE_COLUMN, width=factor, dep_ids=localized.data_deps, weight_ratio=float(local_n) / float(max(1, n)), quant=quant)
-    restore_ports = OpPortContract(packed_projection_slices=node.ports.packed_projection_slices, input_shape=Slot.of((col_rows, local_n)) if is_logits_exit else EMPTY_SLOT, output_shape=Slot.of((factor, pad_tok, local_n)) if is_logits_exit else EMPTY_SLOT)
+    restore_ports = OpPortContract(packed_projection_slices=node.ports.packed_projection_slices, input_shape=Slot.of((col_rows, local_n)) if is_logits_exit else EMPTY_SLOT, output_shape=Slot.of((pad_tok, restore_n)) if is_logits_exit else EMPTY_SLOT)
     restore = _collective_logical(node, suffix="exchange", family="alltoall", payload=restore_payload, shape=(pad_tok if is_logits_exit else m, restore_n), role=role, group=group, width=factor, deps=(gemm.op_id,), scope=op_scope, dtype=out, public_id=node.op_id, stride=stride, input_shape=(col_rows, local_n), ports=restore_ports)
     if composed_logits_tp:
         outer_id = tp_gather.op_id if tp_gather is not None else f"{node.op_id}_gather"
+        if proposal is not None and tp_gather is None:
+            restore = replace(restore, op_id=f"{node.op_id}:local_tp:exchange")
+            outer_id = node.op_id
         outer_ag = _tp_logits_gather_logical(
             node, op_id=outer_id, dep_id=restore.op_id, rows=pad_tok if is_logits_exit else m,
             shard_vocab=restore_n, full_vocab=full_eff_vocab, tp=stride, dtype=out,
@@ -1828,11 +1920,11 @@ def _rewrite_column_projection_logical(
         if is_logits_exit:
             outer_ag = publish_logits_logical(
                 outer_ag, rows=int(token_work.selected_token_rows.value_or(float(m))),
-                vocab=vocab, storage_rows=pad_tok, storage_vocab=full_eff_vocab,
+                vocab=vocab, storage_rows=pad_tok, storage_vocab=full_eff_vocab, proposal=proposal,
             )
         return (*emitted, gemm, restore, outer_ag)
     if is_logits_exit:
-        restore = publish_logits_logical(restore, rows=int(token_work.selected_token_rows.value_or(float(m))), vocab=vocab, storage_rows=pad_tok, storage_vocab=restore_n)
+        restore = publish_logits_logical(restore, rows=int(token_work.selected_token_rows.value_or(float(m))), vocab=vocab, storage_rows=pad_tok, storage_vocab=restore_n, proposal=proposal)
     return (*emitted, gemm, restore)
 
 
@@ -1861,18 +1953,8 @@ def _rewrite_single_projection_logical(
     source = _node_deps(row_pre) if row_pre is not None else _node_deps(node)
     exchange_dtype = row_pre.quant.input_format.text_or(act) if row_pre is not None else act
     out_nodes: list[LogicalOpNode] = []
-    if len(source) == 1 and k == factor * local_k:
-        ex_dt = parse_dtype_code(exchange_dtype)
-        view = LogicalOpNode(
-            f"{node.op_id}:local_tp:exchange_view", "barrier", node.layer_idx, node.role,
-            (tensor_spec("output", (m, k), ex_dt),), (tensor_spec("output", (m * factor, local_k), ex_dt),),
-            source, (), "barrier", input_producers=((0, source[0], "output"),),
-            logical_attrs=LogicalOpAttributes(view=Slot.of(True)),
-            ports=OpPortContract(alias_of=Slot.of(NodeId(source[0])), materialized=Slot.of(False)),
-            stage=node.stage, requests=node.requests, stream=node.stream,
-        )
-        out_nodes.append(view)
-        source = (view.op_id,)
+    # All-to-all already declares its input and received shapes. A
+    # control-only barrier here would sever the producer's data edge.
     ex = _collective_logical(node, suffix="exchange", family="alltoall", payload=_local_tp_reshard_bytes("alltoall", local_rows=pad_tok, cols=local_k, width=factor, dtype=exchange_dtype), shape=(total_tok, local_k), role=role, group=group, width=factor, deps=source, scope=op_scope, dtype=exchange_dtype, stride=stride, input_shape=(m, k))
     out_nodes.append(ex)
     gemm_dep, scale_ratio = ex.op_id, None
@@ -1906,7 +1988,7 @@ def lower_local_projection_tp_logical(
 ) -> tuple[LogicalOpNode, ...]:
     """Pure SSA Local-TP projection rewrite via ``build_def_use_index`` + ``replace_subgraph_nodes``."""
     seq = tuple(nodes)
-    if policy is None and not runtime.parallel.linear_sharding.placements:
+    if policy is None and not runtime.parallel.linear_sharding.placements and vocab_tp_width(runtime) == 1:
         return seq
     _validate_local_projection_placement(machine, runtime.parallel)
     by_id, users = {n.op_id: n for n in seq}, build_def_use_index(seq)
@@ -2158,7 +2240,7 @@ def lower_local_projection_tp_cohort_logical(
 ) -> dict[int, tuple[LogicalOpNode, ...]]:
     """Cohort-level pure SSA Local-TP rewrite using actual per-rank rows and idle synthesis."""
     aligned = _align_scoped_vocab_heads_logical(graphs, runtime, model)
-    if not aligned or (policy is None and not runtime.parallel.linear_sharding.placements):
+    if not aligned or (policy is None and not runtime.parallel.linear_sharding.placements and vocab_tp_width(runtime) == 1):
         return {int(r): tuple(seq) for r, seq in aligned.items()}
     from mindie_agent.sim.prediction.topology import Topology
 

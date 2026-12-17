@@ -74,6 +74,7 @@ from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes, TensorG
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import LogicalAbiDeclaration
 from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.json_wire import encode_json
 
 pytestmark = pytest.mark.tier0
@@ -457,3 +458,35 @@ def test_conservation_closed_enums_zero_source_recipe() -> None:
     )
     verified = admit_logical_graph(graph, ledger)
     assert verified.graph is graph
+
+
+def test_incremental_emission_preserves_wiring_without_replaying_the_prefix() -> None:
+    builder = LogicalGraphBuilder(prefix="stage", role="decode")
+    source = builder.input("activation", (8, 128), DTypeCode.BF16, producer=NodeId("embedding"))
+    normalized = builder.norm(source, name="entry").normed
+    prefix = builder.emit_logical_nodes()
+    builder.matmul(normalized, name="gate", weight_shape=(32, 128), router=True)
+    (gate,) = builder.emit_logical_nodes(start=len(prefix))
+    assert gate.input_producers == ((0, "stage.entry", "output"),)
+    assert builder.emit_logical_nodes() == (*prefix, gate)
+    assert builder.emit_logical_nodes(start=2) == ()
+    for invalid in (-1, 3):
+        with pytest.raises(ModelingError, match="ssa_invalid_emit_offset"):
+            builder.emit_logical_nodes(start=invalid)
+
+
+@pytest.mark.parametrize("prefix", ("opaque", "draft0.s0.l0"))
+def test_router_contract_does_not_need_a_downstream_consumer_or_name(prefix: str) -> None:
+    """Each producer knows its role even before routing and gating are emitted."""
+    builder = LogicalGraphBuilder(prefix=prefix, role="draft")
+    source = builder.input("hidden", (8, 128), DTypeCode.BF16, producer=NodeId("n0"))
+    for name, router in (("proj_x", True), ("proj_topk", True), ("other.router", False)):
+        builder.matmul(source, name=name, weight_shape=(32, 128), router=router)
+    first, second, plain = builder.emit_logical_nodes()
+    for node in (first, second):
+        assert node.semantic_kind == "router"
+        assert node.logical_attrs.linear_role.value.value == "moe.router"
+        assert node.input_producers == ((0, "n0", "output"),)
+        assert node.logical_outputs[0].shape == (8, 32)
+    assert plain.semantic_kind == "gemm"
+    assert not plain.logical_attrs.linear_role.present

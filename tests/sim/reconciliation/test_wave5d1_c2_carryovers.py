@@ -25,7 +25,7 @@ from mindie_agent.sim.reconciliation.contracts import (
 )
 from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.spec import (
     DecodeRequest,
@@ -90,7 +90,7 @@ def test_piecewise_dvfs_preserves_the_physical_descriptor_issue_gap():
         expert=ExpertOverrides(layers=2),
         admission_tier="structural_probe",
     )
-    case, _, _, _ = bridge_scenario_to_contracts(resolve_scenario(spec, enforce_production_admission=False))
+    case = resolve_deployment(resolve_scenario(spec, enforce_production_admission=False)).as_case()
     request = StepRequest("prefill", 512, 0, scope="model", admission_mode=_PROBE)
     samples = (ClockSample(0, 825),)
     capture = ProfilerCapture(

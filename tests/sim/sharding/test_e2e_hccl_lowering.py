@@ -60,8 +60,8 @@ from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.collectives.moe_transport import bind_moe_transport_logical
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
-from mindie_agent.sim.resolve.step import ResolvedStep
+from mindie_agent.sim.resolve.deployment import deployment_primitives, resolve_deployment
+from mindie_agent.sim.resolve.step import ResolvedStep, resolve_step_request
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.runtime_contracts import RuntimeShardingOverrides, Software
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
@@ -74,13 +74,14 @@ def _compile_and_evaluate_spmd_graph(
 ) -> tuple[ResolvedStepEnvironment, PhysicalKernelPlan, EvaluatedOriginReceipt]:
     """Build a multi-replica clean-sheet graph with SPMD boundaries, admit, compile, and evaluate."""
     spmd_plan = plan_spmd_sharding(step)
-    bridge = bridge_step_to_runtime(step)
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
     all_seq = tuple(v.q_len + v.context for v in step.request_views if not v.padding)
     pool_blocks = default_kv_pool_num_blocks(step.scenario, all_seq, step.allocator_block_size)
     capture_intent = build_step_capture_intent(step)
 
     ranked_nodes: list[tuple[int, tuple[LogicalOpNode, ...]]] = []
-    for replica, views in sorted(bridge.request_views.items()):
+    for replica, views in sorted(dict(step_request.requests_by_replica).items()):
         q_lens = tuple(v.q_len for v in views)
         ctx_lens = tuple(v.context for v in views)
         seq_lens = tuple(q + c for q, c in zip(q_lens, ctx_lens, strict=True))
@@ -88,8 +89,8 @@ def _compile_and_evaluate_spmd_graph(
         rctx = ReplicaBuildContext(
             scenario=step.scenario,
             step=step,
-            bundle=bridge,
-            model=bridge.case.model,
+            runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica),
+            model=deployment.contract.model,
             replica=replica,
             stage=0,
             role="decode",
@@ -164,13 +165,11 @@ def _compile_and_evaluate_spmd_graph(
         ranked_nodes.append((replica, tuple(nodes)))
 
     spine = CanonicalOriginSpine(
-        bridge.case, primitive_table=Slot.of(bridge.primitive_table), resource_fusion=False,
+        deployment.as_case(), primitive_table=Slot.of(deployment_primitives(step.scenario)), resource_fusion=False,
     )
-    env = spine.resolve_environment_from_contracts(
-        bridge.request, bridge.scenario_contract, bridge.quant_plan, bridge.lowering_plan,
-    )
-    par = bridge.case.runtime.parallel
-    placement = bridge.case.machine.validate_placement(par)
+    env = spine.resolve_environment(step_request, scenario=deployment.contract)
+    par = deployment.runtime.parallel
+    placement = deployment.contract.hardware.validate_placement(par)
     groups: list[tuple[int, ...]] = []
     seen: set[int] = set()
     for rep in range(par.external_dp * par.dp):
@@ -185,10 +184,10 @@ def _compile_and_evaluate_spmd_graph(
         rank_table=tuple(groups),
         pp_layer_partition=step.scenario.parallel.pp_layer_partition,
     )
-    req = bridge.request
-    batch = sum(len(v) for v in bridge.request_views.values())
+    req = step_request
+    batch = sum(len(v) for v in dict(step_request.requests_by_replica).values())
     raw_graph = LogicalModelGraph(
-        model_id=bridge.case.model.name,
+        model_id=deployment.contract.model.name,
         checkpoint_quant=env.checkpoint_quant,
         parallel=topo,
         phase="decode",
@@ -203,13 +202,13 @@ def _compile_and_evaluate_spmd_graph(
         )),
     )
     boundary = StepBoundary(req.phase, req.tokens, req.context, batch, req.scope)
-    src_ctx = replace(ObligationDerivationContext.from_runtime(bridge.case.runtime), sample_prefill_logits=True)
-    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(bridge.request_views.items())))
-    ledger = derive_source_ledger(bridge.case.model, env.checkpoint_quant, src_ctx, ledger_req, boundary)
-    bound_graph = bind_logical_boundary(raw_graph, bridge.case.model, src_ctx, ledger_req, boundary)
+    src_ctx = replace(ObligationDerivationContext.from_runtime(deployment.runtime), sample_prefill_logits=True)
+    ledger_req = replace(req, requests=(), requests_by_replica=tuple(sorted(dict(step_request.requests_by_replica).items())))
+    ledger = derive_source_ledger(deployment.contract.model, env.checkpoint_quant, src_ctx, ledger_req, boundary)
+    bound_graph = bind_logical_boundary(raw_graph, deployment.contract.model, src_ctx, ledger_req, boundary)
     verified = admit_logical_graph(bound_graph, ledger, materialized_boundary=True)
     physical_plan = spine.compile_logical_program(
-        verified, environment=env, request=req, request_views=bridge.request_views, resource_fusion=False,
+        verified, environment=env, request=req, request_views=dict(step_request.requests_by_replica), resource_fusion=False,
     )
     physical_plan.validate_executable_abis()
     assert physical_plan.verify_work_conservation().value.is_clean
@@ -376,13 +375,14 @@ def test_moe_transport_binding_and_spmd_dp_ep_contracts() -> None:
     )
     step = sim.resolve_step(sim.resolve_scenario(spec), sim.DecodeRequest(bs=2, ctx=16))
     plan = plan_spmd_sharding(step)
-    bridge = bridge_step_to_runtime(step)
-    views = bridge.request_views[0]
+    deployment = resolve_deployment(step.scenario)
+    step_request = resolve_step_request(step)
+    views = dict(step_request.requests_by_replica)[0]
     q_lens = tuple(v.q_len for v in views)
     ctx_lens = tuple(v.context for v in views)
     seq_lens = tuple(q + c for q, c in zip(q_lens, ctx_lens, strict=True))
     rctx = ReplicaBuildContext(
-        scenario=step.scenario, step=step, bundle=bridge, model=bridge.case.model, replica=0, stage=0,
+        scenario=step.scenario, step=step, runtime=deployment.runtime, machine=deployment.contract.hardware, request_views=dict(step_request.requests_by_replica), model=deployment.contract.model, replica=0, stage=0,
         role="decode", views=views, request_ids=tuple(v.request_id for v in views),
         active_tokens=sum(q_lens), padded_tokens=max(sum(q_lens), step.padded_tokens), logit_rows=len(views),
         q_lens=q_lens, context_lens=ctx_lens, seq_lens=seq_lens,

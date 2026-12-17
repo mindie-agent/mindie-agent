@@ -2,7 +2,7 @@
 
 [简体中文](./architecture.md) · [Documentation Hub](./README.en.md) · [Agent Integration](./architecture/agent-integration.en.md) · [Causal Simulator Architecture](./architecture/mindie-sim.en.md) · [CLI & MCP Reference](./cli-and-mcp.en.md) · [Glossary](./glossary.en.md)
 
-**MindIE-Agent** is the **Agent-Native AI Infrastructure Platform for Huawei Ascend NPUs**. It connects eight mainstream AI coding hosts (**Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, and **OMP**) alongside human developer terminals to a unified Ascend systems engineering substrate—built for **0-day model bring-up, full-stack performance simulation & live tuning, and zero-contamination fault & precision root-cause diagnosis**.
+**MindIE-Agent** is the **Agent-Native AI Infrastructure Platform for Huawei Ascend NPUs**. It connects nine mainstream AI coding hosts (**Claude Code**, **OpenAI Codex CLI**, **Google Antigravity**, **Kimi CLI**, **OpenCode**, **DSH**, **WorkBuddy**, **OMP**, and **ZCode**) alongside human developer terminals to a unified Ascend systems engineering substrate—built for **0-day model bring-up, full-stack performance simulation & live tuning, and zero-contamination fault & precision root-cause diagnosis**.
 
 Packaged as a single pure-Python distribution (`mindie_agent/`, `Python >= 3.11`, licensed under `MulanPSL-2.0`) with zero resident background daemons and zero control-plane `torch` / `torch_npu` dependencies, the platform combines three foundational capabilities:
 1. **Collective Ascend Engineering Memory**: **Four-Tier Graded Knowledge Units** capture hardware axioms, troubleshooting SOPs, end-to-end workflows, and verified optimization patterns so coding agents reason from Ascend-native constraints by default;
@@ -17,9 +17,9 @@ In day-to-day Ascend inference and operator development, engineering velocity br
 
 ```mermaid
 flowchart LR
-    DEV["Developer / 8 AI Coding Hosts"] --> GW["Zero-Binding MCP Gateway & Lazy CLI"]
+    DEV["Developer / 9 AI Coding Hosts"] --> GW["Zero-Binding MCP Gateway & Lazy CLI"]
     GW --> KB["1. Engineering Memory Lookup (kb_query / kb_explain)"]
-    KB --> SIM["2. Pre-Silicon Causal Simulation & Sizing (sim / model-advisor)"]
+    KB --> SIM["2. Pre-Silicon Causal Simulation & Sizing (sim / check checkpoint)"]
     SIM --> COORD["3. Cluster Probing & Device Leases (coord / HostQueue)"]
     COORD --> REM["4. Remote Patching & Managed Jobs (remote)"]
     REM --> PROF["5. In-Place Streaming Profiling & Triage (profiler / debugger)"]
@@ -44,11 +44,11 @@ flowchart TD
     subgraph SURFACES["Client & Protocol Surfaces"]
         CLI["cli (22 canonical subcommands, sub-25ms lazy router, mindie-agent / mindie)"]
         MCP["mcp (single stdio concurrent gateway, 11 default tools + opt-in workflow surface)"]
-        INS["install + plugins/ssot.yaml + mindie-host-js (8-host single-source integration)"]
+        INS["install + plugins/ssot.yaml + mindie-host-js (9-host single-source integration)"]
     end
 
     subgraph ORCH["Orchestration & Cross-Engine Integration"]
-        WFL["workflows (resumable campaigns: profile-capture / calibrate-stack / model-advisor / model-ceiling)"]
+        WFL["workflows (resumable stack calibration: calibrate-stack)"]
         EXP["exp (SQLite scientific experiment ledger & 4-stage AB/BA verification gates)"]
         INT["integrations (sole cross-engine bridge, lazy call-site imports only)"]
     end
@@ -114,7 +114,7 @@ flowchart TD
 | **Shared Foundation** | `contracts/`, `core/` | `contracts/` imports **Python stdlib only**, defining the unified operator C-ABI invocation IR (`AbiInvocationSpec` across 10 Ascend operator ecosystems and 423 signature templates, including `contracts/abi_registry/cann_extended_ops.py` and `symbols.py`), `Ascend 910B (A2)` / `Ascend 910C (A3)` dual-Die / `Ascend 950DT (A5)` topology models, and immutable cross-module schemas. `core/` owns the sole subprocess supervisor (`core.process` with cross-OS zero-orphan teardown, Linux `/proc` exit-race safety, and `SYS_pidfd_open=434` fallback), SQLite gatekeeper (`core.sqlite` with lock-free WAL check & `SQLITE_BUSY` retry), atomic I/O (`core.io` with bounded Win32 NTFS transient retries), strict `http/https`-only enterprise proxy/CA/TLS policy (`core.net`), dual-layer redaction (`core.redact`), and consent engine (`core.consent`), with zero upward imports. |
 | **Domain Services** | `remote/`, `coord/`, `knowledge/`, `diagnostics/`, `check/`, `debugger/`, `offload/` | Import only the foundation and declared horizontal edges (`coord` / `diagnostics` / `check` / `debugger` -> `remote`; `offload` -> `remote, coord`). Own SSH transport & path/command safety, daemonless cluster coordination, **Four-Tier Graded Knowledge Units**, self-diagnostics, zero-NPU preflight checks, target-workload debugging, and adaptive workload routing. |
 | **Isolated Engines** | `profiler/`, `sim/` | Import only `contracts/`, `core/`, and themselves—**zero direct imports between `profiler/` and `sim/`**. The two engines align cleanly through shared stdlib contracts (`AbiInvocationSpec`, model structure schemas, and calibration custody receipts). Inside `sim/`, `ir/stack_protocol.py` decouples core causal physics (including `L1_WORKLOAD` and `PlacedRecurrentLeaf`) from outer serving-stack adapters, verified mechanically by `scripts/ci/sim/check_arch_governance.py` (`AG015`) and `scripts/ci/check_release_host_safety.py`. For simulator internals, see [Causal Performance Simulator Architecture](./architecture/mindie-sim.en.md). |
-| **Orchestration & Integration** | `integrations/`, `exp/`, `workflows/` | `integrations/` is the sole cross-engine bridge and MUST import `profiler` and `sim` lazily inside function bodies so everyday CLI/MCP startup never loads heavy analytical modules; `exp/` enforces `.so` SHA-256 provenance and 4-stage AB/BA statistical gates; `workflows/` runs crash-recoverable multi-stage campaigns over `SQLite WAL` (including `model-ceiling` budgeted sweeps with partial resume receipts and `model-advisor` zero-NPU checkpoint sizing and launch bundle publishing). |
+| **Orchestration & Integration** | `integrations/`, `exp/`, `workflows/` | `integrations/` is the sole cross-engine bridge and MUST import `profiler` and `sim` lazily inside function bodies so everyday CLI/MCP startup never loads heavy analytical modules; `exp/` enforces `.so` SHA-256 provenance and 4-stage AB/BA statistical gates; `workflows/` provides crash-recoverable `SQLite WAL` resumption and SHA-256 bundle sealing specifically for long-running hardware stack calibration (`calibrate-stack`), while stateless multi-SKU / PD-vs-colocated Pareto sizing (`sim ceiling`) and zero-NPU checkpoint sizing (`check checkpoint`) live directly on composable atomic commands. |
 | **Client & Protocol Surfaces** | `cli/`, `mcp/`, `install/` (with `plugins/ssot.yaml` & `packages/mindie-host-js/`) | `cli/main.py` imports only `importlib`, `os`, and `sys` at top level (`< 25 ms` cold start); `mcp/` runs a concurrent stdio server with daemon pools for instant EOF exit, five pure-function host-dialect adapters, and bounded `mindie_workflow` Sim & `read_artifact` support; `install/` compiles host manifests and the stable entry shim from a single source of truth. For host details, see [AI-Agent Integration Architecture](./architecture/agent-integration.en.md). |
 
 ---
@@ -168,7 +168,7 @@ To ensure runtime upgrades never rewrite configuration files across eight coding
 
 ```mermaid
 flowchart LR
-    HOSTS["8 Host MCP Configs & PATH CLI Wrappers"] --> SHIM["Stable Entry Shim ($MINDIE_DATA_HOME/current/mindie_shim.py, <50L stdlib)"]
+    HOSTS["9 Host MCP Configs & PATH CLI Wrappers"] --> SHIM["Stable Entry Shim ($MINDIE_DATA_HOME/current/mindie_shim.py, <50L stdlib)"]
     SHIM --> PTR["Atomic Pointer File (runtime/pointers.json: current / previous)"]
     PTR --> CUR["Active Runtime Slot (runtimes/<slot-B>/.venv + .inuse shared lock)"]
     PTR -. "Transparent fallback if active slot fails" .-> PREV["Rollback Slot (runtimes/<slot-A>/.venv + .inuse shared lock)"]
@@ -215,7 +215,7 @@ MindIE-Agent defaults to strict local-only operation, routing all sensitive boun
 
 ## Further Reading
 
-- [AI-Agent Integration Architecture (AI-Agent-as-a-User)](./architecture/agent-integration.en.md): 8-host SSOT integration, silent progressive disclosure, zero-binding MCP gateway, and context-window token budgeting.
+- [AI-Agent Integration Architecture (AI-Agent-as-a-User)](./architecture/agent-integration.en.md): 9-host SSOT integration, silent progressive disclosure, zero-binding MCP gateway, and context-window token budgeting.
 - [Causal Performance Simulator Architecture (MindIE-Sim)](./architecture/mindie-sim.en.md): Five-layer causal modeling pipeline, DaVinci hardware primitives, C11 engine acceleration, SLA/PD solvers, and the machine-checked `AG015` architecture manifest.
 - [CLI, MCP Gateway & Knowledge Reference](./cli-and-mcp.en.md): Full command schemas, host-dialect tool matrix, and structured output envelopes.
 - [Installation, Atomic Updates & Host Integrations](./install-and-update.en.md) · [Privacy & Security Architecture](./privacy-and-security.en.md) · [Multi-Platform & Live Cluster Verification](./verification.en.md)

@@ -509,7 +509,9 @@ def plan_install(
     if is_wsl_drvfs(data_home):
         raise DrvFSUnsupportedError(data_home, "drvfs")
 
-    free_disk_bytes = check_free_disk_bytes(data_home)
+    free_disk_bytes = check_free_disk_bytes(
+        data_home, min_free_bytes=0 if options.dry_run else MIN_FREE_DISK_BYTES
+    )
     preferred_python = options.signed_python
     if preferred_python is None and not options.upgrade and (options.wheelhouse_dir or options.bundle_dir):
         launcher_python = read_launcher_homes(data_home / LAUNCHER_HOMES_REL_PATH).get("python")
@@ -954,21 +956,63 @@ def install_mindie_agent(
             deadline=budget,
         )
 
-    drivers = load_host_installers(host_installers, platform_kind=plan.platform)
     host_receipts: list[HostInstallReceipt] = []
+    skipped_by_host: dict[HostId, HostInstallReceipt] = {}
+    active_host_ids: list[HostId] = []
     for hp in plan.host_plans:
-        drv = drivers[hp.host_id]
         skipped = _host_skip_receipt(hp, _host_tokens(options.hosts))
         if skipped is not None:
-            host_receipts.append(skipped)
-            continue
-        try:
-            host_receipts.append(drv.apply(hp, deadline=budget))
-        except TimeoutError as exc:
-            record_degraded("INSTALL_HOST_REGISTRATION_TIMEOUT", f"{hp.host_id}: {exc}")
-            host_receipts.append(HostInstallReceipt(hp.host_id, OutcomeState.UNKNOWN, (), False, str(exc)))
-        except (OSError, MindieCoreError) as exc:
-            host_receipts.append(HostInstallReceipt(hp.host_id, OutcomeState.FAILED, (), False, str(exc)))
+            skipped_by_host[hp.host_id] = skipped
+        else:
+            active_host_ids.append(hp.host_id)
+
+    delegated_receipts: dict[HostId, HostInstallReceipt] | None = None
+    if host_installers is None and active_host_ids and update_res.slot_id is not None:
+        from mindie_agent.install.updater import apply_install_hosts_in_slot
+
+        slot_receipts = apply_install_hosts_in_slot(
+            data_home=plan.data_home,
+            slot_id=update_res.slot_id,
+            host_ids=tuple(active_host_ids),
+            shim_path=plan.shim_path,
+            signed_python=plan.signed_python,
+            surface=normalize_surface_spec(options.surface),
+            platform_kind=plan.platform,
+            deadline=budget,
+        )
+        if slot_receipts is not None:
+            delegated_receipts = {hr.host_id: hr for hr in slot_receipts}
+
+    if delegated_receipts is not None:
+        for hp in plan.host_plans:
+            if hp.host_id in skipped_by_host:
+                host_receipts.append(skipped_by_host[hp.host_id])
+            elif hp.host_id in delegated_receipts:
+                host_receipts.append(delegated_receipts[hp.host_id])
+            else:
+                host_receipts.append(
+                    HostInstallReceipt(
+                        hp.host_id,
+                        OutcomeState.FAILED,
+                        (),
+                        False,
+                        f"Active slot {update_res.slot_id} omitted receipt for host '{hp.host_id}'.",
+                    )
+                )
+    else:
+        drivers = load_host_installers(host_installers, platform_kind=plan.platform)
+        for hp in plan.host_plans:
+            if hp.host_id in skipped_by_host:
+                host_receipts.append(skipped_by_host[hp.host_id])
+                continue
+            drv = drivers[hp.host_id]
+            try:
+                host_receipts.append(drv.apply(hp, deadline=budget))
+            except TimeoutError as exc:
+                record_degraded("INSTALL_HOST_REGISTRATION_TIMEOUT", f"{hp.host_id}: {exc}")
+                host_receipts.append(HostInstallReceipt(hp.host_id, OutcomeState.UNKNOWN, (), False, str(exc)))
+            except (OSError, MindieCoreError) as exc:
+                host_receipts.append(HostInstallReceipt(hp.host_id, OutcomeState.FAILED, (), False, str(exc)))
     for missing_hid in plan.missing_drivers:
         host_receipts.append(
             HostInstallReceipt(

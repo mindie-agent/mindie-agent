@@ -219,11 +219,9 @@ def compute_acceptance_tail_closure(
         if is_draft_occ.get(occ, False):
             preds_by_occ[occ] = []
             continue
-        oid = rec.op_id
         fam = rec.family.strip().lower()
         if (
-            oid in {"accept", "token_commit"}
-            or fam in ACCEPTANCE_ANCHOR_FAMILIES
+            fam in ACCEPTANCE_ANCHOR_FAMILIES
             or fam in TAIL_COMMIT_FAMILIES
             or is_acceptance_commit_record(rec)
         ):
@@ -259,10 +257,9 @@ def resolve_barrier_predecessors(
     kept_raw: list[OccurrenceTopology] = []
     for rec in records:
         occ = rec.occurrence
-        oid = rec.op_id
         dur = max(0.0, rec.end_us - rec.start_us)
         fam = rec.family.strip().lower()
-        if fam == "barrier" and dur <= barrier_eps_us and oid not in {"accept", "token_commit"}:
+        if fam == "barrier" and dur <= barrier_eps_us and not is_acceptance_commit_record(rec):
             removed_preds[occ] = rec.predecessors
             continue
         kept_raw.append(rec)

@@ -11,13 +11,34 @@
 """Comprehensive L2 stack policy matrix, deterministic solver, and runtime bridge tests."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.loading import load_model
+from mindie_agent.sim.hub.hardware_env import resolve_runtime_env_semantics
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.op_enums import DeviceArch, ExecutorMode
 from mindie_agent.sim.prediction.sharding.routing import SourceForceEplb, select_realization
-from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve import (
+    ApplicabilityDomain,
+    CaptureBucketContext,
+    DraftMc2Context,
+    GdnPrefillContext,
+    MixedPhaseFiaContext,
+    MlaPrologContext,
+    QkvNormRopeContext,
+    SpeculationContext,
+    UnitOffsetNormContext,
+    classify_stack_release,
+    compare_stack_policy_bundles,
+    modes,
+    resolve_scenario,
+    resolve_stack_policy_bundle,
+    resolve_step,
+)
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.modes import StackFramework
 from mindie_agent.sim.resolve.stack_rules import (
     ADMISSION_CONSTRAINT_RULES,
     COMM_CAPABILITY_RULES,
@@ -36,6 +57,7 @@ from mindie_agent.sim.resolve.stack_rules import (
 )
 from mindie_agent.sim.resolve.stack_solvers import (
     JointOffloadAndEplbConstraints,
+    MoeCommSelectorInputs,
     classify_structural_family,
     extract_model_traits,
     mega_moe_model_eligible,
@@ -85,24 +107,56 @@ def test_all_five_stacks_registered_with_opensource_provenance() -> None:
         # Hyphenated aliases normalize identically.
         assert resolve_stack_profile(stack_id.replace("_", "-"), "rc1") == rc1
 
-    for rule in TRAIT_IMPLEMENTATION_RULES:
-        assert rule.source_ref and ":" in rule.source_ref
-    for rule in QUANT_CAPABILITY_RULES:
-        assert rule.source_ref and ":" in rule.source_ref
-    for rule in COMM_CAPABILITY_RULES:
-        assert rule.source_ref and ":" in rule.source_ref
-    for rule in STRUCTURAL_FAMILY_CAPABILITY_RULES:
-        assert rule.source_ref and ":" in rule.source_ref
-    for rule in PROVIDER_CAPABILITY_RULES:
-        assert rule.source_ref and ":" in rule.source_ref
-    for rule in ADMISSION_CONSTRAINT_RULES:
-        assert rule.source_ref and ":" in rule.source_ref
+    for trait in TRAIT_IMPLEMENTATION_RULES:
+        assert trait.source_ref.partition(":")[1]
+    for quant in QUANT_CAPABILITY_RULES:
+        assert quant.source_ref.partition(":")[1]
+    for comm in COMM_CAPABILITY_RULES:
+        assert comm.source_ref.partition(":")[1]
+    for family in STRUCTURAL_FAMILY_CAPABILITY_RULES:
+        assert family.source_ref.partition(":")[1]
+    for provider in PROVIDER_CAPABILITY_RULES:
+        assert provider.source_ref.partition(":")[1]
+    for constraint in ADMISSION_CONSTRAINT_RULES:
+        assert constraint.source_ref.partition(":")[1]
 
     assert lookup_provider_rule("kda") is not None
     assert lookup_admission_rule("P-22:sparse_kv_offload_requires_uncompressed_index_topk") is not None
-    assert lookup_quant_rule("mxfp8") is not None and lookup_quant_rule("mxfp8").requires_a5_isa is True
+    mx = lookup_quant_rule("mxfp8")
+    assert mx is not None and mx.requires_a5_isa is True
     assert lookup_comm_rules("megamoe_shared", "A5", track="nightly")
     assert not lookup_comm_rules("megamoe_shared", "A5", track="rc1")
+
+
+@pytest.mark.parametrize("stack", ["vllm_ascend", "qwen4_a5"])
+@pytest.mark.parametrize("pin", ["rc1", "nightly"])
+def test_a5_hccl_stack_policy_and_explicit_overrides(stack: str, pin: str) -> None:
+    spec = SimulationSpec(
+        model="qwen3.8-flash-next",
+        hardware=HardwareTarget(_A5, 4),
+        parallel=ParallelSpec(tp=4, ep=4),
+        env=RuntimeEnv(stack=stack, stack_pin=pin),
+        admission_tier="structural_probe",
+    )
+    profile = resolve_stack_profile(stack, pin)
+    assert profile.default_hccl_mode(DeviceArch.A5.value) == ExecutorMode.AI_CPU.value
+    if stack == StackFramework.VLLM_ASCEND.value:
+        assert profile.default_hccl_mode(DeviceArch.A3.value) == ExecutorMode.AIV.value
+    else:
+        with pytest.raises(SimDiagnosticError, match="HCCL"):
+            profile.default_hccl_mode(DeviceArch.A3.value)
+    for variant, expected, origin in (
+        (spec, "AI_CPU", "stack_policy"),
+        (spec.with_env(hccl_op_expansion_mode="AIV"), "AIV", "env_explicit"),
+        (spec.with_env(hccl_op_expansion_mode="CCU_SCHED"), "CCU_SCHED", "env_explicit"),
+        (spec.with_env(hccl_op_expansion_mode="AI_CPU"), "AI_CPU", "env_explicit"),
+    ):
+        scenario = resolve_scenario(variant)
+        assert scenario.moe_comm.hccl_op_expansion_mode == expected
+        case = resolve_deployment(scenario).as_case()
+        env = resolve_runtime_env_semantics(case.runtime, case.machine.arch_family)
+        assert env.hccl_op_expansion_mode == expected
+        assert env.hccl_op_expansion_origin == origin
 
 
 def test_rc1_vs_nightly_strict_isolation_and_stack_specific_policies() -> None:
@@ -120,17 +174,32 @@ def test_rc1_vs_nightly_strict_isolation_and_stack_specific_policies() -> None:
     assert not lookup_trait_rules("attention", "mla_csa2_c4", "A5", track="rc1")
     assert lookup_trait_rules("attention", "mla_csa2_c4", "A5", track="nightly")
 
-    # On ungated shared-expert MoE + A5, RC1 downgrades fused_mc2=3 -> 2 and npugraph_ex -> False.
+    # On ungated shared-expert MoE + A5, v0.19 RC1 downgrades fused_mc2=3 -> 2 and npugraph_ex -> False.
     base = SimulationSpec(
         model="deepseek-v3.2",
         hardware=HardwareTarget(_A5, 16),
         parallel=ParallelSpec(tp=8, dp=2, ep=16),
         opt=OptimizationSpec(fused_mc2=3, npugraph_ex=True, sfa_dcp_sharded_indexer=True),
     )
-    scen_rc1 = resolve_scenario(base.with_env(stack="vllm_ascend", stack_pin="rc1"))
+    scen_rc1 = resolve_scenario(base.with_env(stack="vllm_ascend", stack_pin="v0.19.0rc1"))
     scen_nightly = resolve_scenario(base.with_env(stack="vllm_ascend", stack_pin="nightly"))
     assert scen_rc1.moe_comm.effective_fused_mc2 == 2
     assert scen_rc1.capture.npugraph_ex is False
+    assert scen_rc1.stack_policy_bundle.capture.supports_npugraph_ex is False
+    assert scen_rc1.stack_policy_bundle.release_manifest.release_pin == "v0.19.0rc1"
+    image = base.with_env(stack="vllm_ascend", stack_pin="v0.34.0rc1@f76408ca")
+    current = resolve_scenario(image)
+    assert current.stack_policy_bundle.capture.supports_npugraph_ex is True
+    assert current.capture.npugraph_ex and not current.capture.super_kernel
+    assert current.moe_comm.effective_fused_mc2 == 2
+    for hw in (HardwareTarget("Ascend910_9382", 16), image.hardware):
+        opt = OptimizationSpec(npugraph_ex=True, enable_super_kernel=True)
+        enabled = resolve_scenario(replace(image, hardware=hw, opt=opt))
+        assert enabled.stack_policy_bundle.capture.supports_super_kernel
+        assert enabled.capture.npugraph_ex and enabled.capture.super_kernel
+        for disabled in (replace(opt, graph_capture="eager"), replace(opt, npugraph_ex=False)):
+            cap = resolve_scenario(replace(image, hardware=hw, opt=disabled)).capture
+            assert not cap.npugraph_ex and not cap.super_kernel
     assert scen_rc1.moe_comm.sfa_dcp_sharded_indexer is False
     assert scen_nightly.moe_comm.effective_fused_mc2 == 3
     assert scen_nightly.capture.npugraph_ex is True
@@ -159,7 +228,7 @@ def test_rc1_vs_nightly_strict_isolation_and_stack_specific_policies() -> None:
         )
     )
     assert q4_a5.stack_profile.stack_id == "qwen4_a5"
-    assert q4_a5.moe_comm.hccl_op_expansion_mode == "CCU_SCHED"
+    assert q4_a5.moe_comm.hccl_op_expansion_mode == ExecutorMode.AI_CPU.value
 
     # raw_eager disables graph capture, torch_compile, npugraph_ex, and fused_mc2 with explicit normalizations.
     eager_scen = resolve_scenario(
@@ -190,7 +259,7 @@ def test_rc1_vs_nightly_strict_isolation_and_stack_specific_policies() -> None:
         )
     )
     assert ideal_scen.capture.capture_mode == "full_and_piecewise"
-    _, _, _, ideal_lp = bridge_scenario_to_contracts(ideal_scen)
+    ideal_lp = resolve_deployment(ideal_scen).contract.lowering_plan
     assert "synthesized_target" in ideal_lp.allowed_rewrite_classes
     assert "kernel_new" in ideal_lp.allowed_rewrite_tracks
 
@@ -291,7 +360,7 @@ def test_qwen4_exp_length_sync_policy_and_spine_passthrough() -> None:
         other, hardware="a3", speculator_class="AscendMTPSpeculator", pcp=1, dcp=1, eligible_builders=True,
     ).applies is False
 
-    # End-to-end runtime_bridge -> CanonicalOriginSpine.resolve_environment passthrough.
+    # End-to-end deployment -> CanonicalOriginSpine.resolve_environment passthrough.
     scen = resolve_scenario(
         SimulationSpec(
             model="qwen3.8-flash-next",
@@ -302,13 +371,15 @@ def test_qwen4_exp_length_sync_policy_and_spine_passthrough() -> None:
             admission_tier="structural_probe",
         )
     )
-    case, sc, qp, lp = bridge_scenario_to_contracts(scen)
+    deployment = resolve_deployment(scen)
+    case = deployment.as_case()
+    sc = deployment.contract
     req = StepRequest(
         "decode", scope="model",
         requests=(RequestView("r", 4, 256, True, "decode", draft_proposal_tokens=3),),
         admission_mode=_PROBE,
     )
-    sync = CanonicalOriginSpine(case).resolve_environment(req, scenario=sc, quant_plan=qp, lowering=lp).qwen4_exp_length_sync.value
+    sync = CanonicalOriginSpine(case).resolve_environment(req, scenario=sc).qwen4_exp_length_sync.value
     assert sync.effective_selector is True and sync.init_sync_required is True and sync.steady_copy_and_wait is False
 
 
@@ -350,7 +421,7 @@ def test_force_eplb_communicators_transports_and_joint_mc2_mso_offload_constrain
                 admission_tier="structural_probe",
             )
         )
-        case, _, _, _ = bridge_scenario_to_contracts(scen)
+        case = resolve_deployment(scen).as_case()
         routing = select_realization(case.runtime, case.model.layer_plans[0], phase="decode", tokens=2, valid_tokens=2)
         assert isinstance(routing, SourceForceEplb) and routing.transport == routing.caller_mode == transport
 
@@ -490,3 +561,210 @@ def test_block_size_separation_and_speculative_capture_verify_width() -> None:
     step = resolve_step(scen, DecodeRequest(bs=3, ctx=4096))
     assert step.verify_width == 4 and step.capture_bucket == 16
     assert step.allocator_block_size == 256 and step.kernel_block_size == 128
+
+
+def test_stack_policy_bundle_versioned_selection_and_error_guards() -> None:
+    """Versioned StackPolicyBundle resolves cleanly by (framework, release, applicability_domain)."""
+    assert classify_stack_release("v0.34.0rc1@f76408ca") == "rc1"
+    assert classify_stack_release("nightly-main@a28bbccfd") == "nightly"
+    assert classify_stack_release("0.19.1rc2.dev4080+g90f2e7b91") == "mounted_dev"
+    assert classify_stack_release("qwen4-35b-a3b@cd01a021") == "qwen4_preview"
+
+    rc1_a5 = resolve_stack_policy_bundle("vllm_ascend", "v0.34.0rc1@f76408ca", ApplicabilityDomain("llm", "A5"))
+    nightly_a5 = resolve_stack_policy_bundle("vllm-ascend", "nightly-main@a28bbccfd", ApplicabilityDomain("llm", "A5"))
+    mounted_a3 = resolve_stack_policy_bundle("vllm_ascend", "0.19.1rc2.dev4080+g90f2e7b91", ApplicabilityDomain("llm", "A3"))
+    q4_a5 = resolve_stack_policy_bundle("qwen4_a5", "qwen4-35b-a3b@cd01a021", ApplicabilityDomain("llm", "A5"))
+    diff_a3 = resolve_stack_policy_bundle("diffusion_native", "rc1", ApplicabilityDomain("diffusion", "A3"))
+    eager_a2 = resolve_stack_policy_bundle("raw_eager", "rc1", ApplicabilityDomain("llm", "A2"))
+    ideal_vlm = resolve_stack_policy_bundle("ideal_target", "rc1", ApplicabilityDomain("vlm", "A5"))
+
+    assert rc1_a5.policy_key.framework == "vllm_ascend"
+    assert rc1_a5.policy_key.release == "rc1"
+    assert nightly_a5.release_pin == "nightly-main@a28bbccfd"
+    assert mounted_a3.release_manifest.head_commit == "90f2e7b9114a0708b1b5e559a8d10e472aaac88c"
+    assert len(mounted_a3.release_manifest.file_anchors) == 3
+    assert q4_a5.release == "qwen4_preview"
+    assert diff_a3.applicability_domain.workload_domain == "diffusion"
+    assert not eager_a2.attention.allows_optional_fusions
+    assert ideal_vlm.moe.shared_swiglu_alignment_policy == "allow_unaligned"
+
+    with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_UNKNOWN_STACK"):
+        resolve_stack_policy_bundle("unknown_engine", "rc1", ApplicabilityDomain("llm", "A5"))
+    with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_STACK_ARCH_UNSUPPORTED"):
+        resolve_stack_policy_bundle("qwen4_a5", "nightly", ApplicabilityDomain("llm", "A3"))
+    with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_STACK_ARCH_UNSUPPORTED"):
+        resolve_stack_policy_bundle("qwen4_a5", "rc1", ApplicabilityDomain("llm", "A2"))
+    with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_STACK_DOMAIN_UNSUPPORTED"):
+        resolve_stack_policy_bundle("vllm_ascend", "rc1", ApplicabilityDomain("diffusion", "A3"))
+    with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_STACK_DOMAIN_UNSUPPORTED"):
+        resolve_stack_policy_bundle("diffusion_native", "rc1", ApplicabilityDomain("llm", "A3"))
+
+
+def test_stack_policy_bundle_direct_reuse_and_bidirectional_diff() -> None:
+    """Newer releases freeze/reuse identical mechanism objects & functions and keep bidirectional diff."""
+    rc1_a5 = resolve_stack_policy_bundle("vllm_ascend", "rc1", ApplicabilityDomain("llm", "A5"))
+    nightly_a5 = resolve_stack_policy_bundle("vllm_ascend", "nightly", ApplicabilityDomain("llm", "A5"))
+    mounted_a5 = resolve_stack_policy_bundle("vllm_ascend", "0.19.1rc2.dev4080+g90f2e7b91", ApplicabilityDomain("llm", "A5"))
+
+    # Unchanged mechanisms are literally identical frozen objects (direct object reuse).
+    assert nightly_a5.sp_norm is rc1_a5.sp_norm
+    assert nightly_a5.speculation is rc1_a5.speculation
+    assert nightly_a5.quant_cache is rc1_a5.quant_cache
+    assert mounted_a5.base_policy_key == nightly_a5.policy_key
+    assert mounted_a5.overridden_mechanisms == ()
+    assert mounted_a5.attention is nightly_a5.attention
+    assert mounted_a5.mla is nightly_a5.mla
+    assert mounted_a5.moe is nightly_a5.moe
+    assert mounted_a5.linear is nightly_a5.linear
+
+    # Identical source/semantics function bindings are reused verbatim across RC1 and Nightly.
+    assert nightly_a5.attention.select_qkv_norm_rope_mode is rc1_a5.attention.select_qkv_norm_rope_mode
+    assert nightly_a5.mla.select_prolog_mode is rc1_a5.mla.select_prolog_mode
+    assert nightly_a5.moe.select_moe_comm_mode is rc1_a5.moe.select_moe_comm_mode
+    assert nightly_a5.moe.select_draft_mc2_eligible is rc1_a5.moe.select_draft_mc2_eligible
+    assert nightly_a5.linear.select_gdn_prefill_strategy is rc1_a5.linear.select_gdn_prefill_strategy
+    assert nightly_a5.capture.select_capture_bucket is rc1_a5.capture.select_capture_bucket
+    assert nightly_a5.moe.select_shared_swiglu_fused is not rc1_a5.moe.select_shared_swiglu_fused
+
+    # Bidirectional diff is symmetric and covers only real mechanism changes.
+    assert compare_stack_policy_bundles(rc1_a5, rc1_a5) == ()
+    assert compare_stack_policy_bundles(nightly_a5, mounted_a5) == ()
+    fwd = compare_stack_policy_bundles(rc1_a5, nightly_a5)
+    rev = compare_stack_policy_bundles(nightly_a5, rc1_a5)
+    assert len(fwd) == len(rev) > 0
+    fwd_map = {(d.mechanism, d.field_name): (d.lhs_value, d.rhs_value) for d in fwd}
+    rev_map = {(d.mechanism, d.field_name): (d.lhs_value, d.rhs_value) for d in rev}
+    for key, (lhs_val, rhs_val) in fwd_map.items():
+        assert rev_map[key] == (rhs_val, lhs_val)
+    assert fwd_map[("moe", "shared_swiglu_alignment_policy")] == ("strict_reject_unaligned", "disable_on_unaligned")
+    assert fwd_map[("mla", "allows_nope_decode_prolog_v4")] == ("False", "True")
+    assert fwd_map[("linear", "supports_fused_gdn_prepare")] == ("False", "True")
+
+
+def test_stack_policy_bundle_typed_mechanism_functions() -> None:
+    """All 8 mechanism policies execute deterministically without external arch/track branching."""
+    rc1_a5 = resolve_stack_policy_bundle("vllm_ascend", "rc1", ApplicabilityDomain("llm", "A5"))
+    nightly_a5 = resolve_stack_policy_bundle("vllm_ascend", "nightly", ApplicabilityDomain("llm", "A5"))
+    nightly_a3 = resolve_stack_policy_bundle("vllm_ascend", "nightly", ApplicabilityDomain("llm", "A3"))
+    rc1_a2 = resolve_stack_policy_bundle("vllm_ascend", "rc1", ApplicabilityDomain("llm", "A2"))
+    eager_a3 = resolve_stack_policy_bundle("raw_eager", "rc1", ApplicabilityDomain("llm", "A3"))
+    ideal_a5 = resolve_stack_policy_bundle("ideal_target", "rc1", ApplicabilityDomain("llm", "A5"))
+
+    # 1. Attention / GQA
+    qkv_ctx = QkvNormRopeContext(
+        has_qk_norm=True,
+        is_shared_kv_consumer=False,
+        k_eq_v=False,
+        has_v_norm=False,
+        qk_norm_full_hidden=False,
+        gemma_swigluoai_norm=False,
+        mrope_qkv_kernel=False,
+        pure_full_rope_gqa=True,
+        torch_compile=True,
+    )
+    rc1_a3 = resolve_stack_policy_bundle("vllm_ascend", "rc1", ApplicabilityDomain("llm", "A3"))
+    assert rc1_a5.attention.select_qkv_norm_rope_mode(rc1_a5.attention, qkv_ctx) == "fused_simt"
+    assert rc1_a3.attention.select_qkv_norm_rope_mode(rc1_a3.attention, qkv_ctx) == "fused_1d"
+    assert nightly_a5.attention.select_qkv_norm_rope_mode(nightly_a5.attention, qkv_ctx) == "unfused_triton"
+    assert nightly_a5.attention.select_qkv_norm_rope_mode(
+        nightly_a5.attention, replace(qkv_ctx, pure_full_rope_gqa=False),
+    ) == "fused_simt"
+    assert eager_a3.attention.select_qkv_norm_rope_mode(eager_a3.attention, qkv_ctx) == "unfused_triton"
+    fia_ctx = MixedPhaseFiaContext(
+        "colocated", modes.CacheKind.DENSE, False, modes.AttentionQuant.NONE, modes.CaptureMode.NONE, 2,
+    )
+    assert nightly_a5.attention.select_mixed_phase_fia_split(nightly_a5.attention, fia_ctx) is True
+    assert nightly_a3.attention.select_mixed_phase_fia_split(nightly_a3.attention, fia_ctx) is False
+    select_split = nightly_a5.attention.select_mixed_phase_fia_split
+    assert select_split(nightly_a5.attention, replace(fia_ctx, fa_quant_mode=modes.AttentionQuant.INT8_C8))
+    for unsplit in (
+        replace(fia_ctx, uses_gbsa=True),
+        replace(fia_ctx, fa_quant_mode=modes.AttentionQuant.MXFP8_QFA),
+        replace(fia_ctx, capture_scope_mixed=modes.CaptureMode.FULL),
+        replace(fia_ctx, distinct_phase_count=1),
+    ):
+        assert not select_split(nightly_a5.attention, unsplit)
+
+    # 2. MLA prolog
+    mla_ctx = MlaPrologContext(
+        explicit_mlapo_opt=None,
+        mlapo_enabled=True,
+        is_latent_dense_mla=True,
+        is_turboquant=False,
+        mla_qkv_a_gate_fused=False,
+        shape_eligible=True,
+        act_dtype_bf16=True,
+        active_tokens=16,
+        is_decode_like=True,
+        is_sparse=False,
+        mla_do_rope=False,
+        is_fp8_block=False,
+        is_mxfp8=False,
+        is_static_w8a8=False,
+        is_dynamic_w8a8=False,
+        is_w4a8_or_w4a16=False,
+        weight_quant_int8=False,
+        can_bf16_prolog=True,
+        kv_dtype_kind="bf16",
+        pcp=1,
+        deployment_role="colocated",
+    )
+    assert rc1_a5.mla.select_prolog_mode(rc1_a5.mla, mla_ctx) == "decomposed"
+    assert nightly_a5.mla.select_prolog_mode(nightly_a5.mla, mla_ctx) == "prolog_v4"
+    assert nightly_a3.mla.select_prolog_mode(nightly_a3.mla, replace(mla_ctx, mla_do_rope=True)) == "mlapo"
+    assert nightly_a3.mla.select_prolog_mode(
+        nightly_a3.mla, replace(mla_ctx, mla_do_rope=True, active_tokens=2048),
+    ) == "prolog_v3"
+    assert rc1_a2.mla.select_prolog_mode(rc1_a2.mla, mla_ctx) == "decomposed"
+
+    # 3. MoE: shared swiglu alignment + draft MC2 + comm selector
+    with pytest.raises(ModelingError, match="NGP#17"):
+        rc1_a5.moe.select_shared_swiglu_fused(rc1_a5.moe, 48)
+    assert nightly_a5.moe.select_shared_swiglu_fused(nightly_a5.moe, 48) is False
+    assert nightly_a5.moe.select_shared_swiglu_fused(nightly_a5.moe, 64) is True
+    assert ideal_a5.moe.select_shared_swiglu_fused(ideal_a5.moe, 48) is True
+
+    draft_ctx = DraftMc2Context(
+        is_raw_eager=False,
+        explicit_comm_mode="auto",
+        mc_comm_mode="auto",
+        runtime_moe_recipe="standard",
+        sharding_comm_mode="auto",
+        dynamic_comm_disabled=False,
+        dp=1,
+        ep=8,
+        tp=8,
+        num_experts=64,
+        draft_tokens=128,
+    )
+    assert nightly_a5.moe.select_draft_mc2_eligible(nightly_a5.moe, draft_ctx) is True
+    assert rc1_a2.moe.select_draft_mc2_eligible(rc1_a2.moe, replace(draft_ctx, ep=4)) is False
+    assert rc1_a2.moe.select_draft_mc2_eligible(rc1_a2.moe, draft_ctx) is True
+    assert nightly_a5.moe.select_moe_comm_mode(
+        nightly_a5.moe,
+        MoeCommSelectorInputs("A5", 8, 1, 8, 8, 8, 16, (64, 128), 128),
+    ).comm_type == "mc2"
+
+    # 4. Linear / SP-Norm / Speculation / Capture
+    assert nightly_a3.linear.select_gdn_prefill_strategy(
+        nightly_a3.linear, GdnPrefillContext(True, False, 1, True, True),
+    ) == "chunked_5stage"
+    assert nightly_a5.linear.select_gdn_prefill_strategy(
+        nightly_a5.linear, GdnPrefillContext(True, False, 1, True, True),
+    ) == "packed_head_first"
+    unit_ctx = UnitOffsetNormContext(False, False, True, True, False)
+    assert nightly_a5.sp_norm.select_unit_offset_action(nightly_a5.sp_norm, unit_ctx) == "gamma_shift"
+    assert nightly_a5.sp_norm.select_unit_offset_action(nightly_a5.sp_norm, replace(unit_ctx, fp32_residual=True)) == "gemma_native"
+    assert nightly_a3.sp_norm.select_unit_offset_action(nightly_a3.sp_norm, unit_ctx) == "gemma_native"
+    assert rc1_a5.speculation.resolve_recover_ssm(
+        rc1_a5.speculation, SpeculationContext(True, "mtp", 2, None),
+    ) is True
+    assert eager_a3.speculation.resolve_recover_ssm(
+        eager_a3.speculation, SpeculationContext(True, "mtp", 2, None),
+    ) is False
+    assert rc1_a5.speculation.resolve_recover_ssm(
+        rc1_a5.speculation, SpeculationContext(True, "eagle3", 2, None),
+    ) is False
+    assert rc1_a5.capture.select_capture_bucket(
+        CaptureBucketContext("full_decode_only", "decode", 5, (1, 4, 8), (64,)),
+    ) == (8, 8)

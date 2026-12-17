@@ -50,6 +50,10 @@ from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
+from mindie_agent.sim.prediction.values.iteration_work import (
+    is_structural_iteration_node,
+    iteration_resource_work,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow, TransportOptions
 
@@ -149,12 +153,14 @@ def _collective_dtype(op: _CollectiveOp) -> str | None:
 
 
 def _collective_declared_hbm_bytes(op: _CollectiveOp) -> float:
-    if isinstance(op, PhysicalKernelOp):
+    if isinstance(op, PhysicalKernelOp) or is_structural_iteration_node(op):
         return 0.0
     rw = op.execution.lowering.resource_work
     if rw.present:
         return float(rw.value.total_hbm_bytes)
-    return float(op.execution.memory.cert_hbm_bytes.value) if op.execution.memory.cert_hbm_bytes.present else 0.0
+    if op.execution.memory.cert_hbm_bytes.present:
+        return float(op.execution.memory.cert_hbm_bytes.value)
+    return iteration_resource_work(op).total_hbm_bytes
 
 if TYPE_CHECKING:
     from ..engine import Engine, Event

@@ -29,16 +29,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from math import isfinite
+from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.bindings import ModelingError, canonical_sha256
 from mindie_agent.sim.ir.comparison import (
     COUNTERFACTUAL_ADMISSION_TIER,
     CounterfactualAdmissionTier,
     InterventionLayer,
 )
-from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
+from mindie_agent.sim.schema.json_wire import is_json_record
 from mindie_agent.sim.spec.overrides import UnsetType
 
 InterventionValue: TypeAlias = (
@@ -60,18 +63,35 @@ VerifiedStatus = Literal[
     "npu_verified",
 ]
 
-_VALID_LAYERS: Final[frozenset[str]] = frozenset({
-    "config",
-    "logical_graph",
-    "physical_plan",
-    "combined",
-})
-_VALID_VERIFIED_STATUSES: Final[frozenset[str]] = frozenset({
-    "unverified_hypothesis",
-    "structurally_checked",
-    "replay_verified",
-    "npu_verified",
-})
+
+class _Layer(StrEnum):
+    CONFIG = "config"
+    LOGICAL = "logical_graph"
+    PHYSICAL = "physical_plan"
+    COMBINED = "combined"
+
+
+class _Verification(StrEnum):
+    UNVERIFIED = "unverified_hypothesis"
+    STRUCTURAL = "structurally_checked"
+    REPLAY = "replay_verified"
+    NPU = "npu_verified"
+
+
+class _PlanField(StrEnum):
+    WORK = "work_scale"
+    HBM = "hbm_scale"
+    COMPUTE = "compute_scale"
+    COMM = "comm_scale"
+    FLOOR = "floor_scale"
+    STREAM = "stream_id"
+    CAPTURE = "capture_mode"
+    FUSION = "fusion"
+    FUSE_HBM = "fuse_hbm_traffic"
+
+
+_VALID_LAYERS: Final = frozenset(_Layer)
+_VALID_VERIFIED_STATUSES: Final = frozenset(_Verification)
 _MIN_COMBINED_ARMS: Final[int] = 2
 
 
@@ -152,7 +172,7 @@ class InterventionSpec:
             raise ValueError(f"intervention_invalid_verified_status:{self.verified_status}")
         if type(self.preserves_workload) is not bool:
             raise ValueError("intervention_preserves_workload_must_be_bool")
-        if self.layer == "combined":
+        if self.layer == _Layer.COMBINED.value:
             if len(self.constituents) < _MIN_COMBINED_ARMS:
                 raise ValueError("intervention_combine_requires_at_least_two_arms")
             ids = [arm.arm_id for arm in self.constituents]
@@ -180,6 +200,142 @@ class InterventionSpec:
             tuple(arm.canonical_digest() for arm in self.constituents),
         )
         return canonical_sha256(payload)
+
+
+ConfigValue: TypeAlias = bool | int | float | str | UnsetType
+PhysicalCaptureMode: TypeAlias = Literal["eager", "aclgraph_full", "aclgraph_piecewise"]
+_CAPTURE_MODES: Final[MappingProxyType[str, PhysicalCaptureMode]] = MappingProxyType({
+    "eager": "eager", "none": "eager",
+    "aclgraph_piecewise": "aclgraph_piecewise", "piecewise": "aclgraph_piecewise",
+    "aclgraph_full": "aclgraph_full", "full": "aclgraph_full",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigChange:
+    field: str
+    value: ConfigValue
+
+
+def decode_config_changes(
+    changes: tuple[tuple[str, InterventionValue], ...], names: Mapping[str, str],
+) -> tuple[ConfigChange, ...]:
+    """Bind grouped, dotted and short names before mutating a candidate spec."""
+    bound: dict[str, ConfigValue] = {}
+
+    def bind(name: str, raw: InterventionValue) -> None:
+        if name not in names:
+            raise ModelingError(f"unsupported_config_intervention_field:{name}")
+        field_name = names[name]
+        if not isinstance(raw, (str, int, float, UnsetType)) or isinstance(raw, float) and not isfinite(raw):
+            raise ModelingError(f"invalid_config_intervention_value:{name}")
+        if field_name in bound and (type(raw) is not type(bound[field_name]) or raw != bound[field_name]):
+            raise ModelingError(f"conflicting_config_intervention:{field_name}")
+        bound[field_name] = raw
+
+    for key, value in changes:
+        if isinstance(value, (UnsetType, Sequence)) or not is_json_record(value):
+            bind(key, value)
+            continue
+        if not value:
+            raise ModelingError(f"empty_config_intervention_section:{key}")
+        for subkey, item in value.items():
+            bind(f"{key}.{subkey}", item)
+    return tuple(ConfigChange(key, value) for key, value in bound.items())
+
+
+@dataclass(frozen=True, slots=True)
+class PlanIntervention:
+    arm_id: str
+    layer: Literal["logical_graph", "physical_plan"]
+    target_scope: tuple[str, ...]
+    hbm_scale: float
+    compute_scale: float
+    comm_scale: float
+    floor_scale: float
+    stream_id: Slot[int]
+    capture_mode: Slot[PhysicalCaptureMode]
+
+
+def _scale(raw: InterventionValue, name: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        raise ModelingError(f"counterfactual_invalid_scale:{name}:{raw!r}")
+    try:
+        scale = float(raw)
+    except OverflowError as exc:
+        raise ModelingError(f"counterfactual_invalid_scale:{name}") from exc
+    if not isfinite(scale):
+        raise ModelingError(f"counterfactual_invalid_scale:{name}:{raw!r}")
+    return scale
+
+
+def decode_plan_intervention(arm: InterventionSpec) -> PlanIntervention:
+    """Seal built-in engine options while letting custom evaluators define their own arms."""
+    layer: Literal["logical_graph", "physical_plan"]
+    if arm.layer == _Layer.LOGICAL.value:
+        layer = "logical_graph"
+    elif arm.layer == _Layer.PHYSICAL.value:
+        layer = "physical_plan"
+    else:
+        raise ModelingError(f"counterfactual_invalid_plan_layer:{arm.layer}")
+    work: Slot[float] = EMPTY_SLOT
+    hbm: Slot[float] = EMPTY_SLOT
+    compute: Slot[float] = EMPTY_SLOT
+    comm: Slot[float] = EMPTY_SLOT
+    floor: Slot[float] = EMPTY_SLOT
+    stream: Slot[int] = EMPTY_SLOT
+    capture: Slot[PhysicalCaptureMode] = EMPTY_SLOT
+    fuse: Slot[bool] = EMPTY_SLOT
+    seen: set[_PlanField] = set()
+    for name, raw in arm.changes:
+        try:
+            key = _PlanField(name)
+        except ValueError as exc:
+            raise ModelingError(f"unsupported_plan_intervention_field:{name}") from exc
+        if key in seen:
+            raise ModelingError(f"counterfactual_duplicate_change:{key}")
+        seen.add(key)
+        match key:
+            case _PlanField.WORK:
+                work = Slot.of(_scale(raw, key))
+            case _PlanField.HBM:
+                hbm = Slot.of(_scale(raw, key))
+            case _PlanField.COMPUTE:
+                compute = Slot.of(_scale(raw, key))
+            case _PlanField.COMM:
+                comm = Slot.of(_scale(raw, key))
+            case _PlanField.FLOOR:
+                floor = Slot.of(_scale(raw, key))
+            case _PlanField.STREAM:
+                if type(raw) is not int or raw < 0:
+                    raise ModelingError(f"counterfactual_invalid_stream_id:{raw!r}")
+                stream = Slot.of(raw)
+            case _PlanField.CAPTURE:
+                if not isinstance(raw, str) or raw not in _CAPTURE_MODES:
+                    raise ModelingError(f"counterfactual_invalid_capture_mode:{raw!r}")
+                capture = Slot.of(_CAPTURE_MODES[raw])
+            case _PlanField.FUSION | _PlanField.FUSE_HBM:
+                if key is _PlanField.FUSION and isinstance(raw, str) and raw.strip():
+                    enabled = True
+                elif type(raw) is bool:
+                    enabled = raw
+                else:
+                    raise ModelingError(f"counterfactual_invalid_fusion:{key}")
+                if fuse.present and enabled != fuse.value:
+                    raise ModelingError("counterfactual_conflicting_fusion")
+                fuse = Slot.of(enabled)
+    work_scale = work.value_or(1.0)
+    hbm_scale = hbm.value_or(work_scale)
+    compute_scale = compute.value_or(work_scale)
+    comm_scale = comm.value_or(work_scale)
+    # Fusion changes traffic only. It does not implicitly lower the latency floor.
+    floor_scale = floor.value_or(min(hbm_scale, compute_scale, comm_scale))
+    if fuse.value_or(False) and not hbm.present and not work.present:
+        hbm_scale = 0.5
+    return PlanIntervention(
+        arm.arm_id, layer, arm.target_scope, hbm_scale, compute_scale, comm_scale,
+        floor_scale, stream, capture,
+    )
 
 
 def _change_pair_key(pair: tuple[str, InterventionValue]) -> str:

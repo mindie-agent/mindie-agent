@@ -150,6 +150,48 @@ def _slots_from_cache_abi(abi: CacheStateABI) -> tuple[StateSlotRef, ...]:
     return tuple(slots)
 
 
+def _has_logits_semantics(node: LogicalOpNode) -> bool:
+    return bool(
+        node.execution.lowering.structure_block.text_or("") == "head"
+        or node.execution.token_work.vocab_size.present
+        or node.logical_attrs.vocab_size.present
+        or domain_id_text(node.execution.lowering.linear_role) in _LOGITS_LINEAR_ROLES
+        or domain_id_text(node.logical_attrs.linear_role) in _LOGITS_LINEAR_ROLES
+        or domain_id_text(node.logical_attrs.projection_role) in _LOGITS_LINEAR_ROLES
+        or domain_id_text(node.execution.lowering.semantic_family) in _LOGITS_LINEAR_ROLES
+        or node.ports.primary_output == Slot.of(_LOGITS_PORT)
+        or _node_family(node) in {"logits", "lm_head"}
+    )
+
+
+def _derive_logits_collective_ids(nodes: Sequence[LogicalOpNode]) -> frozenset[str]:
+    by_id = {node.op_id: node for node in nodes if node.layer_idx < 0}
+    if not by_id:
+        return frozenset()
+    users: dict[str, list[str]] = {}
+    for node in by_id.values():
+        for dep in node.data_deps:
+            if dep in by_id:
+                users.setdefault(dep, []).append(node.op_id)
+    logits_roots = [node.op_id for node in by_id.values() if _has_logits_semantics(node)]
+    linked: set[str] = set()
+    for root in logits_roots:
+        rnode = by_id[root]
+        for dep in rnode.data_deps:
+            if (dnode := by_id.get(dep)) is not None and _is_collective_node(dnode):
+                linked.add(dep)
+        if root in users:
+            for uid in users[root]:
+                unode = by_id[uid]
+                if _is_collective_node(unode):
+                    linked.add(uid)
+                    if uid in users:
+                        for uid2 in users[uid]:
+                            if _is_collective_node(by_id[uid2]):
+                                linked.add(uid2)
+    return frozenset(linked)
+
+
 def _tag_parameter_node_logical(node: LogicalOpNode, *, scope: str = "body", category: str = "") -> LogicalOpNode:
     lowering, token_work = node.execution.lowering, node.execution.token_work
     if lowering.linear_role.present and token_work.parameter_id.present:
@@ -159,11 +201,18 @@ def _tag_parameter_node_logical(node: LogicalOpNode, *, scope: str = "body", cat
         return node
     if not category and node.execution.matrix.present:
         category = domain_id_text(node.execution.matrix.value.quant_category)
-    if node.op_id.startswith("draft") or node.role == "draft":
-        scope = "draft"
-    elif node.op_id.startswith(("vision", "media")) or category in {"vision", "projector"}:
+    if not category:
+        category = domain_id_text(lowering.linear_role) or domain_id_text(node.logical_attrs.linear_role)
+    default_scope: _Scope = (
+        "draft" if scope == "draft"
+        else ("vision" if scope == "vision" else ("diffusion" if scope == "diffusion" else "target"))
+    )
+    inferred_scope = _node_scope(node, default_scope=default_scope)
+    if inferred_scope in {"draft", "vision", "diffusion"}:
+        scope = inferred_scope
+    elif category in {"vision", "projector"} or category.startswith("vision."):
         scope = "vision"
-    elif node.op_id.startswith("dit.") or category == "dit":
+    elif category == "dit" or node.role == "denoise" or category.startswith("dit."):
         scope = "diffusion"
     (_, role), (_, parameter) = linear_parameter_metadata(node.op_id, category, layer=node.layer_idx, scope=scope, family=fam)
     return replace(node, execution=replace(
@@ -199,7 +248,7 @@ def _derive_sibling_group_keys_logical(nodes: Sequence[LogicalOpNode]) -> dict[s
             continue
         if not (input_id := _logical_projection_input_node(node, by_id)):
             continue
-        op_scope = "draft" if (node.role == "draft" or node.op_id.startswith("draft")) else "target"
+        op_scope = "draft" if _node_scope(node, default_scope="target") == "draft" else "target"
         ffn_cat = node.execution.moe.ffn_category.text_or("")
         shard_tag = ffn_cat if ffn_cat else ("attn_out" if fam in {"o_projection", "down_projection"} else "col_tp")
         buckets.setdefault((op_scope, int(node.stage), int(node.layer_idx), block, input_id, shard_tag), []).append(node)
@@ -259,6 +308,7 @@ def _layer_context_maps(
 def _classify_node_region(
     node: LogicalOpNode, *, op_scope: _Scope, sibling_key: str,
     moe_layers: set[tuple[str, int]], attn_style: dict[tuple[str, int], str], engram_layers: set[tuple[str, int]],
+    logits_collective_ids: frozenset[str] = frozenset(),
 ) -> tuple[SemanticRegionKind, str, str]:
     fam = _node_family(node)
     block, role = node.execution.lowering.structure_block.text_or(""), node.execution.lowering.structure_role.text_or("")
@@ -277,11 +327,7 @@ def _classify_node_region(
         return "dit_denoise", "dit_denoise_block", block if block else "dit"
     if node.layer_idx < 0:
         if is_collective:
-            is_logits = (
-                block == "head" or node.execution.token_work.vocab_size.present
-                or domain_id_text(node.execution.lowering.linear_role) in _LOGITS_LINEAR_ROLES
-                or node.ports.primary_output == Slot.of(_LOGITS_PORT) or "logits" in node.op_id
-            )
+            is_logits = _has_logits_semantics(node) or node.op_id in logits_collective_ids
             return "reshard_collective", ("lm_head_sampler" if is_logits else "vocab_parallel_embedding"), f"coll:{fam}"
         if fam == "embedding":
             return "embedding_table", "vocab_parallel_embedding", "embed"
@@ -433,6 +479,7 @@ def build_semantic_regions_logical(
     scopes = {node.op_id: _node_scope(node, default_scope=eff_scope) for node in ordered}
     sibling_keys = _derive_sibling_group_keys_logical(ordered)
     moe_layers, attn_style, engram_layers, recover_layers = _layer_context_maps(ordered, scopes, quant_plan)
+    logits_collective_ids = _derive_logits_collective_ids(ordered)
     draft_regions: list[_DraftRegion] = []
     op_to_reg: dict[str, int] = {}
     ancestors: list[set[int]] = []
@@ -440,7 +487,8 @@ def build_semantic_regions_logical(
     for node in ordered:
         op_sc, sib_key = scopes[node.op_id], lookup_or(sibling_keys, node.op_id, "")
         kind, sub_kind, gtag = _classify_node_region(
-            node, op_scope=op_sc, sibling_key=sib_key, moe_layers=moe_layers, attn_style=attn_style, engram_layers=engram_layers,
+            node, op_scope=op_sc, sibling_key=sib_key, moe_layers=moe_layers, attn_style=attn_style,
+            engram_layers=engram_layers, logits_collective_ids=logits_collective_ids,
         )
         pkey = (op_sc, int(node.stage), int(node.layer_idx), kind, sub_kind, gtag)
         dep_regs = {op_to_reg[d] for d in node.data_deps if d in op_to_reg}

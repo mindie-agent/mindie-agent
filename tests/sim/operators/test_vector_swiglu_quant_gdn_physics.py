@@ -117,7 +117,7 @@ def test_producer_backed_swiglu_scales_across_dag_and_waves() -> None:
         assert port.producer_op_id and port.producer_port_name
         assert isinstance(op.spec, VectorNormKernelSpec) and op.spec.width == 12800
         kinds.add(VECTOR_DESCRIPTOR.kernel.build_program(op, plan.hardware_env).execution_kind)
-        assert row.l2_hit_bytes == port.physical_bytes
+        assert row.l2_hit_bytes == port.payload_bytes
         assert row.hbm_read_bytes == 0
         assert previous_floor < row.l_star_us <= row.duration_us
         assert previous_duration < row.duration_us

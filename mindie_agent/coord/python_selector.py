@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import glob
 import logging
@@ -388,15 +389,32 @@ def select_python(
     )
 
 
+def _strip_docstrings_and_comments(source: bytes) -> bytes:
+    """Compact selector source via stdlib AST so the remote script stays well under 10 KiB."""
+    tree = ast.parse(source.decode("utf-8"))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            node.body.pop(0)
+            if not node.body:
+                node.body.append(ast.Pass())
+    return ast.unparse(tree).encode("utf-8")
+
+
 def render_remote_python_selector_snippet(framework: FrameworkName = "generic") -> str:
     """Run the canonical selector in the container's stdlib-only interpreter."""
     # Only the preceding interpreter selection code is needed inside the container.
     source, marker, _ = Path(__file__).read_bytes().partition(
-        b"\ndef render_remote_python_selector_snippet("
+        b"\ndef _strip_docstrings_and_comments("
     )
     if not marker:
         raise RuntimeError("Canonical interpreter selector source is missing")
-    packed = base64.b85encode(zlib.compress(source, 9))
+    packed = base64.b85encode(zlib.compress(_strip_docstrings_and_comments(source), 9))
     return (
         "import base64, sys, zlib\n"
         f"exec(compile(zlib.decompress(base64.b85decode({packed!r})), '<python-selector>', 'exec'))\n"

@@ -117,7 +117,7 @@ class FeatureRequestOptions:
     dual_batch_overlap: Override[bool] = Override()
     linear_sharding: LinearShardingPlan = LinearShardingPlan()
     quantized_allreduce_dtype: Override[QuantAllReduceDtype] = Override()
-    quantized_allreduce_min_numel: int = 0
+    quantized_allreduce_min_numel: int | Literal["auto"] = "auto"
     enable_shared_expert_dp: bool = False
     eplb_mode: EplbMode = "off"
     force_eplb_mode: ForceEplbMode = "off"
@@ -135,6 +135,11 @@ class FeatureRequestOptions:
     diffusion: Override[DiffusionFeatureConfig] = Override()
     allow_rejected_plan: bool = False
     essence: Override[EngineFeatureEssenceIR] = Override()
+
+    def __post_init__(self) -> None:
+        minimum = self.quantized_allreduce_min_numel
+        if minimum != "auto" and (type(minimum) is not int or minimum < 1):
+            raise ValueError("quantized_allreduce_min_numel_must_be_positive")
 
 
 _T = TypeVar("_T")
@@ -525,7 +530,7 @@ def _initial_states(
     states: dict[str, ResolvedFeatureState] = {}
     for feature in sorted(set(explicit) | set(active_bindings) | exclusions):
         binding = active_bindings.get(feature)
-        value = explicit.get(feature, Override[bool]())
+        value: Override[bool] = explicit[feature] if feature in explicit else Override()
         source: FeatureSourceLayer
         if feature in exclusions:
             enabled, source = False, "exclude_optimizations"
@@ -784,9 +789,9 @@ def _apply_constraints(
     if on("eplb") and (not is_moe or ep <= 1 or offload.engram_cpu_offload or offload.expert_ddr_ratio > 0 or request.elastic_ep):
         reject("eplb", "MX-12:eplb_model_topology_or_offload")
     qar_dtype = _allreduce_dtype(request, arch)
-    qar_min = request.quantized_allreduce_min_numel
+    qar_min = _allreduce_minimum(request, arch, tp)
     if on(_QAR) and not (
-        (qar_dtype == "int8" and ((arch == "A2" and 2 <= tp <= 8) or (arch == "A5" and qar_min > 0)))
+        (qar_dtype == "int8" and 2 <= tp <= 8 and (arch == "A2" or (arch == "A5" and qar_min > 0)))
         or (qar_dtype == "mxfp8" and arch == "A5" and tp in {1, 2, 4, 8})
     ):
         reject(_QAR, "MX-13:quantized_allreduce_arch_or_tp")
@@ -802,6 +807,19 @@ def _apply_constraints(
     if on("enable_kv_nz") and not (is_mla and not is_sparse and role == "pd_decode"):
         reject("enable_kv_nz", "MX-15:kv_nz_requires_pd_decode_mla")
     return capture
+
+
+def _allreduce_minimum(request: FeatureRequestOptions, arch: str, tp: int) -> int:
+    minimum = request.quantized_allreduce_min_numel
+    if minimum != "auto":
+        return minimum
+    if _allreduce_dtype(request, arch) == "mxfp8":
+        return 16 * 1024**2
+    if arch != "A2":
+        return 0
+    # int8_all_reduce.default_min_numel rounds up to the next measured
+    # TP degree. The thresholds are in elements, independent of bytes.
+    return (8 if tp <= 2 else 16 if tp <= 4 else 30) * 1024**2
 
 
 def _allreduce_dtype(request: FeatureRequestOptions, arch: str) -> QuantAllReduceDtype:
@@ -827,7 +845,7 @@ def _build_plan(
 ) -> ResolvedFeatureMechanisms:
     spec, serving = request.speculative, request.serving
     caps = facts.capabilities
-    qar_dtype, qar_min = _allreduce_dtype(request, arch), request.quantized_allreduce_min_numel
+    qar_dtype, qar_min = _allreduce_dtype(request, arch), _allreduce_minimum(request, arch, topology.tp)
     tp = topology.tp
 
     def on(feature: str) -> bool:
@@ -880,7 +898,7 @@ def _build_plan(
         ParallelShardingFeatureConfig(
             sp_enabled=placement.enabled, replicated_sp_dense_ffn=placement.replicated_sp_dense_ffn,
             quantized_allreduce_dtype=qar_dtype if on(_QAR) else "none",
-            quantized_allreduce_min_numel=(qar_min or (32 * 1024**2 if qar_dtype == "mxfp8" else 0)) if on(_QAR) else 0,
+            quantized_allreduce_min_numel=qar_min if on(_QAR) else 0,
             **{feature: on(feature) for feature in _PARALLEL_FEATURES},
         ),
         MoeRoutingFeatureConfig(

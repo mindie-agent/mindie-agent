@@ -156,7 +156,7 @@ _REVIEWED_LAZY_ALIASES: Mapping[str, str] = MappingProxyType({})
 
 PUBLIC_ENTRYPOINT_CONTRACT: Mapping[str, object] = MappingProxyType({
     "cli_scripts": MappingProxyType({}),
-    "stack_bootstrap": ("mindie_agent.sim.resolve.runtime_bridge", "register_stack_hooks"),
+    "stack_bootstrap": ("mindie_agent.sim.resolve.stack_hooks", "register_stack_hooks"),
     "main_modules": ('mindie_agent.sim.__main__',),
     "init_all": _REVIEWED_INIT_ALL,
     "init_lazy_submodules": _REVIEWED_LAZY_SUBMODULES,
@@ -167,6 +167,7 @@ PUBLIC_ENTRYPOINT_CONTRACT: Mapping[str, object] = MappingProxyType({
         'mindie_agent.sim.frontend',
         'mindie_agent.sim.explain',
         'mindie_agent.sim.agent',
+        'mindie_agent.sim.calibration',
         'mindie_agent.sim.cli',
         'mindie_agent.sim.api',
         'mindie_agent.sim.solve',
@@ -1238,7 +1239,7 @@ def _leaf_descriptor_roots(
 
 
 def _parse_builtin_stack_plugins(indices: Mapping[str, _ModuleIndex]) -> list[tuple[str, str]]:
-    idx = indices.get("mindie_agent.sim.resolve.runtime_bridge")
+    idx = indices.get("mindie_agent.sim.resolve.stack_hooks")
     if idx is None:
         return []
     plugins: list[tuple[str, str]] = []
@@ -1651,7 +1652,7 @@ class _ReachabilitySolver:
 
     def _propagate_dynamic_registries(self) -> bool:
         before = (len(self.reached_modules), len(self.reached_symbols))
-        if "mindie_agent.sim.resolve.runtime_bridge" in self.reached_modules:
+        if "mindie_agent.sim.resolve.stack_hooks" in self.reached_modules:
             for mod, cls in self.stack_plugins:
                 self.mark_symbol(mod, cls)
         if "mindie_agent.sim.cli" in self.reached_modules:

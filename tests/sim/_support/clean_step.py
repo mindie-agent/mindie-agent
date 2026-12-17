@@ -40,6 +40,11 @@ from mindie_agent.sim.hub.spine import (
     project_origin_step,
     project_origin_transport,
 )
+from mindie_agent.sim.ir.conservation import (
+    VerifiedLogicalProgram,
+    admit_logical_graph,
+    derive_directed_port_edges,
+)
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
@@ -51,7 +56,7 @@ from mindie_agent.sim.prediction.runtime.exposed_clocks import (
 )
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.resolve import ResolvedScenario, ResolvedStep, resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import deployment_primitives, resolve_deployment
 from mindie_agent.sim.schema.report import NS_PER_US
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import OriginStepEvaluation, ReplayOptions, StepRequest
@@ -81,6 +86,22 @@ from mindie_agent.sim.spec.types import (
     SpeculationMethod,
     WorkloadRole,
 )
+
+
+def readmit_capture_projection(compiled: FrontendCompiledStep) -> VerifiedLogicalProgram:
+    """Exercise explicit graph changes using replay declarations from the independent physical plan."""
+    before = compiled.verified_program
+    before.verify_self_consistency()
+    declarations = dict(compiled.physical_plan.capture_declarations)
+    ranks = tuple((rank, tuple(
+        replace(node, capture=Slot.of(declarations[rank, node.op_id])) for node in nodes
+    )) for rank, nodes in before.graph.nodes_by_rank)
+    graph = replace(before.graph, nodes_by_rank=ranks)
+    return admit_logical_graph(
+        graph, before.ledger, port_edges=derive_directed_port_edges(graph),
+        root_op_ids=before.admitted_root_op_ids, materialized_boundary=before.materialized_boundary,
+    )
+
 
 _CAPTURE_MAP: dict[str, GraphCaptureMode] = {
     "none": "eager",
@@ -400,7 +421,7 @@ def compose_clean_case(
     spec = build_clean_spec(model, sku, options=options, **kwargs)
     enforce = spec.admission_tier == "certified_shipping"
     scenario = resolve_scenario(spec, enforce_production_admission=enforce)
-    case, _, _, _ = bridge_scenario_to_contracts(scenario)
+    case = resolve_deployment(scenario).as_case()
     with _CACHE_LOCK:
         _SCENARIO_CACHE.appendleft((case, spec, scenario))
     return case
@@ -668,16 +689,9 @@ def compile_clean_step(
         evaluate=False,
         kv_pool_num_blocks=kv_pool_num_blocks,
     )
-    bridge = compiled.build_result.bridge
-    table_slot = (
-        Slot.of(bridge.primitive_table)
-        if bridge.primitive_table.sku == bridge.case.machine.sku
-        else EMPTY_SLOT
-    )
-    spine = CanonicalOriginSpine(
-        bridge.case,
-        primitive_table=table_slot,
-        resource_fusion=False,
+    built_graph = compiled.build_result
+    spine = CanonicalOriginSpine.from_deployment(
+        built_graph.deployment, deployment_primitives(built_graph.step.scenario), resource_fusion=False,
     )
     return spine, compiled.environment, compiled.verified_program.graph, compiled.physical_plan
 
@@ -715,20 +729,20 @@ def evaluate_clean_step(
         step = resolve_step(scenario, workload_req)
         compiled = compile_logical_step(step)
         transport_proj = project_origin_transport(
-            compiled.build_result.bridge.case,
+            compiled.build_result.deployment.as_case(),
             compiled.physical_plan,
             compiled.verified_program.graph.nodes_by_rank,
         )
         with _CACHE_LOCK:
             _COMPILED_STEP_CACHE.appendleft((case, request, compiled, transport_proj))
-    bridge = compiled.build_result.bridge
-    table = primitive_table if primitive_table is not None else bridge.primitive_table
+    built_graph = compiled.build_result
+    table = primitive_table if primitive_table is not None else deployment_primitives(built_graph.step.scenario)
     table_slot = (
         Slot.of(table)
-        if table.sku == bridge.case.machine.sku
+        if table.sku == built_graph.deployment.contract.hardware.sku
         else EMPTY_SLOT
     )
-    spine = CanonicalOriginSpine(bridge.case, primitive_table=table_slot, resource_fusion=False)
+    spine = CanonicalOriginSpine(built_graph.deployment, primitive_table=table_slot, resource_fusion=False)
     accel_observer = (
         Slot.of(lambda status: accel_status_out.update(status))
         if accel_status_out is not None
@@ -736,13 +750,13 @@ def evaluate_clean_step(
     )
     receipt = spine.evaluate(
         compiled.physical_plan,
-        scope=bridge.request.scope,
+        scope=built_graph.request.scope,
         reuse_periodic_lowering=True,
         accel_observer=accel_observer,
     )
     return project_origin_step(
-        bridge.case,
-        bridge.request,
+        built_graph.deployment.as_case(),
+        built_graph.request,
         compiled.environment,
         compiled.physical_plan,
         receipt,

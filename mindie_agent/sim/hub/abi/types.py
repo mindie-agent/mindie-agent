@@ -25,6 +25,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from functools import lru_cache
 from math import isfinite
 from types import MappingProxyType
@@ -42,11 +43,14 @@ from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry as ProbedAbiRegistry
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.backends.abi_registry import mqsmla_heads_supported as mqsmla_heads_supported
+from mindie_agent.sim.catalog.cache_format import index_storage_format
 from mindie_agent.sim.ir.bindings import (
     CanonicalBytesEncoder,
     CanonicalValueEncoder,
+    DTypeCode,
     OpFamilyId,
     domain_id_text,
+    parse_dtype_code,
 )
 from mindie_agent.sim.ir.domain_types import CannSymbolEntry, KernelId, SymbolName
 from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
@@ -72,6 +76,72 @@ from mindie_agent.sim.schema.abi import (
     resolve_l1_backend_kind,
 )
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.model_types import MX_SCALE_GROUP_SIZE
+
+
+class _IndexRole(StrEnum):
+    SLOTS = "slots"
+    SLOT_MAPPING = "slot_mapping"
+    QUERY_ENDS = "query_ends"
+    ACTUAL_SEQ_LENGTHS = "actual_seq_lengths"
+    SSM_STATE_INDICES = "ssm_state_indices"
+    NUM_ACCEPTED_TOKENS = "num_accepted_tokens"
+
+
+class _TableRole(StrEnum):
+    WEIGHT = "weight"
+    SCALE = "scale"
+    IDS = "ids"
+
+
+class NativeQuantMode(StrEnum):
+    NONE = "none"
+    PER_CHANNEL_INT8 = "per_channel_int8"
+    MX_FP8 = "mx_fp8"
+
+
+_INDEX_ROLES = frozenset(_IndexRole)
+_TABLE_RANK = 2
+
+
+def native_index_port(port: OperandPortSig) -> OperandPortSig:
+    if port.dtype in {DTypeCode.INT32, DTypeCode.INT64} and port.role in _INDEX_ROLES:
+        return replace(port, quant_mode=NativeQuantMode.NONE.value)
+    return port
+
+
+@dataclass(frozen=True, slots=True)
+class QuantizedLookupPorts:
+    """The local payload, scale plane and row selectors form one native lookup."""
+
+    weight: OperandPortSig
+    scale: OperandPortSig
+    ids: OperandPortSig
+
+    @classmethod
+    def from_ports(cls, ports: tuple[OperandPortSig, ...]) -> "QuantizedLookupPorts":
+        if len(ports) != len(_TableRole):
+            raise ModelingError("engram_int8_lookup_operand_arity")
+        return cls(*ports)
+
+    def project(self) -> tuple[OperandPortSig, ...]:
+        weight, scale, ids = self.weight, self.scale, self.ids
+        if (weight.role, scale.role, ids.role) != tuple(_TableRole):
+            raise ModelingError("engram_int8_lookup_operand_roles")
+        if (len(weight.shape) != _TABLE_RANK or min(weight.shape) < 1
+                or weight.shape[1] % MX_SCALE_GROUP_SIZE
+                or scale.shape != (weight.shape[0], weight.shape[1] // MX_SCALE_GROUP_SIZE)
+                or len(ids.shape) != 1):
+            raise ModelingError("engram_int8_lookup_operand_geometry")
+        if parse_dtype_code(weight.dtype) is DTypeCode.FP8_E4M3:
+            payload = replace(
+                weight, quant_mode=NativeQuantMode.MX_FP8.value, scale_dtype=scale.dtype,
+                group_shape=(MX_SCALE_GROUP_SIZE,), scale_shape=scale.shape,
+            )
+        else:
+            payload = replace(weight, quant_mode=NativeQuantMode.PER_CHANNEL_INT8.value, scale_dtype=scale.dtype)
+        return payload, scale, replace(ids, quant_mode=NativeQuantMode.NONE.value)
+
 
 LaunchPath: TypeAlias = Literal[
     CannCallNamespace, "catlass", "triton", "fla_npu", "hccl", "shmem", "megamoe",
@@ -122,6 +192,12 @@ LAUNCH_BY_BACKEND: Mapping[str, LaunchPath] = MappingProxyType({
 ARCH22 = frozenset({"A2", "A3"})
 FLOAT16_DTYPES = frozenset({"bf16", "bfloat16", "fp16", "float16"})
 MXFP4_DTYPES = frozenset({"mxfp4", "mx_fp4", "fp4_e2m1", "float4_e2m1fn_x2"})
+# vllm_ascend/ops/triton/quantize_mxfp4_indexer.py accepts one fixed
+# row width. Only the payload plane packs two E2M1 values per byte.
+MXFP4_INDEX_WIDTH = 128
+MXFP4_SLOT_COORDS = 2  # page and row within the page
+MXFP4_INDEX_FORMAT = index_storage_format("mxfp4", "fp8_e8m0", MXFP4_INDEX_WIDTH)
+MXFP4_INDEX_DATA_BYTES, MXFP4_INDEX_SCALE_BYTES, _ = MXFP4_INDEX_FORMAT.row_parts(MXFP4_INDEX_WIDTH)
 MXFP8_DTYPES = frozenset({"mxfp8", "mx_fp8"})
 NATIVE_MX_DTYPES = MXFP4_DTYPES | MXFP8_DTYPES | frozenset({
     "fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2", "float8_e4m3fn", "float8_e5m2", "hifloat8",

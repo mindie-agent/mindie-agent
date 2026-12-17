@@ -16,7 +16,7 @@ MindIE-Agent 采用轻量级单包分层架构，核心涵盖 CLI、MCP 网关�
 | **Profiler / ABI** | `mindie_agent/profiler/`、`mindie_agent/contracts/` | 扩展受控 `msprof` 采集、原地 SQLite 解析、跨 CANN 版本算子 ABI 注册表与算子复现能力。 |
 | **Debugger / Preflight** | `mindie_agent/debugger/`、`mindie_agent/check/` | 增强错误码解码、日志归因分析、ACLGraph 守卫、精度定位与环境/权重预检。 |
 | **性能建模（Sim）** | `mindie_agent/sim/` | 扩充硬件与模型目录、因果性能建模原语、效率分解与部署求解能力。 |
-| **平台服务与多宿主集成** | `mindie_agent/{cli,mcp,remote,coord,install,diagnostics,workflow,exp}/`、`plugins/` | 优化远端 NPU 运维、无守护进程 `HostQueue` 租约、8 大 AI 编程宿主集成与跨平台安装升级体验。 |
+| **平台服务与多宿主集成** | `mindie_agent/{cli,mcp,remote,coord,install,diagnostics,workflow,exp}/`、`plugins/` | 优化远端 NPU 运维、无守护进程 `HostQueue` 租约、9 大 AI 编程宿主集成与跨平台安装升级体验。 |
 | **文档与测试** | `docs/`、`tests/`、`scripts/` | 完善中文/英文文档、补充隔离单元测试与自动化门禁检查。 |
 
 贡献前建议先浏览以下基础资料，了解项目边界与工程规范：

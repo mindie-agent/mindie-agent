@@ -27,15 +27,12 @@ and cancel_event cleanly with ExitCode.CANCELLED (130).
 from __future__ import annotations
 
 import contextlib
-import difflib
 import hashlib
-import importlib
 import json
 import logging
 import math
 import os
 import platform as stdlib_platform
-import re
 import shlex
 import shutil
 import signal
@@ -44,7 +41,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -105,7 +102,6 @@ __all__ = (
     "CAMPAIGN_SCHEMA_VERSION",
     "CANCEL_REQUEST_FILENAME",
     "CampaignKernel",
-    "ValidatedModelTarget",
     "abort_campaign",
     "cancel_request_path",
     "compute_idempotency_key",
@@ -117,7 +113,6 @@ __all__ = (
     "request_campaign_abort",
     "resolve_campaigns_root",
     "status_campaign",
-    "validate_workflow_model_target",
 )
 
 CAMPAIGN_SCHEMA_VERSION: int = 2
@@ -156,9 +151,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS campaigns (
         campaign_id            TEXT PRIMARY KEY CHECK (length(trim(campaign_id)) > 0),
-        workflow_type          TEXT NOT NULL CHECK (workflow_type IN (
-                                   'profile-capture', 'calibrate-stack', 'model-ceiling', 'model-advisor'
-                               )),
+        workflow_type          TEXT NOT NULL CHECK (workflow_type IN ('calibrate-stack')),
         schema_version         TEXT NOT NULL,
         state                  TEXT NOT NULL CHECK (state IN (
                                    'PENDING', 'RUNNING', 'SUCCEEDED', 'PARTIAL',
@@ -1025,12 +1018,6 @@ def _load_campaign_summary_from_conn(
         if pid and not pid_is_alive(pid, expected_signature=_parse_start_signature(camp_row["active_controller_sig"])):
             state, lease_status = CampaignState.PARTIAL, "expired"
     evidence_count = None
-    if wf_type is WorkflowType.PROFILE_CAPTURE:
-        row = conn.execute(
-            "SELECT result_summary_json FROM work_units WHERE campaign_id = ? AND stage_id = 'S4_ANALYZE_AND_SUMMARIZE'",
-            (campaign_id,),
-        ).fetchone()
-        evidence_count = json.loads(row[0]).get("analyzed_ok_cells", 0) if row and row[0] else 0
     last_err_msg = str(camp_row["last_error_message"]) if camp_row["last_error_message"] is not None else ""
     exit_code = (
         override_exit_code
@@ -1211,7 +1198,7 @@ def _build_corrupt_campaign_summary(
     exc: BaseException,
 ) -> tuple[CampaignSummary, WorkflowType | None]:
     inferred_wf = _infer_workflow_type_from_sidecars(campaign_dir)
-    wf = inferred_wf if inferred_wf is not None else WorkflowType.PROFILE_CAPTURE
+    wf = inferred_wf if inferred_wf is not None else WorkflowType.CALIBRATE_STACK
     return (
         CampaignSummary(
             campaign_id=campaign_dir.name,
@@ -2146,11 +2133,7 @@ class CampaignKernel:
 
     @staticmethod
     def _digest_dependencies(spec: CampaignSpec, unit: WorkUnitSpec) -> tuple[str, ...]:
-        evidence_stages = ()
-        if spec.workflow_type is WorkflowType.PROFILE_CAPTURE and unit.unit_id == "collect_evidence":
-            evidence_stages = ("S2_CAPTURE_MATRIX",)
-        elif unit.stage_id == "sim_reconcile":
-            evidence_stages = ("l0_curves", "hccl_fabric", "one_layer_subgraph")
+        evidence_stages = ("l0_curves", "hccl_fabric", "one_layer_subgraph") if unit.stage_id == "sim_reconcile" else ()
         return (
             *unit.upstream_unit_ids,
             *(candidate.unit_id for candidate in spec.units if candidate.stage_id in evidence_stages),
@@ -2831,23 +2814,6 @@ class CampaignKernel:
                 _require_ledger_schema(conn)
             else:
                 _init_schema(conn)
-            if existing_ledger and opts.resume and not opts.retry_failed and opts.from_stage is None:
-                cached = self._run_dry_preview(spec, campaign_id, cdir, opts)
-                current = _load_campaign_summary_from_conn(conn, cdir)
-                if (
-                    current is not None and current.state is CampaignState.SUCCEEDED
-                    and cached.counts["would_skip_cache"] == len(spec.units)
-                    and spec.workflow_type in {WorkflowType.MODEL_CEILING, WorkflowType.MODEL_ADVISOR}
-                    and all(
-                        Path(artifact.path).is_file()
-                        and sha256_file_with_size(Path(artifact.path))[0] == artifact.sha256
-                        for artifact in current.artifacts if artifact.location_type == "local"
-                    )
-                ):
-                    if opts.out_path is not None:
-                        path, warning = _write_final_summary(current, cdir, extra_out_path=opts.out_path)
-                        return replace(current, summary_path=path, receipt_warning=warning, receipt_unconfirmed=bool(warning))
-                    return current
             next_seq, quarantined_tail = recover_receipts_journal(cdir)
             _ = quarantined_tail
 
@@ -3208,10 +3174,7 @@ class CampaignKernel:
                     start_utc = _utc_now_iso()
                     stage_dir = gen_dir / unit.stage_id
                     work_dir = stage_dir / unit.unit_id
-                    if (
-                        spec.workflow_type in {WorkflowType.MODEL_CEILING, WorkflowType.MODEL_ADVISOR}
-                        or unit.stage_id in {"primitive_fit", "sim_reconcile"}
-                    ):
+                    if unit.stage_id in {"primitive_fit", "sim_reconcile"}:
                         work_dir /= attempt_id
                     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3787,192 +3750,3 @@ class CampaignKernel:
                 lock_cm.__exit__(None, None, None)
             for sig_num, old_handler in prev_handlers.items():
                 signal.signal(sig_num, old_handler)
-
-
-_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_REMOTE_HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]*$")
-
-
-@dataclass(frozen=True, slots=True)
-class ValidatedModelTarget:
-    """Result of shared model identifier/path validation across workflows."""
-
-    raw_model: str
-    source_kind: Literal[
-        "local_dir",
-        "local_file",
-        "remote_path",
-        "catalog",
-        "unverified_identifier",
-    ]
-    resolved_path: Path | None = None
-    remote_host: str | None = None
-    remote_path: str | None = None
-    catalog_entry: Mapping[str, Any] | None = None
-
-
-def _default_model_validation_error(
-    message: str,
-    *,
-    error_code: str,
-    remediation: str | None = None,
-) -> CampaignError:
-    return CampaignError(
-        message,
-        error_code=error_code,
-        remediation=remediation,
-        reportable=False,
-        exit_code=ExitCode.USAGE_ERROR,
-    )
-
-
-def _load_model_catalog_rows() -> list[dict[str, Any]]:
-    """Lazily read catalog entries via `sim_bridge` without hard-requiring sim at import time."""
-    try:
-        bridge = importlib.import_module("mindie_agent.integrations.sim_adapter")
-        fn = getattr(bridge, "list_sim_catalog_model_identities", None) or getattr(bridge, "list_sim_catalog_models", None)
-        if callable(fn):
-            rows = fn()
-            return [dict(row) for row in rows if isinstance(row, Mapping)]
-    except TimeoutError:
-        raise
-    except (ImportError, MindieCoreError, AttributeError, ValueError, RuntimeError, OSError) as exc:
-        _LOGGER.debug("Model catalog lookup unavailable: %s", exc)
-    return []
-
-
-def _parse_inline_remote_model_spec(raw_str: str) -> tuple[str, str] | None:
-    """Detect `host:/remote/path` (or `user@host:~/...`, `host:./...`) while excluding Windows drives."""
-    if (
-        ":" not in raw_str
-        or _WIN_DRIVE_PREFIX_RE.match(raw_str)
-        or raw_str.startswith(("/", "./", "../", "~", "\\"))
-    ):
-        return None
-    r_host, r_path = raw_str.split(":", 1)
-    if not r_host or not r_path:
-        return None
-    if _REMOTE_HOST_TOKEN_RE.fullmatch(r_host) and r_path.startswith(("/", "~/", "./", "../")):
-        return r_host, r_path
-    return None
-
-
-def validate_workflow_model_target(
-    model: str | Path,
-    *,
-    host: str | None = None,
-    allow_unverified_model: bool = False,
-    catalog_rows: Sequence[Mapping[str, Any]] | None = None,
-    error_factory: Callable[..., Exception] | None = None,
-) -> ValidatedModelTarget:
-    """Validate `--model` across `model-ceiling` and `model-advisor` (including analytical modes).
-
-    Accepts:
-    - Existing local file or directory (`config.json`, `model_blueprint.v1.json`, checkpoint dir)
-    - Remote specs via explicit `host` or inline `host:/path` (and `host:~/path`, `host:./path`)
-    - Registered catalog model IDs (case-insensitive key/name/alias match)
-    - Arbitrary bare identifiers ONLY when `allow_unverified_model=True`
-
-    Rejects nonexistent explicit paths (`MODEL_PATH_NOT_FOUND`, rc=2) and unknown bare model
-    identifiers (`INVALID_ARGUMENTS`, rc=2) fail-closed with zero disk writes.
-    """
-    make_err = error_factory or _default_model_validation_error
-    raw_str = str(model).strip()
-    if not raw_str:
-        raise make_err(
-            "Target --model must be non-empty.",
-            error_code="INVALID_ARGUMENTS",
-            remediation="Pass a catalog model ID from `mindie sim catalog`, an existing local path, or `host:/path`.",
-        )
-
-    clean_host = host.strip() if isinstance(host, str) and host.strip() else None
-    if clean_host is not None:
-        return ValidatedModelTarget(
-            raw_model=raw_str,
-            source_kind="remote_path",
-            remote_host=clean_host,
-            remote_path=raw_str,
-        )
-
-    inline_remote = _parse_inline_remote_model_spec(raw_str)
-    if inline_remote is not None:
-        return ValidatedModelTarget(
-            raw_model=raw_str,
-            source_kind="remote_path",
-            remote_host=inline_remote[0],
-            remote_path=inline_remote[1],
-        )
-
-    candidate = Path(raw_str).expanduser()
-    try:
-        exists = candidate.exists()
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        raise make_err(
-            f"Unable to access model path {raw_str!r}: {exc}",
-            error_code="INVALID_ARGUMENTS",
-            remediation="Provide a readable local checkpoint path, remote `host:/path`, or catalog model ID.",
-        ) from exc
-
-    if exists:
-        kind: Literal["local_dir", "local_file"] = "local_dir" if candidate.is_dir() else "local_file"
-        return ValidatedModelTarget(
-            raw_model=raw_str,
-            source_kind=kind,
-            resolved_path=candidate,
-        )
-
-    looks_like_path = isinstance(model, Path) or (
-        raw_str.startswith(("/", "./", "../", "~", "\\"))
-        or bool(_WIN_DRIVE_PREFIX_RE.match(raw_str))
-        or raw_str.endswith(".json")
-    )
-    if looks_like_path:
-        raise make_err(
-            f"Model path does not exist: {raw_str}",
-            error_code="MODEL_PATH_NOT_FOUND",
-            remediation="Provide an existing checkpoint dir, model_blueprint.v1.json, config.json, remote `host:/path`, or catalog model ID.",
-        )
-
-    rows = list(catalog_rows) if catalog_rows is not None else _load_model_catalog_rows()
-    low_id = raw_str.lower()
-    canonical_keys: list[str] = []
-    all_lookup_names: list[str] = []
-    for row in rows:
-        key_raw = str(row.get("key") or row.get("name") or "").strip()
-        if not key_raw:
-            continue
-        canonical_keys.append(key_raw)
-        all_lookup_names.append(key_raw)
-        aliases = [str(a).strip() for a in (row.get("aliases") or ()) if str(a).strip()]
-        all_lookup_names.extend(aliases)
-        if key_raw.lower() == low_id or low_id in {a.lower() for a in aliases}:
-            return ValidatedModelTarget(
-                raw_model=raw_str,
-                source_kind="catalog",
-                catalog_entry=row,
-            )
-
-    if allow_unverified_model:
-        return ValidatedModelTarget(
-            raw_model=raw_str,
-            source_kind="unverified_identifier",
-        )
-
-    suggestions = difflib.get_close_matches(raw_str, all_lookup_names, n=5, cutoff=0.45)
-    if not suggestions and all_lookup_names:
-        lower_map = {n.lower(): n for n in all_lookup_names}
-        close_low = difflib.get_close_matches(low_id, list(lower_map.keys()), n=5, cutoff=0.45)
-        suggestions = [lower_map[c] for c in close_low]
-    hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-    sample_hint = f" Examples: {', '.join(canonical_keys[:6])}." if canonical_keys and not suggestions else ""
-    raise make_err(
-        f"Unknown catalog model ID {raw_str!r}.{hint}{sample_hint}",
-        error_code="INVALID_ARGUMENTS",
-        remediation=(
-            "Pass a valid catalog model ID from `mindie sim catalog`, an existing local "
-            "checkpoint/config/blueprint path, a remote `host:/path`, or opt in explicitly with "
-            "`--allow-unverified-model`."
-        ),
-    )

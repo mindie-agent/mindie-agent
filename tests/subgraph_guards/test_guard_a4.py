@@ -94,16 +94,22 @@ DSPARK_TARGETS = {
 }
 
 
+def _target_width(model: str) -> int:
+    # BF16 V4.1 Flash has 64 Q heads. Splitting those across two A5
+    # ranks violates the MQ-SMLA kernel's minimum head count.
+    return 1 if model == "deepseek-v4.1-flash" else 2
+
+
 @pytest.mark.parametrize(("name", "layers", "experts", "top_k", "index_topk", "method", "limit"), MODELS)
 def test_model_catalog_and_attention_graph(
     name: str, layers: int, experts: int, top_k: int, index_topk: int, method: str, limit: int,
 ) -> None:
-    model = resolve_contracts(build_spec(name, DT, tp=2, ep=2)).case.model
+    model = resolve_contracts(build_spec(name, DT, tp=_target_width(name), ep=_target_width(name))).case.model
     assert len(model.layer_plans) == layers
     assert {(p.num_experts, p.top_k) for p in model.layer_plans if p.ffn == "moe"} == {(experts, top_k)}
     assert max(p.index_topk for p in model.layer_plans) == index_topk
     nodes = rank_nodes(
-        build_clean_graph(build_spec(name, DT, tp=2, ep=2, layers=limit), DecodeRequest(bs=1, ctx=4096)).nodes_by_rank,
+        build_clean_graph(build_spec(name, DT, tp=_target_width(name), ep=_target_width(name), layers=limit), DecodeRequest(bs=1, ctx=4096)).nodes_by_rank,
         0,
     )
     assert any(n.semantic_kind in {"mla", "kda"} for n in nodes)
@@ -127,7 +133,7 @@ def test_curated_checkpoint_roles_and_residency(
     assert (quant.format_for("mla"), quant.format_for("routed_expert"), quant.kv_dtype, quant.index_dtype) == (
         attention, expert, kv, index,
     )
-    base_case = resolve_contracts(build_spec(name, DT, tp=2, ep=2)).case
+    base_case = resolve_contracts(build_spec(name, DT, tp=_target_width(name), ep=_target_width(name))).case
     with_q = replace(base_case.model, quant=Slot.of(quant))
     stage, = stage_weight_decomposition(with_q, base_case.runtime.parallel, runtime=Slot.of(base_case.runtime))
     assert stage["total_bytes"] == stage["payload_bytes"] + stage["quant_metadata_bytes"]
@@ -194,15 +200,15 @@ def test_balanced_attention_and_moe_cohorts(dp: int, tp: int, ep: int) -> None:
         "deepseek-v3.2", DT, dp=dp, tp=tp, ep=ep, sp=False,
         quant="w8a8", moe_comm_mode="alltoall", fused_mc2=0, layers=4,
     )
-    built = build_clean_graph(spec, DecodeRequest(bs=global_batch, ctx=4096))
+    built = build_clean_graph(spec, DecodeRequest(bs=global_batch // dp, ctx=4096))
     assert len(built.nodes_by_rank) == dp
     for _replica, nodes in built.nodes_by_rank:
         attn, = (n for n in nodes if n.semantic_kind == "mla" and n.layer_idx == 3)
         assert attn.logical_outputs[0].shape[0] == global_batch // dp
         tp_reduce = [n for n in nodes if n.layer_idx == 3 and n.semantic_kind == "allreduce"]
         assert bool(tp_reduce) == (tp > 1)
-        assert find_op_suffix(nodes, ".moe_dispatch", layer=3).semantic_kind == "alltoall"
-        assert find_op_suffix(nodes, ".moe_combine", layer=3).semantic_kind == "alltoall"
+        assert find_op_suffix(nodes, ".dispatch", layer=3).semantic_kind == "alltoall"
+        assert find_op_suffix(nodes, ".combine", layer=3).semantic_kind == "alltoall"
     rows = balanced_expert_rows(global_batch * 8 // ep, 256 // ep)
     assert rows == (global_batch * 8 // 256,) * (256 // ep)
 
@@ -221,16 +227,22 @@ def test_source_forced_load_balancing() -> None:
 
 def test_v41_pcp_prefill_ring_and_mqsmla_layout() -> None:
     spec_pf = build_spec(
-        "deepseek-v4.1-flash", DT, tp=2, ep=2, pcp=2,
+        "deepseek-v4.1-flash", DT, tp=1, ep=1, pcp=2,
         feature_track="proposed", pcp_o_proj_weight_sharding=True, layers=3,
     )
     pf_nodes = rank_nodes(build_clean_graph(spec_pf, PrefillRequest(bs=4, prompt_len=64)).nodes_by_rank, 0)
     assert any(n.semantic_kind == "mla" and n.layer_idx == 2 for n in pf_nodes)
-    assert any(n.semantic_kind == "kv_compress" and n.layer_idx == 2 for n in pf_nodes)
+    ring = find_op_suffix(pf_nodes, ".compress_ring_cache_update", layer=2)
+    assert ring.semantic_kind == "cache_store"
+    assert find_op_suffix(pf_nodes, ".compressed_cache_store", layer=2).semantic_kind == "kv_compress_epilog"
+    weight = find_op_suffix(pf_nodes, ".pcp_o_proj_weight_allgather", layer=2)
+    assert weight.logical_inputs[0].shape == (5120 * 8192 // 2,)
+    projection = find_op_suffix(pf_nodes, ".wo_b", layer=2)
+    assert any(n.op_id in projection.data_deps and n.data_deps == (weight.op_id,) for n in pf_nodes)
 
     for pcp in (1, 2):
         spec_dc = build_spec(
-            "deepseek-v4.1-flash", DT, tp=2, ep=2, pcp=pcp,
+            "deepseek-v4.1-flash", DT, tp=1, ep=1, pcp=pcp,
             feature_track="proposed", pcp_o_proj_weight_sharding=True, layers=3,
         )
         dc_nodes = rank_nodes(build_clean_graph(spec_dc, DecodeRequest(bs=4, ctx=4096)).nodes_by_rank, 0)
@@ -238,7 +250,7 @@ def test_v41_pcp_prefill_ring_and_mqsmla_layout() -> None:
 
 
 def test_v41_ckpt_engram_output_projection_and_indexer_cache_bytes() -> None:
-    case = resolve_contracts(build_spec("deepseek-v4.1-flash", DT, tp=2, ep=2)).case
+    case = resolve_contracts(build_spec("deepseek-v4.1-flash", DT, tp=1, ep=1)).case
     model = case.model
     plan = model.layer_plans[2]
     assert plan.o_lora_rank == 1024 and plan.o_groups == 8
@@ -253,10 +265,25 @@ def test_v41_ckpt_engram_output_projection_and_indexer_cache_bytes() -> None:
     gates = [term for term in engram if term.name == "engram_gate_wkv"]
     assert [(term.rows, term.cols) for term in gates] == [(25600, 6144)] * len(model.engram.value.tables)
     abis = resolve_layer_cache_abis(model, plan, case.runtime.parallel, runtime=Slot.of(case.runtime))
+    # The checkpoint stores 448 FP8 latent values, 64 BF16 RoPE values
+    # and eight bytes of scaling metadata for each KV row.
+    expected = 448 + 64 * 2 + 8
+    # The indexer maintains its own packed FP4 payload and four E8M0 scales
+    # independently of the latent KV precision selected for the backbone.
+    index_row = 128 // 2 + 128 // 32
+    index, = (abi for abi in abis if abi.component_role == "index_k")
+    payload, scales = index.planes
+    assert (payload.packed_elements, payload.bytes_per_unit, scales.bytes_per_unit) == (2, 64, 4)
+    assert payload.page_pitch == scales.page_pitch == index_row
     assert {abi.component_role: abi.total_plane_bytes() for abi in abis} == {
-        "window_kv": 1024,
-        "compressed_kv": 1024,
-        "index_k": 130,
+        "window_kv": expected, "compressed_kv": expected, "index_k": index_row,
+    }
+    bf16 = resolve_contracts(build_spec("deepseek-v4.1-flash", DT, tp=1, ep=1, quant="bf16")).case
+    plain = resolve_layer_cache_abis(
+        bf16.model, bf16.model.layer_plans[2], bf16.runtime.parallel, runtime=Slot.of(bf16.runtime),
+    )
+    assert {abi.component_role: abi.total_plane_bytes() for abi in plain} == {
+        "window_kv": 512 * 2, "compressed_kv": 512 * 2, "index_k": index_row,
     }
 
 
@@ -279,7 +306,7 @@ def test_speculative_verify_and_draft_program(
     name: str, method: str, limit: int, k: int, accept: float,
 ) -> None:
     spec = build_spec(
-        name, DT, tp=2, ep=2, spec_method=method,
+        name, DT, tp=_target_width(name), ep=_target_width(name), spec_method=method,
         proposal_tokens=k, acceptance_length=accept,
     )
     case = resolve_contracts(spec).case
@@ -287,7 +314,7 @@ def test_speculative_verify_and_draft_program(
         case, output_budget=None, tokens_per_seq=None, emitted_tokens_per_seq=None,
     ) == (k + 1, accept + 1.0)
     sliced = build_spec(
-        name, DT, tp=2, ep=2, spec_method=method,
+        name, DT, tp=_target_width(name), ep=_target_width(name), spec_method=method,
         proposal_tokens=k, acceptance_length=accept, layers=limit,
     )
     built = build_clean_graph(
@@ -303,7 +330,7 @@ def test_speculative_verify_and_draft_program(
 
 @pytest.mark.parametrize("name", ("glm-5.2", "glm-5.3"))
 def test_glm_periodic_indexer_selection_owners(name: str) -> None:
-    case = resolve_contracts(build_spec(name, DT, tp=2, ep=2)).case
+    case = resolve_contracts(build_spec(name, DT, tp=_target_width(name), ep=_target_width(name))).case
     config = json.loads((DATA / "model_configs" / f"{name}.json").read_text(encoding="utf-8"))
     assert config["index_topk_freq"] == 4
     assert case.model.auxiliary.present and case.model.auxiliary.value.mtp.present
@@ -315,7 +342,7 @@ def test_glm_periodic_indexer_selection_owners(name: str) -> None:
             owner = layer.index
         assert layer.index_k_owner_layer_id == owner
     nodes = rank_nodes(
-        build_clean_graph(build_spec(name, DT, tp=2, ep=2, layers=7), DecodeRequest(bs=1, ctx=4096)).nodes_by_rank,
+        build_clean_graph(build_spec(name, DT, tp=_target_width(name), ep=_target_width(name), layers=7), DecodeRequest(bs=1, ctx=4096)).nodes_by_rank,
         0,
     )
     assert {n.layer_idx for n in nodes if n.semantic_kind == "indexer"} == {0, 1, 2, 6}
@@ -327,7 +354,7 @@ def test_glm_periodic_indexer_selection_owners(name: str) -> None:
 def test_speculative_commit_and_effective_tpot(method: str, name: str, k: int, accept: float) -> None:
     case = resolve_contracts(
         build_spec(
-            name, DT, tp=2, ep=2, spec_method=method,
+            name, DT, tp=_target_width(name), ep=_target_width(name), spec_method=method,
             proposal_tokens=k, acceptance_length=accept,
             prompt_tokens=4096, output_tokens=1 + int(accept), concurrency=1,
         ),
@@ -336,7 +363,7 @@ def test_speculative_commit_and_effective_tpot(method: str, name: str, k: int, a
     progress = Progress(request)
     progress.commit(analysis_view(case, request.request_id, 4096, 0, "model", "prefill"), 10.0)
     verify = analysis_view(case, request.request_id, k + 1, 4096, "model", "decode")
-    assert verify.q_len + verify.draft_proposal_tokens == k + 1
+    assert verify.verify_query_len == k + 1
     progress.commit(verify, 18.0)
     expected_commit = accept + 1.0
     result = progress.to_dict()

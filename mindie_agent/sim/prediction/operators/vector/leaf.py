@@ -20,18 +20,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from math import ceil, floor, gcd, log2, prod, sqrt
+from math import ceil, gcd, log2, prod
 from types import MappingProxyType
 from typing import Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
-from mindie_agent.contracts.ir.hardware import hbm_service_time
+from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
 from mindie_agent.sim.ir.affine_legalize import AffineTransfer, BitAffineLayout
 from mindie_agent.sim.ir.bindings import (
     BitAffineIndexMap,
     DTypeCode,
     PortName,
+    ResolvedAbiCapability,
     SymbolName,
     parse_dtype_code,
 )
@@ -58,11 +59,10 @@ from mindie_agent.sim.ir.leaf_program import (
     ResourceWorkTerms,
     StageRole,
     SyncEdge,
-    TileWaveSpec,
-    WavePhaseSpec,
     WorkUnit,
 )
 from mindie_agent.sim.ir.leaf_specs import (
+    KDA_COMMIT_PLAN_OPS_PER_REQUEST,
     TRITON_QK_NORM_ROPE_CACHE_ABI,
     SpecializedVectorAbi,
     VectorNormKernelSpec,
@@ -79,14 +79,28 @@ from mindie_agent.sim.ir.leaf_specs import (
     split_qkv_rotary_work,
     vector_cast,
 )
+from mindie_agent.sim.ir.op_enums import (
+    AccessDirection,
+    DeviceArch,
+    NativeImplementation,
+    OperandName,
+    SamplingPolicy,
+    ScalePacking,
+    VectorOperator,
+    VectorTermKind,
+)
 from mindie_agent.sim.ir.op_semantics import (
     NormPointwiseSemantics,
-    VectorOperation,
-    VectorPrimitive,
+    SpeculationSamplingSemantics,
     VectorSemantics,
     VectorTermBinding,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.physical_plan import (
+    KernelVariant,
+    LaunchPath,
+    PhysicalKernelOp,
+    PhysicalPort,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.operators.triton import (
     TRITON_BUFFER_FEATURE_FLAGS,
@@ -98,8 +112,43 @@ from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
 
+from .mx_tail import (
+    _FLOPS_PER_TFLOP,
+    _FP4,
+    _FP32_BYTES,
+    _MTE2_ISSUE_CYCLES,
+    _MTE3_ISSUE_CYCLES,
+    _MX_GROUP_WIDTH,
+    _NS_PER_MS,
+    _NVFP4_GROUP_WIDTH,
+    _QUEUE_CONTROL_TRANSITIONS,
+    _REGBASE_INPUT_DTYPES,
+    _VECTOR_DEPENDENCY_CYCLES,
+    _VECTOR_REGISTER_BYTES,
+    _mx_tail_program,
+)
+from .mx_tail import _mx_grid as _mx_grid
+from .pointwise import (
+    _GATED,
+    _NORM,
+    _QUANT,
+    _small_op_ssa,
+)
+from .tiles import (
+    _MX_BYTES,
+    _STREAM_SLOTS,
+    _bytes_per_element,
+    _compute_precision,
+    _directional_hbm_us,
+    _dma_stage,
+    _operand_dma,
+    _port_bytes,
+    _UbTiles,
+    _vector_invocation_floor_ms,
+    _vector_wave,
+)
+
 _INT8_BYTES = 1
-_REGBASE_INPUT_DTYPES = frozenset({"bf16", "fp16", "fp32"})
 _SITU_MX_COLUMN_TILE = 256
 _SITU_MX_UB_RESERVATION = 32 + 128
 
@@ -153,11 +202,7 @@ _NORM_QUANT_FUSION_PASS = SourceRef(
     "519038f25a5be25a1acf3cc784245036c700fb9771fa8d8fc5054d3c2bb6fa04",
 )
 
-_NORM = frozenset({"rmsnorm", "add_rmsnorm", "add_rmsnorm_quant", SpecializedVectorAbi.UNIT_OFFSET_RMS, "layernorm"})
 _RESIDUAL_NORMS = frozenset({"add_rmsnorm", "add_rmsnorm_quant"})
-_QUANT = frozenset({"quantize", "add_rmsnorm_quant", "swiglu_quant"})
-_GATED = frozenset({"swiglu", "swiglu_quant", "silu_mul"})
-_MX_BYTES = MappingProxyType({"mxfp8": 1.0, "mxfp4": 0.5, "fp4_e2m1": 0.5, "fp4_e1m2": 0.5})
 _FLAT_VARIANTS = frozenset({"cast", "constant_pad_nd"})
 _FLAT_ABIS = frozenset({
     cann_symbols.Add, cann_symbols.Adds, cann_symbols.Cast, cann_symbols.Clamp, cann_symbols.Div, cann_symbols.Divs,
@@ -174,10 +219,6 @@ _SPLIT_QKV_ROPE = "split_qkv_rmsnorm_mrope_kernel"
 # vllm_ascend/ops/triton/fused_gdn_gating.py:72-82.
 _GDN_HEAD_TILE = 8
 _GDN_BATCH_TILE = 64
-# triton-ascend HardwareConfig.cpp:1122-1130.
-_MTE2_ISSUE_CYCLES = 50
-_MTE3_ISSUE_CYCLES = 40
-_VECTOR_DEPENDENCY_CYCLES = 35  # HardwareConfig::getVectorStartupLatency.
 _GDN_LOAD_COUNT = 4
 _GDN_STORE_COUNT = 2
 _GDN_INDEX_PLANES = 4  # Batch and head offsets, flattened addresses, combined mask.
@@ -188,10 +229,7 @@ _SWIGLU_QUANT = cann_symbols.SwiGluQuant
 _ADD_RMS_DYNAMIC_QUANT = frozenset({cann_symbols.AddRmsNormDynamicQuant, cann_symbols.AddRmsNormDynamicQuantV2})
 _GATED_LAYER_NORM = "_layer_norm_fwd_1pass_kernel_npu"
 _SILU_GATE_ALU_OPS_PER_ELEMENT = 4
-_FP32_BYTES = 4
 _UB_BLOCK_BYTES = 32
-_VECTOR_REGISTER_BYTES = 256
-_MX_GROUP_WIDTH = 32
 _CLIPPED_SWIGLU_ALU_PASSES = 6  # Gate/up clamps plus the ordinary SwiGLU ALU passes.
 _SOFTPLUS = "aclnnSoftplus"
 _SOFTPLUS_ALU_OPS = 5
@@ -225,13 +263,6 @@ _TILE_SWIGLU_STRIPE_ISSUES = 12  # Input loads, amax, inverse load, ORs and FP8 
 _TILE_SWIGLU = "swiglu_forward_kernel_kernel"
 _TILE_RMS = "norm_forward_kernel_kernel"
 _FP8 = frozenset({"fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2", "mxfp8"})
-_FP4 = frozenset({"fp4_e2m1", "fp4_e1m2", "mxfp4"})
-_NVFP4_GROUP_WIDTH = 16
-_NS_PER_S = 1_000_000_000
-_NS_PER_MS = 1_000_000
-_BYTES_PER_GB = 1_000_000_000
-_FLOPS_PER_TFLOP = 1e12
-_STREAM_SLOTS = 2
 _SWIGLU = frozenset({"swiglu", cann_symbols.SwiGlu, cann_symbols.ClippedSwiglu})
 _STREAMING = _SWIGLU | _DYNAMIC_QUANT | _ADD_RMS_DYNAMIC_QUANT | {_RMS_NORM}
 _SWIGLU_QUEUE_PLANES = 3  # Gate, up, output.
@@ -254,7 +285,6 @@ _DYNAMIC_QUANT_REPEAT_ELEMS = 64
 _DYNAMIC_QUANT_MAX_REPEAT_ELEMS = 255 * 64
 _DYNAMIC_QUANT_MIN_ROW_LEN = 128
 _DYNAMIC_QUANT_ROW_ALIGN = 8
-_QUEUE_CONTROL_TRANSITIONS = 4  # Init, acquire, handoff and drain.
 _ROPE_LEGACY_HEAD_DIM = 128
 _ROPE_GATED_HEAD_DIM = 256
 _ROPE_GATED_ROTARY_DIVISOR = 4
@@ -275,46 +305,12 @@ _L2NORM_ALU_OPS = 2
 _SOFTMAX_ALU_OPS = 2
 _SOFTMAX_REDUCE_PASSES = 2
 _ROPE_ROTATE_ALU_OPS = 3
-_INDEX_PORT_NAMES = frozenset({
-    "indices", "token_ids", "ids", "index", "slot_mapping", "offsets", "idx", "axis",
-})
-_INTEGER_DTYPES = frozenset({"int32", "int64", "uint32", "uint64"})
-_SMALL_BINARY_SSA_OPS: MappingProxyType[str, tuple[VectorPrimitive, VectorOperation]] = MappingProxyType({
-    cann_symbols.Add: ("binary", "add"),
-    cann_symbols.Mul: ("binary", "mul"),
-    cann_symbols.Div: ("binary", "div"),
-    cann_symbols.NeTensor: ("compare", "ne"),
-})
-_SMALL_SCALAR_SSA_OPS: MappingProxyType[str, tuple[VectorPrimitive, VectorOperation]] = MappingProxyType({
-    cann_symbols.Adds: ("binary", "add"),
-    cann_symbols.Muls: ("binary", "mul"),
-    cann_symbols.Divs: ("binary", "div"),
-    cann_symbols.GtScalar: ("compare", "gt"),
-})
-_SMALL_UNARY_SSA_OPS: MappingProxyType[str, tuple[VectorPrimitive, VectorOperation]] = MappingProxyType({
-    cann_symbols.Sigmoid: ("unary", "sigmoid"),
-    cann_symbols.Tanh: ("unary", "tanh"),
-})
-_SMALL_FILL_OPS = frozenset({cann_symbols.InplaceZero, cann_symbols.InplaceFillScalar, "tensor_fill"})
-_INDEXED_GATHER_OPS = frozenset({
-    cann_symbols.IndexSelect, cann_symbols.Gather, cann_symbols.GatherV2, cann_symbols.Index, "embedding",
-})
 _INDEXED_SCATTER_OPS = frozenset({
     cann_symbols.ScatterNdUpdate, cann_symbols.InplaceIndexCopy, cann_symbols.InplaceScatter,
 })
 _PURE_MOVE_IMPLEMENTATIONS = frozenset({
     "constant_pad_nd", cann_symbols.Cat,
 })
-_SSA_EXCLUDED_VARIANTS = _NORM | _QUANT | _GATED | frozenset({
-    "topk_sort", "reduce_sum", "attention_metadata", "qk_rmsnorm_rotary", "gdn_gating",
-})
-
-@dataclass(frozen=True, slots=True)
-class _UbTiles:
-    count: int
-    ub_bytes: int
-    queue_planes: int
-    full_wave_fraction: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,34 +345,6 @@ class _VectorWork:
     control_cycles: int = 0
     auxiliary_read: int = 0
     native_tiles: Slot[_UbTiles] = EMPTY_SLOT
-
-
-def _compute_precision(dtype: str) -> ComputePrecision:
-    match canonical_format(dtype):
-        case "bool" | "uint8":
-            return "int8"
-        case "int32" | "int64":
-            return "fp32"
-        case ("bf16" | "fp16" | "fp32" | "hf32" | "int8" | "int4" | "fp8_e4m3"
-              | "fp8_e5m2" | "hifloat8" | "mxfp8" | "mxfp4" | "fp4_e2m1") as precision:
-            return precision
-    raise ModelingError(f"vector_compute_dtype_unsupported:{dtype}")
-
-
-def _bytes_per_element(dtype: str) -> float:
-    mode = canonical_format(dtype)
-    return _MX_BYTES[mode] if mode in _MX_BYTES else dtype_bytes(mode)
-
-
-def _separate_scales(ports: tuple[TensorPortContract, ...]) -> set[str]:
-    return {port.producer_op_id for port in ports if port.port_name in {"activation_scales", "scale"}
-            or port.producer_port_name in {"activation_scales", "scale"}}
-
-
-def _port_bytes(ports: tuple[TensorPortContract, ...]) -> int:
-    separate_scales = _separate_scales(ports)
-    return sum(port.physical_bytes + (0 if port.producer_op_id in separate_scales else port.scale_bytes)
-               for port in ports if not port.onchip_ub_resident)
 
 
 def _swiglu_quant_work(spec: VectorNormKernelSpec, hw: ResolvedHardwareEnv) -> _VectorWork:
@@ -462,128 +430,7 @@ def _tile_quant_work(
     )
 
 
-_MX_SLICE = 256
-_MX_COARSE_SLICE = 2 * _MX_SLICE
-_MX_RESERVED_UB = 2 * 1024
-_MX_COARSE_UTILIZATION = (3, 4)
-_MX_COL_BLOCK_ALIGN = 2
-_NVFP4_COL_BLOCK_ALIGN = 4
-_MX_SCALE_PAIR_ALIGN = 2
-_MX_SCALE_BYTES = 1
-_MX_INV_SCALE_BYTES = 2
-_NVFP4_INV_SCALE_BYTES = 4
-_MX_FP4_OUT_DB_BYTES = 1
-_MX_FP8_OUT_DB_BYTES = 2
 _ADD_RMS_QUEUE_PLANES = 5  # X1, X2, Y, residual and RSTD.
-_MX_OCP_SCALE_OPS = 10  # Three comparisons, three selects, two subtractions, shift and pack.
-_MX_FP4_OCP_FP16_EXTRA_SCALE_OPS = 2  # Zero-scale guard compare and select on FP16 OCP.
-_MX_CEIL_SCALE_OPS = 23  # Clamp, reciprocal, exponent/mantissa predicates and exponent rounding.
-_MX_FP4_CEIL_OPTI_SCALE_OPS = 13  # BF16 mantissa carry add/mask exponent selection and reciprocal.
-_MX_FP4_CEIL_FULL_SCALE_OPS = 20  # FP32 scale-alg=2 multiply, exponent/mantissa ceil and pack.
-_NVFP4_SCALE_ALU_OPS = 5  # Nonzero/NaN compare, low-bound max, 1/6 multiply and NaN select.
-_NVFP4_SCALE_CASTS = 3  # B16->FP32 amax, FP32->FP8 E4M3FN scale, FP8->FP32 dequant for reciprocal.
-_NVFP4_ELEM_CASTS = 3  # Input->FP32, FP32->BF16 sticky-rounded narrow, BF16->FP4x2 packed cast.
-_MX_FP4_FP16_BASE_CASTS = 3  # FP16->FP32 promote, FP32->BF16 narrow, BF16->FP4x2 packed cast.
-_NVFP4_SCALE_COMPACT_ALU_OPS = 8  # Odd/unaligned row-col address math, mask compare and zero-pad select.
-_MX_EXP_FP16_OCP_OPS = 4  # Invalid mask, compare, BF16 exponent mask and select.
-_NVFP4_EXP_OPS = 2  # Abs-bit mask and finite/Inf NaN filter compare.
-_NVFP4_STICKY_ROUND_OPS = 4  # Low-bit mask, nonzero compare, sticky OR and select before BF16 cast.
-_MX_FP4_FP32_ROUND_OPS = 6  # FP32 boundary scaling/truncation adjustment before BF16->FP4 cast.
-_MX_FP4_BF16_PACK_INTERLEAVE_OPS = 1  # Even/odd BF16 interleave before paired FP4x2 cast.
-_MX_FP4_WIDE_PACK_INTERLEAVE_OPS = 3  # FP32->BF16 register pack plus two interleave passes.
-_NVFP4_PACK_MERGE_OPS = 2.5  # Odd/even BF16 merge OR (0.5) plus NaN compare and 6.0 clamp select (2).
-_MX_COMPUTE_BARRIERS = 2  # MaxExp -> Scale -> Data PIPE_V fences per UB tile.
-_MX_COPYOUT_FLAGS = 2  # Out payload and scale V->MTE3 handoffs per UB tile.
-_MX_QUEUE_PLANES = 3  # Input, payload and paired scale queues.
-_MX_SCALE_PORT_NAMES = frozenset({"activation_scales", "scale", "scales", "mx_scale", "mxscale"})
-_MX_FP4_ELEMS_PER_BYTE = 2
-
-
-@dataclass(frozen=True, slots=True)
-class _MxGrid:
-    active: int
-    owner_rows: int
-    owner_columns: int
-    row_tiles: int = 1
-    col_tiles: int = 1
-    slice_size: int = _MX_SLICE
-
-
-def _mx_grid(
-    rows: int, width: int, cores: int, *, group_size: int = _MX_GROUP_WIDTH, nvfp4: bool = False,
-) -> _MxGrid:
-    """Arch35 DynamicMxQuant tail axis (ops-nn, dynamic_mx_quant_tail_axis_tiling_arch35.cpp)."""
-    if min(rows, width, cores, group_size) <= 0:
-        raise ModelingError("dynamic_mx_quant_requires_positive_geometry")
-    # The host bisects 512-element stripes when a coarse grid would fill at
-    # most three quarters of the device. Both grid axes are independently tiled.
-    coarse = _MX_COARSE_SLICE
-    threshold, denominator = _MX_COARSE_UTILIZATION
-    stripe = _MX_SLICE if denominator * rows * ceil(width / coarse) <= threshold * cores else coarse
-    columns = ceil(width / stripe)
-    budget = max(1, min(cores, rows * columns))
-    factors = range(1, ceil(sqrt(budget)) + 1)
-    candidates = set(factors) | {budget // divisor for divisor in factors}
-    sizes: list[tuple[int, int, int, int]] = []
-    for row_cuts in candidates:
-        column_cuts = max(1, budget // row_cuts)
-        if row_cuts > rows or column_cuts > columns:
-            continue
-        height, span = ceil(rows / row_cuts), ceil(columns / column_cuts)
-        if nvfp4:
-            # NVFP4 compares actual block16 work per core, aligning unaligned rows to 4 blocks.
-            col_tiles = ceil(columns / span)
-            max_col_len = width if col_tiles == 1 else span * stripe
-            max_col_blocks = ceil(max_col_len / group_size)
-            if max_col_len % group_size != 0:
-                max_col_blocks = align_up(max_col_blocks, _NVFP4_COL_BLOCK_ALIGN)
-            delta = height * max_col_blocks
-        else:
-            # Minimize the work difference between head and tail cores, then
-            # prefer a cut along rows. A partially filled grid has an idle tail.
-            tail_rows = height if rows % row_cuts == 0 else rows % height
-            tail_cols = span if columns % column_cuts == 0 else columns % span
-            tail = tail_rows * tail_cols if row_cuts * column_cuts == budget else 0
-            delta = height * span - tail
-        sizes.append((delta, column_cuts, height, span))
-    if not sizes:
-        raise ModelingError("dynamic_mx_quant_no_grid_factorization")
-    _, _, height, span = min(sizes)
-    row_tiles = ceil(rows / height)
-    col_tiles = ceil(columns / span)
-    return _MxGrid(row_tiles * col_tiles, height, min(span * stripe, width), row_tiles, col_tiles, stripe)
-
-
-def _mx_ub_tiles(
-    grid: _MxGrid, item: int, *, is_fp4: bool, group_size: int, nvfp4: bool, ub: int,
-) -> _UbTiles:
-    # Double-buffered input, output, scale, maxima and inverse scale buffers in UB.
-    # FP4 stores 0.5 B/elem (1 B double-buffered); NVFP4 uses 16-elem groups and FP32 reciprocals.
-    out_db_bytes = _MX_FP4_OUT_DB_BYTES if is_fp4 else _MX_FP8_OUT_DB_BYTES
-    inv_scale_bytes = _NVFP4_INV_SCALE_BYTES if nvfp4 else _MX_INV_SCALE_BYTES
-    blocks_per_slice = _MX_SLICE // group_size
-    slice_ub = (
-        _MX_SLICE * (_STREAM_SLOTS * item + out_db_bytes)
-        + blocks_per_slice * _STREAM_SLOTS * (item + _MX_SCALE_BYTES + inv_scale_bytes)
-    )
-    blocks = ((ub - _MX_RESERVED_UB) // slice_ub) * blocks_per_slice
-    if blocks <= 0:
-        raise ModelingError("dynamic_mx_quant_ub_exhausted")
-    data_per_block = group_size * (_STREAM_SLOTS * item + out_db_bytes)
-    meta_per_block = _STREAM_SLOTS * (item + inv_scale_bytes)
-    allocated = (
-        blocks * (data_per_block + meta_per_block)
-        + _STREAM_SLOTS * align_up(blocks, _VECTOR_REGISTER_BYTES // _MX_INV_SCALE_BYTES) * _MX_SCALE_BYTES
-    )
-    groups = ceil(grid.owner_columns / group_size)
-    col_loops = ceil(groups / blocks)
-    col_align = _NVFP4_COL_BLOCK_ALIGN if nvfp4 else _MX_COL_BLOCK_ALIGN
-    groups_per_tile = align_up(ceil(groups / col_loops), col_align)
-    rows_per_ub = blocks // groups_per_tile
-    if rows_per_ub <= 0:
-        raise ModelingError("dynamic_mx_quant_ub_exhausted")
-    row_tiles = ceil(grid.owner_rows / rows_per_ub)
-    return _UbTiles(row_tiles * col_loops, allocated, _MX_QUEUE_PLANES)
 
 
 def _is_arch35_mx_tail(spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> bool:
@@ -596,334 +443,6 @@ def _is_arch35_mx_tail(spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: Res
     if out_fmt in _FP4:
         return spec.quant_group_size in {0, _MX_GROUP_WIDTH, _NVFP4_GROUP_WIDTH}
     return False
-
-
-@dataclass(frozen=True, slots=True)
-class _MxTailCounts:
-    exp_ops: float
-    reduce_ops: int
-    scale_alu_ops: float
-    scale_sfu_ops: float
-    cast_ops: float
-    cast_elem_bytes: int
-    cast_dtype: ComputePrecision
-    pack_ops: float
-    nvfp4_compact: bool
-
-
-def _mx_tail_counts(
-    rows: int, width: int, in_fmt: str, in_item: int,
-    *, is_fp4: bool, is_nvfp4: bool, use_ceil: bool, group_size: int,
-    groups_per_row: int, scale_bytes_default: int, payload_bytes_default: int,
-) -> _MxTailCounts:
-    """Derive itemized Arch35 DynamicMxQuant tail-axis ALU/SFU/reduce/cast/pack counts."""
-    n = rows * width
-    groups = rows * groups_per_row
-    if is_nvfp4:
-        exp_ops: float = _NVFP4_EXP_OPS * n
-    elif in_fmt == "fp16" and not use_ceil:
-        exp_ops = _MX_EXP_FP16_OCP_OPS * n
-    else:
-        exp_ops = n + (groups if in_fmt == "fp32" and not use_ceil else 0)
-    reduce_ops = max(0, n - groups)
-    nvfp4_compact = is_nvfp4 and (
-        width % group_size != 0 or (width != group_size and groups_per_row % _MX_SCALE_PAIR_ALIGN != 0)
-    )
-    if is_nvfp4:
-        scale_alu_ops: float = _NVFP4_SCALE_ALU_OPS * groups + (1 + _NVFP4_STICKY_ROUND_OPS) * n
-        if nvfp4_compact:
-            scale_alu_ops += _NVFP4_SCALE_COMPACT_ALU_OPS * scale_bytes_default
-        scale_sfu_ops: float = groups + (scale_bytes_default if nvfp4_compact else 0)
-        return _MxTailCounts(
-            exp_ops, reduce_ops, scale_alu_ops, scale_sfu_ops,
-            _NVFP4_ELEM_CASTS * n + _NVFP4_SCALE_CASTS * groups, _FP32_BYTES, "fp32",
-            _NVFP4_PACK_MERGE_OPS * n + payload_bytes_default, nvfp4_compact,
-        )
-    if is_fp4:
-        if use_ceil:
-            per_group = _MX_FP4_CEIL_OPTI_SCALE_OPS if in_fmt == "bf16" else _MX_FP4_CEIL_FULL_SCALE_OPS
-        else:
-            per_group = _MX_OCP_SCALE_OPS + (_MX_FP4_OCP_FP16_EXTRA_SCALE_OPS if in_fmt == "fp16" else 0)
-        wide_round = _MX_FP4_FP32_ROUND_OPS * n if in_fmt in {"fp16", "fp32"} else 0
-        scale_alu_ops = per_group * groups + n + wide_round
-        if in_fmt == "bf16":
-            return _MxTailCounts(
-                exp_ops, reduce_ops, scale_alu_ops, 0.0, float(n), in_item, "bf16",
-                _MX_FP4_BF16_PACK_INTERLEAVE_OPS * n + payload_bytes_default, False,
-            )
-        cast_ops = (
-            float(n * (_MX_FP4_FP16_BASE_CASTS + (not use_ceil)) + (groups if use_ceil else 0))
-            if in_fmt == "fp16"
-            else float(2 * n)
-        )
-        return _MxTailCounts(
-            exp_ops, reduce_ops, scale_alu_ops, 0.0, cast_ops, _FP32_BYTES, "fp32",
-            _MX_FP4_WIDE_PACK_INTERLEAVE_OPS * n + payload_bytes_default, False,
-        )
-    per_group = _MX_CEIL_SCALE_OPS if use_ceil else _MX_OCP_SCALE_OPS
-    fp16 = in_fmt == "fp16"
-    cast_ops = float(
-        n * (1 + (in_item < _FP32_BYTES) + fp16 + (fp16 and not use_ceil))
-        + groups * (use_ceil and in_item < _FP32_BYTES)
-    )
-    return _MxTailCounts(
-        exp_ops, reduce_ops, per_group * groups + n, 0.0, cast_ops, _FP32_BYTES, "fp32", 0.0, False,
-    )
-
-
-def _mx_tail_write_stages(
-    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, die: int, owners: tuple[int, ...],
-    payload_bytes_default: int, scale_bytes_default: int,
-    write_caps: tuple[PipeCapTerm, ...], write_setup_ms: float,
-) -> list[LeafStageSpec]:
-    active = len(owners)
-    placement = (PipePlacement("mte3", owners),)
-    write_stages: list[LeafStageSpec] = []
-    if op.output_ports:
-        live_outputs = tuple(port for port in op.output_ports if not port.onchip_ub_resident)
-        scale_ports = tuple(
-            port for port in live_outputs
-            if port.port_name in _MX_SCALE_PORT_NAMES or port.dtype == DTypeCode.FP8_E8M0
-        )
-        payload_ports = tuple(port for port in live_outputs if port not in scale_ports)
-        if payload_ports and (payload_size := sum(port.physical_bytes for port in payload_ports)) > 0:
-            out_stage = _operand_dma("out_write", "write", payload_size, payload_ports, hw, die, active,
-                                     stage_role=StageRole.DMA_WRITE)
-            write_stages.append(replace(out_stage, caps=write_caps, placement=placement, latency_ms=write_setup_ms))
-        if scale_ports and (scale_size := sum(port.physical_bytes for port in scale_ports)) > 0:
-            scale_stage = _operand_dma("scale_write", "write", scale_size, scale_ports, hw, die, active,
-                                       stage_role=StageRole.DMA_WRITE)
-            write_stages.append(replace(scale_stage, caps=write_caps, placement=placement, latency_ms=write_setup_ms))
-        elif live_outputs:
-            embedded_scales = sum(port.scale_bytes for port in payload_ports)
-            scale_size = embedded_scales if embedded_scales > 0 else scale_bytes_default
-            scale_stage = _dma_stage("scale_write", "write", scale_size, hw, die, active,
-                                     Slot.of(PortName("activation_scales")), stage_role=StageRole.DMA_WRITE)
-            write_stages.append(replace(scale_stage, caps=write_caps, placement=placement, latency_ms=write_setup_ms))
-        return write_stages
-    out_stage = _dma_stage("out_write", "write", payload_bytes_default, hw, die, active,
-                           Slot.of(PortName("payload")), stage_role=StageRole.DMA_WRITE)
-    scale_stage = _dma_stage("scale_write", "write", scale_bytes_default, hw, die, active,
-                             Slot.of(PortName("activation_scales")), stage_role=StageRole.DMA_WRITE)
-    return [
-        replace(out_stage, caps=write_caps, placement=placement, latency_ms=write_setup_ms),
-        replace(scale_stage, caps=write_caps, placement=placement, latency_ms=write_setup_ms),
-    ]
-
-
-def _mx_tail_program(spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-    """[Cohesive-Pipeline] Explicitly staged Arch35 DynamicMxQuant tail-axis lowering for MXFP8, MXFP4 and NVFP4."""
-    abi = op.abi_binding
-    arch = hw.microarch.value
-    die = op.occurrence_key[2]
-    stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
-    installed = stream.aiv_core_partition or tuple(range(arch.aiv_count))
-    in_fmt = canonical_format(spec.input_dtype)
-    out_fmt = canonical_format(spec.output_dtype)
-    is_fp4 = out_fmt in _FP4
-    is_nvfp4 = is_fp4 and spec.quant_group_size == _NVFP4_GROUP_WIDTH
-    if in_fmt not in _REGBASE_INPUT_DTYPES:
-        raise ModelingError(f"dynamic_mx_quant_input_dtype_unsupported:{in_fmt}")
-    if is_nvfp4 and in_fmt == "fp32":
-        raise ModelingError("nvfp4_requires_half_or_bf16_input")
-    group_size = _NVFP4_GROUP_WIDTH if is_nvfp4 else _MX_GROUP_WIDTH
-    attrs = op.logical_attrs.abi
-    use_ceil = (not is_nvfp4) and attrs.present and attrs.value.mx_scale_alg.text_or("") == "ceil"
-
-    rows, width = spec.rows, spec.width
-    n = rows * width
-    in_item = ceil(_bytes_per_element(in_fmt))
-    groups_per_row = ceil(width / group_size)
-    scale_bytes_default = rows * align_up(groups_per_row, _MX_SCALE_PAIR_ALIGN)
-    payload_bytes_default = rows * ceil(width / _MX_FP4_ELEMS_PER_BYTE) if is_fp4 else rows * width
-    read_bytes_default = n * in_item
-
-    grid = _mx_grid(rows, width, len(installed), group_size=group_size, nvfp4=is_nvfp4)
-    owners = installed[:grid.active]
-    active = len(owners)
-    tiles = _mx_ub_tiles(grid, in_item, is_fp4=is_fp4, group_size=group_size, nvfp4=is_nvfp4, ub=arch.ub_bytes)
-    lane_utilization = n / (grid.active * grid.owner_rows * grid.owner_columns)
-    counts = _mx_tail_counts(
-        rows, width, in_fmt, in_item,
-        is_fp4=is_fp4, is_nvfp4=is_nvfp4, use_ceil=use_ceil, group_size=group_size,
-        groups_per_row=groups_per_row, scale_bytes_default=scale_bytes_default,
-        payload_bytes_default=payload_bytes_default,
-    )
-
-    peaks = dict(hw.vector_peaks_tflops)
-    precision: ComputePrecision = _compute_precision(spec.compute_dtype)
-    base_peak = peaks[precision] if precision in peaks else peaks["vector"]
-
-    def mx_compute_stage(
-        stage_id: str, count: float, primitive: PrimitiveId, metric: str,
-        *, stage_dtype: ComputePrecision = precision, cast_bytes: int = 0,
-    ) -> LeafStageSpec:
-        stage_peak = base_peak
-        if stage_dtype in peaks:
-            stage_peak = peaks[stage_dtype]
-        service_per_s = stage_peak * _FLOPS_PER_TFLOP / arch.aiv_count
-        band = hw.primitive_band(primitive, metric)
-        if band.found and band.value > 0:
-            rate = band.value / cast_bytes if cast_bytes else band.value
-            service_per_s = min(service_per_s, rate)
-        service_per_ms = service_per_s * (peaks["vector"] / stage_peak) / 1_000
-        chip_service = arch.resolve_chip_rate(service_per_ms, "per_aiv", active_units=Slot.of(active))
-        chip_service *= lane_utilization
-        return LeafStageSpec(
-            stage_id,
-            ResourceWorkTerms(aiv_ops_by_dtype=((stage_dtype, count),)),
-            caps=(PipeCapTerm("aiv", chip_service, rate_scope="chip_total"),),
-            placement=(PipePlacement("aiv", owners),),
-        )
-
-    p01_read = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s")
-    p01_write = hw.primitive_band("P01_datacopy", "hbm_write_bytes_per_s")
-    p04_store = hw.primitive_band("P04_mte3_store", "mte3_store_bytes_per_s_per_aiv")
-    p04_setup_ns = hw.primitive_band("P04_mte3_store", "setup_ns").value_or(0.0)
-    flag_default_ns = hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(0.0)
-    flag_mte2_v_ns = hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(flag_default_ns)
-    flag_v_mte3_ns = hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(flag_default_ns)
-    barrier_band = hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns")
-    barrier_ns = barrier_band.value if barrier_band.found else (_NS_PER_S / arch.clock_hz if arch.clock_hz else 0.0)
-
-    read_bytes = _port_bytes(op.input_ports) if op.input_ports else read_bytes_default
-    read_stages: list[LeafStageSpec] = []
-    if read_bytes > 0:
-        if op.input_ports:
-            read_stage = _operand_dma("read", "read", read_bytes, op.input_ports, hw, die, active,
-                                      stage_role=StageRole.DMA_READ)
-        else:
-            read_stage = _dma_stage("read", "read", read_bytes, hw, die, active,
-                                    Slot.of(PortName("x")), stage_role=StageRole.DMA_READ)
-        mte2_cap = PipeCapTerm("mte2_aiv", arch.chip_pipe_rate("mte2_aiv", active_units=Slot.of(active)) / 1_000)
-        hbm_r_caps: tuple[PipeCapTerm, ...] = (
-            (PipeCapTerm("hbm_r", min(arch.hbm_read_gbps * _BYTES_PER_GB, p01_read.value) / 1_000),)
-            if p01_read.found and p01_read.value > 0
-            else ()
-        )
-        read_stages.append(replace(
-            read_stage, caps=(mte2_cap, *hbm_r_caps), placement=(PipePlacement("mte2_aiv", owners),),
-        ))
-
-    compute_stages: list[LeafStageSpec] = []
-    if counts.exp_ops > 0:
-        compute_stages.append(mx_compute_stage("mx_exp", counts.exp_ops, "P07_vec_alu", "vec_alu_ops_per_s_per_aiv"))
-    if counts.reduce_ops > 0:
-        compute_stages.append(mx_compute_stage(
-            "mx_absmax_reduce", float(counts.reduce_ops), "P09_vec_reduce_cast", "vec_reduce_ops_per_s_per_aiv",
-        ))
-    if counts.scale_alu_ops > 0:
-        compute_stages.append(mx_compute_stage("mx_scale", counts.scale_alu_ops, "P07_vec_alu", "vec_alu_ops_per_s_per_aiv"))
-    if counts.scale_sfu_ops > 0:
-        compute_stages.append(mx_compute_stage("mx_scale_sfu", counts.scale_sfu_ops, "P08_vec_sfu", "vec_sfu_ops_per_s_per_aiv"))
-    if counts.cast_ops > 0:
-        compute_stages.append(mx_compute_stage(
-            "mx_cast", counts.cast_ops, "P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv",
-            stage_dtype=counts.cast_dtype, cast_bytes=counts.cast_elem_bytes,
-        ))
-    if counts.pack_ops > 0:
-        compute_stages.append(mx_compute_stage("mx_fp4_pack", counts.pack_ops, "P07_vec_alu", "vec_alu_ops_per_s_per_aiv"))
-
-    odd_zero_pad = (in_fmt == "fp32") or ((not is_nvfp4) and (groups_per_row % _MX_SCALE_PAIR_ALIGN != 0))
-    tile_barriers = _MX_COMPUTE_BARRIERS + int(counts.nvfp4_compact)
-    per_tile_sync_ns = (
-        flag_mte2_v_ns
-        + _MX_COPYOUT_FLAGS * flag_v_mte3_ns
-        + (flag_default_ns if odd_zero_pad else 0.0)
-        + tile_barriers * barrier_ns
-    )
-    if per_tile_sync_ns > 0.0:
-        compute_stages.append(LeafStageSpec(
-            "mx_sync",
-            latency_ms=tiles.count * per_tile_sync_ns / _NS_PER_MS,
-            placement=(PipePlacement("aiv", owners),),
-            keep_empty=True,
-        ))
-
-    mte3_nominal = arch.chip_pipe_rate("mte3", active_units=Slot.of(active))
-    mte3_rate = (
-        min(mte3_nominal, p04_store.value * active)
-        if p04_store.found and p04_store.value > 0
-        else mte3_nominal
-    ) / 1_000
-    hbm_w_caps: tuple[PipeCapTerm, ...] = (
-        (PipeCapTerm("hbm_w", min(arch.hbm_write_gbps * _BYTES_PER_GB, p01_write.value) / 1_000),)
-        if p01_write.found and p01_write.value > 0
-        else ()
-    )
-    write_caps: tuple[PipeCapTerm, ...] = (PipeCapTerm("mte3", mte3_rate), *hbm_w_caps)
-    write_stages = _mx_tail_write_stages(
-        op, hw, die, owners, payload_bytes_default, scale_bytes_default,
-        write_caps, tiles.count * p04_setup_ns / _NS_PER_MS,
-    )
-
-    body_stages = (*read_stages, *compute_stages, *write_stages)
-    accesses = tuple(access for stage in body_stages for access in stage.hbm_accesses)
-    hit = sum(access.hit_bytes for access in accesses)
-    read_copy = sum(access.aligned_bytes for access in accesses if access.direction == "read")
-    write_copy = sum(access.aligned_bytes for access in accesses if access.direction == "write")
-    read_dram = ceil(sum(access.dram_service_bytes for access in accesses if access.direction == "read"))
-    total_write = ceil(sum(access.dram_service_bytes for access in accesses if access.direction == "write"))
-    precision_work: dict[ComputePrecision, float] = {}
-    for stage in compute_stages:
-        for dtype, amount in stage.work.aiv_ops_by_dtype:
-            precision_work[dtype] = precision_work.get(dtype, 0.0) + amount
-    total = ResourceWorkTerms(
-        aiv_ops=sum(precision_work.values()), aiv_ops_by_dtype=tuple(precision_work.items()),
-        mte2_aiv_bytes=read_copy, mte3_bytes=write_copy,
-        hbm_read_bytes=read_dram, hbm_write_bytes=total_write, l2_bytes=hit,
-    )
-
-    clock = arch.nominal_clock_hz or arch.clock_hz
-    cycle_ms = 1_000 / clock if clock else 0.0
-    queue_entries = _STREAM_SLOTS * tiles.queue_planes
-    handoff = _MTE2_ISSUE_CYCLES + _MTE3_ISSUE_CYCLES + 2 * _VECTOR_DEPENDENCY_CYCLES
-    queue_cycles = queue_entries * _QUEUE_CONTROL_TRANSITIONS * handoff
-    prologue: tuple[LeafStageSpec, ...] = (
-        (LeafStageSpec("aiv_prologue", latency_ms=queue_cycles * cycle_ms, keep_empty=True),)
-        if queue_cycles
-        else ()
-    )
-
-    pipelined = bool(
-        tiles.count > 1 and read_stages and compute_stages and write_stages
-        and not (
-            any(event.wait_stage for event in stream.wait_events)
-            or any(event.signal_stage for event in stream.signal_events)
-        )
-    )
-    edges = tuple(SyncEdge(first.stage_id, second.stage_id) for first, second in pairwise(body_stages))
-    waves = (
-        (_vector_wave(tuple(read_stages), tuple(compute_stages), tuple(write_stages), edges, tiles),)
-        if pipelined
-        else ()
-    )
-    prologue_edges = tuple(SyncEdge(first.stage_id, second.stage_id) for first, second in pairwise(prologue))
-    if prologue and body_stages and not waves:
-        edges = (SyncEdge(prologue[-1].stage_id, body_stages[0].stage_id), *edges)
-
-    hbm_us = _directional_hbm_us(arch, read_dram, total_write)
-    compute_us = total.vector_time_us(peaks)
-    capture = op.capture_eligibility.value_or(CaptureEligibility(True, op.capture_mode, "device_kernel"))
-    bound = TheoreticalLowerBound(compute_us, hbm_us, 0.0, l_star_us=max(compute_us, hbm_us))
-    lineage = CaptureAndCalibrationLineage(
-        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id,
-        abi.aclnn_symbol, "AIV", capture, bound, hw.primitive_binding.manifest_sha256,
-        abi.upstream_source_ref,
-    )
-    floor_ms = _vector_invocation_floor_ms(arch) if body_stages else 0.0
-    return LeafExecutionProgram(
-        op.occurrence_key, op.family, abi.implementation_id, "periodic_waves" if waves else "dag", total, lineage, stream,
-        emitted_ports=op.output_ports, stages=prologue if waves else (*prologue, *body_stages),
-        sync_edges=prologue_edges if waves else (*prologue_edges, *edges), tile_waves=waves,
-        floor=LowerBoundFloor(minimum_ms=floor_ms, provenance="hardware_invocation" if floor_ms else "none"),
-        memory_delta=MemoryFootprintDelta(
-            workspace_peak_bytes=op.workspace_bytes,
-            ub_peak_bytes=tiles.ub_bytes,
-            l2_hit_bytes=hit, l2_miss_bytes=read_copy + write_copy - hit,
-            hbm_read_bytes=read_dram, hbm_write_bytes=total_write,
-        ),
-    )
 
 
 def _dynamic_quant_a3_cores(spec: VectorNormKernelSpec, op: PhysicalKernelOp, arch: DieMicroarchSpec) -> int:
@@ -1249,234 +768,6 @@ def _split_qkv_rmsnorm_rope_work(
     )
 
 
-def _synthetic_port(name: str, shape: tuple[int, ...], dtype: DTypeCode) -> TensorPortContract:
-    size = ceil(prod(shape) * _bytes_per_element(dtype))
-    return TensorPortContract(name, "ND", dtype, shape, shape, size, size)
-
-
-def _gather_ssa_inputs(
-    spec: VectorNormKernelSpec, op: PhysicalKernelOp, out_port: TensorPortContract,
-) -> tuple[TensorPortContract, tuple[TensorPortContract, ...]]:
-    """Separate gathered payload slice bytes from index tensor ports without reading the full table."""
-    src_port: TensorPortContract | None = None
-    idx_ports: list[TensorPortContract] = []
-    for port in op.input_ports:
-        is_index = port.port_name in _INDEX_PORT_NAMES or (
-            canonical_format(port.dtype) in _INTEGER_DTYPES and canonical_format(out_port.dtype) not in _INTEGER_DTYPES
-        )
-        if is_index:
-            idx_ports.append(port)
-        elif src_port is None:
-            src_port = port
-        else:
-            idx_ports.append(port)
-    gathered_bytes = ceil(prod(out_port.logical_shape) * _bytes_per_element(out_port.dtype))
-    if src_port is not None:
-        gathered_port = replace(
-            src_port, dtype=out_port.dtype,
-            logical_shape=out_port.logical_shape, physical_shape=out_port.logical_shape,
-            payload_bytes=gathered_bytes, physical_bytes=gathered_bytes,
-        )
-    else:
-        gathered_port = _synthetic_port("src", out_port.logical_shape, out_port.dtype)
-    if not idx_ports:
-        idx_count = (
-            prod(out_port.logical_shape) if spec.variant == "gather_d"
-            else (spec.rows if spec.rows > 0 else out_port.logical_shape[0])
-        )
-        idx_dtype = DTypeCode.INT32 if spec.gather_index_dtype_bytes == _FP32_BYTES else DTypeCode.INT64
-        idx_ports.append(_synthetic_port("indices", (max(1, idx_count),), idx_dtype))
-    return gathered_port, tuple(idx_ports)
-
-
-def _execution_port(op: PhysicalKernelOp, spec: VectorNormKernelSpec, port: TensorPortContract) -> TensorPortContract:
-    # The pointwise kernel traverses the graph's complete launch domain.
-    # Keep the unpadded SSA shape and storage on the enclosing physical op.
-    cap = op.logical_attrs.abi
-    if (spec.variant in {"pointwise_activation", "pointwise_alu"} and cap.present
-            and cap.value.graph_captured.value_or(False) and port.logical_shape
-            and port.logical_shape[0] == cap.value.graph_active_query_rows.value_or(0) < spec.rows
-            and cap.value.graph_physical_query_rows.value_or(0) == spec.rows
-            and port.physical_shape == (spec.rows, *port.logical_shape[1:])):
-        return replace(port, logical_shape=port.physical_shape, payload_bytes=port.physical_bytes)
-    return port
-
-
-def _small_op_ssa(spec: VectorNormKernelSpec, op: PhysicalKernelOp) -> VectorSemantics | None:
-    """Synthesize explicit VectorSemantics SSA for small aclnn pointwise, fill, cast, copy, and gather ops."""
-    if (spec.kv_pointwise_kind.present or spec.pad_geometry.present or spec.dcp_lse_merge.present
-            or spec.compression_pool.present or spec.candidate_merge.present or spec.gelu.present
-            or spec.kda_gate_width or spec.deepselect_topk.present or spec.rotary.present
-            or spec.variant in _SSA_EXCLUDED_VARIANTS or len(op.output_ports) > 1):
-        return None
-    abi = op.abi_binding
-    symbol = abi.aclnn_symbol
-    impl = abi.implementation_id
-    if symbol == "precompute_rope_cos_sin_kernel":
-        return None
-    if op.output_ports:
-        out_port = _execution_port(op, spec, op.output_ports[0])
-        shape = out_port.logical_shape
-    elif spec.rows > 0 and spec.width > 0:
-        shape = (spec.rows, spec.width)
-        out_port = _synthetic_port("output", shape, spec.output_dtype)
-    else:
-        return None
-    if not shape or 0 in shape:
-        return None
-
-    target_elements = prod(shape)
-
-    def input_port(index: int, default_dtype: DTypeCode = spec.input_dtype) -> TensorPortContract:
-        if index < len(op.input_ports):
-            port = _execution_port(op, spec, op.input_ports[index])
-            if port.logical_shape and prod(port.logical_shape) > target_elements:
-                slice_bytes = ceil(target_elements * _bytes_per_element(port.dtype))
-                return replace(
-                    port, logical_shape=shape, physical_shape=shape,
-                    payload_bytes=slice_bytes, physical_bytes=slice_bytes,
-                )
-            return port
-        return _synthetic_port(f"x{index}", shape, default_dtype)
-
-    key = symbol if (
-        symbol in _SMALL_BINARY_SSA_OPS or symbol in _SMALL_SCALAR_SSA_OPS or symbol in _SMALL_UNARY_SSA_OPS
-        or symbol in _SMALL_FILL_OPS or symbol in _INDEXED_GATHER_OPS
-        or symbol in {cann_symbols.Silu, cann_symbols.Clamp, cann_symbols.Cast, cann_symbols.InplaceCopy,
-                      cann_symbols.InplaceMaskedFillScalar, cann_symbols.SWhere, cann_symbols.Slice,
-                      cann_symbols.ViewCopy, "_flash_attention_gate_kernel"}
-    ) else impl
-
-    if symbol == "muls_add_kernel":
-        first, second = input_port(0), input_port(1)
-        muls_add_terms = (
-            VectorTermBinding("scaled", "binary", "mul", ("in_0", 1), shape, first.dtype),
-            VectorTermBinding("y", "binary", "add", ("scaled", "in_1"), shape, first.dtype,
-                              result_dtype=Slot.of(out_port.dtype)),
-        )
-        return VectorSemantics(((PortName("in_0"), first), (PortName("in_1"), second)), muls_add_terms, ((PortName("y"), out_port),))
-    if key in _SMALL_BINARY_SSA_OPS:
-        kind, operation = _SMALL_BINARY_SSA_OPS[key]
-        first, second = input_port(0), input_port(1)
-        term = VectorTermBinding("y", kind, operation, ("in_0", "in_1"), shape, first.dtype,
-                                 result_dtype=Slot.of(out_port.dtype))
-        return VectorSemantics(((PortName("in_0"), first), (PortName("in_1"), second)), (term,), ((PortName("y"), out_port),))
-    if key in _SMALL_SCALAR_SSA_OPS:
-        kind, operation = _SMALL_SCALAR_SSA_OPS[key]
-        first = input_port(0)
-        term = VectorTermBinding("y", kind, operation, ("in_0", 1), shape, first.dtype,
-                                 result_dtype=Slot.of(out_port.dtype))
-        return VectorSemantics(((PortName("in_0"), first),), (term,), ((PortName("y"), out_port),))
-    if (key == cann_symbols.Sigmoid
-            and op.semantics.present and isinstance(sem := op.semantics.value, NormPointwiseSemantics)
-            and sem.activation.kind == "clipped_swiglu"):
-        first = input_port(0)
-        alpha = sem.activation.alpha
-        gate_terms: tuple[VectorTermBinding, ...] = (
-            (
-                VectorTermBinding("scaled", "binary", "mul", ("in_0", alpha), shape, first.dtype),
-                VectorTermBinding("s", "unary", "sigmoid", ("scaled",), shape, first.dtype),
-                VectorTermBinding("y", "binary", "mul", ("in_0", "s"), shape, first.dtype,
-                                  result_dtype=Slot.of(out_port.dtype)),
-            )
-            if alpha != 1.0
-            else (
-                VectorTermBinding("s", "unary", "sigmoid", ("in_0",), shape, first.dtype),
-                VectorTermBinding("y", "binary", "mul", ("in_0", "s"), shape, first.dtype,
-                                  result_dtype=Slot.of(out_port.dtype)),
-            )
-        )
-        return VectorSemantics(((PortName("in_0"), first),), gate_terms, ((PortName("y"), out_port),))
-    if key in _SMALL_UNARY_SSA_OPS:
-        kind, operation = _SMALL_UNARY_SSA_OPS[key]
-        first = input_port(0)
-        term = VectorTermBinding("y", kind, operation, ("in_0",), shape, first.dtype,
-                                 result_dtype=Slot.of(out_port.dtype))
-        return VectorSemantics(((PortName("in_0"), first),), (term,), ((PortName("y"), out_port),))
-    if key == cann_symbols.Silu:
-        first = input_port(0)
-        terms = (
-            VectorTermBinding("s", "unary", "sigmoid", ("in_0",), shape, first.dtype),
-            VectorTermBinding("y", "binary", "mul", ("in_0", "s"), shape, first.dtype,
-                              result_dtype=Slot.of(out_port.dtype)),
-        )
-        return VectorSemantics(((PortName("in_0"), first),), terms, ((PortName("y"), out_port),))
-    if key == cann_symbols.Clamp:
-        first = input_port(0)
-        terms = (
-            VectorTermBinding("lo", "binary", "max", ("in_0", 0), shape, first.dtype),
-            VectorTermBinding("y", "binary", "min", ("lo", 1), shape, first.dtype,
-                              result_dtype=Slot.of(out_port.dtype)),
-        )
-        return VectorSemantics(((PortName("in_0"), first),), terms, ((PortName("y"), out_port),))
-    if key == "_flash_attention_gate_kernel":
-        attn, gate = input_port(0), input_port(1)
-        gate_shape = gate.logical_shape if gate.logical_shape and 0 not in gate.logical_shape else shape
-        terms = (
-            VectorTermBinding("g", "unary", "sigmoid", ("in_1",), gate_shape, gate.dtype),
-            VectorTermBinding("y", "binary", "mul", ("in_0", "g"), shape, attn.dtype,
-                              result_dtype=Slot.of(out_port.dtype)),
-        )
-        return VectorSemantics(((PortName("in_0"), attn), (PortName("in_1"), gate)), terms, ((PortName("y"), out_port),))
-    if key == cann_symbols.SWhere:
-        cond, first, second = input_port(0, DTypeCode.BOOL), input_port(1), input_port(2)
-        term = VectorTermBinding("y", "select", "where", ("in_0", "in_1", "in_2"), shape, first.dtype,
-                                 result_dtype=Slot.of(out_port.dtype))
-        return VectorSemantics(
-            ((PortName("in_0"), cond), (PortName("in_1"), first), (PortName("in_2"), second)),
-            (term,), ((PortName("y"), out_port),),
-        )
-    if key in _SMALL_FILL_OPS:
-        term = VectorTermBinding("y", "fill", "constant", (0,), shape, out_port.dtype)
-        return VectorSemantics((), (term,), ((PortName("y"), out_port),))
-    if key == cann_symbols.InplaceMaskedFillScalar:
-        if len(op.input_ports) >= 2:
-            first, mask = input_port(0), input_port(1, DTypeCode.BOOL)
-            term = VectorTermBinding("y", "select", "where", ("in_1", "in_0", 0), shape, first.dtype,
-                                     result_dtype=Slot.of(out_port.dtype))
-            return VectorSemantics(((PortName("in_0"), first), (PortName("in_1"), mask)),
-                                   (term,), ((PortName("y"), out_port),))
-        mask = input_port(0, DTypeCode.BOOL)
-        term = VectorTermBinding("y", "fill", "constant", (0,), shape, out_port.dtype)
-        return VectorSemantics(((PortName("in_0"), mask),), (term,), ((PortName("y"), out_port),))
-    if key == cann_symbols.Cast or spec.variant == "cast":
-        first = input_port(0)
-        term = vector_cast("y", "in_0", shape, first.dtype, out_port.dtype)
-        return VectorSemantics(((PortName("in_0"), first),), (term,), ((PortName("y"), out_port),))
-    if key in {cann_symbols.InplaceCopy, cann_symbols.Slice, cann_symbols.ViewCopy}:
-        copy_src: TensorPortContract | None = None
-        if key == cann_symbols.InplaceCopy and len(op.input_ports) == 2:
-            copy_src = input_port(1)
-        elif len(op.input_ports) <= 1:
-            copy_src = input_port(0)
-        if copy_src is not None:
-            required_bytes = ceil(target_elements * _bytes_per_element(copy_src.dtype))
-            if (copy_src.dtype == out_port.dtype and copy_src.physical_bytes >= required_bytes
-                    and out_port.physical_bytes >= required_bytes):
-                move_op: Literal["copy", "slice"] = "slice" if key == cann_symbols.Slice else "copy"
-                term = VectorTermBinding("y", "indexed_move", move_op, ("in_0",), shape, copy_src.dtype,
-                                         result_shape=Slot.of(shape), result_dtype=Slot.of(out_port.dtype))
-                return VectorSemantics(((PortName("in_0"), copy_src),), (term,), ((PortName("y"), out_port),))
-    if key in _INDEXED_GATHER_OPS or spec.variant in {"gather_d", "indexed_gather"}:
-        gathered, indices = _gather_ssa_inputs(spec, op, out_port)
-        inputs = ((PortName("in_0"), gathered), *(
-            (PortName(f"idx_{i}"), port) for i, port in enumerate(indices)
-        ))
-        if indices:
-            idx_shape = indices[0].logical_shape if indices[0].logical_shape and 0 not in indices[0].logical_shape else (spec.rows,)
-            terms = (
-                VectorTermBinding("addr", "binary", "mul", ("idx_0", 1), idx_shape, indices[0].dtype),
-                VectorTermBinding("y", "indexed_move", "gather", ("in_0", "addr"), shape, gathered.dtype,
-                                  result_dtype=Slot.of(out_port.dtype)),
-            )
-            return VectorSemantics(inputs, terms, ((PortName("y"), out_port),))
-        if gathered.dtype == out_port.dtype:
-            term = VectorTermBinding("y", "indexed_move", "copy", ("in_0",), shape, gathered.dtype,
-                                     result_shape=Slot.of(shape), result_dtype=Slot.of(out_port.dtype))
-            return VectorSemantics(inputs, (term,), ((PortName("y"), out_port),))
-    return None
-
-
 def _auxiliary_vector_work(spec: VectorNormKernelSpec, op: PhysicalKernelOp) -> _VectorWork:
     n = spec.rows * spec.width
     in_item = _bytes_per_element(spec.input_dtype)
@@ -1597,6 +888,12 @@ def _auxiliary_vector_work(spec: VectorNormKernelSpec, op: PhysicalKernelOp) -> 
     if impl in _INDEXED_SCATTER_OPS:
         scatter_read = _port_bytes(op.input_ports[1:]) if len(op.input_ports) > 2 else port_read
         return _VectorWork(alu=max(1, spec.rows), read=scatter_read, write=port_write)
+    if spec.variant == "histogram" or impl in _HISTC_SYMBOLS or symbol in _HISTC_SYMBOLS:
+        in_elems = prod(op.input_ports[0].logical_shape) if op.input_ports and op.input_ports[0].logical_shape else spec.rows
+        return _VectorWork(alu=max(1, in_elems), read=port_read, write=port_write)
+    if impl in _REPEAT_INTERLEAVE_SYMBOLS or symbol in _REPEAT_INTERLEAVE_SYMBOLS:
+        out_elems = prod(op.output_ports[0].logical_shape) if op.output_ports and op.output_ports[0].logical_shape else n
+        return _VectorWork(alu=max(1, out_elems), read=port_read, write=port_write)
     if (impl in _PURE_MOVE_IMPLEMENTATIONS or symbol in _PURE_MOVE_IMPLEMENTATIONS
             or op.family in {"engram_rh2d", "tensor_copy"}):
         return _VectorWork(read=port_read, write=port_write)
@@ -1649,108 +946,11 @@ def _index_scan_work(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> _VectorWo
     )
 
 
-def _vector_work(spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> _VectorWork:
-    """[Cohesive-Pipeline] Derive vector ALU/SFU/reduction/DMA work from typed specs and port contracts."""
-    if spec.deepselect_topk.present or op.abi_binding.implementation_id.startswith("deepselect_topk"):
-        return _deepselect(spec, hw)
-    rows, width = spec.rows, spec.width
-    if rows < 0 or width < 0:
-        raise ValueError("vector_negative_shape")
-    if spec.variant == "attention_metadata" or op.abi_binding.implementation_id == "gbsa_metadata":
-        return _auxiliary_vector_work(spec, op)
-    if spec.variant == "reduce_sum":
-        reduce_read: float = (
-            _port_bytes(op.input_ports) if op.input_ports
-            else rows * width * max(1, spec.reduction_extent) * _bytes_per_element(spec.input_dtype)
-        )
-        reduce_write: float = (
-            _port_bytes(op.output_ports) if op.output_ports
-            else rows * width * _bytes_per_element(spec.output_dtype)
-        )
-        return _VectorWork(
-            reduction=reduction_sum_work(rows * width, spec.reduction_extent),
-            read=reduce_read, write=reduce_write,
-        )
-    implementation = op.abi_binding.implementation_id
-    if implementation in {cann_symbols.NonzeroV2, cann_symbols.SearchSorted}:
-        return _index_scan_work(op, hw)
-    if spec.compression_pool.present:
-        pool = spec.compression_pool.value
-        out_item = _bytes_per_element(spec.output_dtype)
-        if pool.index_pool:
-            pool_read: float = (
-                pool.completed_rows * pool.ratio * pool.width * _POOL_ROW_PAIR_STREAMS * _FP32_BYTES
-                + (pool.ratio * pool.width * _FP32_BYTES if pool.completed_rows else 0)
-            )
-            pool_write: float = (
-                _port_bytes(op.output_ports) if op.output_ports
-                else pool.completed_rows * pool.width * out_item
-            )
-        elif pool.projection_passes.present:
-            pool_read = (
-                (_POOL_ROW_PAIR_STREAMS * pool.completed_rows + pool.ratio)
-                * pool.expansion * pool.width * _FP32_BYTES
-            )
-            pool_write = (
-                _port_bytes(op.output_ports) if op.output_ports
-                else pool.completed_rows * pool.width * out_item
-            )
-        else:
-            pool_read = (
-                pool.completed_rows * pool.ratio * _POOL_ROW_PAIR_STREAMS
-                * pool.expansion * pool.width * _FP32_BYTES
-            )
-            pool_write = (
-                _port_bytes(op.output_ports) if op.output_ports
-                else (pool.valid_rows + pool.completed_rows) * pool.width * out_item
-            )
-        return _VectorWork(
-            alu=pool.arithmetic(), active_cores=pool.completed_rows or pool.valid_rows,
-            read=pool_read, write=pool_write,
-        )
-    if not rows or not width:
-        return _VectorWork()
-    n = rows * width
-    item = _bytes_per_element(spec.input_dtype)
-    if spec.gelu.present or implementation in _GELU or op.abi_binding.aclnn_symbol in _GELU:
-        out_item = _bytes_per_element(spec.output_dtype)
-        gate_read: float = _port_bytes(op.input_ports) if op.input_ports else n * item
-        gate_write: float = _port_bytes(op.output_ports) if op.output_ports else n * out_item
-        active_gelu = max(1, ceil(n * min(item, out_item) / _CACHE_LINE_BYTES))
-        gelu_casts = ((item < _FP32_BYTES) + (out_item < _FP32_BYTES)) * n
-        return _VectorWork(
-            alu=_GELU_ALU_OPS * n, special=_GELU_SFU_OPS * n, casts=gelu_casts,
-            read=gate_read, write=gate_write, active_cores=active_gelu, owner_dma=True,
-        )
-    if spec.kda_gate_width:
-        gate_alu, special = kda_gate_work(rows, width, spec.kda_gate_width)
-        gate_read = (
-            rows * width * spec.kda_gate_width * item
-            + (rows * width + width + width * spec.kda_gate_width) * _FP32_BYTES
-        )
-        gate_write = (
-            _port_bytes(op.output_ports) if op.output_ports
-            else rows * width * spec.kda_gate_width * _bytes_per_element(spec.output_dtype)
-        )
-        return _VectorWork(alu=gate_alu, special=special, read=gate_read, write=gate_write)
-    if implementation == _SOFTPLUS:
-        # Beta scale, threshold compare, add, divide/scale and select.
-        out_item = _bytes_per_element(spec.output_dtype)
-        active = ceil(n * min(item, out_item) / hw.microarch.value.l2_sector_bytes)
-        return _VectorWork(alu=_SOFTPLUS_ALU_OPS * n, special=_SOFTPLUS_SFU_OPS * n,
-                           active_cores=active, read=n * item, write=n * out_item)
-    if implementation == _GDN_GATING or spec.variant == "gdn_gating":
-        return _gdn_gating_work(spec, op, hw)
-    if implementation == _SPLIT_QKV_ROPE:
-        return _split_qkv_rmsnorm_rope_work(spec, op, hw)
-    if implementation in _DYNAMIC_QUANT or implementation in _ADD_RMS_DYNAMIC_QUANT:
-        spec = replace(spec, variant="add_rmsnorm_quant" if implementation in _ADD_RMS_DYNAMIC_QUANT else "quantize")
-        if spec.quant_scale_plane == "none" and not spec.quant_group_size:
-            spec = replace(spec, quant_scale_plane="per_token_fp32")
-    if spec.variant in _NORM or implementation in _ADD_RMS | _ADD_RMS_BIAS or implementation == _GATED_LAYER_NORM:
-        work = _norm_work(spec, op, implementation)
-    else:
-        work = _auxiliary_vector_work(spec, op)
+def _quantized_vector_work(
+    spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedHardwareEnv, work: _VectorWork,
+    implementation: str, rows: int, width: int, item: float, n: int,
+) -> _VectorWork:
+    """Account for native activation, normalization, quantization and residual passes."""
     fp8 = canonical_format(spec.output_dtype) in _FP8
     tile_swiglu = implementation == _TILE_SWIGLU or (
         # Older portless requests express grouped FP8 using the nearest
@@ -1883,6 +1083,116 @@ def _vector_work(spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedH
     return work
 
 
+def _vector_work(spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> _VectorWork:
+    """Derive vector ALU/SFU/reduction/DMA work from typed specs and port contracts."""
+    if spec.deepselect_topk.present or op.abi_binding.implementation_id.startswith("deepselect_topk"):
+        return _deepselect(spec, hw)
+    rows, width = spec.rows, spec.width
+    if rows < 0 or width < 0:
+        raise ValueError("vector_negative_shape")
+    if spec.variant == KernelVariant.ATTENTION_METADATA.value or op.abi_binding.implementation_id == NativeImplementation.GBSA_METADATA.value:
+        return _auxiliary_vector_work(spec, op)
+    if spec.variant == KernelVariant.REDUCE_SUM.value:
+        reduce_read: float = (
+            _port_bytes(op.input_ports) if op.input_ports
+            else rows * width * max(1, spec.reduction_extent) * _bytes_per_element(spec.input_dtype)
+        )
+        reduce_write: float = (
+            _port_bytes(op.output_ports) if op.output_ports
+            else rows * width * _bytes_per_element(spec.output_dtype)
+        )
+        return _VectorWork(
+            reduction=reduction_sum_work(rows * width, spec.reduction_extent),
+            read=reduce_read, write=reduce_write,
+        )
+    implementation = op.abi_binding.implementation_id
+    if implementation in {cann_symbols.NonzeroV2, cann_symbols.SearchSorted}:
+        return _index_scan_work(op, hw)
+    if spec.compression_pool.present:
+        pool = spec.compression_pool.value
+        out_item = _bytes_per_element(spec.output_dtype)
+        if pool.index_pool:
+            pool_read: float = (
+                pool.completed_rows * pool.ratio * pool.width * _POOL_ROW_PAIR_STREAMS * _FP32_BYTES
+                + (pool.ratio * pool.width * _FP32_BYTES if pool.completed_rows else 0)
+            )
+            pool_write: float = (
+                _port_bytes(op.output_ports) if op.output_ports
+                else pool.completed_rows * pool.width * out_item
+            )
+        elif pool.projection_passes.present:
+            pool_read = (
+                (_POOL_ROW_PAIR_STREAMS * pool.completed_rows + pool.ratio)
+                * pool.expansion * pool.width * _FP32_BYTES
+            )
+            pool_write = (
+                _port_bytes(op.output_ports) if op.output_ports
+                else pool.completed_rows * pool.width * out_item
+            )
+        else:
+            pool_read = (
+                pool.completed_rows * pool.ratio * _POOL_ROW_PAIR_STREAMS
+                * pool.expansion * pool.width * _FP32_BYTES
+            )
+            pool_write = (
+                _port_bytes(op.output_ports) if op.output_ports
+                else (pool.valid_rows + pool.completed_rows) * pool.width * out_item
+            )
+        return _VectorWork(
+            alu=pool.arithmetic(), active_cores=pool.completed_rows or pool.valid_rows,
+            read=pool_read, write=pool_write,
+        )
+    if not rows or not width:
+        return _VectorWork()
+    n = rows * width
+    item = _bytes_per_element(spec.input_dtype)
+    if spec.gelu.present or implementation in _GELU or op.abi_binding.aclnn_symbol in _GELU:
+        out_item = _bytes_per_element(spec.output_dtype)
+        gate_read: float = _port_bytes(op.input_ports) if op.input_ports else n * item
+        gate_write: float = _port_bytes(op.output_ports) if op.output_ports else n * out_item
+        active_gelu = max(1, ceil(n * min(item, out_item) / _CACHE_LINE_BYTES))
+        gelu_casts = ((item < _FP32_BYTES) + (out_item < _FP32_BYTES)) * n
+        return _VectorWork(
+            alu=_GELU_ALU_OPS * n, special=_GELU_SFU_OPS * n, casts=gelu_casts,
+            read=gate_read, write=gate_write, active_cores=active_gelu, owner_dma=True,
+        )
+    if spec.variant == KernelVariant.KDA_COMMIT_PLAN.value:
+        return _VectorWork(
+            alu=n * KDA_COMMIT_PLAN_OPS_PER_REQUEST,
+            read=_port_bytes(op.input_ports), write=_port_bytes(op.output_ports),
+        )
+    if spec.kda_gate_width:
+        gate_alu, special = kda_gate_work(rows, width, spec.kda_gate_width)
+        gate_read = (
+            rows * width * spec.kda_gate_width * item
+            + (rows * width + width + width * spec.kda_gate_width) * _FP32_BYTES
+        )
+        gate_write = (
+            _port_bytes(op.output_ports) if op.output_ports
+            else rows * width * spec.kda_gate_width * _bytes_per_element(spec.output_dtype)
+        )
+        return _VectorWork(alu=gate_alu, special=special, read=gate_read, write=gate_write)
+    if implementation == _SOFTPLUS:
+        # Beta scale, threshold compare, add, divide/scale and select.
+        out_item = _bytes_per_element(spec.output_dtype)
+        active = ceil(n * min(item, out_item) / hw.microarch.value.l2_sector_bytes)
+        return _VectorWork(alu=_SOFTPLUS_ALU_OPS * n, special=_SOFTPLUS_SFU_OPS * n,
+                           active_cores=active, read=n * item, write=n * out_item)
+    if implementation == _GDN_GATING or spec.variant == KernelVariant.GDN_GATING.value:
+        return _gdn_gating_work(spec, op, hw)
+    if implementation == _SPLIT_QKV_ROPE:
+        return _split_qkv_rmsnorm_rope_work(spec, op, hw)
+    if implementation in _DYNAMIC_QUANT or implementation in _ADD_RMS_DYNAMIC_QUANT:
+        spec = replace(spec, variant="add_rmsnorm_quant" if implementation in _ADD_RMS_DYNAMIC_QUANT else "quantize")
+        if spec.quant_scale_plane == ScalePacking.NONE.value and not spec.quant_group_size:
+            spec = replace(spec, quant_scale_plane="per_token_fp32")
+    if spec.variant in _NORM or implementation in _ADD_RMS | _ADD_RMS_BIAS or implementation == _GATED_LAYER_NORM:
+        work = _norm_work(spec, op, implementation)
+    else:
+        work = _auxiliary_vector_work(spec, op)
+    return _quantized_vector_work(spec, op, hw, work, implementation, rows, width, item, n)
+
+
 def _stream_tiles(spec: VectorNormKernelSpec, implementation: str, active: int, ub: int) -> _UbTiles:
     item = ceil(_bytes_per_element(spec.input_dtype))
     output = ceil(_bytes_per_element(spec.output_dtype))
@@ -1918,95 +1228,6 @@ def _stream_tiles(spec: VectorNormKernelSpec, implementation: str, active: int, 
     return _UbTiles(ceil(spec.rows / (active * tile_rows)), _STREAM_SLOTS * tile_rows * row_bytes, queues)
 
 
-def _split_access(access: DirectionalHbmAccess, count: int, fraction: float, *, tail: bool) -> DirectionalHbmAccess:
-    repeats, sector = count - 1, access.sector_bytes
-    hit = floor(access.hit_bytes * fraction / sector) * sector
-    miss = floor(access.miss_bytes * fraction / sector) * sector
-    aligned = hit + miss
-    tail_aligned = access.aligned_bytes - repeats * aligned
-    logical = max(min(aligned, floor(access.logical_bytes * fraction)), ceil((access.logical_bytes - tail_aligned) / repeats))
-    dram = floor(access.dram_service_bytes * fraction)
-    if tail:
-        return replace(access, logical_bytes=access.logical_bytes - repeats * logical, aligned_bytes=tail_aligned,
-                       hit_bytes=access.hit_bytes - repeats * hit, miss_bytes=access.miss_bytes - repeats * miss,
-                       dram_service_bytes=access.dram_service_bytes - repeats * dram)
-    return replace(access, logical_bytes=logical, aligned_bytes=aligned, hit_bytes=hit, miss_bytes=miss,
-                   dram_service_bytes=dram)
-
-
-def _vector_wave(
-    reads: tuple[LeafStageSpec, ...],
-    compute: tuple[LeafStageSpec, ...],
-    writes: tuple[LeafStageSpec, ...],
-    edges: tuple[SyncEdge, ...],
-    tiles: _UbTiles,
-) -> TileWaveSpec:
-    # Iteration i reads tile i, computes tile i-1 and stores tile i-2.
-    # The input slot becomes free after compute and the output slot after
-    # store. The two queues can reuse their slots independently.
-    read_ids, compute_ids, write_ids = ({stage.stage_id for stage in group} for group in (reads, compute, writes))
-    intra = tuple(edge for edge in edges if any(
-        edge.src_stage in group and edge.dst_stage in group for group in (read_ids, compute_ids, write_ids)
-    ))
-    roots = sorted(compute_ids - {edge.dst_stage for edge in intra})
-    sinks = sorted(compute_ids - {edge.src_stage for edge in intra})
-    lags = (
-        *(SyncEdge(reads[-1].stage_id, root, "loop_lag", 1) for root in roots),
-        *(SyncEdge(sink, dst, "loop_lag", 1) for sink in sinks for dst in (reads[0].stage_id, *sorted(write_ids), *roots)),
-        *(SyncEdge(writer, root, "loop_lag", 1) for writer in sorted(write_ids) for root in roots),
-    )
-
-    count = tiles.count
-    full = tiles.full_wave_fraction or 1 / count
-
-    def tile(group: tuple[LeafStageSpec, ...], *, tail: bool = False) -> tuple[LeafStageSpec, ...]:
-        fraction = 1 - (count - 1) * full if tail else full
-        return tuple(replace(
-            stage,
-            work=replace(
-                stage.work, aiv_ops=stage.work.aiv_ops * fraction,
-                aiv_ops_by_dtype=tuple((dtype, amount * fraction) for dtype, amount in stage.work.aiv_ops_by_dtype),
-                mte2_aiv_bytes=stage.work.mte2_aiv_bytes * fraction,
-                extended=tuple(replace(term, amount=term.amount * fraction) for term in stage.work.extended),
-            ),
-            latency_ms=stage.latency_ms * fraction,
-            hbm_accesses=tuple(_split_access(access, count, full, tail=tail) for access in stage.hbm_accesses),
-        ) for stage in group)
-
-    def phase(name: str, work: tuple[LeafStageSpec, ...], repeats: int = 1) -> WavePhaseSpec:
-        ids = {stage.stage_id for stage in work}
-        return WavePhaseSpec(name, work, tuple(
-            edge for edge in (*intra, *lags) if edge.dst_stage in ids and (edge.iteration_lag or edge.src_stage in ids)
-        ), repeat_count=repeats)
-
-    load, transform, store = (tile(group) for group in (reads, compute, writes))
-    tail_load, tail_compute, tail_store = (tile(group, tail=True) for group in (reads, compute, writes))
-    phases = [phase("ub_fill", load), phase("ub_second", (*(tail_load if count == 2 else load), *transform))]
-    steady_repeats = count - _STREAM_SLOTS - 1
-    if steady_repeats > 0:
-        phases.append(phase("ub_ping_pong", (*load, *transform, *store), steady_repeats))
-    if count > 2:
-        phases.append(phase("ub_last_read", (*tail_load, *transform, *store)))
-    phases.extend((phase("ub_last_compute", (*tail_compute, *store)), phase("ub_drain", tail_store)))
-    return TileWaveSpec(0, (0,), tuple(phases), slots_depth=_STREAM_SLOTS)
-
-
-def _dma_stage(
-    name: str, direction: Literal["read", "write"], logical_bytes: int, hw: ResolvedHardwareEnv,
-    die: int, active: int, operand_port: Slot[PortName] = EMPTY_SLOT,
-    *, stage_role: StageRole = StageRole.WORK,
-) -> LeafStageSpec:
-    arch = hw.microarch.value
-    sector = arch.l2_sector_bytes
-    copy = align_up(logical_bytes, sector)
-    dram = align_up(logical_bytes, arch.hbm_burst_granule_bytes)
-    pipe: Literal["mte2_aiv", "mte3"] = "mte2_aiv" if direction == "read" else "mte3"
-    caps = (PipeCapTerm(pipe, arch.chip_pipe_rate(pipe, active_units=Slot.of(active)) / 1_000),) if active else ()
-    access = DirectionalHbmAccess(die, direction, logical_bytes, copy, 0, copy, sector, dram, pipe,
-                                  operand_port=operand_port)
-    return LeafStageSpec(name, caps=caps, hbm_accesses=(access,), stage_role=stage_role)
-
-
 def _l2_reload(
     name: str, logical_bytes: int, hw: ResolvedHardwareEnv, die: int, active: int,
     operand_port: Slot[PortName] = EMPTY_SLOT, *, on_copy_pipe: bool = False,
@@ -2018,24 +1239,6 @@ def _l2_reload(
         access, aligned_bytes=copied, hit_bytes=copied, miss_bytes=0, dram_service_bytes=0,
         l2_hits_on_copy_pipe=on_copy_pipe,
     ),))
-
-
-def _operand_dma(
-    name: str, direction: Literal["read", "write"], size: int, ports: tuple[TensorPortContract, ...],
-    hw: ResolvedHardwareEnv, die: int, active: int, *, stage_role: StageRole = StageRole.WORK,
-) -> LeafStageSpec:
-    accesses: list[DirectionalHbmAccess] = []
-    separate_scales = _separate_scales(ports)
-    for port in ports:
-        if port.onchip_ub_resident:
-            continue
-        amount = min(size, port.physical_bytes + (0 if port.producer_op_id in separate_scales else port.scale_bytes))
-        if amount:
-            accesses.extend(_dma_stage(name, direction, amount, hw, die, active,
-                                       Slot.of(PortName(port.port_name))).hbm_accesses)
-            size -= amount
-    stage = _dma_stage(name, direction, size, hw, die, active, stage_role=stage_role)
-    return replace(stage, hbm_accesses=(*accesses, *stage.hbm_accesses) if size else tuple(accesses))
 
 
 def _ub_stage(hw: ResolvedHardwareEnv, work: _VectorWork, active: int) -> LeafStageSpec:
@@ -2062,12 +1265,6 @@ def _ub_stage(hw: ResolvedHardwareEnv, work: _VectorWork, active: int) -> LeafSt
                          caps=caps, keep_empty=bool(sync_ms or reload_ms))
 
 
-def _directional_hbm_us(arch: DieMicroarchSpec, read: float, write: float) -> float:
-    read_us = read / (arch.hbm_read_gbps * 1_000)
-    write_us = write / (arch.hbm_write_gbps * 1_000)
-    return hbm_service_time(read_us, write_us, arch.hbm_rw_alpha)
-
-
 def _mixed_copy_caps(hw: ResolvedHardwareEnv, read: float, write: float, rate: float) -> tuple[PipeCapTerm, ...]:
     arch = hw.microarch.value
     read_rate, write_rate, alpha = arch.hbm_read_gbps * 1e9, arch.hbm_write_gbps * 1e9, arch.hbm_rw_alpha
@@ -2085,14 +1282,6 @@ def _mixed_copy_caps(hw: ResolvedHardwareEnv, read: float, write: float, rate: f
         PipeCapTerm("hbm_r", row_r * read_rate / seconds / 1_000),
         PipeCapTerm("hbm_w", row_w * write_rate / seconds / 1_000),
     )
-
-
-def _vector_invocation_floor_ms(arch: DieMicroarchSpec, *, norm: bool = False) -> float:
-    if norm:
-        norm_floor = next((ms for role, ms in reversed(arch.invocation_floors_ms) if role == "norm"), 0.0)
-        if norm_floor > 0.0:
-            return norm_floor
-    return next((ms for role, ms in reversed(arch.invocation_floors_ms) if role == "vector"), 0.0)
 
 
 def _vector_floor(hw: ResolvedHardwareEnv, *, work: bool) -> LowerBoundFloor:
@@ -2225,6 +1414,7 @@ def _ssa_ub_tiles(program: VectorSemantics, owners: int, units: int, capacity: i
     shared = {
         name.value for name, port in program.inputs
         if program.independent_rows and port.logical_shape[:1] != (units,) and port.physical_shape[:1] != (units,)
+        and name not in program.row_index_stream.entries
     }
     aliases = {name: name for name in input_names}
     last_use: dict[str, int] = {}
@@ -2338,6 +1528,290 @@ def vector_term_stages(
     ), service_us
 
 
+def engram_lookup_program(
+    weight: TensorPortContract, scale: TensorPortContract, ids: TensorPortContract, output: TensorPortContract,
+    *, lookups: int, hits: int, row_bytes: float, op_id: str,
+) -> VectorSemantics:
+    """Retain full resident tables on the ABI and execute only rows owned by this rank."""
+    width = weight.logical_shape[-1]
+    if (not 0 < hits <= lookups or ids.logical_shape != (lookups,)
+            or prod(output.logical_shape) != lookups * width):
+        raise ModelingError(f"engram_int8_lookup_row_geometry:{op_id}")
+
+    def selected(port: TensorPortContract) -> TensorPortContract:
+        shape = (hits, port.logical_shape[-1])
+        size = ceil(prod(shape) * dtype_bytes(port.dtype))
+        return replace(port, logical_shape=shape, physical_shape=shape, payload_bytes=size, physical_bytes=size)
+
+    payload, scales = selected(weight), selected(scale)
+    if payload.physical_bytes + scales.physical_bytes != row_bytes:
+        raise ModelingError(f"engram_int8_lookup_row_traffic:{op_id}")
+    shape, fp32 = payload.logical_shape, DTypeCode.FP32
+    decode = (
+        (vector_cast("multipliers", "groups", scales.logical_shape, scales.dtype, fp32, arithmetic_dtype=Slot.of(fp32)),)
+        if scales.dtype is DTypeCode.FP8_E8M0 else ()
+    )
+    multiplier = "multipliers" if decode else "groups"
+    return VectorSemantics(
+        inputs=tuple((PortName(p.port_name), p) for p in (payload, scales, ids)),
+        terms=(
+            VectorTermBinding("selected", "indexed_move", "gather", ("weight", "ids"), shape, payload.dtype),
+            VectorTermBinding("groups", "indexed_move", "gather", ("scale", "ids"), scales.logical_shape, scales.dtype),
+            *decode,
+            vector_cast("converted", "selected", shape, payload.dtype, fp32),
+            VectorTermBinding("expanded", "broadcast", "expand", (multiplier,), shape, fp32),
+            VectorTermBinding("dequant", "binary", "mul", ("converted", "expanded"), shape, fp32),
+            vector_cast("local", "dequant", shape, fp32, output.dtype),
+            VectorTermBinding("result", "indexed_move", "scatter", ("local", "ids"), shape, output.dtype,
+                 result_shape=Slot.of(output.logical_shape)),
+        ),
+        outputs=((PortName("result"), output),),
+        # Each token/head reads its index while scanning for locally owned rows.
+        # The flat ABI buffer is transferred in full, but only a tile lives in UB.
+        independent_rows=hits, row_index_stream=Slot.of(PortName(ids.port_name)),
+    )
+
+
+# worker/v2/spec_decode/rejection_sampler_utils.py and
+# ops/triton/spec_decode/resample.py use different vocabulary tiles.
+_LOGITS_STATS_BLOCK_SIZE = 8192
+_RESAMPLE_BLOCK_SIZE = 1024
+# start + index, end - 1, two comparisons and the joint bonus predicate.
+_RESAMPLE_MASK_OPS = 5
+# Manager block index, multiply/subtract for its offset, multiply/add
+# to form the physical slot (block_table/compute_slot_mappings.py).
+_SLOT_ADDRESS_OPS = 5
+
+
+@dataclass(frozen=True, slots=True)
+class _VerificationKernel:
+    """One device dispatch inside the greedy verification boundary."""
+
+    name: str
+    programs: int
+    read: int
+    write: int
+    alu: int = 0
+    reductions: int = 0
+    exponentials: int = 0
+    logits: int = 0
+
+
+def _greedy_verification_passes(op: PhysicalKernelOp) -> tuple[tuple[_VerificationKernel, ...], int]:
+    """Account for live buffers in worker/v2/spec_decode/rejection_sampler_utils.py.
+
+    The runner passes a flat, unpadded target logit matrix and cumulative row
+    offsets. Every request owns one final row. Only an all-matching prefix
+    activates the bonus branch of ops/triton/spec_decode/resample.py.
+    """
+    attrs = op.logical_attrs
+    if (not attrs.abi.present or not attrs.abi.value.token_aligned_rows.present
+            or not attrs.count.present or not attrs.num_tokens.present
+            or not attrs.k.present or attrs.k.value < 1 or not attrs.vocab_size.present
+            or len(op.input_ports) != 1 or len(op.input_ports[0].logical_shape) != 2):
+        raise ModelingError("greedy_verification_requires_prefix_geometry")
+    batch, tail = divmod(attrs.abi.value.token_aligned_rows.value, attrs.k.value + 1)
+    bonuses = attrs.count.value
+    compared = attrs.num_tokens.value
+    scores = op.input_ports[0]
+    rows, vocab = scores.logical_shape
+    drafts = rows - batch
+    if (batch < 1 or tail or vocab != attrs.vocab_size.value or vocab < 1
+            or not 0 <= bonuses <= batch or not 0 < compared <= drafts <= batch * attrs.k.value
+            or compared < batch - bonuses):
+        raise ModelingError(f"greedy_verification_invalid_extents:{rows}:{batch}:{compared}:{bonuses}")
+    # Vocab tails are masked. A local argmax is int64 and its max is FP32.
+    # The stats kernel detects the bonus slot from the request boundaries.
+    stats_blocks = ceil(vocab / _LOGITS_STATS_BLOCK_SIZE)
+    sample_blocks = ceil(vocab / _RESAMPLE_BLOCK_SIZE)
+    score_size = ceil(_bytes_per_element(scores.dtype))
+    index, token, scalar = int(dtype_bytes("int32")), int(dtype_bytes("int64")), _FP32_BYTES
+    offsets = (batch + 1) * index
+    # Request index, temperature, and an int64 seed (loaded even in the
+    # greedy branch). Count distinct contiguous planes, not a separate HBM
+    # read of the same scalar by every vector lane.
+    request_state = batch * (index + scalar + token)
+    local_stats = drafts * stats_blocks * (token + scalar)
+    # The rejection kernel writes one index and two log-sum-exp scalars per
+    # request. It writes the replacement id itself on the first mismatch.
+    rejection_out = batch * (index + 2 * scalar) + compared * token
+    # Each resample task loads rejection position, range, row and temperature.
+    mask_state = offsets + batch * (2 * index + scalar)
+    bonus_stats = bonuses * sample_blocks * (token + 2 * scalar)
+    passes = (
+        _VerificationKernel(
+            "_gather_draft_sampled_kernel", rows,
+            rows * (index + token + token), rows * (token + token), alu=rows,
+        ),
+        _VerificationKernel(
+            "_compute_local_logits_stats_kernel", rows * stats_blocks,
+            rows * (2 * index) + batch * scalar, local_stats,
+            reductions=drafts * (vocab - stats_blocks), logits=drafts * vocab * score_size,
+        ),
+        _VerificationKernel(
+            "_probabilistic_rejection_kernel", batch,
+            offsets + request_state + compared * (token + stats_blocks * scalar + token),
+            rejection_out, alu=2 * compared, reductions=compared * (stats_blocks - 1),
+        ),
+        _VerificationKernel(
+            "_resample_kernel", batch * sample_blocks, mask_state, bonus_stats,
+            # A bonus block also subtracts its max, exponentiates and reduces.
+            alu=_RESAMPLE_MASK_OPS * batch * sample_blocks + bonuses * vocab,
+            reductions=2 * bonuses * (vocab - sample_blocks),
+            exponentials=bonuses * vocab, logits=bonuses * vocab * score_size,
+        ),
+        _VerificationKernel(
+            "_categorical_finalize_kernel", batch,
+            # The categorical kernel loads a seed and position even with
+            # masked random logits (resample.py:231–232).
+            mask_state + batch * 2 * token + (batch - bonuses) * token + bonuses * (sample_blocks * scalar + token),
+            batch * index + bonuses * token, alu=_RESAMPLE_MASK_OPS * batch,
+            reductions=bonuses * (sample_blocks - 1),
+        ),
+        _VerificationKernel(
+            "_get_num_sampled_and_rejected_kernel", batch,
+            offsets + batch * 2 * index, batch * 2 * index, alu=2 * batch,
+        ),
+    )
+    # new_empty reserves all rows even when stores are predicated. Three
+    # target and two draft planes, then local_argmax, local_max, local_mass.
+    max_and_sumexp = 2 * scalar
+    workspace = (
+        rows * (2 * token + stats_blocks * (token + 2 * max_and_sumexp))
+        + batch * ((attrs.k.value + 1) * token + index + 2 * scalar)
+        + batch * sample_blocks * (token + 2 * scalar)
+    )
+    return passes, workspace
+
+
+def _verify_input_passes(op: PhysicalKernelOp) -> tuple[_VerificationKernel, ...]:
+    """Device work once per verification step, independent of layer count.
+
+    Input preparation and rejection share the sampling accounting boundary.
+    The runner performs preparation before target execution. This aggregate
+    preserves serial work but does not model overlap across that boundary.
+    """
+    attrs = op.logical_attrs
+    if (not attrs.abi.present or not attrs.abi.value.active_requests.present
+            or not attrs.abi.value.valid_store_rows.present or not attrs.elements.present
+            or not attrs.selection_index_read_bytes.present):
+        raise ModelingError("verify_input_requires_slot_geometry")
+    batch = attrs.abi.value.active_requests.value
+    capacity = attrs.elements.value
+    tokens = attrs.abi.value.valid_store_rows.value
+    logits = op.input_ports[0].logical_shape[0]
+    if not (0 < batch <= tokens <= capacity and 0 < logits <= tokens):
+        raise ModelingError(f"verify_input_invalid_slots:{batch}:{tokens}:{capacity}:{logits}")
+    # worker/v2/model_runner.py:1197–1252. Query offsets and state indices
+    # are int32. Positions and the sampled/draft token buffers are int64.
+    index, position = int(dtype_bytes("int32")), int(dtype_bytes("int64"))
+    mapping, offsets = batch * index, (batch + 1) * index
+    table_bytes = attrs.selection_index_read_bytes.value
+    if table_bytes < batch * index or table_bytes % index:
+        raise ModelingError(f"verify_invalid_block_table_bytes:{table_bytes}:{batch}")
+    seq_lengths = prefill_lengths = batch * index
+    return (
+        _VerificationKernel(
+            "_expand_idx_mapping_kernel", batch, mapping + offsets, 2 * logits * index, alu=logits,
+        ),
+        _VerificationKernel(
+            "_prepare_pos_seq_lens_kernel", batch, 2 * mapping + offsets,
+            tokens * position + mapping, alu=tokens + batch,
+        ),
+        _VerificationKernel(
+            "_combine_sampled_and_draft_tokens_kernel", batch,
+            mapping + seq_lengths + prefill_lengths + 2 * offsets + logits * position,
+            logits * (position + index), alu=2 * logits,
+        ),
+        # worker/v2/block_table.py allocates int32 slots. The final program
+        # fills the remaining capacity with PAD_ID even for a short decode.
+        # One shared paged table is the compulsory group exposed by the IR.
+        _VerificationKernel(
+            "_compute_slot_mappings_kernel", batch + 1,
+            mapping + offsets + tokens * position + int(table_bytes), capacity * index,
+            alu=_SLOT_ADDRESS_OPS * tokens, reductions=tokens - batch,
+        ),
+    )
+
+
+def _speculative_stages(
+    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, passes: tuple[_VerificationKernel, ...],
+) -> tuple[list[LeafStageSpec], list[SyncEdge]]:
+    arch, die = hw.microarch.value, op.occurrence_key[2]
+    stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
+    installed = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+    peak = dict(hw.vector_peaks_tflops)["fp32"]
+    invocation = _vector_invocation_floor_ms(arch)
+    stages: list[LeafStageSpec] = []
+    edges: list[SyncEdge] = []
+    predecessor_ids: tuple[()] | tuple[str] | tuple[str, str] = ()
+    for kernel in passes:
+        owners = installed[:kernel.programs]
+        prefix = kernel.name + "."
+        active = len(owners)
+        read = _dma_stage(prefix + "read", "read", kernel.read, hw, die, active, stage_role=StageRole.DMA_READ)
+        if kernel.logits:
+            scores = _dma_stage(prefix + "logits", "read", kernel.logits, hw, die, active,
+                                Slot.of(PortName(op.input_ports[0].port_name)))
+            read = replace(read, hbm_accesses=(*read.hbm_accesses, *scores.hbm_accesses))
+        body = [replace(read, placement=(PipePlacement("mte2_aiv", owners),))]
+        work = _VectorWork(alu=kernel.alu, reduction=kernel.reductions, special=kernel.exponentials)
+        _compute_stages(body, hw, work, "fp32", peak, active, False, prefix=prefix)
+        for i in range(1, len(body)):
+            body[i] = replace(body[i], placement=(PipePlacement("aiv", owners),))
+        if kernel.write:
+            write = _dma_stage(prefix + "write", "write", kernel.write, hw, die, active, stage_role=StageRole.DMA_WRITE)
+            body.append(replace(write, placement=(PipePlacement("mte3", owners),)))
+        stages.extend(body)
+        edges.extend(SyncEdge(parent, read.stage_id) for parent in predecessor_ids)
+        edges.extend(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(body))
+        if invocation > 0:
+            # Invocation minima run concurrently with the work of their own
+            # kernel. A following dispatch must wait for both to finish.
+            floor = LeafStageSpec(prefix + "issue", latency_ms=invocation)
+            stages.append(floor)
+            edges.extend(SyncEdge(parent, floor.stage_id) for parent in predecessor_ids)
+            predecessor_ids = body[-1].stage_id, floor.stage_id
+        else:
+            predecessor_ids = (body[-1].stage_id,)
+    return stages, edges
+
+
+def _greedy_verification_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
+    """Keep the public acceptance port while scheduling the dependent device passes."""
+    passes, workspace = _greedy_verification_passes(op)
+    arch, abi = hw.microarch.value, op.abi_binding
+    stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
+    stages, edges = _speculative_stages(op, hw, (*_verify_input_passes(op), *passes))
+    peak = dict(hw.vector_peaks_tflops)["fp32"]
+    accesses = [access for stage in stages for access in stage.hbm_accesses]
+    read_bytes = sum(a.dram_service_bytes for a in accesses if a.direction == AccessDirection.READ.value)
+    write_bytes = sum(a.dram_service_bytes for a in accesses if a.direction == AccessDirection.WRITE.value)
+    loads = sum(a.aligned_bytes for a in accesses if a.direction == AccessDirection.READ.value)
+    stores = sum(a.aligned_bytes for a in accesses if a.direction == AccessDirection.WRITE.value)
+    ops = sum(stage.work.total_aiv_ops for stage in stages)
+    total = ResourceWorkTerms(
+        aiv_ops=ops, aiv_ops_by_dtype=(("fp32", ops),), mte2_aiv_bytes=loads, mte3_bytes=stores,
+        hbm_read_bytes=read_bytes, hbm_write_bytes=write_bytes,
+    )
+    vector_us = ops / (peak * 1e6)
+    hbm_us = _directional_hbm_us(arch, read_bytes, write_bytes)
+    capture = op.capture_eligibility.value_or(CaptureEligibility(True, op.capture_mode, "device_kernel"))
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "AIV", capture,
+        TheoreticalLowerBound(vector_us, hbm_us, 0.0, l_star_us=max(vector_us, hbm_us)),
+        hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage, stream,
+        emitted_ports=op.output_ports, stages=tuple(stages), sync_edges=tuple(edges),
+        memory_delta=MemoryFootprintDelta(
+            workspace_peak_bytes=max(workspace, op.workspace_bytes), l2_miss_bytes=loads + stores,
+            hbm_read_bytes=ceil(read_bytes), hbm_write_bytes=ceil(write_bytes),
+        ),
+    )
+
+
 def _ssa_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: VectorSemantics) -> LeafExecutionProgram:
     abi = op.abi_binding
     arch = hw.microarch.value
@@ -2432,7 +1906,16 @@ def _ssa_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: VectorS
     loads = sum(access.aligned_bytes for access in read.hbm_accesses)
     stores = sum(access.aligned_bytes for access in writes)
     hbm_us = _directional_hbm_us(arch, read_bytes, write_bytes)
-    tiles = _ssa_ub_tiles(program, len(owners), units, usable_ub) if owners else _UbTiles(1, 0, 0)
+    if (owners and abi.aclnn_symbol == cann_symbols.ArgMax and single is not None
+            and single.kind == VectorTermKind.REDUCE.value and single.operation == VectorOperator.MAX.value):
+        # Keep one (maximum, global index) pair per owner across column
+        # tiles. A vocabulary row can exceed UB even at batch size one.
+        # Combining partial maxima is part of the same V-1 comparisons.
+        column_program = replace(program, independent_rows=0)
+        tiles = _ssa_ub_tiles(column_program, len(owners), elements, usable_ub - _UB_BLOCK_BYTES)
+        tiles = replace(tiles, ub_bytes=tiles.ub_bytes + _UB_BLOCK_BYTES)
+    else:
+        tiles = _ssa_ub_tiles(program, len(owners), units, usable_ub) if owners else _UbTiles(1, 0, 0)
     edges = tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(body))
     waves = (_vector_wave((read,), stages, (write,), edges, tiles),) if (
         not pad_two_launch and tiles.count > 1 and stages and read.hbm_accesses and write.hbm_accesses
@@ -2457,20 +1940,192 @@ def _ssa_program(op: PhysicalKernelOp, hw: ResolvedHardwareEnv, program: VectorS
 
 
 @dataclass(frozen=True, slots=True)
+class _VectorSchedule:
+    """Serial and overlapping lane work, DMA roles and reloads for a vector launch."""
+
+    cycle_ms: float
+    extended: tuple[PipeWorkTerm, ...]
+    parallel_edges: tuple[SyncEdge, ...]
+    parallel_stages: tuple[LeafStageSpec, ...]
+    parallel_write_indices: frozenset[int]
+    read_indices: frozenset[int]
+    stages: tuple[LeafStageSpec, ...]
+    unrecorded_reload: int
+    write: int
+    write_indices: frozenset[int]
+
+
+def _vector_schedule(
+    spec: VectorNormKernelSpec, op: PhysicalKernelOp, hw: ResolvedHardwareEnv, stream: StreamOverlapContract,
+    work: _VectorWork, active: int, precision: ComputePrecision, cast_precision: ComputePrecision | None,
+    vector_peak: float,
+) -> _VectorSchedule:
+    arch, abi = hw.microarch.value, op.abi_binding
+    read, write = ceil(work.read), ceil(work.write)
+    if min(read, write) < 0:
+        raise ValueError("vector_port_traffic_exceeds_input_geometry")
+    stages: list[LeafStageSpec] = []
+    parallel_edges: list[SyncEdge] = []
+    parallel_stages: list[LeafStageSpec] = []
+    die = op.occurrence_key[2]
+    dma_owners = active if work.owner_dma else 0
+    clock = arch.nominal_clock_hz or arch.clock_hz
+    cycle_ms = 1000 / clock if clock else 0.0
+    load_startup = work.load_issues * _MTE2_ISSUE_CYCLES * cycle_ms
+    store_startup = work.store_issues * _MTE3_ISSUE_CYCLES * cycle_ms
+    read_indices: set[int] = set()
+    write_indices: set[int] = set()
+    parallel_write_indices: set[int] = set()
+    if read:
+        read_stage = _operand_dma("read", "read", read - work.auxiliary_read, op.input_ports, hw, die, dma_owners,
+                                  stage_role=StageRole.DMA_READ)
+        if work.auxiliary_read:
+            auxiliary = _dma_stage("auxiliary", "read", work.auxiliary_read, hw, die, dma_owners)
+            read_stage = replace(read_stage, hbm_accesses=read_stage.hbm_accesses + auxiliary.hbm_accesses)
+        read_indices.add(len(stages))
+        stages.append(replace(read_stage, latency_ms=load_startup))
+    unrecorded_reload = work.parameter_reload_bytes
+    if work.parameter_reload_bytes:
+        # Each owner issues its own parameter copy. Only the first copy
+        # contributes compulsory HBM bytes to the norm/gating floor.
+        rate = hw.primitive_band("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core")
+        owners = (len(stream.aiv_core_partition) or arch.aiv_count) if abi.implementation_id == _GDN_GATING else active
+        caps = (PipeCapTerm("mte2_aiv", rate.value * owners / 1_000),) if rate.found and rate.value else ()
+        gamma = next((port for port in op.input_ports if port.port_name in {OperandName.GAMMA.value, PhysicalPort.WEIGHT.value}
+                      and not port.onchip_ub_resident), None)
+        read_indices.add(len(stages))
+        if gamma is not None and (abi.implementation_id in _ADD_RMS or abi.aclnn_symbol in _ADD_RMS):
+            reload = _l2_reload("parameter_reload", work.parameter_reload_bytes, hw, die, dma_owners,
+                                Slot.of(PortName(gamma.port_name)), on_copy_pipe=True)
+            stages.append(replace(reload, caps=caps))
+            unrecorded_reload = 0
+        else:
+            stages.append(LeafStageSpec("parameter_reload", ResourceWorkTerms(
+                mte2_aiv_bytes=work.parameter_reload_bytes,
+            ), caps=caps))
+    ub_predecessor = stages[-1].stage_id if stages else None
+    residual_ports = tuple(port for port in op.output_ports if port.port_name in {PhysicalPort.X.value, OperandName.RESIDUAL.value})
+    if work.residual_write:
+        add = _VectorWork(alu=work.residual_add, casts=work.residual_casts)
+        _compute_stages(stages, hw, add, precision, vector_peak, active, False,
+                        prefix="residual_", cast_precision=cast_precision)
+        residual = _operand_dma("residual_store", "write", work.residual_write, residual_ports, hw, die, dma_owners,
+                                stage_role=StageRole.RESIDUAL_STORE)
+        parallel_write_indices.add(len(parallel_stages))
+        parallel_stages.append(residual)
+        parallel_edges.append(SyncEdge(stages[-1].stage_id, residual.stage_id))
+    compute = replace(
+        work, alu=work.alu - work.residual_add, special=work.special - work.quant_special,
+        casts=work.casts - work.quant_casts - work.residual_casts,
+    )
+    if work.control_cycles:
+        stages.append(LeafStageSpec("tile_control", latency_ms=work.control_cycles * cycle_ms, keep_empty=True))
+    _compute_stages(stages, hw, compute, precision, vector_peak, active,
+                    spec.deepselect_topk.present, cast_precision=cast_precision)
+    extended: tuple[PipeWorkTerm, ...] = ()
+    ub_overlap: str | None = None
+    if work.ub_read or work.ub_write or work.register_issues or work.flags or work.barriers:
+        ub_stage = _ub_stage(hw, work, active)
+        extended = ub_stage.work.extended
+        if ub_stage.keep_empty or extended:
+            if work.overlap_ub:
+                parallel_stages.append(ub_stage)
+                ub_overlap = ub_stage.stage_id
+                if ub_predecessor:
+                    parallel_edges.append(SyncEdge(ub_predecessor, ub_stage.stage_id))
+            else:
+                stages.append(ub_stage)
+    if work.spill_bytes:
+        stages.append(_dma_stage("scratch_store", "write", work.spill_bytes, hw, die, dma_owners))
+        # The non-full register template immediately reads its own
+        # per-core slot after MTE3->MTE2. Bound residency by these slots,
+        # which are reused across row rounds.
+        if hw.soc_arch == DeviceArch.A5.value and work.workspace_bytes <= arch.l2_bytes * arch.l2_effective_fraction:
+            stages.append(_l2_reload("scratch_reload", work.spill_bytes, hw, die, dma_owners))
+        else:
+            stages.append(_dma_stage("scratch_reload", "read", work.spill_bytes, hw, die, dma_owners))
+    if work.quant_casts:
+        quant = _VectorWork(special=work.quant_special, casts=work.quant_casts)
+        _compute_stages(stages, hw, quant, precision, vector_peak, active, False,
+                        prefix="quant_", cast_precision=cast_precision)
+    if write > work.residual_write:
+        outputs = tuple(port for port in op.output_ports if not work.residual_write or port not in residual_ports)
+        write_stage = _operand_dma("write", "write", write - work.residual_write, outputs, hw, die, dma_owners,
+                                   stage_role=StageRole.DMA_WRITE)
+        write_indices.add(len(stages))
+        stages.append(replace(write_stage, latency_ms=store_startup))
+        if ub_overlap is not None:
+            parallel_edges.append(SyncEdge(ub_overlap, write_stage.stage_id))
+    return _VectorSchedule(
+        cycle_ms=cycle_ms, extended=extended, parallel_edges=tuple(parallel_edges),
+        parallel_stages=tuple(parallel_stages), parallel_write_indices=frozenset(parallel_write_indices),
+        read_indices=frozenset(read_indices), stages=tuple(stages), unrecorded_reload=unrecorded_reload,
+        write=write, write_indices=frozenset(write_indices),
+    )
+
+
+def _queue_prologue(
+    hw: ResolvedHardwareEnv, abi: ResolvedAbiCapability, spec: VectorNormKernelSpec, work: _VectorWork,
+    schedule: _VectorSchedule, tiles: _UbTiles | None, *, has_device_work: bool, pad_two_launch: bool,
+) -> tuple[float, tuple[LeafStageSpec, ...]]:
+    """Separate the hardware invocation floor from per-launch AIV queue setup."""
+    arch = hw.microarch.value
+    # Pointwise and copy kernels are bounded by their issued device work.
+    # On A2/A3, retain P15 aiv_first_issue_ns when sealed rather than dropping to 0.
+    is_norm = (
+        spec.variant in _NORM
+        or abi.implementation_id in _ADD_RMS | _ADD_RMS_BIAS | _ADD_RMS_DYNAMIC_QUANT
+        or abi.implementation_id in {_RMS_NORM, _GATED_LAYER_NORM, cann_symbols.LayerNorm}
+    )
+    service_bounded = hw.soc_arch in {DeviceArch.A2.value, DeviceArch.A3.value} and _flat_stream(spec, abi.implementation_id)
+    vector_floor_ms = _vector_invocation_floor_ms(arch, norm=is_norm)
+    if not has_device_work:
+        floor_ms = 0.0
+    elif service_bounded:
+        first_issue_ns = hw.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value_or(0.0)
+        floor_ms = min(vector_floor_ms, first_issue_ns / _NS_PER_MS) if first_issue_ns > 0.0 else 0.0
+    else:
+        floor_ms = vector_floor_ms
+    # Device first-issue is owned by the STARS queue or graph replay.
+    # The leaf retains just queue setup and the hardware invocation floor.
+    prologue: tuple[LeafStageSpec, ...] = ()
+    if tiles or work.control_cycles:
+        # Queue control depends on DMA issue and UB handoff per entry.
+        queue_entries = 0
+        if tiles:
+            queue_entries = _STREAM_SLOTS * tiles.queue_planes
+        elif abi.implementation_id == _SPLIT_QKV_ROPE and arch.simt_supported:
+            queue_entries = _STREAM_SLOTS * _ROPE_QKV_QUEUES
+        elif abi.implementation_id == _GDN_GATING:
+            queue_entries = _GDN_INDEX_PLANES + _GDN_LOAD_COUNT + _GDN_STORE_COUNT
+        handoff = _MTE2_ISSUE_CYCLES + _MTE3_ISSUE_CYCLES + 2 * _VECTOR_DEPENDENCY_CYCLES
+        queue_cycles = queue_entries * _QUEUE_CONTROL_TRANSITIONS * handoff
+        if queue_cycles:
+            prologue = (LeafStageSpec("aiv_prologue", latency_ms=queue_cycles * schedule.cycle_ms, keep_empty=True),)
+    if pad_two_launch and schedule.write:
+        floor_ms += vector_floor_ms
+    return floor_ms, prologue
+
+
+@dataclass(frozen=True, slots=True)
 class VectorPhysicsKernel:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-        """[Cohesive-Pipeline] Lower a typed vector_norm PhysicalKernelOp into staged AIV execution."""
+        """Lower a typed vector_norm PhysicalKernelOp into staged AIV execution."""
         spec = op.spec
-        if spec.kind != "vector_norm" or op.hccl_group.present:
+        if not isinstance(spec, VectorNormKernelSpec) or op.hccl_group.present:
             raise ValueError(f"vector_leaf_binding_mismatch:{op.occurrence_key}")
         abi = op.validate_executable_abi()
         if spec.rotary.present and abi.implementation_id != _SPLIT_QKV_ROPE and not (
-            abi.launch_path == "triton"
+            abi.launch_path == LaunchPath.TRITON.value
             and op.logical_attrs.native_kind == Slot.of(SymbolName(abi.aclnn_symbol))
         ):
             raise ValueError(f"vector_leaf_binding_mismatch:{op.occurrence_key}")
         if not hw.microarch.present:
             raise ValueError("vector_requires_die_microarchitecture")
+        if (abi.implementation_id == NativeImplementation.PROBABILISTIC_REJECTION.value and op.semantics.present
+                and isinstance(op.semantics.value, SpeculationSamplingSemantics)
+                and op.semantics.value.bonus_token_policy == SamplingPolicy.TARGET_GREEDY.value):
+            return _greedy_verification_program(op, hw)
         if spec.triton_program.present:
             return evaluate_triton_program(spec.triton_program.value, hw, op=op)
         if abi.implementation_id in _VECTOR_TRITON_IDS:
@@ -2494,12 +2149,12 @@ class VectorPhysicsKernel:
         stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
         active = min(work.active_cores, len(stream.aiv_core_partition) or arch.aiv_count)
         streaming = active > 0 and (work.native_tiles.present or (
-            abi.implementation_id in _STREAMING and not (hw.soc_arch == "A5" and abi.implementation_id in _ADD_RMS_DYNAMIC_QUANT)
+            abi.implementation_id in _STREAMING and not (hw.soc_arch == DeviceArch.A5.value and abi.implementation_id in _ADD_RMS_DYNAMIC_QUANT)
         ))
         input_format = canonical_format(spec.input_dtype)
         cast_precision: ComputePrecision | None = None
-        if streaming and input_format in {"bf16", "fp16"}:
-            cast_precision = "bf16" if input_format == "bf16" else "fp16"
+        if streaming and input_format in {DTypeCode.BF16, DTypeCode.FP16}:
+            cast_precision = _compute_precision(input_format)
         tiles = work.native_tiles.value if work.native_tiles.present else (
             _stream_tiles(spec, abi.implementation_id, active, arch.ub_bytes) if streaming else None
         )
@@ -2511,157 +2166,34 @@ class VectorPhysicsKernel:
             work = replace(work, ub_bytes=tiles.ub_bytes, owner_dma=True)
         elif tiles and tiles.ub_bytes > work.ub_bytes:
             work = replace(work, ub_bytes=tiles.ub_bytes)
-        read, write = ceil(work.read), ceil(work.write)
-        if min(read, write) < 0:
-            raise ValueError("vector_port_traffic_exceeds_input_geometry")
-        stages: list[LeafStageSpec] = []
-        parallel_edges: list[SyncEdge] = []
-        parallel_stages: list[LeafStageSpec] = []
-        die = op.occurrence_key[2]
-        dma_owners = active if work.owner_dma else 0
-        clock = arch.nominal_clock_hz or arch.clock_hz
-        cycle_ms = 1000 / clock if clock else 0.0
-        load_startup = work.load_issues * _MTE2_ISSUE_CYCLES * cycle_ms
-        store_startup = work.store_issues * _MTE3_ISSUE_CYCLES * cycle_ms
-        read_indices: set[int] = set()
-        write_indices: set[int] = set()
-        parallel_write_indices: set[int] = set()
-        if read:
-            read_stage = _operand_dma("read", "read", read - work.auxiliary_read, op.input_ports, hw, die, dma_owners,
-                                      stage_role=StageRole.DMA_READ)
-            if work.auxiliary_read:
-                auxiliary = _dma_stage("auxiliary", "read", work.auxiliary_read, hw, die, dma_owners)
-                read_stage = replace(read_stage, hbm_accesses=read_stage.hbm_accesses + auxiliary.hbm_accesses)
-            read_indices.add(len(stages))
-            stages.append(replace(read_stage, latency_ms=load_startup))
-        unrecorded_reload = work.parameter_reload_bytes
-        if work.parameter_reload_bytes:
-            # Each owner issues its own parameter copy. Only the first copy
-            # contributes compulsory HBM bytes to the norm/gating floor.
-            rate = hw.primitive_band("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core")
-            owners = (len(stream.aiv_core_partition) or arch.aiv_count) if abi.implementation_id == _GDN_GATING else active
-            caps = (PipeCapTerm("mte2_aiv", rate.value * owners / 1_000),) if rate.found and rate.value else ()
-            gamma = next((port for port in op.input_ports if port.port_name in {"gamma", "weight"}
-                          and not port.onchip_ub_resident), None)
-            read_indices.add(len(stages))
-            if gamma is not None and (abi.implementation_id in _ADD_RMS or abi.aclnn_symbol in _ADD_RMS):
-                reload = _l2_reload("parameter_reload", work.parameter_reload_bytes, hw, die, dma_owners,
-                                    Slot.of(PortName(gamma.port_name)), on_copy_pipe=True)
-                stages.append(replace(reload, caps=caps))
-                unrecorded_reload = 0
-            else:
-                stages.append(LeafStageSpec("parameter_reload", ResourceWorkTerms(
-                    mte2_aiv_bytes=work.parameter_reload_bytes,
-                ), caps=caps))
-        ub_predecessor = stages[-1].stage_id if stages else None
-        residual_ports = tuple(port for port in op.output_ports if port.port_name in {"x", "residual"})
-        if work.residual_write:
-            add = _VectorWork(alu=work.residual_add, casts=work.residual_casts)
-            _compute_stages(stages, hw, add, precision, vector_peak, active, False,
-                            prefix="residual_", cast_precision=cast_precision)
-            residual = _operand_dma("residual_store", "write", work.residual_write, residual_ports, hw, die, dma_owners,
-                                    stage_role=StageRole.RESIDUAL_STORE)
-            parallel_write_indices.add(len(parallel_stages))
-            parallel_stages.append(residual)
-            parallel_edges.append(SyncEdge(stages[-1].stage_id, residual.stage_id))
-        compute = replace(
-            work, alu=work.alu - work.residual_add, special=work.special - work.quant_special,
-            casts=work.casts - work.quant_casts - work.residual_casts,
-        )
-        if work.control_cycles:
-            stages.append(LeafStageSpec("tile_control", latency_ms=work.control_cycles * cycle_ms, keep_empty=True))
-        _compute_stages(stages, hw, compute, precision, vector_peak, active,
-                        spec.deepselect_topk.present, cast_precision=cast_precision)
-        extended: tuple[PipeWorkTerm, ...] = ()
-        ub_overlap: str | None = None
-        if work.ub_read or work.ub_write or work.register_issues or work.flags or work.barriers:
-            ub_stage = _ub_stage(hw, work, active)
-            extended = ub_stage.work.extended
-            if ub_stage.keep_empty or extended:
-                if work.overlap_ub:
-                    parallel_stages.append(ub_stage)
-                    ub_overlap = ub_stage.stage_id
-                    if ub_predecessor:
-                        parallel_edges.append(SyncEdge(ub_predecessor, ub_stage.stage_id))
-                else:
-                    stages.append(ub_stage)
-        if work.spill_bytes:
-            stages.append(_dma_stage("scratch_store", "write", work.spill_bytes, hw, die, dma_owners))
-            # The non-full register template immediately reads its own
-            # per-core slot after MTE3->MTE2. Bound residency by these slots,
-            # which are reused across row rounds.
-            if hw.soc_arch == "A5" and work.workspace_bytes <= arch.l2_bytes * arch.l2_effective_fraction:
-                stages.append(_l2_reload("scratch_reload", work.spill_bytes, hw, die, dma_owners))
-            else:
-                stages.append(_dma_stage("scratch_reload", "read", work.spill_bytes, hw, die, dma_owners))
-        if work.quant_casts:
-            quant = _VectorWork(special=work.quant_special, casts=work.quant_casts)
-            _compute_stages(stages, hw, quant, precision, vector_peak, active, False,
-                            prefix="quant_", cast_precision=cast_precision)
-        if write > work.residual_write:
-            outputs = tuple(port for port in op.output_ports if not work.residual_write or port not in residual_ports)
-            write_stage = _operand_dma("write", "write", write - work.residual_write, outputs, hw, die, dma_owners,
-                                       stage_role=StageRole.DMA_WRITE)
-            write_indices.add(len(stages))
-            stages.append(replace(write_stage, latency_ms=store_startup))
-            if ub_overlap is not None:
-                parallel_edges.append(SyncEdge(ub_overlap, write_stage.stage_id))
-        accesses = tuple(access for stage in (*stages, *parallel_stages) for access in stage.hbm_accesses)
+        schedule = _vector_schedule(spec, op, hw, stream, work, active, precision, cast_precision, vector_peak)
+        stages = schedule.stages
+        accesses = tuple(access for stage in (*stages, *schedule.parallel_stages) for access in stage.hbm_accesses)
         hit = sum(access.hit_bytes for access in accesses)
-        read_copy = sum(access.aligned_bytes for access in accesses if access.direction == "read")
-        write_copy = sum(access.aligned_bytes for access in accesses if access.direction == "write")
-        read_dram = ceil(sum(access.dram_service_bytes for access in accesses if access.direction == "read"))
-        total_write = ceil(sum(access.dram_service_bytes for access in accesses if access.direction == "write"))
+        read_copy = sum(access.aligned_bytes for access in accesses if access.direction == AccessDirection.READ.value)
+        write_copy = sum(access.aligned_bytes for access in accesses if access.direction == AccessDirection.WRITE.value)
+        read_dram = ceil(sum(access.dram_service_bytes for access in accesses if access.direction == AccessDirection.READ.value))
+        total_write = ceil(sum(access.dram_service_bytes for access in accesses if access.direction == AccessDirection.WRITE.value))
         precision_work: dict[ComputePrecision, float] = {}
         for stage in stages:
             for dtype, amount in stage.work.aiv_ops_by_dtype:
                 precision_work[dtype] = precision_work.get(dtype, 0.0) + amount
         total = ResourceWorkTerms(
             aiv_ops=sum(precision_work.values()), aiv_ops_by_dtype=tuple(precision_work.items()),
-            mte2_aiv_bytes=read_copy + unrecorded_reload,
+            mte2_aiv_bytes=read_copy + schedule.unrecorded_reload,
             mte3_bytes=write_copy,
-            hbm_read_bytes=read_dram, hbm_write_bytes=total_write, l2_bytes=hit, extended=extended,
+            hbm_read_bytes=read_dram, hbm_write_bytes=total_write, l2_bytes=hit, extended=schedule.extended,
         )
-        metadata = abi.implementation_id == "gbsa_metadata"
+        metadata = abi.implementation_id == NativeImplementation.GBSA_METADATA.value
         if metadata:
             if stages:
-                stages = [replace(stage, stage_role=StageRole.AICPU) for stage in stages]
+                stages = tuple(replace(stage, stage_role=StageRole.AICPU) for stage in stages)
             else:
-                stages = [LeafStageSpec("gbsa_metadata", keep_empty=True, stage_role=StageRole.AICPU)]
-        # Pointwise and copy kernels are bounded by their issued device work.
-        # On A2/A3, retain P15 aiv_first_issue_ns when sealed rather than dropping to 0.
-        is_norm = (
-            spec.variant in _NORM
-            or abi.implementation_id in _ADD_RMS | _ADD_RMS_BIAS | _ADD_RMS_DYNAMIC_QUANT
-            or abi.implementation_id in {_RMS_NORM, _GATED_LAYER_NORM, cann_symbols.LayerNorm}
+                stages = (LeafStageSpec("gbsa_metadata", keep_empty=True, stage_role=StageRole.AICPU),)
+        floor_ms, prologue = _queue_prologue(
+            hw, abi, spec, work, schedule, tiles, has_device_work=bool(stages) and not metadata,
+            pad_two_launch=pad_two_launch,
         )
-        service_bounded = hw.soc_arch in {"A2", "A3"} and _flat_stream(spec, abi.implementation_id)
-        vector_floor_ms = _vector_invocation_floor_ms(arch, norm=is_norm)
-        if not stages or metadata:
-            floor_ms = 0.0
-        elif service_bounded:
-            first_issue_ns = hw.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value_or(0.0)
-            floor_ms = min(vector_floor_ms, first_issue_ns / _NS_PER_MS) if first_issue_ns > 0.0 else 0.0
-        else:
-            floor_ms = vector_floor_ms
-        # Device first-issue is owned by the STARS queue or graph replay.
-        # The leaf retains just queue setup and the hardware invocation floor.
-        prologue: tuple[LeafStageSpec, ...] = ()
-        if tiles or work.control_cycles:
-            # Queue control depends on DMA issue and UB handoff per entry.
-            queue_entries = 0
-            if tiles:
-                queue_entries = _STREAM_SLOTS * tiles.queue_planes
-            elif abi.implementation_id == _SPLIT_QKV_ROPE and arch.simt_supported:
-                queue_entries = _STREAM_SLOTS * _ROPE_QKV_QUEUES
-            elif abi.implementation_id == _GDN_GATING:
-                queue_entries = _GDN_INDEX_PLANES + _GDN_LOAD_COUNT + _GDN_STORE_COUNT
-            handoff = _MTE2_ISSUE_CYCLES + _MTE3_ISSUE_CYCLES + 2 * _VECTOR_DEPENDENCY_CYCLES
-            queue_cycles = queue_entries * _QUEUE_CONTROL_TRANSITIONS * handoff
-            if queue_cycles:
-                prologue = (LeafStageSpec("aiv_prologue", latency_ms=queue_cycles * cycle_ms, keep_empty=True),)
-        if pad_two_launch and write:
-            floor_ms += vector_floor_ms
         hbm_us = _directional_hbm_us(arch, read_dram, total_write)
         compute_us = total.vector_time_us(peaks)
         capture = op.capture_eligibility.value_or(CaptureEligibility(True, op.capture_mode, "device_kernel"))
@@ -2672,16 +2204,16 @@ class VectorPhysicsKernel:
             abi.aclnn_symbol, "AICPU" if metadata else "AIV", capture, bound, hw.primitive_binding.manifest_sha256,
             abi.upstream_source_ref,
         )
-        body = (*stages, *parallel_stages)
-        edges = (*tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)), *parallel_edges)
-        wave_reads = tuple(stage for i, stage in enumerate(stages) if i in read_indices)
+        body = (*stages, *schedule.parallel_stages)
+        edges = (*tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)), *schedule.parallel_edges)
+        wave_reads = tuple(stage for i, stage in enumerate(stages) if i in schedule.read_indices)
         wave_writes = (
-            *(stage for i, stage in enumerate(stages) if i in write_indices),
-            *(stage for i, stage in enumerate(parallel_stages) if i in parallel_write_indices),
+            *(stage for i, stage in enumerate(stages) if i in schedule.write_indices),
+            *(stage for i, stage in enumerate(schedule.parallel_stages) if i in schedule.parallel_write_indices),
         )
         wave_compute = (
-            *(stage for i, stage in enumerate(stages) if i not in read_indices and i not in write_indices),
-            *(stage for i, stage in enumerate(parallel_stages) if i not in parallel_write_indices),
+            *(stage for i, stage in enumerate(stages) if i not in schedule.read_indices and i not in schedule.write_indices),
+            *(stage for i, stage in enumerate(schedule.parallel_stages) if i not in schedule.parallel_write_indices),
         )
         waves = (_vector_wave(wave_reads, wave_compute, wave_writes, edges, tiles),) if pipelined and tiles else ()
         prologue_edges = tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(prologue))
@@ -2742,6 +2274,17 @@ def _compute_stages(
         ))
 
 
+_HISTC_SIG = lookup_abi_signature("HistogramV2")
+_HISTC_SYMBOLS = frozenset({
+    "HistogramV2",
+    *((*_HISTC_SIG.aliases, _HISTC_SIG.abi_id) if _HISTC_SIG is not None else ()),
+})
+_REPEAT_INTERLEAVE_SIG = lookup_abi_signature("RepeatInterleave")
+_REPEAT_INTERLEAVE_SYMBOLS = frozenset({
+    "RepeatInterleave",
+    *((*_REPEAT_INTERLEAVE_SIG.aliases, _REPEAT_INTERLEAVE_SIG.abi_id) if _REPEAT_INTERLEAVE_SIG is not None else ()),
+})
+
 VECTOR_DESCRIPTOR = LeafKernelDescriptor(
     "vector", frozenset({"vector_norm"}),
     frozenset({
@@ -2755,6 +2298,7 @@ VECTOR_DESCRIPTOR = LeafKernelDescriptor(
         cann_symbols.IndexSelect, cann_symbols.ScatterNdUpdate, "_flash_attention_gate_kernel",
         "_quantize_indexer_query_kernel", "_quantize_mxfp4_indexer_kernel",
         "_engram_req_index_kernel", "_engram_host_uva_gather_dequant_kernel", "_lookup",
+        SpecializedVectorAbi.ENGRAM_INT8_LOOKUP,
         _RMS_NORM, *_ADD_RMS, *_DYNAMIC_QUANT,
         *_ADD_RMS_BIAS, *_ADD_RMS_DYNAMIC_QUANT,
         cann_symbols.AddRmsNormDynamicMxQuant,
@@ -2775,6 +2319,7 @@ VECTOR_DESCRIPTOR = LeafKernelDescriptor(
         "_fused_eh_norm_kernel", "_indexer_quant_cache_int8_kernel",
         cann_symbols.NeTensor, cann_symbols.ArgMax, cann_symbols.InplaceIndexCopy,
         "_prepare_qsa_mask_words_kernel", "_copy_qsa_fia_output_kernel", cann_symbols.InplaceScatter,
+        *_HISTC_SYMBOLS, *_REPEAT_INTERLEAVE_SYMBOLS,
     }) | _VECTOR_TRITON_IDS,
     VectorPhysicsKernel(),
     supports_periodic_waves=True,

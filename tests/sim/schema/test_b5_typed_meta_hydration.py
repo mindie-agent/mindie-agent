@@ -23,7 +23,7 @@ from mindie_agent.sim.model_catalog import BUILTIN_MODEL_KEYS, load_model
 from mindie_agent.sim.prediction.mechanism import OperatorPlan
 from mindie_agent.sim.prediction.program.stages import KernelProgram
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
 from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import (
@@ -244,7 +244,7 @@ def test_model_cache_policy_and_lowering_hints_typed_hydration() -> None:
     assert model.lowering_hints.dit_config.value.latent_width() == 32
 
 
-def test_real_resolved_scenarios_hydrate_block_geometry_speculative_and_runtime_bridge() -> None:
+def test_real_resolved_scenarios_hydrate_block_geometry_speculative_and_deployment() -> None:
     kimi_spec = SimulationSpec(
         model="kimi-k3.1",
         hardware=HardwareTarget(sku="Ascend910_9362", num_devices=8),
@@ -260,7 +260,9 @@ def test_real_resolved_scenarios_hydrate_block_geometry_speculative_and_runtime_
     assert kimi_sc.parallel.pcp_o_proj_weight_sharding is True
     assert kimi_sc.parallel.dcp_q_replicate is True
     assert kimi_sc.moe_comm.sfa_dcp_sharded_indexer is True
-    kimi_case, kimi_contract, _, _ = bridge_scenario_to_contracts(kimi_sc)
+    deployment = resolve_deployment(kimi_sc)
+    kimi_case = deployment.as_case()
+    kimi_contract = deployment.contract
     rt = kimi_case.runtime
     _assert_no_instance_dict(rt)
     _assert_no_metadata_attr(rt)
@@ -276,7 +278,7 @@ def test_real_resolved_scenarios_hydrate_block_geometry_speculative_and_runtime_
         workload=WorkloadSpec(prompt_tokens=4096, output_tokens=128, concurrency=16),
     )
     v41_sc = resolve_scenario(v41_spec)
-    v41_case, _, _, _ = bridge_scenario_to_contracts(v41_sc)
+    v41_case = resolve_deployment(v41_sc).as_case()
     spec_in = v41_case.runtime.speculative_input
     assert (spec_in.draft_proposal_tokens, spec_in.draft_proposal_count, spec_in.draft_mode) == (3, 3, "mtp")
     assert spec_in.declared_proposal_tokens == Slot.of(3)

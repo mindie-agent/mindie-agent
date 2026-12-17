@@ -252,10 +252,18 @@ def lookup_lease_entry(
 def list_lease_entries(
     *,
     active_only: bool = False,
+    include_released: bool = True,
+    host_alias: str | None = None,
     data_home: Path | None = None,
 ) -> tuple[LeaseIndexEntry, ...]:
     """Return indexed leases sorted newest-first."""
     entries = list(load_leases_index(data_home=data_home).values())
+    if host_alias is not None:
+        normalized_host = host_alias.strip()
+        if normalized_host:
+            entries = [e for e in entries if e.host_alias == normalized_host]
+    if not include_released:
+        entries = [e for e in entries if e.released_at is None]
     if active_only:
         now = datetime.now(tz=UTC)
         entries = [

@@ -13,22 +13,17 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
 import shlex
 from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
-from mindie_agent.core.platform import LocalRamCheckResult, PlatformKind
 from mindie_agent.integrations.profiler_adapter import load_env_fingerprint
 from mindie_agent.offload.executor import RemoteExecResult
-from mindie_agent.offload.router import LocalProbeSnapshot
-from mindie_agent.sim.model_catalog import load_model
-from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
-from mindie_agent.sim.spec import HardwareTarget, OptimizationSpec, SimulationSpec, WorkloadSpec
-from mindie_agent.workflows import calibrate_stack, cli, model_advisor, model_ceiling
+from mindie_agent.sim.cli.ceiling import _load_calibration_for_sku
+from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
+from mindie_agent.workflows import calibrate_stack
 from mindie_agent.workflows.api import (
     CampaignState,
     UnitState,
@@ -38,151 +33,6 @@ from mindie_agent.workflows.kernel import inspect_campaign
 
 pytestmark = pytest.mark.tier1
 _A3 = "Ascend910_9392"
-
-
-def _report(tmp_path: Path, **kwargs) -> dict:
-    out = tmp_path / "out"
-    summary = model_ceiling.run_model_ceiling(
-        options=WorkflowRunOptions(state_dir=tmp_path / "state"), out_dir=out,
-        auto_calibration=False, **kwargs,
-    )
-    assert summary.state == CampaignState.SUCCEEDED, summary.to_dict()
-    return json.loads((out / "ceiling_report.v1.json").read_text())
-
-
-def test_s1_01_analytical_bf16_decode_respects_origin_capacity(tmp_path):
-    report = _report(
-        tmp_path, model="qwen3-32b", sku="Ascend910B4-1", quant="bf16", num_devices=1,
-        contexts="4096:1024", deployment_mode="pd_decode", mode="analytical", tpot_sla_ms=1000,
-    )
-    point = report["points"][0]
-    assert not point["feasible"]
-    assert point["infeasible_reason"] == "decode_hbm_oom"
-    assert point["metrics"]["max_batch_feasible"] == 0
-    assert point["metrics"]["goodput_output_tps_per_die"] == 0
-
-
-@pytest.fixture(scope="module")
-def causal_point(tmp_path_factory):
-    mp = pytest.MonkeyPatch()
-    from mindie_agent.offload import router
-
-    route = router.route_workload
-
-    def route_with_fixture(policy, **kwargs):
-        def ram_checker(*, min_available_bytes):
-            return LocalRamCheckResult(True, 48 * 1024**3, min_available_bytes, 64 * 1024**3, PlatformKind.LINUX)
-
-        return route(policy, ram_checker=ram_checker, **kwargs)
-
-    mp.setattr(router, "route_workload", route_with_fixture)
-    try:
-        yield _report(
-            tmp_path_factory.mktemp("winner"), model="qwen3-32b", sku="a3-8p", num_devices=2,
-            quant="bf16", contexts="64:16", layers=2, max_sequences_per_dp=4,
-            pinned_parallel={"tp": 2, "dp": 1, "ep": 1, "pp": 1},
-            deployment_mode="pd_decode", mode="simulation", tpot_sla_ms=1000,
-            local_probe=LocalProbeSnapshot(
-                cpu_count=16, total_ram_gib=64.0, available_ram_gib=48.0,
-                c11_accel_available=True, c11_accel_active=True,
-            ),
-        )["points"][0]
-    finally:
-        mp.undo()
-
-
-def test_s1_03_causal_roofline_has_winning_batch_geometry(causal_point):
-    assert causal_point["metrics"]["max_batch_feasible"] == 4
-    assert causal_point["roofline"]["decode"]["geometry"]["sequences"] == 4
-    assert causal_point["efficiency_4d"]["decode"]["memory_bw_eff"] > 0
-
-
-def test_s1_04_causal_used_hbm_excludes_capacity_reserve(causal_point):
-    metrics = causal_point["metrics"]
-    assert metrics["hbm_capacity_gib_per_die"] == 64
-    assert metrics["hbm_usable_gib_per_die"] == pytest.approx(57.6)
-    assert 0 < metrics["hbm_used_gib_per_die"] < 5
-    assert metrics["hbm_utilization"] == pytest.approx(metrics["hbm_used_gib_per_die"] / 57.6, abs=0.0002)
-
-
-def test_s1_05_decode_pool_emits_no_prefill_goodput(causal_point):
-    assert causal_point["metrics"]["ttft_ms"] is None
-    assert causal_point["metrics"]["goodput_prefill_tps_per_die"] == 0
-    assert causal_point["metrics"]["goodput_output_tps_per_die"] > 0
-
-
-@pytest.mark.parametrize("sku,gib", [("Ascend950PR_958b", 112), ("Ascend910B4-1", 64)])
-def test_s3_01_advisor_hbm_is_canonical(sku, gib):
-    profile = model_advisor.resolve_sku_profile(sku)
-    assert profile.hbm_capacity_gib == gib
-    assert profile.hbm_capacity_source == "sim.device.memory_bytes"
-
-
-def test_s3_04_advisor_reads_a2_link_rates_from_the_hardware_catalog():
-    sku = model_advisor.resolve_sku_profile("Ascend910B4")
-    assert sku.intra_node_bytes_per_s == pytest.approx(18.2e9)
-    assert sku.inter_node_bytes_per_s == pytest.approx(20e9)
-
-
-@pytest.mark.parametrize(
-    "name,full,recurrent,experts", [
-        ("kimi-k3.1", 24, 69, 896), ("step-5-preview", 92, 0, 352),
-        ("longcat-flash-lite", 28, 0, 256), ("bailing-v3", 16, 48, 256),
-    ],
-)
-def test_s3_08_canonical_layer_plan_geometry(name, full, recurrent, experts):
-    bp = model_advisor.inspect_model_blueprint(name)
-    arc = bp.architecture
-    assert len(arc["full_attn_layer_ids"]) == full
-    assert len(arc["linear_attn_layer_ids"]) == recurrent
-    assert arc["moe"]["n_routed_experts"] == experts
-    assert bp.weight_accounting["total_params"] == int(load_model(name).to_dict()["catalog_facts"]["parameter_count_body"])
-
-
-@pytest.mark.parametrize("name,fmt", [("kimi-k3.1", "mxfp4"), ("deepseek-v4-flash", "mxfp4"), ("qwen3-32b", "bf16")])
-def test_s3_09_canonical_weight_payload_and_scales(name, fmt):
-    bp = model_advisor.inspect_model_blueprint(name)
-    model = load_model(name)
-    assert bp.quantization["expert_weight_format"] == fmt
-    assert bp.weight_accounting["total_bytes"] == pytest.approx(model.to_dict()["catalog_facts"]["resident_weight_bytes_body"], rel=0.005)
-    if fmt == "mxfp4":
-        assert bp.quantization["scale_and_zp_bytes"] > 0
-    else:
-        assert bp.quantization["scale_and_zp_bytes"] == 0
-
-
-def test_s5_03_mxfp8_weight_alias_and_kv_are_independent():
-    quant = model_advisor._map_quant_for_sim({"quantization": {"recipe": "BF16"}}, "auto", "W8A8_MXFP8")
-    assert quant == "mxfp8"
-    assert model_advisor._map_quant_for_sim({}, "auto", "W4A8") == "w4a8"
-    with pytest.raises(model_advisor.AdvisorUsageError, match="W4A8C8"):
-        model_advisor._map_quant_for_sim({}, "auto", "W4A8C8")
-    assert model_advisor._map_kv_dtype_for_sim("int8") == "int8"
-    spec = SimulationSpec(
-        model="qwen3-32b",
-        hardware=HardwareTarget(sku="Ascend950DT_9582", num_devices=1),
-        opt=OptimizationSpec(quant=quant, kv_cache_dtype="int8"),
-        workload=WorkloadSpec(prompt_tokens=8, output_tokens=2),
-        admission_tier="structural_probe",
-    )
-    case, *_ = bridge_scenario_to_contracts(resolve_scenario(spec))
-    assert case.model.quant.present
-    assert case.model.quant.value.weight_format == "mxfp8"
-    assert case.model.quant.value.activation_format == "fp8_e4m3"
-    assert case.model.quant.value.kv_dtype == "int8"
-
-
-def test_s5_04_preserves_both_a3_topologies_and_pcie_sku():
-    _, _, _, _, cells = model_ceiling.build_model_ceiling_campaign_spec(
-        model="qwen3-32b", skus="a3-8p,a3-16p,a5-server-pr-pcie-16p", auto_calibration=False,
-    )
-    assert [(c.sku, c.topology_preset) for c in cells] == [
-        (_A3, "a3_8p"), (_A3, "a3_16p"), ("Ascend950PR_9579", "a5_pcie_16p"),
-    ]
-    for cell in cells:
-        alias = {"a3_8p": "a3-8p", "a3_16p": "a3-16p", "a5_pcie_16p": "a5-server-pr-pcie-16p"}[cell.topology_preset]
-        profile = model_advisor.resolve_sku_profile(alias)
-        assert (profile.sku, profile.topology_preset) == (cell.sku, cell.topology_preset)
 
 
 def _phase_a_bundle(path: Path, driver: str) -> Path:
@@ -212,14 +62,14 @@ def test_s8_02_sealed_driver_identity_at_workflow_boundaries(tmp_path, driver):
     path = _phase_a_bundle(tmp_path / "calibrations" / "capture" / "calibration_bundle.v1.json", driver)
     assert calibrate_stack.discover_calibration_bundle(_A3, data_home=tmp_path) == path
     digest = calibrate_stack.load_calibration_bundle(path).bundle_sha256
-    overlay = model_ceiling.validate_calibration_overlay(path, skus=(_A3,))
-    assert overlay[_A3]["bundle_sha256"] == digest
+    _, _, overlay = _load_calibration_for_sku(str(path), sku=_A3, allow_cross_sku=False)
+    assert overlay["bundle_sha256"] == digest
     manifest = json.loads(path.read_text())
     manifest["target_stack"]["driver_version"] = "different"
     path.write_text(json.dumps(manifest))
     assert calibrate_stack.discover_calibration_bundle(_A3, data_home=tmp_path) is None
-    with pytest.raises(calibrate_stack.CalibrationBundleIntegrityError, match="sha256_mismatch"):
-        model_ceiling.validate_calibration_overlay(path, skus=(_A3,))
+    with pytest.raises(SimDiagnosticError, match="sha256_mismatch"):
+        _load_calibration_for_sku(str(path), sku=_A3, allow_cross_sku=False)
     with pytest.raises(calibrate_stack.CalibrationBundleIntegrityError, match="sha256_mismatch"):
         calibrate_stack.load_calibration_bundle(path)
 
@@ -306,26 +156,3 @@ def test_s5_11_remote_lease_uses_exact_collective_rank_count(tmp_path):
     assert counts == [8]
     assert failed["state"] == UnitState.FAILED_TERMINAL.value
     assert failed["last_error_code"] == "HCCL_RANK_COUNT_MISMATCH"
-
-
-def test_s8_08_phase_a_bundle_admission_does_not_claim_applied(tmp_path):
-    path = _phase_a_bundle(tmp_path / "l0" / "calibration_bundle.v1.json", "25.5.0")
-    report = _report(
-        tmp_path, model="qwen3-32b", sku=_A3, num_devices=2, contexts="32:4",
-        deployment_mode="pd_decode", mode="analytical", layers=1, calibration_bundle=path,
-        max_sequences_per_dp=2, pinned_parallel={"tp": 1, "dp": 1, "ep": 1, "pp": 1},
-    )
-    assert report["calibration_overlay"]["admitted"] is True
-    assert report["points"][0]["calibration_overlay"]["applied"] is False
-    assert report["calibration_overlay"]["applied"] is False
-    assert report["confidence_tier"] == "causal_sim"
-    assert report["provenance"] == "sim-builtin-baseline"
-    stdout = io.StringIO()
-    assert cli.main([
-        "model-ceiling", "--model", "qwen3-32b", "--sku", _A3, "--analytical-preview", "--dry-run",
-        "--calibration-bundle", str(path), "--json",
-    ], stdout=stdout) == 0
-    preview = json.loads(stdout.getvalue())["payload"]
-    assert preview["workflow_type"] == "model-ceiling"
-    assert preview["dry_run"] is True
-    assert "confidence_tier" not in preview

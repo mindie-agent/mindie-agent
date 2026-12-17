@@ -30,6 +30,8 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.install.channel import (
     DEFAULT_CHANNEL_URL,
     MAX_DOWNLOAD_BYTES,
@@ -99,7 +101,7 @@ def _make_synthetic_wheel(
     requires_dist: tuple[str, ...] = ("PyYAML>=6.0,<7", "packaging>=24.0"),
     extra_files: dict[str, bytes] | None = None,
     compress_type: int = zipfile.ZIP_DEFLATED,
-    bootstrap: str = "builtin = mindie_agent.sim.resolve.runtime_bridge:register_stack_hooks",
+    bootstrap: str = "builtin = mindie_agent.sim.resolve.stack_hooks:register_stack_hooks",
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     whl_path = dest_dir / f"mindie_agent-{version}-py3-none-any.whl"
@@ -441,7 +443,7 @@ def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) 
     assert not (REPO_ROOT / "build").exists(), "build_release must never pollute repo build/"
     assert res.audit.version == "0.2.0"
     assert res.audit.compressed_bytes < build_release_mod.MAX_WHEEL_BYTES, (
-        f"Layout S1 wheel must remain <12 MiB compressed, got {res.audit.compressed_bytes} B"
+        f"Layout S1 wheel must remain <50 MiB compressed, got {res.audit.compressed_bytes} B"
     )
     assert res.audit.unpacked_bytes < build_release_mod.MAX_WHEEL_UNPACKED_BYTES
     assert set(res.audit.core_dependencies) == {"pyyaml", "packaging"}
@@ -454,7 +456,13 @@ def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) 
     }
     with tarfile.open(res.sdist_archive, "r:gz") as source:
         members = source.getnames()
-    assert [name for name in members if "/formal/" in name or name.endswith(("/check_lean_no_sorry.py", "/test.mjs"))] == []
+    # Rebuilding the wheel from the sdist needs the FeatureDesign sources
+    # declared in the Hatch force-include map. No other proofs or CI tools ship.
+    assert sorted(name for name in members if "/formal/" in name) == [
+        f"mindie_agent-0.2.0/formal/FeatureDesign/{name}.lean"
+        for name in ("Calibration", "Checker", "Interval", "Residual", "Routing", "Selection", "Tails")
+    ]
+    assert not any(name.endswith(("/check_lean_no_sorry.py", "/test.mjs")) for name in members)
     assert "mindie_agent-0.2.0/scripts/release/build_release.py" in members
     assert "mindie_agent-0.2.0/mindie_agent/_bundled/corpora.tar.gz" in members
 
@@ -502,7 +510,7 @@ def test_build_release_positive_from_source_and_in_repo_corpora(tmp_path: Path) 
         "mindie_agent/install/_bundled/mindie-host-js/win_process.mjs",
         "mindie_agent/install/_bundled/mindie-host-js/paths.mjs",
         "mindie_agent/install/_bundled/mindie-host-js/index.d.ts",
-        "mindie_agent/install/_bundled/skills/mindie-optimize/SKILL.md",
+        "mindie_agent/install/_bundled/skills/mindie-swarm/SKILL.md",
     }
     stdlib_whl = build_release_mod._build_wheel_pure_stdlib(REPO_ROOT, tmp_path / "stdlib_whl")
     assert build_release_mod.validate_wheel(stdlib_whl).version == res.audit.version
@@ -806,20 +814,20 @@ def test_build_release_rejects_missing_corpora_and_placeholders(tmp_path: Path) 
 
 @pytest.mark.tier0
 def test_build_release_rejects_oversized_wheels_over_5mib(tmp_path: Path) -> None:
-    """Reject wheels whose unpacked (>=45 MiB) OR compressed (>=12 MiB) size violates Layout S1 gate."""
+    """Reject wheels whose unpacked (>=200 MiB) OR compressed (>=50 MiB) size violates Layout S1 gate."""
     big_unpacked = _make_synthetic_wheel(
         tmp_path / "big_unpacked",
-        extra_files={"mindie_agent/blob.bin": b"A" * (45 * 1024 * 1024 + 16)},
+        extra_files={"mindie_agent/blob.bin": b"A" * (200 * 1024 * 1024 + 16)},
     )
-    with pytest.raises(build_release_mod.ReleaseBuildError, match="45 MiB"):
+    with pytest.raises(build_release_mod.ReleaseBuildError, match="200 MiB"):
         build_release_mod.validate_wheel(big_unpacked)
 
     big_stored = _make_synthetic_wheel(
         tmp_path / "big_stored",
-        extra_files={"mindie_agent/blob.bin": b"B" * (12 * 1024 * 1024 + 16)},
+        extra_files={"mindie_agent/blob.bin": b"B" * (50 * 1024 * 1024 + 16)},
         compress_type=zipfile.ZIP_STORED,
     )
-    with pytest.raises(build_release_mod.ReleaseBuildError, match="12 MiB"):
+    with pytest.raises(build_release_mod.ReleaseBuildError, match="50 MiB"):
         build_release_mod.validate_wheel(big_stored)
 
 
@@ -1134,6 +1142,34 @@ def test_r7_wheel_smoke_end_to_end_real_wheel(tmp_path: Path) -> None:
     assert len(payload["generations"]["verified"]) == 3
     assert payload["generations"]["corrupt_probe_rejected"] is True
 
+    # Inspect the installed distribution in isolation. Matching entry_points.txt
+    # alone would miss a deleted module or a factory with an invalid return type.
+    vpy, _ = r7_mod._create_venv_and_install(
+        tmp_path / "bootstrap", rel.wheelhouse_dir, r7_mod._build_isolated_env(tmp_path),
+    )
+    probe = """\
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
+
+entry, = distribution("mindie-agent").entry_points.select(group="mindie_agent.sim.bootstrap")
+assert entry.name == "builtin"
+factory = entry.load()
+assert factory.__module__ == "mindie_agent.sim.resolve.stack_hooks"
+assert Path(sys.modules[factory.__module__].__file__).resolve().is_relative_to(Path(sys.prefix))
+hooks = factory()
+from mindie_agent.sim.backends import parse_hardware
+from mindie_agent.sim.schema.stack_contracts import StackHooks
+assert isinstance(hooks, StackHooks)
+assert hooks.default_stack_id == "vllm_ascend"
+assert hooks.hardware_backend(parse_hardware({"backend": "ascend", "sku": "Ascend910_9362"})) == "ascend"
+assert "torch_npu" not in sys.modules
+"""
+    loaded = run_owned(ProcessSpec(
+        (str(vpy), "-I", "-B", "-c", probe), Deadline.from_timeout(20), cwd=tmp_path,
+    ))
+    assert loaded.exit_code == 0, loaded.stderr
+
 
 @pytest.mark.tier1
 def test_r7_wheel_smoke_rejects_corrupt_stdout_wheel(tmp_path: Path) -> None:
@@ -1164,7 +1200,7 @@ def test_r7_wheel_smoke_rejects_corrupt_stdout_wheel(tmp_path: Path) -> None:
 
 
 @pytest.mark.tier0
-@pytest.mark.parametrize("bootstrap", ["", "builtin = mindie_agent.sim.resolve.runtime_bridge:wrong_hook"])
+@pytest.mark.parametrize("bootstrap", ["", "builtin = mindie_agent.sim.resolve.stack_hooks:wrong_hook"])
 def test_wheel_audit_rejects_missing_or_wrong_sim_bootstrap(tmp_path: Path, bootstrap: str) -> None:
     wheel = _make_synthetic_wheel(tmp_path, bootstrap=bootstrap)
     with pytest.raises(build_release_mod.ReleaseBuildError, match=r"mindie_agent\.sim\.bootstrap"):

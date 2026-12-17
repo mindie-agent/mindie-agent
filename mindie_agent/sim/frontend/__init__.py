@@ -50,6 +50,7 @@ from .driver import (
     evaluate_compiled_step,
     plan_layer_group_folding,
     resolve_capsule_registry,
+    serving_iteration_lowerer,
 )
 from .step_boundary import (
     FORBIDDEN_ABI_COMPANION_SYMBOLS,
@@ -116,5 +117,6 @@ __all__ = [
     "lookup_triton_boundary_template",
     "plan_layer_group_folding",
     "resolve_capsule_registry",
+    "serving_iteration_lowerer",
     "verify_step_boundary_ownership",
 ]

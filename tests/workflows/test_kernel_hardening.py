@@ -36,7 +36,7 @@ pytestmark = pytest.mark.tier1
 
 def campaign_spec(*units: WorkUnitSpec) -> CampaignSpec:
     return CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="campaign",
         stages=(StageSpec("capture"),),
         units=units or (WorkUnitSpec("upstream", "capture", max_retries=0),),

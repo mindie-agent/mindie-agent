@@ -10,7 +10,7 @@ This specification defines **MindIE-Agent's Anti-Drift Documentation Architectur
 flowchart LR
     subgraph CodeSSOT["1. Code & Manifest Truth (SSOT)"]
         PY["mindie_agent/ Contracts & Code<br/>(contracts/, cli/, mcp/, sim/)"]
-        YAML["plugins/ssot.yaml<br/>(8-Host Specs & SemVer Ranges)"]
+        YAML["plugins/ssot.yaml<br/>(9-Host Specs & SemVer Ranges)"]
         CORP["corpora/ Manifests<br/>(corpus-manifest.json)"]
     end
 
@@ -40,7 +40,7 @@ Documentation drifts whenever mutable facts are hand-copied across multiple file
 
 | Artifact Tier | Repository Paths | Authoritative Scope (SSOT) | Strictly Prohibited |
 | --- | --- | --- | --- |
-| **Code Contracts & Declarative Manifests** | `mindie_agent/**/api.py`, `contracts/`, `cli/main.py`, `mcp/schemas.py`, `plugins/ssot.yaml`, `pyproject.toml` | CLI subcommands, flags, exit codes, MCP tool JSON schemas, 8-host SemVer compatibility ranges, passthrough environment variables, and runtime dependency bounds. | Never invent undocumented flags, phantom MCP tools, or stale consent tiers in Markdown prose. |
+| **Code Contracts & Declarative Manifests** | `mindie_agent/**/api.py`, `contracts/`, `cli/main.py`, `mcp/schemas.py`, `plugins/ssot.yaml`, `pyproject.toml` | CLI subcommands, flags, exit codes, MCP tool JSON schemas, 9-host SemVer compatibility ranges, passthrough environment variables, and runtime dependency bounds. | Never invent undocumented flags, phantom MCP tools, or stale consent tiers in Markdown prose. |
 | **Hierarchical AI Charters** | `AGENTS.md`, `**/AGENTS.md` | Package-layering boundaries, subtree domain contracts, and fast diff-scoped verification commands. Budgets: **root `<= 40` lines / `<= 800` tokens; scoped `<= 60` lines / `<= 900` tokens**. | State engineering contracts positively (reserving hard prohibitions strictly for copyright/licensing); omit tutorials or sprint scratchpads. |
 | **Resident & On-Demand Skills** | `plugins/templates/SKILL.md.tmpl`, `skills/*/SKILL.md` | Compact in-session routing cues for host coding agents. Resident `SKILL.md` hard budget: **`<= 20` lines and `<= 600` tokens**. | Never place installation guides, proxy setup, `--ca-bundle`, `--airgap`, or `SHA256SUMS` prose inside skills (enforced by `ENT004`). |
 | **Public Bilingual Living Docs** | `README.{md,en.md}`, `CONTRIBUTING.{md,en.md}`, `corpora/README.{md,en.md}`, `docs/**/*.{md,en.md}` | Product vision, system architecture, end-to-end user workflows, enterprise network setup, security/privacy posture, verification runbooks, and the project glossary. | Never leave broken relative links, workstation paths, private IPs, internal hostnames, or unexplained internal jargon. |
@@ -55,7 +55,7 @@ Any Pull Request that changes runtime behavior, public surfaces, or host integra
 | --- | --- | --- |
 | `mindie_agent/cli/**` or package `cli.py` modules | `docs/cli-and-mcp.{md,en.md}`, `README.{md,en.md}` | Verify all 22 canonical subcommands, short aliases, key flags, and exit codes (`core/outcome.py`). |
 | `mindie_agent/mcp/**`, `knowledge/api.py` | `docs/cli-and-mcp.{md,en.md}`, `docs/architecture/agent-integration.{md,en.md}` | Verify the 11 resident MCP tool names, 5 host-dialect adapter mappings, and `<= 6,500 B` `tools/list` ceiling. |
-| `plugins/ssot.yaml`, `mindie_agent/install/**`, `packages/mindie-host-js/**` | `docs/install-and-update.{md,en.md}`, `docs/architecture/agent-integration.{md,en.md}`, `docs/verification.{md,en.md}` | Verify `mindie-plugins-ssot/2` 8-host transport modes, SemVer ranges, passthrough env counts, and dual-slot update layout. |
+| `plugins/ssot.yaml`, `mindie_agent/install/**`, `packages/mindie-host-js/**` | `docs/install-and-update.{md,en.md}`, `docs/architecture/agent-integration.{md,en.md}`, `docs/verification.{md,en.md}` | Verify `mindie-plugins-ssot/2` 9-host transport modes, SemVer ranges, passthrough env counts, and dual-slot update layout. |
 | `mindie_agent/core/net.py`, `scripts/install.py`, `install.sh`, `install.ps1` | `docs/install/enterprise-network.{md,en.md}`, `docs/install-and-update.{md,en.md}` | Ensure every `doc_ref` `#anchor` referenced in Python code has an explicit `<a id="..."></a>` anchor in `docs/install/enterprise-network.md` (`ENT005`). |
 | `mindie_agent/core/{consent,redact,sqlite}.py`, `remote/command_policy.py`, `diagnostics/**`, `debugger/capsule.py` | `docs/privacy-and-security.{md,en.md}`, `docs/glossary.{md,en.md}` | Verify the 5 `ConsentTier` values, dual-layer redaction rules, pre-SSH command guard rules, and WSL2 DrvFS SQLite protection. |
 | `mindie_agent/contracts/**`, `core/**`, `coord/**`, `offload/**`, `integrations/**`, `exp/**`, `workflows/**`, `profiler/**` | `docs/architecture.{md,en.md}`, `docs/cli-and-mcp.{md,en.md}`, `docs/glossary.{md,en.md}` | Verify acyclic package dependencies (`check_monorepo_isolation.py`), `AbiInvocationSpec` counts, and `T0–T3` offloading contracts. |

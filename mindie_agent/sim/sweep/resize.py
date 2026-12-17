@@ -29,6 +29,7 @@ import math
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
+from enum import StrEnum
 from typing import TypedDict
 
 from mindie_agent.sim.backends import parse_hardware
@@ -39,9 +40,10 @@ from mindie_agent.sim.backends.ascend import (
     profiles as ascend_profiles,
 )
 from mindie_agent.sim.catalog.serialization import parse_model_spec
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.resolve import modes
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.hardware import Hardware, transfer_channel_records
 from mindie_agent.sim.schema.hardware_links import Link
 from mindie_agent.sim.schema.json_wire import (
     JsonNull,
@@ -51,21 +53,18 @@ from mindie_agent.sim.schema.json_wire import (
     is_wire_null,
     normalize_json_object,
     wire_integer,
-    wire_number,
+    wire_mapping,
+    wire_number_field,
 )
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
+from mindie_agent.sim.sweep.wire import SweepFields
 
 GENERATED_CHANNELS = frozenset({"d2d_intra_4p", "d2d_intra_8p", "d2d_inter_pod"})
 ACTIVE_GRAPH_CHANNELS = frozenset({
     "d2d_intra_package", "d2d_intra_node", "d2d_inter_node",
 })
-VALID_LINK_SEMANTICS = frozenset({
-    "shared", "per_port", "per_pair", "direct", "fully_connected", "mesh",
-    "switched",
-})
-PLACEHOLDER_SEMANTICS = frozenset({"none", "unknown", ""})
 USER_CHANNEL_KEYS = frozenset({
     "effective_uni_bw_gbps", "calibrated_uni_bw_gbps", "derived_uni_bw_gbps",
     "uni_peak_bw_gbps", "peak_capacity_bytes_per_ms",
@@ -94,10 +93,37 @@ TRANSFER_OVERRIDE_KEYS = (
 BYTES_PER_MS_PER_GBPS = 1_000_000.0
 DEFAULT_RANKS_PER_NODE = 8
 A3_RANKS_PER_NODE = 16
-PCP_ATTENTION_TYPES = frozenset({
-    "gqa", "mla", "kda", "gdn", "dsa", "sfa", "paired_sfa",
-    "projection_only",
-})
+
+
+class _LinkSemantics(StrEnum):
+    SHARED = "shared"
+    PER_PORT = "per_port"
+    PER_PAIR = "per_pair"
+    DIRECT = "direct"
+    FULLY_CONNECTED = "fully_connected"
+    MESH = "mesh"
+    SWITCHED = "switched"
+    NONE = "none"
+    UNKNOWN = "unknown"
+    EMPTY = ""
+
+    @property
+    def placeholder(self) -> bool:
+        return self in {self.NONE, self.UNKNOWN, self.EMPTY}
+
+
+class _PcpAttention(StrEnum):
+    GQA = "gqa"
+    MLA = "mla"
+    KDA = "kda"
+    GDN = "gdn"
+    DSA = "dsa"
+    SFA = "sfa"
+    PAIRED_SFA = "paired_sfa"
+    PROJECTION_ONLY = "projection_only"
+
+
+PCP_ATTENTION_TYPES = frozenset(_PcpAttention)
 
 
 def check_pos_int(name: str, value: JsonTree, *, minimum: int = 1) -> int:
@@ -126,13 +152,10 @@ def attention_types(model: ModelSpec) -> set[str]:
         }
         if kinds:
             return kinds
-    facts = dict(model.catalog_facts)
-    declared = facts.get("attention_types")
-    if isinstance(declared, dict):
-        kinds = {str(kind).strip().lower() for kind, count in declared.items() if count}
-        if kinds:
-            return kinds
-    return {str(model.attention or "gqa").strip().lower()}
+    facts = SweepFields(normalize_json_object(dict(model.catalog_facts)), "catalog_facts")
+    declared = facts.section("attention_types")
+    kinds = {kind.strip().lower() for kind, count in declared.items() if count}
+    return kinds or {str(model.attention or _PcpAttention.GQA).strip().lower()}
 
 
 def ep_layout_valid(spec: ParallelSpec) -> bool:
@@ -172,9 +195,9 @@ def extract_model_geometry(
         plans = case_or_model.layer_plans
         gqa_kv_heads = tuple(sorted({
             int(p.num_kv_heads) for p in plans
-            if str(p.attention).strip().lower() == "gqa" and int(p.num_kv_heads) > 0
+            if str(p.attention).strip().lower() == _PcpAttention.GQA and int(p.num_kv_heads) > 0
         }))
-        has_mla = any(str(p.attention).strip().lower() == "mla" for p in plans)
+        has_mla = any(str(p.attention).strip().lower() == _PcpAttention.MLA for p in plans)
         from mindie_agent.sim.catalog.context_parallel import is_v41_replicated_cache_model
         return {
             "num_heads": int(case_or_model.num_heads),
@@ -189,51 +212,39 @@ def extract_model_geometry(
             "layers": int(case_or_model.layers),
             "mla_replicate": bool(case_or_model.cache_policy.mla_replicate),
         }
-    if isinstance(case_or_model, Mapping):
-        inner = case_or_model.get("model")
-        if isinstance(inner, ModelSpec):
+    if "model" in case_or_model:
+        inner = case_or_model["model"]
+        if isinstance(inner, (ModelSpec, str)):
             return extract_model_geometry(inner)
-        raw_model = normalize_json_object(inner if isinstance(inner, Mapping) else case_or_model)
-        raw_meta = raw_model.get("metadata")
-        mla_replicate = bool(raw_model.get("mla_replicate", False) or (
-            isinstance(raw_meta, dict) and raw_meta.get("mla_replicate", False)
-        ))
-        minimal_keys = frozenset({
-            "num_attention_heads", "num_heads",
-            "num_key_value_heads", "num_kv_heads",
-            "n_routed_experts", "num_experts",
-            "num_hidden_layers", "layers",
-            "mla_replicate", "replicated_cache_dcp_disallowed",
-        })
-        if (raw_model and "hidden_size" not in raw_model
-                and set(raw_model).issubset(minimal_keys)):
-            num_heads = _geometry_size(raw_model.get("num_heads", raw_model.get("num_attention_heads", JsonNull.NULL)),
-                                       "model.num_heads_required")
-            num_kv_heads = _geometry_size(raw_model.get("num_kv_heads", raw_model.get("num_key_value_heads", num_heads)),
-                                          "model.num_kv_heads_invalid")
-            experts = _geometry_size(raw_model.get("num_experts", raw_model.get("n_routed_experts", 0)),
-                                     "model.num_experts_invalid", minimum=0)
-            layers = _geometry_size(raw_model.get("layers", raw_model.get("num_hidden_layers", 1)),
-                                    "model.layers_invalid")
-            return {
-                "num_heads": num_heads,
-                "num_kv_heads": num_kv_heads,
-                "gqa_kv_heads": (num_kv_heads,),
-                "has_mla": False,
-                "replicated_cache_dcp_disallowed": bool(
-                    raw_model.get("replicated_cache_dcp_disallowed", False)
-                ),
-                "num_experts": experts,
-                "attention": "gqa",
-                "attention_types": ("gqa",),
-                "layers": layers,
-                "mla_replicate": mla_replicate,
-            }
-        info = extract_model_geometry(parse_model_spec(raw_model))
-        info["mla_replicate"] = info["mla_replicate"] or mla_replicate
-        return info
-    raise TypeError(
-        f"unsupported_case_or_model_type:{type(case_or_model).__name__}")
+        raw_model = normalize_json_object(inner, path="model")
+    else:
+        raw_model = normalize_json_object(case_or_model, path="model")
+    fields = SweepFields(raw_model, "model")
+    meta = SweepFields(fields.section("metadata"), "model.metadata")
+    mla_replicate = fields.flag("mla_replicate") or meta.flag("mla_replicate")
+    minimal_keys = frozenset({
+        "num_attention_heads", "num_heads", "num_key_value_heads", "num_kv_heads",
+        "n_routed_experts", "num_experts", "num_hidden_layers", "layers",
+        "mla_replicate", "replicated_cache_dcp_disallowed",
+    })
+    if raw_model and raw_model.keys() <= minimal_keys:
+        def size(key: str, alias: str, error: str, default: JsonValue, *, minimum: int = 1) -> int:
+            value = fields.declared(key if key in raw_model else alias).value_or(default)
+            return _geometry_size(value, error, minimum=minimum)
+
+        heads = size("num_heads", "num_attention_heads", "model.num_heads_required", JsonNull.NULL)
+        kv_heads = size("num_kv_heads", "num_key_value_heads", "model.num_kv_heads_invalid", heads)
+        return {
+            "num_heads": heads, "num_kv_heads": kv_heads, "gqa_kv_heads": (kv_heads,),
+            "has_mla": False, "replicated_cache_dcp_disallowed": fields.flag("replicated_cache_dcp_disallowed"),
+            "num_experts": size("num_experts", "n_routed_experts", "model.num_experts_invalid", 0, minimum=0),
+            "attention": _PcpAttention.GQA, "attention_types": (_PcpAttention.GQA,),
+            "layers": size("layers", "num_hidden_layers", "model.layers_invalid", 1),
+            "mla_replicate": mla_replicate,
+        }
+    info = extract_model_geometry(parse_model_spec(raw_model))
+    info["mla_replicate"] = info["mla_replicate"] or mla_replicate
+    return info
 
 
 def _geometry_size(value: JsonValue, error: str, *, minimum: int = 1) -> int:
@@ -299,7 +310,7 @@ def topology_context_eligible(case: CaseSpec, parallel: ParallelSpec) -> bool:
     from mindie_agent.sim.catalog.context_parallel import validate_dcp_codomain
 
     model = case.model
-    has_gdn = any(plan.attention == "gdn" for plan in model.layer_plans)
+    has_gdn = any(plan.attention == _PcpAttention.GDN for plan in model.layer_plans)
     if parallel.pcp > 1 and has_gdn:
         return False
     if parallel.cp <= 1:
@@ -309,12 +320,12 @@ def topology_context_eligible(case: CaseSpec, parallel: ParallelSpec) -> bool:
     if parallel.cp > parallel.tp or model.engram.present:
         return False
     kinds = {plan.attention for plan in model.layer_plans}
-    if "gqa" in kinds:
-        return any(plan.attention == "gqa" and plan.num_kv_heads > 0
+    if _PcpAttention.GQA in kinds:
+        return any(plan.attention == _PcpAttention.GQA and plan.num_kv_heads > 0
                    and parallel.tp % plan.num_kv_heads == 0
                    and parallel.cp <= parallel.tp // plan.num_kv_heads
                    for plan in model.layer_plans)
-    return "mla" in kinds
+    return _PcpAttention.MLA in kinds
 
 
 def enumerate_parallel_candidates(
@@ -334,7 +345,7 @@ def enumerate_parallel_candidates(
     geometry = extract_model_geometry(case_or_model)
     num_heads, kv_heads = geometry["num_heads"], geometry["num_kv_heads"]
     gqa_kv_heads = geometry["gqa_kv_heads"]
-    has_mla = bool(geometry["has_mla"] or geometry["attention"] == "mla")
+    has_mla = bool(geometry["has_mla"] or geometry["attention"] == _PcpAttention.MLA)
     experts = geometry["num_experts"]
     kinds = set(geometry["attention_types"])
     layers, mla_replicate = geometry["layers"], geometry["mla_replicate"]
@@ -407,23 +418,26 @@ def enumerate_parallel_candidates(
                             row["dcp"] = dcp
                         candidates.append(row)
     candidates.sort(key=lambda item: (item["tp"], item["dp"], item["ep"],
-                                      item["pp"], item["pcp"], item.get("dcp", 1)))
+                                      item["pp"], item["pcp"], item["dcp"] if include_dcp else 1))
     return candidates
 
 
 def _sku_native_ranks_per_node(parsed: CaseSpec) -> int:
     from mindie_agent.sim.backends.ascend import ASCEND_TOPOLOGY_PRESETS
-    topology = dict(parsed.machine.topology_options)
-    phys = topology.get("physical_ranks_per_node")
-    if isinstance(phys, (int, str, float)) and int(phys) >= 1:
-        return int(phys)
-    preset = topology.get("topology_preset")
-    preset_ranks = wire_integer(ASCEND_TOPOLOGY_PRESETS.get(
-        str(preset), {}).get("ranks_per_node", 0), "ranks_per_node_invalid")
+    topology = SweepFields(normalize_json_object(dict(parsed.machine.topology_options)), "topology")
+    physical = topology.optional("physical_ranks_per_node", wire_integer)
+    if physical.present and physical.value >= 1:
+        return physical.value
+    preset = topology.text("topology_preset")
+    if preset in ASCEND_TOPOLOGY_PRESETS:
+        fields = SweepFields(normalize_json_object(ASCEND_TOPOLOGY_PRESETS[preset]), "topology_preset")
+        preset_ranks = fields.integer("ranks_per_node")
+    else:
+        preset_ranks = 0
     if preset_ranks >= 1:
         return preset_ranks
     return (A3_RANKS_PER_NODE if (
-        parsed.machine.arch_family == "A3"
+        parsed.machine.arch_family == modes.AscendFamily.A3
         or parsed.machine.dies_per_package >= 2) else DEFAULT_RANKS_PER_NODE)
 
 
@@ -434,15 +448,15 @@ def resolve_ranks_per_node(
     native = _sku_native_ranks_per_node(parsed)
     raw_machine = _machine_declaration(raw_case)
     if raw_machine is not None:
-        raw_explicit = raw_machine.get("ranks_per_node_explicit")
-        if raw_explicit is False:
+        fields = SweepFields(raw_machine, "machine")
+        if not fields.flag("ranks_per_node_explicit", True):
             return min(num_devices, native)
-        raw_rpn = raw_machine.get("ranks_per_node")
-        if raw_rpn is not None and not is_wire_null(raw_rpn):
-            return min(num_devices, max(1, wire_integer(raw_rpn, "ranks_per_node_invalid")))
+        raw_rpn = fields.optional("ranks_per_node", wire_integer)
+        if raw_rpn.present:
+            return min(num_devices, max(1, raw_rpn.value))
         return min(num_devices, native)
-    topology = dict(parsed.machine.topology_options)
-    explicit = topology.get("ranks_per_node_explicit")
+    topology = SweepFields(normalize_json_object(dict(parsed.machine.topology_options)), "topology")
+    explicit = topology.declared("ranks_per_node_explicit").value_or(JsonNull.NULL)
     original = int(parsed.machine.ranks_per_node)
     if explicit is True:
         return min(num_devices, original) if original >= 1 else min(num_devices, native)
@@ -455,11 +469,12 @@ def resolve_ranks_per_node(
 
 
 def _machine_declaration(raw_case: CaseSpec | Mapping[str, JsonTree] | None) -> JsonObject | None:
-    if isinstance(raw_case, Mapping):
-        declaration = raw_case.get("machine")
-        if isinstance(declaration, Mapping):
-            return normalize_json_object(declaration)
-    return None
+    if raw_case is None or isinstance(raw_case, CaseSpec) or "machine" not in raw_case:
+        return None
+    declaration = raw_case["machine"]
+    if isinstance(declaration, str) or declaration is None or declaration is JsonNull.NULL:
+        return None
+    return normalize_json_object(declaration, path="machine")
 
 
 def project_transfer_channel_input(
@@ -471,23 +486,24 @@ def project_transfer_channel_input(
         str(key): deepcopy(value) for key, value in dict(raw_channel).items()
         if key in USER_CHANNEL_KEYS
     }
-    record.pop("channel_semantics", None)
-    raw_semantics = raw_channel.get("semantics")
-    if link is not None:
-        semantics = str(raw_semantics or "").strip()
-        record["semantics"] = semantics if semantics in VALID_LINK_SEMANTICS else link.semantics
+    fields = SweepFields(dict(raw_channel), "transfer_channel")
+    name = fields.text("semantics").strip()
+    if link is None and not name:
+        name = fields.text("channel_semantics").strip()
+    record.pop("semantics", None)
+    try:
+        semantics = _LinkSemantics(name)
+    except ValueError:
+        # Unrecognized caller declarations must reach the backend validator.
+        if link is None and not materialized:
+            record["channel_semantics"] = name
+        elif link is not None:
+            record["semantics"] = link.semantics
     else:
-        raw_semantics = (raw_channel.get("semantics")
-                         or raw_channel.get("channel_semantics"))
-        semantics = (str(raw_semantics).strip()
-                     if raw_semantics is not None else "")
-        if semantics in VALID_LINK_SEMANTICS:
+        if not semantics.placeholder:
             record["semantics"] = semantics
-        elif (not materialized and semantics
-              and semantics not in PLACEHOLDER_SEMANTICS):
-            record["channel_semantics"] = semantics
-        else:
-            record.pop("semantics", None)
+        elif link is not None:
+            record["semantics"] = link.semantics
     if link is not None:
         utilization = link.bw_utilization
         record["latency_us"] = float(link.latency_us)
@@ -511,14 +527,14 @@ def project_transfer_channel_input(
             record["effective_uni_bw_gbps"] = (
                 float(link.capacity_bytes_per_ms) / BYTES_PER_MS_PER_GBPS)
     elif materialized:
-        peak_capacity = record.get("peak_capacity_bytes_per_ms", JsonNull.NULL)
-        if not is_wire_null(peak_capacity):
-            peak_bytes_ms = wire_number(peak_capacity, "peak_capacity_bytes_per_ms_invalid")
+        peak_capacity = wire_number_field(record, "peak_capacity_bytes_per_ms")
+        if peak_capacity.present:
+            peak_bytes_ms = peak_capacity.value
             for key in ("effective_uni_bw_gbps", "calibrated_uni_bw_gbps",
                         "derived_uni_bw_gbps"):
                 record.pop(key, None)
             record["uni_peak_bw_gbps"] = peak_bytes_ms / BYTES_PER_MS_PER_GBPS
-        if all(is_wire_null(record.get(key, JsonNull.NULL)) for key in (
+        if all(key not in record or is_wire_null(record[key]) for key in (
                 "effective_uni_bw_gbps", "uni_peak_bw_gbps",
                 "calibrated_uni_bw_gbps", "derived_uni_bw_gbps",
                 "peak_capacity_bytes_per_ms")):
@@ -535,11 +551,17 @@ def _first_link_by_channel(machine: Hardware) -> dict[str, Link]:
 
 
 def materialize_machine_for_devices(
-    parsed: CaseSpec, raw_case: CaseSpec | Mapping[str, JsonTree], num_devices: int,
+    parsed: CaseSpec, raw_case: CaseSpec | Mapping[str, JsonTree], num_devices: int, *,
+    fleet_ranks_per_node: Slot[int] = EMPTY_SLOT,
 ) -> Hardware:
     """Materialize a Hardware descriptor for exactly ``num_devices`` dies."""
     original_count = len(parsed.machine.dies)
-    ranks_per_node = resolve_ranks_per_node(parsed, num_devices, raw_case=raw_case)
+    if fleet_ranks_per_node.present:
+        if not isinstance(raw_case, CaseSpec):
+            raise ModelingError("conflicting_fleet_and_raw_machine_declarations")
+        ranks_per_node = min(num_devices, check_pos_int("ranks_per_node", fleet_ranks_per_node.value))
+    else:
+        ranks_per_node = resolve_ranks_per_node(parsed, num_devices, raw_case=raw_case)
     if original_count == num_devices and (
         not parsed.machine.homogeneous
         or int(parsed.machine.ranks_per_node) == int(ranks_per_node)
@@ -561,10 +583,10 @@ def materialize_machine_for_devices(
     for key in ("rank", "node", "package"):
         base_device.pop(key, None)
     sku = parsed.machine.sku
-    assumptions = dict(parsed.machine.assumptions)
+    assumptions = SweepFields(normalize_json_object(dict(parsed.machine.assumptions)), "assumptions")
     profiles = ascend_profiles()
     derived = sku not in profiles
-    base_sku = str(assumptions.get("derivation.base") or "") if derived else sku
+    base_sku = assumptions.text("derivation.base") if derived else sku
     if base_sku not in profiles:
         raise ModelingError(f"resize_base_sku_unregistered:{sku}")
     raw_machine: JsonObject = {
@@ -580,14 +602,13 @@ def materialize_machine_for_devices(
     raw_machine.update({key: deepcopy(value) for key, value in
                         parsed.machine.topology_options})
     source_machine = _machine_declaration(raw_case)
-    if source_machine is not None:
-        src_explicit = source_machine.get("ranks_per_node_explicit", JsonNull.NULL)
-        if not is_wire_null(src_explicit):
-            raw_machine["ranks_per_node_explicit"] = bool(src_explicit)
-        else:
-            raw_machine["ranks_per_node_explicit"] = not is_wire_null(
-                source_machine.get("ranks_per_node", JsonNull.NULL)
-            )
+    if fleet_ranks_per_node.present:
+        raw_machine["ranks_per_node_explicit"] = True
+    elif source_machine is not None:
+        source = SweepFields(source_machine, "machine")
+        raw_machine["ranks_per_node_explicit"] = source.flag(
+            "ranks_per_node_explicit", source.optional("ranks_per_node", wire_integer).present,
+        )
     elif "ranks_per_node_explicit" not in raw_machine:
         original = int(parsed.machine.ranks_per_node)
         native = _sku_native_ranks_per_node(parsed)
@@ -596,11 +617,10 @@ def materialize_machine_for_devices(
         )
     links = _first_link_by_channel(parsed.machine)
     channels: dict[str, JsonValue] = {}
-    for name, channel in parsed.machine.transfer_channels:
+    for name, channel in transfer_channel_records(parsed.machine.transfer_channels).items():
         if name in GENERATED_CHANNELS:
             continue
-        projected = project_transfer_channel_input(
-            normalize_json_object(channel), links.get(name), materialized=True)
+        projected = project_transfer_channel_input(channel, links.get(name), materialized=True)
         if projected is not None:
             channels[name] = projected
     for name, link in links.items():
@@ -623,16 +643,14 @@ def materialize_machine_for_devices(
             for key in TRANSFER_OVERRIDE_KEYS:
                 if key in source_machine and not is_wire_null(source_machine[key]):
                     raw_machine[key] = deepcopy(source_machine[key])
-            source_channels = source_machine.get("transfer_channels")
-            if isinstance(source_channels, dict):
-                for name, value in source_channels.items():
-                    if name in GENERATED_CHANNELS or not isinstance(
-                            value, dict):
-                        continue
-                    projected = project_transfer_channel_input(
-                        value, links.get(name), materialized=False)
-                    if projected is not None:
-                        channels[name] = projected
+            source_channels = SweepFields(source_machine, "machine").section("transfer_channels")
+            for name, value in source_channels.items():
+                if name in GENERATED_CHANNELS:
+                    continue
+                projected = project_transfer_channel_input(
+                    wire_mapping(value, f"invalid_transfer_channel:{name}"), links.get(name), materialized=False)
+                if projected is not None:
+                    channels[name] = projected
             if channels:
                 raw_machine["transfer_channels"] = channels
     materialized = dict(ascend_materialize(raw_machine))
@@ -641,6 +659,6 @@ def materialize_machine_for_devices(
             "name": parsed.machine.name,
             "sku": sku,
             "hardware_key": parsed.machine.hardware_key,
-            "assumptions": dict[str, JsonValue](assumptions),
+            "assumptions": assumptions.data,
         })
     return parse_hardware(materialized)

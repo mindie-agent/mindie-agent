@@ -38,6 +38,11 @@ from mindie_agent.sim.ir.origin_receipt import ReceiptScope
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.step import MS_PER_SECOND
+from mindie_agent.sim.sweep.mapreduce import (
+    MIN_GRANTED_WORKERS,
+    map_ordered,
+    resolve_parallel_workers,
+)
 
 from .attribution import capture_execution, physical_pipe
 from .contracts import (
@@ -73,6 +78,7 @@ class ModelingReplay:
     alternatives: tuple[OptimizationTrial, ...] = ()
     max_trials: int | Literal["unlimited"] = DEFAULT_MODELING_TRIALS
     discover: bool = True
+    jobs: int | str | None = None
 
     def __post_init__(self) -> None:
         if self.max_trials != "unlimited" and (type(self.max_trials) is not int or self.max_trials <= 0):
@@ -233,19 +239,8 @@ def _retile_preserved(before: LeafExecutionProgram, after: LeafExecutionProgram)
 
 def _increased_cores(baseline: ModelingExecution, observed: ModelingExecution) -> set[OccurrenceKey]:
     """Owner renumbering, a deleted launch or new arithmetic cannot prove a gain."""
-    old, new = _cube_owners(baseline), _cube_owners(observed)
-    source = {entry.program.occurrence_key: entry.program for entry in baseline.trace.leaves}
-    result: set[OccurrenceKey] = set()
-    for entry in observed.trace.leaves:
-        current = entry.program
-        key = current.occurrence_key
-        if key not in old or key not in new or new[key] <= old[key] or key not in source:
-            continue
-        previous = source[key]
-        if (_retile_preserved(previous, current) and previous.shipping_tiling.value.active_cores == old[key]
-                and current.shipping_tiling.value.active_cores == new[key]):
-            result.add(key)
-    return result
+    observed_leaves = {entry.program.occurrence_key: entry.program for entry in observed.trace.leaves}
+    return _increased_cores_from_observed(baseline, observed_leaves, _cube_owners(observed))
 
 
 def _transport(plan: PhysicalKernelPlan) -> set[tuple[str, ...]]:
@@ -604,13 +599,51 @@ def _improved(
     return changed
 
 
+def _increased_cores_from_observed(
+    baseline: ModelingExecution,
+    observed: dict[OccurrenceKey, LeafExecutionProgram],
+    observed_cube_owners: dict[OccurrenceKey, int],
+) -> set[OccurrenceKey]:
+    """Owner renumbering, a deleted launch or new arithmetic cannot prove a gain."""
+    old, new = _cube_owners(baseline), observed_cube_owners
+    source = {entry.program.occurrence_key: entry.program for entry in baseline.trace.leaves}
+    result: set[OccurrenceKey] = set()
+    for key, current in observed.items():
+        if key not in old or key not in new or new[key] <= old[key] or key not in source:
+            continue
+        previous = source[key]
+        if (_retile_preserved(previous, current) and previous.shipping_tiling.value.active_cores == old[key]
+                and current.shipping_tiling.value.active_cores == new[key]):
+            result.add(key)
+    return result
+
+
+def _replay_local_plan(
+    task: tuple[PhysicalKernelPlan, ReceiptScope],
+) -> tuple[str, int, int, dict[OccurrenceKey, LeafExecutionProgram], dict[OccurrenceKey, int]]:
+    plan, scope = task
+    receipt, engine, table = CanonicalOriginSpine.evaluate_recorded_plan(plan, scope=scope)
+    try:
+        recorded = capture_execution(engine, primitive_table=table)
+    finally:
+        engine.close()
+    observed = {entry.program.occurrence_key: entry.program for entry in recorded.trace.leaves}
+    return (
+        recorded.trace.physical_plan_sha256,
+        recorded.trace.span_ns,
+        receipt.summary.step_span_ns,
+        observed,
+        _cube_owners(recorded),
+    )
+
+
 def search_optimizations(execution: ModelingExecution, replay: ModelingReplay) -> OptimizationSearch:
     result, explicit_evaluated, seen_plans = _explicit_trials(execution, replay)
     candidates = local_optimization_trials(execution, replay.plan) if replay.discover else ()
     selected = candidates if replay.max_trials == "unlimited" else candidates[:replay.max_trials]
     original = {entry.program.occurrence_key: entry.program for entry in execution.trace.leaves}
     originals = {op.occurrence_key: op for op in _kernels(replay.plan)}
-    auto_evaluated = 0
+    pending: list[tuple[LocalOptimizationTrial, PhysicalKernelPlan]] = []
     for variant in selected:
         plan = variant.apply(replay.plan)
         validate_replay_pair(replay, plan, replay.logical_graph)
@@ -618,25 +651,32 @@ def search_optimizations(execution: ModelingExecution, replay: ModelingReplay) -
         if realized_sha in seen_plans:
             continue
         seen_plans.add(realized_sha)
-        auto_evaluated += 1
-        receipt, engine, table = CanonicalOriginSpine.evaluate_recorded_plan(plan, scope=replay.scope)
-        try:
-            recorded = capture_execution(engine, primitive_table=table)
-        finally:
-            engine.close()
-        if (recorded.trace.physical_plan_sha256 != plan.physical_plan_sha256
-                or recorded.trace.span_ns != receipt.summary.step_span_ns):
+        pending.append((variant, plan))
+    auto_evaluated = len(pending)
+    workers = resolve_parallel_workers(replay.jobs, task_count=len(pending)) if len(pending) > 1 else MIN_GRANTED_WORKERS
+    if workers > MIN_GRANTED_WORKERS:
+        replayed = map_ordered(
+            _replay_local_plan,
+            tuple((plan, replay.scope) for _, plan in pending),
+            granted_workers=workers,
+        )
+    else:
+        replayed = [_replay_local_plan((plan, replay.scope)) for _, plan in pending]
+    for (variant, plan), (plan_sha, span_ns, receipt_span_ns, observed, cube_owners) in zip(
+        pending, replayed, strict=True,
+    ):
+        if plan_sha != plan.physical_plan_sha256 or span_ns != receipt_span_ns:
             raise ModelingError("modeling_automatic_execution_mismatch")
-        if recorded.trace.span_ns >= execution.trace.span_ns:
+        if span_ns >= execution.trace.span_ns:
             continue
-        observed = {entry.program.occurrence_key: entry.program for entry in recorded.trace.leaves}
         if (variant.kind == OptimizationKind.CORE_UTILIZATION
-                and _increased_cores(execution, recorded) != {op.occurrence_key for op in variant.kernels}):
+                and _increased_cores_from_observed(execution, observed, cube_owners)
+                != {op.occurrence_key for op in variant.kernels}):
             continue
         if _improved(variant, original, observed, originals):
             result.append(OptimizationOpportunity(
                 variant.kind, tuple(kernel_id(op) for op in variant.kernels),
-                execution.trace.span_ns, recorded.trace.span_ns, variant.intervention,
+                execution.trace.span_ns, span_ns, variant.intervention,
             ))
 
     def priority(item: OptimizationOpportunity) -> tuple[int, OptimizationKind]:

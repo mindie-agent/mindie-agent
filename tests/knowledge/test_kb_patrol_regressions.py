@@ -270,10 +270,10 @@ def test_in_repo_corpora_manifest_and_no_nested_git() -> None:
 
 @pytest.mark.tier1
 def test_in_repo_corpora_publication_report() -> None:
-    """Check all 535 units and report any evidence that still requires redaction."""
+    """Check all 542 units and report any evidence that still requires redaction."""
     report = run_publication_check(REPO_ROOT / "corpora")
     assert report.ok is (not report.redaction_findings)
-    assert report.unit_count == 535
+    assert report.unit_count == 542
     assert report.evidence_checked > 0
     assert report.errors == ()
     assert report.redaction_blocked is bool(report.redaction_findings)

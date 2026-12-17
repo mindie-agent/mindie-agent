@@ -13,7 +13,14 @@
 from dataclasses import replace
 from re import IGNORECASE, compile
 
-from ..abi_signatures import AbiAttrTemplate, AbiSignatureTemplate, _attr, _in, _out
+from ..abi_signature_types import (
+    AbiArityVariant,
+    AbiAttrTemplate,
+    AbiSignatureTemplate,
+    _attr,
+    _in,
+    _out,
+)
 from .cann_empirical_ops import TEMPLATES as EMPIRICAL
 from .cann_gemm_moe import TEMPLATES as GEMM
 from .fla_npu_torch_npu import TEMPLATES as FRONTIER
@@ -40,6 +47,52 @@ def _triton(
 
 TEMPLATES = (
     *REUSED_TEMPLATES,
+    *(
+        _triton(
+            name, "recoverssm",
+            ("state", "correction_cache", "kg_cache", "state_indices", "commit_lens", "final_state_indices"),
+            ("state_out",), "vllm_ascend/ops/triton/kda/recoverssm.py",
+        )
+        for name in ("_commit_kda_state_kernel", "_commit_kda_state_grouped_kernel")
+    ),
+    _triton("_indexer_quant_cache_int8_kernel", "indexer_cache", ("x", "slots", "key_cache", "scale_cache"),
+            ("key_cache", "scale_cache"), "vllm_ascend/ops/triton/indexer_quant_cache_int8.py"),
+    _triton("fused_gdn_prepare_kernel", "linear_attention", ("mixed_qkvz", "mixed_ba"),
+            ("mixed_qkv", "b", "a", "core_attn_out"), "vllm_ascend/ops/triton/fla/fused_gdn_prepare.py"),
+    _triton("_scatter_k_scale_kernel", "state_update",
+            ("source", "cache", "block_ids", "segment_ids", "fragment_ids"), ("cache",),
+            "vllm_ascend/ops/triton/mxfp_k_scale.py"),
+    AbiSignatureTemplate(
+        "_fused_dcp_lse_combine_head_scatter_kernel", "dcp_exchange", "triton",
+        inputs=(_in("recv"), _in("local_output", optional=True), _in("local_lse", optional=True)),
+        outputs=(_out("output"),),
+        arity_variants=(AbiArityVariant(1, 1, ("recv",), ("output",)),),
+        notes="vllm_ascend/ops/triton/dcp/dcp_a2a.py",
+    ),
+    *(
+        AbiSignatureTemplate(
+            f"sk_{marker}_{soc}", "ai_cpu_metadata", "torch_npu",
+            inputs=(_in("x"),), outputs=(_out("out"),), notes="vllm_ascend/utils.py",
+        )
+        for soc in ("dav_2201", "dav_3510")
+        for marker in ("scope_kernel_begin", "placeholder_kernel", "scope_kernel_end")
+    ),
+    AbiSignatureTemplate(
+        "aclnnNeTensor", "elementwise", "cann_aclnn",
+        inputs=(_in("x1"), _in("x2")), outputs=(_out("out"),),
+        notes="vllm_ascend/worker/v2/spec_decode/dspark/speculator.py",
+    ),
+    AbiSignatureTemplate(
+        "aclnnCompressor", "attention", "cann_aclnn",
+        inputs=(_in("kv"), _in("score")), outputs=(_out("out"),),
+        notes="vllm_ascend/ops/triton/compressor/compressor_triton.py",
+    ),
+    AbiSignatureTemplate(
+        "aclnnRmsNormDynamicQuant", "norm_quant", "cann_aclnn",
+        inputs=(_in("x"), _in("gamma", "weight", optional=True)), outputs=(_out("y"), _out("scale", "scale")),
+        arity_variants=(AbiArityVariant(1, 2, ("x",), ("y", "scale")),),
+        notes="norm/add_rms_norm_dynamic_quant/op_host/op_api/aclnn_add_rms_norm_dynamic_quant_v2.cpp",
+    ),
     AbiSignatureTemplate(
         "aclnnFlatQuantV2", "quant", "cann_aclnn", aliases=("FlatQuant", "FlatQuantV2", "FlatQuantAICore"),
         inputs=(_in("x"), _in("kronecker_p1", "weight", c_name="kroneckerP1"),

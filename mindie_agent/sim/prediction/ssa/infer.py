@@ -355,7 +355,7 @@ def _infer_collective(in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: Coll
     return (InferredTensor(_DEFAULT_OUTPUT_PORT, in_dtype, layout, padding_plan=derived_plan),)
 
 
-def _infer_quant(in_shape: tuple[int, ...], spec: DynamicQuantParams) -> tuple[InferredTensor, ...]:
+def infer_quant_outputs(in_shape: tuple[int, ...], spec: DynamicQuantParams) -> tuple[InferredTensor, ...]:
     if len(in_shape) < 1:
         raise ModelingError("ssa_dynamic_quant_requires_at_least_1d_input")
     scale_shape, _ = scale_tensor_shape(in_shape[:-1], in_shape[-1], group=spec.group, pack=spec.pack)
@@ -374,7 +374,9 @@ def _infer_quant(in_shape: tuple[int, ...], spec: DynamicQuantParams) -> tuple[I
 def _infer_norm(inputs: tuple[TensorValue, ...], in_shape: tuple[int, ...], in_dtype: DTypeCode, spec: NormParams) -> tuple[InferredTensor, ...]:
     if spec.kind in {"add_rmsnorm", "add_rmsnorm_bias"} and not spec.has_residual:
         raise ModelingError(f"ssa_norm_residual_required:{spec.kind}")
-    normed = InferredTensor(_DEFAULT_OUTPUT_PORT, spec.output_dtype.value_or(in_dtype), TensorLayout.contiguous(in_shape))
+    if not spec.primary_output.value or (spec.has_residual and spec.primary_output == _RESIDUAL_PORT):
+        raise ModelingError(f"ssa_norm_invalid_output_port:{spec.primary_output.value}")
+    normed = InferredTensor(spec.primary_output, spec.output_dtype.value_or(in_dtype), TensorLayout.contiguous(in_shape))
     if not spec.has_residual:
         return (normed,)
     if len(inputs) < 2 or inputs[1].layout.shape != in_shape:
@@ -512,10 +514,17 @@ def _infer_sparse_indexer(spec: SparseIndexerParams) -> tuple[InferredTensor, ..
         else TensorLayout.contiguous(logical_shape)
     )
     out_dtype = spec.output_dtype.value_or(idx.output_dtype)
+    values_port = _SPARSE_VALUES_PORT
+    if spec.output_ports.present:
+        if not spec.return_values:
+            raise ModelingError("ssa_sparse_indexer_output_pair_requires_values")
+        primary_port, values_port = spec.output_ports.value
+        if primary_port == values_port:
+            raise ModelingError(f"ssa_sparse_indexer_duplicate_output_port:{primary_port.value}")
     primary = InferredTensor(primary_port, out_dtype, out_layout)
     if not spec.return_values:
         return (primary,)
-    return (primary, InferredTensor(_SPARSE_VALUES_PORT, spec.values_dtype, TensorLayout.contiguous(out_layout.shape)))
+    return (primary, InferredTensor(values_port, spec.values_dtype, TensorLayout.contiguous(out_layout.shape)))
 
 
 def _infer_attention_metadata(spec: AttentionMetadataParams) -> tuple[InferredTensor, ...]:
@@ -651,8 +660,8 @@ def _infer_moe_routing(primary: TensorValue, spec: MoeRoutingParams) -> tuple[In
     out_dtype = spec.output_dtype.value_or(
         spec.routing_spec.value.output_dtype if spec.routing_spec.present else in_dtype,
     )
-    primary_out = InferredTensor(_DEFAULT_OUTPUT_PORT, out_dtype, TensorLayout.contiguous(logical_shape))
-    extra = _infer_extra_outputs(spec.extra_outputs, {_DEFAULT_OUTPUT_PORT.value}, "ssa_moe_routing")
+    primary_out = InferredTensor(spec.primary_output, out_dtype, TensorLayout.contiguous(logical_shape))
+    extra = _infer_extra_outputs(spec.extra_outputs, {spec.primary_output.value}, "ssa_moe_routing")
     return (primary_out, *extra)
 
 
@@ -759,7 +768,7 @@ def infer_outputs(inputs: tuple[TensorValue, ...], params: SsaPrimitiveParams) -
         case CollectiveParams():
             return _infer_collective(in_shape, in_dtype, params)
         case DynamicQuantParams():
-            return _infer_quant(in_shape, params)
+            return infer_quant_outputs(in_shape, params)
         case NormParams():
             return _infer_norm(inputs, in_shape, in_dtype, params)
         case NarrowParams():

@@ -24,7 +24,7 @@
   Assemble immutable templates without runtime I/O.
 """
 
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiAttrTemplate,
     AbiSignatureTemplate,
     AbiSlotTemplate,
@@ -950,6 +950,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         abi_id="GroupedMatmulSituQuant",
         family="matrix",
         ecosystem="vllm_ascend_csrc",
+        aliases=("_C_ascend.grouped_matmul_situ_quant_weight_nz", "GroupedMatmulSituQuantMsd"),
         inputs=(
             _in("x"),
             _in("x_scale", "scale"),

@@ -16,9 +16,10 @@ from random import Random
 from typing import get_args, get_type_hints
 
 import pytest
+from _support.clean_step import compile_clean_compiled_step
 from _support.clean_step import compose_clean_case as compose_case
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.spine import evaluate_physical_plan
 from mindie_agent.sim.ir import logical_graph, op_semantics
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError, canonical_sha256
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, TensorSpec
@@ -147,10 +148,8 @@ def test_semantics_family_rejects_bag_and_commits_causal_fields(
     )
 
     deleted_bag = "metadata"
-    with pytest.raises(TypeError, match=deleted_bag):
-        replace(value, **{deleted_bag: {"family_tag": "untyped"}})
-    with pytest.raises(FrozenInstanceError, match="family_tag"):
-        value.family_tag = "untyped"
+    pytest.raises(TypeError, replace, value, **{deleted_bag: {"family_tag": "untyped"}}).match(deleted_bag)
+    pytest.raises(FrozenInstanceError, setattr, value, "family_tag", "untyped").match("family_tag")
 
 
 @pytest.mark.parametrize("value", [value for value, _ in FAMILIES], ids=[value.family_tag for value, _ in FAMILIES])
@@ -162,7 +161,8 @@ def test_semantic_projection_is_invariant_under_provenance(value: OpAlgebraicSem
     alphabet = "aλ雪\0\n"
     mutations = [("", ""), ("transpose_b", "False"), ("gamma_offset", "99"), ("denom_mode", "untyped")]
     for _ in range(24):
-        mutations.append(tuple("".join(rng.choices(alphabet, k=rng.randrange(16))) for _ in range(2)))
+        label, text = ("".join(rng.choices(alphabet, k=rng.randrange(16))) for _ in range(2))
+        mutations.append((label, text))
 
     evidence = EMPTY_PROVENANCE
     for label, text in mutations:
@@ -214,14 +214,42 @@ def test_typed_operator_contracts_replace_deleted_bags() -> None:
         assert get_type_hints(cls)[name] == annotation
         assert deleted not in {item.name for item in fields(cls)}
         assert deleted not in dir(instance)
-        with pytest.raises(TypeError, match=deleted):
-            replace(instance, **{deleted: {}})
+        pytest.raises(TypeError, replace, instance, **{deleted: {}}).match(deleted)
 
 
 def test_deleted_bag_symbols_are_absent() -> None:
     for module in (operators, logical_graph, op_semantics):
         for name in ("OperatorField", "OperatorFields", "OperatorDeclaration", "LogicalAttrValue"):
             assert name not in dir(module)
+
+
+def _assert_lowered_algebra(node: LogicalOpNode, algebra: OpAlgebraicSemantics) -> None:
+    """Match source facts to the algebra resolved during lowering, without parsing op IDs."""
+    attrs, execution = node.logical_attrs, node.execution
+    if isinstance(algebra, EmbeddingSemantics):
+        assert algebra.vocab_end_index - algebra.vocab_start_index == attrs.vocab_size.value > 0
+        assert node.logical_inputs[0].shape == (attrs.num_tokens.value,)
+        assert node.logical_inputs[0].dtype == DTypeCode.INT64
+        assert node.logical_outputs[0].shape[-1] == attrs.hidden_size.value
+    elif isinstance(algebra, AttentionSemantics):
+        attention = execution.attention
+        assert (algebra.q_heads_local, algebra.kv_heads_local) == (attention.heads.value, attention.kv_heads.value)
+        assert algebra.kv_lora_rank == attention.kv_lora_rank
+        assert algebra.qk_rope_dim == attention.rotary_dim.value
+    elif isinstance(algebra, MoeRoutingSemantics):
+        route = execution.kernels.value.routing.value
+        assert algebra.num_logical_experts == route.num_experts
+        assert algebra.id_selector.top_k == route.top_k
+    elif isinstance(algebra, RecurrentSemantics):
+        gdn = execution.kernels.value.recurrent.value.gdn.value
+        assert (algebra.head_k_dim, algebra.head_v_dim) == (gdn.dk, gdn.dv)
+        assert (algebra.k_heads_local, algebra.v_heads_local) == (gdn.hk, gdn.hv)
+    elif isinstance(algebra, CollectiveSemantics):
+        assert len(algebra.ordered_group_ranks) == attrs.world_size.value == node.sharding.comm_group_size.value
+    elif isinstance(algebra, SpeculationSamplingSemantics):
+        assert node.semantics.value == algebra
+    else:
+        pytest.fail(f"Unexpected family algebra for {node.semantic_kind}: {type(algebra).__name__}")
 
 
 @pytest.mark.parametrize(("model", "sku", "phase", "tp", "proposals", "family"), [
@@ -233,7 +261,7 @@ def test_deleted_bag_symbols_are_absent() -> None:
 ])
 def test_evaluated_plans_carry_family_specific_algebra(model, sku, phase, tp, proposals, family) -> None:
     options = {
-        "deployment": "colocated", "layers": 1, "tp": tp, "dp": 1, "ep": 1,
+        "deployment": "colocated", "layers": 1, "tp": tp, "dp": 1, "ep": 1, "quant": "bf16",
         "prompt_tokens": 32, "output_tokens": 4, "concurrency": 1, "mtp_proposal_tokens": proposals,
     }
     if proposals:
@@ -243,19 +271,32 @@ def test_evaluated_plans_carry_family_specific_algebra(model, sku, phase, tp, pr
         phase, admission_mode=_PROBE, tokens=32 if phase == "prefill" else 1 + proposals,
         context=0 if phase == "prefill" else 32, scope="model",
     )
-    spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(request, environment=spine.resolve_environment(request))
-    plan = spine.compile_physical_plan(invocation.program, invocation)
-    receipt = spine.evaluate(plan)
+    compiled = compile_clean_compiled_step(case, request)
+    graph, plan = compiled.verified_program.graph, compiled.physical_plan
+    receipt = evaluate_physical_plan(plan)
     assert isfinite(receipt.summary.step_span_us) and receipt.summary.step_span_us > 0
 
-    logical = [node.semantics.value for _, nodes in invocation.logical_graph.nodes_by_rank
-               for node in nodes if node.semantics.present]
-    physical = [op.semantics.value for _, ops in plan.kernels_by_rank for op in ops if op.semantics.present]
+    # SSA carries family-specific facts either in the algebra or in typed
+    # execution declarations. The physical program must realize both.
+    source_families = {"embedding", "gqa", "mla", "moe_gating_topk", "gdn", "acceptance", "allreduce"}
     expected = {LinearSemantics, NormPointwiseSemantics, EmbeddingSemantics, family}
     if tp > 1:
         expected.add(CollectiveSemantics)
-    for semantics in (logical, physical):
+    for rank, nodes in graph.nodes_by_rank:
+        by_id = {node.op_id: node for node in nodes}
+        logical = [node.semantics.value for node in nodes if node.semantics.present]
+        assert {LinearSemantics, NormPointwiseSemantics} <= {type(value) for value in logical}
+        assert any(isinstance(value, LinearSemantics) and value.weight_quant.storage_dtype == DTypeCode.BF16
+                   for value in logical)
+        kernels = dict(plan.kernels_by_rank)[rank]
+        matched = set()
+        for kernel in kernels:
+            if kernel.family in source_families:
+                source, = kernel.source_logical_ids
+                _assert_lowered_algebra(by_id[source], kernel.semantics.value)
+                matched.add(type(kernel.semantics.value))
+        assert expected - {LinearSemantics, NormPointwiseSemantics} <= matched
+        semantics = [op.semantics.value for op in kernels if op.semantics.present]
         assert expected <= {type(value) for value in semantics}
         assert any(isinstance(value, LinearSemantics) and value.weight_quant.storage_dtype == DTypeCode.BF16
                    for value in semantics)
@@ -269,6 +310,6 @@ def test_evaluated_plans_carry_family_specific_algebra(model, sku, phase, tp, pr
             value.num_speculative_tokens for value in semantics if isinstance(value, SpeculationSamplingSemantics)
         }
         assert proposal_counts == ({proposals} if proposals else set())
-    if tp > 1:
-        assert any(isinstance(value, CollectiveSemantics) and value.comm_domain == "tp"
-                   and len(value.ordered_group_ranks) == tp for value in physical)
+        if tp > 1:
+            assert any(isinstance(value, CollectiveSemantics) and value.comm_domain == "tp"
+                       and len(value.ordered_group_ranks) == tp for value in semantics)

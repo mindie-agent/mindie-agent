@@ -42,10 +42,11 @@ from mindie_agent.sim.ir.linear_sharding import (
     ParameterPlacementTable,
     StorageTier,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.ir.window_lag import BounceBufferLease
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
+from mindie_agent.sim.schema.json_wire import wire_mapping
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -61,14 +62,15 @@ from .contracts import (
     _HoldSnapshot,
     _LedgerBoundary,
     _PhysicalRef,
+    _slot_value,
 )
 
 if TYPE_CHECKING:
     from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan, CachePages
     from mindie_agent.sim.ir.bindings import CacheDtypeBinding
     from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
-    from mindie_agent.sim.ir.total_values import JsonObject
     from mindie_agent.sim.schema.hardware import Device, PhysicalRankMap
+    from mindie_agent.sim.schema.runtime_contracts import SparseKvOffloadBudgetSpec
     from mindie_agent.sim.schema.stack_contracts import PreparedWeightSpec
 
     from ..evaluation import ReportValue
@@ -89,14 +91,6 @@ MEMFABRIC_ALIGNMENT_BYTES = 1 << 21
 
 def _aligned_bytes(payload_bytes: int, alignment_bytes: int) -> int:
     return ((payload_bytes + alignment_bytes - 1) // alignment_bytes) * alignment_bytes
-
-
-def _wire_int(value: JsonValue | None) -> int:
-    if value is None or value is JsonNull.NULL or value == "":
-        return 0
-    if not isinstance(value, (int, float, str)):
-        raise ValueError("memory_integer_required")
-    return int(value)
 
 
 def memfabric_shared_host_bytes(key_bytes: int, value_bytes: int) -> int:
@@ -174,18 +168,19 @@ def _storage_pool_specs(case: CaseSpec, policy: MemoryPolicy) -> dict[StoragePoo
     )
     if not declared.present:
         return {}
-    configured = declared.value
-    if not isinstance(configured, dict):
-        raise ValueError("memory_storage_pools_mapping_required")
+    configured = wire_mapping(declared.value, "memory_storage_pools_mapping_required")
     result = {}
     for name, raw in configured.items():
         pool = StoragePoolId(name)
         if pool not in policy.storage_pools:
             raise ValueError(f"memory_storage_pool_not_declared:{name}")
-        if not isinstance(raw, dict):
-            raise ValueError(f"memory_storage_pool_spec_invalid:{name}")
-        capacity = raw.get("capacity_bytes")
-        alignment = raw.get("alignment_bytes", 1)
+        spec = wire_mapping(raw, f"memory_storage_pool_spec_invalid:{name}")
+        capacity = None
+        alignment: JsonValue = 1
+        if "capacity_bytes" in spec:
+            capacity = spec["capacity_bytes"]
+        if "alignment_bytes" in spec:
+            alignment = spec["alignment_bytes"]
         if type(capacity) is not int or capacity < 0:
             raise ValueError(f"memory_storage_pool_capacity_invalid:{name}")
         if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
@@ -286,7 +281,7 @@ def place_stage_weights(memory: _MemoryState, terms: Iterable[WeightTerm], *, st
                 representatives[key] = backing.total_backing_bytes, subterm, entry
             placements.append((backing, entry))
     table = parameter_placement_table(placements)
-    expert_offload = memory.offload["expert_ddr_ratio"]
+    expert_offload = memory.offload_ratios.expert_ddr_ratio
     allocations = []
     for backing in table.backing_allocs:
         _, term, entry = representatives[backing.backing_alloc_id, backing.tier]
@@ -413,7 +408,18 @@ def _offload_ratio(name: str, value: JsonValue) -> float:
     return ratio
 
 
-def _resolve_offload_ratios(case: CaseSpec, policy: MemoryPolicy) -> dict[str, float]:
+@dataclass(frozen=True, slots=True)
+class _OffloadRatios:
+    expert_ddr_ratio: float
+    kvc_ddr_ratio: float
+    kvc_ssd_ratio: float
+
+    def to_wire(self) -> dict[str, float]:
+        return {"expert_ddr_ratio": self.expert_ddr_ratio, "kvc_ddr_ratio": self.kvc_ddr_ratio,
+                "kvc_ssd_ratio": self.kvc_ssd_ratio}
+
+
+def _resolve_offload_ratios(case: CaseSpec, policy: MemoryPolicy) -> _OffloadRatios:
     """Prefer explicit policy ratios, then the case's typed offload declaration."""
     offload_slot = case.runtime.execution_overrides.offload
     spec = offload_slot.value if offload_slot.present else None
@@ -423,12 +429,12 @@ def _resolve_offload_ratios(case: CaseSpec, policy: MemoryPolicy) -> dict[str, f
             return _offload_ratio(name, declared)
         return _offload_ratio(name, fallback)
 
-    ratios = {
-        "expert_ddr_ratio": pick("expert_ddr_ratio", policy.expert_ddr_ratio, spec.expert_ddr_ratio if spec is not None else 0.0),
-        "kvc_ddr_ratio": pick("kvc_ddr_ratio", policy.kvc_ddr_ratio, spec.kvc_ddr_ratio if spec is not None else 0.0),
-        "kvc_ssd_ratio": pick("kvc_ssd_ratio", policy.kvc_ssd_ratio, spec.kvc_ssd_ratio if spec is not None else 0.0),
-    }
-    if ratios["kvc_ddr_ratio"] + ratios["kvc_ssd_ratio"] > 1.0 + 1e-12:
+    ratios = _OffloadRatios(
+        expert_ddr_ratio=pick("expert_ddr_ratio", policy.expert_ddr_ratio, spec.expert_ddr_ratio if spec is not None else 0.0),
+        kvc_ddr_ratio=pick("kvc_ddr_ratio", policy.kvc_ddr_ratio, spec.kvc_ddr_ratio if spec is not None else 0.0),
+        kvc_ssd_ratio=pick("kvc_ssd_ratio", policy.kvc_ssd_ratio, spec.kvc_ssd_ratio if spec is not None else 0.0),
+    )
+    if ratios.kvc_ddr_ratio + ratios.kvc_ssd_ratio > 1.0 + 1e-12:
         raise ValueError("memory_offload_kvc_ratios_exceed_unity")
     return ratios
 
@@ -599,7 +605,7 @@ _HolderRefs = tuple[_HolderKey, tuple[_PhysicalRef, ...]]
 _GrantBackingKey = tuple[int, str | None, str, str, int | None]
 
 
-class _GrantReader(TypedDict):
+class _GrantReaderWire(TypedDict):
     ref: _PhysicalRef
     generation: int | None
     event: _HoldEvent | None
@@ -609,73 +615,111 @@ class _GrantReader(TypedDict):
     readers: tuple[ReaderKey, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _GrantReader:
+    ref: _PhysicalRef
+    generation: Slot[int]
+    event: Slot[_HoldEvent]
+    storage: Slot[str]
+    ranges: tuple[tuple[float, float], ...]
+    readers: tuple[ReaderKey, ...]
+
+    def to_wire(self) -> _GrantReaderWire:
+        return {
+            "ref": self.ref, "generation": _slot_value(self.generation),
+            "event": _slot_value(self.event), "storage": _slot_value(self.storage),
+            "ranges": self.ranges, "rank": self.ref.rank, "readers": self.readers,
+        }
+
+
 _GrantEvent: TypeAlias = _MemoryField | LocalBoundaryToken | None
 _GrantField: TypeAlias = _GrantEvent | StoragePoolId | _RangesInput
-_ReleaseField: TypeAlias = "_GrantField | Mapping[str, _HoldBindingValue | int] | _GrantReader | ReportValue"
+_ReleaseField: TypeAlias = "_GrantField | Mapping[str, _HoldBindingValue | int] | _GrantReaderWire | ReportValue"
 
 
-class _GrantBinding(TypedDict):
-    owner: str | None
-    storage: str | None
-    tier: str
-    rank: int | None
-    stage: int
-    generation: int | None
-    ranges: tuple[float | tuple[float, ...], ...] | None
-    event: _GrantEvent
-    host_bytes: float
-    physical_key: str
-
-
-class _GrantRecord(_GrantBinding):
+@dataclass(frozen=True, slots=True)
+class _GrantRecord:
     replica: int
     name: str
     bytes: float
-    _ranges: tuple[tuple[float, float], ...]
+    owner: Slot[str]
+    storage: Slot[str]
+    tier: str
+    rank: Slot[int]
+    stage: int
+    generation: Slot[int]
+    ranges: Slot[tuple[float | tuple[float, ...], ...]]
+    event: Slot[_HoldEvent | str | int | float]
+    host_bytes: float
+    physical_key: str
+    ref_ranges: tuple[tuple[float, float], ...]
 
 
-class _EffectBinding(TypedDict):
-    owner: str | None
-    storage: str | None
-    ranges: Sequence[tuple[float, float]]
-    generation: int | None
-    event: _HoldEvent | None
-    pool: str
-    lifetime: str
-    condition: str
-
-
-class _OnchipEffect(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _OnchipEffect:
     pool: str
     size: float
     units: tuple[int, ...]
-    rank: int | None
     lifetime: str
-    owner: str | None
-    storage: str | None
-    ranges: Sequence[tuple[float, float]]
-    generation: int | None
-    event: _HoldEvent | None
+    owner: Slot[str]
+    storage: Slot[str]
+    ranges: tuple[tuple[float, float], ...]
+    generation: Slot[int]
+    event: Slot[_HoldEvent]
 
 
 _SharedKey = tuple[int, str] | tuple[int, str, int, str, str]
 
 
-class _SharedRecord(TypedDict):
+@dataclass(frozen=True, slots=True)
+class _SharedRecord:
     stages: tuple[float, ...]
     version: int
     refs: int
-    owners: dict[str, int]
-    storage: str | None
-    rank: int | None
+    owners: Mapping[str, int]
+    storage: Slot[str]
+    rank: Slot[int]
     tier: str
-    charged: bool
 
 
-class _GrantBacking(TypedDict):
-    stages: list[float]
-    host: float
-    names: list[str]
+@dataclass(frozen=True, slots=True)
+class _RequestRelease:
+    request: str
+    stages: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ConsumerRelease:
+    request: str
+    consumer: str
+    snapshot: _HoldSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class _ReaderRelease:
+    grant: str
+    consumer: str
+    reader: _GrantReader
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedRelease:
+    stage: int
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedRelease:
+    owner: str
+    physical_key: str
+    record: _SharedRecord
+
+
+@dataclass(frozen=True, slots=True)
+class _Release:
+    replica: int
+    released_bytes: float
+    holder: _GrantRecord | _RequestRelease | _ConsumerRelease | _ReaderRelease | _SelectedRelease | _SharedRelease
 
 
 class _MemoryState(Protocol):
@@ -689,7 +733,7 @@ class _MemoryState(Protocol):
     speculative_policy: SpeculativeExecutionPolicy | None
     ledger_domain: CapacityDomainState | None
     runtime_state: Slot[RuntimeState]
-    sparse_offload: JsonObject | None
+    sparse_budget: Slot[SparseKvOffloadBudgetSpec]
     width: int
     budget_version: int
     _ledger_serial: int
@@ -752,7 +796,7 @@ class _MemoryState(Protocol):
     host_dram_peak: _HostUsage
     granted_host: _HostUsage
     staging_live: _HostUsage
-    offload: dict[str, float]
+    offload_ratios: _OffloadRatios
     _cohort_owner_ranks: _CohortOwners
     _cohort_staging_ranks: _CohortOwners
     _cohort_logical_owner_ranks: _CohortOwners
@@ -767,7 +811,6 @@ class _MemoryState(Protocol):
     logical_owners: dict[tuple[int, str], tuple[float, ...]]
     staging_owners: dict[tuple[int, str], tuple[float, ...]]
     logical_staging_owners: dict[tuple[int, str], tuple[float, ...]]
-    grant_hosts: dict[tuple[int, str], float]
     host_dram_owners: dict[tuple[int, str], float]
     logical_host_owners: dict[tuple[int, str], float]
     request_tokens: dict[tuple[int, str], int]
@@ -779,12 +822,10 @@ class _MemoryState(Protocol):
     async_consumer_holds: dict[tuple[int, str], dict[str, _HoldSnapshot]]
     _grant_readers: dict[tuple[int, str], dict[str, _GrantReader]]
     _grant_records: dict[tuple[int, str], _GrantRecord]
-    _grant_bindings: dict[tuple[int, str], _GrantBinding]
-    grant_backings: dict[_GrantBackingKey, _GrantBacking]
     delayed_owners: dict[tuple[int, str], tuple[int, tuple[float, ...]]]
     retired_requests: set[tuple[int, str]]
-    release_events: list[dict[str, _ReleaseField]]
-    effect_bindings: dict[tuple[int, int, str], _EffectBinding]
+    release_events: list[_Release]
+    effect_bindings: dict[tuple[int, int, str], Slot[_HoldEvent]]
     onchip_effects: dict[tuple[int, int, str], _OnchipEffect]
     shared_pages: dict[_SharedKey, _SharedRecord]
     selected_plans: dict[tuple[int, int], AllocationPlan]

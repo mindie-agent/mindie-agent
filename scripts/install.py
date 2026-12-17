@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
-ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
+ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode")
 _VALID_HOSTS: frozenset[str] = frozenset(ALL_HOST_IDS)
 _VALID_PRIVACY: frozenset[str] = frozenset(
     {"local-only", "local-assist", "diag-only", "contribute-kb", "contribute-all"}
@@ -72,9 +72,10 @@ _HOST_BINARIES: dict[str, tuple[str, ...]] = {
     "wb": ("workbuddy", "codebuddy", "wb"),
     "oc": ("opencode", "oc"),
     "omp": ("omp",),
+    "zcode": ("zcode",),
 }
 _MAC_APPLICATIONS_DIR = Path("/Applications")
-_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app"}
+_MAC_HOST_BUNDLES = {"agy": "Antigravity.app", "wb": "WorkBuddy.app", "zcode": "ZCode.app"}
 _SHIM_TEMPLATE: str = """#!/usr/bin/env python3
 import contextlib, ctypes, json, os, pathlib, subprocess, sys
 WIN, Path, _SELF, _MISSING = os.name == "nt", pathlib.Path, pathlib.Path(__file__).resolve(), object(); PLAT = "win32" if WIN else ("darwin" if sys.platform == "darwin" else ("wsl2" if os.environ.get("WSL_DISTRO_NAME") else "linux"))
@@ -2490,7 +2491,7 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                         uv_bin_abs, "venv", "--no-python-downloads", "--python", signed_python_abs, venv_dir_abs,
                     ]
                     pip_cmd = [
-                        uv_bin_abs, "pip", "install", "--offline", "--no-python-downloads", "--native-tls",
+                        uv_bin_abs, "pip", "install", "--offline", "--no-cache", "--no-python-downloads", "--native-tls",
                         "--python", cand_py_abs, "--no-index", "--find-links", str(wh_dir_abs), "--only-binary=:all:",
                     ]
                     if (wh_dir_abs / "requirements.txt").is_file():
@@ -2499,7 +2500,7 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
                 else:
                     venv_cmd = [signed_python_abs, "-m", "venv", venv_dir_abs]
                     pip_cmd = [
-                        cand_py_abs, "-m", "pip", "install", "--no-index", "--find-links", str(wh_dir_abs),
+                        cand_py_abs, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--find-links", str(wh_dir_abs),
                         "--only-binary=:all:", "--no-build-isolation",
                     ]
                     backend = "python -m"
@@ -2733,55 +2734,6 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             _release_standalone_lock(update_lock_fd)
 
 
-def _try_run_library_install(opts: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
-    from importlib.util import find_spec
-
-    if os.environ.get("MINDIE_INSTALL_STANDALONE") == "1":
-        return None
-    if find_spec("mindie_agent") is None:
-        return None
-
-    from mindie_agent.core.consent import ConsentTier
-    from mindie_agent.core.outcome import MindieCoreError
-    from mindie_agent.install.installer import InstallOptions, install_mindie_agent
-
-    if opts["insecure"]:
-        os.environ["MINDIE_INSECURE_TLS"] = "1"
-        sys.stderr.write(
-            "[WARN] TLS certificate verification disabled via explicit --insecure / MINDIE_INSECURE_TLS=1.\n"
-        )
-    allow_file = bool(opts["allow_file_url"]) or (
-        isinstance(opts["channel_url"], str) and opts["channel_url"].startswith("file://")
-    )
-    try:
-        receipt = install_mindie_agent(InstallOptions(
-            hosts=opts["hosts"],
-            dry_run=False,
-            upgrade=opts["upgrade"],
-            wheelhouse_dir=opts["wheelhouse_dir"],
-            channel_url=opts["channel_url"],
-            allow_file_url=allow_file,
-            privacy_tier=ConsentTier(opts["privacy"]) if opts["privacy"] is not None else None,
-            surface=opts["surface"],
-            non_interactive=bool(opts["non_interactive"]),
-            data_home=opts["data_home"],
-            config_home=opts["config_home"],
-            airgap=bool(opts["airgap"]),
-            bundle_dir=opts["bundle_dir"],
-            corpora_path=opts["corpora"],
-            ca_bundle=opts["ca_bundle"],
-            index_url=opts["index_url"],
-            no_uv=bool(opts["no_uv"]),
-            skip_corpora=bool(opts["skip_corpora"]),
-        ))
-    except MindieCoreError as exc:
-        raise _InstallCliError(
-            str(exc), exit_code=int(exc.exit_code), error_code=exc.error_code,
-            remediation=exc.remediation, winerror=getattr(exc, "winerror", None),
-        ) from exc
-    return int(receipt.exit_code), receipt.to_dict()
-
-
 def _write_install_error(exc: _InstallCliError, *, as_json: bool) -> int:
     message = _sanitize_text_urls(str(exc))
     remediation = _sanitize_text_urls(exc.remediation)
@@ -2869,11 +2821,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 0
 
-        lib_result = _try_run_library_install(opts)
-        if lib_result is not None:
-            rc, payload = lib_result
-        else:
-            rc, payload = _run_standalone_install(opts, started)
+        # Always execute the standalone slot builder directly so an older mindie_agent
+        # checkout in CWD or ambient site-packages can never hijack an upgrade.
+        rc, payload = _run_standalone_install(opts, started)
     except _InstallCliError as exc:
         return _write_install_error(exc, as_json=opts["json"])
     except TimeoutError as exc:

@@ -39,6 +39,7 @@ from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives.tilelang import load_tilelang_calibration
 from mindie_agent.sim.resolve import STACK_PROFILE_RULES, TRAIT_IMPLEMENTATION_RULES
+from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.spec.diagnostics import SimDiagnosticError
 from tests.subgraph_guards._helpers import (
@@ -161,6 +162,12 @@ def _valid_tp(meta: dict[str, Any], candidates: tuple[int, ...] = (4, 2, 1)) -> 
 def _default_parallel(meta: dict[str, Any]) -> dict[str, int]:
     if meta["is_dit"]:
         return {"dp": 1, "tp": 1, "ep": 1}
+    # V4.1 Flash BF16 needs >=64 local query heads on A5. Step 5
+    # compressed attention requires exactly one local KV head.
+    if meta["model_id"] == "deepseek-v4.1-flash":
+        return {"dp": 2, "tp": 1, "ep": 2}
+    if meta["model_id"] == "step-5-preview":
+        return {"dp": 1, "tp": 4, "ep": 4}
     tp = _valid_tp(meta, (2, 1))
     if meta["is_moe"]:
         ep = 4 if meta["num_experts"] % 4 == 0 else (2 if meta["num_experts"] % 2 == 0 else 1)
@@ -226,7 +233,7 @@ def test_cartesian_registry_completeness_abi_and_tilelang_overlay() -> None:
 
     tl_cal = load_tilelang_calibration("npu_arch_3510")
     assert tl_cal.arch_preset == "npu_arch_3510"
-    dt_case = resolve_contracts(build_spec("deepseek-v4.1-flash", SKU_A5_DT, tp=2, ep=2, feature_track="proposed")).case
+    dt_case = resolve_contracts(build_spec("deepseek-v4.1-flash", SKU_A5_DT, tp=1, ep=1, feature_track="proposed")).case
     die_dp = datapath_for_die(dt_case.machine.dies[0])
     assert tl_cal.observed_silicon == die_dp.sku
     assert 0 < tl_cal.ub_ceiling_bytes(uses_simt=False) <= dict(die_dp.buffers)["ub"]
@@ -271,6 +278,14 @@ def test_cartesian_all_models_x_all_skus_matrix(mid: str, sku: str) -> None:
         output_tokens=1 if is_dit else 16,
         concurrency=1 if is_dit else 4,
     )
+    if meta["is_draft"] or mid == "bailing-v3":
+        # A catalog asset may be an auxiliary draft or an unmerged
+        # architecture. Both must be rejected as a serving target.
+        expected = "model_standalone_draft_unsupported" if meta["is_draft"] else "model_shipping_architecture_unmerged"
+        with pytest.raises(ModelingError, match=expected):
+            resolve_contracts(spec)
+        assert load_model(mid).layer_plans
+        return
     contracts = resolve_contracts(spec)
     _assert_memory_invariants(contracts.case, is_dit=is_dit)
     if is_dit:
@@ -396,6 +411,11 @@ def test_cartesian_parallelism_and_compound_matrix(
     spec_acc = topo_spec.get("acceptance_length")
     layers = 4 if pp > 1 else min(meta["layer_limit"], 4)
     spec = build_spec(mid, sku, layers=layers, quant="bf16", **topo_spec)
+    dcp = int(topo_spec.get("dcp", 1))
+    if dcp > 1 and (not meta["has_mla"] or dcp > tp):
+        with pytest.raises(UnsupportedDcpError, match="dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp"):
+            resolve_contracts(spec)
+        return
     contracts = resolve_contracts(spec)
     _assert_memory_invariants(contracts.case, is_dit=False)
 

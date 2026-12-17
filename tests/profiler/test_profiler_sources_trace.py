@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from mindie_agent.profiler.sources.events import ProfilerSchemaError
 from mindie_agent.profiler.sources.sources_trace_stream import iter_trace_events
 

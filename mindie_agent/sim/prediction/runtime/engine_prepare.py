@@ -277,6 +277,31 @@ class _EnginePrepareMixin(RuntimeState):
             latency_from_first_service=latency_from_first_service,
         )
 
+    def _allocation_demands(self, acquire: Sequence[Allocation]) -> dict[tuple[str, int], float]:
+        """Validate each allocation once and aggregate pressure by physical pool unit."""
+        allocation_demands: dict[tuple[str, int], float] = {}
+        seen_acquire: set[str] = set()
+        for allocation in acquire:
+            if allocation.name in seen_acquire:
+                raise ExecutionError(f"allocation_duplicate:{allocation.name}")
+            seen_acquire.add(allocation.name)
+            if allocation.size < 0 or not math.isfinite(allocation.size):
+                raise ExecutionError(f"invalid_allocation:{allocation.name}")
+            if allocation.pool not in self.pools:
+                raise ExecutionError(f"pool_missing:{allocation.pool}")
+            if allocation.size > self.pools[allocation.pool]:
+                raise ExecutionError(f"allocation_exceeds_capacity:{allocation.name}")
+            if not allocation.units or len(set(allocation.units)) != len(allocation.units) or any(
+                unit < 0 or unit >= self.pool_units[allocation.pool] for unit in allocation.units
+            ):
+                raise ExecutionError(f"buffer_unit_out_of_range:{allocation.pool}")
+            for unit in allocation.units:
+                pool_unit = allocation.pool, unit
+                allocation_demands[pool_unit] = (
+                    allocation_demands[pool_unit] + allocation.size if pool_unit in allocation_demands else allocation.size
+                )
+        return allocation_demands
+
     def _prepare(
         self, name: str, work: _Work = _NoWork, *, latency: float = 0.0, caps: _Work = _NoWork,
         acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
@@ -330,25 +355,7 @@ class _EnginePrepareMixin(RuntimeState):
         norm_widened, norm_members = _normalize_cohort_symmetry(
             name, placement, cohort_size, cohort_widened or (), cohort_members or (),
         )
-        allocation_demands: dict[tuple[str, int], float] = {}
-        seen_acquire: set[str] = set()
-        for allocation in acquire:
-            if allocation.name in seen_acquire:
-                raise ExecutionError(f"allocation_duplicate:{allocation.name}")
-            seen_acquire.add(allocation.name)
-            if allocation.size < 0 or not math.isfinite(allocation.size):
-                raise ExecutionError(f"invalid_allocation:{allocation.name}")
-            if allocation.pool not in self.pools:
-                raise ExecutionError(f"pool_missing:{allocation.pool}")
-            if allocation.size > self.pools[allocation.pool]:
-                raise ExecutionError(f"allocation_exceeds_capacity:{allocation.name}")
-            if not allocation.units or len(set(allocation.units)) != len(allocation.units) or any(
-                unit < 0 or unit >= self.pool_units[allocation.pool] for unit in allocation.units
-            ):
-                raise ExecutionError(f"buffer_unit_out_of_range:{allocation.pool}")
-            for unit in allocation.units:
-                pool_unit = allocation.pool, unit
-                allocation_demands[pool_unit] = allocation_demands.get(pool_unit, 0.0) + allocation.size
+        allocation_demands = self._allocation_demands(acquire) if acquire else {}
         acq_t = tuple(acquire)
         free_t = tuple(free)
         demands_t = tuple(allocation_demands.items())
@@ -401,22 +408,11 @@ class _EnginePrepareMixin(RuntimeState):
                         cl_u = cap_val / amt_u
                         if cl_u < lim_u:
                             lim_u = cl_u
-                    solo_lim = lim_u
-                    if pu_u:
-                        c_lim_u = u_cap / pu_u
-                        if c_lim_u < solo_lim:
-                            solo_lim = c_lim_u
-                    fu_u = solo_lim if 0.0 < solo_lim < math.inf else 0.0
-                    u_res_info.value[k] = (d_val, amt_u, pu_u, lim_u, amt_u * fu_u, uk or ())
+                    # A disjoint link gets the same direct service rate as
+                    # standalone arbitration, without a reciprocal round trip.
+                    u_res_info.value[k] = (d_val, amt_u, pu_u, lim_u, s_rate, uk or ())
                 else:
                     u_res_info = EMPTY_SLOT
-        partial_placed_res = (
-            frozenset(
-                key for key, units in placement.items()
-                if key in demands and len(units) < self.resources[key].units
-            )
-            if placement else _EMPTY_FROZENSET
-        )
         static_stable = (
             placement_stable
             and type(latency) in (float, int)
@@ -445,7 +441,7 @@ class _EnginePrepareMixin(RuntimeState):
             s_rates, c_res_info, u_res_info.value_or({}),
             _compute_pool_unit_masks(acq_t), norm_widened, norm_members,
             bool(latency_from_first_service), self._hbm_bus_epoch, hbm_accounting,
-            partial_placed_res, static_stable, exp_units, eff_units)
+            static_stable, exp_units, eff_units)
 
     def _validate_placement(self, raw_placement: _Placement) -> tuple[dict[str, tuple[int, ...]], bool]:
         if not raw_placement:
@@ -497,7 +493,6 @@ class _EnginePrepareMixin(RuntimeState):
         demands: dict[str, float] = {}
         s_rates: dict[str, float] = {}
         u_res_info: Slot[_UncoupledRows] = Slot.of({})
-        partial_list: list[str] = []
         keys_str = True
         exp_units = 0
         eff_units = 0
@@ -521,8 +516,6 @@ class _EnginePrepareMixin(RuntimeState):
                 exp_units += uc_u
                 eff_units += uc_u
                 s_rate = r_rate / r_units * uc_u
-                if uc_u < r_units:
-                    partial_list.append(key)
             else:
                 uc_u = r_units
                 eff_units += r_units
@@ -534,19 +527,16 @@ class _EnginePrepareMixin(RuntimeState):
             if u_res_info.present and scale_u > 0.0 and math.isfinite(scale_u):
                 amt_u = val / scale_u
                 pu_u = amt_u if uc_u == 1 else amt_u / uc_u
-                c_lim_u = (u_cap / pu_u) if pu_u else math.inf
-                fu_u = c_lim_u if 0.0 < c_lim_u < math.inf else 0.0
-                u_res_info.value[key] = (val, amt_u, pu_u, math.inf, amt_u * fu_u, uk or ())
+                u_res_info.value[key] = (val, amt_u, pu_u, math.inf, s_rate, uk or ())
             else:
                 u_res_info = EMPTY_SLOT
-        partial_res = frozenset(partial_list) if partial_list else _EMPTY_FROZENSET
         return _PreparedTask(
             demands, 0.0, {}, (), (),
             placement, False, (), 0, 1, (), (), _EMPTY_FROZENSET, static_id, True,
             {}, math.inf, (), _EMPTY_FROZENSET,
             s_rates, EMPTY_SLOT, u_res_info.value_or({}),
             _NO_POOL_MASKS, (), (), False, self._hbm_bus_epoch, hbm_accounting,
-            partial_res, placement_stable and keys_str, exp_units, eff_units,
+            placement_stable and keys_str, exp_units, eff_units,
         )
 
     def _prepare_plain_work(
@@ -572,16 +562,16 @@ class _EnginePrepareMixin(RuntimeState):
             r_rate = res.rate
             eff_units += res.units
             s_rates[key] = r_rate
-            u_cap = r_rate / res.units
-            scale_u = value / r_rate
+            # Mixed arbitration normalizes over the per-unit capacity. For
+            # non-power-of-two core counts its product may differ by an ulp.
+            span = (r_rate / res.units) * res.units
+            scale_u = value / span if span > 0.0 else math.inf
             if scale_u > 0.0 and math.isfinite(scale_u):
                 amt_u = value / scale_u
                 pu_u = amt_u if res.units == 1 else amt_u / res.units
-                c_lim_u = (u_cap / pu_u) if pu_u else math.inf
-                fu_u = c_lim_u if 0.0 < c_lim_u < math.inf else 0.0
                 if u_res_info.present:
                     u_res_info.value[key] = (
-                        value, amt_u, pu_u, math.inf, amt_u * fu_u, (),
+                        value, amt_u, pu_u, math.inf, r_rate, (),
                     )
             else:
                 u_res_info = EMPTY_SLOT
@@ -728,7 +718,7 @@ class _EnginePrepareMixin(RuntimeState):
             static.coupled_res_info, static.uncoupled_res_info,
             static.pool_unit_masks, static.cohort_widened, static.cohort_members,
             static.latency_from_first_service, static.hbm_bus_epoch,
-            static.hbm_accounting, static.partial_placed_resources,
+            static.hbm_accounting,
             static.static_stable, static.explicit_units, static.effective_units)
 
     def prepared_stage(
@@ -767,7 +757,7 @@ class _EnginePrepareMixin(RuntimeState):
                 static.cohort_widened, static.cohort_members,
                 static.latency_from_first_service,
                 static.hbm_bus_epoch, static.hbm_accounting,
-                static.partial_placed_resources, static.static_stable,
+                static.static_stable,
                 static.explicit_units, static.effective_units)
         acquire = tuple(acquire)
         free = tuple(free)
@@ -783,7 +773,7 @@ class _EnginePrepareMixin(RuntimeState):
                 static.cohort_widened, static.cohort_members,
                 static.latency_from_first_service,
                 static.hbm_bus_epoch, static.hbm_accounting,
-                static.partial_placed_resources, static.static_stable,
+                static.static_stable,
                 static.explicit_units, static.effective_units)
         static_acq = static.acquire
         n_acq = len(acquire)
@@ -856,7 +846,6 @@ class _EnginePrepareMixin(RuntimeState):
             static.latency_from_first_service,
             hbm_bus_epoch=static.hbm_bus_epoch,
             hbm_accounting=static.hbm_accounting,
-            partial_placed_resources=static.partial_placed_resources,
             static_stable=static.static_stable,
             explicit_units=static.explicit_units,
             effective_units=static.effective_units)
@@ -900,7 +889,6 @@ class _EnginePrepareMixin(RuntimeState):
             static.latency_from_first_service,
             hbm_bus_epoch=static.hbm_bus_epoch,
             hbm_accounting=static.hbm_accounting,
-            partial_placed_resources=static.partial_placed_resources,
             static_stable=static.static_stable,
             explicit_units=static.explicit_units,
             effective_units=static.effective_units)
@@ -1032,7 +1020,6 @@ class _EnginePrepareMixin(RuntimeState):
                 static_base.cohort_widened, static_base.cohort_members,
                 static_base.latency_from_first_service,
                 static_base.hbm_bus_epoch, static_base.hbm_accounting,
-                static_base.partial_placed_resources,
                 static_base.static_stable,
                 static_base.explicit_units, static_base.effective_units)
         if len(id_cache) >= _STAGE_PREPARATION_CACHE_LIMIT:

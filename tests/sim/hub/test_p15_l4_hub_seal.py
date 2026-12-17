@@ -17,7 +17,7 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import _abi_ports
+from mindie_agent.sim.hub.lowering.values import abi_ports
 from mindie_agent.sim.hub.roofline import (
     coupled_hbm_mbu,
     dram_service,
@@ -61,6 +61,7 @@ from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime.exposed_observer import ServiceGrantObserver
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.prediction.values import typed_value
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay
 from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
 from mindie_agent.sim.schema.step import StepRequest
@@ -241,8 +242,12 @@ def test_directional_dram_uses_admitted_service_and_runs():
 
 def test_qfa_port_layout_survives_abi_lowering():
     port = TensorPortContract("q_descale", "N2TGD", DTypeCode.FP8_E8M0, (1, 4, 8, 2, 2), (1, 4, 8, 2, 2), 128, 128)
-    sig, = _abi_ports(({"layout_kind": "N2TGD"},), (port,))
-    nd, = _abi_ports(({"layout_kind": "ND"},), (replace(port, storage_format="ND"),))
+    value = typed_value(
+        producer="qfa", output=port.port_name, dtype=port.dtype, shape=port.logical_shape,
+        role="scale", source="qfa", layout_kind="N2TGD",
+    )
+    sig, = abi_ports((value,), (port,))
+    nd, = abi_ports((replace(value, layout_kind="ND"),), (replace(port, storage_format="ND"),))
     assert sig.layout == "N2TGD" and nd.layout == "ND"
 
 

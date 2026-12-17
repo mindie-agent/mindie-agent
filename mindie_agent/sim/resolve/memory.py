@@ -29,6 +29,7 @@ from typing import Final
 from mindie_agent.sim.spec.diagnostics import invalid_value_error
 from mindie_agent.sim.spec.overrides import UNSET, Maybe, is_set
 
+from . import modes
 from .scenario import ResolvedScenario
 
 BYTES_PER_MIB: Final[int] = 1024 * 1024
@@ -98,7 +99,7 @@ def _resolve_target_kv_tokens(
     if is_set(wl.concurrency) and is_set(wl.prompt_tokens):
         out_tokens = (
             0
-            if scenario.serving.deployment_role == "pd_prefill"
+            if scenario.serving.deployment_role == modes.DeploymentRole.PD_PREFILL.value
             else (wl.output_tokens if is_set(wl.output_tokens) else 0)
         )
         per_dp = math.ceil(wl.concurrency / scenario.parallel.dp)

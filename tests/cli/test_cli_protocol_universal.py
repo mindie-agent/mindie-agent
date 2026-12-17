@@ -256,11 +256,6 @@ def test_schema_warm_execution_under_5ms_budget(
         (["workflow", "status", "nonexistent", "--json"], ExitCode.USAGE_ERROR, "CAMPAIGN_NOT_FOUND"),
         (["workflow", "inspect", "nonexistent", "--json"], ExitCode.USAGE_ERROR, "CAMPAIGN_NOT_FOUND"),
         (["workflow", "calibrate-stack", "--profile", "quick", "--dry-run", "--json"], ExitCode.OK, None),
-        (
-            ["workflow", "profile-capture", "--mode", "msprof", "--dry-run", "--json"],
-            ExitCode.USAGE_ERROR,
-            "MISSING_CAPTURE_COMMAND",
-        ),
     ],
 )
 def test_readonly_and_fast_paths_perform_zero_disk_writes(

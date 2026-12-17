@@ -27,7 +27,7 @@ from ..core.outcome import Deadline, PreconditionError
 from ..core.platform import _notify_degraded
 from ..core.process import ProcessSpec, run_owned
 from ..core.sqlite import SqlitePolicy, open_database
-from .api import DEFAULT_MAX_COMPILE_SLOTS
+from .api import DEFAULT_MAX_COMPILE_SLOTS, MAX_HEARTBEAT_TTL_S
 from .npu_smi_parser import HbmFallbackSample, parse_npu_smi
 from .python_selector import compute_build_jobs
 
@@ -664,12 +664,13 @@ def handle_request(
         hb_ttl = _pos_finite(req.get("heartbeat_ttl_s"), 120.0)
         q_ttl = _pos_finite(req.get("queue_ttl_s"), 3600.0)
         est_dur = _pos_finite(req.get("estimated_duration_s"), 3600.0)
-        if hb_ttl is None or q_ttl is None or est_dur is None:
-            bad_k = "heartbeat_ttl_s" if hb_ttl is None else ("queue_ttl_s" if q_ttl is None else "estimated_duration_s")
+        if hb_ttl is None or q_ttl is None or est_dur is None or hb_ttl > MAX_HEARTBEAT_TTL_S:
+            bad_k = "heartbeat_ttl_s" if (hb_ttl is None or hb_ttl > MAX_HEARTBEAT_TTL_S) else ("queue_ttl_s" if q_ttl is None else "estimated_duration_s")
+            bound = f"in (0, {MAX_HEARTBEAT_TTL_S:g}]" if bad_k == "heartbeat_ttl_s" else "> 0"
             return {
                 "ok": False, "error_code": "lease_ttl_invalid",
-                "message": f"{bad_k} must be a finite number > 0 (got {req.get(bad_k)!r})",
-                "remediation": "Pass a positive finite TTL/duration in seconds (e.g. --ttl 120).",
+                "message": f"{bad_k} must be a finite number {bound} (got {req.get(bad_k)!r})",
+                "remediation": f"Pass --ttl <= {MAX_HEARTBEAT_TTL_S:g}s; use `mindie-agent lease run` for auto-heartbeat & auto-release.",
             }
         if mode == "compile":
             slots = req.get("compile_slots")
@@ -800,7 +801,7 @@ def handle_request(
                     return fail("device_mismatch", coordination_epoch=ep)
             if act == "heartbeat":
                 ttl = _pos_finite(req.get("heartbeat_ttl_s"), row["heartbeat_ttl_s"])
-                if ttl is None:
+                if ttl is None or ttl > MAX_HEARTBEAT_TTL_S:
                     return fail("lease_ttl_invalid", coordination_epoch=ep)
                 _up(q, lid, heartbeat_ttl_s=ttl, last_heartbeat_at=t, expires_at=t + ttl)
             else:

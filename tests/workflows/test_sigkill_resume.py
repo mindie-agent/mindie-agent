@@ -66,7 +66,7 @@ def _worker_script() -> str:
             for i in range(1, 7)
         )
         spec = CampaignSpec(
-            workflow_type=WorkflowType.PROFILE_CAPTURE,
+            workflow_type=WorkflowType.CALIBRATE_STACK,
             campaign_id=campaign_id,
             env_fingerprint_id="env-sigkill-test-0011223344556677",
             units=units,

@@ -104,7 +104,7 @@ def _decode_req(sequences: tuple[int, ...]) -> DecodeRequest:
 def _run(spec: SimulationSpec, request: DecodeRequest) -> tuple[PhysicalKernelPlan, ModelingExecution, ModelingReport]:
     compiled = compile_modeling_step(spec, request)
     plan = compiled.physical_plan
-    receipt, execution = record_plan_execution(plan, compiled.bridge.request.scope)
+    receipt, execution = record_plan_execution(plan, compiled.compiled.build_result.request.scope)
     report = build_modeling_report(execution)
     assert report.t_sim_ns == receipt.summary.step_span_ns > 0
     assert check_bounds(execution, report.bounds)
@@ -193,6 +193,7 @@ def test_ep_dispatch_combine_wire_and_quant_scale_conservation() -> None:
     assert _wire_tx_rx(disp_leaf) == (remote_b1 * mx_disp_row + status_bytes,) * 2
     assert _wire_tx_rx(comb_leaf) == (remote_b1 * mx_comb_row,) * 2
     scale_port = next(p for p in disp_op.output_ports if p.port_name == "activation_scales")
+    assert disp_op.spec.kind == "moe_dispatch"
     assert scale_port.payload_bytes == disp_op.spec.activation_scale_bytes == 10 * mx_scale
 
     plan_bf, ex_bf, rep_bf = _run_a5((1, 1), quant="bf16", batch=1)
@@ -234,13 +235,37 @@ def test_active_experts_and_asymmetric_imbalance_in_bounds() -> None:
 
 
 def test_padded_tail_rows_capture_and_right_to_tp_in_bounds() -> None:
-    # ACLGraph capture bucket padding (B=3 eager vs B=3 captured bucket=4): +1 padded tail row enters l_hw.
+    # Capture pads three live rows to four. Check the affected resource
+    # cuts directly, since a different pipe can set the global bound.
     plan_e, ex_e, rep_e = _run_a5((3, 3), batch=16, capture="none")
     plan_c, ex_c, rep_c = _run_a5((3, 3), batch=16, capture="full")
-    d_delta = _op_leaf(plan_c, ex_c, 0, "s0.l0.dispatch")[1].program.total_work.hbm_read_bytes - _op_leaf(plan_e, ex_e, 0, "s0.l0.dispatch")[1].program.total_work.hbm_read_bytes
-    assert d_delta == 2 * _H
+    eager, eager_leaf = _op_leaf(plan_e, ex_e, 0, "s0.l0.dispatch")
+    captured, captured_leaf = _op_leaf(plan_c, ex_c, 0, "s0.l0.dispatch")
+    # MC2 V3 reads the BF16 hidden row and the INT32 expert IDs for every
+    # router row, including the padded tail. Only live slots are routed.
+    for op, rows in ((eager, 3), (captured, 4)):
+        hidden, ids = op.input_ports[:2]
+        assert hidden.logical_shape == (rows, _H) and hidden.payload_bytes == rows * _H * 2
+        assert ids.logical_shape == (rows, _TOP_K) and ids.payload_bytes == rows * _TOP_K * 4
+    remote = 3 * _TOP_K // 2
+    dispatch_bytes = remote * _a5_framed_row_bytes(_H, _H // 32, is_dispatch=True)
+    status_bytes = _EXPERTS // 2 * _STATUS_REC
+    assert _wire_tx_rx(eager_leaf) == _wire_tx_rx(captured_leaf) == (dispatch_bytes + status_bytes,) * 2
+    d_delta = captured_leaf.program.total_work.hbm_read_bytes - eager_leaf.program.total_work.hbm_read_bytes
+    assert d_delta == 2 * _H + 4 * _TOP_K
     assert _op_leaf(plan_c, ex_c, 0, "s0.l0.unpack")[1].program.total_work.hbm_write_bytes > _op_leaf(plan_e, ex_e, 0, "s0.l0.unpack")[1].program.total_work.hbm_write_bytes
-    assert rep_c.bounds.l_hw_global_ns > rep_e.bounds.l_hw_global_ns
+    for execution, report in ((ex_c, rep_c), (ex_e, rep_e)):
+        bounds = report.bounds
+        assert check_bounds(execution, bounds)
+        assert bounds.l_hw_global_ns == max(r.hardware_ns for r in bounds.resources)
+    eager_rows = {r.row_name: r for r in rep_e.bounds.resources}
+    capture_rows = {r.row_name: r for r in rep_c.bounds.resources}
+    for die in (0, 1):
+        for pipe in ("hbm_write", "mte3", "vector"):
+            resource = f"die:{die}:{pipe}"
+            assert capture_rows[resource].hardware_ns > eager_rows[resource].hardware_ns
+        host = f"die:{die}:host_dispatch"
+        assert capture_rows[host].installed_ns < eager_rows[host].installed_ns
 
     # right_to_tp padded tail rows (A3 TP=4 EP=4: tokens=4 vs tokens=5 padded to 8 doubles AlltoAll volume).
     _, ex_t4, rep_t4 = _run_a3((4,), comm="alltoall")
@@ -267,7 +292,14 @@ def test_shared_stream_and_fused_mc2_transport_conservation() -> None:
 
     base_s, mso_s = steps["baseline"], steps["shared_stream"]
     assert len(base_s.streams) == 1 and len(mso_s.streams) == 2
-    assert mso_s.span_ns < base_s.span_ns and mso_s.fixed_work_lower_ns == base_s.fixed_work_lower_ns
+    assert mso_s.fixed_work_lower_ns == base_s.fixed_work_lower_ns
+    assert mso_s.gaps.capacity_ns == base_s.gaps.capacity_ns
+    # Changing launch order moves dependency stalls and contention without
+    # changing any transmitted frame. Account for the signed wall-time delta.
+    gain = next(t.decision.net_gain_ns.value for t in cmp_res.trials if t.step.name == "shared_stream")
+    assert gain == base_s.span_ns - mso_s.span_ns == base_s.gaps.total_ns - mso_s.gaps.total_ns
+    assert mso_s.gaps.contention_ns > base_s.gaps.contention_ns
+    assert mso_s.gaps.dependency_ns != base_s.gaps.dependency_ns
     base_tr = {(h.symbol, h.dram_read_bytes, h.dram_write_bytes, h.hccl_bytes) for h in base_s.hotspots if h.work_class == WorkClass.TRANSPORT}
     mso_tr = {(h.symbol, h.dram_read_bytes, h.dram_write_bytes, h.hccl_bytes) for h in mso_s.hotspots if h.work_class == WorkClass.TRANSPORT}
     assert base_tr == mso_tr

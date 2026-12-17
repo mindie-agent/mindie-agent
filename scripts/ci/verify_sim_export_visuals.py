@@ -172,7 +172,7 @@ def build_fixture(*, admission_mode: SimulationAdmissionMode) -> ExportBundle:
     scenario = resolve_scenario(spec, enforce_production_admission=False)
     step = resolve_step(scenario, DecodeRequest(bs=1, ctx=2048))
     compiled = admit_and_compile_step(step, evaluate=False)
-    bridge_req = compiled.build_result.bridge.request
+    bridge_req = compiled.build_result.request
     origin, execution = record_plan_execution(compiled.physical_plan, scope=bridge_req.scope)
     modeling = build_modeling_report(execution)
     bundle = project_sealed_winner(

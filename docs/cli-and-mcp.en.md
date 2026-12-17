@@ -15,8 +15,8 @@ Exposing over a hundred infrastructure subcommands inside MCP `tools/list` would
 flowchart LR
   User["Developer / AI Coding Host"]
   MCP["Resident MCP Gateway<br/>mindie-agent mcp serve<br/>(11 Core Tools · Zero-Binding)"]
-  CLI["On-Demand Lazy CLI<br/>mindie / mindie-agent<br/>(23 Subcommand Groups · Fast Cold Start)"]
-  KB["Four-Tier Graded Knowledge<br/>(535 Units · 9 Domains)"]
+  CLI["On-Demand Lazy CLI<br/>mindie / mindie-agent<br/>(24 Subcommand Groups · Fast Cold Start)"]
+  KB["Four-Tier Graded Knowledge<br/>(542 Units · 9 Domains)"]
   Remote["Remote Ascend Fleet & Containers<br/>(SSH Files / Patches / Jobs / Leases)"]
   Engines["Performance & Diagnostic Engines<br/>(sim · profiler · dbg · check · exp)"]
 
@@ -29,13 +29,13 @@ flowchart LR
 | Surface | Design Role | When to Use |
 | --- | --- | --- |
 | **Aggregated MCP Gateway** (`mindie-agent mcp serve`) | **Zero-Binding MCP Invocation** + **Silent Default-On Progressive Disclosure** | Query Ascend engineering memory and read, edit, patch, search, or execute background jobs on remote NPU servers and containers across all 8 supported AI coding hosts |
-| **Unified Lazy CLI** (`mindie` / `mindie-agent`) | 23 canonical subcommands + 6 short aliases with universal `--json` and `--schema` introspection | Provision hosts/containers, acquire conflict-free NPU leases via `HostQueue`, run the Five-Layer Causal Modeling Pipeline (`sim`), analyze `msprof` traces in place (`profiler`), triage faults (`dbg`), record experiments (`exp`), and load worker tool guides progressively (`guide`) |
+| **Unified Lazy CLI** (`mindie` / `mindie-agent`) | 24 canonical subcommands + 6 short aliases with universal `--json` and `--schema` introspection | Provision hosts/containers, acquire conflict-free NPU leases via `HostQueue`, run the Five-Layer Causal Modeling Pipeline (`sim`), analyze `msprof` traces in place (`profiler`), triage faults (`dbg`), record experiments (`exp`), and load worker tool guides progressively (`guide`) |
 
 ---
 
 ## Natural-Language Recipes: What to Ask Your AI Agent
 
-No slash commands or activation prompts are required after installation. Open **Claude Code, OpenAI Codex CLI, Google Antigravity, Kimi CLI, OpenCode, DSH, WorkBuddy, or OMP** and ask naturally:
+No slash commands or activation prompts are required after installation. Open **Claude Code, OpenAI Codex CLI, Google Antigravity, Kimi CLI, OpenCode, DSH, WorkBuddy, OMP, or ZCode** and ask naturally:
 
 | What You Ask Your Agent | What Happens Under the Hood | What You Get Back |
 | --- | --- | --- |
@@ -47,12 +47,12 @@ No slash commands or activation prompts are required after installation. Open **
 
 ---
 
-## MCP Tool Catalog & Eight-Host Dialect Mapping
+## MCP Tool Catalog & Nine-Host Dialect Mapping
 
 Host integrations launch the MCP gateway automatically through the Stable Entry Shim, and custom MCP clients can invoke it directly:
 
 ```bash
-mindie-agent mcp serve [--host <codex|cc|agy|dsh|kimi|wb|oc|omp>] [--surface <all|remote|kb|workflow>]
+mindie-agent mcp serve [--host <codex|cc|agy|dsh|kimi|wb|oc|omp|zcode>] [--surface <all|remote|kb|workflow>]
 # Inspect the CLI option schema with zero side effects
 mindie-agent mcp --schema
 ```
@@ -64,12 +64,12 @@ Combine multiple surfaces with commas when needed (for example, `--surface all,w
 - `all` *(default)*: Exposes **2 Four-Tier Graded Knowledge tools** + **9 remote NPU development tools** (**11** resident tools total).
 - `kb`: Exposes only `kb_query` and `kb_explain` for lightweight local Ascend Q&A.
 - `remote`: Exposes only the 9 remote file, search, shell, and background-job primitives.
-- `workflow` *(opt-in, `445 B` schema)*: Adds `mindie_workflow` to start, inspect, resume, reconcile, or abort resumable campaigns (`profile-capture`, `calibrate-stack`, `model-ceiling`, `model-advisor`), and to invoke bounded causal simulation and chunked artifact reads (`workflow: "sim"`).
+- `workflow` *(opt-in, `< 450 B` schema)*: Adds `mindie_workflow` to start, inspect, resume, reconcile, or abort resumable hardware stack calibration (`calibrate-stack`), and to invoke bounded causal simulation and chunked artifact reads (`workflow: "sim"`).
 - **Admin & Interrupt Channels**: Setting `MINDIE_MCP_EXPOSE_ADMIN=1` exposes `remote_admin` (`probe`, `auth_status`, `artifact_pull`, `artifact_push` — passwords strictly prohibited). Codex CLI's native 3-second `Interrupt` hook invokes the inline `mindie_interrupt` control handler without adding entries to `tools/list`.
 
 ### Invoking Causal Simulation (`sim`) & Bounded Artifact Reads via `mindie_workflow`
 
-With `--surface workflow` or `--surface all,workflow` enabled, agents invoke the causal simulator directly through `mindie_workflow` (`action: "start"`, `workflow: "sim"`, omitting `campaign_id`). Supported `params.subcommand` values map 1:1 to the 7 canonical CLI subcommands — `explain`, `predict`, `compare`, `reconcile`, `sweep`, `catalog` (optional positional `params.name`), `calibrate` — plus read-only chunked artifact retrieval `read_artifact`. Remaining CLI options map to `snake_case` scalar keys in `params` (boolean switches set to `true`; repeatable parameters `arm`, `combine`, `override`, and `fit` accept non-empty string arrays). The server injects `--json` automatically and blocks host-side output/control keys (`out`, `output`, `receipt`, `schema`, `help`).
+With `--surface workflow` or `--surface all,workflow` enabled, agents invoke the causal simulator directly through `mindie_workflow` (`action: "start"`, `workflow: "sim"`, omitting `campaign_id`). Supported `params.subcommand` values map 1:1 to the 8 canonical CLI subcommands — `explain`, `predict`, `compare`, `reconcile`, `sweep`, `catalog` (optional positional `params.name`), `calibrate`, `ceiling` — plus read-only chunked artifact retrieval `read_artifact`. Remaining CLI options map to `snake_case` scalar keys in `params` (boolean switches set to `true`; repeatable parameters `arm`, `combine`, `override`, and `fit` accept non-empty string arrays). The server injects `--json` automatically and blocks host-side output/control keys (`out`, `output`, `receipt`, `schema`, `help`).
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mindie_workflow","arguments":{"action":"start","workflow":"sim","params":{"subcommand":"sweep","model":"qwen3-8b","hardware":"a3","num_devices":8,"tp_grid":"1,2,4","mode":"step","admission_tier":"structural_probe","budget_s":60,"allow_slow_local":true}}}}
@@ -91,7 +91,7 @@ Each `read_artifact` call verifies the full-file `SHA-256` before returning up t
 
 Each AI coding host uses its own naming and casing conventions for native local tools. During `initialize`, MindIE-Agent resolves the active host and binds a pure-function dialect adapter so remote NPU tools feel **identical to the host's built-in local tools**:
 
-| Operation | `canonical`<br/>(`dsh`, `oc`, `omp`) | `claude_wb`<br/>(`cc`, `wb`) | `agy`<br/>(`agy`) | `codex`<br/>(`codex`) | `kimi`<br/>(`kimi`) | Purpose |
+| Operation | `canonical`<br/>(`dsh`, `oc`, `omp`) | `claude_wb`<br/>(`cc`, `wb`, `zcode`) | `agy`<br/>(`agy`) | `codex`<br/>(`codex`) | `kimi`<br/>(`kimi`) | Purpose |
 | --- | --- | --- | --- | --- | --- | --- |
 | **KB Search** | `kb_query` | `kb_query` | `kb_query` | `kb_query` | `kb_query` | Search Four-Tier Graded Knowledge cards by SoC, CANN, or framework conditions |
 | **KB Read** | `kb_explain` | `kb_explain` | `kb_explain` | `kb_explain` | `kb_explain` | Read full knowledge unit bodies and prerequisite `L1` axiom closures by ref |
@@ -106,7 +106,7 @@ Each AI coding host uses its own naming and casing conventions for native local 
 | **Remote Job** | `remote_job` | `remote_Task` | `remote_manage_task` | `remote_write_stdin` | `remote_Task` | Check status, stream incremental output, send `stdin`, or stop background jobs |
 | **Job Handle Key** | `job_id` | `task_id` | `TaskId` | `session_id` | `task_id` | Dialect-native handle field returned for background jobs |
 
-> **Unified `target` Addressing**: `target` is optional on every remote tool (defaulting to your active registered host/container) and accepts either a registered alias (`a3-dev`) or an inline spec `[user@]host:port[/container][:cwd]` (for example, `root@192.0.2.10:22/vllm-dev:/workspace`).
+> **Unified `target` Addressing**: `target` is optional on every remote tool (defaulting to your active registered host/container) and accepts a registered alias (`a3-dev`), a bare-host override (`a3-dev-host`, bypassing any default container bound to the alias), a container override (`a3-dev/<container>`), or an inline spec `[user@]host:port[/container][:cwd]` (for example, `root@192.0.2.10:22/vllm-dev:/workspace`).
 
 Omit `target` only when a default is configured. Otherwise supply an authorized alias or an explicit host and port. Use local tools for local files.
 
@@ -132,13 +132,13 @@ The package installs two identical entrypoints — `mindie-agent` and its shorth
 
 | Command | Subcommands & Key Flags | Purpose |
 | --- | --- | --- |
-| `mindie install` | `--host auto\|all\|<csv>`, `--dry-run`, `--upgrade`, `--airgap`, `--bundle-dir`, `--wheelhouse-dir`, `--corpora`, `--ca-bundle`, `--index-url`, `--no-uv`, `--skip-corpora`, `--privacy`, `--surface`, `--json` | Install or repair the isolated runtime slot and all 8 AI coding host integrations |
+| `mindie install` | `--host auto\|all\|<csv>`, `--dry-run`, `--upgrade`, `--airgap`, `--bundle-dir`, `--wheelhouse-dir`, `--corpora`, `--ca-bundle`, `--index-url`, `--no-uv`, `--skip-corpora`, `--privacy`, `--surface`, `--json` | Install or repair the isolated runtime slot and all 9 AI coding host integrations |
 | `mindie uninstall` | `--host all\|<csv>`, `--purge-data`, `--dry-run`, `--json` | Cleanly unregister host shims and optionally remove local config/corpora |
 | `mindie update` | `status \| check \| apply \| rollback` (`--airgap`, `--bundle-dir`, `--repair`, `--force`, `--json`) | Manage **Dual-Slot Atomic Upgrade & Rollback**, channel checks, and in-place repairs |
 | `mindie doctor` | `--remote`, `--network`, `--json` | **Zero-disk-write** health audit for local runtime slots, remote SSH targets, and corporate proxies/CAs |
 | `mindie sharing` | `status \| set <tier> \| allow-root <path> \| revoke-root <path> \| revoke` (`--json`) | Inspect or configure the 5 privacy consent tiers and authorized project root allowlists |
 | `mindie mcp` | `serve [--host <id>] [--surface <csv>]`, `--schema` | Run the aggregated stdio MCP gateway |
-| `mindie guide` | `list \| show <topic>` (`bootstrap \| profile \| model \| stack \| replay \| verify`, `--json`, `--schema`) | **Zero-disk-write** progressive loader for autonomous bootstrap, profiling, roofline modeling, full-stack open-source CANN/HCCL/IR discovery, replay, and verification guides (identical across all 8 hosts) |
+| `mindie guide` | `list \| show <topic>` (`bootstrap \| profile \| model \| stack \| replay \| verify`, `--json`, `--schema`) | **Zero-disk-write** progressive loader for autonomous bootstrap, profiling, roofline modeling, full-stack open-source CANN/HCCL/IR discovery, replay, and verification guides (identical across all 9 hosts) |
 | `mindie version` | `--version`, `-V`, `--json`, `--schema` | Print the package version or a structured `mindie.result/1` envelope |
 | `mindie help` | `help [subcommand]`, `--help`, `-h` | Display global or subcommand help |
 
@@ -146,10 +146,10 @@ The package installs two identical entrypoints — `mindie-agent` and its shorth
 
 | Command | Subcommands & Key Flags | Purpose |
 | --- | --- | --- |
-| `mindie remote` | `auth (setup\|status\|forget)`, `probe`, `artifact (manifest\|pull\|push)`, `validate`, `read`, `write`, `edit`, `apply-patch`, `glob`, `grep`, `ls`, `bash`, `job` | Manage SSH key profiles, stream large artifacts, and invoke remote file/shell/job primitives |
+| `mindie remote` | `auth (setup\|status\|forget)`, `probe`, `artifact (manifest\|pull\|push)`, `validate`, `read`, `write`, `edit`, `apply-patch`, `glob`, `grep`, `ls`, `bash`, `job` (`--host-only` / `--container <name>`) | Manage SSH key profiles, stream large artifacts, and invoke remote file/shell/job primitives with explicit bare-host or container overrides |
 | `mindie host` | `add \| list \| show \| remove \| set-default \| auth \| mesh \| migrate` | Manage the `machines.json` fleet registry, build parallel N-node SSH meshes, and migrate legacy configs |
 | `mindie probe` | `[alias]`, `--all`, `--refresh`, `--timeout`, `--json` | Concurrently probe Ascend 910B (A2), 910C (A3 dual-Die), and 950DT (A5) topology and free HBM |
-| `mindie container` | `create \| bind \| inspect \| remove` (`--framework vllm-ascend\|mindie\|mindie-sd\|xllm\|generic`, `--device-ids`, `--shm-size`) | Provision, fast-reuse, or bind Ascend development containers in 1 SSH round-trip |
+| `mindie container` | `list \| create \| bind \| inspect \| remove` (`--framework vllm-ascend\|mindie\|mindie-sd\|xllm\|generic`, `--mount/-v`, `--no-bind`, `--device-ids`, `--shm-size`) | List, provision (default `--privileged` with automatic Ascend driver/firmware/toolchain mounts), fast-reuse, or bind Ascend development containers (`--no-bind` preserves default routing) |
 | `mindie lease` | `acquire \| status [--all] \| list \| heartbeat \| release \| run [--service-port auto[:N] --wait S] \| compile \| gang \| reclaim` (`--host-state-dir`) | Acquire single-host NPU dies (anti-fragmentation buddy placement + multi-port `--service-port auto[:N]`), 0-NPU compile slots, or multi-host gang leases via `HostQueue`; `status` returns compact active/queued leases by default (`--all` for history); enforces 3-tier health admission (`OK > Warning > Alarm` admissible with tier priority, `Critical/Fault/Error/Offline` hard-rejected) and fail-closed TTL validation |
 
 ### 3. Knowledge Base, Preflight & Zero-Context Diagnostics
@@ -166,12 +166,65 @@ The package installs two identical entrypoints — `mindie-agent` and its shorth
 
 | Domain | Command *(Aliases)* | Subcommands & Key Flags | Purpose |
 | --- | --- | --- | --- |
-| **Simulator** | `mindie sim` | `explain \| predict \| compare \| reconcile \| sweep \| catalog \| calibrate` | Pure-CPU **single-graph sovereign causal simulator** (51 model configs + 90 curated checkpoints + 5 workload profiles): unified `--from-script` (`from_launch()`), `--format text\|md\|json`, atomic `--out`, `--json`, `--stdout-only`, `--schema`, structured `SimDiagnosticError`, and ordered trace reconciliation |
+| **Simulator** | `mindie sim` | `explain \| predict \| compare \| reconcile \| sweep \| catalog \| calibrate \| ceiling \| formula-score` | Pure-CPU **single-graph sovereign causal simulator** (51 model configs + 90 curated checkpoints + 5 workload profiles): unified `--from-script` (`from_launch()`), `--format text\|md\|json`, atomic `--out`, `--json`, `--stdout-only`, `--schema`, structured `SimDiagnosticError`, ordered trace reconciliation, and stateless multi-SKU/PD Pareto `ceiling` solver |
+| **MegaKernel** | `mindie kernel` | `scaffold \| check \| build \| verify` | Plan model batches offline, check Direct-ELF builds and require silicon efficiency, stage overlap, standalone benchmarks and schedule comparisons for promotion |
 | **Profiler** | `mindie profiler` (`prof`) | `capture \| analyze \| compare \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| export-raw \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | Controlled `msprof` / `torch_npu` steady-state capture, **Remote In-Place Streaming Analysis** (strictly read-only single-statement `sql` guard with fail-closed limit overflow), full 56-model `export-sim-case`, P15/P18 and L0 operator microbenchmarks, and headerless operator C-ABI lookup |
-| **Experiment** | `mindie exp` | `init \| task \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | Scientific optimization ledger with source fingerprinting, simulation pre-screening, 4-stage AB/BA gates, structured `EXPERIMENT_NOT_FOUND` responses, and one-command KB promotion |
-| **Workflow** | `mindie workflow` (`wf`) | `profile-capture \| calibrate-stack \| model-advisor \| model-ceiling` (`--budget-s`, `--allow-slow-local`, `--resume`) and `status \| list \| inspect \| resume \| reconcile \| abort` | Crash-recoverable SQLite-backed campaigns: `model-ceiling` supports budgeted sweeps with partial resume receipts, and `model-advisor` performs zero-NPU checkpoint scans to publish canonical serving plans and launch bundles |
+| **Experiment** | `mindie exp` | `init \| task \| journal \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | Scientific optimization ledger with multi-island hypothesis search journal (`journal` premise invalidation/re-opening & Critic gate), source fingerprinting, simulation pre-screening, 4-stage AB/BA gates, and one-command KB promotion |
+| **Workflow** | `mindie workflow` (`wf`) | `calibrate-stack` and `status \| list \| inspect \| resume \| reconcile \| abort` | Crash-recoverable SQLite-backed stack calibration (`calibrate-stack`) with stage resume, reconciliation, SHA-256 bundle sealing, and cooperative abort; capture and deployment planning live directly on composable primitives (`profiler`, `check checkpoint`, `sim ceiling`) |
 
-> **7 Canonical `mindie sim` Subcommands**: `explain` (bidirectional `Spec -> Policy -> Op -> Kernel -> Bottleneck` causal attribution with `--spec-field`, `--kernel-id`, `--bottleneck`, and `--against-trace`), `predict` (single-step `--step` default or `--service` TTFT/TPOT/throughput prediction), `compare` (controlled counterfactual `--arm` / `--combine` / `--interventions` comparison), `reconcile` (predicted kernels vs. observed `--trace` CSV/JSON or 4-layer `--case`/`--capture`/`--kernel-csv` captures), `sweep` (`--tp-grid`..`--graph-capture-grid`, `--mode step|service`, `--rank-by`, `--budget-s`, `--allow-slow-local`, preserving OOM & failure records), `catalog` (`[name]`, `--models`, `--hardware`, `--presets`, `--quant`, `--search`), and `calibrate` (`--sku`, `--bundle`, `--fit`, `--campaign-id`). Both `mindie doctor` and `mindie diag status` inspect GitHub CLI `hosts.yml` purely read-only (zero `gh` subprocesses, zero disk writes).
+> **9 Canonical `mindie sim` Subcommands**: `explain` (bidirectional `Spec -> Policy -> Op -> Kernel -> Bottleneck` causal attribution with `--spec-field`, `--kernel-id`, `--bottleneck`, and `--against-trace`), `predict` (single-step `--step` default or `--service` TTFT/TPOT/throughput prediction), `compare` (controlled counterfactual `--arm` / `--combine` / `--interventions` comparison), `reconcile` (predicted kernels vs. observed `--trace` CSV/JSON or 4-layer `--case`/`--capture`/`--kernel-csv` captures), `sweep` (`--tp-grid`..`--graph-capture-grid`, `--override-grid`, `--mode step|service`, `--rank-by`, `--budget-s`, `--allow-slow-local`, preserving OOM & failure records), `catalog` (`[name]`, `--models`, `--hardware`, `--presets`, `--quant`, `--search`), `calibrate` (`--sku`, `--bundle`, `--fit`, `--campaign-id`), `ceiling` (stateless multi-SKU / colocated-vs-PD Pareto frontier solver, 4D efficiency decomposition, and `< 8 KB` `agent_brief`), and `formula-score` (per-kernel resource floors, calibrated projections and measurement gates). Both `mindie doctor` and `mindie diag status` inspect GitHub CLI `hosts.yml` purely read-only (zero `gh` subprocesses, zero disk writes).
+
+### Offline MegaKernel work orders and promotion
+
+Repeat `--model-config` to plan several checkpoints in one command. Each batch `--quant-desc` must share a directory with exactly one supplied config. The root `scaffold_plan.json` indexes the per-model directories. Name collisions and invalid inputs stop the batch before publication.
+
+```bash
+mindie-agent kernel scaffold --model-config "$model/config.json" \
+  --quant-desc "$model/quant_model_description.json" --sku Ascend950DT_9582 --out "$orders" --json
+mindie-agent kernel verify --bundle "$bundle" --bench-mode steady \
+  --timings "$timings" --physics "$bundle/physics.json" --json
+```
+
+Choose a new or empty output directory. To batch checkpoints, repeat `--model-config`. Each `--quant-desc` must share a directory with exactly one of those configs. Omit `--quant-desc` for a native HF config. Choose `Ascend950DT_9582`, `Ascend910_9362` or `Ascend910_9382`. Decode defaults to 96 independent queries with 4096 cached tokens each. For one causal prefill use `--phase prefill --tokens 12288 --context 0`. Shorter declared context limits cap the defaults.
+
+Read the per-layer contraction and byte counts, calibration, assumptions and three proposed schedules in `scaffold_plan.json`. Assign `tracks/*_brief.md` independently. The drop-in manifest schema pins the config, scope, layers and candidate identities. Projection uses one unsharded die, cold weights and balanced routing. Check the listed terms against actual routing and cache ownership before benchmarking. Shared assets are references only.
+
+Use `pipeline.next_step` to assign the first probe. If ideal pipelining at calibrated p50 rates misses 25% overlap, check the fusion boundary (`review_fusion_boundary`). If the fastest candidate still misses a bar, check tiling and the last partial wave (`review_tile_schedule`). Otherwise benchmark individual tiles (`benchmark_tiles`). Copy `tracks/*_physics.template.json`, fill the empty fields with observations and confirm the selected schedule. If Fixpipe or Vector changes the bound, recompute L*, the dominant pipe and each projection.
+
+The second command requires a separate uninstrumented AB/BA timing run. Choose `flush` for a post-flush run. A bare `profile` checks structure only. Verification reads `physics.json` from the bundle by default. Replace every example measurement and identifier below. Supply one row for each planned (role, phase, region, bucket) in each candidate run.
+
+Write `--timings` with `KERNEL_CODEC.dumps`. A single target can use `TimingRun`. For multiple targets use `MultiRegionTimingRun` with the whole-step comparison in `overall` and one `RegionTiming` per target in `regions`. Each `candidate_us` series follows AB/BA window order. Durations must be positive and fit their enclosing windows. Each scorecard's `measured_us` must equal that target's uninstrumented median.
+
+```json
+{
+  "schema": "mindie-kernel-physics/1",
+  "run": "candidate",
+  "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "regions": [{
+    "role": "main", "phase": "decode", "region": "moe", "bucket": 96,
+    "scorecard": {
+      "regime": "hbm_bound", "l_star_us": 60, "measured_us": 100,
+      "cube_floor_us": 30, "hbm_floor_us": 60, "fixpipe_floor_us": 10, "vector_floor_us": 20,
+      "total_flops": 12000000000, "compulsory_hbm_bytes": 240000000, "ridge_point_flops_per_byte": 100
+    },
+    "stage_timings_us": [{"name": "gather", "stage_us": 85}, {"name": "cube", "stage_us": 65}],
+    "global_barrier_count": 0, "total_measured_us": 100,
+    "microkernel": {"benchmark_id": "gather-96", "kind": "gather", "floor_us": 48, "measured_us": 75},
+    "schedules": [
+      {"schedule_id": "tile", "strategy_kind": "tile_producer_consumer", "predicted_l_star_us": 60,
+       "predicted_projected_us": 95, "predicted_overlap_ratio": 0.34, "status": "selected",
+       "reason": "Local tile flags keep the next gather in flight"},
+      {"schedule_id": "queue", "strategy_kind": "persistent_work_stealing", "predicted_l_star_us": 60,
+       "predicted_projected_us": 110, "predicted_overlap_ratio": 0.27, "status": "benchmarked_loser",
+       "reason": "Queue contention exceeded the fill time saved"}
+    ]
+  }]
+}
+```
+
+Use a measured Sim `mindie-sim.formula-score/1` scorecard or the raw coordinates above. At L* < 15 µs use `launch_bound` and supply `projected_us`. The limit is 1.5 times that projection. Else the default `deepseek_strict` tier requires compute MFU ≥ 85%, HBM MBU ≥ 55%, or Fixpipe/Vector utilization ≥ 70%. `--tier standard` changes the first two bars to 80% and 50%. The experiment ledger uses the strict default.
+
+Stage times cover one instrumented window. A complete `cycle_ring` JSON object may replace `stage_timings_us`. Same-stage lane spans are unioned. Require ≥ 99% coverage, `1 − total_measured_us / sum(stage_us) >= 0.25` by default (`--min-overlap`), and zero global barriers at producer-consumer handoffs. More than one barrier and > 25% exposed non-dominant time independently fail. Benchmark standalone Cube MFU ≥ 80% or gather MBU ≥ 60% before fusion. Model at least two distinct schedules, select one non-serial candidate and record each reason. Inspect `physics_failures` even when relative speed improves.
 
 ### Checks before hardware optimization
 
@@ -181,7 +234,7 @@ The package installs two identical entrypoints — `mindie-agent` and its shorth
 
 ### Handing optimization tasks between hosts
 
-Load `mindie-optimize` on demand. Handle one hypothesis directly. With an existing diagnosis, inspect traces and code or prepare a patch without initializing a campaign or registering tasks. When authorized, use native workers for independent hypotheses. Keep coupled changes to kernels, scheduling and settings with one worker. The parent owns priorities, device budget, leases and acceptance.
+Load `mindie-swarm` only on explicit user invocation (such as `/mindie-swarm` or `$mindie-swarm`). Handle one hypothesis directly. With an existing diagnosis, inspect traces and code or prepare a patch without initializing a campaign or registering tasks. When authorized, use native workers for independent hypotheses. Keep coupled changes to kernels, scheduling and settings with one worker. The parent owns priorities, device budget, leases and acceptance.
 
 **Reuse a working baseline.** Start with the trace of an existing launch that meets the target constraints. Otherwise look for measurements on the same model, then check the matching vLLM-Ascend revision under `docs/source/tutorials/models/`, `recipes/models/` or `recipes/overlays/`. Read an overlay with its base recipe and hardware variant. When borrowing from another model, choose one reference by hardware, software stack, topology, serving mode, traffic and executed paths. Preserve target weights, precision and model-specific settings. Check memory, active paths and a representative request. Reference measurements apply only to the original workload.
 
@@ -322,9 +375,10 @@ mindie exp task recover --campaign decode --task pack --output recovered.patch -
 ### `mindie sim` & Workflow Execution Contracts (Uniform I/O, Diagnostics & Host Safety)
 
 - **Sole Zero-Execution Launch Importer (`--from-script` / `from_launch()`) & Orthogonal Overrides**: `explain`, `predict`, `compare`, `reconcile`, and `sweep` share one orthogonal input surface — either `--from-script <path|->` parsed statically by `from_launch()` (supporting `vllm serve` / `vllm-ascend`, `sglang`, `mindie-service`, `serve.sh`, JSON/YAML manifests, and Profiler `capture_meta` with zero shell execution and explicit disposition of every unconsumed flag) or `--model` + `--hardware` combined with parallel, runtime, optimization, speculation, workload flags, and repeatable `--override KEY=VALUE` canonical overrides.
-- **Uniform Output Rendering & Read-Only Zero-Spill Mode**: All 7 subcommands support `--format text|md|json` (one-screen text, Markdown, or JSON), atomic file output via `--out <path>`, canonical `mindie.result/1` envelopes via `--json`, strict zero-write/zero-spill execution via `--stdout-only` (suppressing `--out` and spill files), and zero-I/O `mindie-cli-schema/1` introspection via `--schema`.
+- **Uniform Output Rendering & Read-Only Zero-Spill Mode**: All 9 subcommands support `--format text|md|json` (one-screen text, Markdown, or JSON), atomic file output via `--out <path>`, canonical `mindie.result/1` envelopes via `--json`, strict zero-write/zero-spill execution via `--stdout-only` (suppressing `--out` and spill files), and zero-I/O `mindie-cli-schema/1` introspection via `--schema`.
+- `mindie sim formula-score --formula-json kernel.json --hardware Ascend950DT_9582 --measured-us 330 --tier deepseek_strict --format json` reads [a symbolic kernel or explicit work ledger](architecture/mindie-sim.en.md#scoring-a-single-kernel-from-mathematics) on the execution host. Omit `--measured-us` for a projection. A failed gate returns the scorecard with exit code 3.
 - **Structured `SimDiagnosticError` (Exit Code `2`)**: Unknown fields, retired historical aliases (e.g., `deployment_mode` -> `workload.role`, `tpot_ms` -> `workload.tpot_slo_ms`, `tensor_parallel_size` -> `parallel.tp`), invalid values, and admission violations fail closed with exact canonical names and close-match fix guidance; under `--json`, errors map directly into `InputRepairHint` records for single-turn agent self-correction.
-- **Pre-Flight ETA Admission, `stderr`-Only Heartbeats & Partial Resume Receipts**: Before launching multi-candidate grids (`mindie sim sweep` and `mindie workflow model-ceiling`), the runtime probes cgroup-aware CPU, available RAM, swap/commit pressure, and C11 readiness, failing fast with exit code `3` (`status: "local_compute_insufficient"`, `decision: "offload_recommended"`) when local ETA exceeds `120 s` on constrained/unaccelerated hosts or memory pressure is `critical`, honoring `--budget-s <seconds>`, `--allow-slow-local`, and `MINDIE_SIM_BUDGET_S`. Progress frames (`mindie-sim-heartbeat/1`) emit strictly to `stderr` (disable via `MINDIE_DFX_HEARTBEAT=0`) with `0` stdout contamination and `<= 2 s` zero-orphan child cleanup on `SIGINT`/`SIGTERM` (exit code `130`). `mindie workflow model-ceiling --budget-s <seconds>` (including `--resume <campaign_id>`) preserves completed cells and emits `partial_budget_exceeded` / `domain_outcome: "partial"` for exact resumption.
+- **Pre-Flight ETA Admission, `stderr`-Only Heartbeats & Clean Interruption**: Before launching multi-candidate grids (`mindie sim sweep` and `mindie sim ceiling`), the runtime probes cgroup-aware CPU, available RAM, swap/commit pressure, and C11 readiness, failing fast with exit code `3` (`status: "local_compute_insufficient"`, `decision: "offload_recommended"`) when local ETA exceeds `120 s` on constrained/unaccelerated hosts or memory pressure is `critical`, honoring `--budget-s <seconds>`, `--allow-slow-local`, and `MINDIE_SIM_BUDGET_S`. Progress frames (`mindie-sim-heartbeat/1`) emit strictly to `stderr` (disable via `MINDIE_DFX_HEARTBEAT=0`) with `0` stdout contamination and `<= 2 s` zero-orphan child cleanup on `SIGINT`/`SIGTERM` (exit code `130`). `mindie workflow calibrate-stack` persists per-stage progress in `SQLite WAL` for crash-resumable hardware calibration.
 
 ### High-Frequency CLI Examples
 
@@ -365,7 +419,7 @@ For disaggregated serving, inspect the first event from `triage`. An explicit EP
 
 ## Four-Tier Graded Knowledge Retrieval & Distillation
 
-MindIE-Agent ships with a structured Ascend engineering corpus (`535` units and `117` empirical evidence files across 9 domains: `vllm-ascend`, `operators`, `infer-core`, `infer-distributed`, `infer-observability`, `infer-ops-compat`, `mindie-sd`, `xllm`, and `agent-engineering`). See the [Glossary](./glossary.en.md) for formal definitions.
+MindIE-Agent ships with a structured Ascend engineering corpus (`542` units and `117` empirical evidence files across 9 domains: `vllm-ascend`, `operators`, `infer-core`, `infer-distributed`, `infer-observability`, `infer-ops-compat`, `mindie-sd`, `xllm`, and `agent-engineering`). See the [Glossary](./glossary.en.md) for formal definitions.
 
 ### Four-Tier Graded Knowledge Units
 
@@ -467,7 +521,7 @@ The full report records each measured forward's nanosecond bounds, 0-based CSV d
 | `MINDIE_CACHE_HOME` | `$MINDIE_DATA_HOME/cache` | Same-volume cache directory for throttled update-check state and compiled C11 accelerator binaries |
 | `MINDIE_DIAGNOSTICS_ROOT` | `$MINDIE_DATA_HOME/diagnostics` | Root directory for the `4 × 1 MiB` write-redacted fault ring and lazy SQLite outbox |
 | `MINDIE_OUTPUT_FORMAT` | Unset (human-readable text) | Set to `json` to emit `mindie.result/1` JSON across CLI commands by default |
-| `MINDIE_SIM_BUDGET_S` | Unset (per-command default) | Global wall-clock budget in positive finite seconds for `mindie sim` sweeps and `workflow model-ceiling` (equivalent to `--budget-s`) |
+| `MINDIE_SIM_BUDGET_S` | Unset (per-command default) | Global wall-clock budget in positive finite seconds for `mindie sim sweep` and related grids (equivalent to `--budget-s`) |
 | `MINDIE_DFX_HEARTBEAT` | `1` (enabled) | Set to `0` to suppress `stderr` `mindie-sim-heartbeat/1` progress frames (equivalent to `--quiet`) |
 | `MINDIE_KB_FEEDS_ROOT` | Unset | Point directly at an unpacked read-only corpus tree without running `kb sync` |
 | `MINDIE_COORD_HOST_STATE_DIR` | `/var/tmp/mindie-coord/v2` | Remote state directory for the `HostQueue` daemonless lease engine |

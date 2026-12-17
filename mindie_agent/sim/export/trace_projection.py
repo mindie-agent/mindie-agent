@@ -115,7 +115,7 @@ def _coordinate(op: OperatorExportRow) -> _Coordinate:
 def _service(op: OperatorExportRow) -> str:
     kind = (op.core_type or op.task_type).upper()
     if (op.h2d_bytes or op.d2h_bytes or kind in {"SDMA", "H2D", "D2H", "DMA"}
-            or op.family == "engram_rh2d" or "host_uva" in op.op_id.lower()):
+            or op.family == "engram_rh2d" or op.implementation == "engram_uva_h2d"):
         return "SDMA"
     if (kind == "HCCL" or op.task_type.upper() == "HCCL" or op.family.lower() in COLLECTIVE_FAMILIES
             or op.ascend_kernel.lower().startswith("hccl")):
@@ -974,12 +974,22 @@ def _iter_events(
     if host_bubble_ns:
         yield from _host_bubble_events(lanes, launches.values(), device_intervals, host_bubble_ns, step_end)
     yield from _stream_events(bundle, lanes, flows)
-    for (die, _, layer), (label, start, end) in layer_brackets.items():
+    layers = (
+        (start, end, die, layer, label)
+        for (die, _, layer), (label, start, end) in layer_brackets.items()
+    )
+    for start, end, die, layer, label in sorted(layers):
         yield _span(label or f"Layer {layer}", "MSTX_Layer", lanes.device(die, _REGIONS, TID_LAYER_BRACKETS),
                     start, end, Layer=layer, Die=die)
-    for (die, _, label, region), intervals in region_intervals.items():
-        for start, end in _union(intervals):
-            yield _span(region, "MSTX_Subgraph", lanes.device(die, _REGIONS, 4), start, end, Layer=label)
+    # A layer can resume after a different entry has run on the same
+    # device. Merge each region independently, then order spans by clock.
+    regions = (
+        (start, end, die, label, region)
+        for (die, _, label, region), intervals in region_intervals.items()
+        for start, end in _union(intervals)
+    )
+    for start, end, die, label, region in sorted(regions):
+        yield _span(region, "MSTX_Subgraph", lanes.device(die, _REGIONS, 4), start, end, Layer=label)
     if include_overlap:
         yield from _overlap_events(busy, lanes, step_end)
     if include_counters:

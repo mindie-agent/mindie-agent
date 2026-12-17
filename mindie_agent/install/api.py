@@ -24,8 +24,8 @@ from typing import Literal, Protocol
 
 from mindie_agent.core.api import Deadline, OutcomeState
 
-HostId = Literal["codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp"]
-ALL_HOST_IDS: tuple[HostId, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
+HostId = Literal["codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode"]
+ALL_HOST_IDS: tuple[HostId, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode")
 
 
 @dataclass(frozen=True, slots=True)

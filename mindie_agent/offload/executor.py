@@ -1082,7 +1082,9 @@ def build_full_package_tarball(
 
     output_tar_gz.parent.mkdir(parents=True, exist_ok=True)
     rel_paths: list[str] = []
-    with tarfile.open(output_tar_gz, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+    # Use the standard gzip tradeoff for on-demand transfer. The maximum
+    # level spends extra CPU on large Sim assets for little size reduction.
+    with tarfile.open(output_tar_gz, mode="w:gz", format=tarfile.PAX_FORMAT, compresslevel=6) as tf:
         for pkg_top, p_dir, fpath in collected:
             rel = fpath.relative_to(p_dir).as_posix()
             arcname = f"{pkg_top}/{rel}"

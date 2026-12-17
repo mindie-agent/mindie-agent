@@ -19,7 +19,9 @@ from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode, StackReleasePin
 from mindie_agent.sim.catalog.ops import _gemm_logical, _vector_logical
 from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.frontend.driver import compile_logical_step
 from mindie_agent.sim.hub.evaluator import evaluate_physical_plan
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
 from mindie_agent.sim.ir.leaf_specs import (
     MatrixKernelSpec,
@@ -28,9 +30,15 @@ from mindie_agent.sim.ir.leaf_specs import (
 )
 from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord
 from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.collectives.moe_transport import resolve_ep_token_partition
 from mindie_agent.sim.prediction.transforms import activation_quantization_logical
+from mindie_agent.sim.resolve import resolve_scenario, resolve_step
+from mindie_agent.sim.resolve.deployment import deployment_primitives
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import StepRequest
-from tests.sim.prediction._helpers import compile_pred_step, compose_pred_case
+from mindie_agent.sim.schema.workload import RequestView
+from mindie_agent.sim.spec import DecodeRequest
+from tests.sim.prediction._helpers import build_pred_spec, compile_pred_step, compose_pred_case
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 _A2, _A5 = "Ascend910B4-1", "Ascend950DT_9582"
@@ -43,7 +51,10 @@ def test_allgather_routing_preserves_local_bank_and_quantized_scale(sku: str, qu
     ep = 4 if sku == _A2 else 2
     case = compose_pred_case(model, sku, options={
         "admission_mode": _PROBE, "layers": 1, "quant": quant, "ep": ep, "tp": 2, "moe_comm_mode": "allgather",
-        **({"dp": 2, "sp": True, "graph_capture_mode": "none", "va_recommended": False} if sku == _A2 else {}),
+        # PrepareAndFinalizeWithAllGather._prepare_with_ep_group gathers TP-local hidden and
+        # router rows. Without SP, DP=1 skips those collectives altogether.
+        "sp": True, "enable_flashcomm1": True,
+        **({"dp": 2, "graph_capture_mode": "none", "va_recommended": False} if sku == _A2 else {}),
     })
     spine, _, _, plan = compile_pred_step(
         case, StepRequest("decode", tokens=16, sequences=16, context=4096, scope="model", admission_mode=_PROBE),
@@ -53,8 +64,7 @@ def test_allgather_routing_preserves_local_bank_and_quantized_scale(sku: str, qu
     assert len(plan.kernels_by_rank) == (2 if sku == _A2 else 1)
     for die, kernels in plan.kernels_by_rank:
         by_name = {k.occurrence_key[-1]: k for k in kernels}
-        pack = by_name["s0.l0.pack"] if sku == _A2 else by_name["s0.l0.dispatch"]
-        assert pack.abi_binding.aclnn_symbol == symbols.MoeInitRoutingV3
+        (pack,) = (k for k in kernels if k.abi_binding.aclnn_symbol == symbols.MoeInitRoutingV3)
         spec = pack.spec
         assert isinstance(spec, MoeRoutingKernelSpec)
         assert spec.variant == "moe_init_routing_v3" and spec.expert_tokens_num_type == "count"
@@ -71,6 +81,16 @@ def test_allgather_routing_preserves_local_bank_and_quantized_scale(sku: str, qu
         assert 0 < active < capacity and payload.physical_shape == (capacity, spec.hidden_size)
         assert inverse.logical_shape == (capacity,) and counts.logical_shape == (local,)
         assert inverse.dtype == DTypeCode.INT32 and counts.dtype == DTypeCode.INT64
+        matrices = [
+            k for k in kernels if isinstance(k.spec, MatrixKernelSpec) and k.spec.grouped.present
+            and any(p.port_name == "weight" and len(p.physical_shape) == 3 for p in k.input_ports)
+        ]
+        assert len(matrices) == 2
+        for mat in matrices:
+            assert mat.spec.grouped.value.group_list_type == "count"
+            group, = (p for p in mat.input_ports if p.port_name == "group_list")
+            assert (group.producer_op_id, group.producer_port_name) == (pack.occurrence_key[-1], counts.port_name)
+            assert group.payload_bytes == counts.payload_bytes
         assert spec.quant_mode == "none" and hidden.dtype == payload.dtype
         program = spine.lower_kernel(pack, plan.hardware_env).source
         transactions = [
@@ -82,7 +102,7 @@ def test_allgather_routing_preserves_local_bank_and_quantized_scale(sku: str, qu
         if quant == "fp8":
             assert hidden.dtype == DTypeCode.BF16 and not scales and not routed and not spec.has_input_scale
             assert "s0.l0.moe_scale_gather" not in by_name
-            block = by_name["s0.l0.expert_up.quantize"]
+            block = by_name[by_name["s0.l0.expert_up"].input_ports[0].producer_op_id]
             assert block.abi_binding.aclnn_symbol == symbols.DynamicBlockQuantV2
             assert block.input_ports[0].producer_op_id == pack.occurrence_key[-1]
             assert block.output_ports[1].logical_shape == (active, spec.hidden_size // 128)
@@ -168,8 +188,9 @@ def test_non_sp_dispatch_quantizes_only_selected_rows(quant: str, mode: str) -> 
     assert counts.logical_shape == (case.model.num_experts // 2,)
     if mode == "none":
         assert payload.dtype == DTypeCode.BF16 and not routed
-        block = by_id["s0.l0.expert_up.quantize"]
+        block = by_id[by_id["s0.l0.expert_up"].input_ports[0].producer_op_id]
         assert block.abi_binding.aclnn_symbol == symbols.DynamicBlockQuantV2
+        assert block.input_ports[0].producer_op_id == pack.occurrence_key[-1]
         assert block.input_ports[0].logical_shape == (active, width)
         assert block.output_ports[1].logical_shape == (active, width // 128)
         return
@@ -180,12 +201,18 @@ def test_non_sp_dispatch_quantizes_only_selected_rows(quant: str, mode: str) -> 
     assert scale.dtype == (DTypeCode.FP8_E8M0 if mx else DTypeCode.FP32)
     assert scale.logical_shape == (active, *scale_cols) and scale.physical_shape == (capacity, *scale_cols)
     assert "s0.l0.moe_scale_gather" not in by_id
-    assert "s0.l0.expert_up.quantize" not in by_id
     (consumer,) = (k for k in kernels if any(
         p.producer_op_id == pack.occurrence_key[-1] and p.producer_port_name == "activation_scales" for p in k.input_ports
     ))
-    assert consumer.input_ports[0].logical_shape == payload.logical_shape
-    assert consumer.input_ports[1].logical_shape == scale.logical_shape
+    # The gate/up projection may be fused with SwiGLU and the down quantizer.
+    assert isinstance(consumer.spec, MatrixKernelSpec) and consumer.spec.grouped.present
+    assert consumer.spec.k == width and consumer.spec.m == active
+    x, sideband = consumer.input_ports[:2]
+    assert x.producer_op_id == sideband.producer_op_id == pack.occurrence_key[-1]
+    assert (x.producer_port_name, sideband.producer_port_name) == (payload.port_name, scale.port_name)
+    assert x.logical_shape == payload.logical_shape and x.physical_shape == payload.physical_shape
+    assert sideband.logical_shape == scale.logical_shape and sideband.physical_shape == scale.physical_shape
+    assert x.scale_shape == sideband.physical_shape
     writes = [a for stage in spine.lower_kernel(pack, plan.hardware_env).source.stages
               for a in stage.hbm_accesses if a.direction == "write" and a.operand_port.present]
     assert sum(a.logical_bytes for a in writes if a.operand_port.value.value == "activation_scales") == scale.payload_bytes
@@ -237,16 +264,44 @@ def test_mc2_v3_explicit_routes_and_local_expert_prefixes(rows: int, quant: str,
         ) == groups.payload_bytes
 
 
+def test_skewed_capture_keeps_remote_bucket_and_live_tp_lanes_separate() -> None:
+    views = {
+        0: (RequestView("r0", 3, 0, True, "prefill"),),
+        1: (RequestView("r1", 5, 0, True, "prefill"),),
+    }
+    for replica, (active, bucket) in enumerate(((3, 4), (5, 8))):
+        part = resolve_ep_token_partition(
+            ep=4, dp=2, tp=2, replica=replica, active_tokens=active, capture_padded_tokens=bucket,
+            views_by_replica=views, allocated_dp_rows=(4, 8),
+        )
+        assert part.valid_rows_by_rank == (2, 1, 4, 1)
+        assert part.allocated_rows_by_rank == (2, 2, 4, 4)
+        assert part.local_allocated_tokens == part.local_valid_tokens == bucket // 2
+        assert part.global_valid_tokens == 8
+    with pytest.raises(ModelingError, match="moe_invalid_dp_allocation"):
+        resolve_ep_token_partition(
+            ep=4, dp=2, tp=2, replica=0, active_tokens=3, capture_padded_tokens=4,
+            views_by_replica=views, allocated_dp_rows=(4, 4),
+        )
+
+
 @pytest.mark.parametrize(("live", "bucket"), [(3, 4), (12, 16), (15, 16)])
 def test_megamoe_uses_router_storage_but_retains_live_assignments(live: int, bucket: int) -> None:
-    case = compose_pred_case("qwen3.6-35b-a3b", _A5, options={
+    spec, _ = build_pred_spec("qwen3.6-35b-a3b", _A5, options={
         "admission_mode": _PROBE, "quant": "w8a8_mxfp8", "layers": 1, "tp": 1, "dp": 2, "ep": 2,
         "stack_version": StackReleasePin.ASCEND_NIGHTLY.value, "graph_capture_mode": "full",
         "concurrency": live * 2, "prompt_tokens": 4096, "output_tokens": 8, "enable_fused_mc2": 2,
         "installed_providers": ["cann_ops_transformer"], "moe_comm_mode": "dynamic",
     })
-    spine, _, _, plan = compile_pred_step(
-        case, StepRequest("decode", 1, 4096, live, scope="body", admission_mode=_PROBE),
+    scenario = resolve_scenario(
+        spec.with_opt(cudagraph_capture_sizes=(bucket,)), enforce_production_admission=False,
+    )
+    step = resolve_step(scenario, DecodeRequest(bs=live, ctx=4096))
+    assert (step.active_tokens, step.padded_tokens) == (live, bucket)
+    compiled = compile_logical_step(step, scope="body")
+    plan = compiled.physical_plan
+    spine = CanonicalOriginSpine.from_deployment(
+        compiled.build_result.deployment, deployment_primitives(scenario), resource_fusion=False,
     )
     plan.validate_executable_abis()
     assert plan.verify_work_conservation().value.is_clean
@@ -254,12 +309,24 @@ def test_megamoe_uses_router_storage_but_retains_live_assignments(live: int, buc
     kernels = {k.occurrence_key[-1]: k for k in plan.kernels_by_rank[0][1]}
     op = kernels["s0.l0.unpack"]
     assert op.abi_binding.aclnn_symbol == symbols.MegaMoe
+    assert isinstance(op.spec, MoeDispatchKernelSpec)
+    # MC2 prepare pads hidden and router logits before top-k. Only the
+    # unmasked source tokens contribute assignments on the two EP ranks.
+    routing = op.spec.routing.value
+    assert routing.source_valid_tokens == (live, live)
+    assert routing.source_allocated_tokens == (bucket, bucket)
+    assert routing.source_valid_slots == (live * 8,) * 2
+    assert routing.valid_slots == routing.global_routed_tokens == 2 * live * 8
     hidden, ids, probs = op.input_ports[:3]
     assert hidden.physical_shape == (bucket, 2048)
+    router = kernels["s0.l0.moe_gating_topk"]
+    assert router.abi_binding.aclnn_symbol == symbols.MoeGatingTopK
+    assert router.input_ports[0].logical_shape == (bucket, 256)
     for port in (ids, probs):
-        assert port.logical_shape == (live, 8) and port.physical_shape == (bucket, 8)
+        assert port.logical_shape == port.physical_shape == (bucket, 8)
         assert port.producer_op_id == "s0.l0.moe_gating_topk"
-    assert (ids.producer_port_name, probs.producer_port_name) == ("ids", "weights")
+    assert ids.producer_port_name == router.output_ports[1].port_name == "expert_idx"
+    assert probs.producer_port_name == router.output_ports[0].port_name
     assert (ids.dtype, probs.dtype) == (DTypeCode.INT32, DTypeCode.FP32)
     sigmoid = kernels["s0.l0.shared_gate_sigmoid"]
     assert sigmoid.output_ports[0].logical_shape == (live, 1)

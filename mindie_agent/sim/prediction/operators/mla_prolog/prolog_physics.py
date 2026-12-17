@@ -18,7 +18,7 @@ from typing import Final, Literal
 
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.ir import DieMicroarchSpec, PrimitiveId, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName, StridedColdSurfacePoint
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, StridedColdSurfacePoint
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
     DirectionalHbmAccess,
@@ -146,7 +146,7 @@ def _activation(width: int, dtype: str) -> int:
         return width * BF16_BYTES
     if dtype == "int8":
         return width + FP32_BYTES
-    return width + ceil_div(width, MX_GROUP_SIZE)
+    return width + 2 * ceil_div(width, 2 * MX_GROUP_SIZE)
 
 
 def _weight(n: int, k: int, dtype: str, k0: int) -> tuple[AddressRun, ...]:
@@ -154,7 +154,7 @@ def _weight(n: int, k: int, dtype: str, k0: int) -> tuple[AddressRun, ...]:
     payload = _plane(_align(n, FRACTAL_MN), _align(k, k0) * size)
     if dtype == "bf16":
         return (payload,)
-    scales = FP32_BYTES if dtype == "int8" else ceil_div(k, MX_GROUP_SIZE)
+    scales = FP32_BYTES if dtype == DTypeCode.INT8 else 2 * ceil_div(k, 2 * MX_GROUP_SIZE)
     return payload, _plane(n, scales)
 
 
@@ -648,7 +648,7 @@ def _leaf_stage(
     if total.mte1_bytes:
         panel = demand.panel.value
         cap = matrix_load_cap(rates.hardware, arch, 1, a_bytes=panel.l0a_bytes, b_bytes=panel.l0b_bytes,
-                              transpose_b=True, scale_bytes=panel.scale_bytes)
+                              transpose_b=True, scale_bytes=panel.scale_bytes, native_mx=panel.dtype == DTypeCode.MXFP8.value)
         caps = tuple(term for term in caps if term.pipe != "mte1") + (cap,)
     if gm is not None:
         cold_bw = rates.cold_matrix_bw(gm, demand, matrix_owners, bypass) if gm.pipe == "mte2_aic" else None

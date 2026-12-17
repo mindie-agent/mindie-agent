@@ -31,7 +31,6 @@ from datetime import UTC, datetime
 from typing import Literal, TextIO, cast
 
 from mindie_agent.core.observability import OpTraceSnapshot, record_degraded
-from mindie_agent.core.redact import redact_local, redact_text_local
 from mindie_agent.core.result import DegradedReason
 
 __all__ = (
@@ -250,6 +249,8 @@ class DfxTraceEvent:
 def _redact_str(text: str | None, *, limit: int = 512) -> str | None:
     if text is None:
         return None
+    from mindie_agent.core.redact import redact_local
+
     res, _ = redact_local(str(text))
     cleaned = res.redacted_text.replace("\r", " ").replace("\n", " ").strip()
     return cleaned[:limit]
@@ -435,6 +436,8 @@ def parse_dfx_trace_sentinel(stderr: str) -> dict[str, object] | None:
         remainder = stripped[len(DFX_TRACE_SENTINEL) :].lstrip(" :")
         if not remainder.startswith("{"):
             continue
+        from mindie_agent.core.redact import redact_local
+
         redacted_res, _ = redact_local(remainder)
         try:
             parsed = cast(object, json.loads(redacted_res.redacted_text))
@@ -451,6 +454,8 @@ def build_child_error(
     message: str | None = None,
 ) -> dict[str, str | int]:
     """Build the six-field child-error document for stderr."""
+    from mindie_agent.core.redact import redact_text_local
+
     return {
         "schema": CHILD_ERROR_SCHEMA,
         "component": redact_text_local(component)[:64],

@@ -1,0 +1,9 @@
+interface:
+  display_name: MindIE Swarm
+  short_description: Manual-invocation autonomous multi-agent Ascend optimization
+    swarm.
+  brand_color: '#7045F5'
+  default_prompt: Run a MindIE Swarm optimization campaign on the target Ascend host.
+  icon_small: ../../assets/mindie-agent-logo.svg
+policy:
+  allow_implicit_invocation: false

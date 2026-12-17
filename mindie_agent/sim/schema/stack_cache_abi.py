@@ -69,6 +69,11 @@ _FLOAT_CACHE_DTYPES = {
     "FP32": "fp32", "FLOAT32": "fp32",
 }
 _STATIC_INT8_CACHE = {"C8", "KV_C8", "INT8", "INT8_SYM", "FAQUANT", "FAKQUANT"}
+_DYNAMIC_INT8_CACHE = frozenset({
+    "INT8_DYNAMIC",
+    "QK_INT8_DYNAMIC",
+    "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
+})
 _FP8_CACHE = {"FP8", "FP8_DYNAMIC", "FP8_E4M3", "FP8_E5M2"}
 _MX_CACHE = {"MXFP8", "MXFP8_DYNAMIC", "W8A8_MXFP8"}
 _MX_GQA_PACKET_TAGS = frozenset({
@@ -83,7 +88,7 @@ def _cache_dtype(tag: str, native_dtype: str) -> str:
         return native_dtype
     if tag in _FLOAT_CACHE_DTYPES:
         return _FLOAT_CACHE_DTYPES[tag]
-    if tag in _STATIC_INT8_CACHE or tag == "INT8_DYNAMIC":
+    if tag in _STATIC_INT8_CACHE or tag in _DYNAMIC_INT8_CACHE:
         return "int8"
     if tag in _FP8_CACHE or tag in _MX_CACHE or tag in _MX_GQA_PACKET_TAGS:
         return "fp8_e5m2" if tag == "FP8_E5M2" else "fp8_e4m3"

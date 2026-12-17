@@ -9,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 
-"""Summarize profiler analysis in place for the profile-capture workflow."""
+"""Summarize profiler analysis in place for bounded agent rollups."""
 from __future__ import annotations
 
 import math

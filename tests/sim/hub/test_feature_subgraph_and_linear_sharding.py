@@ -27,16 +27,17 @@ from mindie_agent.sim.ir.feature_plan import (
     EngineFeatureEssenceIR,
     MicrobatchSchedulePolicy,
 )
+from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
 from mindie_agent.sim.ir.linear_sharding import (
     AxisPartition,
     ParameterNodeSelector,
     ParameterShardingRule,
     PerLinearShardingPolicy,
 )
-from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.execution.dispatch import _partition_microbatches
 from mindie_agent.sim.prediction.graph import GraphPolicy
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
@@ -103,18 +104,34 @@ def test_dense_typed_local_tp_cohort():
     essence = EngineFeatureEssenceIR(sharding=sharding)
     case = replace(case, runtime=replace(case.runtime, engine_feature_essence=Slot.of(essence)))
     body_request = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, sequences=(2, 1), scope="body")
-    _, _, body_graph, _ = compile_hub_step(case, body_request)
-    graphs = dict(body_graph.nodes_by_rank)
-    assert tuple(graphs) == (0, 1)
-    assert all(any((node.sharding.group_axis.value.value if node.sharding.group_axis.present else None) == "local_tp" for node in graph)
-               for graph in graphs.values()), [
-        (
-            node.op_id,
-            node.execution.lowering.linear_role.value_or(None),
-            node.execution.matrix.value_or(MatrixExecutionDeclaration()).quant_category.value_or(None),
-        )
-        for node in graphs[0] if node.semantic_kind == "output_projection"
-    ]
+    _, _, body_graph, body_plan = compile_hub_step(case, body_request)
+    # The verified source stays replicated. The sharding policy is
+    # applied to physical plans by the local TP cohort rewrite.
+    assert tuple(rank for rank, _ in body_graph.nodes_by_rank) == (0, 1)
+    assert len(body_plan.kernels_by_rank) == 2
+    for _, kernels in body_plan.kernels_by_rank:
+        by_id = {k.occurrence_key[-1]: k for k in kernels}
+        exchange, scatter = (op for op in kernels if isinstance(op.spec, CollectiveKernelSpec)
+                             and op.spec.comm_axis == "local_tp")
+        assert exchange.hccl_group.value.ranks == scatter.hccl_group.value.ranks == (0, 1)
+        assert exchange.abi_binding.aclnn_symbol == "HcclAlltoAll"
+        assert scatter.abi_binding.aclnn_symbol == "HcclReduceScatter"
+        matrix = by_id[scatter.input_ports[0].producer_op_id]
+        assert matrix.input_ports[0].producer_op_id == exchange.occurrence_key[-1]
+        assert exchange.input_ports[0].producer_op_id in by_id
+        assert matrix.input_ports[0].logical_shape == exchange.output_ports[0].logical_shape
+        rows, hidden = scatter.output_ports[0].logical_shape
+        assert matrix.input_ports[0].logical_shape == (rows * 2, hidden // 2)
+        assert matrix.output_ports[0].logical_shape == (rows * 2, hidden)
+        assert exchange.input_ports[0].payload_bytes == exchange.output_ports[0].payload_bytes
+    assert body_plan.verify_work_conservation().value.is_clean
+
+    wrong_axis = ParameterShardingRule(
+        ParameterNodeSelector("gqa.o_proj", "body"), (AxisPartition(0, "local_tp", 2),),
+    )
+    invalid = replace(essence, sharding=replace(sharding, rules=(wrong_axis,)))
+    with pytest.raises(ModelingError, match="local_tp_partition_dimension_mismatch"):
+        compile_hub_step(replace(case, runtime=replace(case.runtime, engine_feature_essence=Slot.of(invalid))), body_request)
 
     request = StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
     spine, _, _, physical = compile_hub_step(case, request)

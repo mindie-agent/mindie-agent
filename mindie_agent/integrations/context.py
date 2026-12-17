@@ -20,29 +20,62 @@ from .api import IntegrationTarget
 
 def parse_launch_script(source: str | Path) -> Any:
     """Decode launch flags and environment assignments for product callers."""
-    from mindie_agent.sim.schema.common import ModelingError
-    from mindie_agent.sim.schema.stack_contracts import STACK_HOOKS, RuntimeStackAdapter
+    from mindie_agent.sim.resolve.stack_rules import DEFAULT_STACK_ID
+    from mindie_agent.sim.schema.parallel import ParallelSpec
+    from mindie_agent.sim.schema.stack_contracts import LaunchConfigIngress
+    from mindie_agent.sim.spec.launch import from_launch
+    from mindie_agent.sim.spec.overrides import is_set, resolve_or
 
-    hooks = STACK_HOOKS.get()
-    adapter = hooks.get_adapter(hooks.default_stack_id)
-    if not isinstance(adapter, RuntimeStackAdapter) or not (codec := adapter.launch_codec).present:
-        raise ModelingError(f"launch_codec_unavailable:{hooks.default_stack_id}")
-    return codec.value.parse_launch_config(source)
+    spec, _ = from_launch(source)
+    par = spec.parallel
+    parallel = ParallelSpec(
+        tp=resolve_or(par.tp, 1),
+        dp=resolve_or(par.dp, 1),
+        pp=resolve_or(par.pp, 1),
+        ep=resolve_or(par.ep, 1),
+        pcp=resolve_or(par.pcp, 1),
+        dcp=resolve_or(par.dcp, 1),
+    )
+    limits: list[tuple[str, int]] = []
+    if is_set(spec.workload.max_model_len):
+        limits.append(("max_model_len", spec.workload.max_model_len))
+    if is_set(spec.workload.max_num_seqs):
+        limits.append(("max_num_seqs", spec.workload.max_num_seqs))
+    if is_set(spec.workload.max_num_batched_tokens):
+        limits.append(("max_num_batched_tokens", spec.workload.max_num_batched_tokens))
+    env_pairs: list[tuple[str, str]] = []
+    if is_set(spec.env.hccl_op_expansion_mode):
+        env_pairs.append(("HCCL_OP_EXPANSION_MODE", spec.env.hccl_op_expansion_mode))
+    if is_set(spec.env.task_queue_level):
+        env_pairs.append(("TASK_QUEUE_ENABLE", str(spec.env.task_queue_level)))
+    label = str(source) if isinstance(source, Path) else "inline_launch_script"
+    stack_id = spec.env.stack if is_set(spec.env.stack) else DEFAULT_STACK_ID
+    return LaunchConfigIngress(
+        stack_id=stack_id,
+        source_label=label,
+        model_ref=spec.model,
+        checkpoint_hint=spec.model,
+        parallel=parallel,
+        runtime_limits=tuple(limits),
+        raw_stack_flags=(("env_vars", tuple(env_pairs)),),
+    )
 
 
 def default_hccl_expansion_mode(soc_arch: str) -> str:
     """Read the architecture default from the serving stack's collective policy."""
+    from mindie_agent.sim.resolve.stack_rules import (
+        DEFAULT_STACK_ID,
+        DEFAULT_STACK_PIN,
+        resolve_stack_profile,
+    )
     from mindie_agent.sim.schema.common import ModelingError
-    from mindie_agent.sim.schema.stack_contracts import STACK_HOOKS
 
-    hooks = STACK_HOOKS.get()
-    policy = hooks.runtime_policy(hooks.default_stack_id)
-    if not policy.collective_policy.present:
-        raise ModelingError(f"collective_policy_unavailable:{hooks.default_stack_id}")
-    resolved = policy.collective_policy.value(soc_arch)
-    if not resolved.present or "process_env_mode" not in resolved.value:
-        raise ModelingError(f"hccl_expansion_mode_unavailable:{hooks.default_stack_id}:{soc_arch}")
-    return str(resolved.value["process_env_mode"])
+    profile = resolve_stack_profile(DEFAULT_STACK_ID, DEFAULT_STACK_PIN)
+    key = soc_arch.strip().upper()
+    modes: dict[str, str] = {str(k): str(v) for k, v in profile.default_hccl_mode_by_arch}
+    if key not in modes:
+        raise ModelingError(f"hccl_expansion_mode_unavailable:{DEFAULT_STACK_ID}:{soc_arch}")
+    return modes[key]
 
 
 def placement_target(

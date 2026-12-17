@@ -247,3 +247,186 @@ def test_schema_and_module_entrypoint_cover_all_seven_subcommands(
         leaf_schema = json.loads(capsys.readouterr().out)
         assert leaf_schema["schema"] == "mindie-cli-schema/1"
         assert leaf_schema["command"].endswith(sub)
+
+
+def test_explain_opportunities_surfaces_op_physics_pipes_and_fusion_boundaries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = sim_cli_main([
+        "explain", "--model", "qwen4-35b-a3b", "--hardware", "a5",
+        "--tp", "1", "--dp", "1", "--ep", "1", "--quant", "w4a8_dynamic",
+        "--layers", "2", "--bs", "56", "--ctx", "128000", "--phase", "decode",
+        "--admission-tier", "structural_probe", "--opportunities", "--format", "json",
+    ])
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["schema"] == "mindie-sim.explain/2"
+
+    op_physics = doc["op_physics"]
+    assert len(op_physics) >= 5
+    by_key = {(row["family"], row["symbol"]): row for row in op_physics}
+    assert by_key[("grouped_gemm", "aclnnGroupedMatmulV4")]["diagnosis"] == "near_floor"
+    assert by_key[("grouped_gemm", "aclnnGroupedMatmulV4")]["mbu"] >= 0.8
+    assert by_key[("mhc", "aclnnTextGatedResidual")]["diagnosis"] == "underutilized_pipe"
+    assert by_key[("mhc", "aclnnTextGatedResidual")]["critical_pipes_us"]
+    assert by_key[("short_convolution", "aclnnCausalConv1d")]["diagnosis"] == "underutilized_pipe"
+
+    boundaries = doc["fusion_boundaries"]
+    assert len(boundaries) >= 3
+    assert all(b["status"] == "unreplayed_gm_boundary" for b in boundaries)
+    assert any(b["handoff_route"] == "l0c_to_ub_direct" and b["double_buffer_tile_fits"] for b in boundaries)
+    assert any(
+        b["handoff_route"] == "ub_tiled" and b["total_gm_bounce_mb"] > 0.0 and b["est_gm_floor_ms"] > 0.0
+        for b in boundaries
+    )
+    tracks = doc["optimization_tracks"]
+    assert tracks is not None
+    assert tracks["fast_track"]
+    assert tracks["deep_fusion_track"]
+    assert any(item["basis"] == "heavy_write_op" for item in tracks["deep_fusion_track"])
+    assert "hbm_write" in by_key[("grouped_gemm", "aclnnGroupedMatmulV4")]["action_hint"]
+
+    mr = doc["modeling_report"]
+    assert mr is not None
+    assert mr["bounds"]["l_hw_global_ms"] > 0.0
+    assert mr["bounds"]["t_sim_ms"] >= mr["bounds"]["l_hw_global_ms"]
+    assert mr["pipe_attribution_ms"]
+    assert mr["optimization_opportunities"]
+
+    # Text rendering includes Bounds, Pipes, OpPhysics, and FusionBoundaries
+    rc = sim_cli_main([
+        "explain", "--model", "qwen4-35b-a3b", "--hardware", "a5",
+        "--tp", "1", "--dp", "1", "--ep", "1", "--quant", "w4a8_dynamic",
+        "--layers", "2", "--bs", "56", "--ctx", "128000", "--phase", "decode",
+        "--admission-tier", "structural_probe", "--opportunities", "--format", "text",
+    ])
+    assert rc == 0
+    text_out = capsys.readouterr().out
+    assert "Bounds:" in text_out
+    assert "Pipes:" in text_out
+    assert "OpPhysics" in text_out
+    assert "FusionBoundaries" in text_out
+    assert "FastTrack:" in text_out
+    assert "DeepFusionTrack:" in text_out
+    assert "[near_floor]" in text_out
+    assert "[underutilized_pipe]" in text_out
+
+    # Reconcile CSV emits ObservedVsFloor diagnosis per matched op
+    trace_csv = tmp_path / "qwen4_trace.csv"
+    with trace_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["Name", "Type", "Stream Id", "Duration(us)"])
+        writer.writerow(["aclnnTextGatedResidual", "TextGatedResidual", "0", "95.0"])
+        writer.writerow(["aclnnGroupedMatmulV4", "GroupedMatmulV4", "0", "90.0"])
+    rc = sim_cli_main([
+        "reconcile", "--model", "qwen4-35b-a3b", "--hardware", "a5",
+        "--tp", "1", "--dp", "1", "--ep", "1", "--quant", "w4a8_dynamic",
+        "--layers", "2", "--bs", "56", "--ctx", "128000", "--phase", "decode",
+        "--admission-tier", "structural_probe", "--trace", str(trace_csv), "--format", "json",
+    ])
+    assert rc == 0
+    rec_doc = json.loads(capsys.readouterr().out)
+    obs_deltas = {row["symbol"]: row for row in rec_doc["observed_op_deltas"]}
+    assert obs_deltas["TextGatedResidual"]["diagnosis"] == "underutilized_pipe"
+    assert obs_deltas["TextGatedResidual"]["obs_vs_floor_ratio"] > 1.25
+    assert obs_deltas["GroupedMatmulV4"]["diagnosis"] == "near_floor"
+
+    # Guard invalid --max-trials
+    rc = sim_cli_main([
+        "explain", "--model", "qwen3-32b", "--hardware", "a5",
+        "--layers", "2", "--bs", "1", "--ctx", "128", "--max-trials", "0",
+    ])
+    assert rc == 2
+    assert "SIM_CLI_INVALID_MAX_TRIALS" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("model", ("qwen4-35b-a3b", "qwen3.8-flash-next"))
+@pytest.mark.parametrize("sku", ("Ascend950DT_9582", "Ascend910_9362"))
+def test_qwen4_and_qwen38_prefill_step_and_service_on_a5_and_a3(
+    model: str, sku: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc_step = sim_cli_main([
+        "predict", "--model", model, "--hardware", sku,
+        "--layers", "2", "--tp", "1", "--dp", "1", "--ep", "1",
+        "--phase", "prefill", "--prompt-len", "128", "--bs", "1", "--step",
+        "--admission-tier", "structural_probe", "--format", "json",
+    ])
+    assert rc_step == 0, capsys.readouterr()
+    step_doc = json.loads(capsys.readouterr().out)
+    assert step_doc["span_ns"] > 0
+
+    rc_svc = sim_cli_main([
+        "predict", "--model", model, "--hardware", sku,
+        "--layers", "2", "--tp", "1", "--dp", "1", "--ep", "1",
+        "--prompt-tokens", "128", "--output-tokens", "16", "--concurrency", "1", "--service",
+        "--admission-tier", "structural_probe", "--format", "json",
+    ])
+    assert rc_svc == 0, capsys.readouterr()
+    svc_doc = json.loads(capsys.readouterr().out)
+    assert svc_doc["schema"] == "mindie-sim.predict-service/2"
+    assert svc_doc["ttft_ms"] > 0.0
+    assert svc_doc["tpot_ms"] > 0.0
+
+
+def test_runner_error_envelopes_omit_input_file_remediation_for_non_payload_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from mindie_agent.core.cli_kit import InputPayloadError
+    from mindie_agent.sim.cli.runner import _main as runner_main
+    from mindie_agent.sim.schema.common import CapabilityGap
+
+    # 1. InputPayloadError only defaults to --input-file remediation for INPUT_PAYLOAD* codes.
+    payload_err = InputPayloadError("bad file")
+    assert "--input-file" in payload_err.remediation
+    arg_err = InputPayloadError("bad flag", error_code="INVALID_ARGUMENTS")
+    assert "--input-file" not in arg_err.remediation
+    assert arg_err.remediation == ""
+
+    # 2. Invalid subcommand under --schema --json gives subcommand help remediation.
+    rc_schema = sim_cli_main(["nonexistent-subcmd", "--schema", "--json"])
+    assert rc_schema == 2
+    env_schema = json.loads(capsys.readouterr().out)
+    assert env_schema["error_code"] == "INVALID_ARGUMENTS"
+    assert "--input-file" not in (env_schema["remediation"] or "")
+    assert "mindie sim --help" in (env_schema["remediation"] or "")
+
+    # 3. CliUsageError (missing JSON input file in compare --interventions) never mentions --input-file.
+    rc_usage = sim_cli_main([
+        "compare", "--model", "qwen3-8b", "--hardware", "a5",
+        "--layers", "2", "--bs", "1", "--ctx", "128",
+        "--interventions", str(tmp_path / "missing_interventions.json"),
+        "--json",
+    ])
+    assert rc_usage == 2
+    env_usage = json.loads(capsys.readouterr().out)
+    assert env_usage["error_code"] == "INVALID_ARGUMENTS"
+    assert "--input-file" not in (env_usage["remediation"] or "")
+    assert "mindie sim compare --help" in (env_usage["remediation"] or "")
+
+    # 4. ModelingError (real DCP constraint failure) emits SIM_MODELING_ERROR without --input-file.
+    rc_model = sim_cli_main([
+        "predict", "--model", "qwen3-8b", "--hardware", "a5",
+        "--layers", "2", "--tp", "2", "--dcp", "2", "--num-devices", "2",
+        "--bs", "1", "--ctx", "128", "--step",
+        "--admission-tier", "structural_probe", "--json",
+    ])
+    assert rc_model == 2
+    env_model = json.loads(capsys.readouterr().out)
+    assert env_model["error_code"] == "SIM_MODELING_ERROR"
+    assert "--input-file" not in (env_model["remediation"] or "")
+
+    # 5. CapabilityGap emits SIM_CAPABILITY_GAP without --input-file.
+    def _raise_gap(_args: object) -> None:
+        raise CapabilityGap(
+            capability="test_cap", entry="test_entry", kind="unmodeled_capability",
+            code="executable_abi_unavailable", message="missing abi tuple",
+        )
+
+    rc_gap = runner_main(
+        ["predict", "--model", "qwen3-8b", "--hardware", "a5", "--json"],
+        execute=_raise_gap,
+    )
+    assert rc_gap == 2
+    env_gap = json.loads(capsys.readouterr().out)
+    assert env_gap["error_code"] == "SIM_CAPABILITY_GAP"
+    assert "--input-file" not in (env_gap["remediation"] or "")

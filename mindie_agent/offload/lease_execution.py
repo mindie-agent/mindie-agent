@@ -55,7 +55,6 @@ def execute_with_auto_lease(
     from mindie_agent.coord.host_queue_client import HostQueueClient
     from mindie_agent.coord.identity import resolve_owner
     from mindie_agent.coord.machines import MachinesRegistry
-    from mindie_agent.offload.api import WorkloadTier
     from mindie_agent.offload.executor import (
         _assert_cpu_only_worker,
         _resolve_effective_host_state_dir,
@@ -66,10 +65,10 @@ def execute_with_auto_lease(
     )
 
     _assert_cpu_only_worker(policy, command_argv)
-    if policy.tier is WorkloadTier.T3:
+    if policy.tier == "T3":
         require_remote_t3_target(policy)
     acquired: LeaseReceipt | None = lease_receipt if isinstance(lease_receipt, LeaseReceipt) else None
-    auto_acquired = policy.tier is WorkloadTier.T3 and lease_receipt is None
+    auto_acquired = policy.tier == "T3" and lease_receipt is None
     hq_client: HostQueueClient | None = host_queue_client
     eff_host_state_dir = _resolve_effective_host_state_dir(
         host_state_dir,

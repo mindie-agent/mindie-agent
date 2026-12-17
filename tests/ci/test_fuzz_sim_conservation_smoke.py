@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.export.bundle import project_sealed_winner
 from mindie_agent.sim.export.xlsx_exporter import prepare_comparison_xlsx
 from mindie_agent.sim.frontend import FrontendCompiledStep, admit_and_compile_step
@@ -82,20 +83,22 @@ class ConservationConfig:
 
     def compile_and_evaluate(self) -> tuple[Case, StepRequest, FrontendCompiledStep, EvaluatedOriginReceipt]:
         scenario = resolve_scenario(self.to_spec())
+        local_bs = max(1, self.batch // self.dp) if self.dp > 1 else self.batch
         req_spec = (
-            PrefillRequest(bs=self.batch, prompt_len=self.seq_len, prefix_len=0)
+            PrefillRequest(bs=local_bs, prompt_len=self.seq_len, prefix_len=0)
             if self.phase == "prefill"
-            else DecodeRequest(bs=self.batch, ctx=self.seq_len)
+            else DecodeRequest(bs=local_bs, ctx=self.seq_len)
         )
         step = resolve_step(scenario, req_spec)
         compiled = admit_and_compile_step(step, evaluate=True)
-        case = compiled.build_result.bridge.case
+        case = compiled.build_result.deployment.as_case()
         step_req = StepRequest(
             self.phase,
             tokens=self.seq_len if self.phase == "prefill" else 1,
             context=0 if self.phase == "prefill" else self.seq_len,
             sequences=(self.batch // self.dp,) * self.dp if self.dp > 1 else self.batch,
             scope="model",
+            admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
         )
         return case, step_req, compiled, compiled.evaluated_origin.value
 
@@ -327,11 +330,11 @@ def test_missing_persistent_grant_breaks_memory_parity(
     case, _, compiled_a5, receipt_a5 = evaluated[1]
     plan = compiled_a5.physical_plan
     grant = PersistentBufferSpec(
-        buffer_id="r0:rope_coefficients",
+        buffer_id="r0:synthetic_rope_coefficients",
         role="rope_coefficients",
         rank=0,
         layout=PhysicalTensorLayout(
-            name="r0:rope_coefficients",
+            name="r0:synthetic_rope_coefficients",
             logical_shape=(128, 64),
             physical_shape=(128, 64),
             storage_format="ND",

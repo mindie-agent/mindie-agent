@@ -175,71 +175,74 @@ def test_a5_dp_tp_ep_forced_lb_and_state_sharding() -> None:
         for dp, tp, ep in ((4, 1, 4), (8, 1, 8), (2, 2, 4), (4, 2, 8)):
             label = (model, dp, tp, ep)
             spec = build_spec(model, DT, dp=dp, tp=tp, ep=ep, moe_comm_mode="alltoall", fused_mc2=0, layers=4)
-            built = build_clean_graph(spec, DecodeRequest(bs=batch, ctx=1024))
+            built = build_clean_graph(spec, DecodeRequest(bs=batch // dp, ctx=1024))
             assert len(built.nodes_by_rank) == dp, label
             nodes = rank_nodes(built.nodes_by_rank, 0)
             gdn = find_op(nodes, "s0.l0.gdn")
             assert gdn.logical_outputs[0].shape[0] == batch // dp, label
             assert find_op(nodes, "s0.l3.attn").logical_outputs[0].shape[0] == batch // dp, label
-            reductions = [n for n in nodes if n.semantic_kind == "allreduce" and n.op_id.endswith(".attn_allreduce")]
-            assert bool(reductions) == (tp > 1), label
-            for suffix in (".moe_dispatch", ".moe_combine"):
+            reductions = [
+                n for n in nodes if (n.semantic_kind == "allreduce" and n.op_id.endswith(".attn_allreduce"))
+                or (n.semantic_kind == "reduce_scatter" and n.op_id.endswith(".sp_post_attn_reduce_scatter"))
+            ]
+            assert [n.layer_idx for n in reductions] == (list(range(4)) if tp > 1 else []), label
+            assert all(n.sharding.comm_group_size.value == tp for n in reductions), label
+            for suffix in (".dispatch", ".combine"):
                 assert find_op_suffix(nodes, suffix, layer=0).semantic_kind == "alltoall", (label, suffix)
             rows = balanced_expert_rows(batch * top_k // ep, experts // ep)
             assert sum(rows) * ep == batch * top_k, label
-            case = built.bridge.case
+            case = built.deployment.as_case()
             layer = case.model.layer_plans[0]
             state = speculative_state_plan(
                 Slot.of(case.model), layer, case.runtime.parallel, query_tokens=8,
                 recover_ssm=True, capacity_padded=False,
             )
-            local_batch = len(built.bridge.request_views[0])
+            local_batch = len(dict(built.request.requests_by_replica)[0])
             assert dp * tp * local_batch * state.recurrent_bytes == batch * heads * 128 * 128 * 4, label
             assert dp * tp * local_batch * state.conv_bytes == batch * 10 * conv_width * 2, label
             assert dp * tp * local_batch * state.replay_bytes == batch * 8 * heads * (128 + 128 + 1) * 4, label
 
 
-def test_a5_speculative_verify_and_recover_ssm_boundary() -> None:
-    regimes = ((3, 2), (7, 4))
-    for sku in (A2, A3, DT):
-        for proposals, accepted in regimes:
-            query = proposals + 1
-            label = (sku, proposals, accepted)
-            spec = build_spec(
-                "qwen3.5-35b-a3b", sku, dp=4, tp=1, ep=4,
-                spec_method="mtp", proposal_tokens=proposals, acceptance_length=float(accepted),
-                feature_track="proposed", recover_ssm=True, layers=4, stack_pin="nightly",
-            )
-            req = VerifyRequest(bs=8, ctx=1024, proposal_tokens=proposals, accepted_tokens=accepted - 1)
-            if sku == A2:
-                built = build_clean_graph(spec, req)
-                nodes = rank_nodes(built.nodes_by_rank, 0)
-                views = built.bridge.request_views[0]
-                case = built.bridge.case
-            else:
-                compiled = compile_clean_step(spec, req, evaluate=True)
-                assert compiled.span_ns > 0, label
-                nodes = rank_nodes(compiled.verified_program.graph.nodes_by_rank, 0)
-                views = compiled.build_result.bridge.request_views[0]
-                case = compiled.build_result.bridge.case
-            assert [(v.q_len + v.draft_proposal_tokens, v.draft_accepted_tokens + 1) for v in views] == [
-                (query, accepted), (query, accepted),
-            ], label
-            assert find_op(nodes, "s0.l0.gdn").logical_outputs[0].shape[0] == 2 * query, label
-            assert find_op(nodes, "s0.l3.kv_cache_store").logical_outputs[0].shape[0] == 2 * query, label
-            assert sum(n.semantic_kind == "recover_ssm" for n in nodes) == 3, label
-            plan = case.model.layer_plans[0]
-            state = speculative_state_plan(
-                Slot.of(case.model), plan, case.runtime.parallel, query_tokens=query,
-                recover_ssm=True, capacity_padded=False, runtime=Slot.of(case.runtime),
-            )
-            assert (state.state_slots, state.query_tokens) == (1, query), (label, state)
-            assert state.replay_bytes == query * 32 * (128 + 128 + 1) * 4, (label, state)
-            snapshot = speculative_state_plan(
-                Slot.of(case.model), plan, case.runtime.parallel, query_tokens=query,
-                recover_ssm=False, capacity_padded=False, runtime=Slot.of(case.runtime),
-            )
-            assert snapshot.state_slots == query and snapshot.recurrent_bytes == query * state.recurrent_bytes, label
+@pytest.mark.parametrize("sku", [A2, A3, DT])
+@pytest.mark.parametrize(("proposals", "accepted"), [(3, 2), (7, 4)])
+def test_a5_speculative_verify_and_recover_ssm_boundary(sku: str, proposals: int, accepted: int) -> None:
+    query = proposals + 1
+    label = (sku, proposals, accepted)
+    spec = build_spec(
+        "qwen3.5-35b-a3b", sku, dp=4, tp=1, ep=4,
+        spec_method="mtp", proposal_tokens=proposals, acceptance_length=float(accepted),
+        feature_track="proposed", recover_ssm=True, layers=4, stack_pin="nightly",
+    )
+    req = VerifyRequest(bs=2, ctx=1024, proposal_tokens=proposals, accepted_tokens=accepted - 1)
+    if sku == A2:
+        built = build_clean_graph(spec, req)
+        nodes = rank_nodes(built.nodes_by_rank, 0)
+        views = dict(built.request.requests_by_replica)[0]
+        case = built.deployment.as_case()
+    else:
+        compiled = compile_clean_step(spec, req, evaluate=True)
+        assert compiled.span_ns > 0, label
+        nodes = rank_nodes(compiled.verified_program.graph.nodes_by_rank, 0)
+        views = dict(compiled.build_result.request.requests_by_replica)[0]
+        case = compiled.build_result.deployment.as_case()
+    assert [(v.verify_query_len, v.draft_accepted_tokens + 1) for v in views] == [
+        (query, accepted), (query, accepted),
+    ], label
+    assert find_op(nodes, "s0.l0.gdn").logical_outputs[0].shape[0] == 2 * query, label
+    assert find_op(nodes, "s0.l3.kv_cache_store").logical_outputs[0].shape[0] == 2 * query, label
+    assert sum(n.semantic_kind == "recover_ssm" for n in nodes) == 3, label
+    plan = case.model.layer_plans[0]
+    state = speculative_state_plan(
+        Slot.of(case.model), plan, case.runtime.parallel, query_tokens=query,
+        recover_ssm=True, capacity_padded=False, runtime=Slot.of(case.runtime),
+    )
+    assert (state.state_slots, state.query_tokens) == (1, query), (label, state)
+    assert state.replay_bytes == query * 32 * (128 + 128 + 1) * 4, (label, state)
+    snapshot = speculative_state_plan(
+        Slot.of(case.model), plan, case.runtime.parallel, query_tokens=query,
+        recover_ssm=False, capacity_padded=False, runtime=Slot.of(case.runtime),
+    )
+    assert snapshot.state_slots == query and snapshot.recurrent_bytes == query * state.recurrent_bytes, label
 
 
 def test_a5_effective_tpot_uses_committed_tokens() -> None:
@@ -272,7 +275,7 @@ def test_a5_sp_mc2_megamoe_and_aclgraph_switches() -> None:
         ).nodes_by_rank,
         0,
     )
-    assert find_op_suffix(a2a_nodes, ".moe_dispatch", layer=0).semantic_kind == "alltoall"
+    assert find_op_suffix(a2a_nodes, ".dispatch", layer=0).semantic_kind == "alltoall"
 
     q397 = resolve_contracts(build_spec("qwen3.5-397b-a17b", DT, dp=4, tp=1, ep=4)).case.model
     q24t = resolve_contracts(build_spec("qwen3.8-2.4t-a95b", DT, dp=4, tp=1, ep=4)).case.model
@@ -341,7 +344,7 @@ def test_a5_silicon_recurrent_hbm_floor() -> None:
             else VerifyRequest(bs=4, ctx=1024, proposal_tokens=query - 1, accepted_tokens=1)
         )
         built = build_clean_graph(spec, req)
-        case = built.bridge.case
+        case = built.deployment.as_case()
         nodes = rank_nodes(built.nodes_by_rank, 0)
         assert find_op(nodes, "s0.l0.gdn").logical_outputs[0].shape[0] == 4 * query
         plan = case.model.layer_plans[0]
@@ -365,9 +368,9 @@ def test_a5_wave2_paged_gqa_physical_floor() -> None:
     for context, durations in captures:
         for query, measured in zip((1, 4, 8), durations, strict=True):
             req = (
-                DecodeRequest(bs=16, ctx=context)
+                DecodeRequest(bs=4, ctx=context)
                 if query == 1
-                else VerifyRequest(bs=16, ctx=context, proposal_tokens=query - 1, accepted_tokens=1)
+                else VerifyRequest(bs=4, ctx=context, proposal_tokens=query - 1, accepted_tokens=1)
             )
             nodes = rank_nodes(build_clean_graph(spec, req).nodes_by_rank, 0)
             gqa = find_op(nodes, "s0.l3.attn")

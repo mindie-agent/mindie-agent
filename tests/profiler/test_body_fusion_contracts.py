@@ -14,13 +14,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.contracts.fusion import (
     fusion_contract_diagnostic,
     fusion_contract_scope,
     observed_fusion_contract,
 )
+from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract
 from mindie_agent.profiler.sources.normalized import kernel_rows
 
 pytestmark = [

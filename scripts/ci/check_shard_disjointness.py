@@ -31,7 +31,13 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from mindie_agent.core.process import Deadline, ProcessSpec, SpawnSpec, run_owned, spawn_owned  # noqa: E402
+from mindie_agent.core.process import (  # noqa: E402
+    Deadline,
+    ProcessSpec,
+    SpawnSpec,
+    run_owned,
+    spawn_owned,
+)
 from scripts.ci import check_sim_hub_dag, pre_gate_check  # noqa: E402
 
 _SCHEMA = "mindie-sim.wave-b-master-shard-plan/3.3"

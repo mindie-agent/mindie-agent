@@ -2,16 +2,16 @@
 
 [简体中文](./verification.md) · **English** · [Back to Home](../README.en.md) · [Docs Portal](./README.en.md) · [Install & Update](./install-and-update.en.md) · [Release Process](./release-process.en.md) · [Glossary](./glossary.en.md)
 
-MindIE-Agent runs simultaneously across developer workstations (macOS, WSL2, Windows 11), 8 native AI coding host clients, and production **Ascend 910B (A2) / 910C (A3 Dual-Die) / 950DT (A5)** clusters. Subtle cross-platform differences in path resolution, file locking, console encoding, or remote process cleanup can break real engineering workflows if left untested.
+MindIE-Agent runs simultaneously across developer workstations (macOS, WSL2, Windows 11), 9 native AI coding host clients, and production **Ascend 910B (A2) / 910C (A3 Dual-Die) / 950DT (A5)** clusters. Subtle cross-platform differences in path resolution, file locking, console encoding, or remote process cleanup can break real engineering workflows if left untested.
 
-This guide documents MindIE-Agent's **Four-Tier Verification Pyramid**, **isolated 4-platform × 8-host surface verification**, and **end-to-end live cluster verification suite**—designed to prove production readiness with strictly zero pollution of user configurations or shared clusters.
+This guide documents MindIE-Agent's **Four-Tier Verification Pyramid**, **isolated 4-platform × 9-host surface verification**, and **end-to-end live cluster verification suite**—designed to prove production readiness with strictly zero pollution of user configurations or shared clusters.
 
 ```mermaid
 flowchart TD
     T0["Tier 0: In-Memory Unit & Golden-Fixture Tests (tier0, < 5 s)<br/>Zero Disk · Zero Subprocesses · Contracts / Command Guard / Redaction / Conservation"]
     T1["Tier 1: Local Process, SQLite & Filesystem Integration (tier1, < 15 s)<br/>Sandboxed Env Vars · Dual-Slot Atomic Updates · Concurrent MCP Framing"]
     T2["Tier 2: Live Ascend NPU Integration (live_npu, < 25 s)<br/>SSH npu-smi Probing · Isolated HostQueue Leases · In-Place msprof Analysis"]
-    T3["Tier 3: Multi-Platform Wheel Surface & 8-Host Live Suite (live_host, < 90 s)<br/>macOS / WSL2 / Win11 / Ascend · 18 Atomic Checks + 6 Autonomous Scenarios"]
+    T3["Tier 3: Multi-Platform Wheel Surface & 9-Host Live Suite (live_host, < 90 s)<br/>macOS / WSL2 / Win11 / Ascend · 18 Atomic Checks + 6 Autonomous Scenarios"]
 
     T0 --> T1 --> T2 --> T3
 ```
@@ -42,16 +42,16 @@ Every automated test (`tests/conftest.py`), host-surface verifier (`scripts/veri
 
 ---
 
-## 2. Isolated Multi-Platform & Eight-Host Surface Verification
+## 2. Isolated Multi-Platform & Nine-Host Surface Verification
 
-[`scripts/verify_host_surface.py`](../scripts/verify_host_surface.py) is a zero-dependency Python 3.11+ stdlib verifier that validates a built `mindie-agent` wheel across all four target operating environments and all eight supported AI coding hosts:
+[`scripts/verify_host_surface.py`](../scripts/verify_host_surface.py) is a zero-dependency Python 3.11+ stdlib verifier that validates a built `mindie-agent` wheel across all four target operating environments and all nine supported AI coding hosts:
 
 | Profile (`--profile`) | Target Environment | Verified Hosts (`--host`) | Key Platform & Host Assertions |
 | --- | --- | --- | --- |
 | `mac` | **macOS Apple Silicon (ARM64)** | `codex`, `dsh`, `cc`, `agy`, `oc`, `kimi` | `< 25 ms` cold start, 11-tool MCP handshake (`<= 6,500 B`), macOS `.app` bundle detection (`Antigravity.app`, `WorkBuddy.app`), and DSH Cordis `apply()` `void` return check. |
 | `wsl2` | **WSL2 Ubuntu Linux (x86_64)** | `codex`, `cc`, `oc`, `kimi`, `omp`, `dsh`, `agy` | `< 25 ms` cold start, OMP cross-platform compatibility checks (zero Windows-hostile calls, 660 s timeout, enterprise proxy/CA passthrough, zero legacy relics), and **upfront WSL2 DrvFS `/mnt/c` SQLite refusal** (exit `10`). |
 | `win11` | **Windows 11 Native (PowerShell)** | `wb`, `codex`, `cc`, `omp`, `agy` | `< 50 ms` cold start, Windows Smart App Control (SAC) `< 50`-line stdlib shim (`signed python.exe -B -X utf8` + `LockFileEx`), nested Win32 Job Object + `CREATE_NO_WINDOW` zero-popup check, and WorkBuddy `>= 5.0.0` multi-account manifests. |
-| `ascend` | **Ascend 910B (A2) / 910C (A3) / 950DT (A5) Cluster** | `codex`, `dsh`, `cc`, `oc` + Remote NPU Ops | SSH `npu-smi` multi-generation probing (incl. A3 Dual-Die & A5), 1-RTT container inspect/bind, isolated `HostQueue` lease lifecycle, pure-stdlib remote preflight/debug payloads (`check env`/`checkpoint`, `dbg triage`/`slim-moe`), and offline 535-unit KB retrieval. |
+| `ascend` | **Ascend 910B (A2) / 910C (A3) / 950DT (A5) Cluster** | `codex`, `dsh`, `cc`, `oc` + Remote NPU Ops | SSH `npu-smi` multi-generation probing (incl. A3 Dual-Die & A5), 1-RTT container inspect/bind, isolated `HostQueue` lease lifecycle, pure-stdlib remote preflight/debug payloads (`check env`/`checkpoint`, `dbg triage`/`slim-moe`), and offline 542-unit KB retrieval. |
 
 > [!WARNING]
 > **WSL2 Filesystem Requirement**: Always keep `$MINDIE_DATA_HOME` and `$TMPDIR` on the native WSL2 Linux `ext4` filesystem (`~/.local/share/mindie-agent`, `/tmp/...`). Because SQLite WAL locking is unsafe over 9p/DrvFS mounts, pointing `MINDIE_DATA_HOME` at `/mnt/c/...` intentionally fails fast with `DrvFSUnsupportedError` (exit `10`) rather than risking silent database corruption.
@@ -67,12 +67,12 @@ Every automated test (`tests/conftest.py`), host-surface verifier (`scripts/veri
 | Case Range | Domain | Acceptance Criteria |
 | --- | --- | --- |
 | `M01` | **MCP Gateway** | Host-dialect `tools/list` exposes exactly 11 tools within byte budget; zero-`_meta` cold call succeeds immediately. |
-| `M02–M03` | **Graded Knowledge** | `< 1.5 ms` warm retrieval over the 535-unit corpus, `known_refs` deduplication, batch `kb_explain`, and `@<revision>` reference pinning. |
+| `M02–M03` | **Graded Knowledge** | `< 1.5 ms` warm retrieval over the 542-unit corpus, `known_refs` deduplication, batch `kb_explain`, and `@<revision>` reference pinning. |
 | `M04–M08` | **Remote NPU Ops** | Remote read/write/patch round-trip & sandbox confinement, fast execution + background job lifecycle, pre-SSH destructive command rejection, Zip-Slip/backslash/symlink/Win11 NTFS junction blocking, and streaming artifact SHA-256 parity. |
 | `M09–M11` | **Cluster & Leases** | Read-only `npu-smi` probing (`<= 15 s`) across A2/A3 Dual-Die/A5, 3-tier health admission (`OK > Warning > Alarm` admissible, `Critical/Fault/Error/Offline` rejected), isolated `HostQueue` lease lifecycle, and `cann:<version>` image recognition. |
 | `M12–M14` | **Diagnostics, Preflight & Debugger** | Zero-write `doctor` and `diag status`, `diag bundle` passing dual-layer redaction, 8-byte `safetensors` checkpoint & SHM preflight, CANN/RTS error decoding, streaming `dbg triage`, and pure-stdlib remote `slim-moe`. |
 | `M15–M16` | **Adaptive Offload & Experiment Ledger** | `T0–T3` workload routing, 181-entry `mindie-op-abi-registry/3` inspection, and `exp` scientific ledger proposal + AB/BA statistical gating. |
-| `M17–M18` | **Installer & Dual-Slot Lifecycle** | `< 30 ms` zero-write `install --dry-run`, 8-host `plugins/ssot.yaml` verification, `< 25 ms` CLI cold start, and `n -> n+1 -> n+2` `.inuse` generation lease transitions. |
+| `M17–M18` | **Installer & Dual-Slot Lifecycle** | `< 30 ms` zero-write `install --dry-run`, 9-host `plugins/ssot.yaml` verification, `< 25 ms` CLI cold start, and `n -> n+1 -> n+2` `.inuse` generation lease transitions. |
 
 ### 6 Autonomous End-to-End Engineering Scenarios (`S01..S06`)
 
@@ -118,8 +118,8 @@ The table below locks the deterministic real-silicon verification results for th
 
 Before any release tag is published, built distribution artifacts must pass two standalone release gates (detailed in [Release Process](./release-process.en.md)):
 
-1. **Release Consumer Contract Gate ([`scripts/release/check_r3_consumer.py`](../scripts/release/check_r3_consumer.py))**: Exercises the real `mindie_agent.install.channel` parser against `< 30`-line `release-channel.json`, 8-host SemVer compatibility ranges, HTTPS-only URLs, and streaming `SHA256SUMS`—including active negative tests that confirm tampered digests, `http://` downgrades, and oversized archives are rejected.
-2. **Isolated Wheel Smoke Gate ([`scripts/release/check_r7_wheel_smoke.py`](../scripts/release/check_r7_wheel_smoke.py))**: Installs the wheel (`<= 12 MiB` compressed / `<= 45 MiB` unpacked) into a clean sandboxed virtual environment and verifies zero stdout bytes on import, zero `torch`/`torch_npu` modules loaded, 10× cold-start latency budgets, live MCP stdio handshakes, and end-to-end `n -> n+1 -> n+2` dual-slot upgrades with `.inuse` garbage collection.
+1. **Release Consumer Contract Gate ([`scripts/release/check_r3_consumer.py`](../scripts/release/check_r3_consumer.py))**: Exercises the real `mindie_agent.install.channel` parser against `< 30`-line `release-channel.json`, 9-host SemVer compatibility ranges, HTTPS-only URLs, and streaming `SHA256SUMS`—including active negative tests that confirm tampered digests, `http://` downgrades, and oversized archives are rejected.
+2. **Isolated Wheel Smoke Gate ([`scripts/release/check_r7_wheel_smoke.py`](../scripts/release/check_r7_wheel_smoke.py))**: Installs the wheel (`<= 50 MiB` compressed / `<= 200 MiB` unpacked) into a clean sandboxed virtual environment and verifies zero stdout bytes on import, zero `torch`/`torch_npu` modules loaded, 10× cold-start latency budgets, live MCP stdio handshakes, and end-to-end `n -> n+1 -> n+2` dual-slot upgrades with `.inuse` garbage collection.
 
 ---
 

@@ -72,7 +72,7 @@ def test_w8a16_materializes_distinct_scale_and_offset_vectors(sku: str, tp: int)
     assert plan.verify_work_conservation().value.is_clean
     for _, kernels in plan.kernels_by_rank:
         matmuls = [op for op in kernels if op.abi_binding.aclnn_symbol == symbols.WeightQuantBatchMatmulV2]
-        assert {"s0.l0.qkv", "s0.l0.output", "s0.l0.gate_up", "s0.l0.down"} <= {op.occurrence_key[-1] for op in matmuls}
+        assert {"s0.l0.qkv", "s0.l0.o_proj", "s0.l0.gate_up", "s0.l0.down"} <= {op.occurrence_key[-1] for op in matmuls}
         for op in matmuls:
             spec = op.spec
             assert isinstance(spec, MatrixKernelSpec)
@@ -106,8 +106,8 @@ def test_dsa_output_scale_axes_survive_projection_and_dispatch(tp: int, rows: in
     groups = 8 // tp
     for _, kernels in plan.kernels_by_rank:
         by_id = {k.occurrence_key[-1]: k for k in kernels}
-        quant = by_id["s0.l0.grouped_output_a.quantize"]
-        op = by_id["s0.l0.grouped_output_a"]
+        quant = by_id["s0.l0.o_proj_mx_quant"]
+        op = by_id["s0.l0.wo_a"]
         assert quant.abi_binding.aclnn_symbol == symbols.DynamicMxQuant
         assert op.abi_binding.aclnn_symbol == symbols.TransposeQuantBatchMatMul
         assert op.abi_binding.implementation_id == "torch_npu.npu_transpose_quant_batchmatmul"

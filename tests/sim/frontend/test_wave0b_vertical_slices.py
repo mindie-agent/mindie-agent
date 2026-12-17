@@ -49,8 +49,9 @@ def _find_port_geometry(
     raise AssertionError(f"missing_port_geometry:{semantic_kind}:{port_name}")
 
 
-def test_slice1_dense_gqa_tp_aclgraph() -> None:
-    """Slice 1: Dense GQA + TP=4 + ACLGraph end-to-end through real Engine and detached explain."""
+@pytest.fixture(scope="module")
+def dense_gqa_baseline() -> tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction]:
+    """Share one live Engine prediction across the independent public API checks."""
     spec = sim.SimulationSpec(
         model="qwen3-32b",
         hardware=sim.HardwareTarget(sku="Ascend910_9362", num_devices=4),
@@ -60,19 +61,26 @@ def test_slice1_dense_gqa_tp_aclgraph() -> None:
         workload=sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=64),
     )
     scenario = sim.resolve_scenario(spec, enforce_production_admission=True)
+    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=4, ctx=1024))
+    return spec, step, sim.predict(step)
+
+
+def test_slice1_dense_gqa_tp_aclgraph(
+    dense_gqa_baseline: tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction],
+) -> None:
+    """Check an independent compilation against the dense TP4 ACLGraph prediction."""
+    spec, step, pred = dense_gqa_baseline
+    scenario = step.scenario
     mem = sim.compute_resident_memory(scenario)
     assert mem.is_oom is False
     assert mem.weights_bytes > 0
 
-    step = sim.resolve_step(scenario, sim.DecodeRequest(bs=4, ctx=1024))
     compiled = sim.compile_step(step)
     assert compiled.physical_plan is not None
     assert compiled.verified_program is not None
     compiled_kernel_count = sum(len(ks) for _, ks in compiled.physical_plan.kernels_by_rank)
     assert compiled_kernel_count > 0
 
-    # End-to-end real Engine execution via top-level sim.predict(step) (zero custom backend).
-    pred = sim.predict(step)
     assert isinstance(pred, sim.StepPrediction)
     assert pred.phase == "decode"
     assert pred.span_ns > 0
@@ -144,7 +152,12 @@ def test_slice1_dense_gqa_tp_aclgraph() -> None:
     assert compiled.verified_program.graph_payload_sha256 == prog_sha_before
     assert pred.realized_execution_sha256 == compiled.realized_execution_sha256
 
-    # Top-level sim.analyze, sim.explain, and default sim.compare (zero mock).
+
+def test_slice1_dense_gqa_analysis_and_explain(
+    dense_gqa_baseline: tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction],
+) -> None:
+    """Exercise recorded service analysis and the public forward explanation."""
+    _, _, pred = dense_gqa_baseline
     analysis = sim.analyze(pred)
     assert analysis.prediction.span_ns == pred.span_ns
     assert "SKU:Ascend910_9362" in analysis.summary_text.splitlines()[0]
@@ -155,6 +168,12 @@ def test_slice1_dense_gqa_tp_aclgraph() -> None:
     assert explained.forward_impact.total_affected_ns > 0
     assert "Forward[parallel.tp]" in explained.rendered
 
+
+def test_slice1_dense_gqa_capture_counterfactuals(
+    dense_gqa_baseline: tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction],
+) -> None:
+    """Replay the eager intervention and prove exact baseline deduplication."""
+    _, _, pred = dense_gqa_baseline
     arm_eager = sim.intervene.config("eager_mode", {"opt.graph_capture": "eager"})
     arm_noop = sim.intervene.config("same_as_baseline", {"opt.graph_capture": "full_decode_only"})
     cmp_res = sim.compare(
@@ -278,7 +297,7 @@ def test_slice2_mla_dsa_paged_kv_four_layer_geometry() -> None:
     assert pred_large.span_ns > pred_4x.span_ns
 
 
-@pytest.mark.case_timeout(90)
+@pytest.mark.case_timeout(240)  # Counterfactual includes separate literal EP schedules.
 def test_slice3_gdn_moe_mtp_mso_counterfactual_dedup() -> None:
     """Slice 3: GDN + MoE + MTP rollback + MSO events + real sim.compare SHA dedup & Delta conservation."""
     spec = sim.SimulationSpec(

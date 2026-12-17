@@ -32,6 +32,10 @@ from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.collectives.plans import bind_peer_traffic, collective_group_axis
 from mindie_agent.sim.prediction.sharding.sequence_parallel import derive_node_link_bytes
 from mindie_agent.sim.prediction.topology import Topology
+from mindie_agent.sim.prediction.values.iteration_work import (
+    is_structural_iteration_node,
+    iteration_wire_bytes,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.workload import RequestView
@@ -42,6 +46,8 @@ _ALLTOALLV_KINDS = frozenset({"alltoallv", "all_to_allv"})
 
 
 def _rank_wire_bytes(node: LogicalOpNode, index: int, size: int) -> float:
+    if is_structural_iteration_node(node):
+        return 0.0
     if node.sharding.wire_bytes.present:
         return float(node.sharding.wire_bytes.value)
     work = node.execution.lowering.resource_work
@@ -49,16 +55,12 @@ def _rank_wire_bytes(node: LogicalOpNode, index: int, size: int) -> float:
         return float(work.value.hccl_bytes)
     if node.sharding.peer_traffic.present:
         return bind_peer_traffic(node.sharding.peer_traffic.value, size).row_total(index)
-    return derive_node_link_bytes(node)
+    return iteration_wire_bytes(node) or derive_node_link_bytes(node)
 
 
 def _node_wire_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.wire_bytes.present:
-        return float(node.sharding.wire_bytes.value)
-    work = node.execution.lowering.resource_work
-    if work.present and work.value.hccl_bytes > 0.0:
-        return float(work.value.hccl_bytes)
-    return derive_node_link_bytes(node)
+    wire = iteration_wire_bytes(node)
+    return wire if node.sharding.wire_bytes.present or wire or is_structural_iteration_node(node) else derive_node_link_bytes(node)
 
 
 def collective_participant_replicas_logical(
@@ -245,7 +247,7 @@ def synchronize_moe_allgather_cohort(
             non_sp_allgather = mode == "allgather"
         resolved_comm = case.runtime.resolved_moe_comm
         mc2_active = resolved_comm.present and resolved_comm.value.enable_fused_mc2 > 0
-        requires_nonzero_local = bool(mc2_active or mode in {"mc2", "dispatch_combine", "alltoall", "alltoallv"})
+        requires_nonzero_local = bool(mc2_active or mode in {"auto", "dynamic", "mc2", "dispatch_combine", "alltoall", "alltoallv"})
     max_dp_rows = max(cohort_bucket, max(active_rows.values(), default=0)) if pad_idle else max(active_rows.values(), default=0)
     eager_dp_dummy = (not pad_idle and not non_sp_allgather and phase == "decode"
                       and any(active_rows.values()) and bool(case.runtime.parallel.ep_spans_dp) and requires_nonzero_local)

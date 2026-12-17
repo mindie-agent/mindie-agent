@@ -27,7 +27,6 @@ from __future__ import annotations
 from dataclasses import asdict
 
 import pytest
-
 from mindie_agent.profiler.analyze.aclgraph_multistream import (
     ACLGraphModelError,
     ACLGraphWrapperModel,

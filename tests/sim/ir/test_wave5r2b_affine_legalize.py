@@ -30,14 +30,12 @@ from mindie_agent.sim.hub.graph_rewrite import (
 )
 from mindie_agent.sim.hub.lowering import (
     ROPE_PRECOMPUTE_SYMBOL,
-    _compile_rank,
-    _kernel_companions,
-    _rank_inputs,
-    _uses_1d_text_rope,
     companion_parent_id,
-    compile_logical_program,
     project_logical_nodes,
 )
+from mindie_agent.sim.hub.lowering.compile import compile_rank
+from mindie_agent.sim.hub.lowering.seal import kernel_companions, uses_1d_text_rope
+from mindie_agent.sim.hub.lowering.values import prepare_rank_inputs
 from mindie_agent.sim.ir.affine_legalize import (
     AbsorbedByFusedKernelWitness,
     AffinePortRealization,
@@ -88,7 +86,6 @@ from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.execution.submission import is_zero_kernel_view
 from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
-from mindie_agent.sim.prediction.rewrite import RewrittenStep
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.prediction.topology import Topology
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -272,7 +269,7 @@ def _op(op_id, family, shape, *, deps=(), dtype="bf16", layout="ND", source_layo
 
 
 def _prepare(nodes: tuple[LogicalOpNode, ...]):
-    return _rank_inputs(0, nodes)
+    return prepare_rank_inputs(0, nodes)
 
 
 def test_affine_view_cannot_exceed_declared_storage_bytes():
@@ -338,10 +335,10 @@ def test_host_and_physical_affine_lowering(shape, storage, strides, dense):
 
     case = compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 1})
     _, env, graph, plan = compile_origin_step(case, _STEP)
-    kernels = tuple(_compile_rank(
+    kernels = tuple(compile_rank(
         0, (), plan.hardware_env, env.stack_policy, env.abi_snapshot, DefaultAbiCapabilityResolver(),
         graph, Topology(case.machine, case.runtime.parallel), plan.feature_plan,
-        case, (), prepared=prepared, prepared_replica=0,
+        case.model, case.runtime, (), prepared=prepared, prepared_replica=0,
     ))
     assert tuple(kernel.abi_binding.aclnn_symbol for kernel in kernels) == (
         (cann_symbols.Cast,) if dense else ("aclnnSlice", cann_symbols.Cast)
@@ -384,15 +381,15 @@ def test_a3_collective_companion_splits_aiv_host_vs_aicpu():
     assert plan.hardware_env.soc_arch == "A3"
     allreduce = next(op for op in kernels if op.family == "allreduce")
     assert allreduce.abi_binding.hccl_expansion_mode.value == "AIV"
-    assert tuple(_kernel_companions(allreduce, plan.hardware_env, uses_1d_text_rope=True)) == (allreduce,)
+    assert tuple(kernel_companions(allreduce, plan.hardware_env, uses_1d_text_rope=True)) == (allreduce,)
     assert all("aicpukernel" not in op.abi_binding.aclnn_symbol.casefold() for op in kernels)
     assert companion_parent_id(allreduce) == allreduce.occurrence_key[-1]
 
     host_collective = replace(allreduce, abi_binding=replace(allreduce.abi_binding, hccl_expansion_mode=Slot.of("HOST")))
-    assert tuple(_kernel_companions(host_collective, plan.hardware_env, uses_1d_text_rope=True)) == (host_collective,)
+    assert tuple(kernel_companions(host_collective, plan.hardware_env, uses_1d_text_rope=True)) == (host_collective,)
 
     aicpu_collective = replace(allreduce, abi_binding=replace(allreduce.abi_binding, hccl_expansion_mode=Slot.of("AI_CPU")))
-    companion, primary = tuple(_kernel_companions(aicpu_collective, plan.hardware_env, uses_1d_text_rope=True))
+    companion, primary = tuple(kernel_companions(aicpu_collective, plan.hardware_env, uses_1d_text_rope=True))
     assert companion.family == "aicpu_comm"
     assert companion.occurrence_key == (*allreduce.occurrence_key[:3], f"{allreduce.occurrence_key[-1]}.aicpu_comm")
     assert companion.abi_binding.implementation_id == "aicpu_comm_companion"
@@ -428,14 +425,14 @@ def test_rope_companion_in_catalog_plans(model, count):
         mrope = replace(parent, semantics=Slot.of(RotaryPositionalSemantics(
             "mrope_3d", 128, (48, 40, 40), "cached_cos_sin_index",
         )))
-        assert tuple(_kernel_companions(mrope, plan.hardware_env, uses_1d_text_rope=True)) == (mrope,)
+        assert tuple(kernel_companions(mrope, plan.hardware_env, uses_1d_text_rope=True)) == (mrope,)
         simt = replace(parent, capture_mode="eager", abi_binding=replace(
             parent.abi_binding, aclnn_symbol="split_qkv_rmsnorm_rope_simt_kernel",
         ))
-        assert [op.abi_binding.aclnn_symbol for op in _kernel_companions(
+        assert [op.abi_binding.aclnn_symbol for op in kernel_companions(
             simt, plan.hardware_env, uses_1d_text_rope=True,
         )] == [ROPE_PRECOMPUTE_SYMBOL, simt.abi_binding.aclnn_symbol]
-    assert not _uses_1d_text_rope(replace(case.model, catalog_facts=(
+    assert not uses_1d_text_rope(replace(case.model, catalog_facts=(
         ("rope_parameters", {"mrope_interleaved": False}),
     )))
 
@@ -519,10 +516,10 @@ def test_typed_affine_named_ports_and_copy_cache():
     entry = (source, first, second, different_view, different_destination, different_epoch, different_stream)
     prepared = _prepare(entry)
     bindings = prepared.affine.inputs
-    assert bindings["first"][0]["output"] == "payload"
-    assert bindings["first"][1]["producer"] == bindings["second"][1]["producer"]
+    assert bindings["first"][0].output == "payload"
+    assert bindings["first"][1].producer == bindings["second"][1].producer
     assert len(prepared.affine.transfers) == 5
-    assert len({bindings[op.op_id][1]["producer"] for op in entry[1:]}) == 5
+    assert len({bindings[op.op_id][1].producer for op in entry[1:]}) == 5
     assert canonical_sha256(first.ports) != canonical_sha256(replace(second, ports=consumer.ports).ports)
 
 
@@ -539,16 +536,16 @@ def test_typed_affine_destination_view_preserves_allocation_and_version():
     prepared = _prepare((source, target, consumer))
     (prefix_id, prefix), (write_id, transfer) = prepared.affine.transfers.items()
     assert prefix.kind == "TensorMove"
-    assert prepared.affine.inputs["write"][0]["producer"] == prefix_id
-    assert prepared.affine.inputs[write_id][0]["producer"] == "write"
-    assert prepared.affine.inputs[write_id][0]["state_version"] == 1
+    assert prepared.affine.inputs["write"][0].producer == prefix_id
+    assert prepared.affine.inputs[write_id][0].producer == "write"
+    assert prepared.affine.inputs[write_id][0].state_version.value == 1
     assert transfer.source.alloc_id == prefix.destination.alloc_id
     assert transfer.kind == "ViewCopy"
     assert transfer.destination.alloc_id == "target.target"
     assert transfer.destination.offset_bits == 16
     assert transfer.destination.strides_bits == (80, 16)
     assert transfer.destination_version == 8
-    assert prepared.values[write_id][0]["state_version"] == 8
+    assert prepared.values[write_id][0].state_version.value == 8
     with pytest.raises(ModelingError, match="affine_stale_producer_version"):
         _prepare((source, target, consumer, replace(consumer, op_id="stale")))
     overlapping = replace(declaration, destination=_bit_view((2, 3), (0, 16)))
@@ -574,7 +571,7 @@ def test_view_copy_waits_for_readers_of_backing_version_across_streams():
     ))
     prepared = _prepare((source, target, alias, reader, copied, writer))
     copy_id, temporary_id, write_id = prepared.affine.transfers
-    assert prepared.affine.inputs["writer"][0]["producer"] == temporary_id
+    assert prepared.affine.inputs["writer"][0].producer == temporary_id
     assert prepared.executable_edges[write_id][0] == ("writer", "target")
     assert prepared.affine.transfers[write_id].destination_version == 8
     assert "target" in prepared.executable_edges[write_id][0]
@@ -618,7 +615,7 @@ def test_paired_cache_realizations_follow_formal_port_order(sku, key_kind):
     prepared = _prepare((*ops, _realization(reader, *reads)))
     transfer_ids = tuple(prepared.affine.transfers)
     assert tuple(prepared.affine.transfers[op_id].kind for op_id in transfer_ids[-3:]) == (key_kind, key_kind, "Slice")
-    assert tuple(value["producer"] for value in prepared.affine.inputs["sfa"]) == transfer_ids[-3:]
+    assert tuple(value.producer for value in prepared.affine.inputs["sfa"]) == transfer_ids[-3:]
     assert tuple(op.op_id for op in prepared.affine.nodes)[-4:] == (*transfer_ids[-3:], "sfa")
     if sku == "A3":
         before_rope, before_key, after_rope, after_key = transfer_ids[:4]
@@ -628,7 +625,7 @@ def test_paired_cache_realizations_follow_formal_port_order(sku, key_kind):
         assert tuple(op.op_id for op in prepared.affine.nodes)[1:6] == (
             before_rope, before_key, owner, after_rope, after_key,
         )
-        assert tuple(prepared.affine.inputs[op_id][0]["producer"] for op_id in transfer_ids[-3:]) == (
+        assert tuple(prepared.affine.inputs[op_id][0].producer for op_id in transfer_ids[-3:]) == (
             after_key, after_key, after_rope,
         )
         for before, after in ((before_rope, after_rope), (before_key, after_key)):
@@ -672,7 +669,7 @@ def test_read_only_broadcast_uses_zero_copy_when_consumer_accepts_strides():
     assert isinstance(verdict, AliasZeroCopyWitness)
     assert verdict.layout.strides_bits == (0, 16)
     assert not prepared.affine.transfers
-    assert prepared.affine.inputs["use"][0]["layout"]["strides"] == (0, 1)
+    assert prepared.affine.inputs["use"][0].layout.strides == (0, 1)
     with pytest.raises(ModelingError, match="unproved_affine_slice_or_permutation"):
         _prepare((source, _realization(owner, replace(declaration, accepts_strided=False))))
 
@@ -714,9 +711,10 @@ def test_typed_affine_absorption_rechecks_resolved_kernel_and_named_operand():
     with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
         validate_affine_contraction_logical(op, replace(abi, aclnn_symbol="split_qkv_rmsnorm_rope_kernel"), (witness,), operands)
     with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
-        validate_affine_contraction_logical(op, abi, (witness,), ({**operands[0], "state_version": 1},))
-    for mutation in ({"offset": 1}, {"shape": (3, 5)}, {"strides": (6, 1)}):
-        changed = {**operands[0], "layout": {**operands[0]["layout"], **mutation}}
+        validate_affine_contraction_logical(op, abi, (witness,), (replace(operands[0], state_version=Slot.of(1)),))
+    layout = operands[0].layout
+    for changed_layout in (replace(layout, offset=1), replace(layout, shape=(3, 5)), replace(layout, strides=(6, 1))):
+        changed = replace(operands[0], layout=changed_layout)
         with pytest.raises(ModelingError, match="affine_fusion_abi_mismatch"):
             validate_affine_contraction_logical(op, abi, (witness,), (changed,))
     forged = replace(witness, source=Slot.of(replace(witness.source.value, offset_bits=32)))
@@ -726,7 +724,7 @@ def test_typed_affine_absorption_rechecks_resolved_kernel_and_named_operand():
 
 def test_typed_affine_1_to_1_kernels_directional_service_and_strict_supply():
     case = compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 1})
-    spine, env, _, baseline = compile_origin_step(case, _STEP)
+    spine, env, _, _ = compile_origin_step(case, _STEP)
     invocation = spine.resolve_invocation(_STEP, environment=env)
     source = replace(_op("input", "view", (4, 64)), ports=OpPortContract(materialized=Slot.of(True)))
     sink = replace(
@@ -742,12 +740,8 @@ def test_typed_affine_1_to_1_kernels_directional_service_and_strict_supply():
     graph = replace(base_graph, nodes_by_rank=((0, nodes),), state_effects=(), published_outputs=())
     ledger = derive_source_obligation_ledger("affine-copy", StepBoundary("decode", 1, 128, 1, "model"), ())
     program = admit_logical_graph(graph, ledger, root_op_ids=("use",))
-    rewritten = RewrittenStep(invocation.base, logical_nodes=((0, entry),), executable_nodes=((0, entry),))
-    plan = compile_logical_program(
-        program, case, baseline.hardware_env, env.stack_policy,
-        env.abi_snapshot, DefaultAbiCapabilityResolver(),
-        executable_nodes=rewritten.executable_nodes, rewritten=Slot.of(rewritten),
-        resource_fusion=False, rewrite_names=(),
+    plan = spine.compile_logical_program(
+        program, environment=env, request=_STEP, resource_fusion=False,
     )
     plan.validate_executable_abis()
     _, kernels = plan.kernels_by_rank[0]

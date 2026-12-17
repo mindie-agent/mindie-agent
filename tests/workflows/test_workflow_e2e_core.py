@@ -27,10 +27,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mindie_agent.cli.main import main as cli_main
 from mindie_agent.core.outcome import ExitCode
 from mindie_agent.workflows.api import (
-    SUMMARY_MAX_BYTES,
     CampaignSpec,
     CampaignState,
     UnitContext,
@@ -39,7 +37,7 @@ from mindie_agent.workflows.api import (
     WorkflowType,
     WorkUnitSpec,
 )
-from mindie_agent.workflows.kernel import CampaignKernel, inspect_campaign
+from mindie_agent.workflows.kernel import CampaignKernel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -140,6 +138,7 @@ def _make_synthetic_safetensors_dir(base: Path) -> Path:
     model_dir.mkdir(parents=True, exist_ok=True)
     config = {
         "model_type": "qwen2",
+        "qkv_bias": True,
         "hidden_size": 2048,
         "intermediate_size": 5504,
         "num_hidden_layers": 16,
@@ -223,7 +222,7 @@ def test_e2e_workflow_readonly_and_schema_zero_writes_via_top_level_cli(
     # 2. Populated campaign: list / status / inspect write 0 bytes and skip ring.configure().
     state_dir = iso / "mindie_data" / "campaigns"
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-e2e-ro",
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"idx": 1}),),
     )
@@ -254,168 +253,19 @@ def test_e2e_workflow_readonly_and_schema_zero_writes_via_top_level_cli(
 
 
 @pytest.mark.tier1
-def test_e2e_workflow_model_advisor_and_zero_duplicate_resume_via_cli(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """`workflow model-advisor` creates blueprint + <64KiB report; `workflow resume` does 0 duplicate work."""
-    env, iso = _isolated_env(tmp_path)
-    _apply_isolated_env(monkeypatch, env)
-
-    model_dir = _make_synthetic_safetensors_dir(tmp_path)
-    state_dir = iso / "advisor_state"
-    out_dir = iso / "advisor_out"
-
-    rc1 = cli_main(
-        [
-            "workflow",
-            "model-advisor",
-            "--model",
-            str(model_dir),
-            "--sku",
-            "Ascend910B4-1",
-            "--analytical-only",
-            "--num-cards",
-            "1",
-            "--max-model-len",
-            "128",
-            "--max-num-seqs",
-            "1",
-            "--state-dir",
-            str(state_dir),
-            "--out",
-            str(out_dir),
-            "--json",
-        ]
-    )
-    cap1 = capsys.readouterr()
-    assert rc1 == 0, f"stderr={cap1.err!r} stdout={cap1.out!r}"
-    doc1 = _parse_single_result(cap1.out, cap1.err)
-    assert doc1["outcome"] == "succeeded"
-    payload1 = doc1["payload"]
-    assert payload1["state"] == CampaignState.SUCCEEDED.value
-    campaign_id = str(payload1["campaign_id"])
-    assert campaign_id
-
-    bp_file = out_dir / "model_blueprint.v1.json"
-    report_file = out_dir / "advisor_report.v1.json"
-    assert bp_file.is_file(), "Expected model_blueprint.v1.json to be created"
-    assert report_file.is_file(), "Expected advisor_report.v1.json to be created"
-    bp_doc = json.loads(bp_file.read_text(encoding="utf-8"))
-    assert bp_doc["schema_version"] == "mindie-model-blueprint/1"
-    assert bp_doc["source"]["inspection_mode"] == "safetensors_headers"
-    assert bp_doc["source"]["shard_count"] == 1
-    assert bp_doc["source"]["tensor_count"] == 5
-    assert bp_doc["weight_accounting"]["total_bytes"] == 320
-    report_bytes = report_file.read_bytes()
-    assert len(report_bytes) < SUMMARY_MAX_BYTES, (
-        f"advisor_report.v1.json exceeded 64 KiB: {len(report_bytes)} bytes"
-    )
-    report_doc = json.loads(report_bytes.decode("utf-8"))
-    assert report_doc["schema"] == "mindie-model-advisor-report/1"
-
-    campaign_dir = state_dir / campaign_id
-    before_inspect = inspect_campaign(campaign_dir, include_attempts=True)
-    assert before_inspect["campaign"]["state"] == CampaignState.SUCCEEDED.value
-    assert {unit["unit_id"]: unit["attempt_count"] for unit in before_inspect["units"]} == {
-        "u_inspect_blueprint": 1,
-        "u_hbm_and_rank": 1,
-        "u_launch_sheets": 1,
-    }
-
-    # The checkpoint config remains valid, while the original shard is offline.
-    (shard,) = model_dir.glob("*.safetensors")
-    shard.rename(tmp_path / shard.name)
-
-    rc2 = cli_main(
-        [
-            "workflow",
-            "resume",
-            campaign_id,
-            "--state-dir",
-            str(state_dir),
-            "--json",
-        ]
-    )
-    cap2 = capsys.readouterr()
-    assert rc2 == 0, f"stderr={cap2.err!r} stdout={cap2.out!r}"
-    doc2 = _parse_single_result(cap2.out, cap2.err)
-    assert doc2["outcome"] == "succeeded"
-    assert doc2["payload"]["state"] == CampaignState.SUCCEEDED.value
-    after_inspect = inspect_campaign(campaign_dir, include_attempts=True)
-    assert after_inspect["campaign"]["state"] == CampaignState.SUCCEEDED.value
-    assert after_inspect["units"] == before_inspect["units"]
-    assert report_file.read_bytes() == report_bytes
-
-
-@pytest.mark.tier1
-@pytest.mark.parametrize(
-    ("argv", "expected_wf"),
-    [
-        (["workflow", "calibrate-stack", "--profile", "quick", "--dry-run", "--json"], "calibrate-stack"),
-        (
-            [
-                "workflow",
-                "profile-capture",
-                "--mode",
-                "msprof",
-                "--command",
-                "python3 infer.py",
-                "--dry-run",
-                "--json",
-            ],
-            "profile-capture",
-        ),
-    ],
-)
-def test_e2e_workflow_calibrate_and_profile_capture_dry_run_zero_writes(
-    argv: list[str],
-    expected_wf: str,
+def test_e2e_workflow_calibrate_dry_run_zero_writes(
     tmp_path: Path,
 ) -> None:
-    """`calibrate-stack --dry-run` and `profile-capture --dry-run` write 0 bytes via top-level CLI."""
+    """`calibrate-stack --dry-run` writes 0 bytes via top-level CLI."""
+    argv = ["workflow", "calibrate-stack", "--profile", "quick", "--dry-run", "--json"]
     env, iso = _isolated_env(tmp_path)
     proc = _run_zero_write_spy_subprocess(argv, env)
     assert proc.returncode == 0, f"{argv} failed: rc={proc.returncode} err={proc.stderr!r}"
     doc = _parse_single_result(proc.stdout, proc.stderr)
     assert doc["outcome"] == "succeeded"
-    assert doc["payload"]["workflow_type"] == expected_wf
+    assert doc["payload"]["workflow_type"] == "calibrate-stack"
     assert doc["payload"]["dry_run"] is True
     assert _snapshot_tree(iso) == {}, f"{argv} wrote to disk on --dry-run: {_snapshot_tree(iso)}"
-
-
-@pytest.mark.tier1
-def test_e2e_workflow_model_ceiling_fail_closed_and_modeling(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Causal modeling requires the ceiling runner and supports an ephemeral dry-run."""
-    env, iso = _isolated_env(tmp_path)
-    _apply_isolated_env(monkeypatch, env)
-    with monkeypatch.context() as patch:
-        patch.setitem(sys.modules, "mindie_agent.workflows.model_ceiling", None)
-        rc_fail = cli_main(["workflow", "model-ceiling", "--model", "deepseek-r1", "--json"])
-    cap_fail = capsys.readouterr()
-    assert rc_fail == int(ExitCode.PRECONDITION_DENIED)
-    doc_fail = _parse_single_result(cap_fail.out, cap_fail.err)
-    assert doc_fail["outcome"] == "failed"
-    assert doc_fail["is_error"] is True
-    assert doc_fail["exit_code"] == int(ExitCode.PRECONDITION_DENIED)
-    assert doc_fail["error_code"] == "SIM_ENGINE_UNAVAILABLE"
-
-    proc_dry = _run_zero_write_spy_subprocess(
-        ["workflow", "model-ceiling", "--model", "deepseek-r1", "--solve-mode", "modeling", "--dry-run", "--json"],
-        env,
-    )
-    assert proc_dry.returncode == 0, proc_dry.stderr
-    doc_dry = _parse_single_result(proc_dry.stdout, proc_dry.stderr)
-    assert doc_dry["outcome"] == "succeeded"
-    assert doc_dry["payload"]["workflow_type"] == "model-ceiling"
-    assert doc_dry["payload"]["ephemeral_dry_run"] is True
-    assert doc_dry["payload"]["counts"]["would_execute"] == 1
-    assert _snapshot_tree(iso) == {}
 
 
 def _sigkill_cli_worker_script() -> str:
@@ -456,7 +306,7 @@ def _sigkill_cli_worker_script() -> str:
             for i in range(1, 7)
         )
         spec = CampaignSpec(
-            workflow_type=WorkflowType.MODEL_CEILING,
+            workflow_type=WorkflowType.CALIBRATE_STACK,
             campaign_id=campaign_id,
             env_fingerprint_id="env-e2e-sigkill-cli-00112233",
             units=units,
@@ -503,10 +353,10 @@ def _sigkill_cli_worker_script() -> str:
             sys.exit(int(summary.exit_code))
 
         # Resume path strictly through top-level `mindie_agent.cli.main(["workflow", "resume", ...])`.
-        # Pin model_ceiling unavailable so this Phase A synthetic-kernel test exercises DEFAULT_WORKFLOW_REGISTRY.
-        sys.modules["mindie_agent.workflows.model_ceiling"] = None  # type: ignore[assignment]
+        # Pin calibrate_stack unavailable so this Phase A synthetic-kernel test exercises DEFAULT_WORKFLOW_REGISTRY.
+        sys.modules["mindie_agent.workflows.calibrate_stack"] = None  # type: ignore[assignment]
         DEFAULT_WORKFLOW_REGISTRY.register(
-            WorkflowType.MODEL_CEILING,
+            WorkflowType.CALIBRATE_STACK,
             lambda opts, _params: CampaignKernel(state_dir=opts.state_dir).run(
                 spec,
                 execute,
@@ -728,8 +578,8 @@ def test_e2e_real_os_sigkill_external_inflight_reconciles_honestly_via_cli(tmp_p
 
 
 @pytest.mark.tier0
-def test_e2e_packaging_wheel_includes_workflows_skill_excludes_agents_and_mindie_alias() -> None:
-    """Verify hatchling wheel includes `mindie-workflows/SKILL.md`, excludes `AGENTS.md`, and exposes `mindie` alias."""
+def test_e2e_packaging_wheel_includes_swarm_skill_excludes_agents_and_workflows_guide() -> None:
+    """Verify hatchling wheel includes `mindie-swarm/SKILL.md`, excludes `AGENTS.md` and removed `workflows.md`, exposes `mindie`."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     scripts = pyproject["project"]["scripts"]
     assert scripts.get("mindie-agent") == "mindie_agent.cli:main"
@@ -745,19 +595,22 @@ def test_e2e_packaging_wheel_includes_workflows_skill_excludes_agents_and_mindie
     assert "**/AGENTS.md" in wheel_cfg.get("exclude", [])
     force_include = wheel_cfg.get("force-include", {})
     assert (
-        force_include.get("skills/mindie-workflows/SKILL.md")
-        == "mindie_agent/install/_bundled/skills/mindie-workflows/SKILL.md"
+        force_include.get("skills/mindie-swarm/SKILL.md")
+        == "mindie_agent/install/_bundled/skills/mindie-swarm/SKILL.md"
     )
+    assert "skills/mindie-workflows/SKILL.md" not in force_include
+    assert "skills/mindie-optimize/SKILL.md" not in force_include
 
     from hatchling.builders.wheel import WheelBuilder
 
     builder = WheelBuilder(str(REPO_ROOT))
     dist_paths = {item.distribution_path for item in builder.recurse_included_files()}
-    assert "mindie_agent/install/_bundled/skills/mindie-workflows/SKILL.md" in dist_paths
+    assert "mindie_agent/install/_bundled/skills/mindie-swarm/SKILL.md" in dist_paths
+    assert "mindie_agent/_guides/workflows.md" not in dist_paths
     agents_hits = [p for p in dist_paths if Path(p).name == "AGENTS.md"]
     assert agents_hits == [], f"AGENTS.md leaked into wheel recurse files: {agents_hits}"
 
     tmpl_text = (REPO_ROOT / "plugins" / "templates" / "SKILL.md.tmpl").read_text(encoding="utf-8")
-    assert "{{sim,profiler}}" in tmpl_text
-    assert "{{exp,workflow}}" in tmpl_text
-    assert "mindie-workflows" in tmpl_text
+    assert "{{check,sim,profiler,exp}}" in tmpl_text
+    assert "guide show workflows" not in tmpl_text
+    assert "mindie-swarm" in tmpl_text

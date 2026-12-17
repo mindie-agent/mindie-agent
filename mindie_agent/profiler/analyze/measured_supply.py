@@ -41,15 +41,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from mindie_agent.profiler.sources.events import Event, Observation
+
 from .measured_supply_rules import (
+    _DTYPE_ALIASES,
+    _QBMM_ISSUE_RULE,
     ISSUE_LAWS,
     R35_IMAGE_SHA,
     R64_IMAGE_SHA,
-    _DTYPE_ALIASES,
-    _QBMM_ISSUE_RULE,
     _dtype_name,
     _dtype_slots,
     _issue_rule,
@@ -564,8 +566,6 @@ def is_matrix_supply_event(event: Event) -> bool:
     return ("matmul" in folded or "gemm" in folded) and "aic_mac_time" in event.pmu_map()
 
 
-from .measured_supply_summary import MatrixSupplyAccumulator, summarize_measured_supply  # noqa: E402
-
 __all__ = [
     "DUAL_LOAD_SCHEMA",
     "ISSUE_LAWS",
@@ -573,7 +573,6 @@ __all__ = [
     "MAX_SUPPLY_CONDITIONS",
     "MEASURED_SUPPLY_SCHEMA",
     "MEASURED_SUPPLY_SCOPE",
-    "MatrixSupplyAccumulator",
     "R35_IMAGE_SHA",
     "R64_IMAGE_SHA",
     "SATURATION_THRESHOLD",
@@ -596,6 +595,5 @@ __all__ = [
     "image_digest",
     "is_matrix_supply_event",
     "measured_supply_event_record",
-    "summarize_measured_supply",
     "verified_implementation",
 ]

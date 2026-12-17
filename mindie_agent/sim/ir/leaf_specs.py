@@ -82,6 +82,7 @@ class SpecializedVectorAbi(StrEnum):
     """Leaf variants that change emitted vector instructions or reduction geometry."""
 
     BLOCK_MAX_INDEX = "minimax_indexer"
+    ENGRAM_INT8_LOOKUP = "_engram_int8_gather_dequant_kernel"
     ROUTER_SOFTMAX = "moe_gating_softmax_qwen"
     UNIT_OFFSET_RMS = "gemma_rmsnorm"
 
@@ -339,6 +340,25 @@ class PagedAttentionParams:
     page_counts: tuple[int, ...] = ()  # Pages in the declared KV sequence views.
     bank_page_map: tuple[tuple[int, ...], ...] = ()
     source_split_core: bool = False
+    selection_identities: tuple[tuple[str, int, int], ...] = ()  # Per-query (pool_id, seq_id, shared_block_id).
+    selection_is_estimated: bool = False  # True when only counts are known and cross-query reuse is unproven.
+    precompression_lengths: tuple[int, ...] = ()  # Per request, including this step's query rows.
+
+    def __post_init__(self) -> None:
+        if (
+            self.selection_identities
+            and self.selection_lists
+            and len(self.selection_identities) != len(self.selection_lists)
+        ):
+            raise ModelingError(
+                f"paged_selection_identities_length_mismatch:{len(self.selection_identities)}!={len(self.selection_lists)}"
+            )
+        if self.selection_lists and self.selection_is_estimated:
+            raise ModelingError("paged_explicit_selection_lists_cannot_be_estimated")
+        if self.precompression_lengths and (
+            not self.is_mqsmla_packed or self.cmp_ratio <= 0 or min(self.precompression_lengths) < 0
+        ):
+            raise ModelingError("paged_invalid_precompression_lengths")
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -358,8 +378,11 @@ class PagedAttentionParams:
             "page_size": encode(self.page_size),
             "page_touches": encode(self.page_touches),
             "precompute_scale_addr": encode(self.precompute_scale_addr),
+            "precompression_lengths": encode(self.precompression_lengths),
             "s2_base_size": encode(self.s2_base_size),
             "selected_tokens": encode(self.selected_tokens),
+            "selection_identities": encode(self.selection_identities),
+            "selection_is_estimated": encode(self.selection_is_estimated),
             "selection_lists": encode(self.selection_lists),
             "source_split_core": encode(self.source_split_core),
             "topk_value_mode": encode(self.topk_value_mode),
@@ -570,6 +593,17 @@ class AttentionKernelSpec:
             return sum(sum(address >= 0 for address in selections[:min(
                 paged.selected_tokens.value_or(len(selections)), self.window_size or len(selections),
             )]) for selections in paged.selection_lists)
+        if paged is not None and paged.precompression_lengths:
+            # A query at position t sees min(t, window) ordinary keys
+            # and at most floor(t / ratio) completed compressed keys.
+            # Batch maxima describe allocation, not work for every row.
+            compressed = min(paged.cmp_bank_tokens, paged.selected_tokens.value_or(paged.cmp_bank_tokens))
+            return sum(
+                visible_sequence_pairs(queries, total, paged.ori_bank_tokens, causal=self.causal)
+                + visible_index_pairs(queries, total, paged.cmp_ratio,
+                                      min(compressed, total // paged.cmp_ratio), causal=self.causal)
+                for (queries, _), total in zip(self.sequences, paged.precompression_lengths, strict=True)
+            )
         if paged is not None and paged.cmp_bank_tokens:
             return self.query_tokens * (paged.ori_bank_tokens + paged.cmp_bank_tokens)
         if self.sequences:
@@ -592,6 +626,12 @@ class AttentionKernelSpec:
         _require_dtype_code(self.kv_dtype, "attention_kv_dtype")
         _require_dtype_code(self.query_dtype, "attention_query_dtype")
         _require_dtype_code(self.output_dtype, "attention_output_dtype")
+        if self.paged.present and self.paged.value.precompression_lengths:
+            lengths = self.paged.value.precompression_lengths
+            if len(lengths) != len(self.sequences) or any(
+                q > total for (q, _), total in zip(self.sequences, lengths, strict=True)
+            ):
+                raise ModelingError("attention_precompression_request_mismatch")
         # PURE-003: Guarantee local query_tokens & sequences match PCP rank shard exactly.
         if self.sequences and sum(q for q, _ in self.sequences) != self.query_tokens:
             raise ValueError(
@@ -804,8 +844,11 @@ class SparseIndexerKernelSpec:
         if self.sort_dtype.present:
             _require_dtype_code(self.sort_dtype.value, "sparse_indexer_sort_dtype")
         if self.quant_v2_vector_reduction and (
-            self.quant_v2_reduction.present or not self.fused_topk or self.query_dtype != DTypeCode.INT8
-            or self.head_weight_dtype != DTypeCode.FP16 or not self.has_head_weights
+            self.quant_v2_reduction.present or not self.fused_topk or not self.has_head_weights
+            or self.cache_dtype != self.query_dtype
+            or (self.query_dtype, self.head_weight_dtype) not in {
+                (DTypeCode.INT8, DTypeCode.FP16), (DTypeCode.FP8_E4M3, DTypeCode.FP32),
+            }
         ):
             raise ValueError("incompatible_quant_indexer_vector_reduction")
 
@@ -2096,17 +2139,23 @@ def prolog_vector_work(geometry: AttentionKernelSpec) -> tuple[int, int, int]:
     """Return the ALU, reduction and rsqrt work of a typed MLA prolog call."""
     prolog = geometry.prolog.value
     rows = geometry.query_tokens
-    norm = rows * (prolog.q_lora_rank + prolog.kv_lora_rank)
+    # CQ and CKV are separately normalized. Cache reads and writes are
+    # transfers, so only an actual cache conversion adds arithmetic here.
+    q_norm = rms_work(rows, prolog.q_lora_rank) if prolog.q_lora_rank else (0, 0, 0)
+    kv_norm = rms_work(rows, prolog.kv_lora_rank) if prolog.kv_lora_rank else (0, 0, 0)
     rope = rows * (geometry.num_q_heads + 1) * prolog.qk_rope_head_dim if prolog.do_rope else 0
     quant_alu, quant_reduce = (0, 0)
     if prolog.weight_quant_mode:
         group = _MLA_PROLOG_MX_SCALE_GROUP if prolog.weight_quant_mode == _MLA_PROLOG_MXFP8_WEIGHT_MODE else 0
         quant_alu, quant_reduce = group_quant_work(float(rows), prolog.q_lora_rank, group)
-    cache = rows * (prolog.kv_lora_rank + prolog.qk_rope_head_dim)
     cache_quant = grouped_cache_conversion_work(
         rows, prolog.kv_lora_rank, MLA_PROLOG_C8_TILE,
     ) if prolog.kv_cache_quant_mode == MLA_PROLOG_C8_QUANT_MODE else 0
-    return 4 * norm + MLA_PROLOG_ROTARY_PASSES * rope + quant_alu + 2 * cache + cache_quant, norm + quant_reduce, 2 * rows
+    return (
+        q_norm[0] + kv_norm[0] + MLA_PROLOG_ROTARY_PASSES * rope + quant_alu + cache_quant,
+        q_norm[1] + kv_norm[1] + quant_reduce,
+        q_norm[2] + kv_norm[2],
+    )
 
 
 def recover_ssm_replay_work(accepted: Iterable[int], state_elements: int, boundary_ops: int = 0) -> int:

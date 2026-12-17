@@ -17,7 +17,6 @@ import tarfile
 from pathlib import Path, PureWindowsPath
 
 import pytest
-
 from mindie_agent.profiler.abi.kernel_inventory import (
     _capture,
     _event,

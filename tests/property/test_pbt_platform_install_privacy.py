@@ -1074,6 +1074,21 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
                 encoding="utf-8",
             )
             return p
+        if hid == "zcode":
+            p = cfg_dir / "cli" / "config.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(
+                json.dumps(
+                    {
+                        "plugins": {"enabledPlugins": {"zcode-guide@zcode-plugins-official": True}},
+                        "mcp": {"servers": {"user_custom": {"type": "stdio", "command": "echo"}}},
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            return p
         # kimi, wb
         p = cfg_dir / "mcp.json"
         p.write_text(
@@ -1121,6 +1136,7 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
             "wb": ("WORKBUDDY_HOME", home_dir / ".workbuddy"),
             "oc": ("OPENCODE_CONFIG_DIR", home_dir / ".config" / "opencode"),
             "omp": ("OMP_HOME", home_dir / ".omp"),
+            "zcode": ("ZCODE_HOME", home_dir / ".zcode"),
         }
         env_var, cfg_dir = env_map[hid]
         path_dir = case_root / "bin"

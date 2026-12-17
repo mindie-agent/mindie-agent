@@ -59,6 +59,7 @@ __all__ = (
     "MAX_LOGO_SVG_BYTES",
     "MAX_SKILL_LINES",
     "MAX_SKILL_TOKENS",
+    "MANUAL_ONLY_SKILL_NAMES",
     "MINDIE_LOGO_SVG",
     "ON_DEMAND_SKILL_NAMES",
     "PLUGINS_MANIFEST_FILENAME",
@@ -93,8 +94,10 @@ PLUGINS_MANIFEST_FILENAME: str = ".mindie-plugins-manifest.json"
 PLUGINS_MANIFEST_SCHEMA: Literal["mindie-plugins-manifest/1"] = "mindie-plugins-manifest/1"
 _PLUGINS_MANIFEST_GENERATOR: str = "mindie_agent.install.plugins_gen"
 CODEX_MCP_SERVER_KEY: str = "mindie_agent"
-ON_DEMAND_SKILL_NAMES: tuple[str, ...] = ("mindie-optimize", "mindie-workflows")
+ON_DEMAND_SKILL_NAMES: tuple[str, ...] = ("mindie-swarm",)
 ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", *ON_DEMAND_SKILL_NAMES)
+MANUAL_ONLY_SKILL_NAMES: frozenset[str] = frozenset({"mindie-swarm"})
+_DISABLE_MODEL_INVOCATION_HOSTS: frozenset[str] = frozenset({"agy", "cc", "wb", "dsh", "zcode", "omp"})
 _ACCEPTED_SSOT_SCHEMAS: frozenset[str] = frozenset({"mindie-plugins-ssot/1", "mindie-plugins-ssot/2"})
 EXPECTED_TOOL_TIMEOUT_MS: int = 660_000
 EXPECTED_TOOL_TIMEOUT_S: int = 660
@@ -298,19 +301,19 @@ def default_skills_root() -> Path:
     if override:
         return Path(override).expanduser()
     repo_candidate = Path(__file__).resolve().parents[2] / "skills"
-    if (repo_candidate / "mindie-optimize" / "SKILL.md").is_file():
+    if (repo_candidate / "mindie-swarm" / "SKILL.md").is_file():
         return repo_candidate
     bundled_candidate = Path(__file__).resolve().parent / "_bundled" / "skills"
-    if (bundled_candidate / "mindie-optimize" / "SKILL.md").is_file():
+    if (bundled_candidate / "mindie-swarm" / "SKILL.md").is_file():
         return bundled_candidate
     cwd_candidate = Path.cwd() / "skills"
-    if (cwd_candidate / "mindie-optimize" / "SKILL.md").is_file():
+    if (cwd_candidate / "mindie-swarm" / "SKILL.md").is_file():
         return cwd_candidate
     return repo_candidate
 
 
 def load_on_demand_skills(skills_root: Path | None = None) -> dict[str, str]:
-    """Load on-demand skills (`mindie-optimize`, `mindie-workflows`) normalized to LF."""
+    """Load on-demand skills (`mindie-swarm`) normalized to LF."""
     root = default_skills_root() if skills_root is None else Path(skills_root)
     loaded: dict[str, str] = {}
     for skill_name in ON_DEMAND_SKILL_NAMES:
@@ -323,13 +326,28 @@ def load_on_demand_skills(skills_root: Path | None = None) -> dict[str, str]:
             raise PreconditionError(
                 "ON_DEMAND_SKILL_MISSING",
                 f"Cannot read on-demand skill {skill_name!r} at {src}: {exc}",
-                "Ensure skills/mindie-optimize/SKILL.md and skills/mindie-workflows/SKILL.md are present.",
+                "Ensure skills/mindie-swarm/SKILL.md is present.",
             ) from exc
         norm = text.replace("\r\n", "\n")
         if not norm.endswith("\n"):
             norm += "\n"
         loaded[skill_name] = norm
     return loaded
+
+
+def _render_on_demand_skill_for_host(host_id: HostId, skill_name: str, content: str) -> str:
+    """Apply host-native manual-invocation frontmatter to manual-only skills."""
+    if skill_name not in MANUAL_ONLY_SKILL_NAMES or host_id not in _DISABLE_MODEL_INVOCATION_HOSTS:
+        return content
+    if not content.startswith("---\n"):
+        return content
+    end_idx = content.find("\n---\n", 4)
+    if end_idx == -1:
+        return content
+    fm_body = content[4:end_idx]
+    if "disable-model-invocation:" in fm_body:
+        return content
+    return f"---\n{fm_body}\ndisable-model-invocation: true\n---\n{content[end_idx + 5:]}"
 
 
 def _load_host_js_bundle(host_js_dir: Path | None = None) -> dict[str, str]:
@@ -593,7 +611,7 @@ def load_ssot(ssot_path: Path | None = None) -> PluginsSsot:
 
     hosts_raw = raw.get("hosts")
     if not isinstance(hosts_raw, Mapping):
-        raise PreconditionError("SSOT_INVALID", "hosts section must be a mapping", "Define all 8 hosts.")
+        raise PreconditionError("SSOT_INVALID", "hosts section must be a mapping", f"Define all {len(ALL_HOST_IDS)} hosts.")
     expected_set = set(ALL_HOST_IDS)
     actual_set = set(hosts_raw.keys())
     if actual_set != expected_set:
@@ -601,7 +619,7 @@ def load_ssot(ssot_path: Path | None = None) -> PluginsSsot:
             "SSOT_HOSTS_MISMATCH",
             f"ssot.yaml hosts mismatch (missing={sorted(expected_set - actual_set)}, "
             f"extra={sorted(actual_set - expected_set)})",
-            "Define all 8 hosts: codex, cc, agy, dsh, kimi, wb, oc, omp.",
+            f"Define all {len(ALL_HOST_IDS)} hosts: {', '.join(ALL_HOST_IDS)}.",
         )
 
     hosts: dict[HostId, HostPluginSpec] = {}
@@ -1248,7 +1266,10 @@ def compile_host_plugin(
         env.update({str(k): str(v) for k, v in env_overrides.items()})
 
     skill_md = render_skill_md(host_spec, cfg, template_path=template_path)
-    on_demand_skills = load_on_demand_skills()
+    on_demand_skills = {
+        sname: _render_on_demand_skill_for_host(host_id, sname, scontent)
+        for sname, scontent in load_on_demand_skills().items()
+    }
     skill_rel_dirs = [f"./skills/{name}" for name in ALL_SKILL_NAMES]
     if len(MINDIE_LOGO_SVG.encode("utf-8")) >= MAX_LOGO_SVG_BYTES:
         raise PreconditionError("LOGO_TOO_LARGE", "Embedded SVG logo exceeds 20 KB.", "Shrink SVG.")
@@ -1318,6 +1339,21 @@ def compile_host_plugin(
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"plugins/mindie-agent/skills/{sname}/SKILL.md"] = scontent
+            if sname in MANUAL_ONLY_SKILL_NAMES:
+                bundle[f"plugins/mindie-agent/skills/{sname}/agents/openai.yaml"] = yaml.safe_dump(
+                    {
+                        "interface": {
+                            "display_name": "MindIE Swarm",
+                            "short_description": "Manual-invocation autonomous multi-agent Ascend optimization swarm.",
+                            "brand_color": cfg.package.brand_color,
+                            "default_prompt": "Run a MindIE Swarm optimization campaign on the target Ascend host.",
+                            "icon_small": "../../assets/mindie-agent-logo.svg",
+                        },
+                        "policy": {"allow_implicit_invocation": False},
+                    },
+                    sort_keys=False,
+                    allow_unicode=True,
+                )
         return bundle
 
     if host_id == "cc":
@@ -1508,6 +1544,39 @@ def compile_host_plugin(
             "index.ts": _render_omp_index_ts(cfg),
             "skills/mindie-agent/SKILL.md": skill_md,
             **_load_host_js_bundle(),
+        }
+        for sname, scontent in on_demand_skills.items():
+            bundle[f"skills/{sname}/SKILL.md"] = scontent
+        return bundle
+
+    if host_id == "zcode":
+        bundle = {
+            ".zcode-plugin/plugin.json": _dump_json(
+                {
+                    "name": cfg.package.name,
+                    "version": cfg.package.version,
+                    "description": cfg.package.description,
+                    "license": cfg.package.license,
+                    "author": {"name": cfg.package.display_name},
+                    "skills": "./skills",
+                    "mcpServers": "./.mcp.json",
+                }
+            ),
+            ".mcp.json": _dump_json(
+                {
+                    "mcpServers": {
+                        cfg.mcp.server_name: {
+                            "type": "stdio",
+                            "command": cmd,
+                            "args": args,
+                            "env": env,
+                            "enabled": True,
+                            "timeoutMs": cfg.mcp.tool_timeout_ms,
+                        }
+                    }
+                }
+            ),
+            "skills/mindie-agent/SKILL.md": skill_md,
         }
         for sname, scontent in on_demand_skills.items():
             bundle[f"skills/{sname}/SKILL.md"] = scontent

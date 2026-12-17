@@ -58,6 +58,7 @@ from mindie_agent.sim.schema.hardware_links import MessageFlow
 from ..engine import Event
 from ..execution.cohort_traffic import bind_cohort_traffic_logical
 from ..program.binding import Recipe, RecipeContext
+from ..values.iteration_work import iteration_wire_bytes
 from .cohort_launch import _bind_native_resource_view, _RankEngine, launch_native_cohort
 from .cohort_native import _CohortNativeMixin
 from .streams import collective_native_basis_logical as _collective_native_basis_logical
@@ -375,13 +376,6 @@ def _mc2_kind_logical(node: LogicalOpNode) -> str:
     transport = node.execution.transport
     phase = transport.value.mc2_phase if transport.present else EMPTY_SLOT
     return phase.value.kind.value if phase.present and phase.value.kind.present else ""
-
-
-def _node_wire_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.wire_bytes.present:
-        return float(node.sharding.wire_bytes.value)
-    work = node.execution.lowering.resource_work
-    return float(work.value.hccl_bytes) if work.present else 0.0
 
 
 def _binding_algorithm(item: CollectiveParticipant) -> str | None:
@@ -1286,7 +1280,7 @@ class _CohortMixin(_CohortNativeMixin):
             _, native, _ = _collective_native_basis_logical(item_node, len(ready_by_rank))
             value = int(native) if native is not None and native.denominator == 1 else None
             nw = item.context.native_work
-            link_value = nw["link"] if "link" in nw else _node_wire_bytes(item_node)
+            link_value = nw["link"] if "link" in nw else iteration_wire_bytes(item_node)
             for rank in ranks:
                 link_by_rank[rank], native_by_rank[rank] = link_value, value
         if native_by_rank and all(v is not None for v in native_by_rank.values()):

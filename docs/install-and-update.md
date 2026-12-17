@@ -1,9 +1,9 @@
-# 安装、八端宿主集成与原子升级指南
+# 安装、九端宿主集成与原子升级指南
 
 **简体中文** | [English](./install-and-update.en.md) · [文档中心](./README.md) · [系统架构](./architecture.md) · [CLI 与 MCP](./cli-and-mcp.md) · [企业内网与离线部署](./install/enterprise-network.md) · [术语表](./glossary.md)
 
 > [!TIP]
-> **零污染、免登录、装完即用**：MindIE-Agent 安装在独立的自管理数据目录中（不碰系统 Python，不污染业务项目 `.venv`，控制面零 `torch` / `torch_npu` 依赖，无需配置 `gh` 或登录代码托管账号）。一次安装即可为 **8 大 AI 编程宿主**挂载永久稳定的入口垫片，后续版本支持**双槽位原子升级与一键回滚**，无需重写任何宿主配置文件。
+> **零污染、免登录、装完即用**：MindIE-Agent 安装在独立的自管理数据目录中（不碰系统 Python，不污染业务项目 `.venv`，控制面零 `torch` / `torch_npu` 依赖，无需配置 `gh` 或登录代码托管账号）。一次安装即可为 **9 大 AI 编程宿主**挂载永久稳定的入口垫片，后续版本支持**双槽位原子升级与一键回滚**，无需重写任何宿主配置文件。
 
 若你处于企业 HTTPS 代理、自签名根证书（Root CA）、私有 PyPI 镜像或完全物理隔离内网环境，请直接参阅配套的[企业网络与离线部署指南](./install/enterprise-network.md)。
 
@@ -55,20 +55,20 @@ Windows 11 PowerShell（自动配置无 BOM UTF-8 编码并跳过 `WindowsApps` 
 安装完成后，确保 `$MINDIE_DATA_HOME/bin` 已加入 `PATH`（安装回执会自动打印提示），即可随时通过 `mindie` 或 `mindie-agent` 管理宿主范围：
 
 ```bash
-# 为全部 8 大宿主或指定宿主列表注册/更新配置，或按需裁剪 MCP 工具面
+# 为全部 9 大宿主或指定宿主列表注册/更新配置，或按需裁剪 MCP 工具面
 mindie install --host auto
 mindie install --host codex,cc,agy --surface all,workflow
 ```
 
 ---
 
-## 八大 AI 编程宿主自动识别与静默集成
+## 九大 AI 编程宿主自动识别与静默集成
 
-MindIE-Agent 通过单一真源清单（`plugins/ssot.yaml`）为 **8 大主流 AI 编程宿主**编译确定性插件配置：
+MindIE-Agent 通过单一真源清单（`plugins/ssot.yaml`）为 **9 大主流 AI 编程宿主**编译确定性插件配置：
 
 - **无代际稳定入口垫片（`current/mindie_shim.py`）**：所有宿主的 MCP 配置永远只指向固定路径 `$MINDIE_DATA_HOME/current/mindie_shim.py`，绝不绑定具体的版本目录。因此升级或回滚 MindIE-Agent 时，**宿主配置零改动、在途会话零中断**。
 - **静默按需挂载（零唤醒口令）**：生成的宿主技能引导文件严格精简在 `<= 20` 行以内，默认静默就绪——遇到昇腾研发任务时自动激活，处理普通非昇腾项目时保持安静零打扰。
-- **极简钩子开销**：7 个宿主保持 **0 钩子（Zero Hooks）** 零空转延迟；仅 `codex` 注册 1 个原生 3 秒 `Interrupt` 中断钩子，用于在用户按下中断键时级联清理远端在途命令。
+- **极简钩子开销**：8 个宿主保持 **0 钩子（Zero Hooks）** 零空转延迟；仅 `codex` 注册 1 个原生 3 秒 `Interrupt` 中断钩子，用于在用户按下中断键时级联清理远端在途命令。
 
 | 宿主代号 | 宿主名称 | 兼容版本范围 | MCP 接入机制 | 原生钩子数 | 平台与集成特性 |
 | --- | --- | --- | --- | --- | --- |
@@ -80,6 +80,7 @@ MindIE-Agent 通过单一真源清单（`plugins/ssot.yaml`）为 **8 大主流 
 | `wb` | **Tencent WorkBuddy** | `>=5.0.0,<9.0.0` | `static_multi_manifest` | `0` | 支持多账号一致性事务备份与回滚，自动识别 macOS `/Applications/WorkBuddy.app` |
 | `oc` | **OpenCode** | `>=2.0.0,<5.0.0` | `programmatic_esm` | `0` | 共享 `@mindie-agent/host-js` 无弹窗进程派发与 `mtimeMs` 上下文缓存 |
 | `omp` | **Oh-My-Pi (OMP)** | `>=0.1.0,<30.0.0` | `static_json_abs_path` | `0` | 静态绝对路径配置 + `./index.ts` 扩展，经无弹窗 `omp plugin link` 事务注册并读回校验 |
+| `zcode` | **ZCode** | `>=0.1.0,<10.0.0` | `static_json_abs_path` | `0` | 写入 `~/.zcode/cli/config.json`（`mcp.servers` 严格静态绝对路径）与 `~/.zcode/skills/`，自动识别 `zcode` CLI 与 macOS `/Applications/ZCode.app` |
 
 ---
 
@@ -138,7 +139,7 @@ mindie uninstall --host all --purge-data
 
 | 平台 | 关键适配行为与注意事项 |
 | --- | --- |
-| **macOS**<br/>*(Apple Silicon / Intel)* | 自动扫描 `PATH` 与 `/Applications/Antigravity.app`、`/Applications/WorkBuddy.app` 的 `Info.plist`；本机作为轻量控制面直连远端昇腾集群并支持本地运行 `mindie sim` 因果性能仿真。 |
+| **macOS**<br/>*(Apple Silicon / Intel)* | 自动扫描 `PATH` 与 `/Applications/Antigravity.app`、`/Applications/WorkBuddy.app`、`/Applications/ZCode.app` 的 `Info.plist`；本机作为轻量控制面直连远端昇腾集群并支持本地运行 `mindie sim` 因果性能仿真。 |
 | **Linux**<br/>*(x86_64 / ARM64)* | 既可装在开发机/跳板机，也可装在昇腾宿主机或容器内；不依赖 `systemd` 或任何后台常驻守护进程，普通非 root 用户即可完整安装。 |
 | **WSL2**<br/>*(Ubuntu 等发行版)* | **必须将 `MINDIE_DATA_HOME` 保持在原生 Linux 文件系统**（如默认的 `~/.local/share/mindie-agent`）。由于 SQLite WAL 锁在 9p/DrvFS 跨系统挂载盘上存在损坏风险，安装器与运行时会主动拒绝 `/mnt/c/...` 等 DrvFS 路径（退出码 `10`），并自动过滤 `/mnt/*` 下的 Windows `.exe`/`.cmd` 伪二进制。 |
 | **Windows 11**<br/>*(PowerShell 5.1+ / 7+)* | 自动跳过微软商店 `WindowsApps` 0 字节 Python 假桩，调用带数字签名的 `python.exe -B -X utf8` 并启用无控制台弹窗标志（`CREATE_NO_WINDOW`），原生兼容中文 GBK（CP936）终端与 PowerShell 5.1 UTF-8 BOM 配置，内置 NTFS 瞬态 `WinError 5/32/33` 与 `_wopen EACCES` 有界抖动重试。若系统未开启长路径支持（`LongPathsEnabled=0`）且用户目录路径过长，建议在安装前设置短路径 `$env:MINDIE_DATA_HOME = "C:\ma"`（详见[企业网络与离线部署指南](./install/enterprise-network.md#windows-long-paths)）。 |
@@ -150,7 +151,7 @@ mindie uninstall --host all --purge-data
 任何时候对安装、宿主注册、SSH 免密或内网代理状态存疑，先运行**严格零磁盘写入**的 `mindie doctor`：
 
 ```bash
-# 1. 检查本机运行时槽位、8 端宿主垫片、知识库索引与诊断状态
+# 1. 检查本机运行时槽位、9 端宿主垫片、知识库索引与诊断状态
 mindie doctor
 
 # 2. 并发检查已注册远端昇腾机的 BatchMode SSH 连通性（<= 15 秒预算）

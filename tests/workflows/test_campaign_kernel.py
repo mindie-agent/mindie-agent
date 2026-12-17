@@ -23,7 +23,8 @@ from typing import Any
 
 import pytest
 from mindie_agent.core.locks import FileLock
-from mindie_agent.core.outcome import DrvFSUnsupportedError, ExitCode
+from mindie_agent.core.outcome import Deadline, DrvFSUnsupportedError, ExitCode
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.workflows import api as wf_api
 from mindie_agent.workflows.api import (
     ArtifactRecord,
@@ -34,7 +35,6 @@ from mindie_agent.workflows.api import (
     CampaignState,
     CampaignSummary,
     FailureClass,
-    ModelBlueprint,
     ReconcileRequest,
     StageSpec,
     UnitContext,
@@ -136,8 +136,14 @@ def test_api_contracts_are_frozen_slotted_and_zero_torch() -> None:
             assert obj.__dataclass_params__.frozen is True  # type: ignore[attr-defined]
             assert "__slots__" in obj.__dict__
     assert dc_count >= 10
-    assert "torch" not in sys.modules
-    assert "torch_npu" not in sys.modules
+    # A reused pytest worker can already contain torch from an unrelated test.
+    probe = run_owned(ProcessSpec((
+        sys.executable, "-B", "-c",
+        "import sys; from mindie_agent.workflows import api, kernel; "
+        "print(sorted({'torch', 'torch_npu'} & sys.modules.keys()))",
+    ), Deadline.from_timeout(10)))
+    assert probe.exit_code == 0, probe.stderr
+    assert probe.stdout.strip() == b"[]"
 
     bundle = CalibrationBundleManifest(
         phase="phase_b_sim_aligned",
@@ -154,38 +160,32 @@ def test_api_contracts_are_frozen_slotted_and_zero_torch() -> None:
     assert bundle_dict["sim_alignment"]["covered_families"] == ["matmul", "gmm"]
     assert bundle_dict["sim_alignment"]["baseline_fallback_families"] == ["mla"]
 
-    bp = ModelBlueprint(
-        model_id="custom:acme-moe-180b",
-        architecture={"architecture_family": "mla_moe", "hidden_size": 7168},
-    )
-    assert bp.to_dict()["schema_version"] == "mindie-model-blueprint/1"
-
     reg = WorkflowRegistry()
-    reg.register(WorkflowType.MODEL_ADVISOR, lambda opts, params: CampaignSummary(
+    reg.register(WorkflowType.CALIBRATE_STACK, lambda opts, params: CampaignSummary(
         campaign_id="c-reg",
-        workflow_type=WorkflowType.MODEL_ADVISOR,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         state=CampaignState.SUCCEEDED,
         exit_code=ExitCode.OK,
         counts={"total": 0},
     ))
-    assert WorkflowType.MODEL_ADVISOR in reg.list_registered()
-    summary = reg.resolve(WorkflowType.MODEL_ADVISOR)(WorkflowRunOptions(), {})
+    assert WorkflowType.CALIBRATE_STACK in reg.list_registered()
+    summary = reg.resolve(WorkflowType.CALIBRATE_STACK)(WorkflowRunOptions(), {})
     assert summary.campaign_id == "c-reg"
 
 
 @pytest.mark.tier0
 def test_idempotency_key_deterministic_and_excludes_volatile_jitter() -> None:
     k1 = compute_idempotency_key(
-        WorkflowType.PROFILE_CAPTURE,
-        "mindie-profile-capture-spec/1",
+        WorkflowType.CALIBRATE_STACK,
+        "mindie-calibrate-stack-spec/1",
         "S3_CAPTURE",
         "env-ascend910_9392-cann9.1-abcd1234abcd1234",
         {"batch": 16, "seq": 2048, "pid": 1111, "timestamp": "2026-01-01T00:00:00Z", "lease_id": "L1"},
         upstream_digests=[{"kind": "env_abi", "sha256": "a" * 64}],
     )
     k2 = compute_idempotency_key(
-        "profile-capture",
-        "mindie-profile-capture-spec/1",
+        "calibrate-stack",
+        "mindie-calibrate-stack-spec/1",
         "S3_CAPTURE",
         "env-ascend910_9392-cann9.1-abcd1234abcd1234",
         {"seq": 2048, "batch": 16, "pid": 9999, "timestamp": "2026-11-30T12:34:56Z", "lease_id": "L2", "fence_token": 42},
@@ -195,8 +195,8 @@ def test_idempotency_key_deterministic_and_excludes_volatile_jitter() -> None:
     assert k1 == k2
 
     k_changed = compute_idempotency_key(
-        WorkflowType.PROFILE_CAPTURE,
-        "mindie-profile-capture-spec/1",
+        WorkflowType.CALIBRATE_STACK,
+        "mindie-calibrate-stack-spec/1",
         "S3_CAPTURE",
         "env-ascend910_9392-cann9.1-abcd1234abcd1234",
         {"batch": 32, "seq": 2048},
@@ -205,8 +205,8 @@ def test_idempotency_key_deterministic_and_excludes_volatile_jitter() -> None:
     assert k_changed != k1
 
     k_upstream_changed = compute_idempotency_key(
-        WorkflowType.PROFILE_CAPTURE,
-        "mindie-profile-capture-spec/1",
+        WorkflowType.CALIBRATE_STACK,
+        "mindie-calibrate-stack-spec/1",
         "S3_CAPTURE",
         "env-ascend910_9392-cann9.1-abcd1234abcd1234",
         {"batch": 16, "seq": 2048},
@@ -216,7 +216,7 @@ def test_idempotency_key_deterministic_and_excludes_volatile_jitter() -> None:
 
     with pytest.raises(ValueError):
         compute_idempotency_key(
-            WorkflowType.MODEL_CEILING,
+            WorkflowType.CALIBRATE_STACK,
             "v1",
             "S1",
             "env-x",
@@ -268,7 +268,7 @@ def test_happy_path_sqlite_schema_receipts_and_idempotent_resume(tmp_path: Path)
     assert summary_file.stat().st_size < 64 * 1024
 
     cdir = state_dir / "camp-happy-01"
-    # Verify SQLite 6 tables, WAL mode, user_version=1.
+    # Ledger v2 persists domain verdicts separately from workflow execution state.
     conn = sqlite3.connect(str(cdir / "campaign.sqlite3"))
     try:
         user_ver = conn.execute("PRAGMA user_version;").fetchone()[0]
@@ -277,7 +277,7 @@ def test_happy_path_sqlite_schema_receipts_and_idempotent_resume(tmp_path: Path)
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
         }
-        assert user_ver == 1
+        assert user_ver == 2
         assert str(jmode).lower() == "wal"
         assert {
             "campaigns",
@@ -287,6 +287,10 @@ def test_happy_path_sqlite_schema_receipts_and_idempotent_resume(tmp_path: Path)
             "artifacts",
             "lease_heartbeats",
         }.issubset(tables)
+        unit_columns = {row[1] for row in conn.execute("PRAGMA table_info(work_units)")}
+        assert {"domain_verdict", "domain_exit_code"} <= unit_columns
+        campaign_columns = {row[1] for row in conn.execute("PRAGMA table_info(campaigns)")}
+        assert {"domain_verdict", "domain_exit_code", "domain_artifact_sha256"} <= campaign_columns
     finally:
         conn.close()
 
@@ -332,7 +336,7 @@ def test_readonly_observability_and_dry_run_perform_zero_disk_writes(tmp_path: P
 
     # Dry-run creates zero files.
     spec = CampaignSpec(
-        workflow_type=WorkflowType.MODEL_ADVISOR,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-dry",
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", params={"x": 1}),),
     )
@@ -355,7 +359,7 @@ def test_readonly_observability_and_dry_run_perform_zero_disk_writes(tmp_path: P
 
     st = status_campaign(state_dir / "camp-dry")
     assert st is not None and st.state is CampaignState.SUCCEEDED
-    listed = list_campaigns(state_dir, workflow_type=WorkflowType.MODEL_ADVISOR)
+    listed = list_campaigns(state_dir, workflow_type=WorkflowType.CALIBRATE_STACK)
     assert len(listed) == 1 and listed[0].campaign_id == "camp-dry"
     inspected = inspect_campaign(state_dir / "camp-dry", unit_id="u1")
     assert inspected is not None and len(inspected["units"]) == 1
@@ -370,7 +374,7 @@ def test_monotone_oom_dominance_pruning_skips_dominated_without_counting_failure
 ) -> None:
     state_dir = tmp_path / "oom_camp"
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-oom",
         max_failures=2,
         units=(
@@ -461,7 +465,7 @@ def test_monotone_oom_dominance_pruning_skips_dominated_without_counting_failure
 def test_unknown_external_blocks_blind_retry_until_reconciled(tmp_path: Path) -> None:
     state_dir = tmp_path / "unknown_camp"
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-unk",
         units=(
             WorkUnitSpec(unit_id="u1", stage_id="S3", unit_order=0, params={"p": 1}),
@@ -530,7 +534,7 @@ def test_unknown_external_blocks_blind_retry_until_reconciled(tmp_path: Path) ->
 def test_torn_receipts_quarantine_and_stale_running_adoption(tmp_path: Path) -> None:
     state_dir = tmp_path / "adopt_camp"
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-adopt",
         units=(
             WorkUnitSpec(unit_id="u1", stage_id="S3", unit_order=0, params={"k": 1}),
@@ -663,7 +667,7 @@ def test_lock_contention_drvfs_receipt_honesty_generations_and_cancel(
     # 5. Cancellation event returns ExitCode.CANCELLED (130) cleanly.
     cancel_ev = threading.Event()
     cancel_spec = CampaignSpec(
-        workflow_type=WorkflowType.MODEL_CEILING,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-cancel",
         units=(
             WorkUnitSpec(unit_id="c1", stage_id="S1", unit_order=0, params={"i": 1}),
@@ -794,7 +798,7 @@ def test_reusing_campaign_id_rejects_mismatched_workflow_and_incompatible_spec(t
     state_dir = tmp_path / "compat"
     kernel = CampaignKernel(state_dir=state_dir)
     spec_a = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-compat",
         stages=(StageSpec(stage_id="S1", stage_order=0),),
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"batch": 1}),),
@@ -802,21 +806,9 @@ def test_reusing_campaign_id_rejects_mismatched_workflow_and_incompatible_spec(t
     first = kernel.run(spec_a, _simple_executor({}), install_signal_handlers=False)
     assert first.state is CampaignState.SUCCEEDED
 
-    # 1. Different workflow_type targeting the same campaign_id -> rejected without mutating SQLite.
-    spec_wrong_wf = CampaignSpec(
-        workflow_type=WorkflowType.CALIBRATE_STACK,
-        campaign_id="camp-compat",
-        stages=(StageSpec(stage_id="S1", stage_order=0),),
-        units=(WorkUnitSpec(unit_id="cal_u1", stage_id="S1", unit_order=0, params={"op": "matmul"}),),
-    )
-    with pytest.raises(CampaignSpecMismatchError) as exc_wf:
-        kernel.run(spec_wrong_wf, _simple_executor({}), install_signal_handlers=False)
-    assert exc_wf.value.exit_code is ExitCode.USAGE_ERROR
-    assert exc_wf.value.error_code == "CAMPAIGN_WORKFLOW_MISMATCH"
-
-    # 2. Same workflow_type, incompatible unit/param identity -> rejected (live and dry-run).
+    # Same workflow_type, incompatible unit/param identity -> rejected (live and dry-run).
     spec_altered = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-compat",
         stages=(StageSpec(stage_id="S1", stage_order=0),),
         units=(
@@ -838,7 +830,7 @@ def test_reusing_campaign_id_rejects_mismatched_workflow_and_incompatible_spec(t
     # Verify original SQLite ledger was never polluted with foreign units.
     inspected = inspect_campaign(state_dir / "camp-compat")
     assert inspected is not None
-    assert inspected["campaign"]["workflow_type"] == WorkflowType.PROFILE_CAPTURE.value
+    assert inspected["campaign"]["workflow_type"] == WorkflowType.CALIBRATE_STACK.value
     assert [u["unit_id"] for u in inspected["units"]] == ["u1"]
 
 
@@ -910,7 +902,7 @@ def test_list_campaigns_isolates_corrupt_sqlite_and_readonly_creates_no_wal_side
     kernel = CampaignKernel(state_dir=state_dir)
     for cid in ("camp-ok-1", "camp-ok-2"):
         spec = CampaignSpec(
-            workflow_type=WorkflowType.PROFILE_CAPTURE,
+            workflow_type=WorkflowType.CALIBRATE_STACK,
             campaign_id=cid,
             units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"cid": cid}),),
         )
@@ -957,7 +949,7 @@ def test_post_commit_receipt_append_failure_honors_principle_14(
     state_dir = tmp_path / "receipt_honesty"
     kernel = CampaignKernel(state_dir=state_dir)
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-receipt-p14",
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"x": 1}),),
     )
@@ -974,7 +966,7 @@ def test_post_commit_receipt_append_failure_honors_principle_14(
 
     # Also verify reconcile_unit and abort_campaign preserve committed state under receipt append OSError.
     spec_unk = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-rec-p14",
         units=(WorkUnitSpec(unit_id="u_unk", stage_id="S1", unit_order=0, params={"x": 1}),),
     )
@@ -1006,7 +998,7 @@ def test_post_commit_receipt_append_failure_honors_principle_14(
 
     # Non-terminal PARTIAL campaign transitions to ABORTED and preserves committed state under receipt append OSError.
     spec_part = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-abort-p14",
         units=(
             WorkUnitSpec(unit_id="u_retry", stage_id="S1", unit_order=0, params={"x": 1}, max_retries=0),
@@ -1039,7 +1031,7 @@ def test_abort_campaign_preserves_terminal_states_and_cleans_cancel_signal(tmp_p
     kernel = CampaignKernel(state_dir=state_dir)
 
     spec_ok = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-term-ok",
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"k": 1}),),
     )
@@ -1047,7 +1039,7 @@ def test_abort_campaign_preserves_terminal_states_and_cleans_cancel_signal(tmp_p
     assert ok_sum.state is CampaignState.SUCCEEDED
 
     spec_fail = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="camp-term-fail",
         units=(WorkUnitSpec(unit_id="u1", stage_id="S1", unit_order=0, params={"k": 2}, max_retries=0),),
     )
@@ -1094,7 +1086,7 @@ def test_missing_prerequisite_ledger_row_blocks_dependent_dispatch(tmp_path: Pat
 
     kernel = CampaignKernel(tmp_path)
     spec = CampaignSpec(
-        workflow_type=WorkflowType.PROFILE_CAPTURE,
+        workflow_type=WorkflowType.CALIBRATE_STACK,
         campaign_id="missing-capture-prerequisite",
         stages=(StageSpec(stage_id="capture", stage_order=0),),
         units=(

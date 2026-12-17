@@ -1809,3 +1809,63 @@ def test_remote_cli_diagnose_connection_retries_without_mux(
     assert report["stage1_mux_ok"] is False and report["stage2_direct_ok"] is True
     assert report["tcp_connected"] is True and report["authenticated"] is True
     assert report["diagnosis"] == "mux_stale_or_blocked_direct_ok"
+
+
+@pytest.mark.tier1
+def test_remote_cli_bash_propagates_nonzero_exit_in_text_mode_only(
+    local_worker_pool,
+    isolated_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pool, target, workspace = local_worker_pool
+    _ = isolated_env
+
+    rc_ok = cli_run(
+        ["bash", "--target", target, "--cwd", str(workspace), "--command", "printf 'ok-line\\n'"],
+        pool=pool,
+    )
+    cap_ok = capsys.readouterr()
+    assert rc_ok == int(ExitCode.OK)
+    assert cap_ok.out == "ok-line\n"
+    assert cap_ok.err == ""
+
+    rc_fail = cli_run(
+        [
+            "bash",
+            "--target",
+            target,
+            "--cwd",
+            str(workspace),
+            "--command",
+            "printf 'out-line\\n'; printf 'err-line\\n' >&2; exit 7",
+        ],
+        pool=pool,
+    )
+    cap_fail = capsys.readouterr()
+    assert rc_fail == int(ExitCode.RUNTIME_ERROR)
+    assert cap_fail.out == "out-line\n"
+    assert cap_fail.err == "err-line\n"
+
+    # `--json` preserves INV-REM-04: transport succeeded (rc=0) with remote exit_code=7 in payload.
+    rc_json = cli_run(
+        [
+            "bash",
+            "--target",
+            target,
+            "--cwd",
+            str(workspace),
+            "--json",
+            "--command",
+            "printf 'err-json\\n' >&2; exit 7",
+        ],
+        pool=pool,
+    )
+    cap_json = capsys.readouterr()
+    assert rc_json == int(ExitCode.OK)
+    assert cap_json.err == ""
+    env = json.loads(cap_json.out)
+    assert env["outcome"] == "succeeded"
+    assert env["is_error"] is False
+    assert env["exit_code"] == 0
+    assert env["payload"]["exit_code"] == 7
+    assert env["payload"]["stderr"] == "err-json\n"

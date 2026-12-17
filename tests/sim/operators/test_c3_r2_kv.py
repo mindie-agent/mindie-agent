@@ -57,7 +57,8 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.attention.leaf import qfa_query_scale
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
-from mindie_agent.sim.resolve.runtime_bridge import bridge_step_to_runtime
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.resolve.step import resolve_step_request
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.spec import (
@@ -141,9 +142,9 @@ def test_mxfp8_owner_vs_shared_consumer_and_empty_kv():
         admission_tier="structural_probe",
     )
     step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), DecodeRequest(bs=2, ctx=600))
-    bridge = bridge_step_to_runtime(step)
+    step_request = resolve_step_request(step)
     rctx = _make_replica_context(
-        step, bridge, 0, bridge.request_views[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
+        step, resolve_deployment(step.scenario), step_request, 0, dict(step_request.requests_by_replica)[0], kv_pool_num_blocks=64, capture_intent=build_step_capture_intent(step),
     )
     owner_plan = replace(rctx.model.layer_plans[0], index=0, kv_owner_layer_id=-1, num_heads=16, num_kv_heads=4, head_dim=128)
     shared_plan = replace(rctx.model.layer_plans[1], index=1, kv_owner_layer_id=0, num_heads=16, num_kv_heads=4, head_dim=128)

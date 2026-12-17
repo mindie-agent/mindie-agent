@@ -62,24 +62,30 @@ def test_qwen_parallel_groups_and_balanced_weight_reads() -> None:
             QWEN, DT, dp=dp, tp=tp, ep=ep, quant="w8a8",
             moe_comm_mode="alltoall", fused_mc2=0, graph_capture="eager", layers=1,
         )
-        built = build_clean_graph(spec, DecodeRequest(bs=global_batch, ctx=CONTEXT))
+        built = build_clean_graph(spec, DecodeRequest(bs=global_batch // dp, ctx=CONTEXT))
         assert len(built.nodes_by_rank) == dp
         batch = global_batch // dp
-        assert tuple(len(views) for views in built.bridge.request_views.values()) == (batch,) * dp
-        assert sum(len(views) for views in built.bridge.request_views.values()) == global_batch
+        assert tuple(len(views) for views in dict(built.request.requests_by_replica).values()) == (batch,) * dp
+        assert sum(len(views) for views in dict(built.request.requests_by_replica).values()) == global_batch
         for _replica, nodes in built.nodes_by_rank:
             assert find_op_suffix(nodes, ".qkv", layer=0).logical_outputs[0].shape == (batch, 5120 // tp)
             reductions = [n for n in nodes if n.semantic_kind == "allreduce" and n.layer_idx == 0]
             assert len(reductions) == int(tp > 1)
             for op in reductions:
                 assert op.sharding.comm_group_size.value_or(tp) == tp
-            dispatch = find_op_suffix(nodes, ".moe_dispatch", layer=0)
-            combine = find_op_suffix(nodes, ".moe_combine", layer=0)
+            dispatch = find_op_suffix(nodes, ".dispatch", layer=0)
+            combine = find_op_suffix(nodes, ".combine", layer=0)
             assert dispatch.semantic_kind == "alltoall"
             assert combine.semantic_kind == "alltoall"
             assert balanced_expert_rows(global_batch * 8 // ep, 128 // ep) == (global_batch * 8 // 128,) * (128 // ep)
-            expert = find_op_suffix(nodes, ".expert_up", layer=0)
-            assert expert.semantic_kind == "grouped_gemm"
+            # W8A8 can fuse gate/up with SwiGLU and the down-input quantizer.
+            gate_up, down = (
+                n for n in nodes if n.layer_idx == 0
+                and n.execution.moe.expert_slot_weight_kind.present
+            )
+            assert gate_up.semantic_kind == down.semantic_kind == "grouped_gemm"
+            assert gate_up.execution.moe.expert_slot_weight_kind.value == "gate_up"
+            assert down.execution.moe.expert_slot_weight_kind.value == "down"
 
 
 def test_ep8_mc2_and_alltoall_lower_distinct_transport() -> None:
@@ -88,9 +94,9 @@ def test_ep8_mc2_and_alltoall_lower_distinct_transport() -> None:
             QWEN, DT, dp=dp, tp=tp, ep=8, quant="w8a8",
             moe_comm_mode="mc2", fused_mc2=1, graph_capture="eager", layers=1,
         )
-        mc2_nodes = rank_nodes(build_clean_graph(mc2_spec, DecodeRequest(bs=128, ctx=CONTEXT)).nodes_by_rank, 0)
-        dispatch = find_op_suffix(mc2_nodes, ".moe_dispatch", layer=0)
-        combine = find_op_suffix(mc2_nodes, ".moe_combine", layer=0)
+        mc2_nodes = rank_nodes(build_clean_graph(mc2_spec, DecodeRequest(bs=128 // dp, ctx=CONTEXT)).nodes_by_rank, 0)
+        dispatch = find_op_suffix(mc2_nodes, ".dispatch", layer=0)
+        combine = find_op_suffix(mc2_nodes, ".unpack", layer=0)
         assert dispatch.semantic_kind == "mc2_protocol"
         assert combine.semantic_kind == "mc2_protocol"
 
@@ -98,9 +104,9 @@ def test_ep8_mc2_and_alltoall_lower_distinct_transport() -> None:
             QWEN, DT, dp=dp, tp=tp, ep=8, quant="w8a8",
             moe_comm_mode="alltoall", fused_mc2=0, graph_capture="eager", layers=1,
         )
-        a2a_nodes = rank_nodes(build_clean_graph(a2a_spec, DecodeRequest(bs=128, ctx=CONTEXT)).nodes_by_rank, 0)
+        a2a_nodes = rank_nodes(build_clean_graph(a2a_spec, DecodeRequest(bs=128 // dp, ctx=CONTEXT)).nodes_by_rank, 0)
         assert not any(n.semantic_kind == "mc2_protocol" for n in a2a_nodes)
-        assert find_op_suffix(a2a_nodes, ".moe_dispatch", layer=0).semantic_kind == "alltoall"
+        assert find_op_suffix(a2a_nodes, ".dispatch", layer=0).semantic_kind == "alltoall"
 
 
 def test_source_force_eplb_enforces_compatible_communicator() -> None:
@@ -164,7 +170,7 @@ def test_hardware_quant_capability_and_shipping_abi() -> None:
         assert registry.is_shipping_available("aclnnFusedInferAttentionScore", arch)
         assert registry.is_shipping_available("aclnnGroupedMatmul", arch)
         assert registry.is_shipping_available("HcclAlltoAll", arch)
-        assert find_op_suffix(nodes, ".moe_dispatch", layer=0).semantic_kind == "alltoall"
+        assert find_op_suffix(nodes, ".dispatch", layer=0).semantic_kind == "alltoall"
         if arch in {"a2", "a3"}:
             for quant in ("mxfp4", "mxfp8"):
                 with pytest.raises(SimDiagnosticError, match="SIM_RESOLVE_QUANT_ISA_UNSUPPORTED"):
@@ -216,7 +222,7 @@ def test_longcat_router_conserves_identity_and_learned_assignments() -> None:
 def test_bailing_hybrid_dense_prefix_shared_expert_and_kda_verify_ceiling() -> None:
     for proposals, accepted in ((3, 2), (7, 4)):
         spec = build_spec(
-            BAILING, DT, tp=4, ep=4, spec_method="ngram",
+            BAILING, DT, tp=4, ep=4, spec_method="ngram", admission_tier="counterfactual_hypothesis",
             proposal_tokens=proposals, acceptance_length=float(accepted),
         )
         case = resolve_contracts(spec).case
@@ -229,7 +235,7 @@ def test_bailing_hybrid_dense_prefix_shared_expert_and_kda_verify_ceiling() -> N
         q = proposals + 1
         built = build_clean_graph(
             build_spec(
-                BAILING, DT, tp=4, ep=4, spec_method="ngram",
+                BAILING, DT, tp=4, ep=4, spec_method="ngram", admission_tier="counterfactual_hypothesis",
                 proposal_tokens=proposals, acceptance_length=float(accepted), layers=4,
             ),
             VerifyRequest(bs=16, ctx=CONTEXT, proposal_tokens=proposals, accepted_tokens=accepted - 1),
@@ -237,7 +243,7 @@ def test_bailing_hybrid_dense_prefix_shared_expert_and_kda_verify_ceiling() -> N
         nodes = rank_nodes(built.nodes_by_rank, 0)
         assert any(n.semantic_kind == "kda" and n.layer_idx == 0 for n in nodes)
         assert default_abi_registry().is_shipping_available("RecurrentKda", "a5")
-        assert {v.draft_advanced_tokens for v in built.bridge.request_views[0]} == {accepted}
+        assert {v.draft_advanced_tokens for v in dict(built.request.requests_by_replica)[0]} == {accepted}
         assert built.step.verify_width == q
 
 
@@ -254,7 +260,7 @@ def test_speculation_separates_verify_kv_from_commit_and_replays_aclgraph() -> N
         ) == (q, float(accepted + 1))
         compiled = compile_clean_step(
             spec,
-            VerifyRequest(bs=16, ctx=CONTEXT, proposal_tokens=proposals, accepted_tokens=accepted - 1),
+            VerifyRequest(bs=4, ctx=CONTEXT, proposal_tokens=proposals, accepted_tokens=accepted - 1),
             evaluate=True,
         )
         assert compiled.capture_audit.present and compiled.capture_audit.value.effective_scope == "full"

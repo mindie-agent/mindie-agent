@@ -18,7 +18,9 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from mindie_agent.sim.hub.hardware_env import (
@@ -31,6 +33,7 @@ from mindie_agent.sim.hub.hardware_env import (
 from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, StageRole
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.op_enums import ExecutorMode
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
@@ -61,7 +64,8 @@ from mindie_agent.sim.primitives.sealer import (
     update_manifest,
 )
 from mindie_agent.sim.resolve import resolve_scenario
-from mindie_agent.sim.resolve.runtime_bridge import bridge_scenario_to_contracts
+from mindie_agent.sim.resolve.deployment import resolve_deployment
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
 from mindie_agent.sim.schema.json_wire import decode_json_object, plain_json_object
 from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.spec import UNSET
@@ -71,6 +75,7 @@ from mindie_agent.sim.spec.launch_flags import (
     apply_env_vars,
     parse_launch_hccl_mode,
 )
+from tests.sim._support.modes import ExpansionOrigin
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _PRIMITIVES_DIR = _REPO_ROOT / "mindie_agent" / "sim" / "_data" / "primitives"
@@ -100,7 +105,7 @@ def _op(
     ranks: tuple[int, ...] = (0, 1),
     rank: int = 0,
     mode: str | None = "AIV",
-    capture: str = "aclgraph_full",
+    capture: Literal["eager", "aclgraph_full", "aclgraph_piecewise"] = "aclgraph_full",
     tier: str = "d2d_intra_node",
     transport: str = "HCCS",
     matrix: tuple[tuple[float, ...], ...] = (),
@@ -344,7 +349,7 @@ def test_explicit_hccl_expansion_provenance_no_arch_auto_switch(tmp_path: Path) 
         ({"hcclOpExpansionMode": "6"}, "CCU_SCHED"),
     ):
         state = LaunchBuildState()
-        apply_env_vars(state, env_map, "launch")
+        apply_env_vars(state, env_map, "launch_env")
         assert state.env.hccl_op_expansion_mode == expected_mode
 
     spec_default, receipt_default = from_launch(
@@ -355,10 +360,10 @@ def test_explicit_hccl_expansion_provenance_no_arch_auto_switch(tmp_path: Path) 
     assert spec_default.env.hccl_op_expansion_mode is UNSET
     assert receipt_default.unconsumed_flags == ()
     scen_default = resolve_scenario(spec_default, enforce_production_admission=False)
-    case_default, _, _, _ = bridge_scenario_to_contracts(scen_default)
+    case_default = resolve_deployment(scen_default).as_case()
     rt_default = resolve_runtime_env_semantics(case_default.runtime, "A5")
-    assert scen_default.moe_comm.hccl_op_expansion_mode == "CCU_SCHED"
-    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == ("CCU_SCHED", "stack_policy")
+    assert scen_default.moe_comm.hccl_op_expansion_mode == ExecutorMode.AI_CPU.value
+    assert (rt_default.hccl_op_expansion_mode, rt_default.hccl_op_expansion_origin) == (ExecutorMode.AI_CPU.value, ExpansionOrigin.STACK_POLICY.value)
 
     spec_enum4, receipt_enum4 = from_launch(
         "export hcclOpExpansionMode=4\nvllm serve glm-5 --tensor-parallel-size 8",
@@ -368,7 +373,7 @@ def test_explicit_hccl_expansion_provenance_no_arch_auto_switch(tmp_path: Path) 
     assert spec_enum4.env.hccl_op_expansion_mode == "AIV"
     assert receipt_enum4.unconsumed_flags == ()
     scen_enum4 = resolve_scenario(spec_enum4, enforce_production_admission=False)
-    case_enum4, _, _, _ = bridge_scenario_to_contracts(scen_enum4)
+    case_enum4 = resolve_deployment(scen_enum4).as_case()
     rt_enum4 = resolve_runtime_env_semantics(case_enum4.runtime, "A5")
     assert scen_enum4.moe_comm.hccl_op_expansion_mode == "AIV"
     assert (rt_enum4.hccl_op_expansion_mode, rt_enum4.hccl_op_expansion_origin) == ("AIV", "env_explicit")
@@ -379,14 +384,14 @@ def test_explicit_hccl_expansion_provenance_no_arch_auto_switch(tmp_path: Path) 
         admission_tier="structural_probe",
     )
     scen_enum6 = resolve_scenario(spec_enum6, enforce_production_admission=False)
-    case_enum6, _, _, _ = bridge_scenario_to_contracts(scen_enum6)
+    case_enum6 = resolve_deployment(scen_enum6).as_case()
     rt_enum6 = resolve_runtime_env_semantics(case_enum6.runtime, "A5")
     assert (rt_enum6.hccl_op_expansion_mode, rt_enum6.hccl_op_expansion_origin) == ("CCU_SCHED", "env_explicit")
 
     # Ordered oracle explicit provenance helper retains default when unrecorded and decodes enum 4/6.
     sys.path.insert(0, str(_REPO_ROOT / "scripts" / "dev"))
     try:
-        import glm53_flash_ordered_oracle as oracle_mod  # type: ignore[import-not-found]
+        import glm53_flash_ordered_oracle as oracle_mod
     finally:
         sys.path.pop(0)
     assert oracle_mod._explicit_hccl_expansion({}, _A5_SKU) is None
@@ -413,7 +418,7 @@ def test_three_stage_conservation_zero_double_billing_and_scope_guard(tmp_path: 
     assert route_roce.status_sync_us == pytest.approx(2.0 * route_roce.physical_hop_us)
 
     # Verify exact 3-stage conservation T = max(T_event, T_physical) across AR (512B/OneShot/TwoShot), AG, RS.
-    for collective, payload, ranks, capture in (
+    cases: tuple[tuple[str, int, tuple[int, ...], Literal["aclgraph_full", "eager"]], ...] = (
         ("allreduce", 512, (0, 1), "aclgraph_full"),
         ("allreduce", 64 * _KIB, (0, 1), "aclgraph_full"),
         ("allreduce", 2 * _MIB, (0, 1), "aclgraph_full"),
@@ -421,7 +426,8 @@ def test_three_stage_conservation_zero_double_billing_and_scope_guard(tmp_path: 
         ("allgather", 32 * _KIB, (0, 1), "aclgraph_full"),
         ("allgather", 512 * _KIB, (0, 1), "aclgraph_full"),
         ("reduce_scatter", 64 * _KIB, (0, 1), "aclgraph_full"),
-    ):
+    )
+    for collective, payload, ranks, capture in cases:
         op = _op(collective, payload, ranks=ranks, mode="AIV", capture=capture)
         prog = COLLECTIVES_DESCRIPTOR.kernel.build_program(op, hw_sealed)
         route = resolve_fabric_route(hw_sealed, op.hccl_group.value, local_die=0)
@@ -540,6 +546,18 @@ def test_tp1_empty_rank_nondivisible_chunking_and_slice_overlap() -> None:
 # ---------------------------------------------------------------------------
 
 
+class _FallbackEngine(StrEnum):
+    AICPU_TS = "AICPU_TS"
+
+
+def _grid_section(grid: FrozenJsonMapping, *path: str) -> FrozenJsonMapping:
+    for key in path:
+        section = grid[key]
+        assert isinstance(section, FrozenJsonMapping), key
+        grid = section
+    return grid
+
+
 def test_sealer_rejects_cv_gt_5pct_unvalidated_grid_and_obs_id_downgrade(tmp_path: Path) -> None:
     # observation_id-only band without cv_pct / n_samples MUST be rejected by strict gate.
     obs_only = UncertaintyBand(
@@ -636,14 +654,15 @@ def test_sealer_cli_temp_dir_clean_reseal_updates_table_manifest_and_l4(tmp_path
     grid = hccl_aiv_expansion_grid(reloaded)
     assert grid is not None and grid["schema_version"] == "p18-aiv-grid/2"
     assert grid["allow_arch_default"] is False
-    ub_2p_ops = grid["tiers"]["ub_2p"]["ops"]
+    ub_2p_ops = _grid_section(grid, "tiers", "ub_2p", "ops")
     # 2P 2MiB AG kept as AICPU_TS fallback in aclgraph_env, NOT in AIV points!
-    ag_env = ub_2p_ops["allgather"]["aclgraph_env"]
-    assert str(2 * _MIB) not in ag_env["points"]
-    assert ag_env["non_aiv_fallbacks"][str(2 * _MIB)]["engine"] == "AICPU_TS"
+    ag_env = _grid_section(ub_2p_ops, "allgather", "aclgraph_env")
+    assert str(2 * _MIB) not in _grid_section(ag_env, "points")
+    fallback = _grid_section(ag_env, "non_aiv_fallbacks", str(2 * _MIB))
+    assert fallback["engine"] == _FallbackEngine.AICPU_TS
     # Unmeasured 2P 4MiB auto RS is NEVER fabricated in aclgraph_env; forced 4MiB RS lives in aclgraph_full.
-    assert str(4 * _MIB) not in ub_2p_ops["reduce_scatter"]["aclgraph_env"]["points"]
-    assert str(4 * _MIB) in ub_2p_ops["reduce_scatter"]["aclgraph_full"]["points"]
+    assert str(4 * _MIB) not in _grid_section(ub_2p_ops, "reduce_scatter", "aclgraph_env", "points")
+    assert str(4 * _MIB) in _grid_section(ub_2p_ops, "reduce_scatter", "aclgraph_full", "points")
 
     # Overlay resolution verifies manifest + l4_asset_deltas integrity end-to-end.
     hw_overlay = resolve_hardware_env(_A5_SKU, primitives_overlay_dir=Slot.of(dest_dir))

@@ -33,10 +33,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TypedDict
 
-from mindie_agent.sim.catalog import implementation_evidence as evidence
 from mindie_agent.sim.catalog.config import _int
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
 from mindie_agent.sim.catalog.hf_config import declared_partial_rotary, rotary_dimensions
+from mindie_agent.sim.catalog.implementation_evidence import (
+    SOURCE_MODEL_EXECUTOR_LAYERS_LAYERNORM_PY,
+    SOURCE_MODEL_EXECUTOR_MODELS_QWEN3_5_PY,
+)
 from mindie_agent.sim.ir.total_values import JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_wire import (
@@ -124,10 +127,10 @@ def _qwen_normalization(c: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
         "source": {
             "repository": "vllm",
             "revision": "752a3a504485790a2e8491cacbb35c137339ad34",
-            "model_path": evidence.SOURCE_MODEL_EXECUTOR_MODELS_QWEN3_5_PY.reference,
+            "model_path": SOURCE_MODEL_EXECUTOR_MODELS_QWEN3_5_PY.reference,
             "model_sha256": "5f47ae4f4a08d0a78dd681d58b290f3298744c73a82f1349f3e2853469ef73e6",
             "model_lines": "39,165-170,248",
-            "normalization_path": evidence.SOURCE_MODEL_EXECUTOR_LAYERS_LAYERNORM_PY.reference,
+            "normalization_path": SOURCE_MODEL_EXECUTOR_LAYERS_LAYERNORM_PY.reference,
             "normalization_sha256": "696615d858292fea7a2942480803cd4c7d2d1e88d818bfe5cd9d695ac464f37c",
             "normalization_lines": "129-157",
             "boundary": "declared_model_semantics; not_capture_binary_identity",

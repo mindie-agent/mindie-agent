@@ -20,7 +20,7 @@ provenance:
   source_locator: docs/evidence/unit-superpowers-claim-evidence-scope-review.json
   source_type: ecosystem_repo
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: Match completion claims to observable evidence and its scope
@@ -29,6 +29,8 @@ triggers:
   keywords:
   - superpowers
   - match
+  - verification
+  - claiming
   - completion
   - claims
   - to

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -29,7 +30,13 @@ from typing import Any
 
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
-from mindie_agent.coord.api import LeaseRequest, MachineRecord, ProcessAnchor
+from mindie_agent.coord.api import (
+    SERVICE_PORT_MAX,
+    SERVICE_PORT_MIN,
+    LeaseRequest,
+    MachineRecord,
+    ProcessAnchor,
+)
 from mindie_agent.coord.cli import CoordCliDeps
 from mindie_agent.coord.cli import main as coord_main
 from mindie_agent.coord.host_queue_client import (
@@ -239,10 +246,28 @@ def _install_fake_npu_ss_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
 
 
+@pytest.fixture
+def reserved_service_port() -> Iterator[int]:
+    """Keep another worker from listening on the port checked at real daemon exit."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        for port in range(SERVICE_PORT_MAX, SERVICE_PORT_MIN - 1, -1):
+            try:
+                reservation.bind(("127.0.0.1", port))
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            yield port
+            return
+        pytest.fail("no free HostQueue service port on loopback")
+
+
 @pytest.mark.tier1
 @requires_posix_uds
 def test_disconnect_resilient_prepare_go_immediate_lease_release_and_grandchild_drain(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reserved_service_port: int,
 ) -> None:
     """Hard-kill client after prepare/go -> escaped grandchild drained & lease released immediately."""
     _install_fake_npu_ss_bin(tmp_path, monkeypatch)
@@ -303,6 +328,7 @@ def test_disconnect_resilient_prepare_go_immediate_lease_release_and_grandchild_
                     mode="exclusive",
                     requested_count=1,
                     service_port_count=1,
+                    requested_ports=(reserved_service_port,),
                     heartbeat_ttl_s=120.0,
                 ),
                 command=f"{sys.executable} -I {workload_script}",
@@ -313,7 +339,7 @@ def test_disconnect_resilient_prepare_go_immediate_lease_release_and_grandchild_
             lease_id = dispatched.receipt.lease_id
             assert dispatched.receipt.state == "active"
             assert dispatched.receipt.allowed_phy_ids == (0,)
-            assert len(dispatched.receipt.service_ports) == 1
+            assert dispatched.receipt.service_ports == (reserved_service_port,)
             assert transport.upload_count == 1
 
             # Spawn a separate real UDS client waiting on wait_event, then hard-kill it (SSH drop).

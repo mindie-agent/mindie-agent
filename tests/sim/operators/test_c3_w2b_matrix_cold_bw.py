@@ -149,7 +149,10 @@ def test_a5_w4a8_mxfp4_unpack_uses_p09_simd_cast_without_double_count() -> None:
     assert leaf_m1.lineage.core_type == "MIX"
     cast_per_aiv = hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv").value
     expected_unpack_us = 7168 * 7168 * 1e6 / (hw.microarch.value.aiv_count * cast_per_aiv)
-    assert busy_m1["vector"] * 1000.0 == pytest.approx(expected_unpack_us, rel=0.02)
+    # TransMxScaleNdToDnVf also gathers one B16 lane per pair of B scales.
+    scale_pairs = 7168 * (7168 // 64)
+    transpose_us = scale_pairs / (dict(hw.vector_peaks_tflops)["fp16"] * 1e6)
+    assert busy_m1["vector"] * 1000.0 == pytest.approx(expected_unpack_us + transpose_us, rel=0.02)
     assert dur_m1 < 15.0
 
     read_stage = _stage_map(leaf_m1)["gm_read"]

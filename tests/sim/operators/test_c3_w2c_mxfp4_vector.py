@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from math import ceil
 from typing import Literal
 
@@ -24,10 +25,11 @@ from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import DTypeCode, ModelingError
-from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
+from mindie_agent.sim.ir.leaf_linkage import ScalePlane, TensorPortContract
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import VectorNormKernelSpec
 from mindie_agent.sim.ir.op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttributes
+from mindie_agent.sim.ir.op_enums import AccessDirection
 from mindie_agent.sim.ir.op_extended_contracts import LogicalAbiDeclaration
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -323,3 +325,37 @@ def test_a5_norm_floor_rms_prologue_and_a3_flat_stream_floor(
     expected_a3_issue_ms = hw_a3.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value / 1_000_000
     assert kv_prog.floor.minimum_ms == pytest.approx(expected_a3_issue_ms)
     assert kv_prog.floor.minimum_ms > 0.0
+
+
+@pytest.mark.parametrize("dtype", [DTypeCode.FP8_E4M3, DTypeCode.FP4_E2M1])
+@pytest.mark.parametrize(("payload_local", "scale_local"), [(False, False), (False, True), (True, False), (True, True)])
+def test_mx_quant_writes_only_materialized_planes(
+    hw_a5: ResolvedHardwareEnv, dtype: DTypeCode, payload_local: bool, scale_local: bool,
+) -> None:
+    rows, width = 3, 65
+    size = rows * (width if dtype == DTypeCode.FP8_E4M3 else ceil(width / 2))
+    # Three real 32-element groups use two E8M0 pairs per row. The same
+    # scale plane is described by both payload metadata and an output port.
+    plane = ScalePlane("e8m0_block1x32", DTypeCode.FP8_E8M0, "pair", (rows, 2, 2), rows * 4, 32)
+    payload = TensorPortContract(
+        "payload", "ND", dtype, (rows, width), (rows, width), size, size,
+        scales=plane, producer_op_id="quant", onchip_ub_resident=payload_local,
+    )
+    scales = TensorPortContract(
+        "activation_scales", "ND", DTypeCode.FP8_E8M0, plane.shape, plane.shape,
+        plane.byte_count, plane.byte_count, producer_op_id="quant", onchip_ub_resident=scale_local,
+    )
+    op = _mx_op(rows, width, output_dtype=dtype, output_ports=(payload, scales))
+    leaf = VECTOR_DESCRIPTOR.kernel.build_program(op, hw_a5)
+    writes: Counter[str] = Counter()
+    for stage in leaf.stages:
+        for access in stage.hbm_accesses:
+            if access.direction == AccessDirection.WRITE.value:
+                writes[stage.stage_id] += access.logical_bytes
+    assert writes["out_write"] == (0 if payload_local else size)
+    assert writes["scale_write"] == (0 if scale_local else plane.byte_count)
+    burst = hw_a5.microarch.value.hbm_burst_granule_bytes
+    assert leaf.total_work.hbm_write_bytes == sum(align_up(n, burst) for n in writes.values())
+    if not payload_local and not scale_local:
+        implicit = _mx_op(rows, width, output_dtype=dtype, output_ports=(payload,))
+        assert VECTOR_DESCRIPTOR.kernel.build_program(implicit, hw_a5).total_work == leaf.total_work

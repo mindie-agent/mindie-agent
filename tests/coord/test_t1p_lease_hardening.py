@@ -1213,9 +1213,9 @@ def test_bug40_three_tier_health_policy_alarm_admissible_critical_rejected(tmp_p
 
 
 @pytest.mark.tier1
-@pytest.mark.parametrize("bad_ttl", ["0", "-5", "nan", "inf", "-inf"])
+@pytest.mark.parametrize("bad_ttl", ["0", "-5", "nan", "inf", "-inf", "601", "86400", "3153600000"])
 def test_bug41_lease_cli_rejects_nonpositive_and_nonfinite_ttl(tmp_path: Path, bad_ttl: str) -> None:
-    """BUG-41: CLI lease commands reject --ttl <= 0 or non-finite with USAGE_ERROR (rc=2) before RPC."""
+    """BUG-41: CLI lease commands reject --ttl <= 0, non-finite, or > 600s hoarding TTLs with rc=2."""
     import io
 
     from mindie_agent.coord.cli import CoordCliDeps
@@ -1234,9 +1234,9 @@ def test_bug41_lease_cli_rejects_nonpositive_and_nonfinite_ttl(tmp_path: Path, b
 
 
 @pytest.mark.tier1
-@pytest.mark.parametrize("bad_val", [0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, "bad"])
+@pytest.mark.parametrize("bad_val", [0, 0.0, -5.0, 600.1, 86400.0, 3153600000.0, float("nan"), float("inf"), float("-inf"), True, "bad"])
 def test_bug41_host_queue_remote_and_contracts_reject_invalid_ttl(tmp_path: Path, bad_val: Any) -> None:
-    """BUG-41: HostQueue remote RPC and LeaseRequest/GangLeaseSpec reject <=0 / non-finite / bool TTLs."""
+    """BUG-41: HostQueue remote RPC and LeaseRequest/GangLeaseSpec reject <=0, >600s, non-finite, or bool TTLs."""
     from mindie_agent.coord.api import GangLeaseSpec
 
     hstate = tmp_path / "hq_rpc_ttl"

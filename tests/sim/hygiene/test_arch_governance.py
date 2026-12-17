@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path, PurePosixPath
@@ -399,17 +400,56 @@ def test_governance_observes_indexer_builder_used_by_dispatch(monkeypatch):
     )
 
 
-def test_strict_gate_checks_runtime_with_and_without_differential_base(monkeypatch):
+def test_strict_gate_checks_runtime_with_and_without_differential_base(tmp_path, monkeypatch, capsys):
+    # Exercise the real ratchet scanner on a small clean tree. A full checkout
+    # here would both duplicate the repository gate and mask the runtime verdict.
+    source = tmp_path / "mindie_agent" / "sim" / "agent" / "example.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("def run(value: int) -> int:\n    return value\n", encoding="utf-8")
+    declaration = tmp_path / "mindie_agent/sim/ir/feature_plan.py"
+    declaration.parent.mkdir()
+    declaration.write_text("class EngineFeatureEssenceIR:\n    schema_version: str\n", encoding="utf-8")
     monkeypatch.setattr(arch_gov, "scan_repository", lambda *args, **kwargs: ())
     # The synthetic runtime violation must be the sole cause of a strict failure.
     monkeypatch.setattr(arch_gov, "check_ag012", lambda root: ())
-    monkeypatch.setattr(arch_gov, "audit_ag021", lambda root: ())
     monkeypatch.setattr(arch_gov, "scan_runtime", lambda root: (
         arch_gov.Violation("AG006", PurePosixPath("recipes.py"), 1, "AG006:recipe:test", "invalid owner"),
     ))
-    assert arch_gov.main([]) == arch_gov.EXIT_OK
-    assert arch_gov.main(["--strict"]) == arch_gov.EXIT_VIOLATIONS
-    assert arch_gov.main(["--strict", "--base", "HEAD"]) == arch_gov.EXIT_VIOLATIONS
+    args = ["--root", str(tmp_path)]
+    assert arch_gov.main(args) == arch_gov.EXIT_OK
+    assert capsys.readouterr().out.splitlines() == ["arch governance violations: 0"]
+    for extra in ([], ["--base", "HEAD"]):
+        assert arch_gov.main([*args, "--strict", *extra]) == arch_gov.EXIT_VIOLATIONS
+        assert capsys.readouterr().out.splitlines() == [
+            "recipes.py:1: AG006 invalid owner", "arch governance violations: 1",
+        ]
+
+
+def test_ag021_rechecks_same_stat_edits_and_rejects_invalid_source(tmp_path):
+    sim = tmp_path / "mindie_agent/sim"
+    declaration = sim / "ir/feature_plan.py"
+    declaration.parent.mkdir(parents=True)
+    declaration.write_text("class EngineFeatureEssenceIR:\n    budget: int\n", encoding="utf-8")
+    helper = sim / "hub/dispatch.py"
+    helper.parent.mkdir()
+    source = (
+        "from ..ir.feature_plan import EngineFeatureEssenceIR as Essence\n"
+        "def plan(value): return value\n"
+        "class Consumer:\n"
+        "    def run(self, policy: Essence): return plan(policy.budget)\n"
+    )
+    helper.write_text(source, encoding="utf-8")
+    assert arch_gov.audit_ag021(tmp_path) == ()
+    prior = helper.stat()
+    helper.write_text(source.replace("policy.budget", "policy.offset"), encoding="utf-8")
+    os.utime(helper, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+    finding, = arch_gov.audit_ag021(tmp_path)
+    assert (finding.rule, finding.path, finding.line) == ("AG021", declaration.relative_to(tmp_path), 2)
+    assert "budget" in finding.message
+    helper.write_text("def bad(:\n", encoding="utf-8")
+    with pytest.raises(SyntaxError) as invalid:
+        arch_gov.audit_ag021(tmp_path)
+    assert invalid.value.filename == str(helper)
 
 
 def test_governance_rejects_heuristic_identifiers_in_nested_operator_modules(tmp_path):
@@ -1241,15 +1281,19 @@ def test_frontend_requires_a_quantization_plan() -> None:
                 return
         raise AssertionError(f"field {field!r} missing from {cls_node.name}")
 
-    bridge_tree = _parse("mindie_agent/sim/resolve/runtime_bridge.py")
-    _assert_strict_field(_find_class(bridge_tree, "RuntimeBridgeBundle"), "quant_plan", "RuntimeQuantPlan")
+    deployment_tree = _parse("mindie_agent/sim/resolve/deployment.py")
+    contract_tree = _parse("mindie_agent/sim/schema/scenario_contracts.py")
+    _assert_strict_field(_find_class(contract_tree, "_ScenarioContractFields"), "quant_plan", "RuntimeQuantPlan")
+    _assert_strict_field(_find_class(deployment_tree, "Deployment"), "contract", "ScenarioContract")
+    _assert_strict_field(_find_class(deployment_tree, "Deployment"), "runtime", "Software")
 
     driver_tree = _parse("mindie_agent/sim/frontend/driver.py")
-    _assert_strict_param(_find_func(driver_tree, "_spine_compile_program"), "quant_plan", "RuntimeQuantPlan")
-    for fn_name in ("_make_replica_context", "_build_replica_graph", "_extract_static_act_quant_roles"):
-        _assert_strict_param(_find_func(driver_tree, fn_name), "bridge", "RuntimeBridgeBundle")
+    for fn_name in ("_spine_compile_program", "_make_replica_context", "_build_graph", "_static_quant_ports"):
+        _assert_strict_param(_find_func(driver_tree, fn_name), "deployment", "Deployment")
+    _assert_strict_param(_find_func(driver_tree, "_build_replica_graph"), "rctx", "ReplicaBuildContext")
     for rel, tree in (
-        ("mindie_agent/sim/resolve/runtime_bridge.py", bridge_tree),
+        ("mindie_agent/sim/resolve/deployment.py", deployment_tree),
+        ("mindie_agent/sim/schema/scenario_contracts.py", contract_tree),
         ("mindie_agent/sim/frontend/driver.py", driver_tree),
     ):
         bad = [

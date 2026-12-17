@@ -109,7 +109,7 @@ from mindie_agent.remote.ssh_pool import (
     decode_frame_payload,
     encode_json_frame,
 )
-from mindie_agent.remote.target import resolve_target
+from mindie_agent.remote.target import apply_target_scope, resolve_target
 
 __all__ = ("main", "run", "run_local_validation")
 
@@ -131,7 +131,14 @@ def _render_tool_payload_text(payload: Any) -> str:
         if "stdout" in payload and isinstance(payload["stdout"], str):
             if payload.get("stderr"):
                 sys.stderr.write(str(payload["stderr"]))
-            return payload["stdout"]
+            out = payload["stdout"]
+            if payload.get("timed_out") is True and payload.get("wait_command"):
+                notice = (
+                    f"[TIMEOUT] Remote job {payload.get('job_id', '?')} is still "
+                    f"{payload.get('state', 'running')}; re-attach via: {payload['wait_command']}\n"
+                )
+                return f"{out}\n{notice}" if out else notice
+            return out
     return json.dumps(payload, ensure_ascii=False, default=_json_default, indent=2)
 
 
@@ -332,14 +339,27 @@ def _handle_auth(args: argparse.Namespace) -> int:
     raise ValueError(f"Unknown auth subcommand: {args.auth_cmd!r}")
 
 
+def _scoped_target(args: argparse.Namespace, fallback: object = None) -> str | None:
+    if args.target is not None:
+        raw: str | None = str(args.target)
+    elif fallback is None:
+        raw = None
+    elif isinstance(fallback, str):
+        raw = fallback
+    else:
+        raise InputPayloadError("target must be a string", error_code="INVALID_ARGUMENTS")
+    return apply_target_scope(raw, host_only=bool(args.host_only), container=args.container)
+
+
 def _handle_probe(args: argparse.Namespace, *, pool: RpcConnectionPool | None) -> int:
     timeout_s = max(1.0, float(args.timeout_ms) / 1000.0) if args.timeout_ms else 30.0
+    target = _scoped_target(args)
     if args.diagnose_connection:
-        report = diagnose_remote_connection(args.target, timeout_s=timeout_s)
+        report = diagnose_remote_connection(target, timeout_s=timeout_s)
         emit_raw_json(asdict(report), indent=2, allow_nan=True)
         return int(ExitCode.OK if (report.stage1_mux_ok or report.stage2_direct_ok) else ExitCode.RUNTIME_ERROR)
     res = remote_probe(
-        args.target,
+        target,
         python_candidates=tuple(args.python_candidates or ()),
         required_distributions=tuple(args.required_distributions or ()),
         pool=pool,
@@ -352,7 +372,7 @@ def _handle_probe(args: argparse.Namespace, *, pool: RpcConnectionPool | None) -
 def _handle_artifact(args: argparse.Namespace, *, pool: RpcConnectionPool | None) -> int:
     timeout_s = max(5.0, float(args.timeout_ms) / 1000.0) if args.timeout_ms else 300.0
     deadline = Deadline.from_timeout(timeout_s)
-    spec = resolve_target(args.target)
+    spec = resolve_target(_scoped_target(args))
     rpc_pool = ensure_rpc_pool(pool)
     if args.artifact_cmd == "manifest":
         man = artifact_manifest(spec, args.remote_path, pool=rpc_pool, deadline=deadline)
@@ -385,9 +405,10 @@ def _handle_artifact(args: argparse.Namespace, *, pool: RpcConnectionPool | None
 
 def _handle_validate(args: argparse.Namespace, *, pool: RpcConnectionPool | None) -> int:
     report = run_local_validation()
-    if args.target:
+    if args.target or args.host_only or args.container:
         # Live target smoke check with guaranteed cleanup
-        spec = resolve_target(args.target)
+        target = _scoped_target(args)
+        spec = resolve_target(target)
         rpc_pool = ensure_rpc_pool(pool)
         probe_res = remote_probe(spec, pool=rpc_pool, deadline=Deadline.from_timeout(30.0))
         remote_checks: list[dict[str, Any]] = [
@@ -401,14 +422,14 @@ def _handle_validate(args: argparse.Namespace, *, pool: RpcConnectionPool | None
         tmp_dir = f"/tmp/mindie-validate-{int(time.time_ns())}"
         try:
             w_res = remote_write(
-                RemoteWriteRequest(path=f"{tmp_dir}/smoke.txt", content="hello\nworld\n", target=args.target),
+                RemoteWriteRequest(path=f"{tmp_dir}/smoke.txt", content="hello\nworld\n", target=target),
                 pool=rpc_pool,
             )
             r_res = remote_read(
-                RemoteReadRequest(path=f"{tmp_dir}/smoke.txt", target=args.target),
+                RemoteReadRequest(path=f"{tmp_dir}/smoke.txt", target=target),
                 pool=rpc_pool,
             )
-            ls_res = remote_ls(RemoteLsRequest(path=tmp_dir, target=args.target), pool=rpc_pool)
+            ls_res = remote_ls(RemoteLsRequest(path=tmp_dir, target=target), pool=rpc_pool)
             remote_checks.append(
                 {
                     "name": "remote_file_roundtrip",
@@ -421,7 +442,7 @@ def _handle_validate(args: argparse.Namespace, *, pool: RpcConnectionPool | None
             )
         finally:
             remote_bash(
-                RemoteBashRequest(command=f"rm -rf {tmp_dir}", target=args.target, yield_ms=5000),
+                RemoteBashRequest(command=f"rm -rf {tmp_dir}", target=target, yield_ms=5000),
                 pool=rpc_pool,
             )
         report["scope"] = "local+remote"
@@ -463,8 +484,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_aforget.add_argument("--json", action="store_true")
 
     # --- probe ---
+    _target_help = "Target alias (append -host for bare host or /<container> for a container), or [user@]host:port[/container][:cwd]."
+
+    def _add_target_scope(p: argparse.ArgumentParser, *, positional: bool = False) -> None:
+        if positional:
+            p.add_argument("target", nargs="?", default=None, help=_target_help)
+        else:
+            p.add_argument("--target", default=None, help=_target_help)
+        scope_grp = p.add_mutually_exclusive_group()
+        scope_grp.add_argument(
+            "--host-only",
+            action="store_true",
+            help="Execute on the bare host, bypassing any default container pinned on the alias.",
+        )
+        scope_grp.add_argument(
+            "--container",
+            default=None,
+            help="Execute inside the named container on the target host.",
+        )
+
     p_probe = sub.add_parser("probe", help="4-way concurrent Python discovery or 2-stage SSH diagnostics.")
-    p_probe.add_argument("target", nargs="?", default=None)
+    _add_target_scope(p_probe, positional=True)
     p_probe.add_argument("--diagnose-connection", action="store_true")
     p_probe.add_argument("--python-candidates", nargs="*", default=[])
     p_probe.add_argument("--required-distributions", nargs="*", default=[])
@@ -476,13 +516,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub_art = p_art.add_subparsers(dest="artifact_cmd", required=True)
 
     p_aman = sub_art.add_parser("manifest", help="Compute streaming remote artifact manifest.")
-    p_aman.add_argument("--target", default=None)
+    _add_target_scope(p_aman)
     p_aman.add_argument("--remote-path", required=True)
     p_aman.add_argument("--timeout-ms", type=int, default=None)
     p_aman.add_argument("--json", action="store_true")
 
     p_apull = sub_art.add_parser("pull", help="Pull remote artifact (default overwrite=False).")
-    p_apull.add_argument("--target", default=None)
+    _add_target_scope(p_apull)
     p_apull.add_argument("--remote-path", required=True)
     p_apull.add_argument("--local-path", required=True)
     p_apull.add_argument("--overwrite", action="store_true")
@@ -490,7 +530,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_apull.add_argument("--json", action="store_true")
 
     p_apush = sub_art.add_parser("push", help="Push local artifact via triple-no-mux ArtifactStream.")
-    p_apush.add_argument("--target", default=None)
+    _add_target_scope(p_apush)
     p_apush.add_argument("--local-path", required=True)
     p_apush.add_argument("--remote-path", required=True)
     p_apush.add_argument("--overwrite", action=argparse.BooleanOptionalAction, default=True)
@@ -499,14 +539,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # --- validate ---
     p_val = sub.add_parser("validate", help="Run core contract and optional live target validation.")
-    p_val.add_argument("--target", default=None)
+    _add_target_scope(p_val)
     p_val.add_argument("--concurrency", type=int, default=3)
     p_val.add_argument("--skip-perf", action="store_true")
     p_val.add_argument("--json", action="store_true")
 
     # --- 9 canonical ops ---
     p_read = sub.add_parser("read", help="Read remote text/image file.")
-    p_read.add_argument("--target", default=None)
+    _add_target_scope(p_read)
     p_read.add_argument("--path", default=None)
     p_read.add_argument("--offset", type=int, default=1)
     p_read.add_argument("--limit", type=int, default=200)
@@ -518,7 +558,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--json", action="store_true")
 
     p_write = sub.add_parser("write", help="Write remote file atomically.")
-    p_write.add_argument("--target", default=None)
+    _add_target_scope(p_write)
     p_write.add_argument("--path", default=None)
     p_write.add_argument("--content", default=None)
     p_write.add_argument("--content-file", default=None)
@@ -530,7 +570,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_write.add_argument("--json", action="store_true")
 
     p_edit = sub.add_parser("edit", help="Edit remote file atomically.")
-    p_edit.add_argument("--target", default=None)
+    _add_target_scope(p_edit)
     p_edit.add_argument("--path", default=None)
     p_edit.add_argument("--old-string", default=None)
     p_edit.add_argument("--new-string", default=None)
@@ -544,14 +584,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_edit.add_argument("--json", action="store_true")
 
     p_patch = sub.add_parser("apply-patch", help="Apply Freeform or Unified Diff patch atomically.")
-    p_patch.add_argument("--target", default=None)
+    _add_target_scope(p_patch)
     p_patch.add_argument("--patch", default=None)
     p_patch.add_argument("--patch-file", default=None)
     p_patch.add_argument("--input-file", default=None)
     p_patch.add_argument("--json", action="store_true")
 
     p_glob = sub.add_parser("glob", help="Search remote files by glob pattern.")
-    p_glob.add_argument("--target", default=None)
+    _add_target_scope(p_glob)
     p_glob.add_argument("--pattern", default=None)
     p_glob.add_argument("--path", default=None)
     p_glob.add_argument("--limit", type=int, default=100)
@@ -563,7 +603,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_glob.add_argument("--json", action="store_true")
 
     p_grep = sub.add_parser("grep", help="Search remote file contents.")
-    p_grep.add_argument("--target", default=None)
+    _add_target_scope(p_grep)
     p_grep.add_argument("--pattern", default=None)
     p_grep.add_argument("--path", default=None)
     p_grep.add_argument("--glob", default=None)
@@ -580,7 +620,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_grep.add_argument("--json", action="store_true")
 
     p_ls = sub.add_parser("ls", help="List remote directory entries.")
-    p_ls.add_argument("--target", default=None)
+    _add_target_scope(p_ls)
     p_ls.add_argument("--path", default=None)
     p_ls.add_argument("--all", action="store_true")
     p_ls.add_argument("--max-depth", type=int, default=1)
@@ -589,11 +629,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--json", action="store_true")
 
     p_bash = sub.add_parser("bash", help="Execute remote shell command via subreaper FastLane.")
-    p_bash.add_argument("--target", default=None)
+    _add_target_scope(p_bash)
     p_bash.add_argument("--command", dest="bash_command", default=None)
     p_bash.add_argument("--content-file", default=None)
     p_bash.add_argument("--cwd", default=None)
-    p_bash.add_argument("--yield-ms", type=int, default=30_000)
+    p_bash.add_argument("--yield-ms", type=int, default=None, help="Optional FastLane yield ms before detaching (omit to wait until remote exit by default).")
+    p_bash.add_argument("--background", action="store_true", help="Detach immediately and return job_id without waiting for exit.")
+    p_bash.add_argument("--timeout", type=float, default=3600.0, help="Total wait timeout in seconds when waiting until remote exit (default 3600).")
     p_bash.add_argument("--timeout-ms", type=int, default=None)
     p_bash.add_argument("--tty", action="store_true")
     p_bash.add_argument("--interactive", action="store_true")
@@ -602,11 +644,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bash.add_argument("--input-file", default=None)
     p_bash.add_argument("--json", action="store_true")
 
-    p_job = sub.add_parser("job", help="Manage remote background jobs (status/output/stdin/stop/list).")
-    p_job.add_argument("action", choices=["status", "output", "stdin", "stop", "list"])
-    p_job.add_argument("--target", default=None)
+    p_job = sub.add_parser("job", help="Manage remote background jobs (status/output/wait/stdin/stop/list).")
+    p_job.add_argument("action", choices=["status", "output", "wait", "stdin", "stop", "list"])
+    _add_target_scope(p_job)
     p_job.add_argument("--job-id", default=None)
     p_job.add_argument("--wait-ms", type=int, default=0)
+    p_job.add_argument("--timeout", type=float, default=None, help="Total wait timeout in seconds (action=wait, default 3600).")
     p_job.add_argument("--cursor", type=int, default=None)
     p_job.add_argument("--tail-lines", type=int, default=None)
     p_job.add_argument("--chars", default=None)
@@ -660,7 +703,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
             )
             req = RemoteReadRequest(
                 path=str(args.path or data["path"]),
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
                 offset=int(data.get("offset", args.offset)),
                 limit=int(data.get("limit", args.limit)),
                 max_chars=args.max_chars if args.max_chars is not None else data.get("max_chars"),
@@ -686,7 +729,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
             req_w = RemoteWriteRequest(
                 path=str(args.path or data["path"]),
                 content=content,
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
                 mode=WriteMode(str(data.get("mode", args.mode))),
                 create_dirs=bool(data.get("create_dirs", args.create_dirs)),
                 require_prior_read=bool(data.get("require_prior_read", args.require_prior_read)),
@@ -708,7 +751,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
             )
             req_e = RemoteEditRequest(
                 path=str(args.path or data["path"]),
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
                 old_string=args.old_string if args.old_string is not None else data.get("old_string"),
                 new_string=args.new_string if args.new_string is not None else data.get("new_string"),
                 replace_all=bool(data.get("replace_all", args.replace_all)),
@@ -730,14 +773,14 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
                 patch_text = str(data["patch"])
             req_p = RemoteApplyPatchRequest(
                 patch=patch_text,
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
             )
             return _emit_tool_result(remote_apply_patch(req_p, pool=pool), as_json=as_json)
 
         if cmd == "glob":
             req_g = RemoteGlobRequest(
                 pattern=str(args.pattern or data["pattern"]),
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
                 path=args.path if args.path is not None else data.get("path"),
                 limit=int(data.get("limit", args.limit)),
                 offset=int(data.get("offset", args.offset)),
@@ -754,7 +797,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
             output_mode = str(data.get("output_mode", args.output_mode))
             req_gr = RemoteGrepRequest(
                 pattern=str(args.pattern or data["pattern"]),
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
                 path=args.path if args.path is not None else data.get("path"),
                 glob=args.glob if args.glob is not None else data.get("glob"),
                 output_mode=GrepOutputMode("files" if output_mode == "files_with_matches" else output_mode),
@@ -771,7 +814,7 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
 
         if cmd == "ls":
             req_ls = RemoteLsRequest(
-                target=args.target if args.target is not None else data.get("target"),
+                target=_scoped_target(args, data.get("target")),
                 path=args.path if args.path is not None else data.get("path"),
                 all=bool(data.get("all", args.all)),
                 max_depth=int(data.get("max_depth", args.max_depth)),
@@ -787,25 +830,67 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
                 bash_cmd = args.bash_command
             else:
                 bash_cmd = str(data["command"])
+            explicit_bg = bool(data.get("background", args.background))
+            explicit_yield = args.yield_ms is not None or "yield_ms" in data
+            if explicit_bg:
+                eff_yield_ms = 0
+                auto_wait = False
+            elif explicit_yield:
+                eff_yield_ms = int(data.get("yield_ms", args.yield_ms))
+                auto_wait = False
+            else:
+                eff_yield_ms = 30_000
+                auto_wait = True
+            eff_target = _scoped_target(args, data.get("target"))
             req_b = RemoteBashRequest(
                 command=bash_cmd,
-                target=args.target if args.target is not None else data.get("target"),
+                target=eff_target,
                 cwd=args.cwd if args.cwd is not None else data.get("cwd"),
-                yield_ms=int(data.get("yield_ms", args.yield_ms)),
+                yield_ms=eff_yield_ms,
                 timeout_ms=args.timeout_ms if args.timeout_ms is not None else data.get("timeout_ms"),
                 tty=bool(data.get("tty", args.tty)),
                 interactive=bool(data.get("interactive", args.interactive)),
                 confirm=bool(data.get("confirm", args.confirm)),
                 description=args.description if args.description is not None else data.get("description"),
             )
-            return _emit_tool_result(remote_bash(req_b, pool=pool), as_json=as_json)
+            res = remote_bash(req_b, pool=pool)
+            if (
+                auto_wait
+                and not res.is_error
+                and isinstance(res.payload, dict)
+                and res.payload.get("mode") == "background"
+                and res.payload.get("job_id")
+            ):
+                wait_to_s = float(data.get("timeout", args.timeout))
+                wait_ms_total = max(1000, int(wait_to_s * 1000))
+                res = remote_job(
+                    RemoteJobRequest(
+                        action=JobAction.WAIT,
+                        target=eff_target,
+                        job_id=str(res.payload["job_id"]),
+                        wait_ms=wait_ms_total,
+                        cursor=0,
+                    ),
+                    pool=pool,
+                )
+            rc = _emit_tool_result(res, as_json=as_json)
+            if not as_json and rc == int(ExitCode.OK) and isinstance(res.payload, dict) and "exit_code" in res.payload:
+                remote_rc = res.payload["exit_code"]
+                if isinstance(remote_rc, int) and not isinstance(remote_rc, bool) and remote_rc != 0:
+                    return int(ExitCode.RUNTIME_ERROR)
+            return rc
 
         if cmd == "job":
+            action_enum = JobAction(args.action)
+            raw_wait_ms = int(data.get("wait_ms", args.wait_ms))
+            raw_timeout = args.timeout if args.timeout is not None else data.get("timeout")
+            if action_enum is JobAction.WAIT and raw_wait_ms <= 0:
+                raw_wait_ms = int(float(raw_timeout) * 1000) if raw_timeout is not None else 3_600_000
             req_j = RemoteJobRequest(
-                action=JobAction(args.action),
-                target=args.target if args.target is not None else data.get("target"),
+                action=action_enum,
+                target=_scoped_target(args, data.get("target")),
                 job_id=args.job_id if args.job_id is not None else data.get("job_id"),
-                wait_ms=int(data.get("wait_ms", args.wait_ms)),
+                wait_ms=raw_wait_ms,
                 cursor=args.cursor if args.cursor is not None else data.get("cursor"),
                 tail_lines=args.tail_lines if args.tail_lines is not None else data.get("tail_lines"),
                 chars=args.chars if args.chars is not None else data.get("chars"),
@@ -816,7 +901,19 @@ def run(argv: Sequence[str] | None = None, *, pool: RpcConnectionPool | None = N
                 grace_ms=args.grace_ms if args.grace_ms is not None else data.get("grace_ms"),
                 active_only=bool(data.get("active_only", args.active_only)),
             )
-            return _emit_tool_result(remote_job(req_j, pool=pool), as_json=as_json)
+            res_j = remote_job(req_j, pool=pool)
+            rc_j = _emit_tool_result(res_j, as_json=as_json)
+            if (
+                action_enum is JobAction.WAIT
+                and not as_json
+                and rc_j == int(ExitCode.OK)
+                and isinstance(res_j.payload, dict)
+                and "exit_code" in res_j.payload
+            ):
+                remote_rc = res_j.payload["exit_code"]
+                if type(remote_rc) is int and remote_rc != 0:
+                    return int(ExitCode.RUNTIME_ERROR)
+            return rc_j
 
         raise ValueError(f"Unsupported remote subcommand: {cmd!r}")
     except RemoteError as exc:

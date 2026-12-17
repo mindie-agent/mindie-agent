@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import heapq
 from collections import Counter, defaultdict
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from math import prod
 from types import MappingProxyType
 from typing import Literal, TypeAlias
@@ -63,9 +63,14 @@ from .bindings import (
 from .bindings import (
     ValidatedDomainId as ValidatedDomainId,
 )
+from .cache_abi import dtype_bytes
 from .domain_types import SymbolName
-from .leaf_linkage import StorageFormat
-from .leaf_specs import TRITON_QK_NORM_ROPE_CACHE_ABI
+from .leaf_linkage import SpeculativeStepContract, StorageFormat
+from .leaf_specs import (
+    TRITON_QK_NORM_ROPE_CACHE_ABI,
+    AttentionKernelSpec,
+    PagedAttentionParams,
+)
 from .logical_graph import (
     CrossStreamEventSpec,
     EventId,
@@ -85,8 +90,9 @@ from .op_enums import (
     parse_cache_store_kind,
     parse_state_obligation_plane,
 )
-from .op_semantics import RecurrentSemantics
+from .op_semantics import AttentionSemantics, RecurrentSemantics
 from .subgraph_conservation import SubgraphDemandLedger
+from .tensor_geometry import PortFourLayerGeometry, validate_port_four_layer_geometry
 from .total_values import EMPTY_SLOT, JsonObject, Slot
 
 ObligationKind = Literal["weight", "bias", "scale", "kv_state_write", "recurrent_state_write", "commit_output"]
@@ -407,6 +413,20 @@ class _AdmissionCapabilityToken:
 _ADMISSION_CAPABILITY = _AdmissionCapabilityToken()
 
 
+def _compute_program_witness(
+    payload_sha256: str,
+    ledger: SourceObligationLedger,
+    canonical_edges: tuple[LogicalPortEdge, ...],
+    root_keys: tuple[LogicalNodeKey, ...],
+) -> str:
+    return canonical_sha256((
+        payload_sha256,
+        ledger,
+        tuple(sorted(map(canonical_sha256, canonical_edges))),
+        tuple(sorted(root_keys)),
+    ))
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedLogicalProgram:
     graph: LogicalModelGraph
@@ -414,10 +434,40 @@ class VerifiedLogicalProgram:
     witness_sha256: str
     graph_payload_sha256: str
     _token: _AdmissionCapabilityToken
+    admitted_port_edges: tuple[LogicalPortEdge, ...] = ()
+    admitted_root_keys: tuple[LogicalNodeKey, ...] = ()
+    admitted_root_op_ids: tuple[str, ...] = ()
+    materialized_boundary: bool = False
 
-    def __post_init__(self) -> None:
+    def verify_self_consistency(self) -> None:
         if self._token is not _ADMISSION_CAPABILITY:
             raise ModelingError("forged_verified_logical_program")
+        payload = self.graph.graph_payload_sha256
+        if payload != self.graph_payload_sha256:
+            raise ModelingError(
+                f"verified_logical_program_payload_mismatch:{payload}!={self.graph_payload_sha256}"
+            )
+        present_keys = {(rank, node.op_id) for rank, nodes in self.graph.nodes_by_rank for node in nodes}
+        if any(key not in present_keys for key in self.admitted_root_keys):
+            raise ModelingError("verified_logical_program_root_key_missing")
+        derived_edges = derive_directed_port_edges(self.graph)
+        canonical_edges = (
+            derived_edges
+            if not self.admitted_port_edges
+            else tuple(sorted({*self.admitted_port_edges, *derived_edges}, key=canonical_sha256))
+        )
+        if self.admitted_port_edges and canonical_edges != self.admitted_port_edges:
+            raise ModelingError("verified_logical_program_port_edges_mismatch")
+        expected_witness = _compute_program_witness(
+            payload, self.ledger, canonical_edges, self.admitted_root_keys
+        )
+        if expected_witness != self.witness_sha256:
+            raise ModelingError(
+                f"verified_logical_program_witness_mismatch:{expected_witness}!={self.witness_sha256}"
+            )
+
+    def __post_init__(self) -> None:
+        self.verify_self_consistency()
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -426,6 +476,10 @@ class VerifiedLogicalProgram:
             "witness_sha256": encode(self.witness_sha256),
             "graph_payload_sha256": encode(self.graph_payload_sha256),
             "_token": encode(self._token),
+            "admitted_port_edges": encode(self.admitted_port_edges),
+            "admitted_root_keys": encode(self.admitted_root_keys),
+            "admitted_root_op_ids": encode(self.admitted_root_op_ids),
+            "materialized_boundary": encode(self.materialized_boundary),
         }
 
 
@@ -551,12 +605,343 @@ def _state_root(rank: int, node: LogicalOpNode, transition: StateTransitionOblig
     )
 
 
+_KV_ATTENTION_KINDS: frozenset[str] = frozenset({"gqa", "mla", "attention"})
+_DIRECTED_KV_ROLES: frozenset[str] = frozenset({"cache_store", "gqa", "mla", "attention"})
+_KV_READ_PORT_NAMES: frozenset[str] = frozenset({"kv_cache", "kv_cache_k", "kv_cache_v"})
+_KV_DUAL_BANK_PORT_NAMES: frozenset[str] = frozenset({"ori_kv", "cmp_kv"})
+_PAGED_VIEW_KINDS: frozenset[str] = frozenset({"paged_gqa", "paged_mla", "indexed_latent", "mqsmla"})
+_BITS_PER_BYTE = 8
+_KV_STORE_PAIR_COUNT = 2
+_PAGED_HEAD_SLICE_RANK = 3
+
+
 def _kv_port_plane(port: str) -> str:
-    if port in {"k", "key", "out_k", "key_cache", "k_proj", "key_proj", "kv_k"}:
+    if port in {"k", "key", "out_k", "key_cache", "k_proj", "key_proj", "kv_k", "k_norm", "key_norm", "k_embed"}:
         return "kv_k"
-    if port in {"v", "value", "out_v", "value_cache", "v_proj", "value_proj", "kv_v"}:
+    if port in {"v", "value", "out_v", "value_cache", "v_proj", "value_proj", "kv_v", "v_norm", "value_norm", "v_embed"}:
         return "kv_v"
     return ""
+
+
+def _kv_producer_plane(producer_node: LogicalOpNode, producer_port: str) -> str:
+    # A multi-output scatter publishes its planes in the order of the
+    # declared KV ports and aliases. An affine *input* view may also have
+    # a source named "output", belonging to an entirely different op.
+    outputs, kv_ports = producer_node.logical_outputs, producer_node.ports.kv_ports
+    if (producer_node.semantic_kind == "cache_store"
+            and len(outputs) == len(kv_ports) == len(producer_node.state_aliases) == _KV_STORE_PAIR_COUNT):
+        for out, kv, alias in zip(outputs, kv_ports, producer_node.state_aliases, strict=True):
+            if out.name != producer_port:
+                continue
+            planes = {_kv_port_plane(kv.port.value), _kv_port_plane(alias.output_state.plane),
+                      _kv_port_plane(out.name)} - {""}
+            if len(planes) > 1:
+                raise ModelingError(f"conflicting_kv_output_plane:{producer_node.op_id}:{producer_port}")
+            if planes:
+                return next(iter(planes))
+    if plane := _kv_port_plane(producer_port):
+        return plane
+    for sv in producer_node.logical_attrs.source_views:
+        if (
+            sv.producer_port.present
+            and sv.producer_port.value.value == producer_port
+            and (plane := _kv_port_plane(sv.port.value))
+        ):
+            return plane
+    single_out = len(producer_node.logical_outputs) == 1
+    for ar in producer_node.ports.affine_realizations:
+        if (ar.operand_port == producer_port or single_out) and (plane := _kv_port_plane(ar.port_name)):
+            return plane
+    for tout in producer_node.ports.tensor_outputs:
+        if (tout.port.value == producer_port or single_out) and (plane := _kv_port_plane(tout.port.value)):
+            return plane
+    for lr in (producer_node.logical_attrs.linear_role, producer_node.execution.lowering.linear_role):
+        if lr.present and (plane := _kv_port_plane(lr.value.value.rsplit(".", 1)[-1])):
+            return plane
+    state_planes = {p for p in producer_node.logical_attrs.state_obligation_planes if p in {"kv_k", "kv_v"}}
+    if len(state_planes) == 1:
+        return next(iter(state_planes))
+    kv_planes = {p for kp in producer_node.ports.kv_ports if (p := _kv_port_plane(kp.port.value))}
+    if len(kv_planes) == 1:
+        return next(iter(kv_planes))
+    return ""
+
+
+def _node_kv_port_geometries(node: LogicalOpNode) -> tuple[PortFourLayerGeometry, ...]:
+    return tuple(pg for pg in node.port_geometries if pg.port.value in _KV_READ_PORT_NAMES)
+
+
+def node_requires_kv_port_geometries(
+    node: LogicalOpNode, *, materialized_boundary: bool = False, has_cache_dep: bool = False,
+) -> bool:
+    if node.semantic_kind not in _KV_ATTENTION_KINDS:
+        return False
+    attn = node.execution.attention
+    if attn.current_chunk_non_mla.value_or(False):
+        return False
+    contract = attn.attention_contract.value if attn.attention_contract.present else None
+    if contract is not None and contract.geometry.variant == "mla_prolog":
+        return False
+    if attn.attention_seq_lens and node.semantic_kind == "attention_qk":
+        return False
+    view_kind = attn.attention_tensor_view.value.kind.text_or("") if attn.attention_tensor_view.present else ""
+    has_kv_input = any(t.port.value in _KV_READ_PORT_NAMES for t in node.ports.tensor_inputs)
+    if has_cache_dep or has_kv_input or view_kind in _PAGED_VIEW_KINDS:
+        return True
+    return bool(materialized_boundary and node.semantic_kind in {"gqa", "mla"} and attn.sequences)
+
+
+def reconcile_attention_node_geometries(node: LogicalOpNode, *, require_kv_ports: bool = False) -> None:
+    """Validate four-layer port geometries and reject conflicts across old/new attention contracts."""
+    seen_ports: set[str] = set()
+    for pg in node.port_geometries:
+        if pg.port.value in seen_ports:
+            raise ModelingError(f"duplicate_port_geometry:{node.op_id}:{pg.port.value}")
+        seen_ports.add(pg.port.value)
+        validate_port_four_layer_geometry(pg, node.op_id)
+    kv_pgs = _node_kv_port_geometries(node)
+    dual_pgs = tuple(pg for pg in node.port_geometries if pg.port.value in _KV_DUAL_BANK_PORT_NAMES)
+    if require_kv_ports and not kv_pgs and not dual_pgs:
+        raise ModelingError(f"missing_required_kv_port_geometries:{node.op_id}")
+    if node.semantic_kind not in _KV_ATTENTION_KINDS:
+        return
+    attn = node.execution.attention
+    sem = node.semantics.value if (node.semantics.present and isinstance(node.semantics.value, AttentionSemantics)) else None
+    sem_win = sem.sliding_window.value_or(0) if sem is not None else 0
+    if len(kv_pgs) >= _KV_STORE_PAIR_COUNT:
+        ref_fp = kv_pgs[0].geometry.step_access_footprint
+        ref_blk = kv_pgs[0].geometry.allocated_storage.block_size.value_or(0)
+        for other in kv_pgs[1:]:
+            if other.geometry.step_access_footprint.per_sequence_tokens != ref_fp.per_sequence_tokens:
+                raise ModelingError(f"conflicting_kv_port_footprint_sequences:{node.op_id}")
+            if other.geometry.allocated_storage.block_size.value_or(0) != ref_blk:
+                raise ModelingError(f"conflicting_kv_port_block_size:{node.op_id}")
+    if kv_pgs:
+        ref_pg = kv_pgs[0]
+        fp = ref_pg.geometry.step_access_footprint
+        fp_seqs = fp.per_sequence_tokens
+        clamped_sparse_or_swa = sem_win > 0 or attn.sel_topk.present or fp.is_window_clamped
+        if attn.sequences and fp_seqs:
+            if len(fp_seqs) != len(attn.sequences):
+                raise ModelingError(
+                    f"attention_kv_sequence_count_mismatch:{node.op_id}:{len(fp_seqs)}!={len(attn.sequences)}"
+                )
+            for seq_pair, fp_toks in zip(attn.sequences, fp_seqs, strict=True):
+                if seq_pair.context != fp_toks and not (
+                    clamped_sparse_or_swa and seq_pair.query > fp_toks and seq_pair.context == seq_pair.query
+                ):
+                    raise ModelingError(
+                        f"attention_kv_footprint_sequence_mismatch:{node.op_id}:"
+                        f"{tuple(s.context for s in attn.sequences)}!={fp_seqs}"
+                    )
+        if (
+            attn.kv_lens
+            and fp_seqs
+            and attn.kv_lens != fp_seqs
+            and not (
+                attn.sequences
+                and clamped_sparse_or_swa
+                and tuple(s.context for s in attn.sequences) == attn.kv_lens
+                and all(
+                    s.query > fp_toks and s.context == s.query
+                    for s, fp_toks in zip(attn.sequences, fp_seqs, strict=True)
+                    if s.context != fp_toks
+                )
+            )
+        ):
+            raise ModelingError(f"attention_kv_lens_mismatch:{node.op_id}:{attn.kv_lens}!={fp_seqs}")
+        idx_geom = attn.indexed_attention_geometry.value if attn.indexed_attention_geometry.present else None
+        if idx_geom is not None and idx_geom.kv_lengths and fp_seqs and idx_geom.kv_lengths != fp_seqs:
+            raise ModelingError(
+                f"attention_indexed_kv_lengths_mismatch:{node.op_id}:{idx_geom.kv_lengths}!={fp_seqs}"
+            )
+    if attn.attention_contract.present:
+        cg: AttentionKernelSpec = attn.attention_contract.value.geometry
+        if cg.variant != "mla_prolog":
+            is_sparse_nd_diffusion = bool(
+                not kv_pgs and cg.kv_layout == "ND" and attn.kv_block_size.present and attn.sel_topk.present
+            )
+            clamped_contract = (
+                cg.window_size > 0
+                or attn.compress_ratio.present
+                or attn.sel_topk.present
+                or any(pg.geometry.step_access_footprint.is_window_clamped for pg in node.port_geometries)
+            )
+            if not is_sparse_nd_diffusion and attn.sequences and cg.sequences:
+                expected_seqs = tuple((s.query, s.context) for s in attn.sequences)
+                if cg.sequences != expected_seqs and not (
+                    clamped_contract
+                    and cg.sequences == tuple((s.query, max(s.query, s.context)) for s in attn.sequences)
+                ):
+                    raise ModelingError(
+                        f"attention_contract_sequences_mismatch:{node.op_id}:{cg.sequences}!={expected_seqs}"
+                    )
+            if kv_pgs:
+                ref_pg = kv_pgs[0]
+                fp_seqs = ref_pg.geometry.step_access_footprint.per_sequence_tokens
+                if cg.sequences and fp_seqs:
+                    if len(cg.sequences) != len(fp_seqs):
+                        raise ModelingError(f"attention_contract_kv_count_mismatch:{node.op_id}")
+                    for (q, c), fp_toks in zip(cg.sequences, fp_seqs, strict=True):
+                        if c != fp_toks and not (
+                            (cg.window_size > 0 or clamped_sparse_or_swa) and q > fp_toks and c == q
+                        ):
+                            raise ModelingError(
+                                f"attention_contract_kv_sequence_mismatch:{node.op_id}:{cg.sequences}!={fp_seqs}"
+                            )
+                for pg in kv_pgs:
+                    dims = pg.geometry.logical.dims
+                    if len(dims) != _PAGED_HEAD_SLICE_RANK:
+                        continue
+                    if pg.port.value == "kv_cache_k" and (cg.num_kv_heads, cg.head_dim) != dims[1:]:
+                        raise ModelingError(f"attention_contract_kv_dims_mismatch:{node.op_id}")
+                    if pg.port.value == "kv_cache_v" and (cg.num_kv_heads, cg.v_head_dim) != dims[1:]:
+                        raise ModelingError(f"attention_contract_v_dims_mismatch:{node.op_id}")
+                if (
+                    cg.paged.present
+                    and ref_pg.geometry.allocated_storage.block_size.present
+                    and cg.fa_quant_mode != "mxfp8_qfa"
+                    and cg.paged.value.page_size != ref_pg.geometry.allocated_storage.block_size.value
+                ):
+                    raise ModelingError(
+                        f"attention_contract_page_size_mismatch:{node.op_id}:"
+                        f"{cg.paged.value.page_size}!={ref_pg.geometry.allocated_storage.block_size.value}"
+                    )
+                if cg.fa_quant_mode == "none" and cg.kv_dtype != ref_pg.geometry.logical.dtype:
+                    raise ModelingError(
+                        f"attention_contract_kv_dtype_mismatch:{node.op_id}:"
+                        f"{cg.kv_dtype}!={ref_pg.geometry.logical.dtype}"
+                    )
+
+
+def project_kv_paged_params(
+    node: LogicalOpNode, *, require_kv_ports: bool | None = None
+) -> Slot[PagedAttentionParams]:
+    """Validate four-layer port geometries and project deterministic paged KV access semantics."""
+    must_have_kv = node_requires_kv_port_geometries(node) if require_kv_ports is None else require_kv_ports
+    reconcile_attention_node_geometries(node, require_kv_ports=must_have_kv)
+    for entry in node.port_geometries:
+        if entry.port.value in _KV_READ_PORT_NAMES:
+            fp = entry.geometry.step_access_footprint
+            pg_sz = entry.geometry.allocated_storage.block_size.value_or(128)
+            sel_lists = fp.selection_lists
+            return Slot.of(
+                PagedAttentionParams(
+                    page_size=pg_sz,
+                    selection_lists=sel_lists,
+                    selection_identities=fp.selection_identities if sel_lists else (),
+                    selection_is_estimated=fp.selection_is_estimated and not bool(sel_lists),
+                )
+            )
+    return EMPTY_SLOT
+
+
+def reconcile_and_project_attention_contract(
+    node: LogicalOpNode,
+    seqs: tuple[tuple[int, int], ...],
+    kv_port_paged: Slot[PagedAttentionParams],
+    speculative: Slot[SpeculativeStepContract],
+) -> AttentionKernelSpec:
+    """Reconcile a pre-attached AttentionKernelSpec contract against derived graph sequences and KV ports."""
+    attn = node.execution.attention
+    cg = attn.attention_contract.value.geometry
+    is_sparse_nd_diffusion = bool(
+        not kv_port_paged.present and cg.kv_layout == "ND" and attn.kv_block_size.present and attn.sel_topk.present
+    )
+    clamped_contract = (
+        cg.window_size > 0
+        or attn.compress_ratio.present
+        or attn.sel_topk.present
+        or any(pg.geometry.step_access_footprint.is_window_clamped for pg in node.port_geometries)
+    )
+    if (
+        cg.variant != "mla_prolog"
+        and not is_sparse_nd_diffusion
+        and not (attn.indexed_attention_geometry.present and attn.sequences_include_query == Slot.of(False))
+        and seqs
+        and cg.sequences
+        and cg.sequences != seqs
+        and not (clamped_contract and cg.sequences == tuple((q, max(q, c)) for q, c in seqs))
+    ):
+        raise ModelingError(f"conflicting_attention_contract_sequences:{node.op_id}:{cg.sequences}!={seqs}")
+    if kv_port_paged.present and cg.paged.present:
+        bp, kp = cg.paged.value, kv_port_paged.value
+        if bp.selection_lists and kp.selection_lists and bp.selection_lists != kp.selection_lists:
+            raise ModelingError(f"conflicting_attention_selection_lists:{node.op_id}")
+        sel_lists = bp.selection_lists or kp.selection_lists
+        sel_idents = bp.selection_identities or (kp.selection_identities if sel_lists == kp.selection_lists else ())
+        sel_est = False if (sel_lists or bp.block_table) else (bp.selection_is_estimated or kp.selection_is_estimated)
+        cg = replace(
+            cg,
+            paged=Slot.of(
+                replace(bp, selection_lists=sel_lists, selection_identities=sel_idents, selection_is_estimated=sel_est)
+            ),
+        )
+    elif kv_port_paged.present and cg.variant != "mla_prolog" and cg.kv_layout != "ND":
+        kp = kv_port_paged.value
+        cg = replace(
+            cg,
+            paged=Slot.of(
+                PagedAttentionParams(
+                    page_size=kp.page_size,
+                    selection_lists=kp.selection_lists,
+                    selection_identities=kp.selection_identities,
+                    selection_is_estimated=kp.selection_is_estimated and not bool(kp.selection_lists),
+                )
+            ),
+        )
+    return replace(cg, speculative=speculative)
+
+
+def derive_directed_port_edges(graph: LogicalModelGraph) -> tuple[LogicalPortEdge, ...]:
+    """Derive canonical directed LogicalPortEdge records deterministically from graph nodes."""
+    nodes: dict[LogicalNodeKey, LogicalOpNode] = {}
+    by_id: dict[str, list[LogicalNodeKey]] = defaultdict(list)
+    for rank, rank_nodes in graph.nodes_by_rank:
+        for node in rank_nodes:
+            key = (rank, node.op_id)
+            nodes[key] = node
+            by_id[node.op_id].append(key)
+
+    def _resolve_prod(op_id: str, rank: int) -> LogicalNodeKey | None:
+        key = (rank, op_id)
+        if key in nodes:
+            return key
+        if op_id in by_id:
+            matches = by_id[op_id]
+            return matches[0] if len(matches) == 1 else None
+        return None
+
+    per_consumer_port: dict[tuple[str, str], set[tuple[str, str, DTypeCode]]] = defaultdict(set)
+    for (rank, _), node in nodes.items():
+        if not node.input_producers:
+            continue
+        ti_ports = node.ports.tensor_inputs
+        ti_unique = len(ti_ports) == len(node.logical_inputs) and len({t.port.value for t in ti_ports}) == len(ti_ports)
+        li_unique = len({inp.name for inp in node.logical_inputs}) == len(node.logical_inputs)
+        for index, source, output in sorted(node.input_producers):
+            if not (0 <= index < len(node.logical_inputs)):
+                continue
+            prod_key = _resolve_prod(source, rank)
+            if prod_key is None:
+                continue
+            outputs = [port for port in nodes[prod_key].logical_outputs if port.name == output]
+            if len(outputs) != 1:
+                continue
+            if ti_unique and index < len(ti_ports) and ti_ports[index].producer.present:
+                consumer_port = ti_ports[index].port
+            elif li_unique:
+                consumer_port = PortName(node.logical_inputs[index].name)
+            else:
+                continue
+            per_consumer_port[(node.op_id, consumer_port.value)].add((source, output, outputs[0].dtype))
+    edges: set[LogicalPortEdge] = {
+        LogicalPortEdge(NodeId(src), PortName(out), NodeId(op_id), PortName(c_port), dt)
+        for (op_id, c_port), targets in per_consumer_port.items()
+        if len(targets) == 1
+        for src, out, dt in targets
+    }
+    return tuple(sorted(edges, key=canonical_sha256))
 
 
 def _verify_rank_events(
@@ -704,6 +1089,235 @@ def verify_state_and_event_invariants(graph: LogicalModelGraph) -> StateEventVer
     return _verify_state_and_event_graph(graph)[0]
 
 
+def _validate_node_tensor_inputs(
+    replica: int,
+    node: LogicalOpNode,
+    ip_pairs: list[tuple[str, str]],
+    nodes: dict[LogicalNodeKey, LogicalOpNode],
+    by_id: dict[str, list[LogicalNodeKey]],
+    resolve: Callable[[str, int], LogicalNodeKey],
+) -> None:
+    is_attn_or_store = node.semantic_kind in _DIRECTED_KV_ROLES or bool(node.ports.kv_ports)
+    if not is_attn_or_store:
+        return
+    ti_list = node.ports.tensor_inputs
+    ti_internal = [(idx, t) for idx, t in enumerate(ti_list) if t.producer.present]
+    for pos_idx, (ti_idx, tensor_in) in enumerate(ti_internal):
+        t_src = tensor_in.producer.value.value
+        t_port = tensor_in.producer_port.value.value if tensor_in.producer_port.present else ""
+        if t_src not in by_id:
+            raise ModelingError(
+                f"unresolved_tensor_input_producer:{replica}:{node.op_id}:{tensor_in.port.value}:{t_src}"
+            )
+        expected = (
+            ip_pairs[ti_idx]
+            if len(ti_list) == len(ip_pairs) and ti_idx < len(ip_pairs)
+            else (ip_pairs[pos_idx] if pos_idx < len(ip_pairs) else None)
+        )
+        if expected is not None and (t_src != expected[0] or (t_port and t_port != expected[1])):
+            raise ModelingError(
+                f"tensor_input_producer_mismatch:{replica}:{node.op_id}:{tensor_in.port.value}:"
+                f"({t_src},{t_port})!=({expected[0]},{expected[1]})"
+            )
+        prod_key = resolve(t_src, replica)
+        p_outs = [o for o in nodes[prod_key].logical_outputs if (o.name == t_port if t_port else True)]
+        if t_port and len(p_outs) != 1:
+            raise ModelingError(
+                f"invalid_tensor_input_producer_port:{replica}:{node.op_id}:{tensor_in.port.value}:{t_src}:{t_port}"
+            )
+        if t_port and len(p_outs) == 1 and tensor_in.layout.present and tensor_in.shape.present:
+            p_out = p_outs[0]
+            lay = tensor_in.layout.value
+            p_elems, t_elems = prod(p_out.shape), prod(tensor_in.shape.value)
+            if lay.offset > 0:
+                if lay.offset + t_elems > p_elems:
+                    raise ModelingError(
+                        f"tensor_input_slice_out_of_bounds:{replica}:{node.op_id}:{tensor_in.port.value}:"
+                        f"{lay.offset}+{t_elems}>{p_elems}"
+                    )
+                if lay.storage_shape.present and lay.storage_shape.value != p_out.shape:
+                    raise ModelingError(
+                        f"tensor_input_storage_shape_mismatch:{replica}:{node.op_id}:{tensor_in.port.value}:"
+                        f"{lay.storage_shape.value}!={p_out.shape}"
+                    )
+            elif (
+                is_attn_or_store
+                and lay.storage_shape.present
+                and lay.storage_shape.value == tensor_in.shape.value
+                and not lay.storage_elements.present
+                and p_elems != t_elems
+            ):
+                raise ModelingError(
+                    f"tensor_input_shape_mismatch:{replica}:{node.op_id}:{tensor_in.port.value}:"
+                    f"{tensor_in.shape.value}!={p_out.shape}"
+                )
+
+
+def _validate_node_kv_slot_roles(
+    replica: int,
+    node: LogicalOpNode,
+    ip_sorted: list[tuple[int, str, str]],
+    nodes: dict[LogicalNodeKey, LogicalOpNode],
+    resolve: Callable[[str, int], LogicalNodeKey],
+) -> None:
+    ti_list = node.ports.tensor_inputs
+    kv_ports = node.ports.kv_ports
+    aliases = node.state_aliases
+    for index, source, output in ip_sorted:
+        prod_node = nodes[resolve(source, replica)]
+        prod_plane = _kv_producer_plane(prod_node, output)
+        consumer_planes: set[str] = set()
+        if index < len(ti_list) and (tp := _kv_port_plane(ti_list[index].port.value)):
+            consumer_planes.add(tp)
+        if (
+            node.semantic_kind == "cache_store"
+            and len(kv_ports) == len(ip_sorted)
+            and index < len(kv_ports)
+            and (kp := _kv_port_plane(kv_ports[index].port.value))
+        ):
+            consumer_planes.add(kp)
+        if (
+            node.semantic_kind == "cache_store"
+            and len(aliases) == len(ip_sorted)
+            and index < len(aliases)
+            and (sp := _kv_port_plane(aliases[index].input_state.plane))
+        ):
+            consumer_planes.add(sp)
+        if (
+            not ti_list
+            and index < len(node.logical_inputs)
+            and (lp := _kv_port_plane(node.logical_inputs[index].name))
+        ):
+            consumer_planes.add(lp)
+        if prod_plane and consumer_planes and "kv_k" in (consumer_planes | {prod_plane}) and "kv_v" in (
+            consumer_planes | {prod_plane}
+        ):
+            raise ModelingError(
+                f"kv_consumer_producer_plane_mismatch:{replica}:{node.op_id}:{index}:{source}:{output}"
+            )
+
+
+def _validate_dcp_exchange(node: LogicalOpNode) -> None:
+    """Re-derive directional traffic and preserve the two distinct FP32 softmax roles."""
+    shard = node.sharding
+    if node.semantic_kind == "alltoall" and shard.comm_axis.present and shard.comm_axis.value.value == "dcp":
+        ranks = shard.comm_group_size.value_or(0)
+        if ranks < 2 or len(node.logical_inputs) != 1 or len(node.logical_outputs) != 1:
+            raise ModelingError(f"dcp_alltoall_geometry:{node.op_id}:{ranks}")
+        source, received = node.logical_inputs[0], node.logical_outputs[0]
+        size = prod(source.shape) * dtype_bytes(source.dtype)
+        memory = node.execution.memory
+        if (size <= 0 or size % ranks or source.shape != received.shape or source.dtype != received.dtype
+                or size != source.logical_bytes or size != received.logical_bytes
+                or memory.api_bytes_per_rank.value_or(0) != size or memory.row_bytes.value_or(0) * ranks != size
+                or shard.wire_bytes.value_or(0) * ranks != size * (ranks - 1)):
+            raise ModelingError(f"dcp_alltoall_bytes:{node.op_id}:{size}:{ranks}")
+    if node.semantic_kind != "elementwise":
+        return
+    inputs = node.ports.tensor_inputs
+    if not any(t.port.value in {"softmax_max", "softmax_sum", "lse"} for t in inputs):
+        return
+    roles = tuple(t.port.value for t in inputs)
+    if roles not in {("x", "softmax_max", "softmax_sum"), ("x", "lse")} or not inputs[0].producer.present:
+        raise ModelingError(f"dcp_statistic_binding:{node.op_id}:{roles}")
+    producer = inputs[0].producer.value
+    outputs = tuple("output" if i == 0 else role for i, role in enumerate(roles))
+    if (sorted(node.input_producers) != [(i, producer.value, port) for i, port in enumerate(outputs)]
+            or tuple((b.producer, b.port.value) for b in node.ports.input_bindings.value_or(()))
+            != tuple((producer, port) for port in outputs)
+            or any(t.producer != inputs[0].producer or not t.producer_port.present
+                   or t.producer_port.value.value != port for t, port in zip(inputs, outputs, strict=True))):
+        raise ModelingError(f"dcp_statistic_binding:{node.op_id}:{roles}")
+
+
+def _validate_node_directed_edges(
+    replica: int,
+    node: LogicalOpNode,
+    nodes: dict[LogicalNodeKey, LogicalOpNode],
+    by_id: dict[str, list[LogicalNodeKey]],
+    resolve: Callable[[str, int], LogicalNodeKey],
+    external_dependencies: frozenset[str],
+    explicit_port_edges: tuple[LogicalPortEdge, ...],
+) -> None:
+    is_attn_or_store = node.semantic_kind in _DIRECTED_KV_ROLES
+    _validate_dcp_exchange(node)
+    has_explicit_edges = any(edge.consumer_op_id.value == node.op_id for edge in explicit_port_edges)
+    if (is_attn_or_store or bool(node.ports.kv_ports)) and not node.input_producers and not has_explicit_edges:
+        has_typed_inputs = (
+            (node.ports.input_bindings.present and bool(node.ports.input_bindings.value))
+            or any(t.producer.present for t in node.ports.tensor_inputs)
+            or any(sv.producer.present for sv in node.logical_attrs.source_views)
+            or (is_attn_or_store and bool(node.data_deps) and bool(node.logical_inputs))
+        )
+        if has_typed_inputs:
+            raise ModelingError(f"missing_positional_input_producers:{replica}:{node.op_id}")
+    if node.data_deps or (is_attn_or_store and node.ports.tensor_inputs):
+        for _, source, _ in node.input_producers:
+            if source not in node.data_deps and source not in external_dependencies:
+                raise ModelingError(f"missing_data_dep_for_producer:{replica}:{node.op_id}:{source}")
+    ip_sorted = sorted(node.input_producers)
+    ip_pairs = [(src, out) for _, src, out in ip_sorted]
+    if node.ports.input_bindings.present and node.ports.input_bindings.value and (
+        is_attn_or_store or bool(node.ports.kv_ports)
+    ):
+        ib_pairs = [(b.producer.value, b.port.value) for b in node.ports.input_bindings.value]
+        all_ib_exist = all(src in by_id for src, _ in ib_pairs)
+        if not all_ib_exist:
+            raise ModelingError(f"unresolved_typed_input_binding:{replica}:{node.op_id}")
+        filtered_ib: list[tuple[str, str]] = [
+            (src, port)
+            for src, port in ib_pairs
+            if not (port == "pool" and nodes[resolve(src, replica)].semantic_kind == "barrier")
+        ]
+        if len(filtered_ib) > len(ip_pairs) or filtered_ib != ip_pairs[:len(filtered_ib)]:
+            raise ModelingError(f"logical_input_binding_mismatch:{replica}:{node.op_id}:{ib_pairs}!={ip_pairs}")
+    _validate_node_tensor_inputs(replica, node, ip_pairs, nodes, by_id, resolve)
+    ti_by_port = {t.port.value: t for t in node.ports.tensor_inputs}
+    if is_attn_or_store or bool(node.ports.kv_ports):
+        for sv in node.logical_attrs.source_views:
+            if not sv.producer.present:
+                continue
+            sv_src = sv.producer.value.value
+            sv_port = sv.producer_port.value.value if sv.producer_port.present else ""
+            matched_ti = ti_by_port.get(sv.port.value)
+            if matched_ti is not None and matched_ti.producer.present and (
+                matched_ti.producer.value.value != sv_src
+                or (sv_port and matched_ti.producer_port.present and matched_ti.producer_port.value.value != sv_port)
+            ):
+                raise ModelingError(f"source_view_producer_mismatch:{replica}:{node.op_id}:{sv.port.value}")
+            if not any(src == sv_src and (not sv_port or out == sv_port) for _, src, out in ip_sorted):
+                raise ModelingError(
+                    f"source_view_missing_from_input_producers:{replica}:{node.op_id}:{sv.port.value}:{sv_src}"
+                )
+    for aff in node.ports.affine_realizations:
+        matched_ti = ti_by_port.get(aff.port_name)
+        if matched_ti is None or not matched_ti.producer.present or not aff.operand_port:
+            continue
+        if matched_ti.producer_port.present and matched_ti.producer_port.value.value != aff.operand_port:
+            raise ModelingError(
+                f"affine_realization_port_mismatch:{replica}:{node.op_id}:{aff.port_name}:"
+                f"{aff.operand_port}!={matched_ti.producer_port.value.value}"
+            )
+        if aff.source.present and matched_ti.layout.present:
+            elem_bits = int(dtype_bytes(aff.required_dtype) * _BITS_PER_BYTE)
+            if elem_bits > 0 and aff.source.value.base_offset_bits != matched_ti.layout.value.offset * elem_bits:
+                raise ModelingError(f"affine_realization_offset_mismatch:{replica}:{node.op_id}:{aff.port_name}")
+    _validate_node_kv_slot_roles(replica, node, ip_sorted, nodes, resolve)
+
+
+def _validate_graph_directed_edges(
+    nodes: dict[LogicalNodeKey, LogicalOpNode],
+    by_id: dict[str, list[LogicalNodeKey]],
+    resolve: Callable[[str, int], LogicalNodeKey],
+    external_dependencies: frozenset[str],
+    explicit_port_edges: tuple[LogicalPortEdge, ...],
+) -> None:
+    for (replica, _), node in nodes.items():
+        _validate_node_directed_edges(
+            replica, node, nodes, by_id, resolve, external_dependencies, explicit_port_edges
+        )
+
+
 def admit_logical_graph(
     graph: LogicalModelGraph, ledger: SourceObligationLedger, *,
     port_edges: tuple[LogicalPortEdge, ...] = (),
@@ -788,7 +1402,12 @@ def admit_logical_graph(
                 raise ModelingError(f"invalid_logical_output_port:{producer}:{edge.producer_port.value}:{edge.dtype}")
         for consumer in consumers:
             node = nodes[consumer]
-            input_indices = [i for i, port in enumerate(node.logical_inputs) if port.name == edge.consumer_port.value]
+            ti_ports = node.ports.tensor_inputs
+            ti_unique = len(ti_ports) == len(node.logical_inputs) and len({t.port.value for t in ti_ports}) == len(ti_ports)
+            if ti_unique and any(t.port.value == edge.consumer_port.value for t in ti_ports):
+                input_indices = [i for i, t in enumerate(ti_ports) if t.port.value == edge.consumer_port.value]
+            else:
+                input_indices = [i for i, port in enumerate(node.logical_inputs) if port.name == edge.consumer_port.value]
             if len(input_indices) != 1 or node.logical_inputs[input_indices[0]].dtype != edge.dtype:
                 raise ModelingError(f"invalid_logical_input_port:{consumer}:{edge.consumer_port.value}:{edge.dtype}")
             source = edge.producer_op_id.value
@@ -805,9 +1424,10 @@ def admit_logical_graph(
             )
             if bindings and any(binding.source_id.value != source for binding in bindings):
                 raise ModelingError(f"invalid_logical_producer_port:{consumer}:{input_indices[0]}:{source}:{output}")
+            prod_node = nodes[resolve(source, consumer[0])]
             planes = {
                 _kv_port_plane(edge.consumer_port.value), _kv_port_plane(output),
-                _kv_port_plane(source.rsplit("/", 1)[-1].rsplit(".", 1)[-1]),
+                _kv_producer_plane(prod_node, output),
                 *(_kv_port_plane(binding.plane_kind) for binding in bindings),
             }
             if "kv_k" in planes and "kv_v" in planes:
@@ -828,7 +1448,10 @@ def admit_logical_graph(
         ):
             raise ModelingError(f"invalid_logical_state_owner:{key}:{transition.plane_kind}")
         transitions.append(transition)
-        roots.add(key)
+        # A zero-launch publication binds the physical writers to a layer.
+        # Its state ledger entry proves ownership, not component liveness.
+        if not materialized_boundary or nodes[key].execution.recurrent.state_contract != Slot.of("state_publish"):
+            roots.add(key)
     for key, output, exit_id, port_name, shape in graph.published_outputs:
         if key not in nodes:
             raise ModelingError(f"dangling_published_exit:{key}")
@@ -877,7 +1500,10 @@ def admit_logical_graph(
             valid_owners = tuple(key for key in owners or () if _state_root(key[0], nodes[key], transition))
             if not valid_owners:
                 raise ModelingError(f"missing_state_transition_root:{transition}")
-            roots.update(valid_owners)
+            roots.update(
+                owner for owner in valid_owners
+                if not materialized_boundary or nodes[owner].execution.recurrent.state_contract != Slot.of("state_publish")
+            )
 
     live: set[LogicalNodeKey] = set()
     pending = list(roots)
@@ -889,6 +1515,37 @@ def admit_logical_graph(
     dead = {op_id for rank, op_id in nodes.keys() - live}
     if dead:
         raise DeadObligationNodeError(f"dead_obligation_nodes:{sorted(dead)}")
+
+    _validate_graph_directed_edges(nodes, by_id, resolve, external_dependencies, port_edges)
+    for key, node in nodes.items():
+        has_cache_dep = node.semantic_kind in _KV_ATTENTION_KINDS and any(
+            source[1] in node.data_deps and nodes[source].semantic_kind in {"cache_store", "kv_compress_epilog"}
+            for source in parents[key]
+        )
+        reconcile_attention_node_geometries(
+            node,
+            require_kv_ports=node_requires_kv_port_geometries(
+                node, materialized_boundary=materialized_boundary, has_cache_dep=has_cache_dep,
+            ),
+        )
+
     payload = graph.graph_payload_sha256
-    witness = canonical_sha256((payload, ledger, tuple(sorted(map(canonical_sha256, port_edges))), tuple(sorted(roots))))
-    return VerifiedLogicalProgram(graph, ledger, witness, payload, _ADMISSION_CAPABILITY)
+    derived_edges = derive_directed_port_edges(graph)
+    canonical_edges = (
+        derived_edges
+        if not port_edges
+        else tuple(sorted({*port_edges, *derived_edges}, key=canonical_sha256))
+    )
+    sorted_roots = tuple(sorted(roots))
+    witness = _compute_program_witness(payload, ledger, canonical_edges, sorted_roots)
+    return VerifiedLogicalProgram(
+        graph,
+        ledger,
+        witness,
+        payload,
+        _ADMISSION_CAPABILITY,
+        admitted_port_edges=canonical_edges,
+        admitted_root_keys=sorted_roots,
+        admitted_root_op_ids=root_op_ids,
+        materialized_boundary=materialized_boundary,
+    )

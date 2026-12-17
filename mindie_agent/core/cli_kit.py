@@ -40,7 +40,6 @@ from operator import attrgetter
 from pathlib import Path
 from typing import NoReturn, Protocol, TextIO, TypeAlias, TypeVar, cast, overload
 
-from mindie_agent.core.io import atomic_write_bytes
 from mindie_agent.core.observability import generate_op_id, record_degraded
 from mindie_agent.core.outcome import (
     EffectState,
@@ -50,8 +49,6 @@ from mindie_agent.core.outcome import (
     SubmissionState,
     normalize_exit_code,
 )
-from mindie_agent.core.platform import resolve_data_home
-from mindie_agent.core.redact import redact_optional_text, redact_text_local
 from mindie_agent.core.result import (
     DegradedReason,
     InputRepairHint,
@@ -206,13 +203,22 @@ class InputPayloadError(MindieCoreError):
         message: str,
         *,
         error_code: str = "INPUT_PAYLOAD_INVALID",
-        remediation: str = "Provide a valid UTF-8 file path or '-' via --input-file.",
+        remediation: str | None = None,
         input_repair: tuple[InputRepairHint, ...] = (),
     ) -> None:
+        resolved_remediation = (
+            remediation
+            if remediation is not None
+            else (
+                "Provide a valid UTF-8 file path or '-' via --input-file."
+                if error_code.startswith("INPUT_PAYLOAD")
+                else ""
+            )
+        )
         super().__init__(
             message,
             error_code=error_code,
-            remediation=remediation,
+            remediation=resolved_remediation,
             reportable=False,
             exit_code=ExitCode.USAGE_ERROR,
             effect_state=EffectState.NOT_APPLIED,
@@ -578,6 +584,8 @@ def sanitize_argument_error(message: str) -> str:
             if kind == "invalid choice":
                 _, choices, known = values.rpartition(" (choose from ")
                 message += choices + known
+    from mindie_agent.core.redact import redact_text_local
+
     return redact_text_local(message)
 
 
@@ -746,6 +754,8 @@ def apply_input_file_defaults(
 
 
 def _canonical_spill_dir(data_home: Path | None = None) -> Path:
+    from mindie_agent.core.platform import resolve_data_home
+
     base = resolve_data_home() if data_home is None else Path(data_home)
     return base / "spills"
 
@@ -1054,6 +1064,8 @@ def _write_spill_payload(
     data_home: Path | None = None,
     suffix: str = ".json",
 ) -> SpillPointer:
+    from mindie_agent.core.io import atomic_write_bytes
+
     safe_op = re.sub(r"[^A-Za-z0-9._-]", "_", op_id)[:48] or "op"
     path = _canonical_spill_dir(data_home) / f"{time.time_ns()}-{safe_op}-{generate_op_id()}{suffix}"
     sweep_spill_dir(
@@ -1118,6 +1130,7 @@ def _encode_cli_result(serialized: dict[str, _JsonValue]) -> str:
 def emit_cli_completion_trace(*, component: str, command: str, exit_code: int, elapsed_ms: float) -> None:
     """Write a redacted process trace using the shared CLI sentinel format."""
     from mindie_agent.core.dfx_trace import write_dfx_trace_sentinel
+    from mindie_agent.core.redact import redact_text_local
 
     write_dfx_trace_sentinel({
         "schema": "mindie-dfx-child/1",
@@ -1224,6 +1237,8 @@ def emit_tool_result(
     err = sys.stderr if stderr is None else stderr
 
     if result.is_error:
+        from mindie_agent.core.redact import redact_optional_text
+
         result = dataclasses.replace(
             result,
             message=redact_optional_text(result.message),

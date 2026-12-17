@@ -35,7 +35,8 @@ from mindie_agent.sim.ir.leaf_program import (
     SyncEdge,
 )
 from mindie_agent.sim.ir.leaf_specs import KdaParams, RecurrentKernelSpec
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.op_enums import OperandName, StepRole
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalPort
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.operators.kda.native_work import calibrate_cohort_paces
 from mindie_agent.sim.schema.common import dtype_bytes
@@ -218,6 +219,7 @@ class _Operand:
     name: str
     size: int
     count: int = 1
+    indexed: bool = False
 
 
 @dataclass(slots=True)
@@ -270,13 +272,15 @@ class _Lane:
                 operand_port=port,
             ))
         caps: tuple[PipeCapTerm, ...] = (PipeCapTerm(pipe, rate / _MS_PER_S, "per_aiv"),) if rate else ()
-        if read and operands[0].name == "state":
+        if operands[0].name == PhysicalPort.STATE.value:
             arch = self.hw.microarch.value
-            hbm_read_bps = arch.hbm_read_gbps * 1e9
-            gather = self.hw.gather_cold_bw(operands[0].size)
-            peak_bps = min(gather.value, hbm_read_bps) if gather.found else hbm_read_bps
+            metric = "hbm_read_bytes_per_s" if read else "hbm_write_bytes_per_s"
+            peak = (arch.hbm_read_gbps if read else arch.hbm_write_gbps) * 1e9
+            p01 = self.hw.primitive_band("P01_datacopy", metric).value_or(peak)
+            indexed = self.hw.gather_cold_bw(operands[0].size, scatter=operands[0].indexed)
+            peak_bps = min(peak, p01, indexed.value_or(peak))
             scale = min(1.0, self.active_aivs / arch.aiv_count)
-            caps += (PipeCapTerm("hbm_r", peak_bps * scale / _MS_PER_S),)
+            caps += (PipeCapTerm("hbm_r" if read else "hbm_w", peak_bps * scale / _MS_PER_S),)
         work = (ResourceWorkTerms(mte2_aiv_bytes=copied, hbm_read_bytes=traffic) if read else
                 ResourceWorkTerms(mte3_bytes=copied, hbm_write_bytes=traffic))
         return self._put(pipe, LeafStageSpec(
@@ -371,8 +375,8 @@ class _Run:
     def _state_operand(self, width: int) -> _Operand:
         p = self.geometry
         if p.state_v_first:
-            return _Operand("state", width * p.dk * self.state_bytes)
-        return _Operand("state", width * self.state_bytes, p.dk)
+            return _Operand("state", width * p.dk * self.state_bytes, indexed=self.indexed)
+        return _Operand("state", width * self.state_bytes, p.dk, indexed=self.indexed)
 
     def _can_overlap_stores(self) -> bool:
         return (self.profile.state_depth >= _MIN_OVERLAP_DEPTH
@@ -779,7 +783,11 @@ def recurrent_schedule(
     state_bytes = int(dtype_bytes(spec.state_dtype))
     profile = _profile(params, state_bytes, arch.ub_bytes, arch35)
     rates = _Services.bind(hw, arch35)
-    indexed = bool(spec.cache_indices or any(port.port_name == "ssm_state_indices" for port in op.input_ports))
+    # A target verification without RecoverSSM uses a transient slot for
+    # every candidate, even before the packed index port is projected.
+    verify = (spec.speculative.present and spec.speculative.value.step_role == StepRole.TARGET_VERIFY.value
+              and not spec.speculative.value.recover_ssm_enabled)
+    indexed = verify or bool(spec.cache_indices) or any(p.port_name == OperandName.SSM_STATE_INDICES.value for p in op.input_ports)
     run = _Run(params, state_bytes, arch35, indexed, profile)
     cohorts = tuple(_cohorts(spec, params, units, arch35).items())
     active_aivs = sum(len(owners) for _, owners in cohorts)

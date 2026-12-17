@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.analyze.graph_execution import (
     correlate_forward_envelopes,
     graph_execution_envelopes,

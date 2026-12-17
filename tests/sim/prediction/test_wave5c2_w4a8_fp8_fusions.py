@@ -37,7 +37,9 @@ A5 = "Ascend950DT_9582"
 @pytest.mark.parametrize(("sku", "model", "quant", "index_dtype", "indexer_symbol", "weight_dtype"), [
     (A3, "deepseek-v3.2", "w4a8", None, symbols.LightningIndexer, "bf16"),
     (A3, "deepseek-v3.2", "w8a8", None, symbols.LightningIndexer, "bf16"),
-    (A3, "deepseek-v3.2", "w8a8", "int8", symbols.QuantLightningIndexerV2, "fp16"),
+    # A3 indexer_select_post_process casts weights to FP16 and dispatches
+    # torch_npu.npu_quant_lightning_indexer. The FP8 A5 path uses V2.
+    (A3, "deepseek-v3.2", "w8a8", "int8", symbols.InnerQuantLightningIndexer, "fp16"),
     (A5, "glm-5.3", "fp8", None, symbols.LightningIndexer, "bf16"),
     (A5, "deepseek-v3.2", "fp8", "fp8_e4m3", symbols.QuantLightningIndexerV2, "fp32"),
 ])

@@ -70,6 +70,7 @@ EXPLICIT_HOST_MAP: Mapping[ExplicitHostId, tuple[AdapterFamily, DialectVariant]]
         "oc": ("canonical", "opencode"),
         "dsh": ("canonical", "dsh"),
         "omp": ("canonical", "omp"),
+        "zcode": ("claude_wb", "zcode"),
     }
 )
 
@@ -157,6 +158,8 @@ def _match_client_info_name(raw_name: str) -> tuple[HostId, AdapterFamily, Diale
         return ("dsh", "canonical", "dsh")
     if norm in ("omp", "oh-my-pi") or norm.startswith(("omp-", "omp_", "oh-my-pi")):
         return ("omp", "canonical", "omp")
+    if norm == "zcode" or norm.startswith(("zcode-", "zcode_")):
+        return ("zcode", "claude_wb", "zcode")
     return None
 
 

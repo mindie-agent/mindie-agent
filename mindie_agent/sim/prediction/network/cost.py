@@ -19,8 +19,9 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Protocol, TypeAlias, TypedDict, runtime_checkable
 
 from mindie_agent.sim.ir.bindings import (
@@ -33,6 +34,7 @@ from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, MatrixKernelSpe
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, abi_cube_work, kernel_work_totals
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.program.primitives import (
     PrimitiveKey,
     PrimitiveStore,
@@ -47,14 +49,23 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_object,
     plain_json_value,
     project_json,
+    wire_array,
     wire_mapping,
 )
 from mindie_agent.sim.schema.report import US_PER_MS
 from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.step import MS_PER_SECOND
 
-from ..fusion_regions import node_primary_dtype, node_primary_shape
+from ..fusion_regions import (
+    node_primary_dtype,
+    node_primary_shape,
+)
 from ..program.binding import _MetadataValue, _ServiceCurve
+from ..values.iteration_work import (
+    is_structural_iteration_node,
+    iteration_resource_work,
+    iteration_wire_bytes,
+)
 
 MAX_RECORDED_MAPPINGS = 32
 COUNT_STEP = 1
@@ -82,10 +93,9 @@ def _collective_matrix_wire_bytes(matrix: Sequence[Sequence[int | float]]) -> fl
 
 
 def _node_wire_bytes(node: LogicalOpNode) -> float:
-    if node.sharding.wire_bytes.present:
-        return float(node.sharding.wire_bytes.value)
-    if (terms := node.execution.lowering.resource_work).present and terms.value.hccl_bytes > 0.0:
-        return float(terms.value.hccl_bytes)
+    wire = iteration_wire_bytes(node)
+    if node.sharding.wire_bytes.present or wire > 0.0 or is_structural_iteration_node(node):
+        return wire
     if node.semantics.present and isinstance(sem := node.semantics.value, CollectiveSemantics) and sem.peer_bytes_matrix:
         return _collective_matrix_wire_bytes(sem.peer_bytes_matrix)
     return derive_node_link_bytes(node)
@@ -146,8 +156,11 @@ def _scope_heterogeneous_hardware(
             exec_dies = tuple(pl.die_for_rank(r) for r in pl.stage_ranks(replica, stage))
     if not exec_dies:
         return hardware, architecture
-    raw_dies = hardware.get("dies")
-    by_rank = {int(_number(e["rank"])): e for e in raw_dies if isinstance(e, Mapping) and "rank" in e} if isinstance(raw_dies, Sequence) and not isinstance(raw_dies, str) else {}
+    by_rank: dict[int, JsonObject] = {}
+    if "dies" in hardware:
+        for raw in wire_array(project_json(hardware["dies"]), "cost_hardware_dies_invalid"):
+            die = wire_mapping(raw, "cost_hardware_die_invalid")
+            by_rank[int(_number(die["rank"]))] = die
     scoped_hardware = {
         **hardware,
         "execution_dies": [{k: v for k, v in (by_rank[int(d.rank)] if int(d.rank) in by_rank else d.to_dict()).items() if k != "rank"} for d in exec_dies],
@@ -158,17 +171,20 @@ def _scope_heterogeneous_hardware(
 
 
 def _work_logical(node: LogicalOpNode) -> tuple[dict[str, float], dict[str, float]]:
+    if is_structural_iteration_node(node):
+        return {}, {}
     work: dict[str, float] = {}
-    matrix_map: dict[str, float] = {}
-    if (terms := node.execution.lowering.resource_work).present:
-        matrix_map = {str(dt): float(fl) for dt, fl in terms.value.aic_flops if fl}
-        _add_resource_work(work, terms.value)
+    terms = iteration_resource_work(node)
+    matrix_map = {str(dt): float(fl) for dt, fl in terms.aic_flops if fl}
+    _add_resource_work(work, terms)
     for key, amount in (
         ("mte1", node.execution.memory.mte1_bytes.value_or(0.0)), ("fixpipe", node.quant.fixpipe_bytes.value_or(0.0)),
-        ("hbm", node.execution.memory.cert_hbm_bytes.value_or(0.0)), ("link", _node_wire_bytes(node)),
+        ("hbm", node.execution.memory.cert_hbm_bytes.value_or(0.0)),
     ):
         if key not in work and amount > 0.0:
             work[key] = float(amount)
+    if "link" not in work and (wire := _node_wire_bytes(node)) > 0.0:
+        work["link"] = wire
     return ({k: float(v) for k, v in work.items() if v}, matrix_map)
 
 
@@ -187,7 +203,7 @@ def _op_work_vector(op: _NetworkOp) -> tuple[dict[str, float], dict[str, float]]
             return _work_physical(op)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OpCost:
     op: _NetworkOp
     key: PrimitiveKey | None
@@ -198,49 +214,41 @@ class OpCost:
         return "analytic_work"
 
 
-def _key_fields_logical(case: CaseSpec, node: LogicalOpNode, impl: dict[str, JsonTree]) -> dict[str, JsonTree]:
-    low = node.execution.lowering
-    has_dt = bool(node.logical_outputs or node.logical_inputs or node.quant.output_dtype.present or node.quant.output_format.present)
-    dtype = node.quant.compute_format.text_or(node_primary_dtype(node).value if has_dt else case.model.compute_dtype)
-    impl.update(quantization=node.quant.weight_format.text_or(dtype), axes=low.implementation.value_or(""))
-    if node.sharding.peer_traffic.present:
-        impl["peer_traffic"] = plain_json_value(canonical_json_value(node.sharding.peer_traffic.value))
-    work_vec, matrix_map = _work_logical(node)
-    return {
-        "kernel": low.kernel.value.value if low.kernel.present else (low.aclnn_symbol.value.value if low.aclnn_symbol.present else low.implementation.value_or(node.semantic_kind)),
-        "family": _node_family_name(node), "recipe": low.implementation.value_or(low.abi_id.value_or("")), "phase": str(node.role), "dtype": dtype,
-        "layout": "strided" if node.logical_attrs.view.value_or(False) else (node.ports.output_layout.value.format if node.ports.output_layout.present else ""),
-        "shape": {"logical": list(_node_primary_shape(node))},
-        "work": {**work_vec, **({"matrix_flops": matrix_map} if matrix_map else {}), "resource_work": plain_json_value(canonical_json_value(low.resource_work.value)) if low.resource_work.present else {}},
-        "scope": "resource_phase" if node.execution.fusion.fusion_group_key.present else "device_kernel",
-    }
-
-
-def _key_fields_physical(case: CaseSpec, op: PhysicalKernelOp, impl: dict[str, JsonTree]) -> dict[str, JsonTree]:
-    dtype = op.outputs[0].dtype.value if op.outputs else (op.inputs[0].dtype.value if op.inputs else case.model.compute_dtype)
-    impl.update(quantization=dtype, axes=op.abi_binding.abi_id)
-    dims = [op.spec.m, op.spec.n, op.spec.k] if isinstance(op.spec, MatrixKernelSpec) else (list(op.outputs[0].physical_shape) if op.outputs else (list(op.inputs[0].physical_shape) if op.inputs else []))
-    work_vec, matrix_map = _work_physical(op)
-    return {
-        "kernel": op.abi_binding.abi_id if op.abi_binding.abi_id else (op.abi_binding.aclnn_symbol if op.abi_binding.aclnn_symbol else op.family),
-        "family": str(op.family), "recipe": op.abi_binding.abi_id, "phase": "physical", "dtype": dtype,
-        "layout": op.outputs[0].storage_format if op.outputs else (op.inputs[0].storage_format if op.inputs else ""),
-        "shape": {"physical": dims}, "work": {**work_vec, **({"matrix_flops": matrix_map} if matrix_map else {})},
-        "scope": "resource_phase" if op.region_members else "device_kernel",
-    }
-
-
 def primitive_key(case: CaseSpec, op: _NetworkOp, replay_scope: str, *, hardware: Mapping[str, JsonTree] | None = None) -> PrimitiveKey:
-    hardware, architecture = _scope_heterogeneous_hardware(case, op, hardware if hardware else FrozenHardwareView.from_machine(case.machine).payload())
+    hardware, architecture = _scope_heterogeneous_hardware(case, op, hardware if hardware is not None else FrozenHardwareView.from_machine(case.machine).payload())
     impl: dict[str, JsonTree] = {
         "runtime": case.runtime.stack_impl, "revision": case.runtime.stack_version, "format": case.runtime.kernel_format,
         "kernel_bindings": plain_json_value(case.runtime.kernels), "graph": replay_scope if replay_scope else "none",
     }
     match op:
-        case LogicalOpNode():
-            extra = _key_fields_logical(case, op, impl)
+        case LogicalOpNode() as node:
+            low = node.execution.lowering
+            has_dt = bool(node.logical_outputs or node.logical_inputs or node.quant.output_dtype.present or node.quant.output_format.present)
+            dtype = node.quant.compute_format.text_or(node_primary_dtype(node).value if has_dt else case.model.compute_dtype)
+            impl.update(quantization=node.quant.weight_format.text_or(dtype), axes=low.implementation.value_or(""))
+            if node.sharding.peer_traffic.present:
+                impl["peer_traffic"] = plain_json_value(canonical_json_value(node.sharding.peer_traffic.value))
+            work_vec, matrix_map = _work_logical(node)
+            extra: dict[str, JsonTree] = {
+                "kernel": low.kernel.value.value if low.kernel.present else (low.aclnn_symbol.value.value if low.aclnn_symbol.present else low.implementation.value_or(node.semantic_kind)),
+                "family": _node_family_name(node), "recipe": low.implementation.value_or(low.abi_id.value_or("")), "phase": str(node.role), "dtype": dtype,
+                "layout": "strided" if node.logical_attrs.view.value_or(False) else (node.ports.output_layout.value.format if node.ports.output_layout.present else ""),
+                "shape": {"logical": list(_node_primary_shape(node))},
+                "work": {**work_vec, **({"matrix_flops": matrix_map} if matrix_map else {}), "resource_work": plain_json_value(canonical_json_value(iteration_resource_work(node))) if work_vec or low.resource_work.present else {}},
+                "scope": "resource_phase" if node.execution.fusion.fusion_group_key.present else "device_kernel",
+            }
         case PhysicalKernelOp():
-            extra = _key_fields_physical(case, op, impl)
+            dtype = op.outputs[0].dtype.value if op.outputs else (op.inputs[0].dtype.value if op.inputs else case.model.compute_dtype)
+            impl.update(quantization=dtype, axes=op.abi_binding.abi_id)
+            dims = [op.spec.m, op.spec.n, op.spec.k] if isinstance(op.spec, MatrixKernelSpec) else (list(op.outputs[0].physical_shape) if op.outputs else (list(op.inputs[0].physical_shape) if op.inputs else []))
+            work_vec, matrix_map = _work_physical(op)
+            extra = {
+                "kernel": op.abi_binding.abi_id if op.abi_binding.abi_id else (op.abi_binding.aclnn_symbol if op.abi_binding.aclnn_symbol else op.family),
+                "family": str(op.family), "recipe": op.abi_binding.abi_id, "phase": "physical", "dtype": dtype,
+                "layout": op.outputs[0].storage_format if op.outputs else (op.inputs[0].storage_format if op.inputs else ""),
+                "shape": {"physical": dims}, "work": {**work_vec, **({"matrix_flops": matrix_map} if matrix_map else {})},
+                "scope": "resource_phase" if op.region_members else "device_kernel",
+            }
     payload: dict[str, JsonTree] = {"hardware": hardware, "architecture": architecture, "implementation": impl, **extra}
     return PrimitiveKey.from_mapping(plain_json_object(wire_mapping(project_json(payload), "primitive_key_requires_mapping")))
 
@@ -290,27 +298,186 @@ def _text(value: _MetadataValue) -> str:
     raise ModelingError("cost_ledger_text_required")
 
 
-def _mapping(value: _MetadataValue) -> Mapping[str, _MetadataValue]:
-    if isinstance(value, Mapping):
-        return value
-    return {}
+@dataclass(frozen=True, slots=True)
+class _Range:
+    lo: float
+    hi: float
+
+    def include(self, value: float) -> _Range:
+        return _Range(min(value, self.lo), max(value, self.hi))
 
 
-def _count(row: dict[str, _MetadataValue], field: str, key: str) -> None:
-    counts = _mapping(row.get(field))
-    prev = int(_number(counts[key])) if key in counts else 0
-    row[field] = {**counts, key: prev + COUNT_STEP}
+def _increment(counts: Counter[str], key: str | None) -> Counter[str]:
+    if key is None:
+        return counts
+    updated = counts.copy()
+    updated[key] += 1
+    return updated
 
 
-def _coordinates(row: dict[str, _MetadataValue], coords: Mapping[str, float]) -> None:
-    ranges: dict[str, Mapping[str, float]] = {
-        name: {"min": _number(_mapping(raw)["min"]), "max": _number(_mapping(raw)["max"])}
-        for name, raw in _mapping(row.get("coordinate_ranges")).items()
-    }
+def _coordinates(
+    ranges: Mapping[str, _Range], coords: Mapping[str, float],
+) -> dict[str, _Range]:
+    updated = dict(ranges)
     for name, value in coords.items():
-        cur = ranges.get(name)
-        ranges[name] = {"min": value if cur is None else min(cur["min"], value), "max": value if cur is None else max(cur["max"], value)}
-    row["coordinate_ranges"] = ranges
+        updated[name] = ranges[name].include(value) if name in ranges else _Range(value, value)
+    return updated
+
+
+def _range_wire(ranges: Mapping[str, _Range]) -> dict[str, dict[str, float]]:
+    return {name: {"min": span.lo, "max": span.hi} for name, span in ranges.items()}
+
+
+@dataclass(frozen=True, slots=True)
+class _CountedDeclaration:
+    """Preserve the external declaration verbatim while counting calls separately."""
+
+    declaration: Mapping[str, _MetadataValue]
+    invocations: int = 1
+
+    def to_wire(self) -> dict[str, _MetadataValue]:
+        return {**self.declaration, "invocations": self.invocations}
+
+
+@dataclass(frozen=True, slots=True)
+class _ServiceUsage:
+    curve: _ServiceCurve
+    queries: Counter[str] = field(default_factory=Counter)
+    limited: int = 0
+
+    def to_wire(self) -> dict[str, _MetadataValue]:
+        data = self.curve.to_dict()
+        out: dict[str, _MetadataValue] = {
+            "model_id": self.curve.model_id, "resource": self.curve.resource, "work_unit": self.curve.work_unit,
+            "identity": data["identity"], "boundary": self.curve.boundary, "active_units": self.curve.active_units,
+            "provenance": data["provenance"], "capacity_limited_queries": self.limited,
+        }
+        out["queries"] = dict(self.queries)
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class _RegimeUsage:
+    model_id: str
+    rule_id: str
+    response_kind: str
+    declaration: Mapping[str, _MetadataValue]
+    queries: Counter[str] = field(default_factory=Counter)
+    responses: Counter[str] = field(default_factory=Counter)
+    groups: Counter[str] = field(default_factory=Counter)
+    modes: Counter[str] = field(default_factory=Counter)
+    policies: Counter[str] = field(default_factory=Counter)
+    mismatches: Counter[str] = field(default_factory=Counter)
+    coordinates: Mapping[str, _Range] = field(default_factory=dict)
+    issued_work: Slot[float] = EMPTY_SLOT
+    rate: Slot[float] = EMPTY_SLOT
+    owners: Slot[int] = EMPTY_SLOT
+    stage: Slot[str] = EMPTY_SLOT
+    duration_us: Slot[_Range] = EMPTY_SLOT
+    total_ms: float = field(default_factory=float)
+
+    @classmethod
+    def from_model(cls, key: str, model: Mapping[str, _MetadataValue]) -> _RegimeUsage:
+        response = wire_mapping(project_json(model["response"]), "cost_regime_response_required")
+        return cls(key, _text(model["id"]), _text(response["kind"]), dict(model))
+
+    def to_wire(self) -> dict[str, _MetadataValue]:
+        result: dict[str, _MetadataValue] = {"model_id": self.model_id, **self.declaration}
+        result["queries"] = dict(self.queries)
+        result["response_us_min"] = self.duration_us.value.lo if self.duration_us.present else None
+        result["response_us_max"] = self.duration_us.value.hi if self.duration_us.present else None
+        for name, counts in (
+            ("response_relations", self.responses), ("response_bases", self.responses),
+            ("continuity_groups", self.groups), ("execution_modes", self.modes),
+            ("exterior_policies", self.policies), ("mismatched_axes", self.mismatches),
+        ):
+            if counts:
+                result[name] = dict(counts)
+        if self.issued_work.present:
+            result["issued_work"] = self.issued_work.value
+        if self.rate.present:
+            result["rate_flops_per_s"] = self.rate.value
+        if self.owners.present:
+            result["active_owners"] = self.owners.value
+        if self.stage.present:
+            result["stage"] = self.stage.value
+        if self.coordinates:
+            result["coordinate_ranges"] = _range_wire(self.coordinates)
+        if self.duration_us.present:
+            result["response_ms_total"] = self.total_ms
+            result["response_ms_max"] = max(0.0, self.duration_us.value.hi / US_PER_MS)
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class _JointUsage:
+    declaration: Mapping[str, _MetadataValue]
+    calls: int = 0
+    replaced: int = 0
+    rules: Counter[str] = field(default_factory=Counter)
+    bases: Counter[str] = field(default_factory=Counter)
+    group: Slot[str] = EMPTY_SLOT
+    mode: str = ""
+    values: Slot[Mapping[str, float]] = EMPTY_SLOT
+    coordinates: Mapping[str, _Range] = field(default_factory=dict)
+    duration: Slot[float] = EMPTY_SLOT
+    min_ms: float = field(default_factory=float)
+    max_ms: float = field(default_factory=float)
+    total_ms: float = field(default_factory=float)
+    work: Mapping[str, float] = field(default_factory=dict)
+
+    def record(self, selection: _NativeSelection, reference_cost: OpCost, replaced: bool) -> _JointUsage:
+        rules = _increment(self.rules, selection.rule_id)
+        bases = _increment(self.bases, selection.response_basis)
+        group = selection.continuity_group
+        coords = dict(selection.coordinate_values) if selection.coordinate_values is not None else {}
+        duration = selection.duration_ms
+        work = dict(self.work)
+        for role, amount in reference_cost.work.items():
+            work[role] = work.get(role, 0.0) + amount
+        return replace(
+            self, calls=self.calls + 1, replaced=self.replaced + int(replaced),
+            rules=rules, bases=bases, mode=selection.mode,
+            group=Slot.of(group) if group is not None and (
+                not self.calls or self.group.present and self.group.value == group) else EMPTY_SLOT,
+            values=Slot.of(coords) if not self.calls or self.values.present and self.values.value == coords else EMPTY_SLOT,
+            coordinates=_coordinates(self.coordinates, coords),
+            duration=Slot.of(duration) if not self.calls or self.duration.present and self.duration.value == duration else EMPTY_SLOT,
+            min_ms=min(self.min_ms, duration) if self.calls else duration,
+            max_ms=max(self.max_ms, duration) if self.calls else duration,
+            total_ms=self.total_ms + duration, work=work,
+        )
+
+    def to_wire(self) -> dict[str, _MetadataValue]:
+        rules, bases = sorted(self.rules), sorted(self.bases)
+        out: dict[str, _MetadataValue] = {
+            **self.declaration, "invocations": self.calls,
+            "replaced_primitive_count": self.replaced, "execution_basis": "declared_joint_native_service_queue",
+            "rule_id": rules[0] if len(rules) == 1 else None,
+            "response_basis": bases[0] if len(bases) == 1 else None,
+            "continuity_group": self.group.value if self.group.present else None, "execution_mode": self.mode,
+            "coordinate_values": self.values.value if self.values.present else None,
+            "response_duration_ms": self.duration.value if self.duration.present else None,
+            "response_ms_min": self.min_ms, "response_ms_max": self.max_ms, "response_ms_total": self.total_ms,
+        }
+        out["analytical_reference_work"] = dict(self.work)
+        out["unmodeled"] = ["internal_resource_occupancy", "internal_buffer_occupancy"]
+        out["rule_counts"] = dict(sorted(self.rules.items()))
+        out["response_bases"] = dict(sorted(self.bases.items()))
+        out["rule_ids"] = rules
+        out["coordinate_ranges"] = _range_wire(self.coordinates)
+        return out
+
+
+def _service_regimes(case: CaseSpec) -> tuple[JsonObject, ...]:
+    """Read legacy diagnostic rules only at the runtime JSON boundary."""
+    kernels = case.runtime.kernels
+    if "service_regimes" not in kernels:
+        return ()
+    return tuple(
+        wire_mapping(rule, "cost_service_regime_invalid")
+        for rule in wire_array(kernels["service_regimes"], "cost_service_regimes_invalid")
+    )
 
 
 class _RegimeOptions(TypedDict, total=False):
@@ -331,34 +498,41 @@ class CostLedger:
     """Mutable diagnostic records owned by exactly one isolated execution."""
 
     __slots__ = (
-        "counts", "services", "mappings", "unrecorded_mappings", "invocations",
-        "regimes", "joint_native", "diagnostic_primitive_lookups", "diagnostic_primitive_hits",
+        "counts", "_services", "_mappings", "unrecorded_mappings", "_invocations",
+        "_regimes", "_joint_native", "diagnostic_primitive_lookups", "diagnostic_primitive_hits",
     )
 
     def __init__(self) -> None:
         self.counts = {"measured_primitive": 0, "analytic_work": 0}
-        self.services: dict[str, dict[str, _MetadataValue]] = {}
-        self.mappings: dict[str, dict[str, _MetadataValue]] = {}
-        self.invocations: dict[str, dict[str, _MetadataValue]] = {}
-        self.regimes: dict[str, dict[str, _MetadataValue]] = {}
-        self.joint_native: dict[tuple[str, str], dict[str, _MetadataValue]] = {}
+        self._services: dict[str, _ServiceUsage] = {}
+        self._mappings: dict[str, _CountedDeclaration] = {}
+        self._invocations: dict[str, _CountedDeclaration] = {}
+        self._regimes: dict[str, _RegimeUsage] = {}
+        self._joint_native: dict[tuple[str, str], _JointUsage] = {}
         self.unrecorded_mappings = self.diagnostic_primitive_lookups = self.diagnostic_primitive_hits = 0
 
     def account(self, basis: str) -> None:
         self.counts[basis] = self.counts.get(basis, 0) + COUNT_STEP
 
+    @property
+    def services(self) -> dict[str, dict[str, _MetadataValue]]:
+        return {k: v.to_wire() for k, v in self._services.items()}
 
-def _consensus(row: Mapping[str, _MetadataValue], key: str, calls: int, value: _MetadataValue) -> _MetadataValue:
-    return value if calls == 1 or row.get(key) == value else None
+    @property
+    def mappings(self) -> dict[str, dict[str, _MetadataValue]]:
+        return {k: v.to_wire() for k, v in self._mappings.items()}
 
+    @property
+    def invocations(self) -> dict[str, dict[str, _MetadataValue]]:
+        return {k: v.to_wire() for k, v in self._invocations.items()}
 
-def _sorted_counts(row: dict[str, _MetadataValue], field: str, value: str | None) -> list[str]:
-    if value is not None:
-        _count(row, field, value)
-    counts = _mapping(row.get(field))
-    keys = sorted(counts)
-    row[field] = {k: counts[k] for k in keys}
-    return keys
+    @property
+    def regimes(self) -> dict[str, dict[str, _MetadataValue]]:
+        return {k: v.to_wire() for k, v in self._regimes.items()}
+
+    @property
+    def joint_native(self) -> dict[tuple[str, str], dict[str, _MetadataValue]]:
+        return {k: v.to_wire() for k, v in self._joint_native.items()}
 
 
 class CostModel:
@@ -398,34 +572,31 @@ class CostModel:
         return result
 
     def record_service(self, curve: _ServiceCurve, basis: str, *, capacity_limited: bool = False, ledger: CostLedger | None = None) -> None:
-        services = (self.ledger if ledger is None else ledger).services
-        if curve.model_id not in services:
-            data = curve.to_dict()
-            queries: Mapping[str, int] = {}
-            services[curve.model_id] = {
-                "model_id": curve.model_id, "resource": curve.resource, "work_unit": curve.work_unit,
-                "identity": data["identity"], "boundary": curve.boundary, "active_units": curve.active_units,
-                "provenance": data["provenance"], "queries": queries, "capacity_limited_queries": 0,
-            }
-        record = services[curve.model_id]
-        _count(record, "queries", basis)
-        record["capacity_limited_queries"] = int(_number(record["capacity_limited_queries"])) + int(capacity_limited)
+        services = (self.ledger if ledger is None else ledger)._services
+        current = services[curve.model_id] if curve.model_id in services else _ServiceUsage(curve)
+        services[curve.model_id] = replace(
+            current, queries=_increment(current.queries, basis), limited=current.limited + int(capacity_limited),
+        )
 
     def record_mapping(self, mapping: Mapping[str, _MetadataValue], *, ledger: CostLedger | None = None) -> None:
         ledger = self.ledger if ledger is None else ledger
         key = json.dumps(mapping, sort_keys=True, separators=(",", ":"))
-        if key in ledger.mappings:
-            ledger.mappings[key]["invocations"] = int(_number(ledger.mappings[key]["invocations"])) + COUNT_STEP
-        elif len(ledger.mappings) < MAX_RECORDED_MAPPINGS:
-            ledger.mappings[key] = {**mapping, "invocations": COUNT_STEP}
+        if key in ledger._mappings:
+            current = ledger._mappings[key]
+            ledger._mappings[key] = replace(current, invocations=current.invocations + 1)
+        elif len(ledger._mappings) < MAX_RECORDED_MAPPINGS:
+            ledger._mappings[key] = _CountedDeclaration(dict(mapping))
         else:
             ledger.unrecorded_mappings += COUNT_STEP
 
     def record_invocation(self, record: Mapping[str, _MetadataValue], *, ledger: CostLedger | None = None) -> None:
-        invocations = (self.ledger if ledger is None else ledger).invocations
+        invocations = (self.ledger if ledger is None else ledger)._invocations
         key = _text(record["id"])
-        row = invocations.setdefault(key, {**record, "invocations": 0})
-        row["invocations"] = int(_number(row["invocations"])) + COUNT_STEP
+        if key in invocations:
+            current = invocations[key]
+            invocations[key] = replace(current, invocations=current.invocations + 1)
+        else:
+            invocations[key] = _CountedDeclaration(dict(record))
 
     def record_regime(
         self, model: Mapping[str, _MetadataValue], key: str, basis: str, *,
@@ -436,90 +607,59 @@ class CostModel:
         rate_flops_per_s: float | None = None, active_owners: int | None = None,
         stage: str | None = None, ledger: CostLedger | None = None,
     ) -> None:
-        queries: Mapping[str, int] = {}
-        record = (self.ledger if ledger is None else ledger).regimes.setdefault(
-            key, {"model_id": key, **model, "queries": queries, "response_us_min": None, "response_us_max": None},
-        )
-        for field, value in (
-            ("queries", basis), ("response_relations", response_basis), ("response_bases", response_basis),
-            ("continuity_groups", continuity_group), ("execution_modes", execution_mode), ("exterior_policies", exterior_policy),
-        ):
-            if value is not None:
-                _count(record, field, value)
-        if issued_work is not None:
-            record["issued_work"] = max(_number(record["issued_work"]) if "issued_work" in record else 0.0, issued_work)
-        for field, scalar in (("rate_flops_per_s", None if rate_flops_per_s is None else float(rate_flops_per_s)), ("active_owners", None if active_owners is None else int(active_owners)), ("stage", None if stage is None else str(stage))):
-            if scalar is not None:
-                record[field] = scalar
-        for axis in mismatched_axes:
-            _count(record, "mismatched_axes", axis)
-        if coordinate_values:
-            _coordinates(record, coordinate_values)
+        regimes = (self.ledger if ledger is None else ledger)._regimes
+        record = regimes[key] if key in regimes else _RegimeUsage.from_model(key, model)
+        duration = record.duration_us
         if duration_us is not None:
-            prev_min, prev_max = record["response_us_min"], record["response_us_max"]
-            record["response_us_min"] = duration_us if prev_min is None else min(_number(prev_min), duration_us)
-            record["response_us_max"] = duration_us if prev_max is None else max(_number(prev_max), duration_us)
-            dms = duration_us / US_PER_MS
-            record["response_ms_total"] = (_number(record["response_ms_total"]) if "response_ms_total" in record else 0.0) + dms
-            record["response_ms_max"] = max(_number(record["response_ms_max"]) if "response_ms_max" in record else 0.0, dms)
+            duration = Slot.of(
+                duration.value.include(duration_us) if duration.present else _Range(duration_us, duration_us)
+            )
+        regimes[key] = replace(
+            record, queries=_increment(record.queries, basis), responses=_increment(record.responses, response_basis),
+            groups=_increment(record.groups, continuity_group), modes=_increment(record.modes, execution_mode),
+            policies=_increment(record.policies, exterior_policy), mismatches=record.mismatches + Counter(mismatched_axes),
+            issued_work=Slot.of(max(record.issued_work.value_or(0.0), issued_work)) if issued_work is not None else record.issued_work,
+            rate=Slot.of(float(rate_flops_per_s)) if rate_flops_per_s is not None else record.rate,
+            owners=Slot.of(int(active_owners)) if active_owners is not None else record.owners,
+            stage=Slot.of(stage) if stage is not None else record.stage,
+            coordinates=_coordinates(record.coordinates, coordinate_values) if coordinate_values else record.coordinates,
+            duration_us=duration, total_ms=record.total_ms + (duration_us / US_PER_MS if duration_us is not None else 0.0),
+        )
 
     def record_joint_native(self, selection: _NativeExecution, reference_cost: OpCost, *, ledger: CostLedger | None = None) -> None:
         ledger = self.ledger if ledger is None else ledger
         if not isinstance(selection, _NativeSelection):
             raise ModelingError("cost_native_selection_invalid")
-        declaration = dict(selection.execution) if selection.execution is not None else {}
-        ledger.counts[reference_cost.basis] -= COUNT_STEP
-        ledger.counts["joint_native_service"] = ledger.counts.get("joint_native_service", 0) + COUNT_STEP
-        ref_work: Mapping[str, float] = {}
-        unmodeled: Sequence[str] = ["internal_resource_occupancy", "internal_buffer_occupancy"]
-        row = ledger.joint_native.setdefault((_text(declaration["native_kernel"]), _text(declaration["resource"])), {
-            **declaration, "invocations": 0, "analytical_reference_work": ref_work, "replaced_primitive_count": 0,
-            "execution_basis": "declared_joint_native_service_queue", "unmodeled": unmodeled,
-        })
-        calls = int(_number(row["invocations"])) + COUNT_STEP
-        row["invocations"] = calls
+        declaration = selection.execution
+        if declaration is None:
+            raise ModelingError("cost_native_execution_required")
+        key = (_text(declaration["native_kernel"]), _text(declaration["resource"]))
+        current = ledger._joint_native[key] if key in ledger._joint_native else _JointUsage(dict(declaration))
         mode = self.case.runtime.graph_capture_mode
         has_prim = self.primitives is not None and any(
             self.primitives.lookup(primitive_key(self.case, reference_cost.op, s, hardware=self.hardware)) is not None
             for s in ((mode,) if mode == "none" else (mode, "none"))
         )
-        row["replaced_primitive_count"] = int(_number(row["replaced_primitive_count"])) + int(has_prim)
-        rule_ids = _sorted_counts(row, "rule_counts", selection.rule_id)
-        bases = _sorted_counts(row, "response_bases", selection.response_basis)
-        row["rule_ids"], row["rule_id"] = rule_ids, (rule_ids[0] if len(rule_ids) == 1 else None)
-        row["response_basis"] = bases[0] if len(bases) == 1 else None
-        row["continuity_group"] = _consensus(row, "continuity_group", calls, selection.continuity_group)
-        row["execution_mode"] = selection.mode
-        coords = dict(selection.coordinate_values) if selection.coordinate_values is not None else {}
-        prev_coords = row.get("coordinate_values")
-        row["coordinate_values"] = coords if calls == 1 or (isinstance(prev_coords, Mapping) and prev_coords == coords) else None
-        _coordinates(row, coords)
-        dur = selection.duration_ms
-        row["response_duration_ms"] = _consensus(row, "response_duration_ms", calls, dur)
-        row["response_ms_min"] = min(_number(row["response_ms_min"]) if "response_ms_min" in row else dur, dur)
-        row["response_ms_max"] = max(_number(row["response_ms_max"]) if "response_ms_max" in row else dur, dur)
-        row["response_ms_total"] = (_number(row["response_ms_total"]) if "response_ms_total" in row else 0.0) + dur
-        work = dict(_mapping(row["analytical_reference_work"]))
-        for role, value in reference_cost.work.items():
-            work[role] = (_number(work[role]) if role in work else 0) + value
-        row["analytical_reference_work"] = work
+        ledger._joint_native[key] = current.record(selection, reference_cost, has_prim)
+        ledger.counts[reference_cost.basis] -= COUNT_STEP
+        ledger.account("joint_native_service")
 
     def summary(self, ledger: CostLedger | None = None) -> dict[str, _MetadataValue]:
         ledger = self.ledger if ledger is None else ledger
-        regimes = ledger.regimes
+        regimes = ledger._regimes
         pt = self.primitive_table if isinstance(self.primitive_table, PrimitiveTable) else None
         pt_warnings = pt.warnings if pt is not None else ()
         calibration = [
             *([("calibrated_primitive_table_rescaled" if "primitive_table_rescaled_to_declared_die" in pt_warnings else "calibrated_primitive_table")] if pt is not None and pt.provenance.calibrated else []),
             *(["diagnostic_primitive_evidence_not_production"] if ledger.diagnostic_primitive_hits else []),
-            *(["resource_service_curves"] if ledger.services else []),
+            *(["resource_service_curves"] if ledger._services else []),
         ]
-        selected_regimes = {_text(r["id"]) for r in regimes.values() if any(_mapping(r["queries"]).get(k) for k in ("observable_response", "joint_native_service", "linear_outside_support"))}
-        queried_regimes = {_text(r["id"]) for r in regimes.values() if set(_mapping(r["queries"])) - {"physical_identity_mismatch"}}
-        if any(_text(r["id"]) in selected_regimes and _mapping(r["response"]).get("kind") != "roofline" for r in regimes.values()):
+        selected_bases = {"observable_response", "joint_native_service", "linear_outside_support"}
+        selected_regimes = {r.rule_id for r in regimes.values() if selected_bases.intersection(r.queries)}
+        queried_regimes = {r.rule_id for r in regimes.values() if set(r.queries) - {"physical_identity_mismatch"}}
+        if any(r.rule_id in selected_regimes and r.response_kind != "roofline" for r in regimes.values()):
             calibration.append("observable_kernel_regimes")
-        raw_regimes = self.case.runtime.kernels.get("service_regimes")
-        declared_regimes = [_text(r["id"]) for r in raw_regimes if isinstance(r, Mapping)] if isinstance(raw_regimes, Sequence) and not isinstance(raw_regimes, str) else []
+        declared_regimes = [_text(rule["id"]) for rule in _service_regimes(self.case)]
         return {
             "operator_occurrences": dict(ledger.counts), "production_price_basis": "physical_work_only",
             "diagnostic_primitive_lookups": ledger.diagnostic_primitive_lookups,
@@ -532,11 +672,11 @@ class CostModel:
                 "envelope_sha256": pt.envelope_sha256 if pt is not None else None, "warnings": list(pt_warnings),
             },
             "declared_parameter_sources": (),
-            **({"invocation_models": list(ledger.invocations.values())} if ledger.invocations else {}),
-            **({"service_models": list(ledger.services.values())} if ledger.services else {}),
-            **({"service_regimes": list(regimes.values())} if regimes else {}),
-            **({"joint_native_services": list(ledger.joint_native.values()),
-                "work_basis": "logical_and_analytical_reference; joint_native_queues_replace_selected_service"} if ledger.joint_native else {}),
+            **({"invocation_models": [entry.to_wire() for entry in ledger._invocations.values()]} if ledger._invocations else {}),
+            **({"service_models": [entry.to_wire() for entry in ledger._services.values()]} if ledger._services else {}),
+            **({"service_regimes": [entry.to_wire() for entry in ledger._regimes.values()]} if regimes else {}),
+            **({"joint_native_services": [entry.to_wire() for entry in ledger._joint_native.values()],
+                "work_basis": "logical_and_analytical_reference; joint_native_queues_replace_selected_service"} if ledger._joint_native else {}),
             **({"regime_selection": {"declared": declared_regimes, "unmatched": sorted(set(declared_regimes) - queried_regimes), "unselected": sorted(set(declared_regimes) - selected_regimes)}} if declared_regimes else {}),
-            **({"matrix_mappings": list(ledger.mappings.values()), "unrecorded_mapping_invocations": ledger.unrecorded_mappings} if ledger.mappings else {}),
+            **({"matrix_mappings": [entry.to_wire() for entry in ledger._mappings.values()], "unrecorded_mapping_invocations": ledger.unrecorded_mappings} if ledger._mappings else {}),
         }

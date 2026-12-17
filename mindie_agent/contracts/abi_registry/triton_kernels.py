@@ -31,7 +31,7 @@ from __future__ import annotations
 from typing import Literal
 
 from ..abi_invocation import AbiAttrKind, AbiScalarValue
-from ..abi_signatures import (
+from ..abi_signature_types import (
     AbiAttrTemplate,
     AbiSignatureTemplate,
     AbiSlotTemplate,
@@ -1176,6 +1176,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         abi_id="_pack_token_peer",
         family="cache_store",
         ecosystem="triton",
+        aliases=("_pack_token_peer_tiled",),
         inputs=(
             _in("output_words_ptr"),
             _in("lse_ptr", "workspace"),
@@ -1237,6 +1238,7 @@ TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
         abi_id="_prepare_commit_plan_kernel",
         family="linear_attention",
         ecosystem="triton",
+        aliases=("_compact_conv_state_kernel",),
         inputs=(
             _in("num_accepted_ptr", "seq_lens"),
             _in("request_indices_ptr", "index", optional=True),

@@ -285,11 +285,31 @@ def _parse_gang_params(
     }
 
 
+def _unwrap_lease_receipt_envelope(raw: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Unwrap `mindie.result/1` or `lease acquire --json` `{"ok": true, "receipt": ...}` envelopes."""
+    cur: Mapping[str, Any] = raw
+    if cur.get("schema") == "mindie.result/1":
+        if cur.get("is_error") is True or cur.get("outcome") not in ("succeeded", "ok"):
+            err_code = str(cur.get("error_code") or "LEASE_ENVELOPE_ERROR")
+            raise LeaseReceiptError(f"lease_receipt_invalid: wrapped lease command failed ({err_code})")
+        payload = cur.get("payload")
+        if not isinstance(payload, Mapping):
+            raise LeaseReceiptError("lease_receipt_invalid: mindie.result/1 envelope missing object payload")
+        cur = payload
+    if cur.get("schema_version") != LEASE_RECEIPT_SCHEMA and isinstance(cur.get("receipt"), Mapping):
+        if cur.get("ok") is False:
+            err_code = str(cur.get("error_code") or "LEASE_ACQUIRE_FAILED")
+            raise LeaseReceiptError(f"lease_receipt_invalid: lease acquire failed ({err_code})")
+        cur = cur["receipt"]
+    return cur
+
+
 def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Strictly validate a decoded ``mindie-lease-receipt/1`` mapping."""
+    """Strictly validate a decoded ``mindie-lease-receipt/1`` mapping (raw or CLI JSON envelope)."""
     if not isinstance(raw, Mapping):
         raise LeaseReceiptError("lease_receipt_invalid: receipt payload must be a JSON object")
 
+    raw = _unwrap_lease_receipt_envelope(raw)
     schema_ver = raw.get("schema_version")
     if schema_ver != LEASE_RECEIPT_SCHEMA:
         raise LeaseReceiptError(

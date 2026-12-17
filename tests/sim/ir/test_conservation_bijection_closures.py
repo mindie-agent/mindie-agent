@@ -72,8 +72,9 @@ def test_mxfp8_mla_prolog_onchip_query_norm_scale_conservation() -> None:
         plan,
         kernels_by_rank=((rank0, tuple(stripped if k is prolog else k for k in kernels)), *plan.kernels_by_rank[1:]),
     )
-    with pytest.raises(ModelingError, match=r"scale_bytes_deficit:.*s0\.l3\.q_b\.quantize:activation_scale"):
-        mutated.verify_work_conservation()
+    index = prolog.input_ports.index(onchip)
+    with pytest.raises(ModelingError, match=rf"scale_bytes_deficit:.*s0\.l3\.mla_prolog\.native:input:{index}:query_norm_out"):
+        mutated.validate_executable_abis()
 
 
 def test_quant_lightning_indexer_v2_mtp_request_spans_conservation() -> None:
@@ -103,7 +104,7 @@ def test_quant_lightning_indexer_v2_mtp_request_spans_conservation() -> None:
     assert plan.verify_work_conservation().value.is_clean
 
     rank0, kernels = plan.kernels_by_rank[0]
-    indexer = next(kernel for kernel in kernels if kernel.occurrence_key[-1] == "s0.l2.quant_lightning_indexer_v2")
+    indexer = next(kernel for kernel in kernels if kernel.occurrence_key[-1] == "s0.l2.indexer")
     assert isinstance(indexer.spec, SparseIndexerKernelSpec)
     assert indexer.spec.request_spans == ((4, 532), (4, 532), (4, 532), (4, 532))
     assert indexer.spec.visible_pairs() == 2116
@@ -113,7 +114,7 @@ def test_quant_lightning_indexer_v2_mtp_request_spans_conservation() -> None:
         plan,
         kernels_by_rank=((rank0, tuple(under_spanned if k is indexer else k for k in kernels)), *plan.kernels_by_rank[1:]),
     )
-    with pytest.raises(ModelingError, match=r"semantic_work_deficit:.*s0\.l2\.quant_lightning_indexer_v2"):
+    with pytest.raises(ModelingError, match=r"semantic_work_deficit:.*s0\.l2\.indexer"):
         mutated.verify_work_conservation()
 
 

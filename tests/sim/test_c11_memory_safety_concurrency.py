@@ -26,13 +26,14 @@ from threading import Barrier
 from typing import Any
 
 import pytest
-from _support.accel import sku_resources
-from _support.clean_step import compose_clean_case, evaluate_clean_step
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime import accel_build, accel_loader, accel_terms, accel_waves
+from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
+from tests.sim._support.accel import sku_resources
+from tests.sim._support.clean_step import compose_clean_case, evaluate_clean_step
 
 _PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
@@ -47,7 +48,7 @@ TOLERANCE = 1e-6
 
 
 @pytest.fixture(autouse=True)
-def _instrumented_cache(monkeypatch):
+def _instrumented_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     if path := os.environ.get("MINDIE_C11_SANITIZER_LIBRARY"):
         library = Path(path)
         compiler = os.environ["MINDIE_C11_SANITIZER_CC"]
@@ -77,7 +78,7 @@ class Shape:
     def sequences(self) -> int | tuple[int, ...]:
         return (self.batch,) + (0,) * (self.dp - 1) if self.sparse else self.batch
 
-    def case(self):
+    def case(self) -> Case:
         return compose_clean_case(
             self.model, self.sku, admission_mode=_PROBE, tp=self.tp, dp=self.dp, ep=self.ep, pp=1,
             layers=self.layers, max_model_len=self.kv_length,
@@ -97,8 +98,9 @@ EXTREME_SHAPES = (
     pytest.param(
         Shape("deepseek-v3", A5, tp=8, dp=32, ep=256, layers=4, sparse=True),
         id="a5-deepseek-ep256-idle-replicas",
-        # The paired full-front-end EP256 predictions include transport planning.
-        marks=pytest.mark.case_timeout(90),
+        # Two full EP256 predictions include transport planning and per-rank
+        # rooflines. The second replay alone crosses 90 s elapsed on ARM CI.
+        marks=pytest.mark.case_timeout(180),
     ),
     *(
         pytest.param(
@@ -125,13 +127,10 @@ class Observation:
     names: tuple[str, ...]
     numbers: tuple[float, ...]
 
-    def compare(self, other: Observation, *, exact: bool = False) -> None:
+    def compare(self, other: Observation) -> None:
         assert (self.counts, self.names) == (other.counts, other.names)
         assert all(math.isfinite(value) for value in (*self.numbers, *other.numbers))
-        if exact:
-            assert tuple(map(float.hex, self.numbers)) == tuple(map(float.hex, other.numbers))
-        else:
-            assert self.numbers == pytest.approx(other.numbers, rel=TOLERANCE, abs=TOLERANCE)
+        assert tuple(map(float.hex, self.numbers)) == tuple(map(float.hex, other.numbers))
 
 
 def _assert_backend(status: Mapping[str, object], backend: str) -> None:
@@ -146,7 +145,7 @@ def _assert_backend(status: Mapping[str, object], backend: str) -> None:
         assert status["native_steps"] == 0, status
 
 
-def _prediction(case, shape: Shape, backend: str) -> Observation:
+def _prediction(case: Case, shape: Shape, backend: str) -> Observation:
     # kv_length includes this decode query, including at the 1M catalog limit.
     request = StepRequest(
         "decode", tokens=1, context=shape.kv_length - 1,
@@ -175,7 +174,9 @@ def _prediction(case, shape: Shape, backend: str) -> Observation:
     )
 
 
-def _schedule(sku: str, width: int, backend: str, *, explicit_close: bool = True):
+def _schedule(
+    sku: str, width: int, backend: str, *, explicit_close: bool = True,
+) -> tuple[Observation, weakref.ReferenceType[Engine]]:
     resources = sku_resources(sku)
     cube, vector = resources[:2]
     engine = Engine(resources, backend=Slot.of(backend))
@@ -228,7 +229,7 @@ def _schedule(sku: str, width: int, backend: str, *, explicit_close: bool = True
 
 
 @pytest.mark.parametrize("shape", EXTREME_SHAPES)
-def test_predict_extreme_ascend_shapes(shape, monkeypatch):
+def test_predict_extreme_ascend_shapes(shape: Shape, monkeypatch: pytest.MonkeyPatch) -> None:
     case = shape.case()
     assert case.runtime.parallel.ep == shape.ep
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
@@ -238,7 +239,7 @@ def test_predict_extreme_ascend_shapes(shape, monkeypatch):
 
 
 @pytest.mark.parametrize("sku", SKUS)
-def test_engine_schedule_parity(sku):
+def test_engine_schedule_parity(sku: str) -> None:
     reference, _ = _schedule(sku, 320, "python")
     actual, _ = _schedule(sku, 320, "c")
     actual.compare(reference)
@@ -246,7 +247,7 @@ def test_engine_schedule_parity(sku):
 
 # Sixteen concurrent C-native predict+schedule threads contend on ARM workers.
 @pytest.mark.case_timeout(90)
-def test_sixteen_threads_predict_and_advance(monkeypatch):
+def test_sixteen_threads_predict_and_advance(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINDIE_SIM_ACCEL", "c")
     shapes = tuple(
         Shape("qwen3-30b-a3b", sku, tp=2, ep=2, batch=batch)
@@ -272,8 +273,8 @@ def test_sixteen_threads_predict_and_advance(monkeypatch):
             else:
                 prediction = _prediction(cases[choice], shapes[choice], "c")
                 observation, _ = _schedule(SKUS[choice], widths[choice], "c")
-            prediction.compare(predicted[choice], exact=True)
-            observation.compare(scheduled[choice], exact=True)
+            prediction.compare(predicted[choice])
+            observation.compare(scheduled[choice])
 
     with ThreadPoolExecutor(max_workers=THREADS) as pool:
         futures = [pool.submit(exercise, worker) for worker in range(THREADS)]
@@ -288,7 +289,7 @@ def _rss_bytes() -> int:
 
 # 256 C-native arena lifecycle cycles with periodic gc.collect() exceed 30s under load.
 @pytest.mark.case_timeout(90)
-def test_engine_arena_growth_reuse_close_and_gc():
+def test_engine_arena_growth_reuse_close_and_gc() -> None:
     # Warm the allocator, including ASan quarantine, before sampling current RSS.
     # A lost arena grows by multiple MiB per cycle, so a 64 MiB budget across
     # both measured windows allows allocator slack and still detects gross leaks.
@@ -300,7 +301,7 @@ def test_engine_arena_growth_reuse_close_and_gc():
             sku = SKUS[index % len(SKUS)]
             width = 320 if index % 32 == 0 else 8
             observed, reference = _schedule(sku, width, "c", explicit_close=index % 8 != 7)
-            observed.compare(observations.setdefault((sku, width), observed), exact=True)
+            observed.compare(observations.setdefault((sku, width), observed))
             references.append(reference)
             if index % 8 == 7:
                 gc.collect()
@@ -361,7 +362,7 @@ def _minimal_wave_plan(work: float) -> accel_terms.PackedWavePlan:
     )
 
 
-def test_engine_close_releases_periodic_wave_arena_immediately():
+def test_engine_close_releases_periodic_wave_arena_immediately() -> None:
     engine = Engine([Resource("cube", 1.0, units=1)], backend=Slot.of("c"), trace_limit=0)
     plan = _minimal_wave_plan(2.5)
     result = accel_waves.run_native_periodic_waves(engine, plan)
@@ -375,7 +376,7 @@ def test_engine_close_releases_periodic_wave_arena_immediately():
     assert not backend.wave_arena.present and arena.closed
 
 
-def test_periodic_wave_contexts_are_isolated_across_concurrent_engines():
+def test_periodic_wave_contexts_are_isolated_across_concurrent_engines() -> None:
     plan_count = 36
     plans = tuple(_minimal_wave_plan(float(index + 1)) for index in range(plan_count))
     barrier = Barrier(THREADS, timeout=30)
