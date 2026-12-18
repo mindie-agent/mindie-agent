@@ -423,6 +423,8 @@ def _physics_reports(
                         just_val = "global_barrier"
                     elif raw_just == "inter_device_collective":
                         just_val = "inter_device_collective"
+                    elif raw_just == "split_k_reduction":
+                        just_val = "split_k_reduction"
                     else:
                         raise ValueError(f"unsupported cut justification: {raw_just!r}")
                     handoff_val = 0
@@ -966,3 +968,423 @@ def inspect_biu(
         raise
     except (OSError, KeyError, TypeError, ValueError, InvalidOperation, OverflowError, ProfilerError) as exc:
         return unknown(f"invalid_biu_source:{exc}")
+
+
+def verify_universal_bench_file(
+    receipt_path: Path,
+    *,
+    tier: SiliconTier = SiliconTier.DEEPSEEK_STRICT,
+    min_overlap: float = 0.35,
+    min_speedup: float = 1.15,
+    physics_path: Path | None = None,
+    quality_path: Path | None = None,
+    capture_operations: Path | None = None,
+) -> tuple[bool, dict[str, _JsonValue]]:
+    """Evaluate a format-agnostic mindie-universal-bench/1 receipt without requiring ET_EXEC."""
+    from dataclasses import asdict
+
+    from mindie_agent.contracts.kernel import PromotionVerdict
+    from mindie_agent.kernel.evaluate import evaluate_universal_bench
+
+    doc = load_json(_bounded(receipt_path), max_bytes=16 << 20)
+    if not isinstance(doc, dict):
+        raise ValueError("universal bench receipt must be a JSON object")
+    merged = dict(doc)
+    if physics_path is not None:
+        phys_doc = load_json(_bounded(physics_path), max_bytes=16 << 20)
+        if not isinstance(phys_doc, dict):
+            raise ValueError("--physics file for universal bench must be a JSON object")
+        merged["physics"] = phys_doc
+    if quality_path is not None:
+        qual_doc = load_json(_bounded(quality_path), max_bytes=16 << 20)
+        if not isinstance(qual_doc, dict):
+            raise ValueError("--quality file for universal bench must be a JSON object")
+        merged["quality_k3"] = qual_doc
+    verdict = evaluate_universal_bench(
+        merged,
+        tier=tier,
+        min_overlap=min_overlap,
+        min_speedup=min_speedup,
+    )
+    payload: dict[str, _JsonValue] = asdict(verdict)
+    reasons: list[_JsonValue] = list(verdict.promotion_reasons)
+    passed = verdict.promotion_verdict is PromotionVerdict.PASS
+    if capture_operations is not None:
+        from mindie_agent.debugger.aclgraph import inspect_capture_operations
+
+        guard = inspect_capture_operations(load_json(_bounded(capture_operations), max_bytes=16 << 20))
+        capture = CaptureCheck(
+            guard.status,
+            guard.operations_checked,
+            guard.unevaluated_transfers,
+            tuple((v.kind, v.detail) for v in guard.violations),
+        )
+        payload["capture_guard"] = asdict(capture)
+        if capture.status != "clean":
+            passed = False
+            payload["promotion_verdict"] = PromotionVerdict.FAIL.value
+            payload["graph_replay_verdict"] = Verdict.FAIL.value
+            detail = (
+                "; ".join(f"{kind}: {msg}" for kind, msg in capture.violations)
+                if capture.violations
+                else f"operations_checked={capture.operations_checked}, unevaluated_transfers={capture.unevaluated_transfers}"
+            )
+            reasons.append(f"aclgraph capture guard {capture.status}: {detail}")
+            payload["promotion_reasons"] = list(reasons)
+    payload["physics_failures"] = list(reasons)
+    return passed, payload
+
+
+def diagnose_kernel_artifacts(
+    *,
+    fault_log: Path | None = None,
+    binary: Path | None = None,
+    ablation_json: Path | None = None,
+    biu_db: Path | None = None,
+) -> tuple[bool, dict[str, _JsonValue]]:
+    """Run white-box hardware diagnostics (PcSourceMapper, 5-PIPE ablation, and/or biu_perf.db)."""
+    from dataclasses import asdict
+
+    from mindie_agent.kernel.diagnostics import (
+        AblationPipe,
+        PipeAblationSample,
+        analyze_pipe_ablation,
+        diagnose_fault_log,
+        parse_biu_perf_db,
+    )
+
+    if fault_log is None and ablation_json is None and biu_db is None:
+        raise ValueError("specify at least one of --fault-log, --ablation-json, or --biu-db")
+    if fault_log is not None and binary is None:
+        raise ValueError("--fault-log requires --binary pointing to a device ELF or fat .so")
+
+    payload: dict[str, _JsonValue] = {}
+    ok = True
+    if fault_log is not None and binary is not None:
+        log_text = _bounded(fault_log).decode("utf-8", errors="replace")
+        fault_report = diagnose_fault_log(binary, log_text)
+        payload["fault_diagnosis"] = asdict(fault_report)
+        if fault_report.status not in {"resolved", "partial"}:
+            ok = False
+    if ablation_json is not None:
+        raw_doc = load_json(_bounded(ablation_json), max_bytes=16 << 20)
+        if not isinstance(raw_doc, dict) or not isinstance(raw_doc.get("samples"), list):
+            raise ValueError("--ablation-json must contain a JSON object with a 'samples' list")
+        pipe_map: dict[str, AblationPipe] = {
+            "baseline": "baseline",
+            "mte2": "mte2",
+            "drop_mte2": "mte2",
+            "cube": "cube",
+            "drop_cube": "cube",
+            "fixpipe": "fixpipe",
+            "drop_fixpipe": "fixpipe",
+            "vec": "vec",
+            "drop_vec": "vec",
+            "mte3": "mte3",
+            "drop_mte3": "mte3",
+        }
+        parsed_samples: list[PipeAblationSample] = []
+        for idx, row in enumerate(raw_doc["samples"]):
+            if not isinstance(row, Mapping):
+                raise ValueError(f"ablation sample[{idx}] must be a JSON object")
+            if "pipe" not in row or not isinstance(row["pipe"], str):
+                raise ValueError(f"ablation sample[{idx}] missing string field 'pipe'")
+            if "median_us" not in row:
+                raise ValueError(f"ablation sample[{idx}] missing numeric field 'median_us'")
+            pipe_name = row["pipe"].strip().lower()
+            if pipe_name not in pipe_map:
+                raise ValueError(
+                    f"ablation sample[{idx}] has unknown pipe {row['pipe']!r}; "
+                    f"expected one of {sorted(pipe_map)}"
+                )
+            median_val = _number(row["median_us"])
+            series_floats: list[float] = []
+            if "samples_us" in row and row["samples_us"] is not None:
+                raw_series = row["samples_us"]
+                if not isinstance(raw_series, list):
+                    raise ValueError(f"ablation sample[{idx}].samples_us must be a JSON list")
+                series_floats = [_number(v) for v in raw_series]
+            parsed_samples.append(
+                PipeAblationSample(
+                    pipe=pipe_map[pipe_name],
+                    median_us=median_val,
+                    samples_us=tuple(series_floats),
+                )
+            )
+        report = analyze_pipe_ablation(
+            tuple(parsed_samples),
+            active_cores=raw_doc.get("active_cores"),
+            total_cores=raw_doc.get("total_cores"),
+            l_star_us=raw_doc.get("l_star_us"),
+            real_stride_ratio=raw_doc.get("real_stride_ratio"),
+            barrier_count=raw_doc.get("barrier_count"),
+        )
+        payload["pipe_ablation"] = asdict(report)
+    if biu_db is not None:
+        biu_summary = parse_biu_perf_db(biu_db)
+        payload["biu_perf"] = asdict(biu_summary)
+        if biu_summary.status != "parsed":
+            ok = False
+    return ok, payload
+
+
+def init_kernel_motif(
+    motif: str,
+    out: Path,
+    *,
+    sku: str = "Ascend950DT_9582",
+    force: bool = False,
+) -> dict[str, _JsonValue]:
+    """Generate a clean-room compilable Ascend kernel starter project on target."""
+    from dataclasses import asdict
+
+    from mindie_agent.kernel.motif_generator import generate_motif_project
+
+    canonical_sku = resolve_scaffold_sku(sku)
+    result = generate_motif_project(motif, out, sku=canonical_sku, force=force)
+    return asdict(result)
+
+
+def build_shared_or_ablation_kernel(
+    *,
+    source: Path,
+    sdk: str | None,
+    output: Path | None,
+    mode: BuildMode,
+    kind: Literal["elf", "shared"],
+    entries: tuple[str, ...],
+    abi: Path | None,
+    includes: tuple[Path, ...],
+    defines: tuple[str, ...],
+    flags: tuple[str, ...],
+    ablate: tuple[str, ...],
+    ablate_all: bool,
+    syntax_only: bool,
+) -> tuple[bool, dict[str, _JsonValue]]:
+    """Extended target-local build supporting syntax-only precheck, shared .so, and 5-PIPE ablation."""
+    from dataclasses import asdict
+
+    from mindie_agent.kernel.build import (
+        BuildRequest,
+        PipeAblationKind,
+        SharedLibRequest,
+        ablation_request,
+        build_pipe_ablation_matrix,
+        compile_device,
+        compile_shared_lib,
+        detect_sdk_identity,
+        syntax_precheck,
+    )
+
+    if syntax_only:
+        if kind != "elf" or ablate or ablate_all:
+            raise ValueError("--syntax-only cannot be combined with --kind shared, --ablate, or --ablate-all")
+        if mode is not BuildMode.RELEASE:
+            raise ValueError("--syntax-only cannot be combined with --mode sanitizer")
+        diag = syntax_precheck(source, includes=includes, macros=defines, flags=flags)
+        has_errors = any(f.severity in {"error", "fatal error"} for f in diag.findings)
+        return not has_errors, {
+            "mode": "syntax_only",
+            "cold_ms": diag.cold_ms,
+            "warm_ms": diag.warm_ms,
+            "error_count": sum(1 for f in diag.findings if f.severity in {"error", "fatal error"}),
+            "findings": [asdict(f) for f in diag.findings],
+        }
+    resolved_sdk = sdk or detect_sdk_identity()
+    if output is None:
+        raise ValueError("--output is required unless --syntax-only is set")
+    if kind == "shared":
+        if ablate or ablate_all:
+            raise ValueError("--kind shared cannot be combined with --ablate or --ablate-all")
+        if entries or abi is not None:
+            raise ValueError("--kind shared does not take Direct-ELF --entry or --abi flags")
+        req = SharedLibRequest(
+            source=source,
+            sdk=resolved_sdk,
+            mode=mode,
+            includes=includes,
+            macros=defines,
+            flags=flags,
+        )
+        res = compile_shared_lib(req, output)
+        return True, {
+            "kind": "shared",
+            "build_key": res.artifact.build_key,
+            "artifact_sha256": res.artifact.artifact_sha256,
+            "sdk": res.artifact.sdk,
+            "mode": res.artifact.mode.value,
+            "shared_lib": str(res.library),
+            "manifest": str(res.directory / "manifest.json"),
+            "cache_hit": res.cache_hit,
+        }
+    if not entries or abi is None:
+        raise ValueError("Direct-ELF build requires --entry and --abi (or use --kind shared / --syntax-only)")
+    abi_obj = _contract(abi, ParameterABI)
+    base_req = BuildRequest(
+        source=source,
+        entries=entries,
+        abi=abi_obj,
+        mode=mode,
+        sdk=resolved_sdk,
+        includes=includes,
+        macros=defines,
+        flags=flags,
+    )
+    ablation_map = {
+        "mte2": PipeAblationKind.DROP_MTE2,
+        "cube": PipeAblationKind.DROP_CUBE,
+        "fixpipe": PipeAblationKind.DROP_FIXPIPE,
+        "vec": PipeAblationKind.DROP_VEC,
+        "mte3": PipeAblationKind.DROP_MTE3,
+    }
+    if ablate_all or len(ablate) > 1:
+        selected = None if ablate_all else tuple(ablation_map[name] for name in ablate)
+        matrix = (
+            build_pipe_ablation_matrix(base_req, output)
+            if selected is None
+            else build_pipe_ablation_matrix(base_req, output, ablations=selected)
+        )
+        variants_payload: list[_JsonValue] = [
+            {
+                "ablation": v.ablation.value,
+                "macro": v.macro,
+                "build_key": v.result.artifact.build_key,
+                "artifact_sha256": v.result.artifact.artifact_sha256,
+                "elf": str(v.result.elf),
+                "cache_hit": v.result.cache_hit,
+            }
+            for v in matrix.variants
+        ]
+        return True, {
+            "kind": "elf_ablation_matrix",
+            "baseline_elf": str(matrix.baseline.result.elf),
+            "variants": variants_payload,
+        }
+    if len(ablate) == 1:
+        req_one = ablation_request(base_req, ablation_map[ablate[0]])
+        res_one = compile_device(req_one, output)
+        return True, {
+            "kind": "elf",
+            "ablation": ablate[0],
+            "build_key": res_one.artifact.build_key,
+            "artifact_sha256": res_one.artifact.artifact_sha256,
+            "abi_sha256": res_one.artifact.abi.digest,
+            "entries": list(res_one.artifact.entries),
+            "mode": res_one.artifact.mode.value,
+            "elf": str(res_one.elf),
+            "manifest": str(res_one.directory / "manifest.json"),
+            "cache_hit": res_one.cache_hit,
+        }
+    res_elf = compile_device(base_req, output)
+    return True, {
+        "build_key": res_elf.artifact.build_key,
+        "artifact_sha256": res_elf.artifact.artifact_sha256,
+        "abi_sha256": res_elf.artifact.abi.digest,
+        "entries": list(res_elf.artifact.entries),
+        "mode": res_elf.artifact.mode.value,
+        "elf": str(res_elf.elf),
+        "manifest": str(res_elf.directory / "manifest.json"),
+        "cache_hit": res_elf.cache_hit,
+    }
+
+
+def run_sanitizer_cli(
+    *,
+    tool: Literal["memcheck", "synccheck", "racecheck"],
+    command: tuple[str, ...],
+    target_kernel: str | None = None,
+    min_hits: int = 1,
+    timeout_s: float = 120.0,
+    binary: Path | None = None,
+    log_dir: Path | None = None,
+) -> tuple[bool, dict[str, _JsonValue]]:
+    """Run timeout-isolated mssanitizer with anti-false-pass hit verification."""
+    from mindie_agent.kernel.target_kit.sanitizer_runner import (
+        SanitizerRunConfig,
+        run_isolated_sanitizer,
+    )
+
+    cleaned = command[1:] if command and command[0] == "--" else command
+    if not cleaned:
+        raise ValueError("command to run under mssanitizer is required (pass after '--')")
+    cfg = SanitizerRunConfig(
+        tool=tool,
+        command=tuple(cleaned),
+        target_kernel=target_kernel,
+        min_expected_hits=min_hits,
+        timeout_s=timeout_s,
+        binary_path=binary,
+    )
+    report = run_isolated_sanitizer(cfg, log_dir=log_dir)
+    return report.passed, report.to_dict()
+
+
+def run_overlay_cli(
+    *,
+    base_package: Path | None = None,
+    layer_specs: Sequence[str] = (),
+    out: Path | None = None,
+    force: bool = False,
+    verify_receipt: Path | None = None,
+    require_kernels: Sequence[str] = (),
+    min_hits: int = 1,
+    expected_run_id: str | None = None,
+    expected_overlay_sha256: str | None = None,
+    expected_ranks: Sequence[int] | None = None,
+) -> tuple[bool, dict[str, _JsonValue]]:
+    """Compose a zero-invasion multi-layer symlink overlay or verify a runtime hit receipt."""
+    from dataclasses import asdict
+
+    from mindie_agent.kernel.target_kit.overlay_stacker import (
+        OverlayLayerSpec,
+        build_symlink_overlay,
+        verify_hit_receipt,
+    )
+
+    if verify_receipt is not None:
+        if not require_kernels:
+            raise ValueError("--verify-receipt requires at least one --require-kernel")
+        check = verify_hit_receipt(
+            verify_receipt,
+            require_kernels,
+            min_hits=min_hits,
+            expected_run_id=expected_run_id,
+            expected_overlay_sha256=expected_overlay_sha256,
+            expected_ranks=tuple(expected_ranks) if expected_ranks is not None else None,
+        )
+        return check.passed, asdict(check)
+
+    if base_package is None or out is None or not layer_specs:
+        raise ValueError("overlay composition requires --base-package, --out, and at least one --layer ID:REL=SRC")
+    cwd = Path.cwd()
+    grouped: dict[str, dict[str, Path]] = {}
+    for raw in layer_specs:
+        layer_id, sep1, rest = raw.partition(":")
+        rel_path, sep2, src_str = rest.partition("=")
+        if not sep1 or not sep2 or not layer_id.strip() or not rel_path.strip() or not src_str.strip():
+            raise ValueError(f"invalid --layer format {raw!r}; expected LAYER_ID:REL_PATH=SOURCE_FILE")
+        raw_src = Path(src_str.strip())
+        resolved_src = raw_src.resolve() if raw_src.is_absolute() else (cwd / raw_src).resolve()
+        grouped.setdefault(layer_id.strip(), {})[rel_path.strip()] = resolved_src
+    pkg_name = base_package.resolve().name
+    layers = tuple(
+        OverlayLayerSpec(
+            layer_id=lid,
+            package_name=pkg_name,
+            source_root=cwd,
+            patched_files=files,
+        )
+        for lid, files in grouped.items()
+    )
+    comp = build_symlink_overlay(base_package, layers, out, force=force)
+    file_hashes_json: dict[str, _JsonValue] = {k: v for k, v in comp.file_hashes.items()}
+    return True, {
+        "overlay_root": str(comp.overlay_root),
+        "overlay_sha256": comp.overlay_sha256,
+        "pythonpath_entry": comp.pythonpath_entry,
+        "layers": list(comp.layers),
+        "file_hashes": file_hashes_json,
+        "manifest_path": str(comp.manifest_path),
+        "activation_command": comp.activation_command,
+        "rollback_command": comp.rollback_command,
+    }

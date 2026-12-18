@@ -23,9 +23,13 @@ from __future__ import annotations
 import ast
 import gc
 import json
+import multiprocessing
+import os
 import re
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from importlib import import_module
@@ -2344,6 +2348,23 @@ def verify_ag011_engine_reachability() -> tuple[Violation, ...]:
     return tuple(violations)
 
 
+def _run_runtime_probe(args: tuple[str, Path]) -> tuple[Violation, ...] | tuple[str, ...]:
+    kind, root = args
+    if kind == "ag006":
+        return verify_ag006_ownership(root)
+    if kind == "ag007":
+        return verify_ag007_discrimination()
+    return verify_ag011_engine_reachability()
+
+
+def _can_fork_runtime() -> bool:
+    if os.name != "posix" or threading.active_count() > 1:
+        return False
+    if os.environ.get("MINDIE_CI_SERIAL") == "1":
+        return False
+    return "fork" in multiprocessing.get_all_start_methods() and (os.cpu_count() or 1) >= 3
+
+
 def scan_runtime(root: Path) -> tuple[Violation, ...]:
     """Load the requested checkout ahead of installed packages for strict checks."""
     src_root = resolve_sim_src_root(root)
@@ -2352,9 +2373,19 @@ def scan_runtime(root: Path) -> tuple[Violation, ...]:
         sim = import_module('mindie_agent.sim')
         if Path(sim.__file__).resolve().parent != (src_root / "mindie_agent" / "sim").resolve():
             raise RuntimeError("strict architecture governance requires the target checkout's runtime")
-        ownership = verify_ag006_ownership(root)
-        discrimination = verify_ag007_discrimination()
-        reachability = verify_ag011_engine_reachability()
+        if _can_fork_runtime():
+            ctx = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(max_workers=3, mp_context=ctx) as pool:
+                f_own = pool.submit(_run_runtime_probe, ("ag006", root))
+                f_disc = pool.submit(_run_runtime_probe, ("ag007", root))
+                f_reach = pool.submit(_run_runtime_probe, ("ag011", root))
+                ownership = f_own.result()
+                discrimination = f_disc.result()
+                reachability = f_reach.result()
+        else:
+            ownership = verify_ag006_ownership(root)
+            discrimination = verify_ag007_discrimination()
+            reachability = verify_ag011_engine_reachability()
     finally:
         sys.path.remove(str(src_root))
     return ownership + tuple(

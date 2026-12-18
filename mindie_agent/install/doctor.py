@@ -75,6 +75,7 @@ from mindie_agent.core.runtime import (
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install.api import HostDetection, HostHealthItem, HostId, HostInstaller
 from mindie_agent.install.installer import load_host_installers
+from mindie_agent.install.path_guard import detect_cli_path_shadows
 from mindie_agent.install.shim import verify_shim_readonly
 from mindie_agent.install.updater import read_pointers, read_update_state, slot_python_path
 from mindie_agent.knowledge.snapshot import (
@@ -403,6 +404,35 @@ def _check_shim(data_home: Path, plat: PlatformKind, *, pointers_present: bool) 
         name="shim",
         status="ok",
         details=f"Shim OK ({ver.line_count}L, template_match={ver.matches_template}, wrapper_ok=True).",
+    )
+
+
+def _check_cli_path_shadow(data_home: Path, plat: PlatformKind, *, pointers_present: bool) -> DoctorCheckItem:
+    if not pointers_present:
+        return DoctorCheckItem(
+            name="cli_path_shadow",
+            status="info",
+            details="not_initialized (runtime pointers absent; PATH shadow check skipped)",
+        )
+    audit = detect_cli_path_shadows(data_home, platform_kind=plat, probe_login_shell=True)
+    if audit.shadows:
+        summary = "; ".join(
+            f"{s.command}@{s.source}={s.shadow_path}->{s.resolved_path} ({s.kind})"
+            for s in audit.shadows
+        )
+        remediation = " ".join(dict.fromkeys(s.remediation for s in audit.shadows))
+        return DoctorCheckItem(
+            name="cli_path_shadow",
+            status="warn",
+            details=f"Shadowed CLI detected ahead of {audit.managed_bin_dir}: {summary}",
+            remediation=remediation,
+            error_code="CLI_PATH_SHADOWED",
+        )
+    scope = f"login_shell={audit.checked_login_shell}" if audit.checked_login_shell else "current_path"
+    return DoctorCheckItem(
+        name="cli_path_shadow",
+        status="ok",
+        details=f"No shadowing CLI ahead of {audit.managed_bin_dir} ({scope}).",
     )
 
 
@@ -931,6 +961,7 @@ def run_doctor_checks(
     pointers_item, pointers_present = _check_pointers(base_data, plat)
     checks.append(pointers_item)
     checks.append(_check_shim(base_data, plat, pointers_present=pointers_present))
+    checks.append(_check_cli_path_shadow(base_data, plat, pointers_present=pointers_present))
     checks.append(_check_sqlite_databases(base_data, base_diag, deadline, kb_root=kb_root))
     checks.append(_check_kb_corpora(kb_root))
     checks.append(_check_kb_local(kb_root))

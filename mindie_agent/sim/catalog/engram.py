@@ -25,7 +25,7 @@
   * Device table gather reads packed rows (``mte2_bytes``) and writes activation-
     precision responses (``mte3_bytes``); UVA host offload transfers packed rows
     over H2D and writes responses on NPU without CPU dequantization.
-  * Metadata/ID exchange (INT32 over EDP), EDP row exchange and TP gather are
+  * Hash ID exchange (INT64 over EDP), EDP row exchange and TP gather are
     separate collectives with exact group axes.
 
 [Timeouts & Locks]
@@ -40,9 +40,11 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
+from typing import Final, Literal
 
 from mindie_agent.sim.catalog.ops import (
     comm_logical,
+    device_lookup_lowering,
     gemm_logical,
     logical_role,
     vector_logical,
@@ -76,16 +78,21 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
-from mindie_agent.sim.schema.model_types import EngramSpec, EngramTableSpec, QuantSpec
+from mindie_agent.sim.schema.model_types import (
+    EngramSpec,
+    EngramStorageMode,
+    EngramTableSpec,
+    QuantSpec,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.physical_mechanisms import DEFAULT_CACHE_LINE_BYTES
 from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.workload import RequestView
 
 #: Canonical transfer-mode labels for host-offloaded Engram tables.
-ENGRAM_TRANSFER_MODE_PINNED = "pinned_staging"
-ENGRAM_TRANSFER_MODE_UVA = "uva_gather"
-_ENGRAM_TRANSFER_MODE_ALIASES = MappingProxyType({
+ENGRAM_TRANSFER_MODE_PINNED: Final = "pinned_staging"
+ENGRAM_TRANSFER_MODE_UVA: Final = "uva_gather"
+_ENGRAM_TRANSFER_MODE_ALIASES: Mapping[str, Literal["pinned_staging", "uva_gather"]] = MappingProxyType({
     "pinned_staging": ENGRAM_TRANSFER_MODE_PINNED,
     "pinned": ENGRAM_TRANSFER_MODE_PINNED,
     "pinned_h2d": ENGRAM_TRANSFER_MODE_PINNED,
@@ -144,7 +151,7 @@ def _engram_shard_dims(
     v2_runner = runtime.stack_context.model_runner_v2.value_or(True) is not False
     # Ascend MRV2 unconditionally forces shared host tables across DP/PCP
     # peers to eliminate per-step lookup collectives (ascend_config.py:826).
-    dp_shared = cpu_offload and dp_pcp > 1 and v2_runner
+    dp_shared = cpu_offload and dp_pcp > 1 and (v2_runner or runtime.sharding_overrides.engram_dp_shared_memory)
     if dp_shared:
         edp = 1
     else:
@@ -190,11 +197,15 @@ def _resolve_rotation_block_size(engram: EngramSpec, model: ModelSpec) -> int:
     return 0
 
 
-def _resolve_engram_transfer_mode(engram: EngramSpec) -> str:
-    """Resolve explicit host-offload transfer mode (``pinned_staging`` vs ``uva_gather``)."""
+def engram_transfer_mode(
+    engram: Slot[EngramSpec], offloaded: bool,
+) -> Literal["device_hbm", "pinned_staging", "uva_gather"]:
+    """Use the same transfer mode for the lookup, feature plan and capacity ledger."""
+    if not offloaded:
+        return "device_hbm"
     raw = (
-        next((value for key, value in reversed(engram.source) if key == "transfer_mode"), "")
-        or ENGRAM_TRANSFER_MODE_PINNED
+        next((value for key, value in reversed(engram.value.source) if key == "transfer_mode"), "")
+        or ENGRAM_TRANSFER_MODE_UVA
     )
     norm = raw.strip().lower()
     mode = _ENGRAM_TRANSFER_MODE_ALIASES.get(norm)
@@ -275,15 +286,19 @@ def _lower_engram_table_logical(
         execution=OpExecutionContract(lowering=OpLoweringContract(launch_count=Slot.of(0))),
     )
     edp_sharding, table_work = _edp_sharding(edp, parallel), OpTokenWorkContract(table_id=Slot.of(table.table_id))
-    id_exchange = comm_logical(
-        capture_intent=capture_intent,
-        op_id=f"{prefix}.engram_ids_t{table.table_id}", deps=(query.op_id,), stage=stage, layer=plan.index,
-        requests=requests, family="engram_ids", phase=mode, dtype="int32", shape=(slot * edp, columns),
-        sharding=edp_sharding, execution=OpExecutionContract(token_work=table_work),
-    )
-    table_nodes: list[LogicalOpNode] = [query, id_exchange]
     cpu_offload = runtime.engram_cpu_offload
-    transfer_mode = _resolve_engram_transfer_mode(engram) if cpu_offload else "device_hbm"
+    table_nodes = [query]
+    if edp > 1 or cpu_offload:
+        # The sharded path gathers whole token slots, preserving the hash dtype.
+        # The local host path uses the existing INT32 UVA index projection.
+        table_nodes.append(comm_logical(
+            capture_intent=capture_intent,
+            op_id=f"{prefix}.engram_ids_t{table.table_id}", deps=(query.op_id,), stage=stage, layer=plan.index,
+            requests=requests, family="allgather" if edp > 1 else "engram_ids", phase=mode,
+            dtype="int64" if edp > 1 else "int32", shape=(slot * edp, columns),
+            sharding=edp_sharding, execution=OpExecutionContract(token_work=table_work),
+        ))
+    selectors = table_nodes[-1]
     ids = tuple(int(row) for row in lookup_ids.value) if lookup_ids.present else None
     if ids is not None and (len(ids) != local_lookups or any(not 0 <= row_id < table.rows for row_id in ids)):
         raise ModelingError("engram_lookup_ids_do_not_match_local_geometry")
@@ -291,57 +306,42 @@ def _lower_engram_table_logical(
         int(engram.row_bytes), local_lookups if ids is None else ids,
         no_dedup=engram.no_dedup, cache_line_bytes=cache_line_bytes,
     )
-    packed_bytes, quantized_storage = local_lookups * engram.row_bytes, engram.storage_mode != "device_bf16"
-    skip_device_gather = cpu_offload and packed_bytes > 0.0 and not quantized_storage
-    storage_slot = Slot.of(op_enums.parse_storage_mode(engram.storage_mode))
-    param_slot = Slot.of(ParameterSelectorId(engram_table_parameter_id(table.table_id)))
+    storage = EngramStorageMode(engram.storage_mode)
+    work = replace(
+        table_work, lookups=Slot.of(local_lookups), charged_lookups=Slot.of(charged_lookups),
+        parameter_id=Slot.of(ParameterSelectorId(engram_table_parameter_id(table.table_id))),
+    )
     out_fmt = OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(response_dtype)))
-    gather_deps = (id_exchange.op_id,)
-    if cpu_offload and packed_bytes > 0.0:
-        pinned_copy = transfer_mode == ENGRAM_TRANSFER_MODE_PINNED
-        host_work = replace(table_work, charged_lookups=Slot.of(charged_lookups), parameter_id=param_slot if skip_device_gather else EMPTY_SLOT)
-        host_mem = OpMemoryContract(storage_mode=storage_slot, random_row_cache_line_bytes=Slot.of(read_bytes) if skip_device_gather else EMPTY_SLOT)
-        host = vector_logical(
-            capture_intent=capture_intent,
-            op_id=f"{prefix}.engram_host_t{table.table_id}", deps=(id_exchange.op_id,), stage=stage, layer=plan.index,
-            requests=requests, family="engram_rh2d", phase=mode, dtype=response_dtype if skip_device_gather else "bf16",
-            shape=(local_lookups, engram.width), quant_contract=out_fmt if skip_device_gather else OpQuantContract(),
-            sharding=OpShardingContract(local_heads=Slot.of(local_heads)) if skip_device_gather else OpShardingContract(),
-            execution=OpExecutionContract(
-                token_work=host_work, memory=host_mem,
-                lowering=OpLoweringContract(linear_role=Slot.of(OpFamilyId("embedding"))) if skip_device_gather else OpLoweringContract(),
-            ),
-        )
-        host = with_host_staging_logical(
-            host, host_read_bytes=read_bytes, transfer_bytes=packed_bytes,
-            host_vector_ops=float(charged_lookups) if pinned_copy else 0.0,
-        )
-        table_nodes.append(tag_parameter_node(host, scope="engram") if skip_device_gather else host)
-        gather_deps = (host.op_id,)
-    if skip_device_gather:
-        response_deps = gather_deps
+    output = (local_lookups, engram.width)
+    lowering = OpLoweringContract(linear_role=Slot.of(OpFamilyId("embedding")))
+    storage_slot: Slot[op_enums.StorageMode]
+    pinned = engram_transfer_mode(Slot.of(engram), cpu_offload) == ENGRAM_TRANSFER_MODE_PINNED
+    if cpu_offload:
+        kind, family = "host", "engram_rh2d"
+        storage_slot = Slot.of("host_pinned" if pinned else "host_uva")
     else:
-        match engram.storage_mode:
-            case "device_int8_fp32":
-                device_dtype = "int8"
-            case "host_fp8_e8m0":
-                device_dtype = "fp8_e4m3"
-            case _:
-                device_dtype = "bf16"
-        gather = vector_logical(
-            capture_intent=capture_intent,
-            op_id=f"{prefix}.engram_gather_t{table.table_id}", deps=gather_deps, stage=stage, layer=plan.index,
-            requests=requests, dtype=device_dtype, family="engram_gather", phase=mode,
-            semantic_family="engram_device_table_gather_dequant", shape=(local_lookups, engram.width),
-            quant_contract=out_fmt, sharding=OpShardingContract(local_heads=Slot.of(local_heads)),
-            execution=OpExecutionContract(
-                token_work=replace(table_work, charged_lookups=Slot.of(charged_lookups), parameter_id=param_slot),
-                memory=OpMemoryContract(storage_mode=storage_slot, random_row_cache_line_bytes=Slot.of(read_bytes)),
-                lowering=OpLoweringContract(linear_role=Slot.of(OpFamilyId("embedding"))),
-            ),
+        kind, family = "gather", "engram_gather"
+        lookup_format = DTypeCode.MXFP8 if storage.payload_dtype is DTypeCode.FP8_E4M3 else storage.payload_dtype
+        storage_slot = Slot.of("device_int8" if storage.device_int8 else "device_mxfp8" if storage.scale_bytes else "device_bf16")
+        lowering = device_lookup_lowering(table, tp * edp, selectors, output, response_dtype, lookup_format, lowering)
+    gather = vector_logical(
+        capture_intent=capture_intent, op_id=f"{prefix}.engram_{kind}_t{table.table_id}",
+        deps=(selectors.op_id,), stage=stage, layer=plan.index, requests=requests,
+        family=family, phase=mode, dtype=response_dtype, shape=output, quant_contract=out_fmt,
+        semantic_family=family if cpu_offload else "engram_device_table_gather_dequant",
+        sharding=OpShardingContract(local_heads=Slot.of(local_heads)),
+        execution=OpExecutionContract(
+            token_work=work, lowering=lowering,
+            memory=OpMemoryContract(storage_mode=storage_slot, random_row_cache_line_bytes=Slot.of(read_bytes)),
+        ),
+    )
+    if cpu_offload:
+        gather = with_host_staging_logical(
+            gather, host_read_bytes=read_bytes, transfer_bytes=local_lookups * engram.row_bytes,
+            host_vector_ops=float(charged_lookups) if pinned else 0.0,
         )
-        table_nodes.append(tag_parameter_node(gather, scope="engram"))
-        response_deps = (gather.op_id,)
+    table_nodes.append(tag_parameter_node(gather, scope="engram"))
+    response_deps = (gather.op_id,)
     if edp > 1:
         edp_exchange = comm_logical(
             capture_intent=capture_intent,
@@ -474,4 +474,4 @@ def _lower_engram_logical(
 
 lower_engram_logical = _lower_engram_logical
 
-__all__ = ("engram_lookup_traffic", "engram_table_parameter_id", "lower_engram_logical")
+__all__ = ("engram_lookup_traffic", "engram_table_parameter_id", "engram_transfer_mode", "lower_engram_logical")

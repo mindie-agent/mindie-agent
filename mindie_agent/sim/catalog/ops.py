@@ -23,16 +23,19 @@ from math import prod
 from types import MappingProxyType
 from typing import Literal
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import (
     CanonicalValueEncoder,
     DTypeCode,
+    NodeId,
+    PortName,
     ResourceKey,
     parse_dtype_code,
 )
-from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
 from mindie_agent.sim.ir.leaf_program import PipeWorkTerm, ResourceWorkTerms
-from mindie_agent.sim.ir.leaf_specs import int8_dequant_ops_per_output
+from mindie_agent.sim.ir.leaf_specs import SpecializedVectorAbi, int8_dequant_ops_per_output
 from mindie_agent.sim.ir.logical_graph import (
     CaptureIntentSpec,
     LogicalOpNode,
@@ -55,10 +58,13 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     MatrixEpilogueContract,
     MemfabricCallDeclaration,
     MemoryAccessDeclaration,
+    NativeCallDeclaration,
+    TensorGeometry,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     EMPTY_OP_EXECUTION_CONTRACT,
     OpExecutionContract,
+    OpLoweringContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import MatrixExecutionDeclaration
 from mindie_agent.sim.ir.op_semantics import OpAlgebraicSemantics
@@ -66,7 +72,7 @@ from mindie_agent.sim.ir.provenance import EMPTY_PROVENANCE, OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.ir.total_values import JsonObject as CanonicalJsonObject
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.model_types import MX_SCALE_GROUP_SIZE, EngramTableSpec, QuantSpec
 from mindie_agent.sim.schema.operators import LinearMethod, TensorPrecisionABI
 
 W4A16_DEQUANT_OPS_PER_WEIGHT = 3
@@ -103,6 +109,37 @@ class HostStagingWork(ResourceWorkTerms):
         fields["host_read_bytes"] = encode(self.host_read_bytes)
         fields["host_vector_ops"] = encode(self.host_vector_ops)
         return fields
+
+
+def device_lookup_lowering(
+    table: EngramTableSpec, shards: int, ids: LogicalOpNode, output: tuple[int, int], act_dtype: str,
+    lookup_format: DTypeCode, lowering: OpLoweringContract, *, plain_embedding: bool = False,
+) -> OpLoweringContract:
+    """Declare a resident table and the exact planes consumed by its lookup."""
+    rows, width = (table.rows + shards - 1) // shards, table.width
+    fields: tuple[TensorGeometry, ...] = ()
+    if lookup_format in {DTypeCode.INT8, DTypeCode.MXFP8}:
+        scale = DTypeCode.FP32 if lookup_format is DTypeCode.INT8 else DTypeCode.FP8_E8M0
+        fields = (TensorGeometry(PortName("scale"), Slot.of(scale), Slot.of((rows, width // MX_SCALE_GROUP_SIZE))),)
+    elif lookup_format is not DTypeCode.BF16:
+        raise ModelingError(f"engram_device_lookup_format_unsupported:{lookup_format}")
+    payload = DTypeCode.FP8_E4M3 if lookup_format is DTypeCode.MXFP8 else lookup_format
+    selectors, = ids.logical_outputs
+    kernel = cann_symbols.Embedding if plain_embedding else SpecializedVectorAbi.ENGRAM_INT8_LOOKUP.value
+    index_role, out_role = ("indices", "out") if plain_embedding else ("ids", "output")
+    call = NativeCallDeclaration(
+        abi_id=Slot.of(kernel), native_kinds=(kernel,),
+        inputs=(
+            TensorGeometry(PortName("weight"), Slot.of(payload), Slot.of((rows, width))),
+            *fields,
+            TensorGeometry(
+                PortName(index_role), Slot.of(selectors.dtype), Slot.of((prod(selectors.shape),)),
+                producer=Slot.of(NodeId(ids.op_id)), producer_port=Slot.of(PortName(selectors.name)),
+            ),
+        ),
+        outputs=(TensorGeometry(PortName(out_role), Slot.of(parse_dtype_code(act_dtype)), Slot.of(output)),),
+    )
+    return replace(lowering, native_kind=Slot.of(SymbolName(kernel)), native_implementation=Slot.of(call))
 
 
 def _with_host_staging_logical(
@@ -566,7 +603,7 @@ cache_store_logical = _cache_store_logical
 
 __all__ = (
     "HostStagingWork", "activation_scales", "barrier_logical", "cache_store_logical",
-    "comm_logical", "compute_dtype_for", "dtype_code", "effective_linear_method",
+    "comm_logical", "compute_dtype_for", "device_lookup_lowering", "dtype_code", "effective_linear_method",
     "gemm_logical", "logical_role", "matrix_output_format", "packed_weight_bytes",
     "packed_weight_format", "precision_abi_for_gemm", "tensor_spec", "vector_logical",
     "weight_block_slot", "with_host_staging_logical",

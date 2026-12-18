@@ -53,6 +53,7 @@ from mindie_agent.sim.catalog.draft_weights import (
 from mindie_agent.sim.catalog.hf_value_formats import native_dtype
 from mindie_agent.sim.catalog.ops import (
     comm_logical,
+    device_lookup_lowering,
     gemm_logical,
     vector_logical,
     with_host_staging_logical,
@@ -73,11 +74,10 @@ from mindie_agent.sim.ir.leaf_linkage import SpeculativeStepContract
 from mindie_agent.sim.ir.leaf_specs import (
     CausalConvParams,
     RecurrentKernelSpec,
-    SpecializedVectorAbi,
 )
 from mindie_agent.sim.ir.logical_graph import CaptureIntentSpec, LogicalOpNode
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract, PortBindingRecord
-from mindie_agent.sim.ir.op_domain_contracts import NativeCallDeclaration, TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpLoweringContract,
@@ -134,7 +134,6 @@ MXFP8_SCALE_BYTES = 1
 PLE_HBM_SECTOR_BYTES = 128
 PLE_OWNER_CAPACITY_DEFAULT = 64
 PLE_FLOAT_FORMATS = frozenset({DTypeCode.BF16, DTypeCode.FP16, DTypeCode.FP32})
-PLE_INT8_LOOKUP_KERNEL = SpecializedVectorAbi.ENGRAM_INT8_LOOKUP.value
 DEFAULT_PLE_DIVISOR = 128
 PLE_LOOKUP_OPS_PER_ELEM = 2.0
 PLE_GATE_WRITE_HC_FACTOR = 2
@@ -332,31 +331,8 @@ def _ple_conv_lengths(views: Sequence[RequestView], padded_tokens: int, mode: st
     return lengths
 
 
-def _quantized_ple_call(
-    table: EngramTableSpec, tp: int, lookups: int, output: tuple[int, int], act_dtype: str, query_id: str,
-    lookup_format: DTypeCode,
-) -> NativeCallDeclaration:
-    """Declare the per-TP table partition and its FP32 scale plane for selected rows."""
-    rows, width = _ceil_div(table.rows, tp), table.width
-    mx = lookup_format is DTypeCode.MXFP8
-    payload = DTypeCode.FP8_E4M3 if mx else DTypeCode.INT8
-    scales = DTypeCode.FP8_E8M0 if mx else DTypeCode.FP32
-    return NativeCallDeclaration(
-        abi_id=Slot.of(PLE_INT8_LOOKUP_KERNEL), native_kinds=(PLE_INT8_LOOKUP_KERNEL,),
-        inputs=(
-            TensorGeometry(PortName("weight"), Slot.of(payload), Slot.of((rows, width))),
-            TensorGeometry(PortName("scale"), Slot.of(scales), Slot.of((rows, width // MX_GROUP))),
-            TensorGeometry(
-                PortName("ids"), Slot.of(DTypeCode.INT64), Slot.of((lookups,)),
-                producer=Slot.of(NodeId(query_id)), producer_port=Slot.of(PortName("output")),
-            ),
-        ),
-        outputs=(TensorGeometry(PortName("output"), Slot.of(parse_dtype_code(act_dtype)), Slot.of(output)),),
-    )
-
-
 def _build_ple_table_lookup_logical(
-    *, prefix: str, table: EngramTableSpec, query_id: str, stage: int, layer: int,
+    *, prefix: str, table: EngramTableSpec, query: LogicalOpNode, stage: int, layer: int,
     requests: tuple[str, ...], mode: str, padded_tokens: int, embed: int, width: int,
     lookups: int, hits_local: int, act_dtype: str, read_bytes: float, tp: int, has_host: bool, aiv_capacity: int,
     lookup_format: DTypeCode,
@@ -368,7 +344,7 @@ def _build_ple_table_lookup_logical(
     if has_host:
         host = vector_logical(
             capture_intent=capture_intent,
-            op_id=f"{prefix}.ple_host_uva_t{table.table_id}", deps=(query_id,), stage=stage, layer=layer,
+            op_id=f"{prefix}.ple_host_uva_t{table.table_id}", deps=(query.op_id,), stage=stage, layer=layer,
             requests=requests, dtype=act_dtype, family="engram_rh2d", phase=mode, shape=(padded_tokens, embed),
             sharding=sharding, provenance=provenance, execution=OpExecutionContract(token_work=token_work),
         )
@@ -381,15 +357,14 @@ def _build_ple_table_lookup_logical(
     memory = OpMemoryContract(random_row_cache_line_bytes=Slot.of(read_bytes))
     if lookup_format in {DTypeCode.INT8, DTypeCode.MXFP8}:
         memory = replace(memory, storage_mode=Slot.of("device_int8" if lookup_format is DTypeCode.INT8 else "device_mxfp8"))
-        lowering = replace(
-            lowering, native_kind=Slot.of(SymbolName(PLE_INT8_LOOKUP_KERNEL)),
-            native_implementation=Slot.of(_quantized_ple_call(
-                table, tp, lookups, (padded_tokens, embed), act_dtype, query_id, lookup_format,
-            )),
-        )
+    # An unquantized PLE table uses the vocabulary embedding path.
+    lowering = device_lookup_lowering(
+        table, tp, query, (padded_tokens, embed), act_dtype, lookup_format, lowering,
+        plain_embedding=lookup_format is DTypeCode.BF16,
+    )
     return vector_logical(
         capture_intent=capture_intent,
-        op_id=f"{prefix}.ple_device_lookup_t{table.table_id}", deps=(query_id,), stage=stage, layer=layer,
+        op_id=f"{prefix}.ple_device_lookup_t{table.table_id}", deps=(query.op_id,), stage=stage, layer=layer,
         requests=requests, dtype=act_dtype, family="engram_gather", phase=mode, shape=(padded_tokens, embed),
         sharding=sharding, provenance=provenance,
         execution=OpExecutionContract(
@@ -427,7 +402,7 @@ def _lower_ple_logical(
         query = vector_logical(
             capture_intent=capture_intent,
             op_id=f"{prefix}.ple_ngram_ids_t{table.table_id}", deps=(deps,), stage=stage, layer=plan.index,
-            requests=requests, dtype=DTypeCode.INT64 if lookup_format in {DTypeCode.INT8, DTypeCode.MXFP8} and not has_host else DTypeCode.FP32,
+            requests=requests, dtype=DTypeCode.FP32 if has_host else DTypeCode.INT64,
             family="engram_query", phase=mode, shape=(padded_tokens, engram.lookups_per_token_per_table),
             provenance=OpaqueProvenance.from_pairs((("columns_per_table", str(columns)),)),
             execution=OpExecutionContract(
@@ -437,7 +412,7 @@ def _lower_ple_logical(
         )
         lookup = _build_ple_table_lookup_logical(
             capture_intent=capture_intent,
-            prefix=prefix, table=table, query_id=query.op_id, stage=stage, layer=plan.index, requests=requests,
+            prefix=prefix, table=table, query=query, stage=stage, layer=plan.index, requests=requests,
             mode=mode, padded_tokens=padded_tokens, embed=embed, width=width, lookups=lookups, hits_local=hits_local,
             act_dtype=act_dtype, read_bytes=read_bytes, tp=parallel.tp, has_host=has_host, aiv_capacity=aiv_capacity,
             lookup_format=lookup_format,

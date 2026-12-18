@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -37,6 +38,7 @@ import tarfile
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -44,6 +46,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = Path(__file__).resolve().parent
 HOST_QUEUE_MAX_BYTES = 98_304
 HOST_QUEUE_MARGIN_WARN_BYTES = 1_024
+_MAX_AUTO_JOBS = 12
 _FENCE_RE = re.compile(r"(^|\n)```[^\n]*\n.*?(\n```(?=\n|$)|$)", re.DOTALL)
 _H2_RE = re.compile(r"^##\s+", re.MULTILINE)
 
@@ -922,7 +925,7 @@ def _check_ci_gate_wiring(root: Path) -> GateResult:
     return GateResult("ci_gate_wiring", "PASS", elapsed, f"{checked} CI gate script(s) wired or registered")
 
 
-def _check_reconnected_legacy_gates(
+def _reconnected_legacy_gate_callables(
     git_root: Path,
     effective_root: Path,
     changed_acmr: list[str],
@@ -931,7 +934,7 @@ def _check_reconnected_legacy_gates(
     target_ref: str | None,
     *,
     full_scan: bool,
-) -> list[GateResult]:
+) -> tuple[list[tuple[str, Callable[[], GateResult]]], Callable[[], GateResult]]:
     py_changed = [r for r in changed_acmr if r.endswith(".py") and (effective_root / r).is_file()]
     sim_touched = full_scan or any(r.startswith("mindie_agent/sim/") for r in changed_all)
     prims_touched = full_scan or any(r.startswith("mindie_agent/sim/_data/primitives/") for r in changed_all)
@@ -945,86 +948,134 @@ def _check_reconnected_legacy_gates(
     else:
         ad_args.append("--include-worktree")
 
-    results = [
-        _run_subprocess_gate(
+    subprocess_specs: list[tuple[str, Callable[[], GateResult]]] = [
+        (
             "anti_defensive_diff",
-            "scripts/ci/check_anti_defensive_diff.py",
-            ad_args,
-            root=effective_root,
-            skip_reason=None if py_changed else "0 changed .py files",
+            lambda: _run_subprocess_gate(
+                "anti_defensive_diff",
+                "scripts/ci/check_anti_defensive_diff.py",
+                ad_args,
+                root=effective_root,
+                skip_reason=None if py_changed else "0 changed .py files",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "cann_firewall",
-            "scripts/ci/check_cann_firewall.py",
-            [],
-            root=effective_root,
+            lambda: _run_subprocess_gate(
+                "cann_firewall",
+                "scripts/ci/check_cann_firewall.py",
+                [],
+                root=effective_root,
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "oss_release_redteam",
-            "scripts/ci/check_oss_release_redteam.py",
-            ["--repo", str(git_root)],
-            root=effective_root,
-            skip_reason=None if effective_root == git_root else "skipped on materialized temp ref",
+            lambda: _run_subprocess_gate(
+                "oss_release_redteam",
+                "scripts/ci/check_oss_release_redteam.py",
+                ["--repo", str(git_root)],
+                root=effective_root,
+                skip_reason=None if effective_root == git_root else "skipped on materialized temp ref",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "primitives_purity",
-            "scripts/ci/check_primitives_purity.py",
-            [],
-            root=effective_root,
-            skip_reason=None if prims_touched else "primitives unchanged",
+            lambda: _run_subprocess_gate(
+                "primitives_purity",
+                "scripts/ci/check_primitives_purity.py",
+                [],
+                root=effective_root,
+                skip_reason=None if prims_touched else "primitives unchanged",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "sim_cli_abi_docs_parity",
-            "scripts/ci/check_sim_cli_abi_docs_parity.py",
-            [],
-            root=effective_root,
-            skip_reason=None if docs_or_sim_touched else "sim/docs unchanged",
+            lambda: _run_subprocess_gate(
+                "sim_cli_abi_docs_parity",
+                "scripts/ci/check_sim_cli_abi_docs_parity.py",
+                [],
+                root=effective_root,
+                skip_reason=None if docs_or_sim_touched else "sim/docs unchanged",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "sim_feature_truth",
-            "scripts/ci/check_sim_feature_truth.py",
-            ["--self-test"],
-            root=effective_root,
-            skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            lambda: _run_subprocess_gate(
+                "sim_feature_truth",
+                "scripts/ci/check_sim_feature_truth.py",
+                ["--self-test"],
+                root=effective_root,
+                skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "sim_abi_leaf_closure",
-            "scripts/ci/check_sim_abi_leaf_closure.py",
-            [],
-            root=effective_root,
-            skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            lambda: _run_subprocess_gate(
+                "sim_abi_leaf_closure",
+                "scripts/ci/check_sim_abi_leaf_closure.py",
+                [],
+                root=effective_root,
+                skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "sim_no_magic_numbers",
-            "scripts/ci/sim/check_no_magic_numbers.py",
-            ref_args,
-            root=effective_root,
-            skip_reason=None if sim_touched or "scripts/ci/sim/check_no_magic_numbers.py" in changed_all
-            else "mindie_agent/sim/ and magic-number gate unchanged",
+            lambda: _run_subprocess_gate(
+                "sim_no_magic_numbers",
+                "scripts/ci/sim/check_no_magic_numbers.py",
+                ref_args,
+                root=effective_root,
+                skip_reason=None if sim_touched or "scripts/ci/sim/check_no_magic_numbers.py" in changed_all
+                else "mindie_agent/sim/ and magic-number gate unchanged",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "no_two_skin",
-            "scripts/ci/check_no_two_skin.py",
-            ref_args,
-            root=effective_root,
+            lambda: _run_subprocess_gate(
+                "no_two_skin",
+                "scripts/ci/check_no_two_skin.py",
+                ref_args,
+                root=effective_root,
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "sim_decouple",
-            "scripts/ci/check_sim_decouple.py",
-            ["--phase", "b4_strict"],
-            root=effective_root,
-            skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            lambda: _run_subprocess_gate(
+                "sim_decouple",
+                "scripts/ci/check_sim_decouple.py",
+                ["--phase", "b4_strict"],
+                root=effective_root,
+                skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            ),
         ),
-        _run_subprocess_gate(
+        (
             "sim_arch_governance",
-            "scripts/ci/sim/check_arch_governance.py",
-            ["--strict"],
-            root=effective_root,
-            skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            lambda: _run_subprocess_gate(
+                "sim_arch_governance",
+                "scripts/ci/sim/check_arch_governance.py",
+                ["--strict"],
+                root=effective_root,
+                skip_reason=None if sim_touched else "mindie_agent/sim/ unchanged",
+            ),
         ),
-        _check_ci_gate_wiring(effective_root),
     ]
-    return results
+    return subprocess_specs, lambda: _check_ci_gate_wiring(effective_root)
+
+
+def _check_reconnected_legacy_gates(
+    git_root: Path,
+    effective_root: Path,
+    changed_acmr: list[str],
+    changed_all: list[str],
+    base_ref: str | None,
+    target_ref: str | None,
+    *,
+    full_scan: bool,
+) -> list[GateResult]:
+    subprocess_specs, wiring_fn = _reconnected_legacy_gate_callables(
+        git_root, effective_root, changed_acmr, changed_all, base_ref, target_ref, full_scan=full_scan,
+    )
+    return [fn() for _, fn in subprocess_specs] + [wiring_fn()]
 
 
 def _merge_via_temp_clone(root: Path, branch_a: str, branch_b: str) -> tuple[bool, str, tuple[str, ...]]:
@@ -1152,6 +1203,64 @@ def _check_green_receipt(root: Path, commit: str) -> GateResult:
     return GateResult("green_receipt", "PASS", elapsed, commit, tuple(details))
 
 
+def _check_monorepo_subproc(root: Path, changed_all: list[str], *, full_scan: bool) -> GateResult:
+    t0 = time.monotonic()
+    if not (root / "mindie_agent").is_dir():
+        return GateResult("monorepo_isolation", "SKIP", round(time.monotonic() - t0, 3), "no mindie_agent/ in root")
+    relevant = full_scan or any(
+        (rel.startswith("mindie_agent/") and rel.endswith(".py")) or rel == "pyproject.toml"
+        for rel in changed_all
+    )
+    if not relevant:
+        return GateResult(
+            "monorepo_isolation", "SKIP", round(time.monotonic() - t0, 3),
+            "mindie_agent .py unchanged (pass --full to force)",
+        )
+    script = ROOT / "scripts/ci/check_monorepo_isolation.py"
+    if not script.is_file():
+        return _check_monorepo(root, changed_all, full_scan=full_scan)
+    proc = subprocess.run(
+        [sys.executable, str(script), "--root", str(root)],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = round(time.monotonic() - t0, 3)
+    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    if proc.returncode != 0:
+        summary = lines[-1][:100] if lines else f"exited {proc.returncode}"
+        return GateResult("monorepo_isolation", "FAIL", elapsed, summary, tuple(lines[:20]))
+    summary = lines[-1][:100] if lines else "clean"
+    return GateResult("monorepo_isolation", "PASS", elapsed, summary)
+
+
+def _check_sim_hub_dag_subproc(root: Path, changed_all: list[str], *, full_scan: bool) -> GateResult:
+    t0 = time.monotonic()
+    sim_touched = full_scan or any(rel.startswith("mindie_agent/sim/") for rel in changed_all)
+    if not sim_touched:
+        return GateResult("sim_hub_dag", "SKIP", round(time.monotonic() - t0, 3), "mindie_agent/sim/ unchanged")
+    if not (root / "mindie_agent/sim").is_dir():
+        return GateResult("sim_hub_dag", "SKIP", round(time.monotonic() - t0, 3), "no mindie_agent/sim/ in root")
+    script = ROOT / "scripts/ci/check_sim_hub_dag.py"
+    if not script.is_file():
+        return _check_sim_hub_dag(root, changed_all, full_scan=full_scan)
+    proc = subprocess.run(
+        [sys.executable, str(script), "--root", str(root), "--phase", "all", "--strict-leaf-purity"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = round(time.monotonic() - t0, 3)
+    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    if proc.returncode != 0:
+        summary = lines[-1][:100] if lines else f"exited {proc.returncode}"
+        return GateResult("sim_hub_dag", "FAIL", elapsed, summary, tuple(lines[:20]))
+    summary = lines[-1][:100] if lines else "clean"
+    return GateResult("sim_hub_dag", "PASS", elapsed, summary)
+
+
 def run_pre_gate(
     root: Path,
     *,
@@ -1164,11 +1273,15 @@ def run_pre_gate(
     full_scan: bool = False,
     only: str | None = None,
     green_receipt: bool = False,
+    jobs: int | None = None,
 ) -> tuple[bool, list[GateResult], list[str]]:
     resolved_root = root.resolve()
     resolved_base = _resolve_base_ref(resolved_root, base_ref)
     if only not in (None, "sfg"):
         raise ValueError(f"Unknown --only check: {only}")
+    if jobs is not None and jobs < 1:
+        raise ValueError("--jobs must be >= 1")
+    worker_count = jobs if jobs is not None else min(_MAX_AUTO_JOBS, max(1, os.cpu_count() or 1))
     if green_receipt:
         if target_ref and target_ref.upper() == "WORKTREE":
             raise ValueError("--green-receipt needs a committed --target")
@@ -1178,49 +1291,142 @@ def run_pre_gate(
         target_ref = pinned.stdout.strip()
     changed_acmr = _collect_changed_paths(resolved_root, resolved_base, target_ref, diff_filter="ACMR")
     changed_all = _collect_changed_paths(resolved_root, resolved_base, target_ref, diff_filter="ACMRD")
+    _ensure_ci_import_path()
     with _materialize_target_root(resolved_root, target_ref) as effective_root:
         fixed_count = _maybe_fix_headers(resolved_root, changed_acmr, target_ref) if fix_headers and only is None else 0
-        sfg = _check_sfg_delta(resolved_root, effective_root, changed_acmr, resolved_base)
-        zh = _check_zero_fallback_hard_gates(resolved_root, effective_root, changed_all, resolved_base)
-        results = [sfg, zh]
-        if only is None:
-            results = [
-                _check_syntax_compile(effective_root, changed_acmr),
-                _check_license_on_changed(effective_root, changed_acmr, fixed_count=fixed_count),
-                sfg,
-                zh,
-                _check_lf(effective_root, changed_acmr, full_scan=full_scan),
-                _check_bilingual_h2_parity(effective_root, changed_acmr),
-                _check_docs_and_agents(effective_root, changed_all, full_scan=full_scan),
-                _check_assets_sha256(effective_root),
-                _check_monorepo(effective_root, changed_all, full_scan=full_scan),
-                *_scan_changed_or_full_python(effective_root, changed_acmr, changed_all, full_scan=full_scan),
-                _check_ruff(effective_root, changed_acmr, require_ruff=require_ruff),
-                _check_host_queue_size(effective_root, changed_all, full_scan=full_scan),
-                _check_sim_hub_dag(effective_root, changed_all, full_scan=full_scan),
-                _run_subprocess_gate(
+        if only == "sfg":
+            sfg = _check_sfg_delta(resolved_root, effective_root, changed_acmr, resolved_base)
+            zh = _check_zero_fallback_hard_gates(resolved_root, effective_root, changed_all, resolved_base)
+            results = [sfg, zh]
+            if green_receipt:
+                assert target_ref is not None
+                results.append(_check_green_receipt(effective_root, target_ref))
+        else:
+            legacy_subproc_specs, wiring_fn = _reconnected_legacy_gate_callables(
+                resolved_root,
+                effective_root,
+                changed_acmr,
+                changed_all,
+                resolved_base,
+                target_ref,
+                full_scan=full_scan,
+            )
+            subproc_tasks: dict[str, Callable[[], GateResult]] = {
+                # Schedule heaviest subprocess gates first so they start immediately at T=0.
+                "sim_total_typing": lambda: _check_sim_total_typing(
+                    resolved_root, effective_root, changed_all, resolved_base, target_ref, full_scan=full_scan,
+                ),
+                "monorepo_isolation": lambda: _check_monorepo_subproc(
+                    effective_root, changed_all, full_scan=full_scan,
+                ),
+                "sim_hub_dag": lambda: _check_sim_hub_dag_subproc(
+                    effective_root, changed_all, full_scan=full_scan,
+                ),
+                "external_typing": lambda: _check_external_typing(
+                    resolved_root, effective_root, changed_all, resolved_base, target_ref, full_scan=full_scan,
+                ),
+                "sim_typecheck": lambda: _check_sim_typecheck(
+                    resolved_root, effective_root, changed_acmr, resolved_base, require_mypy=require_mypy,
+                ),
+                "sim_wave5r1_gates": lambda: _run_subprocess_gate(
                     "sim_wave5r1_gates", "scripts/ci/check_sim_wave5r1_gates.py", [], root=effective_root,
                 ),
-                _check_sim_typecheck(resolved_root, effective_root, changed_acmr, resolved_base, require_mypy=require_mypy),
-                _check_sim_total_typing(
-                    resolved_root, effective_root, changed_all, resolved_base, target_ref, full_scan=full_scan,
-                ),
-                _check_external_typing(
-                    resolved_root, effective_root, changed_all, resolved_base, target_ref, full_scan=full_scan,
-                ),
-                *_check_reconnected_legacy_gates(
-                    resolved_root,
-                    effective_root,
-                    changed_acmr,
-                    changed_all,
-                    resolved_base,
-                    target_ref,
-                    full_scan=full_scan,
-                ),
-                _check_merge_tree(resolved_root, merge_target, target_ref),
+                "ruff_lint": lambda: _check_ruff(effective_root, changed_acmr, require_ruff=require_ruff),
+                "host_queue_size": lambda: _check_host_queue_size(effective_root, changed_all, full_scan=full_scan),
+                "merge_tree": lambda: _check_merge_tree(resolved_root, merge_target, target_ref),
+            }
+            for legacy_name, legacy_fn in legacy_subproc_specs:
+                subproc_tasks[legacy_name] = legacy_fn
+            if green_receipt:
+                assert target_ref is not None
+                green_commit = target_ref
+                subproc_tasks["green_receipt"] = lambda: _check_green_receipt(effective_root, green_commit)
+
+            # Submit heaviest legacy gates right after typing so all long subprocesses overlap.
+            priority_order = (
+                "sim_total_typing",
+                "sim_decouple",
+                "sim_arch_governance",
+                "monorepo_isolation",
+                "sim_typecheck",
+                "sim_wave5r1_gates",
+                "no_two_skin",
+                "sim_hub_dag",
+                "external_typing",
+                "oss_release_redteam",
+                "sim_abi_leaf_closure",
+                "cann_firewall",
+            )
+            submit_keys = [
+                *[k for k in priority_order if k in subproc_tasks],
+                *[k for k in subproc_tasks if k not in priority_order],
             ]
-        if green_receipt:
-            results.append(_check_green_receipt(effective_root, target_ref))
+
+            subproc_results: dict[str, GateResult] = {}
+            if worker_count > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(worker_count, len(submit_keys))) as pool:
+                    futures = {key: pool.submit(subproc_tasks[key]) for key in submit_keys}
+                    # Run GIL-bound in-process Python gates on the main thread while OS subprocesses run in parallel.
+                    syntax_res = _check_syntax_compile(effective_root, changed_acmr)
+                    license_res = _check_license_on_changed(effective_root, changed_acmr, fixed_count=fixed_count)
+                    sfg = _check_sfg_delta(resolved_root, effective_root, changed_acmr, resolved_base)
+                    zh = _check_zero_fallback_hard_gates(resolved_root, effective_root, changed_all, resolved_base)
+                    lf_res = _check_lf(effective_root, changed_acmr, full_scan=full_scan)
+                    bilingual_res = _check_bilingual_h2_parity(effective_root, changed_acmr)
+                    docs_res = _check_docs_and_agents(effective_root, changed_all, full_scan=full_scan)
+                    assets_res = _check_assets_sha256(effective_root)
+                    py_scan_res = _scan_changed_or_full_python(
+                        effective_root, changed_acmr, changed_all, full_scan=full_scan,
+                    )
+                    wiring_res = wiring_fn()
+                    for key, fut in futures.items():
+                        subproc_results[key] = fut.result()
+                monorepo_res = subproc_results["monorepo_isolation"]
+                sim_hub_dag_res = subproc_results["sim_hub_dag"]
+            else:
+                syntax_res = _check_syntax_compile(effective_root, changed_acmr)
+                license_res = _check_license_on_changed(effective_root, changed_acmr, fixed_count=fixed_count)
+                sfg = _check_sfg_delta(resolved_root, effective_root, changed_acmr, resolved_base)
+                zh = _check_zero_fallback_hard_gates(resolved_root, effective_root, changed_all, resolved_base)
+                lf_res = _check_lf(effective_root, changed_acmr, full_scan=full_scan)
+                bilingual_res = _check_bilingual_h2_parity(effective_root, changed_acmr)
+                docs_res = _check_docs_and_agents(effective_root, changed_all, full_scan=full_scan)
+                assets_res = _check_assets_sha256(effective_root)
+                monorepo_res = _check_monorepo(effective_root, changed_all, full_scan=full_scan)
+                py_scan_res = _scan_changed_or_full_python(
+                    effective_root, changed_acmr, changed_all, full_scan=full_scan,
+                )
+                sim_hub_dag_res = _check_sim_hub_dag(effective_root, changed_all, full_scan=full_scan)
+                wiring_res = wiring_fn()
+                for key in submit_keys:
+                    if key in ("monorepo_isolation", "sim_hub_dag"):
+                        continue
+                    subproc_results[key] = subproc_tasks[key]()
+
+            results = [
+                syntax_res,
+                license_res,
+                sfg,
+                zh,
+                lf_res,
+                bilingual_res,
+                docs_res,
+                assets_res,
+                monorepo_res,
+                *py_scan_res,
+                subproc_results["ruff_lint"],
+                subproc_results["host_queue_size"],
+                sim_hub_dag_res,
+                subproc_results["sim_wave5r1_gates"],
+                subproc_results["sim_typecheck"],
+                subproc_results["sim_total_typing"],
+                subproc_results["external_typing"],
+                *[subproc_results[legacy_name] for legacy_name, _ in legacy_subproc_specs],
+                wiring_res,
+                subproc_results["merge_tree"],
+            ]
+            if green_receipt:
+                results.append(subproc_results["green_receipt"])
     ok = all(item.status != "FAIL" for item in results)
     return ok, results, changed_all
 
@@ -1238,6 +1444,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--only", choices=("sfg",), help="Run only the baseline-delta silent-fallback check.")
     parser.add_argument("--green-receipt", action="store_true",
                         help="Import Sim and collect tests/sim at --target (defaults to HEAD).")
+    parser.add_argument("-j", "--jobs", type=int, default=None,
+                        help="Parallel worker count for subprocess gates (default: auto up to 12; 1 for serial).")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     args = parser.parse_args(argv)
 
@@ -1254,6 +1462,7 @@ def main(argv: list[str] | None = None) -> int:
             full_scan=args.full,
             only=args.only,
             green_receipt=args.green_receipt,
+            jobs=args.jobs,
         )
     except ValueError as exc:
         if args.json:

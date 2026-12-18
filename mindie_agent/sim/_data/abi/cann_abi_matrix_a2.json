@@ -3,7 +3,7 @@
   "device_arch": "A2",
   "sku_id": "ascend910b4",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "a781da111c8053f5318254d752ef8fc5077964141a52c3868722be752b1f8f7b",
+  "payload_sha256": "30081a8451fc39a139a6c6a68064ce38424a117d8ded71889811e43df63204bf",
   "entries": [
     {
       "entry_id": "a2_hccl_agmm_v2_dense",
@@ -12243,6 +12243,10 @@
       "role": "residual_mixer",
       "dtype_tuple": [
         [
+          "weight:bf16:ND:dense::none",
+          "ids:int64:ND:none::none"
+        ],
+        [
           "weight:int8:ND:per_channel_int8::fp32",
           "scale:fp32:ND:dense::none",
           "ids:int64:ND:none::none"
@@ -12289,6 +12293,9 @@
         "_engram_int8_gather_dequant_kernel"
       ],
       "allowed_output_tuples": [
+        [
+          "output:bf16:ND"
+        ],
         [
           "output:bf16:ND"
         ]

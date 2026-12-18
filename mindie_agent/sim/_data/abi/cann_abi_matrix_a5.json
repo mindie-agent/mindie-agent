@@ -3,7 +3,7 @@
   "device_arch": "A5",
   "sku_id": "ascend950dt_9582",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "adbf26e0dea290c9e92c7b9c32e955910ad9d8599a06be477aa56551553c94fa",
+  "payload_sha256": "eefdc51f3ffe6cd80490ab59155c8dcb95628f272a8be59ffd46604120f107d2",
   "entries": [
     {
       "entry_id": "a5_cann_embedding",
@@ -15901,6 +15901,10 @@
       "role": "residual_mixer",
       "dtype_tuple": [
         [
+          "weight:bf16:ND:dense::none",
+          "ids:int64:ND:none::none"
+        ],
+        [
           "weight:int8:ND:per_channel_int8::fp32",
           "scale:fp32:ND:dense::none",
           "ids:int64:ND:none::none"
@@ -15952,6 +15956,9 @@
         "_engram_int8_gather_dequant_kernel"
       ],
       "allowed_output_tuples": [
+        [
+          "output:bf16:ND"
+        ],
         [
           "output:bf16:ND"
         ],

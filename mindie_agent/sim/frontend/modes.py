@@ -233,10 +233,6 @@ class NormScope(StrEnum):
     FULL_HIDDEN = "full_hidden"
 
 
-class EngramStorage(StrEnum):
-    DEVICE_BF16 = "device_bf16"
-
-
 class ExplainStage(StrEnum):
     SPEC_FIELD = "spec_field"
     POLICY_DECISION = "policy_decision"

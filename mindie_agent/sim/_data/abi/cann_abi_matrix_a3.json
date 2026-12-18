@@ -3,7 +3,7 @@
   "device_arch": "A3",
   "sku_id": "ascend910_9362",
   "stack_or_cann_version": "cann-9.3.0+vllm-ascend@0c99d3fc",
-  "payload_sha256": "6f3ae9b1ad384ee3f1d01ff01eafa99883b94d5851d57f286d40ee96c55995e3",
+  "payload_sha256": "dabf6701038a55511c85b6d2914c6d10f113899ab3093f082970e057d98eefd0",
   "entries": [
     {
       "entry_id": "a3_cann_embedding",
@@ -13915,6 +13915,10 @@
       "role": "residual_mixer",
       "dtype_tuple": [
         [
+          "weight:bf16:ND:dense::none",
+          "ids:int64:ND:none::none"
+        ],
+        [
           "weight:int8:ND:per_channel_int8::fp32",
           "scale:fp32:ND:dense::none",
           "ids:int64:ND:none::none"
@@ -13961,6 +13965,9 @@
         "_engram_int8_gather_dequant_kernel"
       ],
       "allowed_output_tuples": [
+        [
+          "output:bf16:ND"
+        ],
         [
           "output:bf16:ND"
         ]

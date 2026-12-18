@@ -11,10 +11,12 @@
 """Physical roofline cuts from occurrence service and wall-clock intervals."""
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import lru_cache
 from math import ceil, inf, isfinite
+from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
@@ -53,6 +55,7 @@ from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, int_present, scalar_present
 from mindie_agent.sim.prediction.runtime.leaf_lowering import (
     LeafAccessKey,
+    LeafServiceModes,
     resolve_leaf_service_modes,
 )
 from mindie_agent.sim.schema.common import _DTYPE_BYTES, ModelingError
@@ -269,6 +272,38 @@ def l2_service_rate(hw: ResolvedHardwareEnv) -> float:
     return hw.l2_service_bytes_per_s
 
 
+_HwPipeTablesResolver = Callable[
+    [ResolvedHardwareEnv],
+    tuple[Mapping[str, float], LeafServiceModes, float],
+]
+_cache_hw_pipe_tables: Callable[[_HwPipeTablesResolver], _HwPipeTablesResolver] = lru_cache(maxsize=32)
+
+
+@_cache_hw_pipe_tables
+def _hw_scheduled_pipe_tables(
+    hw: ResolvedHardwareEnv,
+) -> tuple[Mapping[str, float], LeafServiceModes, float]:
+    arch = hw.microarch.value
+    peaks = dict(hw.vector_peaks_tflops)
+    scopes = dict(arch.pipe_rate_scopes)
+    rates = {
+        pipe: arch.resolve_chip_rate(raw, scope if (scope := scopes.get(pipe)) is not None else "chip_total") / US_PER_MS
+        for pipe, raw in arch.pipe_rates_per_s if raw > 0
+    }
+    if hw.rate_overlay.present:
+        rates.update((pipe, rate / US_PER_MS) for pipe, rate in hw.rate_overlay.value.rates if rate > 0)
+    modes = resolve_leaf_service_modes(hw)
+    rates.update((name, mode.rate_per_s / US_PER_MS) for name, mode in modes.items())
+    vector_peak = peaks.get("vector")
+    vector_rate = (vector_peak if vector_peak is not None else 0.0) * _TFLOPS_TO_OPS_PER_MS
+    rates.setdefault("vector", vector_rate)
+    rates["cube"] = 1.0  # The engine normalizes precision-specific Cube demand to milliseconds.
+    l2_rate = l2_service_rate(hw)
+    if l2_rate > 0:
+        rates["l2"] = l2_rate / US_PER_MS
+    return MappingProxyType(rates), modes, vector_rate
+
+
 def _scheduled_pipe_times_us(
     kernel: PhysicalKernelOp, leaf: LeafExecutionProgram, hw: ResolvedHardwareEnv, floors: Mapping[BoundType, float],
     group: HcclCommGroup | None, link_pipe: Literal["link", "host_dma"],
@@ -279,26 +314,20 @@ def _scheduled_pipe_times_us(
     if not hw.microarch.present:
         return scheduled
     arch = hw.microarch.value
+    base_rates, modes, vector_rate = _hw_scheduled_pipe_tables(hw)
     peaks = dict(hw.vector_peaks_tflops)
-    scopes = dict(arch.pipe_rate_scopes)
-    rates = {pipe: arch.resolve_chip_rate(raw, scopes.get(pipe, "chip_total")) / US_PER_MS
-             for pipe, raw in arch.pipe_rates_per_s if raw > 0}
-    if hw.rate_overlay.present:
-        rates.update((pipe, rate / US_PER_MS) for pipe, rate in hw.rate_overlay.value.rates if rate > 0)
-    modes = resolve_leaf_service_modes(hw)
-    rates.update((name, mode.rate_per_s / US_PER_MS) for name, mode in modes.items())
-    vector_rate = peaks.get("vector", 0.0) * _TFLOPS_TO_OPS_PER_MS
-    rates.setdefault("vector", vector_rate)
-    rates["cube"] = 1.0  # The engine normalizes precision-specific Cube demand to milliseconds.
-    l2_rate = l2_service_rate(hw)
-    if l2_rate > 0:
-        rates["l2"] = l2_rate / US_PER_MS
     fabric = hw.fabric.value if hw.fabric.present else None
     tier_result = fabric.tier(group.fabric_tier) if fabric is not None and group is not None else None
     tier = tier_result.value if tier_result is not None and tier_result.found else None
     link_rate = tier.service_bw_gbps * tier.rails * 1e6 if tier is not None else inf
-    rates.setdefault("hccl", link_rate)
-    rates.setdefault("link", link_rate)
+    rates: Mapping[str, float]
+    if "hccl" in base_rates and "link" in base_rates:
+        rates = base_rates
+    else:
+        mut_rates = dict(base_rates)
+        mut_rates.setdefault("hccl", link_rate)
+        mut_rates.setdefault("link", link_rate)
+        rates = mut_rates
 
     def port_rate(port: FabricPortKey) -> float:
         result = fabric.tier(port.port_or_rail_id.partition(":")[0]) if fabric is not None else None

@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import re
 import shlex
 import shutil
 import struct
 import tempfile
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 
 from mindie_agent.contracts.kernel import (
@@ -235,6 +238,89 @@ def validate_device_elf(data: bytes, entries: Sequence[str], abi: ParameterABI |
     return info
 
 
+class BuildKind(StrEnum):
+    DEVICE_ELF = "device_elf"
+    SHARED_LIB = "shared_lib"
+
+
+class PipeAblationKind(StrEnum):
+    NONE = "none"
+    DROP_MTE2 = "drop_mte2"
+    DROP_CUBE = "drop_cube"
+    DROP_FIXPIPE = "drop_fixpipe"
+    DROP_VEC = "drop_vec"
+    DROP_MTE3 = "drop_mte3"
+
+    @property
+    def macro(self) -> str | None:
+        return _PIPE_ABLATION_MACROS[self]
+
+
+_PIPE_ABLATION_MACROS: dict[PipeAblationKind, str | None] = {
+    PipeAblationKind.NONE: None,
+    PipeAblationKind.DROP_MTE2: "MINDIE_DROP_PIPE_MTE2=1",
+    PipeAblationKind.DROP_CUBE: "MINDIE_DROP_PIPE_CUBE=1",
+    PipeAblationKind.DROP_FIXPIPE: "MINDIE_DROP_PIPE_FIXPIPE=1",
+    PipeAblationKind.DROP_VEC: "MINDIE_DROP_PIPE_VEC=1",
+    PipeAblationKind.DROP_MTE3: "MINDIE_DROP_PIPE_MTE3=1",
+}
+_PIPE_ABLATION_PREFIX = "MINDIE_DROP_PIPE_"
+
+_ALLOWED_STANDALONE_FLAGS = frozenset({
+    "-O0",
+    "-O1",
+    "-O2",
+    "-O3",
+    "-g",
+    "-lineinfo",
+    "--cce-disable-vf-stack-reserved-ubuf",
+    "-fPIC",
+    "-shared",
+    "--npu-arch=dav-3510",
+    "--npu-arch=dav-c220",
+    "--cce-aicore-arch=dav-3510",
+    "--cce-aicore-arch=dav-c220",
+    "--cce-aicore-only",
+    "-std=c++17",
+    "-std=c++20",
+})
+_ALLOWED_MLLVM_FLAGS = frozenset({
+    "-cce-aicore-sync-bar-all=false",
+    "-cce-aicore-sync-bar-all=true",
+    "-simplifycfg-hoist-common=false",
+    "-simplifycfg-hoist-common=true",
+    "-cce-aicore-merge-function=false",
+    "-cce-aicore-merge-function=true",
+    "-cce-aicore-dcpreload-args=false",
+    "-cce-aicore-dcpreload-args=true",
+})
+_ALLOWED_X_LANGS = frozenset({"asc", "cce", "c++"})
+
+
+def _validate_macros(macros: Sequence[str]) -> None:
+    if any(not re.fullmatch(r"[A-Za-z_]\w*(?:=[^\r\n\x00]*)?", macro, re.ASCII) for macro in macros):
+        raise ValueError("invalid compiler definition")
+
+
+def _validate_flags(flags: Sequence[str]) -> None:
+    idx = 0
+    total = len(flags)
+    while idx < total:
+        flag = flags[idx]
+        if flag == "-mllvm":
+            if idx + 1 >= total or flags[idx + 1] not in _ALLOWED_MLLVM_FLAGS:
+                raise ValueError("unsupported external compiler flag")
+            idx += 2
+        elif flag == "-x":
+            if idx + 1 >= total or flags[idx + 1] not in _ALLOWED_X_LANGS:
+                raise ValueError("unsupported external compiler flag")
+            idx += 2
+        elif flag in _ALLOWED_STANDALONE_FLAGS:
+            idx += 1
+        else:
+            raise ValueError("unsupported external compiler flag")
+
+
 @dataclass(frozen=True, slots=True)
 class BuildRequest:
     source: Path
@@ -245,22 +331,42 @@ class BuildRequest:
     includes: tuple[Path, ...] = ()
     macros: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
+    build_kind: BuildKind = BuildKind.DEVICE_ELF
 
     def __post_init__(self) -> None:
-        if self.source.suffix != ".asc" or not self.sdk.strip() or not isinstance(self.mode, BuildMode):
+        if (self.source.suffix != ".asc" or not self.sdk.strip()
+                or not isinstance(self.mode, BuildMode) or not isinstance(self.build_kind, BuildKind)):
             raise ValueError("expected an Ascend C source, SDK identity and explicit build mode")
-        if any(not re.fullmatch(r"[A-Za-z_]\w*(?:=.*)?", macro, re.ASCII) for macro in self.macros):
-            raise ValueError("invalid compiler definition")
-        if any(flag not in {"-O0", "-O1", "-O2", "-O3", "-g", "--cce-disable-vf-stack-reserved-ubuf"}
-               for flag in self.flags):
-            raise ValueError("unsupported external compiler flag")
+        _validate_macros(self.macros)
+        _validate_flags(self.flags)
         validate_entries(tuple(_METADATA + name for name in self.entries), self.entries)
 
     @property
     def compile_flags(self) -> tuple[str, ...]:
+        has_arch = any(f.startswith(("--npu-arch=", "--cce-aicore-arch=")) for f in self.flags)
+        arch = () if has_arch else ("--npu-arch=dav-3510",)
+        if self.build_kind is BuildKind.SHARED_LIB:
+            has_fpic = "-fPIC" in self.flags
+            has_shared = "-shared" in self.flags
+            return (
+                *arch,
+                "-std=c++20",
+                "-O2",
+                *(("-fPIC",) if not has_fpic else ()),
+                *(("-shared",) if not has_shared else ()),
+                *(f"-I{directory.absolute()}" for directory in self.includes),
+                *(f"-D{macro}" for macro in self.macros),
+                *self.flags,
+                *(("-g", "--cce-enable-sanitizer") if self.mode is BuildMode.SANITIZER else ()),
+            )
+        has_device_only = "--cce-aicore-only" in self.flags
         return (
-            "--npu-arch=dav-3510", "--cce-aicore-only", "-std=c++20", "-O2",
-            "-mllvm", "-cce-aicore-dcpreload-args=false",
+            *arch,
+            *(("--cce-aicore-only",) if not has_device_only else ()),
+            "-std=c++20",
+            "-O2",
+            "-mllvm",
+            "-cce-aicore-dcpreload-args=false",
             *(f"-I{directory.absolute()}" for directory in self.includes),
             *(f"-D{macro}" for macro in self.macros),
             *self.flags,
@@ -340,7 +446,14 @@ def read_depfile(text: str, cwd: Path) -> tuple[Path, ...]:
 
 
 def _run(argv: tuple[str, ...], cwd: Path, deadline: Deadline) -> bytes:
-    completed = run_owned(ProcessSpec(argv, deadline, cwd=cwd, max_capture_bytes=128 * 1024 * 1024))
+    with tempfile.TemporaryDirectory(prefix="mindie-cc-tmp-") as cc_tmp:
+        completed = run_owned(ProcessSpec(
+            argv,
+            deadline,
+            cwd=cwd,
+            env_overrides=(("TMPDIR", cc_tmp), ("TEMP", cc_tmp), ("TMP", cc_tmp)),
+            max_capture_bytes=128 * 1024 * 1024,
+        ))
     if completed.timed_out:
         raise TimeoutError(f"{argv[0]} exceeded the build deadline")
     if (completed.outcome is not OutcomeState.SUCCEEDED or completed.exit_code != 0 or completed.output_errors
@@ -349,8 +462,150 @@ def _run(argv: tuple[str, ...], cwd: Path, deadline: Deadline) -> bytes:
     return completed.stdout
 
 
+def _resolve_cann_executable(name: str) -> str | None:
+    """Resolve compiler/linker from PATH first, then standard Ascend CANN install roots."""
+    found = shutil.which(name)
+    if found is not None:
+        return found
+    roots: list[Path] = []
+    for env_key in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            roots.append(Path(val))
+    ascend_root = Path("/usr/local/Ascend")
+    if ascend_root.is_dir():
+        for fixed in ("cann", "ascend-toolkit/latest"):
+            cand_root = ascend_root / fixed
+            if cand_root.is_dir():
+                roots.append(cand_root)
+        for child in sorted(ascend_root.glob("cann-*"), reverse=True):
+            if child.is_dir():
+                roots.append(child)
+    seen: set[Path] = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for rel in ("bin", "tools/bisheng_compiler/bin"):
+            candidate = root / rel / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+_INVALID_SDK_TOKENS = frozenset({"", "latest", "unknown", "cann", "cann-unknown"})
+_SDK_METADATA_RELPATHS = (
+    Path("ascend_toolkit_install.info"),
+    Path("aarch64-linux") / "ascend_toolkit_install.info",
+    Path("x86_64-linux") / "ascend_toolkit_install.info",
+    Path("compiler") / "version.info",
+    Path("version.info"),
+    Path("runtime") / "version.info",
+)
+
+
+def _normalize_sdk_version(raw: str, *, prefix: str = "cann-") -> str | None:
+    token = raw.strip().strip('"').strip("'")
+    if token.lower() in _INVALID_SDK_TOKENS or not re.search(r"\d", token):
+        return None
+    if token.lower().startswith(("cann-", "bisheng-")):
+        return token
+    return f"{prefix}{token}"
+
+
+def _parse_version_info_file(path: Path) -> str | None:
+    if not path.is_file() or not os.access(path, os.R_OK):
+        return None
+    raw = safe_read_bounded(path, root=path.parent, max_bytes=65536).data
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" in stripped:
+            key, _, val = stripped.partition("=")
+            if key.strip().lower() == "version":
+                normalized = _normalize_sdk_version(val)
+                if normalized is not None:
+                    return normalized
+        elif ":" in stripped:
+            key, _, val = stripped.partition(":")
+            if key.strip().lower().endswith("version"):
+                normalized = _normalize_sdk_version(val)
+                if normalized is not None:
+                    return normalized
+    return None
+
+
+def _version_from_install_root(root: Path) -> str | None:
+    if not root.is_dir():
+        return None
+    for rel in _SDK_METADATA_RELPATHS:
+        found = _parse_version_info_file(root / rel)
+        if found is not None:
+            return found
+    return None
+
+
+def _version_from_compiler_stdout(text: str) -> str | None:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        ver_match = re.search(r"version\s+([0-9][0-9A-Za-z._-]*)", stripped, re.IGNORECASE)
+        if ver_match:
+            ver = ver_match.group(1)
+            commit_match = re.search(r"clang-([0-9a-fA-F]{7,16})", stripped)
+            tag = f"{ver}-{commit_match.group(1)}" if commit_match else ver
+            return _normalize_sdk_version(tag, prefix="bisheng-")
+        num_match = re.search(r"\b(\d+\.\d+(?:\.[0-9A-Za-z]+)*)\b", stripped)
+        if num_match:
+            return _normalize_sdk_version(num_match.group(1), prefix="bisheng-")
+    return None
+
+
+def detect_sdk_identity(*, compiler: str = "bisheng", timeout_s: float = 10.0) -> str:
+    """Resolve versioned CANN SDK identity from the active bisheng install or version metadata."""
+    executable = _resolve_cann_executable(compiler)
+    if executable is None:
+        direct = Path(compiler)
+        if direct.is_file() and os.access(direct, os.X_OK):
+            executable = str(direct.absolute())
+
+    if executable is not None:
+        resolved_bin = Path(executable).resolve()
+        ancestors = tuple(resolved_bin.parents)[:4]
+        for ancestor in ancestors:
+            if ancestor == ancestor.parent:
+                break
+            found = _version_from_install_root(ancestor)
+            if found is not None:
+                return found
+        version_bytes = _run(
+            (str(Path(executable).absolute()), "--version"),
+            resolved_bin.parent,
+            Deadline.from_timeout(timeout_s),
+        )
+        parsed = _version_from_compiler_stdout(version_bytes.decode("utf-8", errors="replace"))
+        if parsed is not None:
+            return parsed
+
+    for env_key in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if not val:
+            continue
+        found = _version_from_install_root(Path(val).resolve())
+        if found is not None:
+            return found
+
+    raise ValueError(
+        "unable to determine versioned CANN SDK identity from bisheng installation or version.info; "
+        "pass --sdk explicitly"
+    )
+
+
 def _tool(name: str, cwd: Path, deadline: Deadline) -> tuple[str, str]:
-    executable = shutil.which(name)
+    executable = _resolve_cann_executable(name)
     if executable is None:
         raise FileNotFoundError(f"missing compiler tool: {name}")
     # Keep argv[0] even when the installed driver is a symlink (ld.lld -> lld).
@@ -495,6 +750,8 @@ def stage_build(request: BuildRequest, stage: Path, deadline: Deadline) -> Build
 
 def compile_device(request: BuildRequest, root: Path, *, timeout_s: float = 60) -> BuildResult:
     """Synchronous target-local path. Leased jobs use stage_build then a separate publish."""
+    if request.build_kind is not BuildKind.DEVICE_ELF:
+        raise ValueError("compile_device requires BuildKind.DEVICE_ELF; use compile_shared_lib for SHARED_LIB")
     cache = root.absolute() / request.mode.value
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private(cache)
@@ -503,6 +760,317 @@ def compile_device(request: BuildRequest, root: Path, *, timeout_s: float = 60) 
         if result.cache_hit:
             return result
         return publish(result.directory, cache, result.artifact)
+
+
+@dataclass(frozen=True, slots=True)
+class SharedLibRequest:
+    source: Path
+    sdk: str
+    mode: BuildMode = BuildMode.RELEASE
+    includes: tuple[Path, ...] = ()
+    macros: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.source.suffix not in {".asc", ".cpp", ".cc"}
+                or not self.sdk.strip() or not isinstance(self.mode, BuildMode)):
+            raise ValueError("expected an Ascend C or C++ source, SDK identity and explicit build mode")
+        _validate_macros(self.macros)
+        _validate_flags(self.flags)
+        if "--cce-aicore-only" in self.flags:
+            raise ValueError("shared library compilation cannot use --cce-aicore-only")
+
+    @property
+    def preprocess_flags(self) -> tuple[str, ...]:
+        has_arch = any(f.startswith(("--npu-arch=", "--cce-aicore-arch=")) for f in self.flags)
+        has_std = any(f.startswith("-std=") for f in self.flags)
+        has_fpic = "-fPIC" in self.flags
+        cleaned = tuple(f for f in self.flags if f != "-shared")
+        return (
+            *(("--npu-arch=dav-3510",) if not has_arch else ()),
+            *(("-std=c++20",) if not has_std else ()),
+            "-O2",
+            *(("-fPIC",) if not has_fpic else ()),
+            *(f"-I{directory.absolute()}" for directory in self.includes),
+            *(f"-D{macro}" for macro in self.macros),
+            *cleaned,
+            *(("-g", "--cce-enable-sanitizer") if self.mode is BuildMode.SANITIZER else ()),
+        )
+
+    @property
+    def compile_flags(self) -> tuple[str, ...]:
+        return (*self.preprocess_flags, "-shared")
+
+
+@dataclass(frozen=True, slots=True)
+class SharedLibArtifact:
+    build_key: str
+    artifact_sha256: str
+    mode: BuildMode
+    sdk: str
+
+    def __post_init__(self) -> None:
+        require_sha256(self.build_key)
+        require_sha256(self.artifact_sha256)
+        if not isinstance(self.mode, BuildMode) or not self.sdk.strip() or self.build_key == self.artifact_sha256:
+            raise ValueError("distinct build and shared-library byte identities required")
+
+    def to_bytes(self) -> bytes:
+        doc = {
+            "schema": "mindie.shared-lib-artifact/1",
+            "build_key": self.build_key,
+            "artifact_sha256": self.artifact_sha256,
+            "mode": self.mode.value,
+            "sdk": self.sdk,
+        }
+        return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> SharedLibArtifact:
+        doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict) or doc.get("schema") != "mindie.shared-lib-artifact/1":
+            raise ValueError("invalid shared-library manifest schema")
+        return cls(
+            build_key=str(doc["build_key"]),
+            artifact_sha256=str(doc["artifact_sha256"]),
+            mode=BuildMode(str(doc["mode"])),
+            sdk=str(doc["sdk"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SharedLibBuildResult:
+    artifact: SharedLibArtifact
+    directory: Path
+    cache_hit: bool
+
+    @property
+    def library(self) -> Path:
+        return self.directory / "kernel.so"
+
+
+def read_shared_lib_artifact(directory: Path, key: str) -> SharedLibArtifact:
+    require_sha256(key)
+    manifest = directory / "manifest.json"
+    lib = directory / "kernel.so"
+    for path in (directory, manifest, lib):
+        _private(path)
+    artifact = SharedLibArtifact.from_bytes(_read(manifest, 1 << 20))
+    if artifact.build_key != key:
+        raise ValueError("cache build key mismatch")
+    data = _read(lib, _MAX_ELF_BYTES)
+    if hashlib.sha256(data).hexdigest() != artifact.artifact_sha256:
+        raise ValueError("cache artifact digest mismatch")
+    info = parse_elf64(data)
+    if info.kind is not ElfKind.HOST:
+        raise ValueError("a linked host ET_DYN shared library is required")
+    return artifact
+
+
+def publish_shared_lib(stage: Path, cache: Path, artifact: SharedLibArtifact) -> SharedLibBuildResult:
+    """Atomically publish a validated private shared-library stage into the cache."""
+    _check_stage(stage, cache)
+    if any(p.name not in {"manifest.json", "kernel.so", "unit.d"} or not p.is_file() or p.is_symlink()
+           for p in stage.iterdir()):
+        raise ValueError("unexpected file in staged shared-library artifact")
+    if read_shared_lib_artifact(stage, artifact.build_key) != artifact:
+        raise ValueError("staged shared-library manifest mismatch")
+    target = cache / artifact.build_key
+    try:
+        stage.rename(target)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+        if read_shared_lib_artifact(target, artifact.build_key) != artifact:
+            raise ValueError("non-deterministic shared library for identical build inputs") from exc
+        return SharedLibBuildResult(artifact, target, True)
+    return SharedLibBuildResult(artifact, target, False)
+
+
+def _shared_lib_build_key(
+    request: SharedLibRequest,
+    preprocessed: bytes,
+    dependencies: tuple[Path, ...],
+    compiler_id: str,
+    environment: tuple[tuple[str, str | None], ...],
+) -> str:
+    if not preprocessed or not dependencies or not compiler_id:
+        raise ValueError("controlled preprocessing and resolved dependencies required")
+    return _framed_sha256((
+        b"mindie.shared-lib/1",
+        _file_identity(request.source),
+        preprocessed,
+        bytes.fromhex(_framed_sha256(_file_identity(p) for p in dependencies)),
+        _strings((compiler_id, request.sdk, request.mode.value)),
+        _strings(request.compile_flags),
+        bytes.fromhex(_framed_sha256(_strings((k,) if v is None else (k, v)) for k, v in environment)),
+    ))
+
+
+def _preprocess_shared_lib(
+    request: SharedLibRequest,
+    stage: Path,
+    compiler: str,
+    compiler_id: str,
+    deadline: Deadline,
+) -> tuple[str, tuple[Path, ...], tuple[Path, ...]]:
+    source = request.source.absolute()
+    dep = stage / "expanded.d"
+    output = _run(
+        (compiler, *request.preprocess_flags, "-E", "-MD", "-MF", str(dep), "-MT", "kernel", str(source)),
+        source.parent,
+        deadline,
+    )
+    resolved = read_depfile(dep.read_text(encoding="utf-8"), source.parent)
+    all_deps: tuple[Path, ...] = resolved
+    expected_compile_deps: tuple[Path, ...] = resolved
+    preprocessed = output
+    # Dual-side bisheng -shared compilation of .asc writes the host-pass depfile to unit.d.
+    if Path(compiler).name == "bisheng" and request.source.suffix == ".asc":
+        host_dep = stage / "expanded_host.d"
+        host_output = _run(
+            (
+                compiler,
+                *request.preprocess_flags,
+                "--cce-host-only",
+                "-E",
+                "-MD",
+                "-MF",
+                str(host_dep),
+                "-MT",
+                "kernel",
+                str(source),
+            ),
+            source.parent,
+            deadline,
+        )
+        host_deps = read_depfile(host_dep.read_text(encoding="utf-8"), source.parent)
+        preprocessed = bytes.fromhex(_framed_sha256((output, host_output)))
+        all_deps = tuple(dict.fromkeys((*resolved, *host_deps)))
+        expected_compile_deps = host_deps
+    env = tuple((k, os.environ.get(k)) for k in _ENV)
+    return _shared_lib_build_key(request, preprocessed, all_deps, compiler_id, env), all_deps, expected_compile_deps
+
+
+def compile_shared_lib(
+    request: SharedLibRequest | BuildRequest,
+    root: Path,
+    *,
+    timeout_s: float = 120.0,
+    compiler: str = "bisheng",
+) -> SharedLibBuildResult:
+    """Compile a bisheng -fPIC -shared .so library into a content-addressed atomic cache."""
+    if isinstance(request, BuildRequest):
+        req = SharedLibRequest(
+            source=request.source,
+            sdk=request.sdk,
+            mode=request.mode,
+            includes=request.includes,
+            macros=request.macros,
+            flags=tuple(f for f in request.flags if f != "--cce-aicore-only"),
+        )
+    else:
+        req = request
+    cache = root.absolute() / "shared_lib" / req.mode.value
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private(cache)
+    deadline = Deadline.from_timeout(timeout_s)
+    with tempfile.TemporaryDirectory(dir=cache, prefix=".stage-") as private:
+        stage = Path(private)
+        _check_stage(stage, cache)
+        cc_path, cc_id = _tool(compiler, stage, deadline)
+        key, deps, _ = _preprocess_shared_lib(req, stage, cc_path, cc_id, deadline)
+        target = cache / key
+        if target.exists():
+            cached = read_shared_lib_artifact(target, key)
+            if (cached.mode, cached.sdk) != (req.mode, req.sdk):
+                raise ValueError("cached shared-library manifest differs from request")
+            return SharedLibBuildResult(cached, target, True)
+        source = req.source.absolute()
+        lib_out = stage / "kernel.so"
+        dep_out = stage / "unit.d"
+        _run(
+            (cc_path, *req.compile_flags, "-MD", "-MF", str(dep_out), "-MT", "kernel", str(source), "-o", str(lib_out)),
+            source.parent,
+            deadline,
+        )
+        key2, deps2, expected_compile_deps2 = _preprocess_shared_lib(req, stage, cc_path, cc_id, deadline)
+        compile_deps = read_depfile(dep_out.read_text(encoding="utf-8"), source.parent)
+        if key2 != key or deps2 != deps or compile_deps != expected_compile_deps2:
+            raise ValueError("compiler inputs changed during shared-library build")
+        data = _read(lib_out, _MAX_ELF_BYTES)
+        info = parse_elf64(data)
+        if info.kind is not ElfKind.HOST:
+            raise ValueError("compiler failed to emit a linked host ET_DYN shared library")
+        artifact = SharedLibArtifact(key, hashlib.sha256(data).hexdigest(), req.mode, req.sdk)
+        (stage / "manifest.json").write_bytes(artifact.to_bytes())
+        (stage / "expanded.d").unlink()
+        (stage / "expanded_host.d").unlink(missing_ok=True)
+        return publish_shared_lib(stage, cache, artifact)
+
+
+def ablation_request(request: BuildRequest, ablation: PipeAblationKind) -> BuildRequest:
+    """Return a BuildRequest with the requested single-pipe ablation macro applied."""
+    if not isinstance(ablation, PipeAblationKind):
+        raise ValueError(f"unsupported pipe ablation kind: {ablation!r}")
+    if any(m.startswith(_PIPE_ABLATION_PREFIX) for m in request.macros):
+        raise ValueError("base request must not predefine MINDIE_DROP_PIPE_* macros")
+    macro = ablation.macro
+    if macro is None:
+        return request
+    return replace(request, macros=(*request.macros, macro))
+
+
+@dataclass(frozen=True, slots=True)
+class PipeAblationVariant:
+    ablation: PipeAblationKind
+    macro: str | None
+    request: BuildRequest
+    result: BuildResult
+
+
+@dataclass(frozen=True, slots=True)
+class PipeAblationMatrix:
+    baseline: PipeAblationVariant
+    variants: tuple[PipeAblationVariant, ...]
+
+    def get(self, ablation: PipeAblationKind) -> PipeAblationVariant:
+        for variant in self.variants:
+            if variant.ablation is ablation:
+                return variant
+        raise KeyError(ablation)
+
+
+def build_pipe_ablation_matrix(
+    request: BuildRequest,
+    root: Path,
+    *,
+    ablations: Sequence[PipeAblationKind] = (
+        PipeAblationKind.DROP_MTE2,
+        PipeAblationKind.DROP_CUBE,
+        PipeAblationKind.DROP_FIXPIPE,
+        PipeAblationKind.DROP_VEC,
+        PipeAblationKind.DROP_MTE3,
+    ),
+    timeout_s: float = 60.0,
+    builder: Callable[[BuildRequest, Path, float], BuildResult] | None = None,
+) -> PipeAblationMatrix:
+    """Build baseline plus selected single-pipe ablation variants into content-addressed cache entries."""
+    build_fn = builder if builder is not None else (lambda req, out, t: compile_device(req, out, timeout_s=t))
+    ordered: list[PipeAblationKind] = [PipeAblationKind.NONE]
+    for kind in ablations:
+        if not isinstance(kind, PipeAblationKind):
+            raise ValueError(f"unsupported pipe ablation kind: {kind!r}")
+        if kind not in ordered:
+            ordered.append(kind)
+    built: list[PipeAblationVariant] = []
+    for kind in ordered:
+        variant_req = ablation_request(request, kind)
+        res = build_fn(variant_req, root, timeout_s)
+        built.append(PipeAblationVariant(kind, kind.macro, variant_req, res))
+    return PipeAblationMatrix(built[0], tuple(built))
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,19 +1085,119 @@ class Diagnostic:
 @dataclass(frozen=True, slots=True)
 class ClangDiagnostics:
     cold_ms: float
-    warm_ms: float
+    warm_ms: float | None
     findings: tuple[Diagnostic, ...]
 
 
-def parse_clangd(log: str, *, cold_ms: float, warm_ms: float) -> ClangDiagnostics:
+def parse_clangd(log: str, *, cold_ms: float, warm_ms: float | None = None) -> ClangDiagnostics:
     """Parse optional compiler-format diagnostics. Empty output is not proof of safety."""
     import math
 
-    if not all(math.isfinite(t) and t >= 0 for t in (cold_ms, warm_ms)):
-        raise ValueError("expected measured cold and warm times")
+    if not (math.isfinite(cold_ms) and cold_ms >= 0):
+        raise ValueError("expected measured cold_ms")
+    if warm_ms is not None and not (math.isfinite(warm_ms) and warm_ms >= 0):
+        raise ValueError("expected measured warm_ms")
     findings = []
     for row in log.splitlines():
         m = re.fullmatch(r"(.+):(\d+):(\d+): (warning|note|error|fatal error): (.+)", row)
         if m:
             findings.append(Diagnostic(m[1], int(m[2]), int(m[3]), m[4], m[5]))
     return ClangDiagnostics(cold_ms, warm_ms, tuple(findings))
+
+
+def syntax_precheck(
+    source: Path,
+    includes: Sequence[Path] = (),
+    macros: Sequence[str] = (),
+    flags: Sequence[str] = (),
+    *,
+    compiler: str | None = None,
+    timeout_s: float = 15.0,
+    measure_warm: bool = False,
+) -> ClangDiagnostics:
+    """Run fast syntax-only validation via bisheng -fsyntax-only (or clangd-ascend if present)."""
+    src = source.absolute()
+    if not src.is_file():
+        raise FileNotFoundError(f"missing source for syntax precheck: {src}")
+    _validate_macros(macros)
+    _validate_flags(flags)
+    if compiler is not None:
+        resolved = _resolve_cann_executable(compiler)
+        if resolved is None:
+            candidate = Path(compiler)
+            if not candidate.is_file():
+                raise FileNotFoundError(f"missing syntax precheck tool: {compiler}")
+            resolved = str(candidate.absolute())
+    else:
+        resolved = _resolve_cann_executable("bisheng") or _resolve_cann_executable("clangd-ascend")
+        if resolved is None:
+            raise FileNotFoundError("missing syntax precheck tool: bisheng or clangd-ascend")
+    tool_name = Path(resolved).name
+    if tool_name.startswith("clangd"):
+        argv: tuple[str, ...] = (resolved, f"--check={src}")
+    elif tool_name == "bisheng":
+        has_arch = any(f.startswith(("--npu-arch=", "--cce-aicore-arch=")) for f in flags)
+        has_std = any(f.startswith("-std=") for f in flags)
+        has_device_only = "--cce-aicore-only" in flags
+        cleaned = tuple(f for f in flags if f != "-shared")
+        argv = (
+            resolved,
+            *(("--npu-arch=dav-3510",) if not has_arch else ()),
+            *(("--cce-aicore-only",) if not has_device_only and "-shared" not in flags else ()),
+            *(("-std=c++20",) if not has_std else ()),
+            "-fsyntax-only",
+            *(f"-I{Path(d).absolute()}" for d in includes),
+            *(f"-D{m}" for m in macros),
+            *cleaned,
+            str(src),
+        )
+    else:
+        has_std = any(f.startswith("-std=") for f in flags)
+        cleaned = tuple(f for f in flags if f not in {"-shared", "--cce-aicore-only"})
+        argv = (
+            resolved,
+            *(("-std=c++20",) if not has_std else ()),
+            "-fsyntax-only",
+            *(f"-I{Path(d).absolute()}" for d in includes),
+            *(f"-D{m}" for m in macros),
+            *cleaned,
+            str(src),
+        )
+    deadline = Deadline.from_timeout(timeout_s)
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="mindie-cc-tmp-") as cc_tmp:
+        completed = run_owned(
+            ProcessSpec(
+                argv,
+                deadline,
+                cwd=src.parent,
+                env_overrides=(("TMPDIR", cc_tmp), ("TEMP", cc_tmp), ("TMP", cc_tmp)),
+                max_capture_bytes=16 * 1024 * 1024,
+            )
+        )
+    cold_ms = (time.perf_counter() - t0) * 1000.0
+    if completed.timed_out:
+        raise TimeoutError(f"{tool_name} exceeded syntax precheck deadline")
+    stderr_text = completed.stderr.decode("utf-8", errors="replace")
+    stdout_text = completed.stdout.decode("utf-8", errors="replace")
+    combined = stderr_text if stderr_text.strip() else stdout_text
+    warm_ms: float | None = None
+    if measure_warm:
+        t1 = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="mindie-cc-tmp-") as cc_tmp:
+            warm_done = run_owned(
+                ProcessSpec(
+                    argv,
+                    deadline,
+                    cwd=src.parent,
+                    env_overrides=(("TMPDIR", cc_tmp), ("TEMP", cc_tmp), ("TMP", cc_tmp)),
+                    max_capture_bytes=16 * 1024 * 1024,
+                )
+            )
+        warm_ms = (time.perf_counter() - t1) * 1000.0
+        if warm_done.timed_out:
+            raise TimeoutError(f"{tool_name} exceeded syntax precheck warm deadline")
+    report = parse_clangd(combined, cold_ms=cold_ms, warm_ms=warm_ms)
+    if completed.exit_code != 0 and not any(f.severity in {"error", "fatal error"} for f in report.findings):
+        raise RuntimeError(f"{tool_name} syntax precheck failed ({completed.exit_code}): {combined[-2048:]}")
+    return report

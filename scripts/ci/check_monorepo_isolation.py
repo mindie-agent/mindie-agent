@@ -16,10 +16,14 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import multiprocessing
+import os
 import sys
+import threading
 import tomllib
 from collections import deque
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from importlib.util import resolve_name
 from pathlib import Path
@@ -292,6 +296,14 @@ def violation(source: str, reference: Reference, legacy: bool) -> str | None:
         if layer == "contracts" and top not in sys.stdlib_module_names:
             return f"contracts may only import stdlib, found {name}"
         if layer == "kernel" and top not in sys.stdlib_module_names:
+            # Target-side NPU harnesses in kernel/target_kit/ run on target workers
+            # and lazily import torch/torch_npu strictly inside execution call sites.
+            if (
+                source.startswith(f"{PACKAGE}.kernel.target_kit.")
+                and reference.lazy
+                and top in {"torch", "torch_npu"}
+            ):
+                return None
             return f"kernel cannot import third-party dependencies, found {name}"
         if layer in LOWER | {"exp", "workflows", "integrations"} | OUTER and top in {
             "torch",
@@ -349,32 +361,41 @@ def reachable(roots: set[str], edges: dict[str, set[str]]) -> set[str]:
     return seen
 
 
-def inspect(
-    root: Path, *, allow_legacy_bridges: bool = False
-) -> tuple[dict[str, object], list[str]]:
-    paths = {module_name(path, root): path for path in production_paths(root)}
-    modules = set(paths)
-    findings = [] if paths else [f"empty production scan under {PACKAGE}/"]
-    if (root / "src").exists() or (root / "src").is_symlink():
-        findings.append("legacy src/ tree exists")
-    if (root / PACKAGE / "bridges").exists() and not allow_legacy_bridges:
-        findings.append("legacy mindie_agent/bridges/ tree exists")
-    edges = {name: module_chain(name, modules) - {name} for name in modules}
-    index = {}
-    for name, path in paths.items():
+def _fork_worker_count(item_count: int) -> int:
+    if item_count < 64 or os.name != "posix" or threading.active_count() > 1:
+        return 1
+    if os.environ.get("MINDIE_CI_SERIAL") == "1":
+        return 1
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return 1
+    return min(16, max(1, os.cpu_count() or 1))
+
+
+_FORK_INSPECT_STATE: tuple[Path, set[str], bool] | None = None
+
+
+def _inspect_module_chunk(
+    items: list[tuple[str, Path]],
+) -> list[tuple[str, list[str], set[str], dict[str, object]]]:
+    assert _FORK_INSPECT_STATE is not None
+    root, modules, allow_legacy_bridges = _FORK_INSPECT_STATE
+    out: list[tuple[str, list[str], set[str], dict[str, object]]] = []
+    for name, path in items:
         relative = path.relative_to(root).as_posix()
+        item_findings: list[str] = []
+        edge_set = module_chain(name, modules) - {name}
         if domain(name) not in ALLOWED.keys() | OUTER | {"bridges"}:
-            findings.append(f"{relative}: undeclared production layer {domain(name)}")
+            item_findings.append(f"{relative}: undeclared production layer {domain(name)}")
         try:
             tree = ast.parse(path.read_bytes(), filename=relative)
             for node in ast.walk(tree):
                 if is_timer_probe(node):
-                    findings.append(f"{relative}:{node.lineno}: timer __dict__ measure probe")
+                    item_findings.append(f"{relative}:{node.lineno}: timer __dict__ measure probe")
             refs = set(references(tree, name, path, modules))
         except TimeoutError:
             raise
         except (OSError, SyntaxError, ValueError, ImportError) as exc:
-            findings.append(f"{relative}: {exc}")
+            item_findings.append(f"{relative}: {exc}")
             refs = set()
         for ref in sorted(
             refs,
@@ -382,14 +403,61 @@ def inspect(
         ):
             error = violation(name, ref, allow_legacy_bridges)
             if error:
-                findings.append(f"{relative}:{ref.line}: {error}")
+                item_findings.append(f"{relative}:{ref.line}: {error}")
             if ref.executable:
-                edges[name].update(module_chain(ref.target, modules) - {name})
-        index[name] = {
-            "path": relative,
-            "imports": sorted({ref.target for ref in refs}),
-            "runtime_edges": sorted(edges[name]),
-        }
+                edge_set.update(module_chain(ref.target, modules) - {name})
+        out.append((
+            name,
+            item_findings,
+            edge_set,
+            {
+                "path": relative,
+                "imports": sorted({ref.target for ref in refs}),
+                "runtime_edges": sorted(edge_set),
+            },
+        ))
+    return out
+
+
+def inspect(
+    root: Path, *, allow_legacy_bridges: bool = False
+) -> tuple[dict[str, object], list[str]]:
+    global _FORK_INSPECT_STATE
+    paths = {module_name(path, root): path for path in production_paths(root)}
+    modules = set(paths)
+    findings = [] if paths else [f"empty production scan under {PACKAGE}/"]
+    if (root / "src").exists() or (root / "src").is_symlink():
+        findings.append("legacy src/ tree exists")
+    if (root / PACKAGE / "bridges").exists() and not allow_legacy_bridges:
+        findings.append("legacy mindie_agent/bridges/ tree exists")
+    edges: dict[str, set[str]] = {}
+    index: dict[str, dict[str, object]] = {}
+    items = list(paths.items())
+    workers = _fork_worker_count(len(items))
+    prev_state = _FORK_INSPECT_STATE
+    _FORK_INSPECT_STATE = (root, modules, allow_legacy_bridges)
+    try:
+        if workers > 1:
+            chunks = [items[idx::workers] for idx in range(workers)]
+            chunks = [chunk for chunk in chunks if chunk]
+            ctx = multiprocessing.get_context("fork")
+            by_name: dict[str, tuple[list[str], set[str], dict[str, object]]] = {}
+            with ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as pool:
+                for chunk_rows in pool.map(_inspect_module_chunk, chunks):
+                    for name, item_findings, edge_set, entry in chunk_rows:
+                        by_name[name] = (item_findings, edge_set, entry)
+            for name, _ in items:
+                item_findings, edge_set, entry = by_name[name]
+                findings.extend(item_findings)
+                edges[name] = edge_set
+                index[name] = entry
+        else:
+            for name, item_findings, edge_set, entry in _inspect_module_chunk(items):
+                findings.extend(item_findings)
+                edges[name] = edge_set
+                index[name] = entry
+    finally:
+        _FORK_INSPECT_STATE = prev_state
     roots = entry_points(root) & modules
     if paths and not roots:
         findings.append("no production entry roots found")

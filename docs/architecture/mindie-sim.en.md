@@ -55,6 +55,7 @@ All simulation, counterfactual comparisons, and primal-dual lower-bound certific
 - **Multi-Pipe Execution & Shared Pipe Modes**: Models `Cube` (matrix engines), `Vector` (SIMD vector pipes), `MTE1` / `MTE2` / `MTE3` (data movement engines), `Fixpipe` (accumulator quant/dequant writeback), `Scalar`, `AICPU`, `SDMA`, and the `STARS` hardware descriptor queue (separating idle-to-busy first-issue latency from minimum kernel completion floors). `Device.service_modes` maps register-issue slots and UB-to-UB copies onto shared physical vector pipes rather than treating them as unbounded independent resources.
 - **On-Chip Memory & Directional Sector-Interval L2 Residency**: Enforces `L1 Buffer`, `L0A`, `L0B`, `L0C`, and `UB` capacity ceilings across full and tail tiles; `prediction/runtime/{memory_physics,l2_residency,engine_submit}.py` tracks directional (`read`/`write`) `(die, allocation, version, sector_interval)` residency across `L2 Cache`, charging blocking first-line HBM round-trip latency (RTT) strictly upon proven cold read misses at task admission.
 - **Host PCIe / Root-Complex DMA Modeling**: For weight prefetching, KV offloading, and `Engram` table lookups, `prediction/offload/policy.py` tracks full-duplex `H2D`/`D2H` per-die channels alongside shared `RootComplexKey` ceilings, keeping calibrated service rates distinct from physical PCIe bus limits.
+- **Engram and PLE table placement** follows `opt.engram_cpu_offload`. Set it to `true` for host memory or `false` for device HBM. Scales move with the table. Gates and projections stay on the device. When omitted, Sim keeps BF16 and host FP8 tables on the host and device INT8 and MXFP8 tables on the device. `predict` and `sweep` use the same placement to calculate per-device weights and HBM headroom.
 
 ### 2.2 Four-Tier Interconnect Hierarchy & Exact-Payload Collectives
 
@@ -288,6 +289,7 @@ The Sim pre-gate (`scripts/ci/check_sim_hub_dag.py --phase all --strict-leaf-pur
     {
       "id": "L1_HW_PRIM_ABI",
       "layer": "L1",
+      "interface": "The sealed ABI matrices distinguish scale-free BF16 Engram gathers from INT8 and MXFP8 gathers with a scale plane.",
       "selectors": [
         "mindie_agent/sim/backends/**",
         "mindie_agent/sim/primitives/**",

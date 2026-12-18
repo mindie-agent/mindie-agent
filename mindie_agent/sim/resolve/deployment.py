@@ -32,6 +32,7 @@ from mindie_agent.contracts.stage_e_admission import (
 from mindie_agent.core.memo_scope import IdentityKey
 from mindie_agent.sim.backends import parse_hardware
 from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS
+from mindie_agent.sim.catalog.qwen4_components import is_qwen4_exp_ple
 from mindie_agent.sim.feature_mechanisms import (
     GDN_CHUNK32_TOKENS,
     MECHANISM_CATALOG,
@@ -398,6 +399,8 @@ def _build_stack_options(
     ]
     if is_set(scenario.spec.opt.multistream_shared_expert):
         requested.append(("multistream_overlap_shared_expert", scenario.spec.opt.multistream_shared_expert))
+    if is_set(scenario.spec.opt.engram_cpu_offload):
+        requested.append(("engram_cpu_offload", scenario.spec.opt.engram_cpu_offload))
     effective: list[tuple[str, StackValue]] = [
         ("enable_fused_mc2", mc.effective_fused_mc2), ("multistream_overlap_shared_expert", mc.multistream_shared_expert),
         ("enable_mlapo", mc.mlapo_enabled), ("sp", scenario.parallel.sp),
@@ -405,6 +408,8 @@ def _build_stack_options(
         ("kv_block_size", scenario.block_geometry.allocator_block_size),
         ("index_kernel_block_size", scenario.block_geometry.kernel_block_size),
     ]
+    if scenario.model_traits.has_engram:
+        effective.append(("engram_cpu_offload", scenario.weight_layout.engram_cpu_offload))
     if is_set(scenario.spec.opt.enable_super_kernel):
         sk_flag = bool(scenario.spec.opt.enable_super_kernel)
         requested.append(("enable_super_kernel", sk_flag))
@@ -574,6 +579,10 @@ def _build_deployment(key: IdentityKey[ResolvedScenario]) -> Deployment:
         force_eplb_mode=force_plan.mode, force_eplb_transport=force_plan.transport,
         moe_comm_mode=force_plan.transport if force_plan.enabled else mc.moe_comm_mode,
         enable_shared_expert_dp=par.shared_expert_dp,
+        # Share the TP shard across local DP/PCP peers without changing runner I/O or capture.
+        engram_dp_shared_memory=(
+            scenario.weight_layout.engram_cpu_offload and par.dp * par.pcp > 1 and not is_qwen4_exp_ple(model.engram)
+        ),
         enable_sfa_dcp_sharded_indexer=(
             Slot.of(mc.sfa_dcp_sharded_indexer)
             if is_set(scenario.spec.opt.sfa_dcp_sharded_indexer)
@@ -613,6 +622,7 @@ def _build_deployment(key: IdentityKey[ResolvedScenario]) -> Deployment:
         max_num_seqs=scenario.capacity.max_num_seqs, max_model_len=scenario.capacity.max_model_len,
         kv_block_size=scenario.block_geometry.allocator_block_size,
         gpu_memory_utilization=scenario.capacity.gpu_memory_utilization, parallel=schema_parallel,
+        engram_cpu_offload=scenario.weight_layout.engram_cpu_offload,
         async_scheduling=resolve_or(scenario.spec.workload.async_scheduling, False),
         prefix_cache_mode=modes.PrefixCache.SHARED.value if scenario.serving.prefix_cache else modes.PrefixCache.PRIVATE.value,
         pp_layer_partition=Slot.of(par.pp_layer_partition) if par.pp > 1 else EMPTY_SLOT,
@@ -726,6 +736,8 @@ def read_case_contract(case: Case, request: StepRequest) -> ScenarioContract:
     req_mech: dict[str, StackValue] = {}
     default_rev = StackReleasePin.IDEAL_TARGET.value if stack_id == StackReleasePin.IDEAL_TARGET.value else f"{stack_id}@{track}"
     eff_mech: dict[str, StackValue] = {"stack_revision": rt.stack_version or default_rev}
+    if model.engram.present:
+        eff_mech["engram_cpu_offload"] = rt.engram_cpu_offload
     if "sequence_parallel" in rt.kernels or rt.sharding_overrides.enable_flashcomm1:
         req_mech["sp"] = eff_mech["sp"] = True
         eff_mech["enable_flashcomm1"] = rt.sharding_overrides.enable_flashcomm1

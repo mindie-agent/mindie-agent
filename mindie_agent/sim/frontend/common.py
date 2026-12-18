@@ -77,7 +77,7 @@ from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.schema.workload import RequestView
 
-from .modes import CaptureMode, EngramStorage, ExplainStage, StepKind
+from .modes import CaptureMode, ExplainStage, StepKind
 
 ExplainLayerName = Literal["spec_field", "policy_decision", "logical_op"]
 CompiledExplainStage = Literal["spec_field", "policy_decision", "logical_op", "physical_kernel"]
@@ -418,16 +418,11 @@ def emit_layer_ple_ops(
     eff_quant = rctx.model.quant.value if rctx.model.quant.present else QuantSpec(name=rctx.model.weight_dtype)
     if "ple_proj" not in eff_quant.exclusions:
         eff_quant = replace(eff_quant, exclusions=(*eff_quant.exclusions, "ple_proj"))
-    eff_runtime = (
-        replace(rctx.runtime, engram_cpu_offload=True)
-        if not rctx.runtime.engram_cpu_offload and engram.storage_mode == EngramStorage.DEVICE_BF16
-        else rctx.runtime
-    )
     raw_nodes, last_id = lower_ple_logical(
         prefix=lctx.prefix, plan=lctx.plan, stage=lctx.stage, deps=hidden_in.producer,
-        model=rctx.model, parallel=eff_runtime.parallel, quant=eff_quant,
+        model=rctx.model, parallel=rctx.runtime.parallel, quant=eff_quant,
         mode=rctx.role, padded_tokens=tokens, views=rctx.views,
-        runtime=Slot.of(eff_runtime), capture_intent=Slot.of(rctx.capture_intent),
+        runtime=Slot.of(rctx.runtime), capture_intent=Slot.of(rctx.capture_intent),
     )
     hc_mult = max(1, int(lctx.plan.hc_mult or 1))
     out_shape = (tokens, hc_mult * rctx.model.hidden_size)

@@ -617,7 +617,9 @@ def _q_draft_scatter(e: _QEnv, s: _QS) -> _QS:
 def _prim_declared(e: _QEnv, s: _QS) -> _QS:
     nat = e.node.execution.lowering.native_implementation.value
     aid, dt = nat.abi_id.value_or(s.abi_id), node_dtype(e.node)
-    motif = next((r.graph_motif for r in e.snap.entries if aid in {r.symbol_or_kernel, r.abi_id}), s.motif)
+    # CANN entries such as Embedding can serve several motifs. Keep the
+    # caller's semantic kind when the registry has no more specific motif.
+    motif = next((r.graph_motif for r in e.snap.entries if r.graph_motif and aid in {r.symbol_or_kernel, r.abi_id}), s.motif)
     inputs = _t.native_input_ports(nat, dt)
     if (aid in {cann_symbols.SparseAttnSharedkv, cann_symbols.SparseAttnSharedkvMetadata}
             or e.node.execution.recurrent.state_contract.text_or("") in {"commit_plan", "conv_compact", "commit"}):

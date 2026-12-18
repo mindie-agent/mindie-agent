@@ -19,7 +19,7 @@ from typing import Final, Literal, Protocol, TypeAlias, TypeGuard, TypeVar, get_
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.ir.types import MeshAxisName
-from mindie_agent.sim.hub.abi.types import QuantizedLookupPorts, native_index_port
+from mindie_agent.sim.hub.abi.types import engram_lookup_ports, native_index_port
 from mindie_agent.sim.hub.graph_rewrite import (
     ATTN_RES_INPUTS as ATTN_RES_INPUTS,
 )
@@ -550,9 +550,11 @@ def native_tensor_port(tensor: _od.TensorGeometry, dtype: str) -> PortSig:
 
 def native_input_ports(call: _od.NativeCallDeclaration, dtype: str) -> AbiPorts:
     ports = tuple(native_tensor_port(tensor, dtype) for tensor in call.inputs)
+    if call.abi_id.text_or("") == cann_symbols.Embedding:
+        return tuple(replace(p, quant_mode="none") if p.role == "indices" else p for p in ports)
     if call.abi_id.text_or("") != _ls.SpecializedVectorAbi.ENGRAM_INT8_LOOKUP:
         return ports
-    return QuantizedLookupPorts.from_ports(ports).project()
+    return engram_lookup_ports(ports)
 
 
 def same_rank_value(left: _T, right: _T) -> bool:

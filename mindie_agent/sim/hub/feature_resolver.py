@@ -522,6 +522,9 @@ def _feature_facts(
     return _FeatureFacts(caps, frozenset(attention_weights))
 
 
+_UNSPECIFIED_BOOL_OVERRIDE: Override[bool] = Override()
+
+
 def _initial_states(
     explicit: Mapping[str, Override[bool]],
     active_bindings: Mapping[str, ManifestBinding],
@@ -530,7 +533,8 @@ def _initial_states(
     states: dict[str, ResolvedFeatureState] = {}
     for feature in sorted(set(explicit) | set(active_bindings) | exclusions):
         binding = active_bindings.get(feature)
-        value: Override[bool] = explicit[feature] if feature in explicit else Override()
+        explicit_value = explicit.get(feature)
+        value = explicit_value if explicit_value is not None else _UNSPECIFIED_BOOL_OVERRIDE
         source: FeatureSourceLayer
         if feature in exclusions:
             enabled, source = False, "exclude_optimizations"

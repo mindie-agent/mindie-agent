@@ -113,7 +113,7 @@ MAX_RES_DYNAMIC = 65536
 _PREP_CACHE_MAX = 2048
 _AUTO_CHURN_MIN_CALLS = 512
 #: Amortize callback handbacks regardless of the number of resources.
-_AUTO_CHURN_MIN_STEPS_PER_CALL = 4.0
+_AUTO_CHURN_MIN_STEPS_PER_CALL = 1.5
 #: Stop re-arming ``auto`` when repeated handbacks average too few C steps/call.
 _THRASH_HANDBACK_LIMIT = 4
 _THRASH_MIN_STEPS_PER_CALL = 8
@@ -520,7 +520,7 @@ class NativeBackend:
         return can_rearm(self, engine)
     def _hybrid_allowed(self, engine: NativeRuntime) -> bool:
         return (
-            self.mode == "auto"
+            self.mode in ("auto", "c")
             and engine._trace_maxlen == 0
             and not engine._periodic_runs
         )
@@ -1137,12 +1137,17 @@ class NativeBackend:
             return
         self.disable(engine, self._mixed_reason())
         self.made_progress = True
-    def _sync_counters(self, engine: NativeRuntime, *, full: bool = False) -> None:
+    def _sync_counters(self, engine: NativeRuntime, *, full: bool = False, nstart: int = 0) -> None:
         if not self.arena.present:
             return
+        extra_seqs = (
+            tuple(seq for seq, _ in self.arena.value.starts(nstart))
+            if (not full and nstart > 0 and (engine._hbm_acct_live or engine._delivery_live))
+            else ()
+        )
         if engine._hbm_acct_live:
             from .accel_terms import sync_native_hbm_accounting
-            sync_native_hbm_accounting(self, engine)
+            sync_native_hbm_accounting(self, engine, extra_seqs=extra_seqs, full=full)
         busy, serv = self.arena.value.counters_raw()
         acct = engine._hbm_accounting_serviced
         names = self.res_names
@@ -1165,7 +1170,7 @@ class NativeBackend:
                 eng_serv[name] = serv[i]
         if engine._delivery_live:
             from .accel_terms import sync_native_deliveries
-            sync_native_deliveries(self, engine)
+            sync_native_deliveries(self, engine, extra_seqs=extra_seqs, full=full)
     def _apply_prefix(self, engine: NativeRuntime, error: KernelFault) -> None:
         """publish the kernel-accepted prefix of a failing epoch."""
         if not error.prefix.present:
@@ -1393,7 +1398,7 @@ class NativeBackend:
             self.native_steps += steps
             engine.now, engine.advance_steps = now, engine.advance_steps + steps
             if steps > 0:
-                self._sync_counters(engine)
+                self._sync_counters(engine, nstart=nstart)
             self._apply(engine, nstart, ncomp)
             if boundary == B_OUTPUT and self.enabled:
                 steps += drain_output(self, engine)
@@ -1530,7 +1535,7 @@ class NativeBackend:
             self.native_epochs_executed += 1
         engine.now, engine.advance_steps = now, engine.advance_steps + steps
         if steps > 0:
-            self._sync_counters(engine)
+            self._sync_counters(engine, nstart=nstart)
         obs_prog = _at.drain_obs_bridge(self, engine)
         callback_boundary = self._apply(engine, nstart, ncomp) and boundary == B_CALLBACK
         if callback_boundary:

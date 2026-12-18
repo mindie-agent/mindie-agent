@@ -132,6 +132,33 @@ _SOC_LINE_RE = re.compile(r"(?i)chip\s+name\s*:\s*(\S+)")
 _SAFE_MOUNT_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
 
 
+_OPT_MINDIE_FINGERPRINT_PARTS: tuple[tuple[str, ...], ...] = (
+    ("coord", "container_provision.py"),
+    ("remote", "api.py"),
+    ("_guides", "replay.md"),
+)
+
+
+def _local_mindie_fingerprint() -> str:
+    """Compute a deterministic 12-hex content digest of key coordinator package files."""
+    pkg_dir = Path(__file__).resolve().parents[1]
+    h = hashlib.sha256()
+    for parts in _OPT_MINDIE_FINGERPRINT_PARTS:
+        rel = "/".join(parts)
+        fp = pkg_dir.joinpath(*parts)
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        try:
+            if fp.is_file():
+                h.update(fp.read_bytes())
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            record_degraded("local_mindie_fingerprint_read_failed", f"{rel}: {type(exc).__name__}")
+        h.update(b"\x00")
+    return h.hexdigest()[:12]
+
+
 def _validate_extra_mounts(mounts: Sequence[str]) -> tuple[str, ...]:
     """Validate repeatable HOST:CONTAINER[:ro|rw] bind mount specs (fail-closed)."""
     validated: list[str] = []
@@ -715,6 +742,24 @@ def build_provision_script(
         if spec.device_test else ""
     )
 
+    local_digest = _local_mindie_fingerprint()
+    # Check remote /opt/mindie-agent presence & fingerprint parity against coordinator
+    mindie_drift_snippet = (
+        'REMOTE_MINDIE_STATUS="missing"; REMOTE_MINDIE_DIGEST=""\n'
+        'if [ -d /opt/mindie-agent/mindie_agent ]; then\n'
+        '  REMOTE_MINDIE_DIGEST=$(python3 -I - <<\'MINDIE_DIG_EOF\' 2>/dev/null || true\n'
+        "import hashlib,os\n"
+        "h=hashlib.sha256()\n"
+        f"for parts in {_OPT_MINDIE_FINGERPRINT_PARTS!r}:\n"
+        " r='/'.join(parts); p='/opt/mindie-agent/mindie_agent/'+r; h.update(r.encode()+b'\\0')\n"
+        " if os.path.isfile(p): h.update(open(p,'rb').read())\n"
+        " h.update(b'\\0')\n"
+        "print(h.hexdigest()[:12])\n"
+        "MINDIE_DIG_EOF\n"
+        "  )\n"
+        f'  if [ "$REMOTE_MINDIE_DIGEST" = {shlex.quote(local_digest)} ]; then REMOTE_MINDIE_STATUS="matched"; else REMOTE_MINDIE_STATUS="stale"; fi\n'
+        "fi\n"
+    )
     script = (
         "#!/bin/sh\n"
         "# MindIE Offline Container Provision (<10 KiB, default docker_exec: 0 sshd, 0 apt/yum)\n"
@@ -738,6 +783,7 @@ def build_provision_script(
         " /etc/hccl_rootinfo.json /etc/hixlep;"
         ' do [ -e "$p" ] && MOUNT_ARGS="$MOUNT_ARGS -v $p:$p:ro"; done\n'
         '[ -d /opt/mindie-agent/mindie_agent ] && MOUNT_ARGS="$MOUNT_ARGS -v /opt/mindie-agent:/opt/mindie-agent:ro"\n'
+        f"{mindie_drift_snippet}"
         f"{extra_mount_lines}"
         # shellcheck: intentional word splitting on MOUNT_ARGS / priv_flags
         'CID=$(docker run --name "$CNAME" --detach --network host --shm-size "$SHM" '
@@ -789,12 +835,12 @@ def build_provision_script(
         # Emit structured JSON sentinel
         'printf \'%s{"success":true,"container_id":"%s","container_name":"%s","python_path":"%s",'
         '"smoke_verified":%s,"ssh_port":%s,"ccache_dir":"%s","compile_cache_root":"%s",'
-        '"pip_constraint_file":"%s"}\\n\' '
+        '"pip_constraint_file":"%s","remote_mindie_status":"%s","remote_mindie_digest":"%s"}\\n\' '
         f"'{_JSON_SENTINEL}' \"$CID\" \"$CNAME\" \"$PY_PATH\" "
         '"$([ "$SMOKE_OK" = "1" ] && echo true || echo false)" '
         "null "
         f'"{DEFAULT_CCACHE_CONTAINER_DIR}" "{DEFAULT_COMPILE_CACHE_CONTAINER_DIR}" '
-        f'"{PIP_CONSTRAINT_PATH}"\n'
+        f'"{PIP_CONSTRAINT_PATH}" "$REMOTE_MINDIE_STATUS" "$REMOTE_MINDIE_DIGEST"\n'
         "trap - 0 HUP INT TERM\n"
     )
 
@@ -1151,6 +1197,22 @@ def provision_container(
         )
     else:
         unconfirmed, warning = (False, None)
+    remote_mindie_status = str(payload.get("remote_mindie_status", "")).strip()
+    remote_mindie_digest = str(payload.get("remote_mindie_digest", "")).strip()
+    drift_warn: str | None = None
+    if remote_mindie_status == "missing":
+        drift_warn = (
+            f"/opt/mindie-agent is missing on {rec.alias}; container {container_name} lacks mounted "
+            "mindie-agent CLI and kernel templates. Sync /opt/mindie-agent to enable them."
+        )
+    elif remote_mindie_status == "stale":
+        local_digest = _local_mindie_fingerprint()
+        drift_warn = (
+            f"/opt/mindie-agent on {rec.alias} (digest={remote_mindie_digest or 'unknown'}) differs from "
+            f"coordinator (digest={local_digest}); sync /opt/mindie-agent so container guides/templates match."
+        )
+    if drift_warn:
+        warning = f"{warning}; {drift_warn}" if warning else drift_warn
     _persist_preflight_metadata_honestly(
         rec.alias, preflight, machines_path=effective_path, config_home=config_home
     )

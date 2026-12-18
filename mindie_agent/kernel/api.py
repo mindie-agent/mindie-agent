@@ -41,6 +41,7 @@ from mindie_agent.contracts.kernel import (
     RegionSpec,
     ScheduleCandidate,
     SiliconTier,
+    SplitKReductionSpec,
     StageTiming,
     StepBinding,
     SublayerKind,
@@ -51,6 +52,29 @@ from mindie_agent.contracts.kernel import (
     Verdicts,
 )
 from mindie_agent.contracts.reconciliation import ExpectedStepPlan, ObservedKernelRecord
+from mindie_agent.kernel.diagnostics import (
+    BiuPipeMetrics,
+    BiuPipeSummary,
+    CycleSpanSummary,
+    FaultDiagnosisReport,
+    FaultPcRecord,
+    OptimizationHint,
+    PcSourceMapper,
+    PhaseCycleStats,
+    PipeAblationReport,
+    PipeAblationSample,
+    PipeMarginalCost,
+    SymbolizedFault,
+    SymbolizedFrame,
+    analyze_cycle_ring_records,
+    analyze_cycle_spans,
+    analyze_pipe_ablation,
+    diagnose_fault_log,
+    extract_fault_pcs,
+    parse_biu_perf_db,
+    symbolize_device_fault,
+    symbolize_pcs,
+)
 from mindie_agent.kernel.evaluate import (
     MIN_FUSION_CAPTURE_EFFICIENCY,
     MIN_LINEARITY_NEIGHBOR_RATIO,
@@ -62,27 +86,22 @@ from mindie_agent.kernel.evaluate import (
     evaluate_overlap,
     evaluate_schedules,
     evaluate_silicon,
+    evaluate_silicon_decoupled,
     evaluate_stride_diagnostic,
     evaluate_sublayer_dispatch,
+    evaluate_universal_bench,
 )
-from mindie_agent.kernel.target_kit import (
-    NATIVE_SOURCE_NAMES,
-    LauncherBuildResult,
-    LinearitySweepSummary,
-    SlotBoundaryCheck,
-    SpeculativeStepCase,
-    StatefulParityReport,
-    StrideBenchmarkInputs,
-    build_2d_grid,
-    compile_native_launcher,
-    native_source_dir,
-    packaged_native_sources,
-    run_linearity_sweep,
-    run_three_way_stride_diagnostic,
-    target_kit_dir,
-    verify_slot_addressing_64bit,
-    verify_speculative_state_outcomes,
+from mindie_agent.kernel.motif_generator import (
+    MAX_TRITON_SAFE_BLOCK_SIZE,
+    SUPPORTED_MOTIFS,
+    ArchTarget,
+    MotifKind,
+    MotifProjectResult,
+    generate_motif_project,
+    resolve_arch_target,
+    resolve_motif_kind,
 )
+from mindie_agent.kernel.target_kit import target_kit_dir
 
 
 def evaluate_physics(
@@ -98,6 +117,7 @@ def evaluate_physics(
     sublayer_kind: SublayerKind | None = None,
     sublayer_dispatches: Sequence[BlockKernelDispatch] = (),
     sublayer_cuts: Sequence[KernelCutSpec] = (),
+    split_k_spec: SplitKReductionSpec | None = None,
 ) -> PhysicsReport:
     """Evaluate every mandatory gate, preserving simultaneous failures for the worker."""
     if (sublayer_kind is None) != (not sublayer_dispatches):
@@ -121,46 +141,75 @@ def evaluate_physics(
         evaluate_linearity(linearity_points, min_neighbor_ratio=min_neighbor_ratio)
         if linearity_points else None
     )
+    effective_split_k = split_k_spec
+    if effective_split_k is None:
+        split_cuts = [cut for cut in sublayer_cuts if cut.justification == "split_k_reduction"]
+        if len(split_cuts) == 1:
+            effective_split_k = split_cuts[0].to_split_k_spec()
+    l_star_us = silicon.measured_us / silicon.headroom_x if silicon.headroom_x > 0.0 else 0.0
     return PhysicsReport(
         target, silicon,
-        evaluate_overlap(stage_timings_us, global_barrier_count, total_measured_us,
-                         min_overlap=min_overlap, fused=scope is KernelScope.MEGAKERNEL),
+        evaluate_overlap(
+            stage_timings_us,
+            global_barrier_count,
+            total_measured_us,
+            min_overlap=min_overlap,
+            fused=scope is KernelScope.MEGAKERNEL,
+            l_star_us=l_star_us,
+            split_k_spec=effective_split_k,
+        ),
         evaluate_microkernel(kind, microkernel), evaluate_schedules(schedules),
         fusion_capture=fusion, linearity=linearity, sublayer_dispatch=sublayer_dispatch,
     )
 
 
 __all__ = (
-    "NATIVE_SOURCE_NAMES",
+    "MAX_TRITON_SAFE_BLOCK_SIZE",
+    "SUPPORTED_MOTIFS",
+    "ArchTarget",
+    "BiuPipeMetrics",
+    "BiuPipeSummary",
+    "CycleSpanSummary",
     "Eligibility",
+    "FaultDiagnosisReport",
+    "FaultPcRecord",
     "LaunchCount",
-    "LauncherBuildResult",
-    "LinearitySweepSummary",
-    "SlotBoundaryCheck",
-    "SpeculativeStepCase",
-    "StatefulParityReport",
-    "StrideBenchmarkInputs",
-    "build_2d_grid",
+    "MotifKind",
+    "MotifProjectResult",
+    "OptimizationHint",
+    "PcSourceMapper",
+    "PhaseCycleStats",
+    "PipeAblationReport",
+    "PipeAblationSample",
+    "PipeMarginalCost",
+    "SymbolizedFault",
+    "SymbolizedFrame",
+    "analyze_cycle_ring_records",
+    "analyze_cycle_spans",
+    "analyze_pipe_ablation",
     "byte_range",
     "check_capacity",
     "check_regions",
     "check_sync",
-    "compile_native_launcher",
     "count_launches",
+    "diagnose_fault_log",
     "eligibility",
     "evaluate_fusion_capture",
     "evaluate_linearity",
     "evaluate_physics",
+    "evaluate_silicon_decoupled",
     "evaluate_stride_diagnostic",
     "evaluate_sublayer_dispatch",
-    "native_source_dir",
-    "packaged_native_sources",
-    "run_linearity_sweep",
-    "run_three_way_stride_diagnostic",
+    "evaluate_universal_bench",
+    "extract_fault_pcs",
+    "generate_motif_project",
+    "parse_biu_perf_db",
+    "resolve_arch_target",
+    "resolve_motif_kind",
+    "symbolize_device_fault",
+    "symbolize_pcs",
     "target_kit_dir",
     "verdicts",
-    "verify_slot_addressing_64bit",
-    "verify_speculative_state_outcomes",
 )
 
 

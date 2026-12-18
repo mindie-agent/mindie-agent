@@ -710,6 +710,7 @@ def _sharding(value: JsonValue, path: str) -> RuntimeShardingOverrides:
         force_eplb_transport=row.choice("force_eplb_transport", _EPLB_TRANSPORTS),
         enable_ep_alltoall=row.flag("enable_ep_alltoall"),
         ep_ranks_per_node=row.integer("ep_ranks_per_node"),
+        engram_dp_shared_memory=row.flag("engram_dp_shared_memory"),
         kda_parallel_axis=row.choice("kda_parallel_axis", _KDA_AXES),
         kda_pcp_head_sharding=row.optional("kda_pcp_head_sharding", _flag),
         all2all_backend=row.text("all2all_backend"),

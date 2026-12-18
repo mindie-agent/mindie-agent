@@ -98,6 +98,53 @@ ON_DEMAND_SKILL_NAMES: tuple[str, ...] = ("mindie-swarm",)
 ALL_SKILL_NAMES: tuple[str, ...] = ("mindie-agent", *ON_DEMAND_SKILL_NAMES)
 MANUAL_ONLY_SKILL_NAMES: frozenset[str] = frozenset({"mindie-swarm"})
 _DISABLE_MODEL_INVOCATION_HOSTS: frozenset[str] = frozenset({"agy", "cc", "wb", "dsh", "zcode", "omp"})
+_HOST_SWARM_LIFECYCLE_HINTS: dict[HostId, str] = {
+    "codex": (
+        "Spawn with `spawn_agent`, collect with `wait`, and **call `close_agent` immediately** "
+        "after verifying a finished or pruned worker's artifacts so active thread slots (default cap 6) "
+        "stay free for next-wave kernel/architecture workers; run long shell jobs in-turn or inside workers."
+    ),
+    "agy": (
+        "Delegate via `invoke_subagent` (zero-polling reactive wakeup), run long remote CLI/lease commands "
+        "via `run_command`, and retire finished or pruned workers via `manage_subagents(Action=\"kill\", ConversationIds=[...])` "
+        "(or `swarm(action=\"kill\", name=...)` in `/swarm`, landing/verifying edits first) to reclaim worker slots."
+    ),
+    "cc": (
+        "Launch fresh wave workers via `Agent`/`Task` (slots reclaim automatically on return; send `shutdown_request` "
+        "to retire idle Agent Team members once deliverables are verified) and run long remote CLI/lease jobs via "
+        "`Bash(run_in_background=True)` for automatic wakeup without polling."
+    ),
+    "zcode": (
+        "Launch fresh wave workers via `Agent`/`Task` (slots reclaim automatically on return; shut down finished team "
+        "workers once deliverables are verified) and run long remote CLI/lease jobs via `Bash(run_in_background=True)` "
+        "for automatic zero-polling wakeup."
+    ),
+    "wb": (
+        "Launch fresh wave workers via `Agent`/`Task` (slots reclaim automatically on return; close finished persistent "
+        "workers once deliverables are verified) and run long remote CLI/lease jobs via `Bash(run_in_background=True)` "
+        "for automatic zero-polling wakeup."
+    ),
+    "dsh": (
+        "Use the active profile's native subagent tool (`spawn`, bounded `wait`, and close/stop finished or pruned "
+        "workers once deliverables are verified on disk) so worker slots stay free for next waves; run long shell jobs "
+        "in-turn or via `action=\"wait\"`."
+    ),
+    "kimi": (
+        "Launch fresh wave subagents per track (each call reclaims its slot on return; retire any finished persistent "
+        "worker once deliverables are verified) and run long remote CLI/lease jobs via `Bash(run_in_background=True)` "
+        "for automatic zero-polling wakeup."
+    ),
+    "oc": (
+        "Launch fresh `task` subagent sessions per wave, close/retire finished or pruned sessions once deliverables "
+        "are verified so active session capacity stays free for subsequent waves, and run long remote CLI/lease jobs "
+        "via native background shell (`Bash(run_in_background=True)`)."
+    ),
+    "omp": (
+        "Launch fresh subagents per wave, close/retire finished or pruned subagent sessions once deliverables are "
+        "verified so concurrent worker slots stay free for next waves, and run long remote CLI/lease jobs via native "
+        "background shell."
+    ),
+}
 _ACCEPTED_SSOT_SCHEMAS: frozenset[str] = frozenset({"mindie-plugins-ssot/1", "mindie-plugins-ssot/2"})
 EXPECTED_TOOL_TIMEOUT_MS: int = 660_000
 EXPECTED_TOOL_TIMEOUT_S: int = 660
@@ -336,18 +383,26 @@ def load_on_demand_skills(skills_root: Path | None = None) -> dict[str, str]:
 
 
 def _render_on_demand_skill_for_host(host_id: HostId, skill_name: str, content: str) -> str:
-    """Apply host-native manual-invocation frontmatter to manual-only skills."""
-    if skill_name not in MANUAL_ONLY_SKILL_NAMES or host_id not in _DISABLE_MODEL_INVOCATION_HOSTS:
+    """Apply host-native manual-invocation frontmatter and subagent lifecycle mapping to manual-only skills."""
+    if skill_name not in MANUAL_ONLY_SKILL_NAMES:
         return content
-    if not content.startswith("---\n"):
-        return content
-    end_idx = content.find("\n---\n", 4)
-    if end_idx == -1:
-        return content
-    fm_body = content[4:end_idx]
-    if "disable-model-invocation:" in fm_body:
-        return content
-    return f"---\n{fm_body}\ndisable-model-invocation: true\n---\n{content[end_idx + 5:]}"
+    rendered = content
+    if host_id in _DISABLE_MODEL_INVOCATION_HOSTS and rendered.startswith("---\n"):
+        end_idx = rendered.find("\n---\n", 4)
+        if end_idx != -1:
+            fm_body = rendered[4:end_idx]
+            if "disable-model-invocation:" not in fm_body:
+                rendered = f"---\n{fm_body}\ndisable-model-invocation: true\n---\n{rendered[end_idx + 5:]}"
+    hint = _HOST_SWARM_LIFECYCLE_HINTS.get(host_id)
+    if hint and f"**Host runtime ({host_id})**" not in rendered:
+        anchor = "\n## 2. "
+        callout = f"\n> **Host runtime ({host_id})**: {hint}\n"
+        if anchor in rendered:
+            rendered = rendered.replace(anchor, f"{callout}{anchor}", 1)
+        else:
+            sep = "" if rendered.endswith("\n") else "\n"
+            rendered = f"{rendered}{sep}{callout}"
+    return rendered
 
 
 def _load_host_js_bundle(host_js_dir: Path | None = None) -> dict[str, str]:

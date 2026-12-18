@@ -283,6 +283,9 @@ def test_ple_int8_admits_only_the_declared_lookup_ports(
     scenario = resolve_scenario(spec)
     assert scenario.model_spec.quant.value.engram_table_mode is mode
     compiled = admit_and_compile_step(resolve_step(scenario, DecodeRequest(bs=dp, ctx=128000)))
+    assert not scenario.weight_layout.engram_cpu_offload
+    assert not compiled.build_result.deployment.runtime.engram_cpu_offload
+    assert compiled.verified_program.graph.checkpoint_quant.cache_state_abi.engram_residency == "hbm"
     graph, env = compiled.verified_program.graph, compiled.environment
     nodes = {node.op_id: node for node in graph.nodes_by_rank[0][1]}
     lookup = nodes["s0.l1.ple_device_lookup_t0"]

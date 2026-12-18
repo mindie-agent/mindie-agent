@@ -110,37 +110,33 @@ def native_index_port(port: OperandPortSig) -> OperandPortSig:
     return port
 
 
-@dataclass(frozen=True, slots=True)
-class QuantizedLookupPorts:
-    """The local payload, scale plane and row selectors form one native lookup."""
-
-    weight: OperandPortSig
-    scale: OperandPortSig
-    ids: OperandPortSig
-
-    @classmethod
-    def from_ports(cls, ports: tuple[OperandPortSig, ...]) -> "QuantizedLookupPorts":
-        if len(ports) != len(_TableRole):
-            raise ModelingError("engram_int8_lookup_operand_arity")
-        return cls(*ports)
-
-    def project(self) -> tuple[OperandPortSig, ...]:
-        weight, scale, ids = self.weight, self.scale, self.ids
-        if (weight.role, scale.role, ids.role) != tuple(_TableRole):
-            raise ModelingError("engram_int8_lookup_operand_roles")
-        if (len(weight.shape) != _TABLE_RANK or min(weight.shape) < 1
-                or weight.shape[1] % MX_SCALE_GROUP_SIZE
-                or scale.shape != (weight.shape[0], weight.shape[1] // MX_SCALE_GROUP_SIZE)
-                or len(ids.shape) != 1):
-            raise ModelingError("engram_int8_lookup_operand_geometry")
-        if parse_dtype_code(weight.dtype) is DTypeCode.FP8_E4M3:
-            payload = replace(
-                weight, quant_mode=NativeQuantMode.MX_FP8.value, scale_dtype=scale.dtype,
-                group_shape=(MX_SCALE_GROUP_SIZE,), scale_shape=scale.shape,
-            )
-        else:
-            payload = replace(weight, quant_mode=NativeQuantMode.PER_CHANNEL_INT8.value, scale_dtype=scale.dtype)
-        return payload, scale, replace(ids, quant_mode=NativeQuantMode.NONE.value)
+def engram_lookup_ports(ports: tuple[OperandPortSig, ...]) -> tuple[OperandPortSig, ...]:
+    """Project exactly the planes consumed by the kernel's matching specialization."""
+    if len(ports) not in {len(_TableRole) - 1, len(_TableRole)}:
+        raise ModelingError("engram_lookup_operand_arity")
+    weight, *scales, ids = ports
+    bf16 = parse_dtype_code(weight.dtype) is DTypeCode.BF16
+    roles: tuple[_TableRole, ...] = (_TableRole.WEIGHT, _TableRole.IDS) if bf16 else tuple(_TableRole)
+    if tuple(port.role for port in ports) != roles:
+        raise ModelingError("engram_lookup_operand_roles")
+    if (len(weight.shape) != _TABLE_RANK or min(weight.shape) < 1
+            or len(ids.shape) != 1 or ids.shape[0] < 1):
+        raise ModelingError("engram_lookup_operand_geometry")
+    ids = replace(ids, quant_mode=NativeQuantMode.NONE.value)
+    if bf16:
+        return weight, ids
+    scale, = scales
+    if (weight.shape[1] % MX_SCALE_GROUP_SIZE
+            or scale.shape != (weight.shape[0], weight.shape[1] // MX_SCALE_GROUP_SIZE)):
+        raise ModelingError("engram_lookup_scale_geometry")
+    if parse_dtype_code(weight.dtype) is DTypeCode.FP8_E4M3:
+        payload = replace(
+            weight, quant_mode=NativeQuantMode.MX_FP8.value, scale_dtype=scale.dtype,
+            group_shape=(MX_SCALE_GROUP_SIZE,), scale_shape=scale.shape,
+        )
+    else:
+        payload = replace(weight, quant_mode=NativeQuantMode.PER_CHANNEL_INT8.value, scale_dtype=scale.dtype)
+    return payload, scale, ids
 
 
 LaunchPath: TypeAlias = Literal[

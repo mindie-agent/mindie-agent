@@ -225,9 +225,15 @@ class _PlacedWeight:
 
     @property
     def is_vision(self) -> bool:
-        return (self.term.parameter_selector.scope == "vision"
-                or self.term.category == "image_token"
-                or self.term.name.startswith(("aligner_", "merger_", "projector_", "image_")))
+        term = self.term
+        if term.placement_scope == "vision":
+            return True
+        if term.placement_scope == "target" and (
+            term.category in {"vision", "vision_pos", "projector"} or term.name.startswith("vision_")
+        ):
+            return True
+        return (term.category == "image_token"
+                or term.name.startswith(("aligner_", "merger_", "projector_", "image_")))
 
     @property
     def is_routed_expert(self) -> bool:

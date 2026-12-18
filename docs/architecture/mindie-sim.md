@@ -55,6 +55,7 @@ flowchart LR
 - **多流水线并发与共享约束**：精细建模 `Cube`（矩阵乘）、`Vector`（向量计算）、`MTE1` / `MTE2` / `MTE3`（各级搬运单元）、`Fixpipe`（累加器量化回写）、`Scalar`、`AICPU`、`SDMA` 以及 `STARS` 硬件描述符发射队列（首包唤醒开销与最小执行下限分离）。通过 `Device.service_modes` 将寄存器发射槽位或片上拷贝归并至真实物理单元，防止把共享向量单元误算作无限并行资源。
 - **片上存储与方向感知 L2 驻留模型**：完整追踪 `L1 Buffer`、`L0A`、`L0B`、`L0C`、`UB` 容量上界与尾块面板（Tail Panel）利用率；在 `prediction/runtime/{memory_physics,l2_residency,engine_submit}.py` 中按 `(die, allocation, version, sector_interval)` 区间集合精确结算读写方向的 `L2 Cache` 命中与驱逐，仅在前驱完成且证实发生暴露冷读缺失时计入首行 HBM 往返延迟（RTT）。
 - **主机侧 PCIe / Root Complex 卸载建模**：针对权重预取、KV 池化卸载与 `Engram` 词表访存，`prediction/offload/policy.py` 独立追踪单 Die 主机 DMA 速率与共享 `RootComplexKey` 总线带宽上限，区分双工 `H2D` / `D2H` 物理峰值与校准服务速率。
+- **Engram 与 PLE 表的驻留位置**由 `opt.engram_cpu_offload` 统一决定。显式 `true` 将表和配套尺度放在主机内存，`false` 将它们放在设备 HBM。门控和投影始终保留在设备上。省略时，Sim 对 BF16 表和主机 FP8 表沿用主机查表，对设备 INT8 和 MXFP8 表沿用设备查表。`predict` 和 `sweep` 用同一策略核算每卡权重及 HBM 余量。
 
 ### 2.2 四级物理互联与精确分片集合通信
 
@@ -288,6 +289,7 @@ Sim 预门禁同时通过 `scripts/ci/check_sim_hub_dag.py --phase all --strict-
     {
       "id": "L1_HW_PRIM_ABI",
       "layer": "L1",
+      "interface": "The sealed ABI matrices distinguish scale-free BF16 Engram gathers from INT8 and MXFP8 gathers with a scale plane.",
       "selectors": [
         "mindie_agent/sim/backends/**",
         "mindie_agent/sim/primitives/**",

@@ -164,7 +164,7 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 | 领域 | 命令（含短别名） | 子动作与核心参数 | 用途说明 |
 | --- | --- | --- | --- |
 | **Simulator** | `mindie sim` | `explain \| predict \| compare \| reconcile \| sweep \| catalog \| calibrate \| ceiling \| formula-score` | 纯 CPU **单图主权因果性能仿真**（51 份架构 JSON + 90 条权重档案 + 5 类工作负载画像）：统一 `--from-script`（`from_launch()`）、`--format text\|md\|json`、`--out` 原子写入、`--json`、`--stdout-only`、`--schema`、结构化 `SimDiagnosticError`、有序 Trace 对账与无状态多 SKU/PD 帕累托 `ceiling` 求解 |
-| **MegaKernel** | `mindie kernel` | `scaffold \| check \| build \| verify` | 离线批量生成模型工单，检查 Direct-ELF 构建，按硅效率、阶段重叠、独立微内核基准和多调度对比准入 |
+| **MegaKernel** | `mindie kernel` | `scaffold \| init \| check \| build \| diagnose \| sanitize \| verify \| overlay` | 模型与真实 Trace 驱动的 MegaKernel 工单生成、洁净室算子模板初始化、Direct-ELF/共享库/5-PIPE 消融构建、设备故障 PC 符号化与 BIU 诊断、超时隔离 `mssanitizer` 检查、通用/ELF 晋级门禁与零侵入符号链接 Overlay 组合校验 |
 | **Profiler** | `mindie profiler`（`prof`） | `capture \| analyze \| compare \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| export-raw \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | 受控 `msprof` / `torch_npu` 稳态采集、**远端原地只读流式剖析**（`sql` 强制单条只读 `SELECT/WITH/EXPLAIN/VALUES` 且越限报错）、全量 56 模型 `export-sim-case`、P15/P18 与 L0 算子微基准及免头文件算子 ABI 查询 |
 | **Experiment** | `mindie exp` | `init \| task \| journal \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | 科学优化实验账本：多岛屿假设搜索树（`journal` 含前提证伪自动重开与 Critic 收尾评审）、源码指纹去重、仿真预筛导入、四阶段 AB/BA 统计门禁与一键升格知识库 |
 | **Workflow** | `mindie workflow`（`wf`） | `calibrate-stack` 与 `status \| list \| inspect \| resume \| reconcile \| abort` | 基于 SQLite 持久化的断点可恢复硬件栈标定流水线（`calibrate-stack`），支持阶段断点续跑、对账、SHA-256 封签与协作中止；原独立采集与部署规划已解耦为原子原语（`profiler`、`check checkpoint`、`sim ceiling`） |
@@ -173,22 +173,37 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 
 ### 离线生成 MegaKernel 工单与晋级验证
 
-同一条命令可重复传入 `--model-config`。批量模式下，每个 `--quant-desc` 与同目录唯一的模型配置匹配。根目录的 `scaffold_plan.json` 索引各模型的工单子目录。若名称冲突或任一输入无效，整批都不会发布。
+同一条命令可重复传入 `--model-config`（支持直接传检查点目录并自动加载同目录 `quant_model_description.json`，也可用 `--no-quant-desc` 关闭；`--sku` 支持 `A5`/`Ascend950DT`/`A3` 等别名）。传入真实采集的 `--trace "$kernel_csv"`（`kernel_details.csv` 或 `op_summary.csv`）时，会在输出目录同步生成按可回收微秒排序的 `trace_hotspots.md` 与推荐 DSL 分层。批量模式下，每个 `--quant-desc` 与同目录唯一的模型配置匹配，根目录 `scaffold_plan.json` 索引各模型工单子目录，`--force` 支持原子替换已有目录；若名称冲突或任一输入无效，整批都不会发布。
 
 ```bash
-mindie-agent kernel scaffold --model-config "$model/config.json" \
-  --quant-desc "$model/quant_model_description.json" --sku Ascend950DT_9582 --out "$orders" --json
+mindie-agent kernel scaffold --model-config "$model" --sku A5 \
+  --trace "$kernel_csv" --out "$orders" --force --json
+mindie-agent kernel init --motif mix_1c2v_gemm_epilogue --sku A5 --out "$starter" --force --json
+mindie-agent kernel build --source "$starter/kernel.asc" --syntax-only --json
+mindie-agent kernel build --source "$starter/kernel.asc" --kind shared --output "$out" --ablate-all --json
+mindie-agent kernel diagnose --fault-log "$plog" --binary "$bin" --json
+mindie-agent kernel sanitize --tool memcheck --target-kernel "$kernel" --min-hits 1 --timeout 120 --json -- python3 "$bench"
+mindie-agent kernel verify --universal-bench "$bench_json" --min-speedup 1.15 --tier deepseek_strict --min-overlap 0.35 --json
 mindie-agent kernel verify --bundle "$bundle" --bench-mode steady \
   --timings "$timings" --physics "$bundle/physics.json" --json
+mindie-agent kernel overlay --base-package "$base_pkg" --layer "moe:ops/moe.py=$patch" --out "$overlay_dir" --force --json
+mindie-agent kernel overlay --verify-receipt "$receipt" --require-kernel "$kernel_id" --min-hits 1 --run-id "$run_id" --expect-rank 0 --json
 ```
 
-为第一条命令指定新目录或空目录。批量生成时重复传入 `--model-config`，每个 `--quant-desc` 按所在目录匹配唯一的检查点。仅使用原生 HF 配置时省略 `--quant-desc`。可选 `Ascend950DT_9582`、`Ascend910_9362`、`Ascend910_9382`。Decode 默认 96 路，每路已缓存 4096 个 token。单条因果 Prefill 用 `--phase prefill --tokens 12288 --context 0`。默认值会受配置中的最大上下文长度限制。
+**8 个 `mindie kernel` 子命令与目标侧套件（`target_kit` / `native`）**：
+- `scaffold`：按模型配置（可选 `--quant-desc`、`--trace`、`--phase decode|prefill`、`--tokens`、`--context`、`--force`）离线生成逐层 $L^*$、`sim Proj`、候选调度与可回收热点排序；可选 `Ascend950DT_9582`、`Ascend910_9362`、`Ascend910_9382` 或 `A5`/`A3` 别名。Decode 默认 96 路、每路 4096 缓存 token，Prefill 用 `--phase prefill --tokens 12288 --context 0`，受模型最大上下文上限约束。
+- `init`：按 4 类通用算子范式（`mix_1c2v_gemm_epilogue`、`paged_gather_attn`、`stateful_recurrence`、`triton_vector_fusion`）生成可直接编译验证的洁净室起始工程（含 `.asc`/Triton 源码、`build.sh`、`bench.py` 与 `ParameterABI`）。
+- `check` / `build`：`check` 校验 `ParameterABI`、静态资源计划与已链接的 `ET_EXEC` 设备 ELF；`build` 支持 `<2s` 语法预检（`--syntax-only`）、`bisheng -fPIC -shared` 共享库（`--kind shared`）、Direct-ELF（`--kind elf`，支持 `--lease-host` + `--checkout` 远端编译槽）及 5-PIPE 硬件消融矩阵（`--ablate mte2|cube|fixpipe|vec|mte3` / `--ablate-all`）。
+- `diagnose` / `sanitize`：`diagnose` 支持 `507015`/`507035` 设备故障 PC 符号化还原至 `.asc:line`（`--fault-log` + `--binary`）、5-PIPE 消融优化建议（`--ablation-json`）与 `msprof --instr-profiling=on` `biu_perf.db` 解析（`--biu-db`）；`sanitize` 在超时隔离进程组中运行 `mssanitizer`（`memcheck|synccheck|racecheck`），强制要求 `verified_kernel_hits >= --min-hits` 且原始日志零错误/告警，并自动符号化告警 PC。
+- `verify`：同时支持格式无关的通用基准回执（`--universal-bench`，适用 Triton/TileLang/`.so`/aclnn/Direct-ELF 的 `mindie-universal-bench/1`，支持 `--capture-operations` 联动 `ACLGraphCaptureGuard` 捕获隐患检查以及 `graph_replay` 中的 ACLGraph 捕获覆盖率/桶集与 Host 调度空洞回归门禁）与 Direct-ELF 交付目录（`--bundle` + `--bench-mode profile|steady|flush` + 独立 AB/BA `--timings` + `--physics`）。
+- `overlay`：基于只读原始包构建零侵入符号链接影子目录（`--base-package` + 多个 `--layer LAYER_ID:REL_PATH=SRC` + 按层开关环境变量与 SHA-256 清单），并用 `--verify-receipt` 校验 `KernelHitTracker` 多卡防陈旧命中回执（`--run-id`、`--overlay-sha256`、`--expect-rank`）。
+- 目标侧内置套件位于 `mindie_agent.kernel.target_kit`（`stride_diagnostic`、`capture_replay`、`direct_elf_harness`、`linearity_sweeper`、`stateful_verify`、`sanitizer_runner`、`overlay_stacker`、`distributed_bench`）与洁净室原生头文件 `mindie_agent/kernel/native/`（`a5_tile_primitives.hpp`、`schedule_skeletons.hpp`、`cycle_timer.hpp`、`acl_graph_elf_launcher.cpp`），其中 `acl_graph_elf_launcher.cpp` 通过 `at_npu::native::OpCommand::RunOpApiV2` 排队以保持 PyTorch/`torch_npu` 异步队列与 ACLGraph 捕获安全。
 
 `scaffold_plan.json` 列出逐层收缩运算、读写字节、标定信息、假设和三种候选调度。可并行分派 `tracks/*_brief.md`。交付目录的清单模式固定配置、负载、层号和候选标识。预测假设单 Die 无切分、冷权重和均衡路由。实测前按真实路由和缓存归属核对各项。共享资产只提供引用。
 
 按 `pipeline.next_step` 分派工作。若在标定的 p50 速率下即使理想流水也达不到 25% 重叠，先复核融合边界（`review_fusion_boundary`）。若最快候选仍未达标，先检查分块和尾波（`review_tile_schedule`）。其余方案进入分块实测（`benchmark_tiles`）。复制 `tracks/*_physics.template.json`，用实测数据补齐空项并复核调度选择。若 Fixpipe 或 Vector 改变了下界，须重算 L*、主导管线和各候选预测。
 
-第二条命令要求独立的无插桩 AB/BA 计时。刷缓存后测量用 `flush`。单独使用 `profile` 只检查执行结构。默认读取证据目录下的 `physics.json`。请将下例中的所有测量值和标识替换为实际数据。每个候选运行的每组（角色、阶段、区域、桶）各提供一条记录。
+Direct-ELF `--bundle` 晋级验证要求独立的无插桩 AB/BA 计时。刷缓存后测量用 `flush`。单独使用 `profile` 只检查执行结构。默认读取证据目录下的 `physics.json`。请将下例中的所有测量值和标识替换为实际数据。每个候选运行的每组（角色、阶段、区域、桶）各提供一条记录。
 
 用 `KERNEL_CODEC.dumps` 写入 `--timings`。单个目标可用 `TimingRun`。多个目标使用 `MultiRegionTimingRun`，其中 `overall` 是整步对照，`regions` 为每个目标各一条 `RegionTiming`。各条 `candidate_us` 按 AB/BA 窗口顺序填写，每个值须为正且不超过对应窗口时长。每张记分卡的 `measured_us` 必须等于该目标的无插桩中位数。
 
@@ -221,7 +236,7 @@ mindie-agent kernel verify --bundle "$bundle" --bench-mode steady \
 
 可以使用已实测的 Sim `mindie-sim.formula-score/1` 记分卡或上例的原始物理量。L* < 15 µs 时填写 `launch_bound` 和 `projected_us`，实测时间不得超过预测的 1.5 倍。其余情况默认 `deepseek_strict` 要求计算受限 MFU ≥ 85%、HBM 受限 MBU ≥ 55%，或 Fixpipe/Vector 主导管线利用率 ≥ 70%。`--tier standard` 将前两项改为 80% 和 50%。实验账本采用默认严格门槛。
 
-各阶段计时来自同一个插桩窗口。可将 `stage_timings_us` 换成完整的 `cycle_ring` JSON 对象，同阶段跨核时间取并集。覆盖率须 ≥ 99%，默认要求 `1 − total_measured_us / sum(stage_us) >= 0.25`（可用 `--min-overlap` 调整）。生产者与消费者之间使用零全局屏障。全局屏障超过一次且非主导阶段暴露占比超过 25% 时也会拒绝。融合前先实测独立 Cube MFU ≥ 80% 或 gather MBU ≥ 60%。至少建模两种不同调度，选定一个非串行方案并逐一记录理由。即使相对基线提速，也要检查 `physics_failures`。
+各阶段计时来自同一个插桩窗口。可将 `stage_timings_us` 换成完整的 `cycle_ring` JSON 对象，同阶段跨核时间取并集。覆盖率须 ≥ 99%，默认要求 `1 − total_measured_us / sum(stage_us) >= 0.35`（可用 `--min-overlap` 调整）。生产者与消费者之间使用零全局屏障。全局屏障超过一次且非主导阶段暴露占比超过 25% 时也会拒绝。融合前先实测独立 Cube MFU ≥ 80% 或 gather MBU ≥ 60%。至少建模两种不同调度，选定一个非串行方案并逐一记录理由。即使相对基线提速，也要检查 `physics_failures`。
 
 ### 实机优化前的检查
 

@@ -168,6 +168,7 @@ LeafAccessKey = tuple[int, int]
 
 @dataclass(frozen=True, slots=True)
 class _StageTransfer:
+    identity: LeafAccessKey
     submit: LeafAccessSubmit
     row: str
     units: tuple[int, ...]
@@ -188,6 +189,11 @@ class _AccessStage:
                     hbm_rows=(binding.row(transfer.hbm_rows[0]), binding.row(transfer.hbm_rows[1])))
             for transfer in self.transfers
         ), residual=binding.stage(self.residual))
+
+    def rebind_live_accesses(self, live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit]) -> _AccessStage:
+        return replace(self, transfers=tuple(
+            replace(transfer, submit=live_accesses[transfer.identity]) for transfer in self.transfers
+        ))
 
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         if TYPE_CHECKING:
@@ -368,7 +374,8 @@ class _StageLowering:
             row = self.row(access.copy_pipe)
             bus = self.bus(access.die)
             bound.append(_StageTransfer(
-                submit, row, placement.get(row, self.partition(row)), caps.get(row, inf),
+                (id(stage), id(access)), submit, row, placement.get(row, self.partition(row)),
+                caps.get(row, inf),
                 (caps.get(bus.row_r, inf), caps.get(bus.row_w, inf)), (bus.row_r, bus.row_w),
                 self.mode_scale(access.copy_pipe, row),
             ))
@@ -503,6 +510,37 @@ class LeafNativeStatus:
     disabled_reason: str = ""
 
 
+def _template_has_fifo_retirement(template: PipelineTemplate) -> bool:
+    """True when per-stage serialization guarantees FIFO tile completion order."""
+    active_phases = [phase for phase in template.phases if phase.count > 0]
+    if not active_phases:
+        return True
+    prev_sinks: set[str] | None = None
+    for phase in active_phases:
+        names = {st.name for st in phase.stages}
+        if not names:
+            return False
+        if prev_sinks is not None and not prev_sinks.issubset(names):
+            return False
+        consumed = {dep for st in phase.stages for dep in st.after}
+        prev_sinks = names - consumed or names
+    return True
+
+
+def _passive_latency_end(engine: Engine, task_seq: int) -> Slot[float]:
+    """Return completion time if ``task_seq`` is a pure passive latency-only task."""
+    passive = engine._tasks[task_seq]
+    event = passive.event
+    if (passive.remaining or passive.demand or passive.latency <= 0 or passive.latency_from_first_service
+            or event.started is None or passive.callback.present or passive.start_observer.present
+            or passive.acquire or passive.free or passive.deliveries or passive.hbm_accounting
+            or passive.metadata or event._callbacks or event in engine._active_until
+            or any(task.waiting < 2 for seq in event._waiters if (task := engine._tasks.get(seq)) is not None)):
+        return EMPTY_SLOT
+    end_t = event.started + passive.latency
+    return Slot.of(end_t) if isfinite(end_t) else EMPTY_SLOT
+
+
 @dataclass(frozen=True, slots=True)
 class _WaveProgram:
     templates: tuple[PipelineTemplate, ...]
@@ -512,7 +550,19 @@ class _WaveProgram:
 
     def pack(self, engine: Engine, repeats: int) -> Slot[PackedWavePlan]:
         resources = engine.resources
-        res_names = tuple(resources)
+        used_res = {
+            rname
+            for template in self.templates
+            for stage in (
+                *(st for phase in template.phases for st in phase.stages),
+                *template.drain,
+            )
+            for rname, amt in stage.work.items()
+            if amt > 0.0
+        }
+        res_names = tuple(name for name in resources if name in used_res)
+        if not res_names and resources:
+            res_names = (next(iter(resources)),)
         cores = tuple(template.owner for template in self.templates)
         n_cores = max(cores) + 1
         slots = self.templates[0].slots
@@ -534,11 +584,10 @@ class _WaveProgram:
         placed: dict[int, dict[int, tuple[int, ...]]] = {}
         wave = [-1] * n_cores
 
-        def pack_phase(stages: tuple[Stage, ...], template: PipelineTemplate) -> Slot[int]:
+        def pack_phase(stages: tuple[Stage, ...], template: PipelineTemplate, *, fifo_slot_depth: int) -> Slot[int]:
             owned: dict[str, tuple[int, ...]] = {}
             for stage in stages:
-                if (stage.acquire or stage.free or stage.cohort_size != 1 or stage.metadata
-                        or (not stage.coupled and sum(value > 0 for value in stage.work.values()) > 1)):
+                if stage.acquire or stage.free or stage.cohort_size != 1 or stage.metadata:
                     return EMPTY_SLOT
                 for row, units in stage.placement.items():
                     if owned.setdefault(row, units) != units:
@@ -547,6 +596,7 @@ class _WaveProgram:
             span = _pack_wave_stage_tuple(
                 stages, Slot.of(owned), template.owner, res_index, engine._hbm_bus_aliases,
                 resources, WAVE_MAX_UNITS, rows, name_ids, counters, arrays,
+                fifo_slot_depth=fifo_slot_depth,
             )
             if not span.present:
                 return EMPTY_SLOT
@@ -563,16 +613,17 @@ class _WaveProgram:
         for signature, template in enumerate(self.templates):
             if template.slots != slots or template.setup or template.setup_ms or template.minimum_ms:
                 return EMPTY_SLOT
+            fifo_depth = template.slots if _template_has_fifo_retirement(template) else 0
             wave[template.owner] = signature
             arrays["wsig_prun_off"].append(len(arrays["prun_phase"]))
             arrays["wsig_prun_len"].append(len(template.phases))
             for phase in template.phases:
-                packed = pack_phase(phase.stages, template)
+                packed = pack_phase(phase.stages, template, fifo_slot_depth=fifo_depth)
                 if not packed.present:
                     return EMPTY_SLOT
                 arrays["prun_phase"].append(packed.value)
                 arrays["prun_count"].append(phase.count)
-            drain = pack_phase(template.drain, template)
+            drain = pack_phase(template.drain, template, fifo_slot_depth=0)
             if not drain.present:
                 return EMPTY_SLOT
             arrays["wsig_drain_phase"].append(drain.value)
@@ -587,8 +638,8 @@ class _WaveProgram:
         return Slot.of(_build_packed_wave_plan_struct(
             n_cores, repeats, len(self.templates), len(name_ids), res_names, tuple(counters), cores,
             wave * repeats, offsets, units_flat, arrays, slots_depth=slots,
-            res_units=tuple(res.units for res in resources.values()),
-            res_policies=tuple(res.policy for res in resources.values()),
+            res_units=tuple(resources[name].units for name in res_names),
+            res_policies=tuple(resources[name].policy for name in res_names),
             hbm_bus_aliases=tuple(sorted(engine._hbm_bus_aliases.items())),
         ))
 
@@ -598,25 +649,23 @@ class _WaveProgram:
             return native_disabled_reason(engine)
         if engine._trace_maxlen or engine._wave_recorder.present or engine._observers:
             return "wave_observer_requires_stage_events"
-        if (not isinf(engine._active_horizon) or engine._periodic_runs or engine._native_slots
-                or engine._live_read_step_rec.present or engine.state_ledger.present):
+        if (not isinf(engine._active_horizon) or engine._periodic_runs
+                or engine._live_read_step_rec.present or engine.state_ledger.present
+                or backend.applying):
             return "wave_incompatible_engine_state"
         if (engine._ready_heap or engine._completable or engine._releases
-                or len(engine._active) > 1):
+                or len(engine._active) > 1 or engine._deferred_wave_hooks or engine._has_sibling_wave_hooks):
             return "wave_shared_frontier"
-        passive = engine._tasks[next(iter(engine._active))] if engine._active else None
-        break_t = inf
-        if passive is not None:
-            event = passive.event
-            if (passive.remaining or passive.demand or passive.latency <= 0 or passive.latency_from_first_service
-                    or event.started is None or passive.callback.present or passive.start_observer.present
-                    or passive.acquire or passive.free or passive.deliveries or passive.hbm_accounting
-                    or passive.metadata or event._callbacks or event in engine._active_until
-                    or any(task.waiting < 2 for seq in event._waiters if (task := engine._tasks.get(seq)) is not None)):
+        passive_ends: list[tuple[float, int]] = []
+        passive_seqs: set[int] = set()
+        if engine._active:
+            seq = next(iter(engine._active))
+            end_slot = _passive_latency_end(engine, seq)
+            if not end_slot.present:
                 return "wave_shared_frontier"
-            break_t = event.started + passive.latency
-            if not isfinite(break_t):
-                return "wave_shared_frontier"
+            passive_seqs.add(seq)
+            passive_ends.append((end_slot.value, seq))
+        break_t = passive_ends[0][0] if passive_ends else inf
         if repeats not in plans:
             plans[repeats] = self.pack(engine, repeats)
         packed = plans[repeats]
@@ -624,8 +673,8 @@ class _WaveProgram:
             return "wave_plan_ineligible"
         # Inspect the live frontier only for an executable wave. Packing is pure
         # and cached, whereas the blocked queue can hold the entire layer stack.
-        if any(task is not passive and (task.event.started is not None or not task.waiting)
-               for task in engine._tasks.values()):
+        if any(seq not in passive_seqs and (task.event.started is not None or not task.waiting)
+               for seq, task in engine._tasks.items()):
             return "wave_shared_frontier"
         plan = packed.value
         result = run_native_periodic_waves(engine, plan, break_t=break_t)
@@ -639,6 +688,7 @@ class _WaveProgram:
         engine.advance_steps += steps
         engine.completed_count += completed
         engine._sequence = sequence
+        backend.cohort_checked_seq = sequence
         backend.native_steps += steps
         backend.native_calls += 1
         backend.native_epochs_executed += 1
@@ -648,8 +698,17 @@ class _WaveProgram:
         engine._accel_telemetry["native_wave_steps"] = wave_steps + steps
         backend.made_progress = True
         backend.seeded = False
-        if passive is not None and break_t <= end:
-            engine._complete(passive, moment=Slot.of(break_t))
+        for end_t, seq in sorted(passive_ends):
+            if end_t <= end:
+                passive = engine._tasks.get(seq)
+                if passive is None:
+                    continue
+                if seq in engine._native_slots:
+                    backend.release(engine, seq)
+                    engine._native_seqs.discard(seq)
+                    if engine._native_active > 0:
+                        engine._native_active -= 1
+                engine._complete(passive, moment=Slot.of(end_t))
         return ""
 
     def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
@@ -659,6 +718,11 @@ class _WaveProgram:
             assert isinstance(engine, Engine)
         complete = engine.future(f"{name}:complete")
         plans: dict[int, Slot[PackedWavePlan]] = {}
+        try_native = self.use_c11_wave_accel or (
+            engine._accel.present
+            and engine._accel.value.mode != "python"
+            and self.repeats * sum(phase.count for template in self.templates for phase in template.phases) >= 2
+        )
 
         def issue(index: int, dependency: Event) -> None:
             nonlocal issue
@@ -667,21 +731,34 @@ class _WaveProgram:
                 del issue
                 engine.resolve(complete)
                 return
+            accel = engine._accel.value if engine._accel.present else None
+            if try_native and accel is not None and accel.applying:
+                def _deferred(idx: int = index, dep: Event = dependency) -> None:
+                    issue(idx, dep)
+
+                engine._deferred_wave_hooks.append(_deferred)
+                return
             label = f"{name}:wave{index}"
 
             def next_wave(event: Event) -> None:
                 issue(index + 1, event)
 
-            if self.use_c11_wave_accel:
+            if try_native:
                 repeats = min(self.repeats - index, _NATIVE_WAVES_PER_PLAN)
                 reason = self.run_native(engine, repeats, plans)
-                engine._accel_telemetry["wave_disabled_reason"] = reason
+                if self.use_c11_wave_accel or not reason:
+                    engine._accel_telemetry["wave_disabled_reason"] = reason
                 if self.native_status.present:
                     status = self.native_status.value
                     status.wave_used |= not reason
-                    if reason:
+                    if reason and self.use_c11_wave_accel:
                         status.wave_reason = reason
                 if not reason:
+                    if index + repeats == self.repeats:
+                        del issue
+                        engine.resolve(complete)
+                        return
+
                     def next_batch(event: Event) -> None:
                         issue(index + repeats, event)
 
@@ -914,6 +991,69 @@ def _bind_rank_program(program: Program, binding: LeafResourceBinding) -> Progra
     raise ModelingError(f"leaf_rank_binding_unsupported:{type(program).__name__}")
 
 
+def _rebind_stage_live_accesses(
+    stage: Stage, live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit],
+) -> Stage:
+    if stage.program.present and isinstance(stage.program.value, _AccessStage):
+        return replace(stage, program=Slot.of(stage.program.value.rebind_live_accesses(live_accesses)))
+    return stage
+
+
+def _rebind_stage_tuple_live_accesses(
+    stages: tuple[Stage, ...], live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit],
+) -> tuple[Stage, ...]:
+    if not any(st.program.present and isinstance(st.program.value, _AccessStage) for st in stages):
+        return stages
+    return tuple(_rebind_stage_live_accesses(st, live_accesses) for st in stages)
+
+
+def _rebind_phase_live_accesses(
+    phase: PipelinePhase, live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit],
+) -> PipelinePhase:
+    stages = _rebind_stage_tuple_live_accesses(phase.stages, live_accesses)
+    residues = tuple(_rebind_stage_tuple_live_accesses(res, live_accesses) for res in phase.residue_stages)
+    if stages is phase.stages and all(new is old for new, old in zip(residues, phase.residue_stages, strict=True)):
+        return phase
+    return replace(phase, stages=stages, residue_stages=residues)
+
+
+def _rebind_template_live_accesses(
+    template: PipelineTemplate, live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit],
+) -> PipelineTemplate:
+    phases = tuple(_rebind_phase_live_accesses(p, live_accesses) for p in template.phases)
+    motifs = tuple(_rebind_phase_live_accesses(p, live_accesses) for p in template.motif_phases)
+    setup = _rebind_stage_tuple_live_accesses(template.setup, live_accesses)
+    drain = _rebind_stage_tuple_live_accesses(template.drain, live_accesses)
+    if (setup is template.setup and drain is template.drain
+            and all(new is old for new, old in zip(phases, template.phases, strict=True))
+            and all(new is old for new, old in zip(motifs, template.motif_phases, strict=True))):
+        return template
+    return replace(template, phases=phases, motif_phases=motifs, setup=setup, drain=drain)
+
+
+def _rebind_program_live_accesses(
+    program: Program, live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit],
+) -> Program:
+    match program:
+        case KernelProgram():
+            stages = _rebind_stage_tuple_live_accesses(program.stages, live_accesses)
+            return program if stages is program.stages else replace(program, stages=stages)
+        case ParallelProgram() | _SerialProgram():
+            children = tuple(_rebind_program_live_accesses(child, live_accesses) for child in program.programs)
+            if all(new is old for new, old in zip(children, program.programs, strict=True)):
+                return program
+            return replace(program, programs=children)
+        case _WaveProgram():
+            templates = tuple(_rebind_template_live_accesses(t, live_accesses) for t in program.templates)
+            if all(new is old for new, old in zip(templates, program.templates, strict=True)):
+                return program
+            return replace(program, templates=templates)
+        case _AccessStage():
+            return program.rebind_live_accesses(live_accesses)
+        case _:
+            return program
+
+
 def _bind_native_status(program: Program, status: LeafNativeStatus) -> Program:
     if isinstance(program, _WaveProgram):
         return replace(program, native_status=Slot.of(status))
@@ -941,6 +1081,13 @@ class LoweredLeafProgram:
     dispatch_ms: float = 0.0
     _resource_lowering: Slot[_StageLowering] = EMPTY_SLOT
     _scalar_binding: Slot[_ScalarHbmBinding] = EMPTY_SLOT
+
+    def rebind_live_accesses(self, live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit]) -> LoweredLeafProgram:
+        """Swap per-occurrence live-transfer callables onto a cached lowered program."""
+        if not live_accesses or not _is_engine_program(self.program):
+            return self
+        program = _rebind_program_live_accesses(self.program, live_accesses)
+        return self if program is self.program else replace(self, program=program)
 
     def bind_resources(self, resources: Mapping[str, Resource]) -> LoweredLeafProgram:
         if not self._resource_lowering.present:
@@ -1032,7 +1179,7 @@ class LoweredLeafProgram:
         if not _is_engine_program(self.program):
             raise ValueError("leaf_native_peer_requires_cohort_launch")
         program = self.program
-        if self.source.use_c11_wave_accel and (status := options.get("native_status")) is not None:
+        if (status := options.get("native_status")) is not None:
             program = _bind_native_status(program, status)
         if isinstance(program, _CausalDualLaunchProgram):
             outer_floor = self.source.floor

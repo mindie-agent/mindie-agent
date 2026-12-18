@@ -22,18 +22,28 @@ from pathlib import Path
 import pytest
 from mindie_agent.cli.main import main
 from mindie_agent.contracts.kernel import (
+    ABLATION_PIPES,
+    CANONICAL_SKUS,
     SCAFFOLD_SKUS,
     GateCode,
     Regime,
     ScheduleStatus,
     StrategyKind,
+    resolve_scaffold_sku,
+    resolve_sku_profile,
 )
 from mindie_agent.core.outcome import ExitCode
 from mindie_agent.integrations.kernel_bridge import silicon_peaks
-from mindie_agent.kernel.evaluate import evaluate_schedules
+from mindie_agent.kernel.evaluate import ONE_SIDED_OVERLAP_CEILING, evaluate_schedules
 from mindie_agent.kernel.model_config import Attention, FeedForward, RegionKind, inspect_model
 from mindie_agent.kernel.region_math import Workload
-from mindie_agent.kernel.scaffold import build_plan, scaffold
+from mindie_agent.kernel.scaffold import (
+    SCAFFOLD_OWNERSHIP_MANIFEST,
+    analyze_trace_hotspots,
+    build_plan,
+    scaffold,
+    scaffold_batch,
+)
 
 from .records import SOURCE, run
 
@@ -92,7 +102,24 @@ def test_calibrated_plans_for_all_packaged_configs_and_both_phases(sku):
                 assert t.arithmetic_intensity_flops_per_byte == t.total_flops / t.compulsory_hbm_bytes
                 assert t.theoretical_max_mfu == pytest.approx(min(1, t.cube_floor_us / t.hbm_floor_us))
                 assert (t.regime == Regime.COMPUTE) == (t.cube_floor_us >= t.hbm_floor_us)
-                assert t.gate_targets.min_overlap_ratio == 0.35
+                pipes = t.pipeline
+                serial = pipes.read_us + pipes.cube_us + pipes.write_us
+                assert pipes.wall_limit_for_overlap_us >= t.l_star_us - 1e-9
+                if pipes.ideal_overlap_ratio < ONE_SIDED_OVERLAP_CEILING:
+                    assert pipes.overlap_waived and t.gate_targets.overlap_waived
+                    assert t.gate_targets.min_overlap_ratio == 0.0
+                    assert pipes.wall_limit_for_overlap_us == pytest.approx(serial)
+                elif pipes.ideal_overlap_ratio < 0.35:
+                    assert not pipes.overlap_waived and not t.gate_targets.overlap_waived
+                    assert t.gate_targets.min_overlap_ratio == pytest.approx(0.50 * pipes.ideal_overlap_ratio)
+                    assert pipes.wall_limit_for_overlap_us == pytest.approx(
+                        serial * (1.0 - t.gate_targets.min_overlap_ratio)
+                    )
+                else:
+                    assert not pipes.overlap_waived and not t.gate_targets.overlap_waived
+                    assert t.gate_targets.min_overlap_ratio == 0.35
+                    assert pipes.wall_limit_for_overlap_us == pytest.approx(serial * 0.65)
+                assert t.dsl_tier in ("direct_elf_c_api", "tilelang_or_triton") and t.dsl_rationale
                 assert t.gate_targets.producer_consumer_global_barriers == 0
                 budget = t.gate_targets.sublayer_budget
                 assert budget.boundary == "residual_to_residual" and budget.max_standalone_glue == 0
@@ -120,14 +147,11 @@ def test_calibrated_plans_for_all_packaged_configs_and_both_phases(sku):
                 assert t.projected_us == best.predicted_projected_us == min(
                     s.predicted_projected_us for s in t.schedules
                 )
-                pipes = t.pipeline
-                serial = pipes.read_us + pipes.cube_us + pipes.write_us
-                assert pipes.wall_limit_for_overlap_us == pytest.approx(serial * 0.65)
                 assert best.predicted_overlap_ratio <= pipes.ideal_overlap_ratio + 1e-12
                 if pipes.next_step == "benchmark_tiles":
                     assert t.projected_us <= min(pipes.wall_limit_for_overlap_us, t.gate_targets.max_measured_us)
                 elif pipes.next_step == "review_fusion_boundary":
-                    assert pipes.ideal_overlap_ratio < 0.35
+                    assert not pipes.overlap_waived and pipes.ideal_overlap_ratio < t.gate_targets.min_overlap_ratio
                 else:
                     assert pipes.next_step == "review_tile_schedule"
                     assert t.projected_us > min(pipes.wall_limit_for_overlap_us, t.gate_targets.max_measured_us)
@@ -227,13 +251,35 @@ def test_qwen4_cli_outputs_complete_independent_work_orders(tmp_path, capsys, mx
         assert next(w for w in qsa["terms"] if w["component"] == "value_channel_scales")["read_bytes"] == 512 * 4
         assert any("scale_bias" in note for note in plan["assumptions"])
     assert {Path(p).name for p in receipt["briefs"]} == {f"{kind}_brief.md" for kind in tracks}
+    assert (out / SCAFFOLD_OWNERSHIP_MANIFEST).is_file()
+    procedure_path = out / "tracks" / "CAMPAIGN_PROCEDURE.md"
+    assert procedure_path.is_file()
+    procedure_text = procedure_path.read_text()
+    for pipe_name in ABLATION_PIPES:
+        assert f"`{pipe_name}`" in procedure_text
+    assert "MTE1" not in procedure_text and "Fixpipe+MTE3" not in procedure_text
     for path in receipt["briefs"]:
         brief = Path(path).read_text()
+        name = Path(path).stem.removesuffix("_brief")
+        track_doc = tracks[name]
         assert "No serial multi-barrier" in brief and "mindie-agent kernel verify" in brief
-        assert "overlap_ratio >= 0.35" in brief and "mindie_agent/kernel/native/cycle_timer.hpp" in brief
+        assert "CAMPAIGN_PROCEDURE.md" in brief
+        assert "mindie_agent/kernel/native/cycle_timer.hpp" in brief
+        assert "Phase 0" in brief and "Phase 1" in brief and "Phase 2" in brief
+        assert "5-PIPE ablation" in brief and "PcSourceMapper" in brief
+        assert "MTE1" not in brief and "Fixpipe+MTE3" not in brief
+        for pipe_name in ABLATION_PIPES:
+            assert f"`{pipe_name}`" in brief
+        assert "Tier-A Promotion Readiness" in brief and "EVOLVE_HEADROOM" in brief
+        assert "mindie-universal-bench/1" in brief and "Recommended DSL tier:" in brief
+        assert "Revert to the baseline on any failed gate" not in brief
+        if track_doc["pipeline"]["overlap_waived"]:
+            assert "overlap floor is waived" in brief
+            assert "Require overlap_ratio >= 0.35" not in brief
+        else:
+            assert f"overlap_ratio >= {track_doc['gate_targets']['min_overlap_ratio']:.2f}" in brief
         assert "CoDesignOrder" in brief and "3-Way Stride Diagnostic" in brief
         assert "Residual_in -> Residual_out" in brief and "rel_l2/cosine" in brief and "standalone_glue_count=0" in brief
-        name = Path(path).stem.removesuffix("_brief")
         template = Path(path).with_name(name + "_physics.template.json")
         assert template.name in brief
         region, = json.loads(template.read_bytes())["regions"]
@@ -526,3 +572,235 @@ def test_batch_cli_binds_quant_to_its_checkpoint_and_publishes_atomically(tmp_pa
         assert plan["model"] == name and plan["workload"] == {"phase": "prefill", "tokens": 4096, "context": 0}
         assert ("quant_model_description.json" in plan["checkpoint"]) == (name == "example-mxfp")
         assert all(Path(p).is_file() for p in receipt["briefs"])
+
+
+def test_one_sided_decode_and_prefill_never_demand_wall_time_below_l_star(tmp_path: Path):
+    folder = tmp_path / "Qwen4-MXFP"
+    folder.mkdir()
+    config = folder / "config.json"
+    config.write_bytes((CONFIGS / "qwen4-35b-a3b.json").read_bytes())
+    quant = folder / "quant_model_description.json"
+    quant.write_text(json.dumps(_qwen4_quant(mxfp=True)))
+    peaks = silicon_peaks(A5)
+
+    for phase, tokens, ctx in (("decode", 64, 131072), ("prefill", 6554, 0)):
+        out = tmp_path / f"orders_{phase}"
+        result = scaffold(config, peaks, out, quant_desc=quant, phase=phase, tokens=tokens, context=ctx)
+        plan = json.loads(Path(result.plan).read_bytes())
+        for track in plan["tracks"]:
+            pipe = track["pipeline"]
+            gate = track["gate_targets"]
+            assert pipe["wall_limit_for_overlap_us"] >= track["l_star_us"] - 1e-9
+            brief = (out / "tracks" / f"{track['region']}_brief.md").read_text()
+            if pipe["ideal_overlap_ratio"] < ONE_SIDED_OVERLAP_CEILING:
+                assert pipe["overlap_waived"] is True and gate["min_overlap_ratio"] == 0.0
+                assert "Require overlap_ratio >= 0.35" not in brief
+                assert "**Overlap risk.**" not in brief
+            else:
+                assert gate["min_overlap_ratio"] <= 0.50 * pipe["ideal_overlap_ratio"] + 1e-12 or pipe["ideal_overlap_ratio"] >= 0.35
+                assert f"wall time <= {pipe['wall_limit_for_overlap_us']:.4f}" in brief
+
+
+def test_trace_driven_hotspot_discovery_with_packaged_fixtures_and_unmodeled_tracks(tmp_path: Path):
+    fixtures = Path(__file__).resolve().parents[1] / "profiler/fixtures/kernel_inventory"
+    # Real packaged A3 kernel_details.csv (Name/Duration(us)) and A5 op_summary.csv (Op Name/Task Duration(us)).
+    a3_summary = analyze_trace_hotspots(fixtures / "a3_kernel_details.csv")
+    assert a3_summary.kernel_rows > 0 and a3_summary.total_kernel_us > 0
+    a3_by_family = {h.family: h for h in a3_summary.hotspots}
+    assert "collectives" in a3_by_family and a3_by_family["collectives"].kernel_time_share_pct > 45.0
+    assert a3_summary.timestamp_coverage_complete is True and a3_summary.step_wall_us is not None
+    assert a3_by_family["collectives"].wall_occupancy_pct is not None
+    assert a3_by_family["collectives"].dsl_tier == "direct_elf_c_api"
+    assert "collectives" in a3_summary.unmodeled_hotspots
+
+    a5_summary = analyze_trace_hotspots(fixtures / "a5_op_summary.csv")
+    assert a5_summary.kernel_rows > 0 and a5_summary.total_kernel_us > 0
+    assert a5_summary.hotspots[0].dsl_tier == "tilelang_or_triton"
+
+    # Synthetic realistic Ascend kernel_details.csv covering all major semantic families (zero model hardcoding).
+    csv_path = tmp_path / "kernel_details.csv"
+    csv_path.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mac_ratio,aic_mte2_ratio,aiv_vec_ratio,aiv_mte2_ratio,cube_utilization(%)\n"
+        "aclnnTextGatedResidual_TextGatedResidual,TextGatedResidual,MIX_AIC,100.0\t,3200.0,0.06,0.18,0.06,0.09,88.0\n"
+        "aclnnMoeInitRoutingV3,MoeInitRoutingV3,MIX_AIV,3300.0\t,900.0,0.0,0.0,0.19,0.06,0.0\n"
+        "DynamicMxQuant,DynamicMxQuant,MIX_AIV,4200.0\t,700.0,0.0,0.0,0.08,0.24,0.0\n"
+        "SwigluGroupQuant,SwigluGroupQuant,AI_VECTOR_CORE,4900.0\t,450.0,0.0,0.0,0.15,0.24,0.0\n"
+        "aclnnGroupedMatmulWeightNz,GroupedMatmul,MIX_AIC,5350.0\t,3300.0,0.33,0.73,0.44,0.38,93.0\n"
+        "aclnnGenericBlockSparseAttention,GenericBlockSparseAttention,MIX_AIC,8650.0\t,1500.0,0.06,0.78,0.04,0.12,86.0\n"
+        "aclnnRecurrentGatedDeltaRuleV2,RecurrentGatedDeltaRule,AI_VECTOR_CORE,10150.0\t,950.0,0.0,0.0,0.85,0.16,0.0\n"
+        "hcom_allReduce_,HcomAllReduce,MIX_AIC,11100.0\t,2500.0,0.0,0.20,0.0,0.10,0.0\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "trace_orders"
+    res = scaffold(CONFIGS / "qwen4-35b-a3b.json", silicon_peaks(A5), out,
+                   phase="decode", tokens=64, context=4096, trace_path=csv_path)
+    plan = json.loads(Path(res.plan).read_bytes())
+    assert plan["trace"]["kernel_rows"] == 8
+    unmodeled = set(plan["trace"]["unmodeled_hotspots"])
+    assert {"residual_hc_norm", "moe_routing_quant_glue", "collectives"} <= unmodeled
+    brief_names = {Path(p).name for p in res.briefs}
+    assert {"moe_brief.md", "gdn_brief.md", "qsa_brief.md",
+            "residual_hc_norm_brief.md", "moe_routing_quant_glue_brief.md", "collectives_brief.md"} <= brief_names
+    assert (out / "tracks" / "hotspot_ranking.md").is_file()
+    hotspots_by_id = {h["track_id"]: h for h in plan["trace_tracks"]}
+    # cube_utilization(%) = 88% must NOT mask low wall-time pipe duty cycle (18%) on TextGatedResidual!
+    assert hotspots_by_id["residual_hc_norm"]["peak_pipe_util"] == pytest.approx(0.18)
+    assert hotspots_by_id["residual_hc_norm"]["dsl_tier"] == "direct_elf_c_api"
+    assert hotspots_by_id["moe_routing_quant_glue"]["dsl_tier"] == "tilelang_or_triton"
+    assert hotspots_by_id["collectives"]["dsl_tier"] == "direct_elf_c_api"
+    assert hotspots_by_id["gdn"]["dsl_tier"] == "tilelang_or_triton"
+    # High-recoverable unmodeled tracks rank ahead of saturated config tracks.
+    assert hotspots_by_id["residual_hc_norm"]["rank"] < hotspots_by_id["moe"]["rank"]
+    assert hotspots_by_id["moe_routing_quant_glue"]["rank"] < hotspots_by_id["moe"]["rank"]
+
+    hc_brief = (out / "tracks" / "residual_hc_norm_brief.md").read_text()
+    assert "TextGatedResidual" in hc_brief and "Phase 0" in hc_brief and "5-PIPE ablation" in hc_brief
+    assert "CAMPAIGN_PROCEDURE.md" in hc_brief and "MTE1" not in hc_brief and "Fixpipe+MTE3" not in hc_brief
+    assert "mindie-universal-bench/1" in hc_brief
+
+    with pytest.raises(ValueError, match="does not exist"):
+        analyze_trace_hotspots(tmp_path / "missing.csv")
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("Name,Type,Duration(us)\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no positive-duration"):
+        analyze_trace_hotspots(empty_csv)
+
+
+def test_safe_force_overwrite_rejects_overlap_symlinks_and_unowned_dirs(tmp_path: Path) -> None:
+    # P0-01: Safe --force overwrite guards.
+    peaks = silicon_peaks(A5)
+    model_dir = tmp_path / "checkpoint"
+    model_dir.mkdir()
+    cfg_path = model_dir / "config.json"
+    cfg_path.write_bytes((CONFIGS / "qwen4-35b-a3b.json").read_bytes())
+    trace_dir = tmp_path / "trace_dir"
+    trace_dir.mkdir()
+    trace_csv = trace_dir / "kernel_details.csv"
+    trace_csv.write_text("Name,Type,Duration(us)\naclnnMatmul,MatMulV3,10.0\n", encoding="utf-8")
+
+    # Reject overlapping output in BOTH directions (out == input, out inside input dir, input inside out).
+    for bad_out in (model_dir, model_dir / "orders", tmp_path):
+        with pytest.raises(ValueError, match="overlap"):
+            scaffold(model_dir, peaks, bad_out, force=True)
+    for bad_out in (trace_dir, trace_dir / "orders", tmp_path):
+        with pytest.raises(ValueError, match="overlap"):
+            scaffold(cfg_path, peaks, bad_out, force=True, trace_path=trace_dir)
+
+    # Reject symlink --out (live and dangling).
+    real_dir = tmp_path / "real_target"
+    real_dir.mkdir()
+    live_link = tmp_path / "live_link"
+    live_link.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        scaffold(cfg_path, peaks, live_link, force=True)
+    dangling_link = tmp_path / "dangling_link"
+    dangling_link.symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(ValueError, match="symlink"):
+        scaffold(cfg_path, peaks, dangling_link, force=True)
+
+    # Reject --force on arbitrary non-empty directory without scaffold ownership manifest!
+    unowned = tmp_path / "user_workspace"
+    unowned.mkdir()
+    precious = unowned / "important.txt"
+    precious.write_text("do not delete", encoding="utf-8")
+    with pytest.raises(ValueError, match="ownership manifest"):
+        scaffold(cfg_path, peaks, unowned, force=True)
+    assert precious.read_text(encoding="utf-8") == "do not delete"
+
+    # Fake manifest.json with wrong schema is also rejected.
+    (unowned / "manifest.json").write_text(json.dumps({"schema": "other-tool/1"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
+        scaffold(cfg_path, peaks, unowned, force=True)
+    assert precious.read_text(encoding="utf-8") == "do not delete"
+
+    # Valid scaffold ownership manifest (manifest.json with schema mindie-kernel-scaffold/1) permits --force.
+    (unowned / "manifest.json").write_text(json.dumps({"schema": "mindie-kernel-scaffold/1"}), encoding="utf-8")
+    res = scaffold(cfg_path, peaks, unowned, force=True)
+    assert Path(res.plan).is_file() and (unowned / SCAFFOLD_OWNERSHIP_MANIFEST).is_file()
+
+
+def test_canonical_sku_registry_and_trace_attribution_and_telemetry_honesty(tmp_path: Path) -> None:
+    # P1-01: Single canonical SKU registry resolves all A5/A3 aliases cleanly to calibrated Sim primitives.
+    for raw_sku in ("A5", "Ascend950DT", "Ascend950DT_9582", "A3", "Ascend910_9382", "Ascend910_9362", "Ascend910_9392", "Ascend910C"):
+        canonical = resolve_scaffold_sku(raw_sku)
+        assert canonical in CANONICAL_SKUS
+        profile = resolve_sku_profile(raw_sku)
+        peaks = silicon_peaks(canonical)
+        assert peaks.sku == profile.sku
+        assert peaks.aic_count == profile.aic_count
+        assert peaks.ub_bytes == profile.ub_bytes
+        assert peaks.l1_bytes == profile.l1_bytes
+        assert peaks.hbm_bytes_per_s == pytest.approx(profile.hbm_peak_bytes_per_s)
+
+    # P1-13: LinearAttention / chunk_gated / conv1d_update classify as recurrence BEFORE attention.
+    rec_csv = tmp_path / "recurrence.csv"
+    rec_csv.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us),aiv_vec_ratio\n"
+        "aclnnLinearAttention_fwd,LinearAttention,AI_VECTOR_CORE,0.0,100.0,0.50\n"
+        "chunk_gated_delta_rule_kernel,ChunkGatedDelta,AI_VECTOR_CORE,100.0,80.0,0.40\n"
+        "conv1d_update_fwd,Conv1dUpdate,AI_VECTOR_CORE,180.0,20.0,0.30\n",
+        encoding="utf-8",
+    )
+    rec_summary = analyze_trace_hotspots(rec_csv)
+    assert [h.family for h in rec_summary.hotspots] == ["recurrence"]
+
+    # P1-13: Multi-geometry attention model (deepseek-v4.1-flash: mla + sparse_mla) leaves attention ambiguous.
+    attn_csv = tmp_path / "attn.csv"
+    attn_csv.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio\n"
+        "aclnnFlashAttentionScore,FlashAttentionScore,MIX_AIC,0.0,400.0,0.50\n",
+        encoding="utf-8",
+    )
+    ds_plan = build_plan(
+        "deepseek-v4.1-flash",
+        inspect_model(_config("deepseek-v4.1-flash"), {}),
+        silicon_peaks(A5),
+        Workload("decode", 64, 4096),
+        {},
+        trace_path=attn_csv,
+    )
+    assert ds_plan.trace is not None
+    attn_hot = ds_plan.trace.hotspots[0]
+    assert attn_hot.family == "attention" and attn_hot.matched_config_region == "" and attn_hot.ambiguous is True
+    assert all(t.trace_total_us is None for t in ds_plan.tracks if t.region in {"mla", "sparse_mla"})
+
+    # P1-13: Batch scaffolding refuses to apply one --trace blindly to multiple checkpoints.
+    with pytest.raises(ValueError, match="single --trace"):
+        scaffold_batch(
+            (CONFIGS / "qwen4-35b-a3b.json", CONFIGS / "deepseek-v4.1-flash.json"),
+            silicon_peaks(A5),
+            tmp_path / "batch_out",
+            trace_path=attn_csv,
+        )
+
+    # P1-14: Separate kernel_time_share_pct vs wall_occupancy_pct, require 100% timestamps, remove 0.90 clamp.
+    concurrent_csv = tmp_path / "concurrent.csv"
+    concurrent_csv.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio\n"
+        "hcom_allReduce,HcomAllReduce,MIX_AIC,0.0,100.0,1.0\n"
+        "aclnnGroupedMatmul,GroupedMatmul,MIX_AIC,0.0,100.0,0.96\n",
+        encoding="utf-8",
+    )
+    conc = analyze_trace_hotspots(concurrent_csv)
+    assert conc.timestamp_coverage_complete is True and conc.step_wall_us == pytest.approx(100.0)
+    by_fam = {h.family: h for h in conc.hotspots}
+    assert by_fam["collectives"].kernel_time_share_pct == pytest.approx(50.0)
+    assert by_fam["collectives"].wall_occupancy_pct == pytest.approx(100.0)
+    assert by_fam["collectives"].recoverable_us_est == pytest.approx(0.0)
+    assert by_fam["collectives"].recoverable_basis == "observed_pipe_headroom"
+    assert by_fam["moe_gemm"].kernel_time_share_pct == pytest.approx(50.0)
+    assert by_fam["moe_gemm"].wall_occupancy_pct == pytest.approx(100.0)
+    assert by_fam["moe_gemm"].recoverable_us_est == pytest.approx(4.0)
+
+    # Missing timestamps on any row -> step_wall_us=None, wall_occupancy_pct=None; missing pipe cols -> heuristic_priority_only.
+    partial_ts_csv = tmp_path / "partial_ts.csv"
+    partial_ts_csv.write_text(
+        "Name,Type,Start Time(us),Duration(us)\n"
+        "hcom_allReduce,HcomAllReduce,0.0,100.0\n"
+        "aclnnGroupedMatmul,GroupedMatmul,,100.0\n",
+        encoding="utf-8",
+    )
+    partial = analyze_trace_hotspots(partial_ts_csv)
+    assert partial.timestamp_coverage_complete is False and partial.step_wall_us is None
+    assert all(h.wall_occupancy_pct is None for h in partial.hotspots)
+    assert all(h.recoverable_basis == "heuristic_priority_only" for h in partial.hotspots)

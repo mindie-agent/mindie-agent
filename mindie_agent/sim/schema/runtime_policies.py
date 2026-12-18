@@ -451,6 +451,7 @@ class RuntimeShardingOverrides:
     force_eplb_transport: ForceEplbTransportKind = ""
     enable_ep_alltoall: bool = False
     ep_ranks_per_node: int = 0
+    engram_dp_shared_memory: bool = False
     kda_parallel_axis: KdaParallelAxisKind = ""
     kda_pcp_head_sharding: Slot[bool] = EMPTY_SLOT
     all2all_backend: str = ""
@@ -495,6 +496,7 @@ class RuntimeShardingOverrides:
             "enable_pcp_o_proj_weight_sharding": encode(self.enable_pcp_o_proj_weight_sharding),
             "enable_sfa_dcp_sharded_indexer": encode(self.enable_sfa_dcp_sharded_indexer),
             "enable_shared_expert_dp": encode(self.enable_shared_expert_dp),
+            "engram_dp_shared_memory": encode(self.engram_dp_shared_memory),
             "ep_overlap_ratio": encode(self.ep_overlap_ratio),
             "ep_ranks_per_node": encode(self.ep_ranks_per_node),
             "eplb_peak_to_avg": encode(self.eplb_peak_to_avg),

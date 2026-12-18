@@ -53,9 +53,10 @@ flowchart TD
         INT["integrations (唯一跨引擎桥接层, 函数体内按需懒导入双引擎)"]
     end
 
-    subgraph ENGINES["隔离双引擎层 (Isolated Engines)"]
+    subgraph ENGINES["隔离引擎层 (Isolated Engines)"]
         PROF["profiler (受控采集, 远端原地只读流式解析, 算子 ABI 注册表, 独立复现生成)"]
         SIM["sim (五层因果性能仿真管线, 硬件/模型目录, 部署与 SLA 求解, 纯只读报表导出)"]
+        KRN["kernel (MegaKernel 工单/模板/构建/诊断/消融/Sanitizer/通用门禁/Overlay 与 target_kit)"]
     end
 
     subgraph SERVICES["领域服务层 (Domain Services)"]
@@ -90,6 +91,7 @@ flowchart TD
     INT --> SERVICES
     INT -. "函数内懒导入" .-> PROF
     INT -. "函数内懒导入" .-> SIM
+    INT -. "函数内懒导入" .-> KRN
 
     CRD --> REM
     DIAG --> REM
@@ -104,6 +106,8 @@ flowchart TD
     PROF --> CT
     SIM --> CORE
     SIM --> CT
+    KRN --> CORE
+    KRN --> CT
     CORE --> CT
 ```
 
@@ -113,7 +117,7 @@ flowchart TD
 | --- | --- | --- |
 | **共享契约与核心底座** | `contracts/`、`core/` | `contracts/` **仅允许导入 Python 标准库**，定义算子 C-ABI 调用规格（`AbiInvocationSpec`，覆盖 `cann_aclnn`、`torch_npu`、`triton`、`tilelang`、`ascendc`、`hccl` 等 10 类昇腾算子生态、423 条签名模板，含规范模块 `contracts/abi_registry/cann_extended_ops.py` 与 `symbols.py`）、`Ascend 910B (A2)` / `Ascend 910C (A3)` 双 Die / `Ascend 950DT (A5)` 拓扑与跨模块不可变契约；`core/` 封装全仓唯一的子进程监管（`core.process`，含跨三端零孤儿清理、Linux `/proc` 退出竞态安全与 `SYS_pidfd_open=434` 兜底）、SQLite 打开门禁（`core.sqlite`，跳过冗余 WAL 写锁并带 `SQLITE_BUSY` 重试）、原子 I/O（`core.io`，含 Win32 NTFS 瞬态错误有界重试）、企业代理与严格 `http/https` 网络层（`core.net`）、双层脱敏（`core.redact`）及隐私授权（`core.consent`），严禁向上反向导入。 |
 | **领域服务层** | `remote/`、`coord/`、`knowledge/`、`diagnostics/`、`check/`、`debugger/`、`offload/` | 仅依赖底座与显式声明的横向协同边（`coord` / `diagnostics` / `check` / `debugger` -> `remote`；`offload` -> `remote, coord`）。负责远端 SSH 与路径/命令安全门禁、无守护进程集群协调、**四级工程知识单元**检索与提炼、自诊断环、零 NPU 权重/环境预检、目标负载故障与精度定位，以及自适应算力卸载。 |
-| **隔离双引擎层** | `profiler/`、`sim/` | 仅依赖 `contracts/`、`core/` 与引擎自身，**`profiler/` 与 `sim/` 之间严禁直接相互导入**。两者通过 `contracts/` 中的共享算子 ABI 契约、模型结构描述与实测观测契约实现数据级解耦对齐；`sim/` 经 `ir/stack_protocol.py` 将核心仿真物理（含 `L1_WORKLOAD` 与 `PlacedRecurrentLeaf`）与外层推理栈适配器彻底解耦，并由 `scripts/ci/sim/check_arch_governance.py`（`AG015`）与 `scripts/ci/check_release_host_safety.py` 强制守护。仿真引擎内部架构详见[因果性能模拟器架构](./architecture/mindie-sim.md)。 |
+| **隔离引擎层** | `profiler/`、`sim/`、`kernel/` | 仅依赖 `contracts/`、`core/` 与引擎自身，**引擎之间严禁直接相互导入**。`profiler/` 与 `sim/` 通过 `contracts/` 中的共享算子 ABI 契约、模型结构描述与实测观测契约实现数据级解耦对齐；`kernel/` 提供离线/Trace 驱动 MegaKernel 工单（`scaffold`）、洁净室算子范式（`init`）、Direct-ELF/共享库/5-PIPE 消融构建（`build`）、PC 符号化与 BIU 诊断（`diagnose`）、超时隔离 `mssanitizer`（`sanitize`）、通用/ELF 晋级门禁（`verify`）、零侵入符号链接 Overlay（`overlay`）及封装目标侧套件 `target_kit/` + `native/`（仅在目标 NPU 执行入口懒导入 `torch`/`torch_npu`）。`sim/` 经 `ir/stack_protocol.py` 将核心仿真物理（含 `L1_WORKLOAD` 与 `PlacedRecurrentLeaf`）与外层推理栈适配器彻底解耦，并由 `scripts/ci/sim/check_arch_governance.py`（`AG015`）与 `scripts/ci/check_release_host_safety.py` 强制守护。仿真引擎内部架构详见[因果性能模拟器架构](./architecture/mindie-sim.md)。 |
 | **协同编排与桥接层** | `integrations/`、`exp/`、`workflows/` | `integrations/` 是全仓唯一的双引擎桥接层，且必须在调用点函数体内懒导入 `profiler` 与 `sim`，确保常规 CLI/MCP 启动零重型模块开销；`exp/` 维护防伪造 SHA-256 证据链与四阶 AB/BA 统计门禁；`workflows/` 基于 SQLite WAL 为长耗时实机硬件栈标定（`calibrate-stack`）提供断电可恢复与 SHA-256 封签流水线，而无状态多卡型 / PD-vs-混部上限求解（`ceiling`）与零 NPU 权重检查（`check checkpoint`）已解耦为可自由组合的原子命令。 |
 | **统一交互入口层** | `cli/`、`mcp/`、`install/`（含 `plugins/ssot.yaml` 与 `packages/mindie-host-js/`） | `cli/main.py` 顶层仅导入 `importlib`、`os`、`sys`，实现 `< 25 ms` 冷启动；`mcp/` 提供单进程多通道并发 stdio 服务（守护线程池保证 EOF 瞬时退出）、五族宿主方言纯函数适配及 `mindie_workflow` 有界仿真与 `read_artifact` 通道；`install/` 从单一真源清单渲染 9 大编程宿主的原生配置与稳定入口垫片。宿主协同细节详见[Agent 集成架构](./architecture/agent-integration.md)。 |
 

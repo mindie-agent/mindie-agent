@@ -63,6 +63,7 @@ _AsymmetryCache = dict[tuple[_Units, _MemberUnits], bool]
 _CohortSelection = Collection[int] | Literal["all"]
 _Signature = TypeVar("_Signature")
 _PeerCounts = Mapping[_PlacementKey, tuple[int, "_Task"]]
+_NATIVE_EXPORT_SCRATCH_CAP = 16
 _MemberCounts = Mapping[_MemberUnits, tuple[int, "_Task"]]
 _WaveResult = tuple[float, float, float, int, int, int, bool, list[float], list[float], list[float]]
 
@@ -562,16 +563,41 @@ def _publish_observations(arena: Arena, observer: EngineObserver, res_names: Seq
     return count, overflow.value
 
 
-def sync_native_hbm_accounting(backend: NativeObservationBackend, engine: NativeRuntime) -> None:
+def _active_native_sequences(
+    engine: NativeRuntime, extra_seqs: Iterable[int] = (), *, full: bool = False,
+) -> Iterable[int]:
+    if full:
+        return engine._native_slots
+    if not extra_seqs:
+        return engine._active
+    seen = set(engine._active)
+    seqs = list(seen)
+    for seq in extra_seqs:
+        if seq not in seen:
+            seen.add(seq)
+            seqs.append(seq)
+    return seqs
+
+
+def sync_native_hbm_accounting(
+    backend: NativeObservationBackend, engine: NativeRuntime,
+    *, extra_seqs: Iterable[int] = (), full: bool = False,
+) -> None:
     """Credit incremental scalar HBM service from live native directional slots."""
     if not backend.arena.present or not engine._hbm_acct_live or not engine._native_slots:
         return
     arena = backend.arena.value
     from ._engine_hbm_bus import _sync_task_hbm_accounting
     tasks = engine._tasks
+    slots = engine._native_slots
     export_fn = arena.library.msim_ctx_export
     ctx = arena.ctx
-    for seq, slot in engine._native_slots.items():
+    scratch_cap = _NATIVE_EXPORT_SCRATCH_CAP
+    scratch = (ctypes.c_double * scratch_cap)()
+    for seq in _active_native_sequences(engine, extra_seqs, full=full):
+        slot = slots.get(seq)
+        if slot is None:
+            continue
         task = tasks.get(seq)
         if task is None or not task.hbm_accounting:
             continue
@@ -580,25 +606,37 @@ def sync_native_hbm_accounting(backend: NativeObservationBackend, engine: Native
         if n == 0:
             _sync_task_hbm_accounting(engine, task, Slot.of({}))
             continue
-        buf = (ctypes.c_double * (2 * n))()
-        got: int = export_fn(ctx, slot, buf, 2 * n)
+        need = 2 * n
+        if need > scratch_cap:
+            scratch_cap = need
+            scratch = (ctypes.c_double * scratch_cap)()
+        got: int = export_fn(ctx, slot, scratch, need)
         if got != n:
             continue
-        live_rem = {rem_names[i]: float(buf[i]) for i in range(n)}
+        live_rem = {rem_names[i]: float(scratch[i]) for i in range(n)}
         _sync_task_hbm_accounting(engine, task, Slot.of(live_rem))
 
 
-def sync_native_deliveries(backend: NativeObservationBackend, engine: NativeRuntime) -> None:
+def sync_native_deliveries(
+    backend: NativeObservationBackend, engine: NativeRuntime,
+    *, extra_seqs: Iterable[int] = (), full: bool = False,
+) -> None:
     """Flush partial delivery counters for live native tasks at epoch/horizon boundaries."""
     if not backend.arena.present or not engine._delivery_live or not engine._native_slots:
         return
     arena = backend.arena.value
     from ._engine_hbm_bus import _hbm_delivery_fraction
     tasks = engine._tasks
+    slots = engine._native_slots
     deliv = engine.delivered
     export_fn = arena.library.msim_ctx_export
     ctx = arena.ctx
-    for seq, slot in engine._native_slots.items():
+    scratch_cap = _NATIVE_EXPORT_SCRATCH_CAP
+    scratch = (ctypes.c_double * scratch_cap)()
+    for seq in _active_native_sequences(engine, extra_seqs, full=full):
+        slot = slots.get(seq)
+        if slot is None:
+            continue
         task = tasks.get(seq)
         if task is None or not task.deliveries:
             continue
@@ -611,11 +649,14 @@ def sync_native_deliveries(backend: NativeObservationBackend, engine: NativeRunt
             if n == 0:
                 live_rem: dict[str, float] = {}
             else:
-                buf = (ctypes.c_double * (2 * n))()
-                got: int = export_fn(ctx, slot, buf, 2 * n)
+                need = 2 * n
+                if need > scratch_cap:
+                    scratch_cap = need
+                    scratch = (ctypes.c_double * scratch_cap)()
+                got: int = export_fn(ctx, slot, scratch, need)
                 if got != n:
                     continue
-                live_rem = {rem_names[i]: float(buf[i]) for i in range(n)}
+                live_rem = {rem_names[i]: float(scratch[i]) for i in range(n)}
             hbm_frac = _hbm_delivery_fraction(task, Slot.of(live_rem))
             if hbm_frac.present:
                 frac = hbm_frac.value
@@ -623,18 +664,21 @@ def sync_native_deliveries(backend: NativeObservationBackend, engine: NativeRunt
                 frac = 1.0
             else:
                 idx = rem_names.index(ref_r)
-                svc = task.service.get(ref_r, 0.0) + float(buf[n + idx])
+                svc = task.service.get(ref_r, 0.0) + float(scratch[n + idx])
                 ref_d = task.demand[ref_r]
                 frac = min(1.0, svc / ref_d) if ref_d > 0.0 else 1.0
         elif n == 0 or ref_r not in task.remaining:
             frac = 1.0
         else:
-            buf = (ctypes.c_double * (2 * n))()
-            got = export_fn(ctx, slot, buf, 2 * n)
+            need = 2 * n
+            if need > scratch_cap:
+                scratch_cap = need
+                scratch = (ctypes.c_double * scratch_cap)()
+            got = export_fn(ctx, slot, scratch, need)
             if got != n:
                 continue
             idx = rem_names.index(ref_r)
-            svc = task.service.get(ref_r, 0.0) + float(buf[n + idx])
+            svc = task.service.get(ref_r, 0.0) + float(scratch[n + idx])
             ref_d = task.demand[ref_r]
             frac = min(1.0, svc / ref_d) if ref_d > 0.0 else 1.0
         acc = task.delivered_acc

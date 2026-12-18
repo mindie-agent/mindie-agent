@@ -32,9 +32,12 @@ from mindie_agent.contracts.kernel import (
     MatchStatus,
     MicrokernelBenchmark,
     MicrokernelKind,
+    PhysicsTarget,
+    Role,
     ScheduleCandidate,
     ScheduleStatus,
     SiliconTier,
+    SplitKReductionSpec,
     StageTiming,
     StrategyKind,
     Verdict,
@@ -48,15 +51,18 @@ from mindie_agent.integrations.kernel_bridge import (
 from mindie_agent.kernel.api import (
     evaluate_fusion_capture,
     evaluate_linearity,
+    evaluate_physics,
     evaluate_stride_diagnostic,
     evaluate_sublayer_dispatch,
     verdicts,
 )
 from mindie_agent.kernel.evaluate import (
+    effective_min_overlap,
     evaluate_microkernel,
     evaluate_overlap,
     evaluate_schedules,
     evaluate_silicon,
+    shared_resource_overlap_ceiling,
 )
 from mindie_agent.profiler.analyze.cycle_ring import CycleLane, CycleRecord, CycleRing, CycleSpan
 
@@ -633,3 +639,208 @@ def test_zero_enumeration_sublayer_dispatch_and_physical_cuts(tmp_path: Path, ca
     assert sim_card.sku == "Ascend950DT_9582"
     assert sim_card.l_star_us > 0 and sim_card.projected_us >= sim_card.l_star_us
     assert evaluate_silicon(sim_card.to_scorecard(), scope=KernelScope.SMALL_KERNEL).code == GateCode.PASS
+
+
+def test_physics_aware_overlap_waiver_scaling_and_controlled_split_k_exception():
+    # 1. effective_min_overlap scaling law: waived < 15%, scaled to 50% of ideal in [15%, 35%), exact >= 35%, 0.0 round-trips.
+    assert effective_min_overlap(0.037, 0.35) == (0.0, True)
+    assert effective_min_overlap(0.149, 0.35) == (0.0, True)
+    assert effective_min_overlap(0.45, 0.0) == (0.0, True)
+    eff_asym, waived_asym = effective_min_overlap(0.24, 0.35)
+    assert not waived_asym and eff_asym == pytest.approx(0.12)
+    assert effective_min_overlap(0.42, 0.35) == (0.35, False)
+    with pytest.raises(ValueError):
+        effective_min_overlap(1.1, 0.35)
+
+    # P1-09: Shared HBM bus grouping aligns verifier with scaffold (hbm_read=50 + hbm_write=50 + cube=1 -> ideal 0.99%).
+    shared_hbm = (StageTiming("hbm_read", 50.0), StageTiming("hbm_write", 50.0), StageTiming("cube", 1.0))
+    summed_us, floor_us, ideal_ov = shared_resource_overlap_ceiling(shared_hbm)
+    assert summed_us == pytest.approx(101.0) and floor_us == pytest.approx(100.0)
+    assert ideal_ov == pytest.approx(1.0 / 101.0)
+    hbm_gate = evaluate_overlap(shared_hbm, global_barrier_count=0, total_measured_us=100.5, fused=True)
+    assert hbm_gate.code is GateCode.PASS and hbm_gate.overlap_waived is True
+    assert hbm_gate.ideal_overlap_ratio == pytest.approx(1.0 / 101.0)
+    # Waived threshold (min_overlap=0.0) round-trips cleanly through evaluate_physics.
+    winner = ScheduleCandidate("pipe-64", StrategyKind.PIPELINE, 85.0, 95.0, 0.4, ScheduleStatus.SELECTED, "pipeline")
+    loser = ScheduleCandidate("serial-64", StrategyKind.SERIAL, 85.0, 120.0, 0.0, ScheduleStatus.REJECTED, "serial")
+    phys_waived = evaluate_physics(
+        PhysicsTarget("r1", Role.MAIN, "decode", "moe", 96),
+        _coordinates("hbm", 85.0, 100.5),
+        stage_timings_us=shared_hbm,
+        global_barrier_count=0,
+        total_measured_us=100.5,
+        microkernel=MicrokernelBenchmark("g1", MicrokernelKind.GATHER, 70.0, 100.0),
+        schedules=(winner, loser),
+        min_overlap=0.0,
+    )
+    assert phys_waived.failures == () and phys_waived.overlap.overlap_waived is True
+
+    # 2. Pure one-sided HBM-bound decode (read=113.4, cube=4.36 -> ideal=3.70% < 15%):
+    # Must NOT fail reject_serial_megakernel for <35% overlap when barriers=0!
+    one_sided = (StageTiming("hbm_read", 113.4), StageTiming("cube", 4.36))
+    ok = evaluate_overlap(one_sided, global_barrier_count=0, total_measured_us=116.0, fused=True)
+    assert ok.code is GateCode.PASS and ok.overlap_waived is True and ok.required_overlap == 0.0
+    assert ok.ideal_overlap_ratio == pytest.approx(4.36 / 117.76)
+    # Multi-barrier serial wrapper on a one-sided kernel is STILL rejected.
+    bad_serial = evaluate_overlap(one_sided, global_barrier_count=3, total_measured_us=117.76, fused=True)
+    assert bad_serial.code is GateCode.SERIAL
+
+    # 3. Partially asymmetric kernel (read=75, cube=25 -> ideal=25% -> effective min_overlap=12.5%):
+    asym = (StageTiming("hbm_read", 75.0), StageTiming("cube", 25.0))
+    ok_asym = evaluate_overlap(asym, global_barrier_count=0, total_measured_us=85.0, fused=True)
+    assert ok_asym.code is GateCode.PASS and not ok_asym.overlap_waived and ok_asym.required_overlap == pytest.approx(0.125)
+    bad_asym = evaluate_overlap(asym, global_barrier_count=0, total_measured_us=95.0, fused=True)
+    assert bad_asym.code is GateCode.SERIAL
+
+    # 4. P1-10: Single validated SplitKReductionSpec contract in evaluate_overlap:
+    split_k_stages = (StageTiming("splitk_gemm", 25.0), StageTiming("partial_reduce", 9.0))
+    # Without split_k_spec, exposed=9/34=26.5% > 25% + 0% overlap rejects as SERIAL.
+    assert evaluate_overlap(split_k_stages, global_barrier_count=1, total_measured_us=34.0, fused=True).code is GateCode.SERIAL
+    # Arbitrary serial stages claiming split_k_reduction=True WITHOUT explicit partial+reduce stage identities FAIL!
+    no_stage_ids = evaluate_overlap(
+        split_k_stages, global_barrier_count=1, total_measured_us=34.0, fused=True,
+        split_k_reduction=True, handoff_bytes=65_536, stage_hbm_bytes=4_194_304,
+    )
+    assert no_stage_ids.code is GateCode.SERIAL and no_stage_ids.split_k_exception_used is False
+    # With validated SplitKReductionSpec matching partial+reduce stages and compact handoff (<= 5%): PASS!
+    valid_spec = SplitKReductionSpec("splitk_gemm", "partial_reduce", 65_536, 4_194_304)
+    sk_ok = evaluate_overlap(
+        split_k_stages, global_barrier_count=1, total_measured_us=34.0, fused=True,
+        split_k_spec=valid_spec, compulsory_hbm_bytes=4_194_304,
+    )
+    assert sk_ok.code is GateCode.PASS and sk_ok.split_k_exception_used is True
+    # Inflating stage_hbm_bytes above independently established compulsory_hbm_bytes is rejected!
+    inflated_hbm = evaluate_overlap(
+        split_k_stages, global_barrier_count=1, total_measured_us=34.0, fused=True,
+        split_k_spec=valid_spec, compulsory_hbm_bytes=512_000,
+    )
+    assert inflated_hbm.code is GateCode.SERIAL and inflated_hbm.split_k_exception_used is False
+    # 3-stage pipeline: Split-K waives ONLY partial->reduce, NEVER an unrelated serial third stage!
+    three_stage = (StageTiming("splitk_gemm", 25.0), StageTiming("partial_reduce", 9.0), StageTiming("extra_stage", 30.0))
+    serial_third = evaluate_overlap(
+        three_stage, global_barrier_count=1, total_measured_us=64.0, fused=True, split_k_spec=valid_spec,
+    )
+    assert serial_third.code is GateCode.SERIAL
+    overlapped_third = evaluate_overlap(
+        three_stage, global_barrier_count=1, total_measured_us=36.0, fused=True, split_k_spec=valid_spec,
+    )
+    assert overlapped_third.code is GateCode.PASS and overlapped_third.split_k_exception_used is True
+    # Fat handoff (>5%), missing bytes, wrong stage names, or >1 barrier are all rejected.
+    for barriers, hb, sb, p_s, r_s in (
+        (2, 65_536, 4_194_304, "splitk_gemm", "partial_reduce"),
+        (1, 500_000, 4_000_000, "splitk_gemm", "partial_reduce"),
+        (1, 0, 4_000_000, "splitk_gemm", "partial_reduce"),
+        (1, 65_536, 4_194_304, "other_stage", "partial_reduce"),
+    ):
+        bad_sk = evaluate_overlap(
+            split_k_stages, global_barrier_count=barriers, total_measured_us=34.0, fused=True,
+            split_k_reduction=True, handoff_bytes=hb, stage_hbm_bytes=sb,
+            split_k_partial_stage=p_s, split_k_reduce_stage=r_s,
+        )
+        assert bad_sk.code is GateCode.SERIAL and bad_sk.split_k_exception_used is False
+
+    # 5. Controlled Split-K exception in evaluate_sublayer_dispatch (token_parallel small-M tall-K):
+    cut_spec = KernelCutSpec(
+        "hc_splitk_gemm", "hc_splitk_reduce", "split_k_reduction",
+        handoff_bytes=65_536, stage_hbm_bytes=4_194_304,
+        reason="small-M tall-K Split-K saturating 32 AIC cores",
+    )
+    assert cut_spec.to_split_k_spec() == SplitKReductionSpec(
+        "hc_splitk_gemm", "hc_splitk_reduce", 65_536, 4_194_304,
+        reason="small-M tall-K Split-K saturating 32 AIC cores",
+    )
+    tp_splitk_ok = evaluate_sublayer_dispatch(
+        "token_parallel",
+        (
+            BlockKernelDispatch("hc_splitk_gemm", DispatchRole.CORE),
+            BlockKernelDispatch("hc_splitk_reduce", DispatchRole.CORE),
+            BlockKernelDispatch("residual_add", DispatchRole.RESIDUAL),
+        ),
+        (cut_spec,),
+        compulsory_hbm_bytes=4_194_304,
+    )
+    assert tp_splitk_ok.code is GateCode.PASS
+    assert (tp_splitk_ok.allowed_core_dispatches, tp_splitk_ok.max_total_dispatches) == (2, 3)
+
+    # Generic global_barrier in token_parallel cannot masquerade as split_k_reduction.
+    tp_global_reject = evaluate_sublayer_dispatch(
+        "token_parallel",
+        (
+            BlockKernelDispatch("hc_splitk_gemm", DispatchRole.CORE),
+            BlockKernelDispatch("hc_splitk_reduce", DispatchRole.CORE),
+        ),
+        (KernelCutSpec("hc_splitk_gemm", "hc_splitk_reduce", "global_barrier", handoff_bytes=65_536, stage_hbm_bytes=4_194_304),),
+        split_k_reduction=True,
+    )
+    assert tp_global_reject.code is GateCode.DISPATCH_BUDGET
+
+    # Non-compact Split-K handoff (>5%), inflated stage_hbm_bytes, or >1 Split-K barrier is rejected.
+    tp_splitk_fat = evaluate_sublayer_dispatch(
+        "token_parallel",
+        (
+            BlockKernelDispatch("hc_splitk_gemm", DispatchRole.CORE),
+            BlockKernelDispatch("hc_splitk_reduce", DispatchRole.CORE),
+        ),
+        (KernelCutSpec("hc_splitk_gemm", "hc_splitk_reduce", "split_k_reduction", handoff_bytes=500_000, stage_hbm_bytes=4_000_000),),
+    )
+    assert tp_splitk_fat.code is GateCode.DISPATCH_BUDGET and "handoff ratio" in tp_splitk_fat.reason
+
+    tp_splitk_inflated = evaluate_sublayer_dispatch(
+        "token_parallel",
+        (
+            BlockKernelDispatch("hc_splitk_gemm", DispatchRole.CORE),
+            BlockKernelDispatch("hc_splitk_reduce", DispatchRole.CORE),
+        ),
+        (cut_spec,),
+        compulsory_hbm_bytes=512_000,
+    )
+    assert tp_splitk_inflated.code is GateCode.DISPATCH_BUDGET and "handoff ratio" in tp_splitk_inflated.reason
+
+    tp_splitk_two = evaluate_sublayer_dispatch(
+        "token_parallel",
+        (
+            BlockKernelDispatch("s1", DispatchRole.CORE),
+            BlockKernelDispatch("s2", DispatchRole.CORE),
+            BlockKernelDispatch("s3", DispatchRole.CORE),
+        ),
+        (
+            KernelCutSpec("s1", "s2", "split_k_reduction", handoff_bytes=16_384, stage_hbm_bytes=4_000_000),
+            KernelCutSpec("s2", "s3", "split_k_reduction", handoff_bytes=16_384, stage_hbm_bytes=4_000_000),
+        ),
+    )
+    assert tp_splitk_two.code is GateCode.DISPATCH_BUDGET and "at most 1 compact split_k_reduction" in tp_splitk_two.reason
+
+
+def test_linearity_rejects_diagonal_grids_inconsistent_floors_and_missing_baselines():
+    # P1-11: Diagonal-only grid [(1024, 32), (2048, 64)] has 0 neighbor comparisons -> FAIL!
+    diagonal = (
+        LinearityPoint(1024, 32, 40.0, 60.0, 25.0),
+        LinearityPoint(2048, 64, 160.0, 240.0, 100.0),
+    )
+    diag_gate = evaluate_linearity(diagonal)
+    assert diag_gate.code is GateCode.LINEARITY
+    assert diag_gate.worst_neighbor_ratio == 0.0
+    assert "neighbor" in diag_gate.reason
+
+    # P1-11: Physical floor > measured_us -> FAIL!
+    bad_floor = (
+        LinearityPoint(1024, 32, 20.0, 40.0, 25.0),
+        LinearityPoint(2048, 32, 40.0, 80.0, 35.0),
+    )
+    floor_gate = evaluate_linearity(bad_floor)
+    assert floor_gate.code is GateCode.LINEARITY and "physical floor" in floor_gate.reason
+
+    # P1-11: Missing or unmeasured baseline_us -> FAIL!
+    no_base = (
+        LinearityPoint(1024, 32, 40.0, None, 25.0),
+        LinearityPoint(2048, 32, 80.0, None, 50.0),
+    )
+    no_base_gate = evaluate_linearity(no_base)
+    assert no_base_gate.code is GateCode.LINEARITY and "baseline_us" in no_base_gate.reason
+
+    unmeasured_base = (
+        LinearityPoint(1024, 32, 40.0, 40.0, 25.0, baseline_measured=False),
+        LinearityPoint(2048, 32, 80.0, 80.0, 50.0, baseline_measured=False),
+    )
+    unmeas_gate = evaluate_linearity(unmeasured_base)
+    assert unmeas_gate.code is GateCode.LINEARITY and "baseline_us" in unmeas_gate.reason

@@ -28,7 +28,7 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal, Protocol, TypedDict
+from typing import Protocol, TypedDict
 
 from mindie_agent.contracts.ir.spine import LinearShardingRole
 from mindie_agent.sim.catalog.cache_format import cache_format
@@ -46,6 +46,7 @@ from mindie_agent.sim.catalog.cache_pools import (
     exact_element_bytes,
     resolve_pool_allocator_contract,
 )
+from mindie_agent.sim.catalog.engram import engram_transfer_mode
 from mindie_agent.sim.ir import (
     DieResidentMemoryLedger,
     LeafExecutionProgram,
@@ -3915,17 +3916,11 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
     ) -> ResidentMemoryLedger:
         """Convert physical per-die backing receipts to the common capacity ledger."""
         cache = cache or self.cache_state_abi
-        engram_mode: Literal["device_hbm", "uva_gather", "pinned_staging"]
-        if cache is not None and cache.engram_residency == "host_pinned":
-            engram_mode = "pinned_staging"
-        elif (cache is not None and cache.engram_residency == "host_uva") or self.case.runtime.engram_cpu_offload:
-            engram_mode = "uva_gather"
-        else:
-            engram_mode = "device_hbm"
+        engram_mode = engram_transfer_mode(self.case.model.engram, self.case.runtime.engram_cpu_offload)
         policy = OffloadPolicySpec(
             kvc_hbm_ratio=self.kvc_hbm_ratio, kvc_ddr_ratio=self.offload_ratios.kvc_ddr_ratio,
             kvc_ssd_ratio=self.offload_ratios.kvc_ssd_ratio, expert_hbm_ratio=1 - self.offload_ratios.expert_ddr_ratio,
-            expert_ddr_ratio=self.offload_ratios.expert_ddr_ratio, engram_cpu_offload=engram_mode != "device_hbm",
+            expert_ddr_ratio=self.offload_ratios.expert_ddr_ratio, engram_cpu_offload=self.case.runtime.engram_cpu_offload,
             engram_transfer_mode=engram_mode,
         )
         explicit_pool = "graph_pool_bytes" in self.case.runtime.memory or bool(self.policy.graph_pool_bytes)

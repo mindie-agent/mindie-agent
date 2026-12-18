@@ -109,33 +109,33 @@
       "destination": "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
       "origin_commit": "HEAD",
       "source_path": "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
-      "sha256": "f95fc3479ac976fe88894932ce4fd38332637bdd19d105be6316bfdcd7b9cd13",
+      "sha256": "3c2b10cc084215f229d3e44ddd9ba0581e22f8e6974705d7e2144d90eb013cd6",
       "license": "MulanPSL-2.0",
-      "clearance": "Clean-room engine-agnostic Direct-ELF aclrtStream dlopen/dlsym launcher (zero CANN headers)"
+      "clearance": "Clean-room dual-mode Direct-ELF & torch_npu OpCommand ACLGraph launcher (zero CANN headers)"
     },
     {
       "destination": "mindie_agent/kernel/native/cycle_timer.hpp",
       "origin_commit": "HEAD",
       "source_path": "mindie_agent/kernel/native/cycle_timer.hpp",
-      "sha256": "e39476630e6d2a60942f58258007ea205b37b2147f1f5c62e608230f74f9b7fa",
+      "sha256": "b1dd95a26bff4f8e358e7a87ec6181dd13e879bbfecf1688493aa3d7808a108f",
       "license": "MulanPSL-2.0",
-      "clearance": "Clean-room compile-time-gated system-cycle ring recorder header"
+      "clearance": "Clean-room compile-time-gated system-cycle ring recorder with device get_sys_cnt binding"
     },
     {
       "destination": "mindie_agent/kernel/native/a5_tile_primitives.hpp",
       "origin_commit": "HEAD",
       "source_path": "mindie_agent/kernel/native/a5_tile_primitives.hpp",
-      "sha256": "c98b35a8234665c979bf044111062d8e12f44ccafaf9cc88851a46c96dbdd6f0",
+      "sha256": "c4155bf7f942100f081b10787de36fe47f195dc18aa5ebc9eb8d65c7a0d0a52b",
       "license": "MulanPSL-2.0",
-      "clearance": "Clean-room Ascend A5 64-bit addressing, ping-pong sync and MX UE8M0 helper header"
+      "clearance": "Clean-room Ascend A5/A3 ArchProfile, SramBudget, 5-pipe ablation macros, 64-bit addressing & sync helper header"
     },
     {
       "destination": "mindie_agent/kernel/native/schedule_skeletons.hpp",
       "origin_commit": "HEAD",
       "source_path": "mindie_agent/kernel/native/schedule_skeletons.hpp",
-      "sha256": "65ba250bce4103697abe873b005fd297d76504ab0978a860cf0f25ff3db72f4a",
+      "sha256": "4233a3cb1979eb8ef3b23f83e852394ad74d97a4cb2564ba304fd5f6f7b1bded",
       "license": "MulanPSL-2.0",
-      "clearance": "Clean-room parameterized 4-Op x 5-Schedule MegaKernel control skeleton header"
+      "clearance": "Clean-room device/host compilable MegaKernel schedule skeletons (double-buffer, triplet UB, Split-K, PartialOLse)"
     }
   ],
   "denied_exact_sha256": [],

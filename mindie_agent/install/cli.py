@@ -125,6 +125,8 @@ def _build_install_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-file-url", action="store_true", help="Allow file://")
     parser.add_argument("--insecure", action="store_true", help="Skip TLS")
     parser.add_argument("--upgrade", action="store_true", help="Upgrade slot")
+    parser.add_argument("--no-shell-rc", action="store_true", help="Do not append managed bin to shell RC")
+    parser.add_argument("--clean-shadow", action="store_true", help="Uninstall shadowed pip mindie-agent installs")
     parser.add_argument("--privacy", choices=_CONSENT_TIERS, default=None, help="Privacy tier")
     parser.add_argument("--surface", type=_parse_surface_cli, default="all", help="MCP surface")
     parser.add_argument("--non-interactive", action="store_true", help="No prompts")
@@ -182,6 +184,8 @@ def run_install(argv: Sequence[str] | None = None) -> int:
         no_uv=bool(args.no_uv),
         skip_corpora=bool(args.skip_corpora),
         upgrade=bool(args.upgrade),
+        no_shell_rc=bool(args.no_shell_rc),
+        clean_shadow=bool(args.clean_shadow),
     )
     try:
         parse_host_selection(options.hosts)
@@ -212,7 +216,20 @@ def run_install(argv: Sequence[str] | None = None) -> int:
             f"  cli_path: {cli_alias}\n"
             f"  elapsed_ms: {receipt.plan.elapsed_ms:.2f}\n"
         )
-        if not receipt.dry_run and not on_path:
+        if not receipt.dry_run and receipt.shell_rc_updated:
+            sys.stdout.write(
+                f"  shell_rc: {', '.join(str(p) for p in receipt.shell_rc_updated)}\n"
+            )
+        if not receipt.dry_run and receipt.path_shadows:
+            sys.stderr.write(
+                "[WARN] CLI_PATH_SHADOWED: another `mindie`/`mindie-agent` precedes the managed CLI in PATH:\n"
+            )
+            for entry in receipt.path_shadows:
+                sys.stderr.write(
+                    f"  - {entry['command']} ({entry['source']}): {entry['shadow_path']} -> {entry['resolved_path']} [{entry['kind']}]\n"
+                    f"    fix: {entry['remediation']}\n"
+                )
+        if not receipt.dry_run and not on_path and not receipt.shell_rc_updated:
             if receipt.plan.platform.value == "win32":
                 sys.stdout.write(f'  PATH: $env:PATH = "{bin_dir};$env:PATH"\n')
             else:

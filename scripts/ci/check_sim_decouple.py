@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import multiprocessing
+import os
 import re
+import threading
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from importlib.util import resolve_name
 from pathlib import Path
@@ -492,25 +496,56 @@ def _effect_fields(
     return frozenset(consumed)
 
 
-def essence_consumers(modules: Mapping[Path, ast.Module]) -> dict[str, set[Path]]:
-    """Index typed reads that reach a defined physics dispatch or typed gap."""
+def _extract_physics_defs(path: Path, tree: ast.Module) -> tuple[set[str], set[str]]:
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    mod = _module(path)
+    if not any(_within(mod, package) for package in PHYSICS_PACKAGES):
+        return set(), set()
     physics = {
-        f"{_module(path)}.{node.name}"
-        for path, tree in modules.items()
-        if any(_within(_module(path), package) for package in PHYSICS_PACKAGES)
+        f"{mod}.{node.name}"
         for node in tree.body
         if isinstance(node, functions) and PHYSICS_CALL.search(node.name)
     }
     physics_methods = {
         method.name
-        for path, tree in modules.items()
-        if any(_within(_module(path), package) for package in PHYSICS_PACKAGES)
         for node in tree.body
         if isinstance(node, ast.ClassDef)
         for method in node.body
         if isinstance(method, functions) and PHYSICS_CALL.search(method.name)
     }
+    return physics, physics_methods
+
+
+def _has_typed_essence_fn(path: Path, tree: ast.Module) -> bool:
+    if path == ESSENCE:
+        return True
+    if not path.is_relative_to(SIM) or path.parts[:3] in {
+        (*SIM.parts, "ir"), (*SIM.parts, "schema"),
+    }:
+        return False
+    aliases = import_names(list(_import_nodes(tree)), _package(path))
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    return any(
+        isinstance(fn, functions) and bool(_typed_essence_roots(fn, aliases))
+        for fn in _definition_nodes(tree)
+    )
+
+
+def essence_consumers(
+    modules: Mapping[Path, ast.Module],
+    *,
+    physics: set[str] | None = None,
+    physics_methods: set[str] | None = None,
+) -> dict[str, set[Path]]:
+    """Index typed reads that reach a defined physics dispatch or typed gap."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    if physics is None or physics_methods is None:
+        physics = set()
+        physics_methods = set()
+        for path, tree in modules.items():
+            phys_p, meth_p = _extract_physics_defs(path, tree)
+            physics.update(phys_p)
+            physics_methods.update(meth_p)
     consumers: dict[str, set[Path]] = {}
     for path, tree in modules.items():
         if not path.is_relative_to(SIM) or path.parts[:3] in {
@@ -529,7 +564,12 @@ def essence_consumers(modules: Mapping[Path, ast.Module]) -> dict[str, set[Path]
     return consumers
 
 
-def check_ag021(modules: Mapping[Path, ast.Module]) -> Iterator[Finding]:
+def check_ag021(
+    modules: Mapping[Path, ast.Module],
+    *,
+    physics: set[str] | None = None,
+    physics_methods: set[str] | None = None,
+) -> Iterator[Finding]:
     if ESSENCE not in modules:
         yield Finding(ESSENCE, 1, "AG021", "missing EngineFeatureEssenceIR definition")
         return
@@ -541,7 +581,7 @@ def check_ag021(modules: Mapping[Path, ast.Module]) -> Iterator[Finding]:
         yield Finding(ESSENCE, 1, "AG021", "expected one EngineFeatureEssenceIR declaration")
         return
     essence_aliases = import_names(list(ast.walk(modules[ESSENCE])), _package(ESSENCE))
-    consumers = essence_consumers(modules)
+    consumers = essence_consumers(modules, physics=physics, physics_methods=physics_methods)
     for field in classes[0].body:
         if (
             isinstance(field, ast.AnnAssign)
@@ -579,24 +619,89 @@ def _ordered_cutovers(_root: Path) -> frozenset[Path]:
     return frozenset()
 
 
+def _fork_worker_count(item_count: int) -> int:
+    if item_count < 64 or os.name != "posix" or threading.active_count() > 1:
+        return 1
+    if os.environ.get("MINDIE_CI_SERIAL") == "1":
+        return 1
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return 1
+    return min(16, max(1, os.cpu_count() or 1))
+
+
+def _audit_source_chunk(
+    args: tuple[Path, list[Path], str, frozenset[Path]],
+) -> tuple[list[Finding], set[str], set[str], list[Path]]:
+    root, sources, phase, ordered = args
+    chunk_findings: list[Finding] = []
+    physics: set[str] = set()
+    physics_methods: set[str] = set()
+    essence_sources: list[Path] = []
+    need_ag021 = phase == "b4_strict"
+    for source in sources:
+        path = source.relative_to(root)
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError as error:
+            chunk_findings.append(Finding(path, error.lineno or 1, "AG-DECOUPLE", str(error)))
+            continue
+        chunk_findings.extend(module_findings(path, tree, phase, ordered))
+        if need_ag021:
+            phys_p, meth_p = _extract_physics_defs(path, tree)
+            physics.update(phys_p)
+            physics_methods.update(meth_p)
+            if _has_typed_essence_fn(path, tree):
+                essence_sources.append(source)
+    return chunk_findings, physics, physics_methods, essence_sources
+
+
 def audit(root: Path, phase: str) -> tuple[Finding, ...]:
     if phase == "b0_ir":
         scan_roots = (CONTRACTS, SIM / "ir", SIM / "schema")
     else:
         scan_roots = (CONTRACTS, SIM, Path("mindie_agent/workflows"))
     ordered = _ordered_cutovers(root) if phase in {"b1_core", "b2_spine"} else frozenset()
+    all_sources = [
+        source
+        for directory in scan_roots
+        for source in sorted((root / directory).rglob("*.py"))
+    ]
+    workers = _fork_worker_count(len(all_sources))
+    findings: set[Finding] = set()
+    if workers > 1:
+        chunks = [all_sources[idx::workers] for idx in range(workers)]
+        chunks = [chunk for chunk in chunks if chunk]
+        ctx = multiprocessing.get_context("fork")
+        physics: set[str] = set()
+        physics_methods: set[str] = set()
+        essence_sources: list[Path] = []
+        with ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as pool:
+            for chunk_findings, phys_p, meth_p, ess_p in pool.map(
+                _audit_source_chunk,
+                [(root, chunk, phase, ordered) for chunk in chunks],
+            ):
+                findings.update(chunk_findings)
+                physics.update(phys_p)
+                physics_methods.update(meth_p)
+                essence_sources.extend(ess_p)
+        if phase == "b4_strict":
+            essence_modules: dict[Path, ast.Module] = {}
+            for source in sorted(essence_sources):
+                path = source.relative_to(root)
+                essence_modules[path] = ast.parse(source.read_text(encoding="utf-8"), filename=str(path))
+            findings.update(check_ag021(essence_modules, physics=physics, physics_methods=physics_methods))
+        return tuple(sorted(findings))
+
     modules = {}
-    findings = set()
-    for directory in scan_roots:
-        for source in sorted((root / directory).rglob("*.py")):
-            path = source.relative_to(root)
-            try:
-                tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(path))
-            except SyntaxError as error:
-                findings.add(Finding(path, error.lineno or 1, "AG-DECOUPLE", str(error)))
-                continue
-            modules[path] = tree
-            findings.update(module_findings(path, tree, phase, ordered))
+    for source in all_sources:
+        path = source.relative_to(root)
+        try:
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(path))
+        except SyntaxError as error:
+            findings.add(Finding(path, error.lineno or 1, "AG-DECOUPLE", str(error)))
+            continue
+        modules[path] = tree
+        findings.update(module_findings(path, tree, phase, ordered))
     if phase == "b4_strict":
         findings.update(check_ag021(modules))
     return tuple(sorted(findings))

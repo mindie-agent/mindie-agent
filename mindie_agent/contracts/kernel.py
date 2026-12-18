@@ -576,7 +576,66 @@ class SiliconTier(StrEnum):
     STANDARD = "standard"
 
 
-SCAFFOLD_SKUS = ("Ascend950DT_9582", "Ascend910_9362", "Ascend910_9382")
+CANONICAL_SKUS: tuple[str, ...] = ("Ascend950DT_9582", "Ascend910_9362", "Ascend910_9382")
+SCAFFOLD_SKUS = CANONICAL_SKUS
+ABLATION_PIPES: tuple[str, ...] = ("mte2", "cube", "fixpipe", "vec", "mte3")
+
+
+@dataclass(frozen=True, slots=True)
+class SkuHardwareProfile:
+    """Canonical Ascend SKU architecture profile aligned with calibrated Sim primitives."""
+
+    sku: str
+    npu_arch: str
+    aic_count: int
+    aiv_count: int
+    ub_bytes: int
+    l1_bytes: int
+    l0c_bytes: int
+    l2_bytes: int
+    hbm_peak_bytes_per_s: float
+    has_l0c2ub: bool
+
+
+CANONICAL_SKU_PROFILES: dict[str, SkuHardwareProfile] = {
+    "Ascend950DT_9582": SkuHardwareProfile(
+        sku="Ascend950DT_9582",
+        npu_arch="dav-3510",
+        aic_count=32,
+        aiv_count=64,
+        ub_bytes=253_952,
+        l1_bytes=524_288,
+        l0c_bytes=262_144,
+        l2_bytes=134_217_728,
+        hbm_peak_bytes_per_s=4.0e12,
+        has_l0c2ub=True,
+    ),
+    "Ascend910_9362": SkuHardwareProfile(
+        sku="Ascend910_9362",
+        npu_arch="dav-c220",
+        aic_count=20,
+        aiv_count=40,
+        ub_bytes=196_608,
+        l1_bytes=524_288,
+        l0c_bytes=131_072,
+        l2_bytes=176_160_768,
+        hbm_peak_bytes_per_s=1.6e12,
+        has_l0c2ub=False,
+    ),
+    "Ascend910_9382": SkuHardwareProfile(
+        sku="Ascend910_9382",
+        npu_arch="dav-c220",
+        aic_count=24,
+        aiv_count=48,
+        ub_bytes=196_608,
+        l1_bytes=524_288,
+        l0c_bytes=131_072,
+        l2_bytes=201_326_592,
+        hbm_peak_bytes_per_s=1.6e12,
+        has_l0c2ub=False,
+    ),
+}
+
 SCAFFOLD_SKU_ALIASES: dict[str, str] = {
     "a5": "Ascend950DT_9582",
     "950": "Ascend950DT_9582",
@@ -590,6 +649,8 @@ SCAFFOLD_SKU_ALIASES: dict[str, str] = {
     "dav_3510": "Ascend950DT_9582",
     "arch35": "Ascend950DT_9582",
     "a3": "Ascend910_9382",
+    "a3_9382": "Ascend910_9382",
+    "a3_9392": "Ascend910_9382",
     "910c": "Ascend910_9382",
     "ascend910c": "Ascend910_9382",
     "ascend910_9382": "Ascend910_9382",
@@ -597,26 +658,34 @@ SCAFFOLD_SKU_ALIASES: dict[str, str] = {
     "ascend910_9391": "Ascend910_9382",
     "ascend910_9392": "Ascend910_9382",
     "9382": "Ascend910_9382",
+    "9392": "Ascend910_9382",
+    "dav_c220": "Ascend910_9382",
     "a3_9362": "Ascend910_9362",
     "ascend910_9362": "Ascend910_9362",
     "ascend910_9372": "Ascend910_9362",
     "9362": "Ascend910_9362",
 }
+CANONICAL_SKU_ALIASES = SCAFFOLD_SKU_ALIASES
 
 
 def resolve_scaffold_sku(raw: str) -> str:
     """Resolve canonical Ascend SKU or case-insensitive family alias (e.g. A5, A3, Ascend950DT)."""
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"unsupported scaffold SKU {raw!r}; use one of {SCAFFOLD_SKUS} or aliases A5/A3")
-    if raw in SCAFFOLD_SKUS:
+        raise ValueError(f"unsupported scaffold SKU {raw!r}; use one of {CANONICAL_SKUS} or aliases A5/A3")
+    if raw in CANONICAL_SKUS:
         return raw
     key = re.sub(r"[\s-]+", "_", raw.strip().lower())
     resolved = SCAFFOLD_SKU_ALIASES.get(key)
     if resolved is None:
         raise ValueError(
-            f"unsupported scaffold SKU {raw!r}; use one of {SCAFFOLD_SKUS} or aliases A5, Ascend950DT, A3, Ascend910C"
+            f"unsupported scaffold SKU {raw!r}; use one of {CANONICAL_SKUS} or aliases A5, Ascend950DT, A3, Ascend910C"
         )
     return resolved
+
+
+def resolve_sku_profile(raw: str) -> SkuHardwareProfile:
+    """Resolve any canonical SKU or alias to its calibrated hardware profile."""
+    return CANONICAL_SKU_PROFILES[resolve_scaffold_sku(raw)]
 
 
 class KernelScope(StrEnum):
@@ -667,11 +736,13 @@ class GateCode(StrEnum):
 
 
 SublayerKind = Literal["token_parallel", "sequence_mixing"]
-CutJustification = Literal["axis_flip", "global_barrier", "inter_device_collective"]
+CutJustification = Literal["axis_flip", "global_barrier", "inter_device_collective", "split_k_reduction"]
 CollectiveCutCategory = Literal["non_matmul_sequence_collective", "hardware_no_device_launch"]
 
 SUBLAYER_KINDS: tuple[SublayerKind, ...] = ("token_parallel", "sequence_mixing")
-CUT_JUSTIFICATIONS: tuple[CutJustification, ...] = ("axis_flip", "global_barrier", "inter_device_collective")
+CUT_JUSTIFICATIONS: tuple[CutJustification, ...] = (
+    "axis_flip", "global_barrier", "inter_device_collective", "split_k_reduction",
+)
 COLLECTIVE_CUT_CATEGORIES: tuple[CollectiveCutCategory, ...] = (
     "non_matmul_sequence_collective",
     "hardware_no_device_launch",
@@ -782,6 +853,33 @@ class BlockKernelDispatch:
 
 
 @dataclass(frozen=True, slots=True)
+class SplitKReductionSpec:
+    """Validated Split-K partial -> reduce barrier contract shared across verification paths."""
+
+    partial_stage: str
+    reduce_stage: str
+    handoff_bytes: int
+    stage_hbm_bytes: int
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        _names(self.partial_stage, self.reduce_stage)
+        if self.partial_stage.strip() == self.reduce_stage.strip():
+            raise ValueError("split_k_reduction requires distinct partial_stage and reduce_stage")
+        _uint(self.handoff_bytes, self.stage_hbm_bytes, positive=True)
+        if type(self.reason) is not str:
+            raise ValueError("split_k_reduction reason must be a string")
+
+    @property
+    def handoff_ratio(self) -> float:
+        return self.handoff_bytes / self.stage_hbm_bytes
+
+    @property
+    def within_budget(self) -> bool:
+        return self.handoff_ratio <= MAX_GLOBAL_BARRIER_HANDOFF_RATIO
+
+
+@dataclass(frozen=True, slots=True)
 class KernelCutSpec:
     """Declared physical cut between two adjacent kernels inside a sublayer."""
 
@@ -798,6 +896,8 @@ class KernelCutSpec:
         _names(self.upstream, self.downstream)
         if self.justification not in CUT_JUSTIFICATIONS:
             raise ValueError(f"unsupported cut justification: {self.justification!r}")
+        if self.justification == "split_k_reduction" and self.upstream.strip() == self.downstream.strip():
+            raise ValueError("split_k_reduction cut requires distinct upstream partial and downstream reduce stages")
         _uint(self.handoff_bytes, self.stage_hbm_bytes)
         if type(self.reason) is not str or type(self.hardware_probe_evidence) is not str:
             raise ValueError("cut reason and hardware_probe_evidence must be strings")
@@ -807,6 +907,17 @@ class KernelCutSpec:
             self.collective_category is not None or self.hardware_probe_evidence.strip()
         ):
             raise ValueError("collective_category and hardware_probe_evidence apply only to inter_device_collective cuts")
+
+    def to_split_k_spec(self) -> SplitKReductionSpec:
+        if self.justification != "split_k_reduction":
+            raise ValueError("cut justification is not split_k_reduction")
+        return SplitKReductionSpec(
+            partial_stage=self.upstream,
+            reduce_stage=self.downstream,
+            handoff_bytes=self.handoff_bytes,
+            stage_hbm_bytes=self.stage_hbm_bytes,
+            reason=self.reason,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,9 +968,12 @@ class StageTiming:
     name: str
     stage_us: float
     intervals_us: tuple[tuple[float, float], ...] = ()
+    resource_group: str = ""
 
     def __post_init__(self) -> None:
         _names(self.name)
+        if type(self.resource_group) is not str or "\x00" in self.resource_group:
+            raise ValueError("resource_group must be a string without NUL bytes")
 
 
 @dataclass(frozen=True, slots=True)
@@ -872,6 +986,80 @@ class AntiSerialOverlapGate:
     global_barrier_count: int
     total_measured_us: float
     sum_stage_us: float
+    ideal_overlap_ratio: float = 0.0
+    overlap_waived: bool = False
+    split_k_exception_used: bool = False
+
+
+class KernelBackend(StrEnum):
+    """Execution artifact / compiler backend for format-agnostic kernel verification."""
+
+    DIRECT_ELF = "direct_elf"
+    SHARED_LIB = "shared_lib"
+    TRITON = "triton"
+    TILELANG = "tilelang"
+    ACLNN = "aclnn"
+
+
+class PromotionVerdict(StrEnum):
+    """Tier-A serving promotion readiness decoupled from strict silicon ceiling bars."""
+
+    PASS = "pass"
+    FAIL = "fail"
+    UNCOLLECTED = "uncollected"
+
+
+class SiliconCeilingVerdict(StrEnum):
+    """Tier-B silicon ceiling convergence status guiding Wave k+1 evolution."""
+
+    CONVERGED = "converged"
+    EVOLVE_HEADROOM = "evolve_headroom"
+    FAIL = "fail"
+    UNCOLLECTED = "uncollected"
+
+
+@dataclass(frozen=True, slots=True)
+class DecoupledSiliconVerdict:
+    """Decouples serving promotion eligibility from strict silicon ceiling headroom."""
+
+    promotion_verdict: PromotionVerdict
+    silicon_verdict: SiliconCeilingVerdict
+    silicon: SiliconEfficiencyGate
+    speedup_x: float | None
+    remaining_gap_us: float
+    remaining_recoverable_pct: float
+    promotion_reasons: tuple[str, ...]
+    silicon_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UniversalKernelVerdict:
+    """Format-agnostic mindie-universal-bench/1 verdict for ELF, .so, Triton, TileLang and aclnn."""
+
+    schema: str
+    kernel_name: str
+    region: str
+    backend: KernelBackend
+    et_exec_required: bool
+    promotion_verdict: PromotionVerdict
+    silicon_verdict: SiliconCeilingVerdict
+    speedup_x: float
+    baseline_us: float
+    candidate_us: float
+    order_effect_pct: float | None
+    launch_count_before: int | None
+    launch_count_after: int | None
+    parity_verdict: Verdict
+    graph_replay_verdict: Verdict
+    linearity: LinearityEnvelopeGate | None
+    overlap: AntiSerialOverlapGate | None
+    sublayer_dispatch: SublayerDispatchGate | None
+    silicon: SiliconEfficiencyGate | None
+    headroom_x: float | None
+    remaining_gap_us: float | None
+    remaining_recoverable_pct: float | None
+    promotion_reasons: tuple[str, ...]
+    silicon_reasons: tuple[str, ...]
 
 
 class MicrokernelKind(StrEnum):
@@ -991,14 +1179,19 @@ class LinearityPoint:
     context: int
     batch: int
     measured_us: float
-    baseline_us: float
+    baseline_us: float | None
     floor_us: float
     fell_back: bool = False
     variant: str = ""
+    baseline_measured: bool = True
 
     def __post_init__(self) -> None:
         _uint(self.context)
         _uint(self.batch, positive=True)
+        if type(self.fell_back) is not bool or type(self.baseline_measured) is not bool:
+            raise ValueError("fell_back and baseline_measured must be booleans")
+        if type(self.variant) is not str:
+            raise ValueError("variant must be a string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1448,4 +1641,5 @@ KERNEL_CODEC = IRCodec((
     ExpectedInvocation, DevicePlan, DeviceLoad, LoadLog, CapturedTask, Dispatch,
     DispatchLog, TraceSource, ResourcePlan, TimingPair, TimingRun, Capacity, Buffer, SyncUse, VariantSpec, WeightTransform,
     PhysicsTarget, RegionTiming, MultiRegionTimingRun, LinearityPoint, CoDesignOrder, BlockKernelDispatch, KernelCutSpec,
+    SplitKReductionSpec,
 ), {})

@@ -680,6 +680,8 @@ def _parse_cli_args(argv: list[str]) -> dict[str, Any]:
         "airgap": False,
         "no_uv": False,
         "skip_corpora": False,
+        "no_shell_rc": False,
+        "clean_shadow": False,
         "insecure": False,
         "wheelhouse_dir": None,
         "bundle_dir": None,
@@ -725,6 +727,14 @@ def _parse_cli_args(argv: list[str]) -> dict[str, Any]:
             continue
         if arg == "--skip-corpora":
             opts["skip_corpora"] = True
+            i += 1
+            continue
+        if arg == "--no-shell-rc":
+            opts["no_shell_rc"] = True
+            i += 1
+            continue
+        if arg == "--clean-shadow":
+            opts["clean_shadow"] = True
             i += 1
             continue
         if arg == "--insecure":
@@ -2692,6 +2702,36 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             requested=opts["hosts"],
         )
 
+        # Delegate shell-RC wiring, PATH-shadow detection, and optional shadow cleanup to the new slot.
+        path_guard_meta: dict[str, Any] = {"shell_rc_updated": [], "path_shadows": [], "shadow_cleanup": None}
+        pg_code = (
+            "import json, sys; from pathlib import Path; "
+            "from mindie_agent.install.path_guard import ("
+            "clean_shadowed_cli_installs, detect_cli_path_shadows, ensure_managed_bin_in_shell_rc); "
+            "dh, no_rc, clean = Path(sys.argv[1]), sys.argv[2] == '1', sys.argv[3] == '1'; "
+            "rc_u = [] if no_rc else [str(p) for p in ensure_managed_bin_in_shell_rc(dh).updated_files]; "
+            "aud = detect_cli_path_shadows(dh); cln = None; "
+            "\nif clean and aud.shadows:\n"
+            " cln = clean_shadowed_cli_installs(aud).to_dict(); aud = detect_cli_path_shadows(dh)\n"
+            "print(json.dumps({'shell_rc_updated': rc_u, 'path_shadows': [s.to_dict() for s in aud.shadows], 'shadow_cleanup': cln}))"
+        )
+        try:
+            pg_res = subprocess.run(
+                [
+                    cand_py_abs, "-I", "-B", "-X", "utf8", "-c", pg_code,
+                    str(data_home), "1" if opts["no_shell_rc"] else "0", "1" if opts["clean_shadow"] else "0",
+                ],
+                env=env, capture_output=True, text=True, timeout=35.0, creationflags=cflags,
+            )
+            if pg_res.returncode == 0 and pg_res.stdout.strip():
+                loaded_pg = json.loads(pg_res.stdout.strip().splitlines()[-1])
+                if isinstance(loaded_pg, dict):
+                    path_guard_meta = loaded_pg
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.stderr.write(f"[WARN] PATH shadow check skipped ({type(exc).__name__}: {exc})\n")
+
         rc = 1 if host_error else 0
         cache_override = os.environ.get("MINDIE_CACHE_HOME", "").strip() if opts["data_home"] is None else ""
         cache_home = Path(cache_override).expanduser() if cache_override else data_home / "cache"
@@ -2712,6 +2752,9 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
             "cli_wrapper_path": str(wrapper_path),
             "cli_alias_path": str(alias_wrapper_path),
             "exposed_symlinks": exposed_symlinks,
+            "shell_rc_updated": path_guard_meta.get("shell_rc_updated", []),
+            "path_shadows": path_guard_meta.get("path_shadows", []),
+            "shadow_cleanup": path_guard_meta.get("shadow_cleanup"),
             "host_receipts": host_receipts,
             "receipt_path": str(receipt_path),
             "receipt_unconfirmed": False,
@@ -2772,7 +2815,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(
             "usage: install.py [--host all|auto|ID[,ID...]]... [--upgrade] [--dry-run|--dry] [--check-env] "
             "[--airgap] [--bundle-dir DIR] [--wheelhouse DIR] [--corpora FILE] [--ca-bundle PEM] [--index-url URL] "
-            "[--insecure] [--no-uv] [--skip-corpora] [--channel-url URL] [--privacy TIER] [--surface all|remote|kb|workflow] "
+            "[--insecure] [--no-uv] [--skip-corpora] [--no-shell-rc] [--clean-shadow] [--channel-url URL] [--privacy TIER] [--surface all|remote|kb|workflow] "
             "[--data-home DIR] [--config-home DIR] [--json] [--non-interactive]\n"
             f"Host IDs are {', '.join(ALL_HOST_IDS)}.\n"
         )
@@ -2876,7 +2919,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         if exposed:
             lines.append(f"  symlinks: {', '.join(str(p) for p in exposed)}")
-        if not (bin_on_path or user_bin_on_path):
+        rc_updated = payload.get("shell_rc_updated") or []
+        if rc_updated:
+            lines.append(f"  shell_rc: {', '.join(str(p) for p in rc_updated)}")
+        shadows = payload.get("path_shadows") or []
+        if shadows:
+            sys.stderr.write(
+                "[WARN] CLI_PATH_SHADOWED: another `mindie`/`mindie-agent` precedes the managed CLI in PATH:\n"
+            )
+            for entry in shadows:
+                sys.stderr.write(
+                    f"  - {entry.get('command')} ({entry.get('source')}): "
+                    f"{entry.get('shadow_path')} -> {entry.get('resolved_path')} [{entry.get('kind')}]\n"
+                    f"    fix: {entry.get('remediation')}\n"
+                )
+        if not (bin_on_path or user_bin_on_path or rc_updated):
             if plat == "win32":
                 lines.append(f'  PATH: $env:PATH = "{bin_dir};$env:PATH"')
             else:

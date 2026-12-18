@@ -112,6 +112,8 @@ _ELEVATED_SWAP_USED_PCT = 50.0
 _SWAP_SENSITIVE_HOST_GIB = 24.0
 _CRITICAL_SWAP_USED_GIB = 4.0
 _ELEVATED_SWAP_USED_GIB = 2.0
+_CRITICAL_SWAP_RAM_FRACTION = 0.15
+_ELEVATED_SWAP_RAM_FRACTION = 0.25
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")
@@ -845,11 +847,16 @@ def _pressure_level(
     total_gib: float, available_gib: float, swap_used_gib: float, swap_used_pct: float,
     swap_metric_kind: platform.SwapMetricKind,
 ) -> PressureLevel:
+    is_commit = swap_metric_kind == _SwapMetric.COMMIT.value
     swap_sensitive = swap_metric_kind == _SwapMetric.SWAP.value and total_gib <= _SWAP_SENSITIVE_HOST_GIB
-    if (available_gib < _CRITICAL_AVAILABLE_GIB or swap_used_pct >= _CRITICAL_SWAP_USED_PCT
+    low_ram_critical = total_gib <= 0.0 or available_gib < total_gib * _CRITICAL_SWAP_RAM_FRACTION
+    low_ram_elevated = total_gib <= 0.0 or available_gib < total_gib * _ELEVATED_SWAP_RAM_FRACTION
+    if (available_gib < _CRITICAL_AVAILABLE_GIB
+            or (swap_used_pct >= _CRITICAL_SWAP_USED_PCT and (is_commit or swap_sensitive or low_ram_critical))
             or (swap_sensitive and swap_used_gib >= _CRITICAL_SWAP_USED_GIB)):
         return "critical"
-    if (available_gib < _ELEVATED_AVAILABLE_GIB or swap_used_pct >= _ELEVATED_SWAP_USED_PCT
+    if (available_gib < _ELEVATED_AVAILABLE_GIB
+            or (swap_used_pct >= _ELEVATED_SWAP_USED_PCT and (is_commit or swap_sensitive or low_ram_elevated))
             or (swap_sensitive and swap_used_gib >= _ELEVATED_SWAP_USED_GIB)):
         return "elevated"
     return "ok"

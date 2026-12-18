@@ -42,11 +42,15 @@ import argparse
 import ast
 import hashlib
 import keyword
+import multiprocessing
+import os
 import re
 import subprocess
 import sys
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from functools import cache, lru_cache, partial
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -2220,12 +2224,60 @@ def scan_ag020(
     return tuple(violations)
 
 
+def _fork_worker_count(item_count: int) -> int:
+    if item_count < 64 or os.name != "posix" or threading.active_count() > 1:
+        return 1
+    if os.environ.get("MINDIE_CI_SERIAL") == "1":
+        return 1
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return 1
+    return min(16, max(1, os.cpu_count() or 1))
+
+
+_FORK_SCAN_REPO_STATE: tuple[
+    list[tuple[PurePosixPath, ast.Module]],
+    dict[PurePosixPath, str],
+    frozenset[tuple[str, ...]],
+    Path | None,
+    Mapping[str, Path] | None,
+    bool,
+] | None = None
+
+
+def _scan_repo_chunk(indices: list[int]) -> list[Violation]:
+    assert _FORK_SCAN_REPO_STATE is not None
+    parsed_files, texts, tracked_modules, refs_root, repo_map, include_ag014 = _FORK_SCAN_REPO_STATE
+    out: list[Violation] = []
+    for idx in indices:
+        rel, tree = parsed_files[idx]
+        text = texts[rel]
+        get_parents = cache(partial(_parents, tree))
+        out.extend(_check_ag002(rel, tree, get_parents))
+        out.extend(_check_ag003_ag004(rel, tree, get_parents))
+        out.extend(_check_ag005(rel, text, tree, refs_root=refs_root, repo_map=repo_map))
+        out.extend(_check_ag006_flat_prediction(rel, tree))
+        out.extend(_check_ag007(rel, tree))
+        out.extend(_check_ag008_module(rel, text, tree, CANONICAL_CONCEPT_OWNERS))
+        out.extend(_check_ag009_silent_physical_defaults(rel, tree))
+        out.extend(_check_ag010_layer_dag(rel, tree))
+        out.extend(_check_ag013_anti_hardcoding(rel, tree, get_parents))
+        out.extend(_check_ag016_private_module_encapsulation(rel, tree, get_parents, tracked_modules))
+        out.extend(_check_ag017_single_lowering_plan_owner(rel, tree, get_parents))
+        out.extend(_check_ag018_export_import_firewall(rel, tree, get_parents))
+        out.extend(_check_ag019_single_primitive_table_owner(rel, tree, get_parents))
+        out.extend(_check_ag020_no_reverse_pattern_guessing(rel, tree, get_parents))
+        if include_ag014:
+            out.extend(_check_ag014_zero_model_name_branches(rel, tree))
+    return out
+
+
 def scan_repository(
     root: Path, /, *, revision: str | None = None,
     refs_root: Path | None = None, repo_map: Mapping[str, Path] | None = None,
     include_ag014: bool = True,
 ) -> tuple[Violation, ...]:
     """Return the sorted static findings under ``mindie_agent/sim/**/*.py``."""
+    global _FORK_SCAN_REPO_STATE
     _assert_zero_upward_waivers()
     violations: list[Violation] = []
     files = _enumerate_py_files(root, revision=revision)
@@ -2245,25 +2297,22 @@ def scan_repository(
                 ))
                 continue
         parsed_files.append((rel, tree))
-        get_parents = cache(partial(_parents, tree))
-        violations.extend(_check_ag002(rel, tree, get_parents))
-        violations.extend(_check_ag003_ag004(rel, tree, get_parents))
-        violations.extend(_check_ag005(rel, text, tree, refs_root=refs_root, repo_map=repo_map))
-        violations.extend(_check_ag006_flat_prediction(rel, tree))
-        violations.extend(_check_ag007(rel, tree))
-        violations.extend(_check_ag008_module(rel, text, tree, CANONICAL_CONCEPT_OWNERS))
-        violations.extend(_check_ag009_silent_physical_defaults(rel, tree))
-        violations.extend(_check_ag010_layer_dag(rel, tree))
-        violations.extend(_check_ag013_anti_hardcoding(rel, tree, get_parents))
-        violations.extend(
-            _check_ag016_private_module_encapsulation(rel, tree, get_parents, tracked_modules)
-        )
-        violations.extend(_check_ag017_single_lowering_plan_owner(rel, tree, get_parents))
-        violations.extend(_check_ag018_export_import_firewall(rel, tree, get_parents))
-        violations.extend(_check_ag019_single_primitive_table_owner(rel, tree, get_parents))
-        violations.extend(_check_ag020_no_reverse_pattern_guessing(rel, tree, get_parents))
-        if include_ag014:
-            violations.extend(_check_ag014_zero_model_name_branches(rel, tree))
+    workers = _fork_worker_count(len(parsed_files))
+    prev_state = _FORK_SCAN_REPO_STATE
+    _FORK_SCAN_REPO_STATE = (parsed_files, texts, tracked_modules, refs_root, repo_map, include_ag014)
+    try:
+        if workers > 1:
+            n_files = len(parsed_files)
+            chunks = [list(range(idx, n_files, workers)) for idx in range(workers)]
+            chunks = [chunk for chunk in chunks if chunk]
+            ctx = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as pool:
+                for chunk_violations in pool.map(_scan_repo_chunk, chunks):
+                    violations.extend(chunk_violations)
+        else:
+            violations.extend(_scan_repo_chunk(list(range(len(parsed_files)))))
+    finally:
+        _FORK_SCAN_REPO_STATE = prev_state
     violations.extend(_check_ag008_repo_bounds([rel for rel, _ in files], texts=texts))
     violations.extend(_check_ag010_package_sccs(parsed_files))
     violations.extend(_check_ag011_operator_reachability(parsed_files))
@@ -2313,6 +2362,23 @@ def new_violations(
     return tuple(added)
 
 
+def _strict_task_worker(kind: str, root: Path, conn: object) -> None:
+    try:
+        if kind == "runtime":
+            payload: object = scan_runtime(root)
+        elif kind == "ag012":
+            payload = tuple(check_ag012(root))
+        elif kind == "ratchet":
+            payload = tuple(check_ratchet_gates(root))
+        else:
+            payload = audit_ag021(root)
+        conn.send(("ok", payload))
+    except RuntimeError as exc:
+        conn.send(("err", str(exc)))
+    finally:
+        conn.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="repository root")
@@ -2336,20 +2402,56 @@ def main(argv: Sequence[str] | None = None) -> int:
     refs_root = Path(args.refs_root).resolve() if args.refs_root else None
     try:
         repo_map = _parse_repo_map(args.repo_map)
-        all_current = scan_repository(
-            root, refs_root=refs_root, repo_map=repo_map or None, include_ag014=True,
-        )
-        if args.base is not None:
-            all_base = scan_repository(root, revision=args.base, include_ag014=True)
-            active = new_violations(all_current, all_base)
-        elif args.strict:
-            active = all_current
+        parallel_strict = args.strict and args.base is None and _fork_worker_count(100) > 1
+        if parallel_strict:
+            ctx = multiprocessing.get_context("fork")
+            kinds = ("runtime", "ag012", "ratchet", "ag021")
+            pipes: dict[str, object] = {}
+            procs: dict[str, object] = {}
+            for kind in kinds:
+                recv_conn, send_conn = ctx.Pipe(duplex=False)
+                proc = ctx.Process(target=_strict_task_worker, args=(kind, root, send_conn))
+                proc.start()
+                send_conn.close()
+                pipes[kind] = recv_conn
+                procs[kind] = proc
+            msgs: dict[str, object] = {}
+            try:
+                all_current = scan_repository(
+                    root, refs_root=refs_root, repo_map=repo_map or None, include_ag014=True,
+                )
+                for kind in kinds:
+                    recv_conn = pipes[kind]
+                    msgs[kind] = recv_conn.recv() if recv_conn.poll(timeout=300) else None
+            finally:
+                for kind in kinds:
+                    pipes[kind].close()
+                for kind in kinds:
+                    procs[kind].join()
+            for kind in kinds:
+                proc = procs[kind]
+                msg = msgs.get(kind)
+                if proc.exitcode != 0 or msg is None:
+                    raise RuntimeError(f"strict governance worker {kind} exited with code {proc.exitcode}")
+                if msg[0] != "ok":
+                    raise RuntimeError(msg[1])
+            active = all_current + msgs["runtime"][1] + msgs["ag012"][1] + msgs["ratchet"][1]
+            decouple = msgs["ag021"][1]
         else:
-            active = filter_allowlisted(all_current)
-        decouple = ()
-        if args.strict:
-            active += scan_runtime(root) + tuple(check_ag012(root)) + tuple(check_ratchet_gates(root))
-            decouple = audit_ag021(root)
+            all_current = scan_repository(
+                root, refs_root=refs_root, repo_map=repo_map or None, include_ag014=True,
+            )
+            if args.base is not None:
+                all_base = scan_repository(root, revision=args.base, include_ag014=True)
+                active = new_violations(all_current, all_base)
+            elif args.strict:
+                active = all_current
+            else:
+                active = filter_allowlisted(all_current)
+            decouple = ()
+            if args.strict:
+                active += scan_runtime(root) + tuple(check_ag012(root)) + tuple(check_ratchet_gates(root))
+                decouple = audit_ag021(root)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE

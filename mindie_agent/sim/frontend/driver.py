@@ -141,7 +141,6 @@ from .modes import (
     CaptureMode,
     CollapseMode,
     DeploymentRole,
-    EngramStorage,
     ExecutionRole,
     Scope,
     SpeculationMode,
@@ -533,21 +532,11 @@ def _emit_layer_engram_ops(
         return (), hidden_in
     if not rctx.model.quant.present:
         raise ModelingError(f"engram_requires_model_quant:layer{lctx.layer_idx}")
-    eff_runtime = (
-        replace(rctx.runtime, engram_cpu_offload=True)
-        if not rctx.runtime.engram_cpu_offload and rctx.model.engram.value.storage_mode == EngramStorage.DEVICE_BF16
-        else rctx.runtime
-    )
-    if eff_runtime.engram_cpu_offload and eff_runtime.stack_context.model_runner_v2 == Slot.of(False):
-        eff_runtime = replace(
-            eff_runtime,
-            stack_context=replace(eff_runtime.stack_context, model_runner_v2=Slot.of(True)),
-        )
     raw_nodes, last_id = lower_engram_logical(
         prefix=lctx.prefix, plan=plan, stage=lctx.stage, deps=hidden_in.producer,
-        model=rctx.model, parallel=eff_runtime.parallel,
+        model=rctx.model, parallel=rctx.runtime.parallel, node_ranks=Slot.of(rctx.machine.ranks_per_node),
         quant=rctx.model.quant.value, mode=rctx.role, padded_tokens=hidden_in.layout.shape[0],
-        views=rctx.views, runtime=eff_runtime, capture_intent=Slot.of(rctx.capture_intent),
+        views=rctx.views, runtime=rctx.runtime, capture_intent=Slot.of(rctx.capture_intent),
     )
     explain.add_node(f"op:{last_id}", "logical_op", f"L{lctx.layer_idx} Engram lookup/apply")
     explain.link("policy:model_structure", f"op:{last_id}", "emits_engram")

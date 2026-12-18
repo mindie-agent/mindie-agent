@@ -152,7 +152,9 @@ def case_request_to_resolved_step(case: Case, request: StepRequest) -> ResolvedS
     else:
         spec_opt = SpeculationSpec()
     spec = SimulationSpec(
-        model=case.model.name, hardware=HardwareTarget(sku=sku, num_devices=num_devices),
+        model=case.model.name, hardware=HardwareTarget(
+            sku=sku, num_devices=num_devices, ranks_per_node=case.machine.ranks_per_node if case.model.engram.present else UNSET,
+        ),
         parallel=SpecParallelSpec(
             tp=par.tp, dp=par.dp, ep=par.ep, pp=par.pp, pcp=par.pcp, dcp=dcp,
             sp=True if sp_on else UNSET, shared_expert_dp=shared_dp_opt,
@@ -168,6 +170,7 @@ def case_request_to_resolved_step(case: Case, request: StepRequest) -> ResolvedS
             torch_compile=case.runtime.enable_torch_compile, npugraph_ex=case.runtime.enable_npugraph_ex,
             enable_super_kernel=sk_opt, fused_mc2=fused_mc2_opt, force_eplb=force_eplb_opt, moe_comm_mode=comm_opt,
             multistream_shared_expert=case.runtime.multistream_overlap_shared_expert, feature_track=track_opt,
+            engram_cpu_offload=case.runtime.engram_cpu_offload if case.model.engram.present else UNSET,
             sfa_dcp_sharded_indexer=(
                 sh.enable_sfa_dcp_sharded_indexer.value if sh.enable_sfa_dcp_sharded_indexer.present else UNSET
             ),

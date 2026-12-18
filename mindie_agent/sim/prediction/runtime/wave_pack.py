@@ -57,17 +57,23 @@ def _pack_wave_stage_tuple(
     name_ids: dict[str, int],
     ctr_ids: dict[str, int],
     arrays: dict[str, list[int | float]],
+    *,
+    fifo_slot_depth: int = 0,
 ) -> Slot[tuple[int, int]]:
     """Append one phase or drain stage tuple into flat native wave arrays."""
     st_off = len(arrays["phase_stages"])
     local_pos: dict[str, int] = {}
     for pos, st in enumerate(stages):
+        unsupported_lag = bool(
+            st.previous_lags
+            and (fifo_slot_depth <= 0 or any(lag < fifo_slot_depth for _, lag in st.previous_lags))
+        )
         if (
             st.program.present
             or st.fragment.present
             or st.latency_from_first_service
             or st.priority != 0
-            or st.previous_lags
+            or unsupported_lag
             or not math.isfinite(st.latency)
             or st.latency < 0.0
         ):

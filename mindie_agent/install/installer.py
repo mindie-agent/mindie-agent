@@ -87,6 +87,12 @@ from mindie_agent.install.channel import (
     read_configured_channel_url,
     resolve_channel_url,
 )
+from mindie_agent.install.path_guard import (
+    clean_shadowed_cli_installs,
+    detect_cli_path_shadows,
+    ensure_managed_bin_in_shell_rc,
+    remove_managed_bin_from_shell_rc,
+)
 from mindie_agent.install.shim import (
     LAUNCHER_HOMES_REL_PATH,
     POSIX_ALIAS_REL_PATH,
@@ -166,6 +172,8 @@ class InstallOptions:
     no_uv: bool = False
     skip_corpora: bool = False
     upgrade: bool = False
+    no_shell_rc: bool = False
+    clean_shadow: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +270,9 @@ class InstallReceipt:
     receipt_path: Path | None = None
     receipt_unconfirmed: bool = False
     receipt_warning: str | None = None
+    shell_rc_updated: tuple[Path, ...] = ()
+    path_shadows: tuple[dict[str, Any], ...] = ()
+    shadow_cleanup: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -275,6 +286,9 @@ class InstallReceipt:
             "receipt_path": str(self.receipt_path) if self.receipt_path is not None else None,
             "receipt_unconfirmed": self.receipt_unconfirmed,
             "receipt_warning": self.receipt_warning,
+            "shell_rc_updated": [str(p) for p in self.shell_rc_updated],
+            "path_shadows": list(self.path_shadows),
+            "shadow_cleanup": self.shadow_cleanup,
             "runtime": {
                 "slot_id": self.update.slot_id,
                 "previous_slot_id": self.update.previous_slot_id,
@@ -1024,6 +1038,18 @@ def install_mindie_agent(
             )
         )
 
+    shell_rc_updated: tuple[Path, ...] = ()
+    if not options.no_shell_rc:
+        rc_res = ensure_managed_bin_in_shell_rc(plan.data_home, platform_kind=plan.platform)
+        shell_rc_updated = rc_res.updated_files
+    shadow_audit = detect_cli_path_shadows(plan.data_home, platform_kind=plan.platform)
+    shadow_cleanup_dict: dict[str, Any] | None = None
+    if options.clean_shadow and shadow_audit.shadows:
+        cleaned = clean_shadowed_cli_installs(shadow_audit)
+        shadow_cleanup_dict = cleaned.to_dict()
+        shadow_audit = detect_cli_path_shadows(plan.data_home, platform_kind=plan.platform)
+    path_shadows = tuple(item.to_dict() for item in shadow_audit.shadows)
+
     failed_hosts = [hr for hr in host_receipts if hr.outcome is not OutcomeState.SUCCEEDED]
     receipt_path = plan.cache_home / "install-receipt.json"
     receipt = InstallReceipt(
@@ -1041,6 +1067,9 @@ def install_mindie_agent(
             if failed_hosts else f"Installed mindie-agent {update_res.version} ({update_res.slot_id})."
         ),
         receipt_path=receipt_path,
+        shell_rc_updated=shell_rc_updated,
+        path_shadows=path_shadows,
+        shadow_cleanup=shadow_cleanup_dict,
     )
     writer = _default_receipt_writer if receipt_writer is None else receipt_writer
     receipt_payload = {
@@ -1847,6 +1876,8 @@ def _remove_shims_and_slots(
     for link_path in links:
         removed_paths.append(link_path)
         planned_removed.add(path_identity(link_path))
+    _, rc_errors = remove_managed_bin_from_shell_rc(data_home, platform_kind=plat, dry_run=dry_run)
+    cleanup_errors = (*cleanup_errors, *rc_errors)
 
     shim_files = (
         data_home / SHIM_REL_PATH,

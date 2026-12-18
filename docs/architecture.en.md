@@ -56,6 +56,7 @@ flowchart TD
     subgraph ENGINES["Isolated Engines"]
         PROF["profiler (controlled capture, remote in-place streaming analysis, op-ABI registry, repro-op)"]
         SIM["sim (five-layer causal modeling pipeline, hardware/model catalogs, SLA solvers, read-only export)"]
+        KRN["kernel (MegaKernel scaffold/motifs/build/diagnose/ablate/sanitize/verify/overlay & target_kit)"]
     end
 
     subgraph SERVICES["Domain Services"]
@@ -90,6 +91,7 @@ flowchart TD
     INT --> SERVICES
     INT -. "lazy inside call site" .-> PROF
     INT -. "lazy inside call site" .-> SIM
+    INT -. "lazy inside call site" .-> KRN
 
     CRD --> REM
     DIAG --> REM
@@ -104,6 +106,8 @@ flowchart TD
     PROF --> CT
     SIM --> CORE
     SIM --> CT
+    KRN --> CORE
+    KRN --> CT
     CORE --> CT
 ```
 
@@ -113,7 +117,7 @@ flowchart TD
 | --- | --- | --- |
 | **Shared Foundation** | `contracts/`, `core/` | `contracts/` imports **Python stdlib only**, defining the unified operator C-ABI invocation IR (`AbiInvocationSpec` across 10 Ascend operator ecosystems and 423 signature templates, including `contracts/abi_registry/cann_extended_ops.py` and `symbols.py`), `Ascend 910B (A2)` / `Ascend 910C (A3)` dual-Die / `Ascend 950DT (A5)` topology models, and immutable cross-module schemas. `core/` owns the sole subprocess supervisor (`core.process` with cross-OS zero-orphan teardown, Linux `/proc` exit-race safety, and `SYS_pidfd_open=434` fallback), SQLite gatekeeper (`core.sqlite` with lock-free WAL check & `SQLITE_BUSY` retry), atomic I/O (`core.io` with bounded Win32 NTFS transient retries), strict `http/https`-only enterprise proxy/CA/TLS policy (`core.net`), dual-layer redaction (`core.redact`), and consent engine (`core.consent`), with zero upward imports. |
 | **Domain Services** | `remote/`, `coord/`, `knowledge/`, `diagnostics/`, `check/`, `debugger/`, `offload/` | Import only the foundation and declared horizontal edges (`coord` / `diagnostics` / `check` / `debugger` -> `remote`; `offload` -> `remote, coord`). Own SSH transport & path/command safety, daemonless cluster coordination, **Four-Tier Graded Knowledge Units**, self-diagnostics, zero-NPU preflight checks, target-workload debugging, and adaptive workload routing. |
-| **Isolated Engines** | `profiler/`, `sim/` | Import only `contracts/`, `core/`, and themselves—**zero direct imports between `profiler/` and `sim/`**. The two engines align cleanly through shared stdlib contracts (`AbiInvocationSpec`, model structure schemas, and calibration custody receipts). Inside `sim/`, `ir/stack_protocol.py` decouples core causal physics (including `L1_WORKLOAD` and `PlacedRecurrentLeaf`) from outer serving-stack adapters, verified mechanically by `scripts/ci/sim/check_arch_governance.py` (`AG015`) and `scripts/ci/check_release_host_safety.py`. For simulator internals, see [Causal Performance Simulator Architecture](./architecture/mindie-sim.en.md). |
+| **Isolated Engines** | `profiler/`, `sim/`, `kernel/` | Import only `contracts/`, `core/`, and themselves—**zero direct imports across engines**. `profiler/` and `sim/` align cleanly through shared stdlib contracts (`AbiInvocationSpec`, model structure schemas, and calibration custody receipts); `kernel/` provides model/trace-driven MegaKernel work orders (`scaffold`), clean-room starter motifs (`init`), Direct-ELF/shared/5-PIPE ablation builds (`build`), fault-PC & BIU diagnostics (`diagnose`), timeout-isolated `mssanitizer` (`sanitize`), universal/ELF verification gates (`verify`), zero-invasion symlink overlays (`overlay`), and packaged target-side harnesses `target_kit/` + `native/` (lazily importing `torch`/`torch_npu` strictly inside target NPU entrypoints). Inside `sim/`, `ir/stack_protocol.py` decouples core causal physics (including `L1_WORKLOAD` and `PlacedRecurrentLeaf`) from outer serving-stack adapters, verified mechanically by `scripts/ci/sim/check_arch_governance.py` (`AG015`) and `scripts/ci/check_release_host_safety.py`. For simulator internals, see [Causal Performance Simulator Architecture](./architecture/mindie-sim.en.md). |
 | **Orchestration & Integration** | `integrations/`, `exp/`, `workflows/` | `integrations/` is the sole cross-engine bridge and MUST import `profiler` and `sim` lazily inside function bodies so everyday CLI/MCP startup never loads heavy analytical modules; `exp/` enforces `.so` SHA-256 provenance and 4-stage AB/BA statistical gates; `workflows/` provides crash-recoverable `SQLite WAL` resumption and SHA-256 bundle sealing specifically for long-running hardware stack calibration (`calibrate-stack`), while stateless multi-SKU / PD-vs-colocated Pareto sizing (`sim ceiling`) and zero-NPU checkpoint sizing (`check checkpoint`) live directly on composable atomic commands. |
 | **Client & Protocol Surfaces** | `cli/`, `mcp/`, `install/` (with `plugins/ssot.yaml` & `packages/mindie-host-js/`) | `cli/main.py` imports only `importlib`, `os`, and `sys` at top level (`< 25 ms` cold start); `mcp/` runs a concurrent stdio server with daemon pools for instant EOF exit, five pure-function host-dialect adapters, and bounded `mindie_workflow` Sim & `read_artifact` support; `install/` compiles host manifests and the stable entry shim from a single source of truth. For host details, see [AI-Agent Integration Architecture](./architecture/agent-integration.en.md). |
 

@@ -76,7 +76,8 @@ def _run_native_periodic_waves(
     ctx = arena.ctx
     res_names = packed.res_names
     nres = len(res_names)
-    if nres < 1 or nres > WAVE_MAX_RESOURCES or tuple(engine.resources) != res_names:
+    engine_resources = engine.resources
+    if nres < 1 or nres > WAVE_MAX_RESOURCES or any(rname not in engine_resources for rname in res_names):
         return EMPTY_SLOT
     hbm_aliases = engine._hbm_bus_aliases
     engine_alias_sig = tuple(sorted((str(k), v) for k, v in hbm_aliases.items()))

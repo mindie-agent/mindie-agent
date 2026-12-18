@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import io
 import json
@@ -44,6 +45,11 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Final
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 PKG_PREFIX: Final[str] = "mindie_agent/"
@@ -179,8 +185,21 @@ def run_mypy_on_paths(
         return [], None
     cmd = list(mypy_cmd)
     cfg = root / "pyproject.toml"
-    if cfg.is_file() and "[tool.mypy]" in cfg.read_text(encoding="utf-8", errors="replace"):
-        cmd.extend(["--config-file", str(cfg)])
+    cfg_bytes = b""
+    if cfg.is_file():
+        cfg_text = cfg.read_text(encoding="utf-8", errors="replace")
+        if "[tool.mypy]" in cfg_text:
+            cmd.extend(["--config-file", str(cfg)])
+            cfg_bytes = cfg_text.encode()
+        else:
+            cmd.extend([
+                "--python-version", "3.11",
+                "--ignore-missing-imports",
+                "--no-implicit-optional",
+                "--check-untyped-defs",
+                "--warn-unused-ignores",
+                "--warn-redundant-casts",
+            ])
     else:
         cmd.extend([
             "--python-version", "3.11",
@@ -196,13 +215,29 @@ def run_mypy_on_paths(
         "--hide-error-context",
         "--no-color-output",
     ])
+    lock_fp: io.TextIOWrapper | None = None
+    env_cache = os.environ.get("MINDIE_TYPECHECK_MYPY_CACHE_DIR")
     if cache_dir is not None:
         cmd.extend(["--cache-dir", str(cache_dir)])
+    elif env_cache and not shadow_files:
+        key_src = f"{sys.version_info[0]}.{sys.version_info[1]}|{sys.executable}|".encode() + cfg_bytes
+        bucket = Path(env_cache) / hashlib.sha256(key_src).hexdigest()[:16]
+        bucket.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--cache-dir", str(bucket)])
+        if _fcntl is not None:
+            lock_fp = bucket.with_suffix(".lock").open("a+", encoding="utf-8")
+            _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_EX)
     for src_rel, shadow_path in shadow_files or ():
         cmd.extend(["--shadow-file", src_rel, str(shadow_path)])
     cmd.extend(rel_paths)
 
-    proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+    finally:
+        if lock_fp is not None:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_UN)
+            lock_fp.close()
     findings: list[TypecheckFinding] = []
     unparsed_err: list[str] = []
     for raw_line in (proc.stdout + "\n" + proc.stderr).splitlines():

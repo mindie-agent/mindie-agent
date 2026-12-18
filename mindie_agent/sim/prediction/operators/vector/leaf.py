@@ -1529,12 +1529,13 @@ def vector_term_stages(
 
 
 def engram_lookup_program(
-    weight: TensorPortContract, scale: TensorPortContract, ids: TensorPortContract, output: TensorPortContract,
+    inputs: tuple[TensorPortContract, ...], output: TensorPortContract,
     *, lookups: int, hits: int, row_bytes: float, op_id: str,
 ) -> VectorSemantics:
     """Retain full resident tables on the ABI and execute only rows owned by this rank."""
+    weight, *scale_planes, ids = inputs
     width = weight.logical_shape[-1]
-    if (not 0 < hits <= lookups or ids.logical_shape != (lookups,)
+    if (not 0 < hits <= lookups or len(ids.logical_shape) != 1 or ids.logical_shape[0] % lookups
             or prod(output.logical_shape) != lookups * width):
         raise ModelingError(f"engram_int8_lookup_row_geometry:{op_id}")
 
@@ -1543,7 +1544,27 @@ def engram_lookup_program(
         size = ceil(prod(shape) * dtype_bytes(port.dtype))
         return replace(port, logical_shape=shape, physical_shape=shape, payload_bytes=size, physical_bytes=size)
 
-    payload, scales = selected(weight), selected(scale)
+    payload = selected(weight)
+    # Head-sharded lookups read a slice of the gathered IDs. A PLE shard
+    # scans all selectors and returns zeros for rows outside its vocabulary.
+    if ids.logical_shape != (lookups,):
+        size = ceil(lookups * dtype_bytes(ids.dtype))
+        ids = replace(ids, logical_shape=(lookups,), physical_shape=(lookups,), payload_bytes=size, physical_bytes=size)
+    if not scale_planes:
+        if weight.dtype != DTypeCode.BF16 or output.dtype != weight.dtype or payload.physical_bytes > row_bytes:
+            raise ModelingError(f"engram_bf16_lookup_row_traffic:{op_id}")
+        return VectorSemantics(
+            inputs=tuple((PortName(p.port_name), p) for p in (payload, ids)),
+            terms=(
+                VectorTermBinding("selected", "indexed_move", "gather", ("weight", ids.port_name), payload.logical_shape, payload.dtype),
+                VectorTermBinding("result", "indexed_move", "scatter", ("selected", ids.port_name), payload.logical_shape, output.dtype,
+                                  result_shape=Slot.of(output.logical_shape)),
+            ),
+            outputs=((PortName("result"), output),),
+            independent_rows=hits, row_index_stream=Slot.of(PortName(ids.port_name)),
+        )
+    scale, = scale_planes
+    scales = selected(scale)
     if payload.physical_bytes + scales.physical_bytes != row_bytes:
         raise ModelingError(f"engram_int8_lookup_row_traffic:{op_id}")
     shape, fp32 = payload.logical_shape, DTypeCode.FP32

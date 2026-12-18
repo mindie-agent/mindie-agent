@@ -388,6 +388,7 @@ class Engine(
         self._active_until: tuple[Event, ...] = ()
         self._active_horizon: float = math.inf
         self._deferred_wave_hooks: list[_WaveHook] = []
+        self._has_sibling_wave_hooks: bool = False
         self._live_skip_safe_targets: set[int] = set()
         self._live_read_step_rec: Slot[_LiveStepRecord] = EMPTY_SLOT
         self._live_skip_step_vectors = _EMPTY_SKIP_STEPS
@@ -501,6 +502,16 @@ class Engine(
     def accel_reason(self) -> JsonValue:
         status = self._accel_telemetry if not self._accel.present else self._accel.value.status()
         return status.get("backend_reason", JsonNull.NULL)
+
+    @property
+    def native_steps(self) -> int:
+        if self._accel.present:
+            return self._accel.value.native_steps
+        raw_native = self._accel_telemetry.get("native_steps")
+        native = 0 if raw_native is None else raw_native
+        if type(native) is not int:
+            raise ExecutionError("accel_native_step_count_invalid")
+        return native
 
     def accel_status(self) -> JsonObject:
         status = dict(self._accel_telemetry)
@@ -1948,8 +1959,12 @@ class Engine(
                         return complete
                     hooks = tuple(self._deferred_wave_hooks)
                     self._deferred_wave_hooks.clear()
-                    for hook in hooks:
-                        hook()
+                    self._has_sibling_wave_hooks = len(hooks) > 1
+                    try:
+                        for hook in hooks:
+                            hook()
+                    finally:
+                        self._has_sibling_wave_hooks = False
                     continue
                 if not tasks and self._promises:
                     raise ExecutionError("execution_has_unresolved_programs")

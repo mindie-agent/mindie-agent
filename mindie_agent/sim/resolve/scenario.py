@@ -66,9 +66,14 @@ from mindie_agent.sim.schema.checkpoint import _ABS_HOME_PREFIX_RE
 from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError
 from mindie_agent.sim.schema.json_wire import decode_json_object, encode_json
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import LayerPlan, LayerSequence, QuantSpec
+from mindie_agent.sim.schema.model_types import (
+    EngramStorageMode,
+    LayerPlan,
+    LayerSequence,
+    QuantSpec,
+)
 from mindie_agent.sim.spec.diagnostics import invalid_value_error
-from mindie_agent.sim.spec.overrides import UNSET, Maybe, is_set
+from mindie_agent.sim.spec.overrides import UNSET, Maybe, is_set, resolve_or
 from mindie_agent.sim.spec.receipt import (
     CalibrationBadge,
     CalibrationStatus,
@@ -197,6 +202,7 @@ class WeightLayoutSummary:
     max_stage_weight_bytes: int
     draft_weight_bytes: int
     weight_dtype: str
+    engram_cpu_offload: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,11 +586,35 @@ def _layer_param_counts(
     return attn_total + ffn_total, attn_rank + ffn_rank, 0, 0
 
 
+def _resolve_engram_offload(
+    model: ModelSpec, requested: Maybe[bool], resolved: list[ResolvedFieldEntry],
+) -> bool:
+    """Choose table placement once, after checkpoint storage has been resolved."""
+    if not model.engram.present:
+        if requested is True:
+            raise invalid_value_error(
+                "opt.engram_cpu_offload", True, reason="The model has no Engram or PLE tables.",
+                suggested_fix="Omit opt.engram_cpu_offload or select a model with Engram or PLE tables.",
+            )
+        return False
+    storage = EngramStorageMode(model.engram.value.storage_mode)
+    # Sim has historically used host lookups for BF16. Explicit settings win.
+    offloaded = resolve_or(requested, storage in {EngramStorageMode.DEVICE_BF16, EngramStorageMode.HOST_FP8_E8M0})
+    resolved.append(ResolvedFieldEntry(
+        "opt.engram_cpu_offload", str(offloaded), "explicit_caller" if is_set(requested) else "stack_rule",
+        source_ref=storage.value,
+    ))
+    return offloaded
+
+
 def _compute_weight_layout(
     model: ModelSpec,
     parallel: SolvedParallelTopology,
     quant: SolvedQuantBinding,
     speculation: SolvedSpeculationGeometry,
+    *,
+    node_ranks: int,
+    engram_cpu_offload: bool,
 ) -> WeightLayoutSummary:
     hidden = model.hidden_size
     dense_bpe = quant.weight_bytes_per_elem
@@ -618,12 +648,12 @@ def _compute_weight_layout(
         draft_bytes = layer_rank_bytes[-1]
 
     if model.engram.present:
-        # Linear parameter counts omit the PLE tables and their scale planes.
-        # Use catalog placement so each rank pays for its own rows exactly once.
+        # Placement only moves tables. Gates and projections still live on the device.
         total_body_params += sum(t.rows * t.width for t in model.engram.value.tables)
         placement, _, _ = parallel.runtime_placement()
         stage_bytes = [math.ceil(size) for size in stage_weight_bytes(
-            model, placement, layer_partition=Slot.of(parallel.pp_layer_partition),
+            model, placement, node_ranks, layer_partition=Slot.of(parallel.pp_layer_partition),
+            include_engram_tables=Slot.of(not engram_cpu_offload),
             enable_shared_expert_dp=parallel.shared_expert_dp,
             enable_pcp_o_proj_weight_sharding=parallel.pcp_o_proj_weight_sharding,
             dcp_q_replicate=parallel.dcp_q_replicate,
@@ -633,6 +663,7 @@ def _compute_weight_layout(
         total_body_params=total_body_params, per_rank_weight_bytes=sum(per_stage),
         per_stage_weight_bytes=per_stage, max_stage_weight_bytes=max(per_stage, default=0),
         draft_weight_bytes=draft_bytes, weight_dtype=quant.weight_dtype,
+        engram_cpu_offload=engram_cpu_offload,
     )
 
 
@@ -1360,7 +1391,10 @@ def _resolve_scenario(
             model_spec, quant, spec.opt, arch_family=hardware.arch_family,
             stack_profile=stack_profile, speculation=speculation,
         )
-    weight_layout = _compute_weight_layout(placement_model, parallel, quant, speculation)
+    weight_layout = _compute_weight_layout(
+        placement_model, parallel, quant, speculation, node_ranks=min(hardware.ranks_per_node, hardware.num_devices),
+        engram_cpu_offload=_resolve_engram_offload(placement_model, spec.opt.engram_cpu_offload, resolved_entries),
+    )
     capacity = _compute_capacity_envelope(model_spec, parallel, block_geom, quant, spec, gpu_memory_utilization)
     active_rules = _select_active_rules(traits, capture, moe_comm, speculation, hardware.arch_family)
 

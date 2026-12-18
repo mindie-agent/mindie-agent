@@ -216,6 +216,7 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
     AddressRunPlan,
     BurstTurnRule,
     ByteLedger,
+    CachePolicy,
     MemoryAccessPattern,
     ReuseKey,
     SectorCoverage,
@@ -317,7 +318,14 @@ class PeriodicLeafLowering:
         objects = (op.abi_binding, op.spec, op.capture_eligibility.value if op.capture_eligibility.present else None,
                    op.stream_overlap.value if op.stream_overlap.present else None,
                    op.hccl_group.value if op.hccl_group.present else None, op.input_ports, op.output_ports)
-        scalars = op.family, op.workspace_bytes, op.stream_id, op.capture_mode, bool(op.inputs)
+        io_tensors = (
+            (
+                tuple((t.logical_shape, t.payload_bytes, t.physical_bytes, t.scale_bytes) for t in op.inputs),
+                tuple((t.logical_shape, t.payload_bytes, t.physical_bytes, t.scale_bytes) for t in op.outputs),
+            )
+            if op.family in {"hyper_connections", "linear_attention"} and (op.inputs or op.outputs) else ()
+        )
+        scalars = op.family, op.workspace_bytes, op.stream_id, op.capture_mode, bool(op.inputs), io_tensors
         identity = (*scalars, *map(id, objects))
         if (cached := self._geometry_ids.get(identity)) is not None:
             return cached[0]
@@ -342,6 +350,8 @@ class PeriodicLeafLowering:
             family in {
                 "matrix", "mx_quant_matrix", "grouped_moe",
                 "attention", "mla", "moe_routing", "vector", "rotary",
+                "mla_prolog", "causal_conv", "paged_mla", "sharedkv",
+                "kda", "hyper_connections", "linear_attention",
             }
             or (family == "sparse_indexer" and spec.kind == "cache_commit"
                 and spec.state_plane == "gqa_kv" and not spec.transfer.present
@@ -373,8 +383,8 @@ class PeriodicLeafLowering:
             binding = self._entries[key] = physical.hccl_group, leaf
         group, entry = binding
         source = entry.source
-        if (template_key is not None and not group.present
-                and not source.branches and not source.native_peer.present
+        if (template_key is not None and not group.present and not entry._resource_lowering.present
+                and not source.native_peer.present
                 and not source.stream_overlap.signal_events and not source.stream_overlap.wait_events):
             self._local_templates[template_key] = entry
         if group != physical.hccl_group:
@@ -404,6 +414,11 @@ def _occurrence_source(op: PhysicalKernelOp, source: LeafExecutionProgram) -> Le
         return source
     if source.family == "grouped_moe":
         outputs = tuple(replace(port, producer_op_id=op.occurrence_key[-1]) for port in source.emitted_ports)
+    elif source.family == "mx_quant_matrix" and len(source.emitted_ports) == len(op.output_ports):
+        outputs = tuple(
+            replace(src_port, producer_op_id=op_port.producer_op_id)
+            for src_port, op_port in zip(source.emitted_ports, op.output_ports, strict=True)
+        )
     else:
         outputs = (*op.output_ports, *source.emitted_ports[len(op.output_ports):])
     return replace(source, occurrence_key=op.occurrence_key, lineage=_occurrence_lineage(op, source.lineage),
@@ -1443,6 +1458,9 @@ class _LiveTransfer:
     streaming: bool
     label: str
     geometry: MemoryAccessSpec
+    burst_rules: tuple[BurstTurnRule, ...]
+    cache_policy: CachePolicy
+    visibility: VisibilityContract
     private_write: bool = False
     blocking_read: bool = True
     report_allocation_as_hit: bool = False
@@ -1481,18 +1499,12 @@ class _LiveTransfer:
         copy_rate = (pipe.rate * len(owners) / pipe.units) / scale
         owner_unit = owners[0]
         geometry = self.geometry
-        rules = tuple(BurstTurnRule(
-            0, EMPTY_SLOT, item.min_stride_bytes, item.max_stride_bytes,
-            item.penalty_bytes, item.evidence_id,
-        ) for item in geometry.burst_turn_penalty)
         runs = AddressRunPlan(
             (AddressRun(offset, 1, size, size),),
             sector_bytes=Slot.of(access.sector_bytes),
             l2_line_bytes=Slot.of(geometry.l2_line_bytes), l2_sector_bytes=Slot.of(geometry.l2_sector_bytes),
             hbm_burst_granule_bytes=geometry.hbm_burst_granule_bytes,
         )
-        arch_id = view.arch_id.value_or("")
-
         def observe_admission(ledger: ByteLedger) -> None:
             if access.direction == "read" and ledger.dram_bus_transaction_bytes > 0:
                 self.cursor.rtt_charged = True
@@ -1503,8 +1515,8 @@ class _LiveTransfer:
             self.key.backing_allocation, self.key.tensor_version, die, owner_unit, access.direction, copy_pipe,
             access.logical_bytes, runs, reuse_key=Slot.of(self.key),
             reuse_distance_bytes=Slot.of(self.working_set),
-            visibility=VisibilityContract(private_workspace=self.private_write),
-            cache_policy=cache_policy_for_arch(arch_id, "streaming" if self.streaming else "normal"),
+            visibility=self.visibility,
+            cache_policy=self.cache_policy,
             l2_hits_on_copy_pipe=access.l2_hits_on_copy_pipe,
             on_bind=Slot.of(observe_admission) if admission is not None else EMPTY_SLOT,
         )
@@ -1522,7 +1534,7 @@ class _LiveTransfer:
         bound = bind_memory_access(
             pattern, EMPTY_SLOT, hbm_bus=bus, copy_hit_bytes_per_ms=copy_rate,
             copy_miss_bytes_per_ms=copy_rate, l2_bytes_per_ms=l2.rate if l2 is not None else copy_rate,
-            pipe_row_id=row, l2_row_id=l2_row, burst_rules=rules,
+            pipe_row_id=row, l2_row_id=l2_row, burst_rules=self.burst_rules,
         )
         bus_caps = {row_id: cap for row_id, cap in zip((read_row, write_row), hbm_caps, strict=True) if isfinite(cap)}
         if isfinite(cap):
@@ -1766,6 +1778,15 @@ def _bind_l2_transfers(
         return {}
     geometry = memory.value if memory.present else _default_memory_access(hw.microarch.value)
     burst = geometry.hbm_burst_granule_bytes
+    burst_rules = tuple(BurstTurnRule(
+        0, EMPTY_SLOT, item.min_stride_bytes, item.max_stride_bytes,
+        item.penalty_bytes, item.evidence_id,
+    ) for item in geometry.burst_turn_penalty)
+    arch_id = residency.arch_id.value_or("")
+    normal_policy = cache_policy_for_arch(arch_id, "normal")
+    streaming_policy = cache_policy_for_arch(arch_id, "streaming")
+    public_visibility = VisibilityContract(private_workspace=False)
+    private_visibility = VisibilityContract(private_workspace=True)
     multi_owner = {id(stage) for wave in chain(source.tile_waves, *(branch.tile_waves for branch in source.branches))
                    if len(wave.owner_cores) != 1 for stage, _ in wave.stage_runs()}
     groups: dict[_PortStream, list[_AccessRun]] = defaultdict(list)
@@ -1803,11 +1824,16 @@ def _bind_l2_transfers(
         for stage, access, _ in runs:
             identity = id(stage), id(access)
             size = access.access_identity.value.byte_span if access.access_identity.present else working_set
+            is_private_write = (
+                graph_write and port_name != "residual" and stage.stage_role is not StageRole.RESIDUAL_STORE
+            )
             transfers[identity] = _LiveTransfer(
                 identity, access, reuse, cursor, size, residency, traffic, cold_read_ms,
-                streaming, str(op.occurrence_key), geometry,
+                streaming, str(op.occurrence_key), geometry, burst_rules,
+                streaming_policy if streaming else normal_policy,
+                private_visibility if is_private_write else public_visibility,
                 # The residual branch materializes a tensor for a later block.
-                private_write=graph_write and port_name != "residual" and stage.stage_role is not StageRole.RESIDUAL_STORE,
+                private_write=is_private_write,
                 # Generic transfers historically report private stores as L2 service.
                 report_allocation_as_hit=(stage.stage_role is StageRole.TRANSFER and not (
                     access.operand_port.present or access.access_identity.present
@@ -2429,7 +2455,11 @@ def _normalized_capture_segment(segment: Slot[CaptureSegmentKey], die: int) -> S
 _HCCL_WIRE_DELIVERIES = frozenset({"hccl_tx_bytes", "hccl_rx_bytes", "hccl_reduce_elements"})
 
 
-def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowered: Mapping[ReplayKey, LoweredLeafProgram], declarations: Mapping[ReplayKey, PhysicalCaptureDeclaration], cuts: Mapping[ReplayKey, float], fabric_resources: Mapping[str, Resource]) -> dict[int, int]:
+def _replica_replay_sources(
+    by_key: Mapping[ReplayKey, PhysicalKernelOp], lowered: Mapping[ReplayKey, LoweredLeafProgram],
+    declarations: Mapping[ReplayKey, PhysicalCaptureDeclaration], cuts: Mapping[ReplayKey, float],
+    fabric_resources: Mapping[str, Resource],
+) -> dict[int, int]:
     """Find ranks with isomorphic schedules on mutually disjoint resources."""
     # Classify complete schedules by successive prefixes. A busy replica
     # need not have the same program as the padding-only replicas.
@@ -2468,7 +2498,7 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
         source = leaf.source
         service_die = source.occurrence_key[2]
         overlap = source.stream_overlap
-        if stage or source.native_peer.present or source.branches or op.capture_mode == "aclgraph_piecewise":
+        if stage or source.native_peer.present or op.capture_mode == "aclgraph_piecewise":
             return {}
         if overlap.signal_events or overlap.wait_events:
             # Keep signal stage, stream, domain, and wait kind. Only the
@@ -2497,7 +2527,7 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
             if stage_key in checked_stages:
                 continue
             unreplayable_deliveries = bool(stage_spec.deliveries) and not (
-                source.family in {"moe_transport", "collectives"}
+                source.family in {"moe_transport", "mc2", "collectives"}
                 and all(delivery.counter_id in _HCCL_WIRE_DELIVERIES for delivery in stage_spec.deliveries)
             )
             if (unreplayable_deliveries or any(access.die != service_die for access in stage_spec.hbm_accesses)
@@ -2546,17 +2576,27 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
             return (phase.phase_id, phase.sync_edges, phase.repeat_count, phase.is_drain,
                     tuple(map(local_stage, phase.stages)))
 
+        def local_wave(wave: TileWaveSpec) -> tuple[Hashable, ...]:
+            return (
+                wave.wave_signature_id, wave.owner_cores, wave.slots_depth, wave.wave_repeats,
+                tuple(map(local_phase, wave.phases)),
+                local_phase(wave.drain_phase.value) if wave.drain_phase.present else None,
+            )
+
         stages = tuple(map(local_stage, source.stages))
-        waves = tuple((wave.wave_signature_id, wave.owner_cores, wave.slots_depth, wave.wave_repeats,
-                       tuple(map(local_phase, wave.phases)), local_phase(wave.drain_phase.value) if wave.drain_phase.present else None)
-                      for wave in source.tile_waves)
+        waves = tuple(map(local_wave, source.tile_waves))
+        branches = tuple(
+            (branch.branch_id, branch.stream_id, branch.sync_edges,
+             tuple(map(local_stage, branch.stages)), tuple(map(local_wave, branch.tile_waves)))
+            for branch in source.branches
+        )
         raw = declarations.get(key, _EMPTY_CAPTURE)
         signature = (
             op_id, op.capture_mode, op.stream_id, _normalized_replica_ports(op.input_ports, die),
             _normalized_replica_ports(op.output_ports, die), op.data_deps, op.control_deps,
             overlap, source.family, source.hbm_bus_policy, source.lineage.capture, source.floor, source.execution_kind,
             source.total_work.aic_flops, leaf.dispatch_ms, leaf.stream_event_ms,
-            source.sync_edges, source.use_c11_wave_accel, source.memory_delta, stages, waves, cuts.get(key),
+            source.sync_edges, source.use_c11_wave_accel, source.memory_delta, stages, waves, branches, cuts.get(key),
             replace(raw, segment=_normalized_capture_segment(raw.segment, die)), op.abi_binding.l1_backend, source.total_work.aicpu_ms,
             _mutable_graph_task(op, raw, Slot.of(leaf)),
         )
@@ -3098,7 +3138,7 @@ def submit_iteration_plan(
     traffic: dict[ReplayKey, _SettledTraffic] = {}
     active_l2: dict[ReplayKey, str] = {}
     native_status: dict[ReplayKey, LeafNativeStatus] = {key: LeafNativeStatus() for key in names}
-    launch_programs: dict[tuple[int, int], LoweredLeafProgram] = {}
+    launch_programs: dict[tuple[int, int, tuple[LeafAccessKey, ...]], tuple[LoweredLeafProgram, bool]] = {}
     inputs: dict[int, Event] = {}
     transfers: dict[int, SealedRunnerTransfers] = {}
     dma_paths: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
@@ -3253,10 +3293,7 @@ def submit_iteration_plan(
         return name, ready
 
     def native_steps() -> int:
-        count = clock.accel_status()["native_steps"]
-        if type(count) is not int:
-            raise ModelingError("native_steps_not_int")
-        return count
+        return clock.native_steps
 
     def publish(key: ReplayKey, ready: Event, done: Event, source: LeafExecutionProgram, service: DramService) -> None:
         if key in ends:
@@ -3325,7 +3362,8 @@ def submit_iteration_plan(
                 ):
                     selected[identity] = access_transfer
                 elif access_transfer.access.access_identity.present or residency.write_allocate_for(backing[0]):
-                    selected[identity] = replace(access_transfer, private_write=False)
+                    selected[identity] = replace(access_transfer, private_write=False,
+                                                 visibility=VisibilityContract(private_workspace=False))
             accesses[key] = selected
             if not accesses[key] and not traffic[key].footprints:
                 del traffic[key]
@@ -3344,26 +3382,33 @@ def submit_iteration_plan(
             active_l2[key] = stream
             if stats.footprints:
                 priced = _apply_resident_reads(source, residency, stats, transfers)
-        launch_key = id(leaf), die
-        reusable = not transfers and priced is source
-        bound = launch_programs.get(launch_key) if reusable else None
-        if bound is None:
+        reusable = priced is source
+        launch_key = (id(leaf), die, tuple(sorted(transfers)) if transfers else ()) if reusable else None
+        cached_launch = launch_programs.get(launch_key) if launch_key is not None else None
+        if cached_launch is None:
             bound = leaf
-            if not reusable:
+            if transfers or not reusable:
                 bound = lower_leaf_program(priced, hw, live_accesses=transfers)
                 bound = replace(bound, dispatch_ms=leaf.dispatch_ms)
             view = views[die]
             bound = bound.bind_rank(LeafResourceBinding(view.resources, view.resource_names, view.pool_names))
-            if reusable:
-                launch_programs[launch_key] = bound
-        launch_cold_read_ms = cold_read_ms
-        if not reusable and cold_read_ms and not any(
-            any(access.direction == "read" and access.dram_service_bytes > 0
-                and (id(stage), id(access)) not in transfers for access in stage.hbm_accesses)
-            if stage.hbm_accesses else stage.work.hbm_read_bytes > 0
-            for stage, _ in priced.stage_runs()
-        ):
-            launch_cold_read_ms = 0.0
+            has_unmanaged_read = (
+                True
+                if not transfers and reusable
+                else any(
+                    any(access.direction == "read" and access.dram_service_bytes > 0
+                        and (id(stage), id(access)) not in transfers for access in stage.hbm_accesses)
+                    if stage.hbm_accesses else stage.work.hbm_read_bytes > 0
+                    for stage, _ in priced.stage_runs()
+                )
+            )
+            if launch_key is not None:
+                launch_programs[launch_key] = bound, has_unmanaged_read
+        else:
+            bound, has_unmanaged_read = cached_launch
+            if transfers:
+                bound = bound.rebind_live_accesses(transfers)
+        launch_cold_read_ms = cold_read_ms if has_unmanaged_read else 0.0
         service = source_dram(source)
         source = _with_launch_floor(_occurrence_source(op, source), envelope_slot, launch_cold_read_ms,
                                     service=service, primitive_table=primitive_table)
@@ -3593,6 +3638,7 @@ def build_typed_replay(
                 and original.lineage.implementation_id == template_src.lineage.implementation_id
                 and original.lineage.core_type == template_src.lineage.core_type
                 and original.lineage.theoretical_bound == template_src.lineage.theoretical_bound
+                and original.lineage.upstream_source_ref == template_src.lineage.upstream_source_ref
             )
             same_hccl = (
                 op.hccl_group == template_op.hccl_group
@@ -4195,7 +4241,7 @@ def replay_primitive_table(plan: PhysicalKernelPlan) -> Slot[PrimitiveTable]:
 
 
 def evaluate_physical_plan(
-    plan: PhysicalKernelPlan, *, scope: ReceiptScope | None = None, reuse_replay: bool = False,
+    plan: PhysicalKernelPlan, *, scope: ReceiptScope | None = None, reuse_replay: bool = True,
     accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
 ) -> EvaluatedOriginReceipt:
     """Replay a byte-sealed plan under INV-CASE-FREE-REPLAY."""

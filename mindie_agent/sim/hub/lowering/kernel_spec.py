@@ -492,12 +492,14 @@ def _sp_pad_vector_terms(c: _Ctx) -> _t.VecSlot:
 
 def _dispatch(c: _Ctx) -> _ls.LeafKernelSpec:
     n, d = c.n, c.d
-    if c.im == _ls.SpecializedVectorAbi.ENGRAM_INT8_LOOKUP:
-        weight, scale, ids = tensor_ports(c.ins, inputs=True)
+    if c.im == _ls.SpecializedVectorAbi.ENGRAM_INT8_LOOKUP or (
+        n.semantic_kind == "engram_gather" and c.b.aclnn_symbol == _cs.Embedding
+    ):
+        inputs = tuple(tensor_ports(c.ins, inputs=True))
         output, = tensor_ports(c.outs)
         work = n.execution.token_work
         program = engram_lookup_program(
-            weight, scale, ids, output, lookups=work.lookups.value, hits=work.charged_lookups.value,
+            inputs, output, lookups=work.lookups.value, hits=work.charged_lookups.value,
             row_bytes=n.execution.memory.random_row_cache_line_bytes.value, op_id=n.op_id,
         )
         return _vn(c, "indexed_gather", vt=_OF(program))

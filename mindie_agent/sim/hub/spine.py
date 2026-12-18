@@ -56,6 +56,7 @@ from mindie_agent.contracts.stage_e_admission import (
 )
 from mindie_agent.core.memo_scope import memoized_operation
 from mindie_agent.sim.catalog.draft import optional_draft_spec
+from mindie_agent.sim.catalog.engram import engram_transfer_mode
 from mindie_agent.sim.catalog.model_validation import validate_plane1_executable_model
 from mindie_agent.sim.catalog.obligation_deriver import (
     ObligationDerivationContext,
@@ -153,7 +154,7 @@ from mindie_agent.sim.ir.logical_graph import (
     TensorSpec,
     logical_boundary_sha256,
 )
-from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
+from mindie_agent.sim.ir.memory_ledger import OffloadPolicySpec, ResidentMemoryLedger
 from mindie_agent.sim.ir.op_contracts import (
     FusedExpertTransportGeometry,
     OpPortContract,
@@ -1760,7 +1761,13 @@ def _feature_request(case: Case, scenario: ScenarioContract, request: StepReques
             gdn_internal_prefill_checkpoints=flag("gdn_internal_prefill_checkpoints"),
             use_eagle_block_drop=flag("use_eagle_block_drop"), num_hash_lookahead_tokens=option_integer("num_hash_lookahead_tokens"),
         ),
-        serving=ServingAndOffloadFeatureConfig(enable_prefix_caching=prefix, use_ubatching=flag("use_ubatching"), kv_pool_storage=kv_pool_storage),
+        serving=ServingAndOffloadFeatureConfig(
+            enable_prefix_caching=prefix, use_ubatching=flag("use_ubatching"), kv_pool_storage=kv_pool_storage,
+            offload_policy=OffloadPolicySpec(
+                engram_cpu_offload=case.runtime.engram_cpu_offload,
+                engram_transfer_mode=engram_transfer_mode(case.model.engram, case.runtime.engram_cpu_offload),
+            ),
+        ),
         diffusion=diffusion, essence=Override.of(essence) if isinstance(essence, EngineFeatureEssenceIR) else Override(),
     )
 
@@ -4076,7 +4083,7 @@ class CanonicalOriginSpine(StepEvaluator):
 
     def evaluate(
         self, physical_plan: PhysicalKernelPlan, scope: ReceiptScope | None = None, *,
-        reuse_periodic_lowering: bool = False,
+        reuse_periodic_lowering: bool = True,
         accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
     ) -> EvaluatedOriginReceipt:
         """Replay under INV-CASE-FREE-REPLAY and INV-PURE-BYTES-REPLAY."""

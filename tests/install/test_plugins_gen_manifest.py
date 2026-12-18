@@ -430,6 +430,7 @@ def test_routing_skill_requires_an_identified_remote_host(host: str) -> None:
 def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
     """Validate lean manual swarm Skill, progressive worker guides, live CLI parsing, and multi-host sync."""
     from mindie_agent.cli.guide import GUIDE_TOPICS, _build_guide_parser, list_guides, load_guide
+    from mindie_agent.cli.kernel import parser as build_kernel_parser
     from mindie_agent.coord.cli import build_coord_parser
     from mindie_agent.exp.cli import build_parser as build_exp_parser
     from mindie_agent.profiler.cli.capture import build_capture_parser
@@ -501,6 +502,7 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
     assert "qa.orig_tags" not in guide_texts["verify"]
 
     guide_parser = _build_guide_parser()
+    kernel_parser = build_kernel_parser()
     exp_parser = build_exp_parser()
     coord_parser = build_coord_parser()
     sim_parser = build_sim_parser()
@@ -510,6 +512,27 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
         trace="/trace",
         TIMINGS_DIR="/timings",
         OUT="/out",
+        ORDERS="/orders",
+        SRC="/work/kernel.asc",
+        LOG="/work/fault.log",
+        BIN="/work/kernel.so",
+        ABLATION="/work/ablation.json",
+        BIU_DB="/work/biu_perf.db",
+        BENCH="/work/bench.py",
+        BENCH_JSON="/work/universal_bench.json",
+        CAPTURE_OPS="/work/capture_ops.json",
+        ELF="/work/kernel.elf",
+        ENTRY="kernel_main",
+        ABI="/work/abi.json",
+        BUNDLE="/work/bundle",
+        TIMINGS="/work/timings.json",
+        PHYSICS="/work/physics.json",
+        BASE_PKG="/work/base_pkg",
+        LAYER_SPEC="moe:ops/moe.py=/work/patch.py",
+        RECEIPT="/work/hits.json",
+        KERNEL_ID="mega_moe",
+        RUN_ID="run_001",
+        SHA="a" * 64,
         BEGIN_NS=5000,
         END_NS=8000,
         KERNEL="MatMulV2",
@@ -637,6 +660,21 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
                 assert args.lease_file == "lease.json"
                 assert args.command == ["--", "bash", "$replay"]
                 commands.add("profiler capture")
+            elif argv[1] == "kernel":
+                if len(argv) <= 3 or any(tok.startswith("{") or tok == "..." for tok in argv[2:]):
+                    continue
+                kargs = kernel_parser.parse_args(argv[2:])
+                assert kargs.action in {
+                    "scaffold",
+                    "init",
+                    "check",
+                    "build",
+                    "diagnose",
+                    "sanitize",
+                    "verify",
+                    "overlay",
+                }
+                commands.add(f"kernel {kargs.action}")
             elif argv[1] == "sim":
                 if len(argv) <= 2 or (len(argv) == 4 and argv[2:4] == ["sweep", "--override-grid"]):
                     continue
@@ -674,19 +712,40 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
         "exp verify",
         "exp status",
         "exp journal",
+        "kernel scaffold",
+        "kernel init",
+        "kernel check",
+        "kernel build",
+        "kernel diagnose",
+        "kernel sanitize",
+        "kernel verify",
+        "kernel overlay",
     }
     assert expected <= commands, f"Missing parsed commands: {expected - commands}"
 
-    # Ensure compiled copy across all hosts stays in sync with source skill + per-host manual-only policy.
+    # Ensure compiled copy across all hosts stays in sync with source skill + per-host manual-only & lifecycle policy.
+    expected_host_tokens = {
+        "codex": "close_agent",
+        "agy": "manage_subagents",
+        "cc": "Bash(run_in_background=True)",
+        "zcode": "Bash(run_in_background=True)",
+        "wb": "Bash(run_in_background=True)",
+        "dsh": 'action="wait"',
+        "kimi": "Bash(run_in_background=True)",
+        "oc": "Bash(run_in_background=True)",
+        "omp": "close/retire",
+    }
     for hid in ALL_HOST_IDS:
         matches = list((GENERATED_ROOT / hid).rglob("mindie-swarm/SKILL.md"))
         assert len(matches) == 1, f"{hid} missing mindie-swarm/SKILL.md"
         expected_skill = plugins_gen._render_on_demand_skill_for_host(hid, "mindie-swarm", src_skill)
         assert matches[0].read_bytes() == expected_skill.encode("utf-8")
+        assert f"**Host runtime ({hid})**:" in expected_skill
+        assert expected_host_tokens[hid] in expected_skill
         if hid in ("agy", "cc", "wb", "dsh", "zcode", "omp"):
             assert "disable-model-invocation: true\n" in expected_skill
         else:
-            assert matches[0].read_bytes() == src_skill.encode("utf-8")
+            assert "disable-model-invocation:" not in expected_skill
         if hid == "codex":
             openai_yaml = GENERATED_ROOT / "codex" / "plugins/mindie-agent/skills/mindie-swarm/agents/openai.yaml"
             assert openai_yaml.is_file()

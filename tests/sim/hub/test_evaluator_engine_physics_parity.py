@@ -873,3 +873,183 @@ def test_stage_role_and_canonical_step_stage_enum_contracts(monkeypatch: pytest.
     produced, consumed = result.kernels
     assert (produced.hbm_write_bytes, produced.l2_hit_bytes, produced.l2_miss_bytes.value) == (0, size, 0)
     assert (consumed.hbm_read_bytes, consumed.l2_hit_bytes, consumed.l2_miss_bytes.value) == (0, size, 0)
+
+
+@pytest.mark.skipif(not discover_compiler()[0].present, reason="C11 Engine parity requires a native compiler")
+def test_c11_wave_uncoupled_multilink_fifo_lag_and_waiting_slots_parity(monkeypatch):
+    hw = _hardware()
+    first = _op("wave_first")
+    second = _op("wave_second", data_deps=("wave_first",))
+    plan = _plan(hw, (first, second))
+    stages = (
+        LeafStageSpec("load_and_prep", ResourceWorkTerms(mte1_bytes=8192, aiv_ops=2048), coupled=False),
+        LeafStageSpec("compute", ResourceWorkTerms(aiv_ops=4096)),
+    )
+    phase = WavePhaseSpec(
+        "pingpong", stages, (SyncEdge("load_and_prep", "compute"),), repeat_count=6,
+    )
+    wave = TileWaveSpec(0, (0,), (phase,), slots_depth=2, wave_repeats=2)
+    tail = (LeafStageSpec("tail", ResourceWorkTerms(aiv_ops=1024)),)
+
+    def replay(backend: str):
+        monkeypatch.setenv("MINDIE_SIM_ACCEL", backend)
+
+        def lower(kernel, hardware):
+            if kernel.occurrence_key[-1] == "wave_first":
+                # use_c11_wave_accel=False verifies multi-tile auto wave acceleration
+                return lower_leaf_program(_source(kernel, (), wave=Slot.of(wave), accelerate=False), hardware)
+            return lower_leaf_program(_source(kernel, tail), hardware)
+
+        submitted = submit_iteration_plan(plan, (first, second), lower)
+        submitted.engine.advance()
+        receipts = build_typed_replay(plan, (first, second), lower).kernels
+        return submitted, receipts
+
+    py_sub, py_receipts = replay("python")
+    c_sub, c_receipts = replay("c")
+    assert c_sub.native[(0, "wave_first")].wave_used
+    assert c_sub.engine.accel_status()["native_wave_steps"] > 0
+    assert [(r.start_ns, r.end_ns) for r in c_receipts] == [(r.start_ns, r.end_ns) for r in py_receipts]
+    assert c_sub.engine.busy_ms == py_sub.engine.busy_ms
+    assert c_sub.engine.serviced == py_sub.engine.serviced
+
+
+@pytest.mark.skipif(not discover_compiler()[0].present, reason="C11 Engine parity requires a native compiler")
+def test_c11_wave_concurrent_sibling_hooks_stay_synchronized(monkeypatch):
+    hw = _hardware()
+    op0 = _op("sync_wave", die=0)
+    op1 = _op("sync_wave", die=1)
+    plan = _plan(hw, (op0, op1))
+    stages = (
+        LeafStageSpec("load", ResourceWorkTerms(mte1_bytes=4096)),
+        LeafStageSpec("math", ResourceWorkTerms(aiv_ops=4096)),
+    )
+    phase = WavePhaseSpec("body", stages, (SyncEdge("load", "math"),), repeat_count=4)
+    wave = TileWaveSpec(0, (0,), (phase,), wave_repeats=2)
+
+    def replay(backend: str):
+        monkeypatch.setenv("MINDIE_SIM_ACCEL", backend)
+
+        def lower(kernel, hardware):
+            src = _source(kernel, (), wave=Slot.of(wave), accelerate=True)
+            return lower_leaf_program(replace(src, floor=LowerBoundFloor(minimum_ms=0.002)), hardware)
+
+        return build_typed_replay(plan, (op0, op1), lower).kernels
+
+    py_k0, py_k1 = replay("python")
+    c_k0, c_k1 = replay("c")
+    assert (c_k0.start_ns, c_k0.end_ns) == (py_k0.start_ns, py_k0.end_ns)
+    assert (c_k1.start_ns, c_k1.end_ns) == (py_k1.start_ns, py_k1.end_ns)
+
+
+def test_start_leaf_rebind_live_accesses_matches_uncached_lowering(monkeypatch):
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
+    hw = _hardware()
+    size = 512
+    arch = replace(hw.microarch.value, l2_bytes=size * 2, l2_effective_fraction=1)
+    hw = replace(hw, microarch=Slot.of(arch))
+    ops = (
+        _op("w0", output_ports=(_port("output", size),)),
+        _op("r0", data_deps=("w0",), input_ports=(_port("input", size, producer="w0"),), output_ports=(_port("output", size),)),
+        _op("r1", data_deps=("r0",), input_ports=(_port("input", size, producer="r0"),)),
+    )
+    plan = _plan(hw, ops)
+    shared_read = lower_leaf_program(_source(ops[1], (_access("read", size),)), hw)
+
+    def shared_lower(kernel, hardware):
+        name = kernel.occurrence_key[-1]
+        if name == "w0":
+            return lower_leaf_program(_source(kernel, (_access("write", size),)), hardware)
+        return shared_read
+
+    def fresh_lower(kernel, hardware):
+        name = kernel.occurrence_key[-1]
+        return lower_leaf_program(_source(kernel, (_access("write" if name == "w0" else "read", size),)), hardware)
+
+    shared_res = build_typed_replay(plan, ops, shared_lower)
+    fresh_res = build_typed_replay(plan, ops, fresh_lower)
+    assert [(k.start_ns, k.end_ns, k.hbm_read_bytes, k.l2_hit_bytes) for k in shared_res.kernels] == [
+        (k.start_ns, k.end_ns, k.hbm_read_bytes, k.l2_hit_bytes) for k in fresh_res.kernels
+    ]
+
+
+def test_replica_dedup_rank_local_stream_events_and_obs_wall_sha_parity(monkeypatch):
+    from mindie_agent.sim.hub.evaluator import (
+        DefaultLeafFamilyRegistry,
+        PeriodicLeafLowering,
+        evaluate_physical_plan,
+        lower_physical_kernel,
+        replay_primitive_table,
+    )
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.prediction.spine import clear_evaluation_memos
+
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
+    case = compose_case(
+        "deepseek-r1", "Ascend950DT_9582",
+        options={
+            "admission_mode": _PROBE, "quant": "bf16", "layers": 4,
+            "tp": 1, "dp": 2, "ep": 2, "num_devices": 2, "moe_comm_mode": "alltoall",
+        },
+    )
+    req = StepRequest("decode", sequences=4, context=512, admission_mode=_PROBE)
+    sp = CanonicalOriginSpine(case)
+    env = sp.resolve_environment(req)
+    inv = sp.resolve_invocation(req, environment=env)
+    plan = sp.compile_physical_plan(inv.program, inv)
+    kernels = tuple(k for _, g in plan.kernels_by_rank for k in g)
+    reg = DefaultLeafFamilyRegistry()
+    lower = PeriodicLeafLowering(lambda op, h: lower_physical_kernel(op, h, reg), reg)
+    submitted = submit_iteration_plan(plan, kernels, lower, primitive_table=replay_primitive_table(plan), reuse_replay=True)
+    assert len(submitted.replay_dies) == 2
+
+    clear_evaluation_memos()
+    reused = evaluate_physical_plan(plan, reuse_replay=True)
+    clear_evaluation_memos()
+    direct = evaluate_physical_plan(plan, reuse_replay=False)
+    assert reused.summary.step_span_ns == direct.summary.step_span_ns
+    assert reused.summary.obs_wall == direct.summary.obs_wall
+    assert reused.stream_sync_edges == direct.stream_sync_edges
+    assert reused.receipt_sha256 == direct.receipt_sha256
+
+
+def test_high_ram_swap_pressure_and_vision_residency_fast_path():
+    from mindie_agent.sim.catalog.weight_terms import WeightTerm
+    from mindie_agent.sim.prediction.capacity.residency import (
+        ParameterPlacementEntry,
+        _PlacedWeight,
+    )
+    from mindie_agent.sim.sweep.mapreduce import _pressure_level
+
+    # High-RAM Linux server with tiny full swap partition has abundant free RAM -> ok
+    assert _pressure_level(1510.0, 1410.0, 3.98, 99.6, "swap") == "ok"
+    # Small-RAM host with high swap stays critical
+    assert _pressure_level(16.0, 10.0, 3.5, 85.0, "swap") == "critical"
+    # Large host with genuinely low free RAM + high swap stays critical
+    assert _pressure_level(128.0, 12.0, 3.5, 85.0, "swap") == "critical"
+    # Windows commit charge remains critical regardless of host size
+    assert _pressure_level(1510.0, 1410.0, 3.98, 99.6, "commit_charge") == "critical"
+
+    entry = ParameterPlacementEntry(
+        parameter_id="p", slice_id="s0", backing_alloc_id="a0",
+        backing_offset_bytes=0, backing_extent_bytes=16, rank=0, tier="hbm",
+        logical_shape=(4, 4), physical_shape=(4, 4), quant_format="bf16",
+        storage_bytes=16, scale_bytes=0,
+    )
+    samples = [
+        WeightTerm("vision_proj", 4, 4, "linear", placement_scope="target"),
+        WeightTerm("q_proj", 4, 4, "vision", placement_scope="target"),
+        WeightTerm("q_proj", 4, 4, "linear", placement_scope="vision"),
+        WeightTerm("aligner_fc", 4, 4, "linear", placement_scope="target"),
+        WeightTerm("tok", 4, 4, "image_token", placement_scope="target"),
+        WeightTerm("q_proj", 4, 4, "linear", placement_scope="target"),
+        WeightTerm("lm_head", 4, 4, "head", placement_scope="head"),
+    ]
+    for term in samples:
+        placed = _PlacedWeight(term, entry, 16, 0, 16)
+        expected = (
+            term.parameter_selector.scope == "vision"
+            or term.category == "image_token"
+            or term.name.startswith(("aligner_", "merger_", "projector_", "image_"))
+        )
+        assert placed.is_vision is expected

@@ -12,48 +12,48 @@
       "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d"
     },
     {
-      "approval": "S6D integrated closure, user requested ABI wiring",
-      "byte_length": 241267,
+      "approval": "Ascend/MindIE-Agent#4",
+      "byte_length": 241352,
       "destination_path": "mindie_agent/sim/_data/abi/abi_schema_manifest.json",
-      "expected_production_test": "tests/sim/catalog/test_qwen4_checkpoint_storage.py",
-      "new_sha256": "454282b6828cd94bad01019dcb166acbfc3e77ff097c09c8e29a37940941b621",
+      "expected_production_test": "tests/sim/resolve/test_engram_placement.py",
+      "new_sha256": "0c7e13611d9a93a0ca2e1a73d8be1c278e0ae81f183c609ecec20f78545a96a0",
       "old_sha256": "4faaa5d0e5a8688bb4c0ecf1fdd46401041d3af7214acf873408132eb7184aa9",
-      "reason": "Bind declared Engram device lookup and project split HC producer roles onto the sealed affine and Sinkhorn signatures. No dtype relaxation.",
-      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
-      "source_sha256": "454282b6828cd94bad01019dcb166acbfc3e77ff097c09c8e29a37940941b621"
+      "reason": "Bind the unquantized PLE device lookup to the existing aclnnEmbedding signature and synchronize the scale-free BF16 Engram signatures on A2, A3 and A5.",
+      "source_commit": "0d88d040b2fab346cdeb9cebb5fc12879f38f9bf",
+      "source_sha256": "0c7e13611d9a93a0ca2e1a73d8be1c278e0ae81f183c609ecec20f78545a96a0"
     },
     {
-      "approval": "Stage 3 master rebase",
-      "byte_length": 684593,
+      "approval": "Ascend/MindIE-Agent#4",
+      "byte_length": 684738,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a2.json",
-      "expected_production_test": "tests/sim/hygiene/test_arch_governance_rules.py",
-      "new_sha256": "c6c394d15eef214f419fe654a7f197ef1ff0d3e89ca0d58311c90273832fbdfc",
+      "expected_production_test": "tests/sim/resolve/test_engram_placement.py",
+      "new_sha256": "61d0da7660b5725778d2f61e267ed405cde5075543b81a7b50b3dcd4b6520bf3",
       "old_sha256": "1a502d401bd45eb28aee8a57f5c63f228c8ff88e2b1bbe34cc2a2c7e2854aefe",
-      "reason": "Rebase Stage 3 onto master usability baseline (dfb14b381)",
-      "source_commit": "4d59ab032c9459783ff895e6354fdb4e7267dc7d",
-      "source_sha256": "c6c394d15eef214f419fe654a7f197ef1ff0d3e89ca0d58311c90273832fbdfc"
+      "reason": "Admit the scale-free BF16 Engram lookup (QUANTIZED=False) alongside the quantized signatures in vllm-ascend@0c99d3fc, engram_lookup.py:62-105 and engram/npu.py:72-124.",
+      "source_commit": "0d88d040b2fab346cdeb9cebb5fc12879f38f9bf",
+      "source_sha256": "61d0da7660b5725778d2f61e267ed405cde5075543b81a7b50b3dcd4b6520bf3"
     },
     {
-      "approval": "Stage 3 master rebase",
-      "byte_length": 975461,
+      "approval": "Ascend/MindIE-Agent#4",
+      "byte_length": 975606,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a3.json",
-      "expected_production_test": "tests/sim/hygiene/test_arch_governance_rules.py",
-      "new_sha256": "198edba1f9d90ae3499e610891e8340c5d2d41ac47a71e4668b52567243e0df6",
+      "expected_production_test": "tests/sim/resolve/test_engram_placement.py",
+      "new_sha256": "b7783453641b072988447f2223eb9d923e8d90f88f4dfdfc6ab5f0f120c38133",
       "old_sha256": "dc8a2de46e004d364e520e26ea8c113f17b9dcaeadd42beee4b617c6b6b695c1",
-      "reason": "Rebase Stage 3 onto master usability baseline (dfb14b381)",
-      "source_commit": "4d59ab032c9459783ff895e6354fdb4e7267dc7d",
-      "source_sha256": "198edba1f9d90ae3499e610891e8340c5d2d41ac47a71e4668b52567243e0df6"
+      "reason": "Admit the scale-free BF16 Engram lookup (QUANTIZED=False) alongside the quantized signatures in vllm-ascend@0c99d3fc, engram_lookup.py:62-105 and engram/npu.py:72-124.",
+      "source_commit": "0d88d040b2fab346cdeb9cebb5fc12879f38f9bf",
+      "source_sha256": "b7783453641b072988447f2223eb9d923e8d90f88f4dfdfc6ab5f0f120c38133"
     },
     {
-      "approval": "S6D integrated closure, user requested ABI wiring",
-      "byte_length": 1109830,
+      "approval": "Ascend/MindIE-Agent#4",
+      "byte_length": 1109975,
       "destination_path": "mindie_agent/sim/_data/abi/cann_abi_matrix_a5.json",
-      "expected_production_test": "tests/sim/catalog/test_qwen4_checkpoint_storage.py",
-      "new_sha256": "e8449e13957a1c10ec740307e82030d4ee4348e6c1c1e51c1cde4736d5b0153a",
+      "expected_production_test": "tests/sim/resolve/test_engram_placement.py",
+      "new_sha256": "a49ed5cff1a81afe830d2b8e0972037214a27cb1d87cdc23c2183f0acc029c61",
       "old_sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59",
-      "reason": "Admit the A5 group-32 MXFP8 and E8M0 branch of the registered Engram lookup kernel. Same pinned 0c99d3fc source and SHA256, lines 62-100. Preserve the INT8 and FP32 signature.",
-      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
-      "source_sha256": "e8449e13957a1c10ec740307e82030d4ee4348e6c1c1e51c1cde4736d5b0153a"
+      "reason": "Admit the scale-free BF16 Engram lookup (QUANTIZED=False) alongside the quantized signatures in vllm-ascend@0c99d3fc, engram_lookup.py:62-105 and engram/npu.py:72-124.",
+      "source_commit": "0d88d040b2fab346cdeb9cebb5fc12879f38f9bf",
+      "source_sha256": "a49ed5cff1a81afe830d2b8e0972037214a27cb1d87cdc23c2183f0acc029c61"
     },
     {
       "approval": "MP-22 WC-PUB",

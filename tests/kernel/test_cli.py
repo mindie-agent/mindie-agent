@@ -44,11 +44,12 @@ def test_help_schema_and_validation(capsys):
     assert main(["--help"]) == 0 and "kernel " in capsys.readouterr().out
     assert main(["--schema"]) == 0 and "kernel" in json.loads(capsys.readouterr().out)["subcommands"]
     assert main(["kernel", "--schema"]) == 0
-    assert json.loads(capsys.readouterr().out)["subcommands"] == ["build", "check", "scaffold", "verify"]
-    for command in ("check", "build", "scaffold", "verify"):
+    expected_subcommands = ["build", "check", "diagnose", "init", "overlay", "sanitize", "scaffold", "verify"]
+    assert json.loads(capsys.readouterr().out)["subcommands"] == expected_subcommands
+    for command in expected_subcommands:
         assert main(["kernel", command, "--schema"]) == 0
         assert json.loads(capsys.readouterr().out)["command"] == "mindie-agent kernel " + command
-    for command in ("check", "build", "scaffold", "verify"):
+    for command in expected_subcommands:
         assert main(["kernel", command, "--json"]) == ExitCode.USAGE_ERROR
         assert json.loads(capsys.readouterr().out)["is_error"]
 
@@ -196,3 +197,174 @@ assert not {'torch', 'torch_npu'}.intersection(sys.modules)
     proc = run_owned(ProcessSpec((sys.executable, "-c", program), Deadline.from_timeout(10),
                                  cwd=Path(__file__).resolve().parents[2]))
     assert proc.exit_code == 0, proc.stderr
+
+
+def test_new_cli_subcommands_init_diagnose_verify_universal_and_overlay(capsys, tmp_path: Path):
+    from mindie_agent.kernel.target_kit.overlay_stacker import (
+        SAFE_ROLLBACK_COMMAND,
+        KernelHitTracker,
+    )
+
+    # 1. mindie-agent kernel init --motif triton_vector_fusion --sku A5 AND --sku A3 (P1-01 / P2-08)
+    motif_dir = tmp_path / "motif_triton"
+    assert main(["kernel", "init", "--motif", "triton_vector_fusion", "--sku", "A5",
+                 "--out", str(motif_dir), "--json"]) == ExitCode.OK
+    init_out = json.loads(capsys.readouterr().out)["payload"]
+    assert init_out["motif"] == "triton_vector_fusion" and (motif_dir / "kernel.py").is_file()
+
+    motif_a3 = tmp_path / "motif_a3_paged"
+    assert main(["kernel", "init", "--motif", "paged_gather_attn", "--sku", "A3",
+                 "--out", str(motif_a3), "--json"]) == ExitCode.OK
+    init_a3 = json.loads(capsys.readouterr().out)["payload"]
+    assert init_a3["npu_arch"] == "dav-c220" and (motif_a3 / "kernel.asc").is_file()
+
+    # 2a. Self-certified stub receipt MUST fail with UNCOLLECTED (P0-02)
+    stub_receipt = tmp_path / "stub_receipt.json"
+    stub_receipt.write_text(json.dumps({
+        "schema": "mindie-universal-bench/1",
+        "kernel_name": "unverified_stub",
+        "backend": "direct_elf",
+        "timing": {"baseline_us": 200.0, "candidate_us": 100.0},
+        "parity": {"passed": True},
+    }))
+    assert main(["kernel", "verify", "--universal-bench", str(stub_receipt), "--json"]) == ExitCode.DOMAIN_GATE_3
+    stub_out = json.loads(capsys.readouterr().out)["payload"]
+    assert stub_out["promotion_verdict"] == "uncollected"
+
+    # 2b. Complete format-agnostic Triton receipt (balanced AB/BA, measured parity, graph replay, source_sha256)
+    receipt = tmp_path / "triton_receipt.json"
+    receipt.write_text(json.dumps({
+        "schema": "mindie-universal-bench/1",
+        "kernel_name": "k6_moe_unpermute_gate_add",
+        "backend": "triton",
+        "region": "moe_routing_quant_glue",
+        "source_sha256": "a" * 64,
+        "timing": {
+            "baseline_us": 14.5,
+            "candidate_us": 4.6,
+            "order_effect_pct": 0.4,
+            "cold_l2": True,
+            "achieved_cold_l2": True,
+            "launch_count_before": 4,
+            "launch_count_after": 1,
+            "blocks": [
+                {"order": "AB", "baseline_us": 14.5, "candidate_us": 4.6},
+                {"order": "BA", "baseline_us": 14.4, "candidate_us": 4.6},
+                {"order": "AB", "baseline_us": 14.6, "candidate_us": 4.6},
+                {"order": "BA", "baseline_us": 14.5, "candidate_us": 4.6},
+            ],
+        },
+        "parity": {
+            "passed": True,
+            "relative_l2": 3.2e-3,
+            "cosine": 0.999995,
+            "max_abs": 0.015,
+            "nonfinite": 0,
+            "baseline_nonfinite": 0,
+            "checked_outputs": 1,
+        },
+        "graph_replay": {
+            "passed": True,
+            "deterministic": True,
+            "replays": 10,
+            "nonfinite": 0,
+            "eager_vs_graph_max_abs": 0.0,
+            "eager_vs_graph_rel_l2": 0.0,
+            "eager_vs_graph_cosine": 1.0,
+        },
+        "poison_check_passed": True,
+    }))
+    assert main(["kernel", "verify", "--universal-bench", str(receipt), "--json"]) == ExitCode.OK
+    ver_out = json.loads(capsys.readouterr().out)["payload"]
+    assert ver_out["promotion_verdict"] == "pass" and ver_out["et_exec_required"] is False
+
+    # 2b-aclgraph. --capture-operations on --universal-bench enforces ACLGraphCaptureGuard (clean PASS vs hazard FAIL)
+    clean_ops = tmp_path / "aclgraph_clean_ops.json"
+    clean_ops.write_text(json.dumps({"operations": [{"op": "add"}, {"op": "matmul"}]}))
+    assert main(["kernel", "verify", "--universal-bench", str(receipt),
+                 "--capture-operations", str(clean_ops), "--json"]) == ExitCode.OK
+    acl_ok = json.loads(capsys.readouterr().out)["payload"]
+    assert acl_ok["promotion_verdict"] == "pass" and acl_ok["capture_guard"]["status"] == "clean"
+
+    hazard_ops = tmp_path / "aclgraph_hazard_ops.json"
+    hazard_ops.write_text(json.dumps({"operations": [{"op": "add"}, {"op": "item"}]}))
+    assert main(["kernel", "verify", "--universal-bench", str(receipt),
+                 "--capture-operations", str(hazard_ops), "--json"]) == ExitCode.DOMAIN_GATE_3
+    acl_bad = json.loads(capsys.readouterr().out)["payload"]
+    assert acl_bad["promotion_verdict"] == "fail" and acl_bad["graph_replay_verdict"] == "fail"
+    assert acl_bad["capture_guard"]["status"] == "capture_hazard"
+
+    # 2c. Incompatible --bench-mode with --universal-bench fails loudly (P1-02)
+    assert main(["kernel", "verify", "--universal-bench", str(receipt),
+                 "--bench-mode", "steady", "--json"]) == ExitCode.USAGE_ERROR
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["error_code"] == "KERNEL_INVALID_INPUT"
+
+    # 2d. Incompatible build flags fail loudly (P1-03)
+    dummy_src = tmp_path / "dummy.asc"
+    dummy_src.write_text("int x = 0;\n", encoding="utf-8")
+    assert main(["kernel", "build", "--source", str(dummy_src), "--kind", "shared",
+                 "--output", str(tmp_path / "out"), "--ablate", "vec", "--sdk", "cann-9.3.0",
+                 "--json"]) == ExitCode.USAGE_ERROR
+    assert json.loads(capsys.readouterr().out)["error_code"] == "KERNEL_INVALID_INPUT"
+
+    # 3a. mindie-agent kernel diagnose --ablation-json (accepts drop_<pipe> too, P1-04)
+    ablation = tmp_path / "ablation.json"
+    ablation.write_text(json.dumps({
+        "active_cores": 6,
+        "total_cores": 32,
+        "samples": [
+            {"pipe": "baseline", "median_us": 71.1},
+            {"pipe": "drop_mte2", "median_us": 20.0},
+            {"pipe": "cube", "median_us": 56.0},
+            {"pipe": "drop_vec", "median_us": 68.0},
+        ],
+    }))
+    assert main(["kernel", "diagnose", "--ablation-json", str(ablation), "--json"]) == ExitCode.OK
+    diag_out = json.loads(capsys.readouterr().out)["payload"]["pipe_ablation"]
+    hint_codes = {h["code"] for h in diag_out["hints"]}
+    assert "CORE_UNDERUTILIZATION_TRY_SPLIT_K" in hint_codes
+
+    # 3b. Malformed ablation row returns structured KERNEL_INVALID_INPUT (P2-02)
+    bad_ablation = tmp_path / "bad_ablation.json"
+    bad_ablation.write_text(json.dumps({"samples": [{"pipe": "baseline"}]}))
+    assert main(["kernel", "diagnose", "--ablation-json", str(bad_ablation), "--json"]) == ExitCode.USAGE_ERROR
+    assert json.loads(capsys.readouterr().out)["error_code"] == "KERNEL_INVALID_INPUT"
+
+    # 4. mindie-agent kernel overlay compose + safe rollback + runtime_exec verify-receipt (P1-08 / P1-22)
+    base_pkg = tmp_path / "base_pkg"
+    base_pkg.mkdir()
+    (base_pkg / "__init__.py").write_text("")
+    (base_pkg / "ops.py").write_text("VAL = 1\n")
+    patched = tmp_path / "ops_patched.py"
+    patched.write_text("VAL = 2\n")
+    overlay_dir = tmp_path / "overlay_out"
+    assert main(["kernel", "overlay", "--base-package", str(base_pkg),
+                 "--layer", f"k6:ops.py={patched}", "--out", str(overlay_dir), "--json"]) == ExitCode.OK
+    ov_out = json.loads(capsys.readouterr().out)["payload"]
+    assert ov_out["layers"] == ["k6"]
+    assert ov_out["rollback_command"] == SAFE_ROLLBACK_COMMAND
+    assert len(ov_out["overlay_sha256"]) == 64
+
+    # Capture-only hit MUST fail serving execution proof (P1-22)
+    cap_hit_file = tmp_path / "hits_capture_only.json"
+    cap_tracker = KernelHitTracker(register_atexit=False, run_id="cli-cap-1", overlay_sha256=ov_out["overlay_sha256"])
+    cap_tracker.record("k6_moe_glue", shape=(128, 2048), backend="triton", in_graph_capture=True)
+    cap_tracker.write_receipt(cap_hit_file)
+    assert main(["kernel", "overlay", "--verify-receipt", str(cap_hit_file),
+                 "--require-kernel", "k6_moe_glue", "--json"]) == ExitCode.DOMAIN_GATE_3
+    assert json.loads(capsys.readouterr().out)["payload"]["passed"] is False
+
+    # Runtime execution hit with run_id + overlay_sha256 + rank passes cleanly
+    hit_file = tmp_path / "hits.json"
+    tracker = KernelHitTracker(register_atexit=False, run_id="cli-run-1", overlay_sha256=ov_out["overlay_sha256"], worker_rank=0)
+    tracker.record("k6_moe_glue", shape=(128, 2048), backend="triton", phase="runtime_exec")
+    tracker.write_receipt(hit_file)
+    assert main(["kernel", "overlay", "--verify-receipt", str(hit_file),
+                 "--require-kernel", "k6_moe_glue", "--run-id", "cli-run-1",
+                 "--overlay-sha256", ov_out["overlay_sha256"], "--expect-rank", "0",
+                 "--json"]) == ExitCode.OK
+    hit_out = json.loads(capsys.readouterr().out)["payload"]
+    assert hit_out["passed"] is True
+    assert main(["kernel", "overlay", "--verify-receipt", str(hit_file),
+                 "--require-kernel", "missing_kernel", "--json"]) == ExitCode.DOMAIN_GATE_3

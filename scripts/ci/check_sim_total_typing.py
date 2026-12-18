@@ -21,17 +21,21 @@ import hashlib
 import importlib.util
 import io
 import json
+import multiprocessing
 import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tokenize
 import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
@@ -40,6 +44,11 @@ from importlib.util import resolve_name
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 ROOT = Path(__file__).resolve().parents[2]
 SIM = "mindie_agent.sim"
@@ -1990,11 +1999,17 @@ class TT04Runtime:
                 return annotation
         return None
 
-    def types_of(self, node: ast.AST, scope: Scope, seen: frozenset = frozenset()) -> Iterator[tuple[ast.AST, Scope]]:
-        key = (id(node), scope)
-        if key in seen:
+    def types_of(
+        self,
+        node: ast.AST,
+        scope: Scope,
+        seen: set[tuple[object, ...]] | frozenset[tuple[object, ...]] | None = None,
+    ) -> Iterator[tuple[ast.AST, Scope]]:
+        visited: set[tuple[object, ...]] = seen if isinstance(seen, set) else (set(seen) if seen else set())
+        key: tuple[object, ...] = ("name", id(scope), node.id) if isinstance(node, ast.Name) else (id(node), id(scope))
+        if key in visited:
             return
-        seen = seen | {key}
+        visited.add(key)
         if isinstance(node, ast.Dict):
             yield node, scope
         elif isinstance(node, ast.Name):
@@ -2003,12 +2018,17 @@ class TT04Runtime:
                 if node.id in current.annotations:
                     yield current.annotations[node.id], current
                     return
+                var_key: tuple[object, ...] = ("var", id(current), node.id)
+                if var_key in visited:
+                    return
+                if node.id in current.value_aliases or node.id in current.bindings:
+                    visited.add(var_key)
                 for value in current.value_aliases.get(node.id, ()):
-                    yield from self.types_of(value, current, seen)
+                    yield from self.types_of(value, current, visited)
                 if node.id in current.bindings:
                     for value in current.bindings[node.id]:
                         if isinstance(value, ast.expr):
-                            yield from self.types_of(value, current, seen)
+                            yield from self.types_of(value, current, visited)
                         elif value == f"{SIM}.ir.provenance.EMPTY_PROVENANCE":
                             yield forward_ref(_OPAQUE_PROVENANCE), scope
                     if not current.bindings[node.id] and current.parent is not None:
@@ -2030,8 +2050,8 @@ class TT04Runtime:
                 yield annotation, scope
             else:
                 for value in scope.value_aliases.get(name, ()):
-                    yield from self.types_of(value, scope, seen)
-            for typ, owner in self.value_members(node.value, scope, seen):
+                    yield from self.types_of(value, scope, visited)
+            for typ, owner in self.value_members(node.value, scope, visited):
                 refs = self.types.refs(typ, owner)
                 if node.attr == "value" and isinstance(typ, ast.Subscript) and refs & TOTAL_WRAPPER_REFS:
                     yield typ.slice, owner
@@ -2047,13 +2067,18 @@ class TT04Runtime:
                     yield function[0].returns, function[1]
             if isinstance(node.func, ast.Attribute):
                 receiver = node.func.value
-                if node.func.attr in _PROVENANCE_WRITES and (
-                    self.symbols.resolve(receiver, scope) & {_OPAQUE_PROVENANCE}
-                    or self.opaque(receiver, scope, seen)
-                ):
+                write_method = node.func.attr in _PROVENANCE_WRITES
+                if write_method and self.symbols.resolve(receiver, scope) & {
+                    _OPAQUE_PROVENANCE, f"{SIM}.ir.provenance.EMPTY_PROVENANCE",
+                }:
                     yield forward_ref(_OPAQUE_PROVENANCE), scope
-                for typ, owner in self.value_members(receiver, scope, seen):
-                    for ref in self.types.refs(typ, owner):
+                    write_method = False
+                for typ, owner in self.value_members(receiver, scope, visited):
+                    recv_refs = self.types.refs(typ, owner)
+                    if write_method and any(_OPAQUE_PROVENANCE in self.types.lineage(ref) for ref in recv_refs):
+                        yield forward_ref(_OPAQUE_PROVENANCE), scope
+                        write_method = False
+                    for ref in recv_refs:
                         if (annotation := self.member_annotation(ref, node.func.attr, method=True)) is not None:
                             yield annotation
         elif isinstance(node, ast.Subscript):
@@ -2065,17 +2090,17 @@ class TT04Runtime:
                         and -len(items) <= node.slice.value < len(items)):
                     items = [items[node.slice.value]]
                 for item in items:
-                    yield from self.types_of(item, scope, seen)
-            for typ, owner in self.value_members(node.value, scope, seen):
+                    yield from self.types_of(item, scope, visited)
+            for typ, owner in self.value_members(node.value, scope, visited):
                 if isinstance(typ, ast.Dict):
                     for dict_key, value in zip(typ.keys, typ.values, strict=True):
                         if dict_key is None:
                             continue
                         if iterating:
-                            yield from self.types_of(dict_key, owner, seen)
+                            yield from self.types_of(dict_key, owner, visited)
                         elif (not isinstance(node.slice, ast.Constant) or not isinstance(dict_key, ast.Constant)
                               or node.slice.value == dict_key.value):
-                            yield from self.types_of(value, owner, seen)
+                            yield from self.types_of(value, owner, visited)
                 elif isinstance(typ, ast.Subscript):
                     refs = self.types.refs(typ, owner)
                     args = tuple_items(typ.slice)
@@ -2092,12 +2117,17 @@ class TT04Runtime:
                         else:
                             yield from ((arg, owner) for arg in args)
         elif isinstance(node, ast.IfExp):
-            yield from self.types_of(node.body, scope, seen)
-            yield from self.types_of(node.orelse, scope, seen)
+            yield from self.types_of(node.body, scope, visited)
+            yield from self.types_of(node.orelse, scope, visited)
         elif isinstance(node, ast.NamedExpr):
-            yield from self.types_of(node.value, scope, seen)
+            yield from self.types_of(node.value, scope, visited)
 
-    def value_members(self, node: ast.AST, scope: Scope, seen: frozenset = frozenset()) -> Iterator[tuple[ast.AST, Scope]]:
+    def value_members(
+        self,
+        node: ast.AST,
+        scope: Scope,
+        seen: set[tuple[object, ...]] | frozenset[tuple[object, ...]] | None = None,
+    ) -> Iterator[tuple[ast.AST, Scope]]:
         for typ, owner in self.types_of(node, scope, seen):
             for member, origin in self.types.iter_union_members([typ], owner):
                 if isinstance(member, ast.Subscript) and self.types.typing_ref(self.types.refs(member, origin), "Optional"):
@@ -2105,7 +2135,12 @@ class TT04Runtime:
                 else:
                     yield member, origin
 
-    def opaque(self, node: ast.AST, scope: Scope, seen: frozenset = frozenset()) -> bool:
+    def opaque(
+        self,
+        node: ast.AST,
+        scope: Scope,
+        seen: set[tuple[object, ...]] | frozenset[tuple[object, ...]] | None = None,
+    ) -> bool:
         if self.symbols.resolve(node, scope) & {f"{SIM}.ir.provenance.EMPTY_PROVENANCE"}:
             return True
         return any(
@@ -2282,13 +2317,64 @@ def scan_tree(root: Path, *, git_root: Path | None = None, baseline_paths: set[s
             gc.enable()
 
 
+def _fork_worker_count(item_count: int) -> int:
+    if item_count < 32 or os.name != "posix" or threading.active_count() > 1:
+        return 1
+    if os.environ.get("MINDIE_CI_SERIAL") == "1":
+        return 1
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return 1
+    return min(32, max(1, os.cpu_count() or 1))
+
+
+_FORK_SCAN_STATE: tuple[
+    list[tuple[str, ast.Module, Scope, list[tokenize.TokenInfo], int]],
+    Symbols,
+    dict[str, set[Site]],
+    dict[str, set[Site]],
+    TT04Runtime,
+    frozenset[str],
+    dict[str, str],
+] | None = None
+
+
+def _walk_module_chunk(indices: list[int]) -> tuple[list[tuple[int, list[Finding]]], Counter]:
+    assert _FORK_SCAN_STATE is not None
+    modules, symbols, codec_findings, tt04_findings, tt04, w0_paths, scan_files = _FORK_SCAN_STATE
+    local_stats = Counter(dict.fromkeys((*TELEMETRY, *_RULE_SERIES), 0))
+    chunk_out: list[tuple[int, list[Finding]]] = []
+    for idx in indices:
+        rel, tree, scope, comments, loc = modules[idx]
+        scanner = Scanner(rel, symbols, scope, local_stats)
+        scanner.sites.update(codec_findings.get(rel, ()))
+        scanner.sites.update(tt04_findings.get(rel, ()))
+        scanner.tt04 = tt04
+        if loc > MAX_NEW_FILE_LOC and rel.endswith(".py") and rel not in w0_paths:
+            scanner.sites.add(Site(
+                MAX_NEW_FILE_LOC_RULE, "<module>", 1, 0,
+                f"{loc} lines exceeds the {MAX_NEW_FILE_LOC}-line limit for new Python files",
+            ))
+        for token in comments:
+            line, col = token.start
+            scanner.sites.add(Site("TT05", "<module>", line, col, " ".join(token.string.split())))
+        if rel.endswith(".pyi") and rel[:-1] in scan_files:
+            scanner.sites.add(Site("TT05", "<module>", 1, 0, f"stub shadows {rel[:-1]}"))
+        scanner.walk(tree)
+        findings = scanner.findings()
+        local_stats.update(item.rule for item in findings)
+        local_stats.update(item.rule[:4] for item in findings if len(item.rule) > 4)
+        chunk_out.append((idx, findings))
+    return chunk_out, local_stats
+
+
 def _scan_tree(root: Path, git_root: Path, baseline_paths: set[str] | None) -> Scan:
+    global _FORK_SCAN_STATE
     paths = sorted(source_paths(root))
     w0_paths = w0_source_paths(git_root, baseline_paths)
     symbols = Symbols()
     stats = Counter(dict.fromkeys((*TELEMETRY, *_RULE_SERIES), 0))
     scan = Scan({}, 0, stats, [])
-    modules = deque()
+    modules: list[tuple[str, ast.Module, Scope, list[tokenize.TokenInfo], int]] = []
     for path in paths:
         rel = path.relative_to(root).as_posix()
         raw = path.read_bytes()
@@ -2334,8 +2420,37 @@ def _scan_tree(root: Path, git_root: Path, baseline_paths: set[str] | None) -> S
     tt04 = TT04Runtime(tt04_types, {module_name(rel): tree for rel, tree, _, _, _ in chain(base_modules, reversed(modules))})
     for _, _, scope, _, _ in modules:
         scope.refs.clear()
-    while modules:
-        rel, tree, scope, comments, loc = modules.popleft()
+
+    workers = _fork_worker_count(len(modules))
+    if workers > 1:
+        # Longest-processing-time (LOC descending) bin-packing avoids straggler tails.
+        ranked = sorted(range(len(modules)), key=lambda i: (-modules[i][4], i))
+        chunks: list[list[int]] = [[] for _ in range(workers)]
+        loads = [0] * workers
+        for idx in ranked:
+            best = min(range(workers), key=loads.__getitem__)
+            chunks[best].append(idx)
+            loads[best] += max(1, modules[idx][4])
+        chunks = [chunk for chunk in chunks if chunk]
+        prev_state = _FORK_SCAN_STATE
+        _FORK_SCAN_STATE = (modules, symbols, codec_findings, tt04_findings, tt04, w0_paths, scan.files)
+        try:
+            ctx = multiprocessing.get_context("fork")
+            by_idx: dict[int, list[Finding]] = {}
+            with ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as pool:
+                for chunk_out, local_stats in pool.map(_walk_module_chunk, chunks):
+                    stats.update(local_stats)
+                    for idx, findings in chunk_out:
+                        by_idx[idx] = findings
+            for idx in range(len(modules)):
+                scan.findings.extend(by_idx[idx])
+        finally:
+            _FORK_SCAN_STATE = prev_state
+        return scan
+
+    pending = deque(modules)
+    while pending:
+        rel, tree, scope, comments, loc = pending.popleft()
         scanner = Scanner(rel, symbols, scope, stats)
         scanner.sites.update(codec_findings.get(rel, ()))
         scanner.sites.update(tt04_findings.get(rel, ()))
@@ -2358,7 +2473,12 @@ def _scan_tree(root: Path, git_root: Path, baseline_paths: set[str] | None) -> S
     return scan
 
 
-def managed(root: Path, *argv: str, clean_mypy_env: bool = False) -> tuple[int | None, bytes, bytes]:
+def managed(
+    root: Path,
+    *argv: str,
+    clean_mypy_env: bool = False,
+    timeout: int = 120,
+) -> tuple[int | None, bytes, bytes]:
     # core.process and its dependency closure are stdlib-only. Use the gate's
     # checkout for the runner, including when scanning fixtures or Git archives.
     checkout = ROOT if (ROOT / "mindie_agent/core/process.py").is_file() else root
@@ -2367,7 +2487,7 @@ def managed(root: Path, *argv: str, clean_mypy_env: bool = False) -> tuple[int |
     from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 
     result = run_owned(ProcessSpec(
-        argv=argv, cwd=root, deadline=Deadline.from_timeout(120),
+        argv=argv, cwd=root, deadline=Deadline.from_timeout(timeout),
         env_unset=("MYPYPATH", "PYTHONPATH") if clean_mypy_env else (),
     ))
     if result.timed_out or result.cancelled or result.stdout_truncated or result.stderr_truncated:
@@ -2659,21 +2779,126 @@ def mypy_command() -> tuple[str, ...]:
     raise ValueError("mypy is required for locked Sim paths and was not found")
 
 
+def _resolve_mypy_cache(config: Path, follow_args: tuple[str, ...]) -> tuple[str, Path | None]:
+    """Return (cache_dir_arg, lock_path) honoring opt-in MINDIE_SIM_MYPY_CACHE_DIR."""
+    env_cache = os.environ.get("MINDIE_SIM_MYPY_CACHE_DIR")
+    if not env_cache:
+        return os.devnull, None
+    key_material = (
+        f"{sys.version_info[0]}.{sys.version_info[1]}|"
+        f"{sys.executable}|{','.join(follow_args)}|"
+    ).encode() + config.read_bytes()
+    bucket = Path(env_cache) / hashlib.sha256(key_material).hexdigest()[:16]
+    bucket.mkdir(parents=True, exist_ok=True)
+    return str(bucket), bucket.with_suffix(".lock")
+
+
+class _PendingMypy:
+    """Single-threaded Popen handle so mypy overlaps scan_tree without blocking fork()."""
+
+    def __init__(self, root: Path, config: Path, sources: list[str]) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="sim-total-mypy-")
+        self._lock_fp: io.TextIOWrapper | None = None
+        self._out_path = Path(self._tmp.name) / "output.txt"
+        self._out_fp: io.BufferedWriter | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        try:
+            command = mypy_command()
+            arguments = Path(self._tmp.name) / "sources.txt"
+            arguments.write_text("\n".join(sources) + "\n", encoding="utf-8")
+            follow_args = () if SIM_PATH in LOCKED_TOTAL_TYPED_DIRS else ("--follow-imports=silent",)
+            cache_arg, lock_path = _resolve_mypy_cache(config, follow_args)
+            if lock_path is not None and _fcntl is not None:
+                self._lock_fp = lock_path.open("a+", encoding="utf-8")
+                _fcntl.flock(self._lock_fp.fileno(), _fcntl.LOCK_EX)
+            env = {k: v for k, v in os.environ.items() if k not in ("MYPYPATH", "PYTHONPATH")}
+            self._out_fp = self._out_path.open("wb")
+            self._proc = subprocess.Popen(
+                [
+                    *command, "--config-file", str(config), *follow_args,
+                    "--python-executable", sys.executable,
+                    "--cache-dir", cache_arg, "--no-color-output", f"@{arguments}",
+                ],
+                cwd=root,
+                env=env,
+                stdout=self._out_fp,
+                stderr=subprocess.STDOUT,
+            )
+        except BaseException:
+            self.abort()
+            raise
+
+    def collect(self, *, timeout: int = 240) -> list[str]:
+        try:
+            assert self._proc is not None
+            try:
+                code = self._proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                self._proc.kill()
+                self._proc.wait()
+                raise ValueError("could not capture complete output from mypy") from exc
+            if self._out_fp is not None:
+                self._out_fp.flush()
+                self._out_fp.close()
+                self._out_fp = None
+            raw = self._out_path.read_bytes()
+            return [] if code == 0 else [
+                f"strict mypy failed (exit {code})", *raw.decode(errors="replace").splitlines(),
+            ]
+        finally:
+            self._cleanup()
+
+    def abort(self) -> None:
+        try:
+            if self._proc is not None and self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait()
+        finally:
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        if self._out_fp is not None:
+            self._out_fp.close()
+            self._out_fp = None
+        if self._lock_fp is not None:
+            if _fcntl is not None:
+                _fcntl.flock(self._lock_fp.fileno(), _fcntl.LOCK_UN)
+            self._lock_fp.close()
+            self._lock_fp = None
+        self._tmp.cleanup()
+
+
 def check_mypy(root: Path, config: Path, sources: list[str]) -> list[str]:
     if not sources:
         return []
     # Explicit files avoid mypy's directory-discovery exclusions. A response
     # file keeps package-wide locks within Windows command-line limits.
     command = mypy_command()
-    with tempfile.TemporaryDirectory(prefix="sim-total-mypy-") as tmp:
-        arguments = Path(tmp) / "sources.txt"
-        arguments.write_text("\n".join(sources) + "\n", encoding="utf-8")
-        follow_args = () if SIM_PATH in LOCKED_TOTAL_TYPED_DIRS else ("--follow-imports=silent",)
-        code, out, err = managed(
-            root, *command, "--config-file", str(config), *follow_args,
-            "--python-executable", sys.executable,
-            "--cache-dir", os.devnull, "--no-color-output", f"@{arguments}", clean_mypy_env=True,
-        )
+    follow_args = () if SIM_PATH in LOCKED_TOTAL_TYPED_DIRS else ("--follow-imports=silent",)
+    cache_arg, lock_path = _resolve_mypy_cache(config, follow_args)
+    lock_fp: io.TextIOWrapper | None = None
+    try:
+        if lock_path is not None and _fcntl is not None:
+            lock_fp = lock_path.open("a+", encoding="utf-8")
+            _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_EX)
+        with tempfile.TemporaryDirectory(prefix="sim-total-mypy-") as tmp:
+            arguments = Path(tmp) / "sources.txt"
+            arguments.write_text("\n".join(sources) + "\n", encoding="utf-8")
+            code, out, err = managed(
+                root, *command, "--config-file", str(config), *follow_args,
+                "--python-executable", sys.executable,
+                "--cache-dir", cache_arg, "--no-color-output", f"@{arguments}",
+                clean_mypy_env=True, timeout=240,
+            )
+    finally:
+        if lock_fp is not None:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_UN)
+            lock_fp.close()
     return [] if code == 0 else [
         f"strict mypy failed (exit {code})", *(out + err).decode(errors="replace").splitlines(),
     ]
@@ -2699,7 +2924,8 @@ def uncovered_findings(scan: Scan, baseline: dict) -> list[Finding]:
 
 
 def verify(root: Path, git_root: Path, args: argparse.Namespace, scan: Scan,
-           baseline: dict, config: Path) -> tuple[list[Finding], list[str]]:
+           baseline: dict, config: Path,
+           pending_mypy: _PendingMypy | None = None) -> tuple[list[Finding], list[str]]:
     locks = baseline["locked_dirs"]
     errors = [f"required locked path missing: {path}"
               for path in LOCKED_TOTAL_TYPED_DIRS if not locked(path, locks)]
@@ -2716,7 +2942,12 @@ def verify(root: Path, git_root: Path, args: argparse.Namespace, scan: Scan,
     if args.base:
         errors.extend(protected_checks(root, git_root, args.base, args.target, baseline, scan))
     if (args.verify or args.check_locked_mypy or args.require_mypy) and not errors:
-        errors.extend(check_mypy(root, config, [path for path in scan.files if locked(path, locks)]))
+        if pending_mypy is not None:
+            errors.extend(pending_mypy.collect())
+        else:
+            errors.extend(check_mypy(root, config, [path for path in scan.files if locked(path, locks)]))
+    elif pending_mypy is not None:
+        pending_mypy.abort()
     return findings, errors
 
 
@@ -3134,20 +3365,44 @@ def main(argv: list[str] | None = None) -> int:
         config = verify_config(root)
         baseline = load_baseline(path.read_bytes()) if path.is_file() or not args.generate_baseline else None
         w0_paths = set(baseline["w0_grandfathered_paths"]) if baseline and baseline["schema_version"] == SCHEMA_V2 else None
-        scan = scan_tree(root, git_root=git_root, baseline_paths=w0_paths)
-        if args.generate_baseline:
-            if SIM_PATH in LOCKED_TOTAL_TYPED_DIRS:
-                locks = [SIM_PATH]
-            else:
-                locks = sorted(set(LOCKED_TOTAL_TYPED_DIRS) | set(baseline["locked_dirs"] if baseline else ()))
-            data = baseline_data(scan, git_commit(git_root, "HEAD"), locks, config)
-            with tempfile.TemporaryDirectory(prefix=".sim-total-typing-", dir=args.generate_baseline.parent) as tmp:
-                pending = Path(tmp) / "baseline.json"
-                pending.write_bytes((json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-                pending.replace(args.generate_baseline)
-            return emit(args, scan, [], [])
-        findings, errors = verify(root, git_root, args, scan, baseline, config)
-        return emit(args, scan, findings, errors)
+        pending_mypy: _PendingMypy | None = None
+        if (
+            not args.generate_baseline
+            and baseline is not None
+            and (args.verify or args.check_locked_mypy or args.require_mypy)
+            and os.environ.get("MINDIE_CI_SERIAL") != "1"
+        ):
+            locks = baseline["locked_dirs"]
+            locked_sources = [
+                p.relative_to(root).as_posix()
+                for p in sorted(source_paths(root))
+                if locked(p.relative_to(root).as_posix(), locks)
+            ]
+            if len(locked_sources) >= 32:
+                try:
+                    pending_mypy = _PendingMypy(root, config, locked_sources)
+                except ValueError:
+                    # Defer missing-mypy errors to verify() so baseline/protected errors win first.
+                    pending_mypy = None
+        try:
+            scan = scan_tree(root, git_root=git_root, baseline_paths=w0_paths)
+            if args.generate_baseline:
+                if SIM_PATH in LOCKED_TOTAL_TYPED_DIRS:
+                    locks = [SIM_PATH]
+                else:
+                    locks = sorted(set(LOCKED_TOTAL_TYPED_DIRS) | set(baseline["locked_dirs"] if baseline else ()))
+                data = baseline_data(scan, git_commit(git_root, "HEAD"), locks, config)
+                with tempfile.TemporaryDirectory(prefix=".sim-total-typing-", dir=args.generate_baseline.parent) as tmp:
+                    pending = Path(tmp) / "baseline.json"
+                    pending.write_bytes((json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+                    pending.replace(args.generate_baseline)
+                return emit(args, scan, [], [])
+            findings, errors = verify(root, git_root, args, scan, baseline, config, pending_mypy=pending_mypy)
+            pending_mypy = None
+            return emit(args, scan, findings, errors)
+        finally:
+            if pending_mypy is not None:
+                pending_mypy.abort()
     except TimeoutError:
         raise
     except (OSError, ValueError, ImportError, SyntaxError, RecursionError, tokenize.TokenError, configparser.Error) as exc:

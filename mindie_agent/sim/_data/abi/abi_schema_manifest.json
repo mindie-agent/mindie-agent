@@ -33,9 +33,9 @@
   ],
   "arch_manifest_pattern": "cann_abi_matrix_{arch}.json",
   "sealed_sha256": {
-    "A2": "a781da111c8053f5318254d752ef8fc5077964141a52c3868722be752b1f8f7b",
-    "A3": "6f3ae9b1ad384ee3f1d01ff01eafa99883b94d5851d57f286d40ee96c55995e3",
-    "A5": "adbf26e0dea290c9e92c7b9c32e955910ad9d8599a06be477aa56551553c94fa"
+    "A2": "30081a8451fc39a139a6c6a68064ce38424a117d8ded71889811e43df63204bf",
+    "A3": "dabf6701038a55511c85b6d2914c6d10f113899ab3093f082970e057d98eefd0",
+    "A5": "eefdc51f3ffe6cd80490ab59155c8dcb95628f272a8be59ffd46604120f107d2"
   },
   "cann_timeline": {
     "8.0": 800,
@@ -3046,6 +3046,10 @@
         {
           "key": "_engram_int8_gather_dequant_kernel",
           "val": "engram_int8_lookup"
+        },
+        {
+          "key": "aclnnEmbedding",
+          "val": "embedding"
         },
         {
           "key": "PoolKeyIndexer",

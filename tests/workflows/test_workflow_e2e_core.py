@@ -611,6 +611,6 @@ def test_e2e_packaging_wheel_includes_swarm_skill_excludes_agents_and_workflows_
     assert agents_hits == [], f"AGENTS.md leaked into wheel recurse files: {agents_hits}"
 
     tmpl_text = (REPO_ROOT / "plugins" / "templates" / "SKILL.md.tmpl").read_text(encoding="utf-8")
-    assert "{{check,sim,profiler,exp}}" in tmpl_text
+    assert "{{check,sim,profiler,kernel,exp}}" in tmpl_text
     assert "guide show workflows" not in tmpl_text
     assert "mindie-swarm" in tmpl_text
