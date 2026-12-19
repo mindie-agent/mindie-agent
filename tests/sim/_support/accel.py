@@ -169,7 +169,10 @@ def _proportional(rng: random.Random, resources) -> dict[str, tuple[int, ...]]:
     return {"cube": aic, "vector": aiv}
 
 
-def random_program(seed: int, sku: str, size: int = 96, kinds=range(6)):
+_DEFAULT_KINDS = range(6)
+
+
+def random_program(seed: int, sku: str, size: int = 96, kinds=_DEFAULT_KINDS):
     """A native-eligible random DAG: resources plus ``Engine.submit`` specs."""
     rng = random.Random(seed)
     resources = sku_resources(sku)

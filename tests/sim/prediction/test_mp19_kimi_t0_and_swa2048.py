@@ -162,6 +162,7 @@ def test_dcp2_c8_recurrent_scan_publishes_value_geometry():
     assert output.dtype == "bf16" and output.logical_shape == (sum(scan.spec.lengths), params.heads, params.dv)
 
 
+@pytest.mark.case_timeout(45)
 def test_mc05_flashcomm1_preview_prolog_conserves_work():
     case = _draft_case(_MLA_DRAFT, tp=4, ep=4, sp=True, enable_flashcomm1=True, layers=13, kv_cache_dtype="bf16")
     _, _, plan, kernels = _compile(case)

@@ -68,13 +68,10 @@ def _ensure_c11_accel_ready(command: str) -> None:
     """Auto-build and cache C11 ``_engine_accel`` once before heavy compute commands."""
     if command not in _ACCEL_COMPUTE_COMMANDS:
         return
-    if "PYTEST_CURRENT_TEST" in os.environ or ("MINDIE_SIM_NO_AUTO_BUILD" in os.environ and os.environ["MINDIE_SIM_NO_AUTO_BUILD"] == "1"):
-        return
     from mindie_agent.core.observability import record_degraded
-    from mindie_agent.sim.prediction.runtime import accel_build
-    from mindie_agent.sim.runtime_advisor import _native_execution_disabled
+    from mindie_agent.sim.prediction.runtime import accel_build, accel_sync
 
-    if _native_execution_disabled():
+    if not accel_sync.auto_build_allowed() or accel_sync.resolve_mode() == "python":
         return
     try:
         status = accel_build.build_accel(check_only=True)
@@ -251,6 +248,7 @@ def _extract_format_flag(argv: Sequence[str]) -> _RenderFmt:
 def _main(
     argv: Sequence[str] | None = None,
     *,
+    standalone: bool = False,
     preflight: Callable[[SimCliArgs], None] | None = None,
     run_placed: _PlacedRunner | None = None,
     execute: Callable[[SimCliArgs], _ExecutePayload] | None = None,
@@ -305,6 +303,18 @@ def _main(
     exit_code = 1
     try:
         with ExitStack() as stack:
+            if standalone and parsed.command in _ACCEL_COMPUTE_COMMANDS:
+                # Only a standalone CLI process owns its collector. An embedded
+                # CLI or library call must leave process-wide thresholds alone.
+                import gc
+
+                from mindie_agent.sim.sweep.mapreduce import _WORKER_GC_THRESHOLDS
+
+                previous = gc.get_threshold()
+                if previous[0] and gc.isenabled():
+                    stack.callback(gc.set_threshold, *previous)
+                    gc.set_threshold(*_WORKER_GC_THRESHOLDS)
+
             tracker: ProgressTracker | None = None
             if dfx_dir_raw and parsed.command != SimCommand.SWEEP:
                 from mindie_agent.core.dfx_progress import ProgressTracker, progress_stderr

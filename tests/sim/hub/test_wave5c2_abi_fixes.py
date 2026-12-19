@@ -494,7 +494,7 @@ def test_a3_pipeline_mtp_sends_packed_int64_proposal_ids() -> None:
     for op in transfers:
         assert op.spec.kind == "collective" and op.spec.collective == "send"
         assert op.spec.comm_axis == "pp" and op.spec.payload_bytes == 8 * concurrency * proposals
-        assert "draft2.proposals" in op.control_deps
+        assert "draft2.sample" in op.control_deps
         assert op.abi_binding.abi_id == "hcom_send_"
         assert op.abi_binding.upstream_source_ref.startswith("cann/hccl@")
         assert len(op.hccl_group.value.ranks) == 2

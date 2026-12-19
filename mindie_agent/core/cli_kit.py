@@ -26,21 +26,17 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import difflib
-import hashlib
 import json
 import os
 import re
-import stat
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
 from operator import attrgetter
 from pathlib import Path
-from typing import NoReturn, Protocol, TextIO, TypeAlias, TypeVar, cast, overload
+from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO, TypeAlias, TypeVar, cast, overload
 
-from mindie_agent.core.observability import generate_op_id, record_degraded
 from mindie_agent.core.outcome import (
     EffectState,
     ExitCode,
@@ -49,15 +45,9 @@ from mindie_agent.core.outcome import (
     SubmissionState,
     normalize_exit_code,
 )
-from mindie_agent.core.result import (
-    DegradedReason,
-    InputRepairHint,
-    SpillPointer,
-    ToolResult,
-    attach_degraded_reason,
-    attach_receipt_warning,
-    build_error_result,
-)
+
+if TYPE_CHECKING:
+    from mindie_agent.core.result import InputRepairHint, SpillPointer, ToolResult
 
 _JsonValue: TypeAlias = None | bool | int | float | str | list["_JsonValue"] | dict[str, "_JsonValue"]
 _NamespaceT = TypeVar("_NamespaceT")
@@ -242,6 +232,8 @@ def reconfigure_stdio_utf8(*, skip: bool = False) -> None:
             except TimeoutError:
                 raise
             except (AttributeError, OSError, ValueError) as exc:
+                from mindie_agent.core.observability import record_degraded
+
                 record_degraded("stdio_reconfigure_failed", f"{type(exc).__name__} (errno={exc.errno if isinstance(exc, OSError) else None})")
                 continue
 
@@ -517,6 +509,10 @@ def build_cli_repair_hint(
     invalid_value: str | None = None,
     example: str | None = None,
 ) -> InputRepairHint:
+    import difflib
+
+    from mindie_agent.core.result import InputRepairHint
+
     all_flags: list[str] = []
     pos_choices: dict[str, list[str]] = {}
     for action in parser._actions:
@@ -661,6 +657,9 @@ class AgentArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         message = sanitize_argument_error(message)
         if self._agent_json_mode:
+            from mindie_agent.core.observability import generate_op_id
+            from mindie_agent.core.result import ToolResult
+
             hint_parser = resolve_subparser(self, self._agent_last_argv) if self._agent_last_argv else self
             hint = build_cli_repair_hint(hint_parser, message)
             res: ToolResult[None] = ToolResult(
@@ -730,6 +729,10 @@ def apply_input_file_defaults(
     for raw_key, raw_val in data.items():
         norm_key = str(raw_key).replace("-", "_")
         if norm_key not in valid_dests:
+            import difflib
+
+            from mindie_agent.core.result import InputRepairHint
+
             closest = difflib.get_close_matches(norm_key, all_keys, n=3, cutoff=0.5)
             sugg = (
                 f"Did you mean {', '.join(closest)}? Run '{leaf_parser.prog} --schema'."
@@ -822,6 +825,8 @@ def decode_output_object(text: str) -> dict[str, _JsonValue] | None:
     try:
         value = cast(_JsonValue, json.loads(text))
     except (ValueError, RecursionError) as exc:
+        from mindie_agent.core.observability import record_degraded
+
         record_degraded("output_json_invalid", type(exc).__name__)
         return None
     return value if isinstance(value, dict) else None
@@ -879,6 +884,8 @@ def bound_agent_text_output(
     if artifact_path is not None:
         path = str(artifact_path)
     elif not read_only:
+        from mindie_agent.core.observability import generate_op_id
+
         spill = _write_spill_payload(
             raw, op_id=op_id or generate_op_id(), preview_fields=(), threshold_bytes=max_bytes,
             data_home=data_home, suffix=".json" if text.lstrip().startswith(("{", "[")) else ".spill",
@@ -918,6 +925,10 @@ def read_owned_spill(
     """Read a bounded Tier-A spill and verify receipt metadata when supplied."""
     if max_bytes < 0:
         raise ValueError("max_bytes must be nonnegative")
+    import hashlib
+
+    from mindie_agent.core.result import SpillPointer
+
     pointer = spill if isinstance(spill, SpillPointer) else None
     path = _owned_spill_location(Path(pointer.path if pointer else cast(str | Path, spill)))
     if path.parent != _canonical_spill_dir(data_home).absolute() or not _EPHEMERAL_NAME.fullmatch(path.name):
@@ -942,6 +953,8 @@ def sweep_spill_dir(
     max_unlinks: int = SPILL_GC_MAX_UNLINKS_PER_CALL,
 ) -> int:
     """Apply TTL and retention caps to owned spills."""
+    import stat
+
     now = time.time()
     removed = 0
     directory = _canonical_spill_dir(data_home)
@@ -1064,7 +1077,11 @@ def _write_spill_payload(
     data_home: Path | None = None,
     suffix: str = ".json",
 ) -> SpillPointer:
+    import hashlib
+
     from mindie_agent.core.io import atomic_write_bytes
+    from mindie_agent.core.observability import generate_op_id
+    from mindie_agent.core.result import SpillPointer
 
     safe_op = re.sub(r"[^A-Za-z0-9._-]", "_", op_id)[:48] or "op"
     path = _canonical_spill_dir(data_home) / f"{time.time_ns()}-{safe_op}-{generate_op_id()}{suffix}"
@@ -1180,6 +1197,12 @@ def _bound_cli_json(
     except TimeoutError:
         raise
     except OSError as exc:
+        from mindie_agent.core.result import (
+            DegradedReason,
+            attach_degraded_reason,
+            attach_receipt_warning,
+        )
+
         warn_msg = f"spill_write_failed: {type(exc).__name__}: {exc}"
         result = attach_receipt_warning(result, warn_msg)
         result = attach_degraded_reason(
@@ -1318,6 +1341,9 @@ def emit_error_result(
     stderr: TextIO | None = None,
 ) -> int:
     """Convert an exception into a unified mindie.result/1 envelope (LOCK_DEFERRED != unknown)."""
+    from mindie_agent.core.observability import generate_op_id
+    from mindie_agent.core.result import build_error_result
+
     resolved_op_id = op_id or generate_op_id()
     result = build_error_result(exc, op_id=resolved_op_id)
     return emit_tool_result(result, as_json=as_json, read_only=read_only, stdout=stdout, stderr=stderr)

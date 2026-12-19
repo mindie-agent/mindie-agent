@@ -26,7 +26,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import NamedTuple
+from typing import NamedTuple, TypeGuard
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
@@ -50,9 +50,18 @@ def _align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+def _is_interval_tuple(intervals: Iterable[tuple[int, int]]) -> TypeGuard[tuple[tuple[int, int], ...]]:
+    return type(intervals) is tuple
+
+
 def _merge_byte_intervals(
     intervals: Iterable[tuple[int, int]],
 ) -> tuple[tuple[int, int], ...]:
+    if _is_interval_tuple(intervals) and len(intervals) <= 1:
+        if not intervals:
+            return ()
+        lo, hi = intervals[0]
+        return ((lo, hi),) if hi > lo else ()
     cleaned = [(lo, hi) for lo, hi in intervals if hi > lo]
     if not cleaned:
         return ()
@@ -88,6 +97,11 @@ def _intersect_byte_intervals(
 
 
 def _measure_byte_intervals(intervals: Sequence[tuple[int, int]]) -> int:
+    if not intervals:
+        return 0
+    if len(intervals) == 1:
+        lo, hi = intervals[0]
+        return hi - lo
     return sum(hi - lo for lo, hi in intervals)
 
 
@@ -408,6 +422,8 @@ def _overlap_canonical_intervals(
         return 0
     if left[-1][1] <= right[0][0] or right[-1][1] <= left[0][0]:
         return 0
+    if len(left) == len(right) == 1:
+        return min(left[0][1], right[0][1]) - max(left[0][0], right[0][0])
     if len(left) > len(right):
         left, right = right, left
     nl = len(left)

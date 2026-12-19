@@ -139,7 +139,7 @@ def test_950dt_and_950pr_calibration_isolation_and_p19_gap() -> None:
     assert pr_comp.baseline.table_sha256 == dt.envelope_sha256
     assert pr_comp.baseline.effective_table_sha256 == dt.canonical_envelope_sha256()
     assert all(not screen.empirical for screen in pr_comp.screens)
-    with pytest.raises(ModelingError, match="sync_latency_unpriced:P13_crosscore_sync"):
+    with pytest.raises(ModelingError, match="gdn_requires_p07_p08_p09_vector_rates"):
         compare_modeling_specs(_case(_PR), req, target_reduction_pct=10, local_fusion=False, primitive_table=pr)
 
     with pytest.raises(ModelingError, match=f"primitive_table_sku_mismatch:{_PR}:{_DT}"):

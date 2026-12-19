@@ -29,6 +29,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sku_constants.hpp"
+
 #ifndef MINDIE_DEVICE_INLINE
 #if defined(__CCE_AICORE__) || defined(__DAV_C310__) || defined(__DAV_M300__) || defined(__DAV_C220__)
 #define MINDIE_DEVICE_INLINE __aicore__ inline
@@ -110,174 +112,45 @@ inline constexpr bool kPipeEnabledFixpipe = (MINDIE_DROP_PIPE_FIXPIPE == 0);
 inline constexpr bool kPipeEnabledVec = (MINDIE_DROP_PIPE_VEC == 0);
 inline constexpr bool kPipeEnabledMte3 = (MINDIE_DROP_PIPE_MTE3 == 0);
 
+// Declarative 5-PIPE droppable bitmasks: every variant declares its true
+// droppable pipe set so dropping an unimplemented pipe fails at compile time.
+inline constexpr uint32_t kPipeMaskNone = 0U;
+inline constexpr uint32_t kPipeMaskMte2 = 1U << 0U;
+inline constexpr uint32_t kPipeMaskCube = 1U << 1U;
+inline constexpr uint32_t kPipeMaskFixpipe = 1U << 2U;
+inline constexpr uint32_t kPipeMaskVec = 1U << 3U;
+inline constexpr uint32_t kPipeMaskMte3 = 1U << 4U;
+inline constexpr uint32_t kPipeMaskAivOnly = kPipeMaskMte2 | kPipeMaskVec | kPipeMaskMte3;
+inline constexpr uint32_t kPipeMaskMixCubeFull =
+    kPipeMaskMte2 | kPipeMaskCube | kPipeMaskFixpipe | kPipeMaskVec | kPipeMaskMte3;
+
+inline constexpr uint32_t kActiveDroppedPipeMask =
+    (MINDIE_DROP_PIPE_MTE2 ? kPipeMaskMte2 : 0U) |
+    (MINDIE_DROP_PIPE_CUBE ? kPipeMaskCube : 0U) |
+    (MINDIE_DROP_PIPE_FIXPIPE ? kPipeMaskFixpipe : 0U) |
+    (MINDIE_DROP_PIPE_VEC ? kPipeMaskVec : 0U) |
+    (MINDIE_DROP_PIPE_MTE3 ? kPipeMaskMte3 : 0U);
+
+template <uint32_t DeclaredDroppableMask>
+struct DroppablePipeGuard {
+    static constexpr uint32_t kDeclaredMask = DeclaredDroppableMask;
+    static constexpr uint32_t kDroppedMask = kActiveDroppedPipeMask;
+    static constexpr uint32_t kUnsupportedDrops = kDroppedMask & (~DeclaredDroppableMask);
+    static_assert(
+        kUnsupportedDrops == 0U,
+        "MINDIE_DROP_PIPE_* requested a pipe outside this variant's declared droppable pipe set"
+    );
+    static constexpr bool ok = true;
+};
+
+MINDIE_DEVICE_INLINE constexpr bool is_pipe_drop_subset(uint32_t dropped_mask, uint32_t declared_mask) {
+    return (dropped_mask & (~declared_mask)) == 0U;
+}
+
 // ---------------------------------------------------------------------------
-// Hardware Architecture Profiles (Ascend 950DT / dav-3510 & Ascend 910C / dav-c220)
-// Calibrated against mindie_agent/sim/_data/primitives/{arch35_a5_950dt,arch22_a3_9362,arch22_a3_9382}.json
+// Hardware Architecture Profiles are sourced exclusively from sku_constants.hpp
+// (generated from mindie_agent/contracts/kernel.py:CANONICAL_SKU_PROFILES).
 // ---------------------------------------------------------------------------
-struct ArchProfile {
-    uint32_t aic;
-    uint32_t aiv;
-    uint64_t ub_bytes;           // Usable UB capacity (248 KiB on A5, 192 KiB on A3)
-    uint64_t ub_physical_bytes;  // Physical UB SRAM capacity (256 KiB on A5, 192 KiB on A3)
-    uint64_t l1_bytes;
-    uint64_t l0a_bytes;
-    uint64_t l0b_bytes;
-    uint64_t l0c_bytes;
-    uint64_t l2_bytes;
-    bool has_l0c2ub;
-    bool has_ub2l1;
-    bool has_mx_mma;
-    bool has_simt;
-    bool has_buf_mutex;
-    uint32_t max_buf_mutex;
-    uint32_t max_pipe_events;
-    uint32_t cube_vec_ratio;
-    uint32_t arch_id;
-};
-
-struct Ascend950DT {
-    static constexpr ArchProfile kProfile = {
-        32U,                        // aic
-        64U,                        // aiv
-        248ULL * 1024ULL,           // ub_bytes (248 KiB usable)
-        256ULL * 1024ULL,           // ub_physical_bytes (256 KiB physical)
-        512ULL * 1024ULL,           // l1_bytes (512 KiB)
-        64ULL * 1024ULL,            // l0a_bytes (64 KiB)
-        64ULL * 1024ULL,            // l0b_bytes (64 KiB)
-        256ULL * 1024ULL,           // l0c_bytes (256 KiB)
-        128ULL * 1024ULL * 1024ULL, // l2_bytes (128 MiB)
-        true,                       // has_l0c2ub
-        true,                       // has_ub2l1
-        true,                       // has_mx_mma
-        true,                       // has_simt
-        true,                       // has_buf_mutex
-        32U,                        // max_buf_mutex
-        8U,                         // max_pipe_events
-        2U,                         // cube_vec_ratio (1C2V)
-        3510U,                      // dav-3510
-    };
-    static constexpr uint32_t aic = kProfile.aic;
-    static constexpr uint32_t aiv = kProfile.aiv;
-    static constexpr uint64_t ub_bytes = kProfile.ub_bytes;
-    static constexpr uint64_t ub_physical_bytes = kProfile.ub_physical_bytes;
-    static constexpr uint64_t l1_bytes = kProfile.l1_bytes;
-    static constexpr uint64_t l0a_bytes = kProfile.l0a_bytes;
-    static constexpr uint64_t l0b_bytes = kProfile.l0b_bytes;
-    static constexpr uint64_t l0c_bytes = kProfile.l0c_bytes;
-    static constexpr uint64_t l2_bytes = kProfile.l2_bytes;
-    static constexpr bool has_l0c2ub = kProfile.has_l0c2ub;
-    static constexpr bool has_ub2l1 = kProfile.has_ub2l1;
-    static constexpr bool has_mx_mma = kProfile.has_mx_mma;
-    static constexpr bool has_simt = kProfile.has_simt;
-    static constexpr bool has_buf_mutex = kProfile.has_buf_mutex;
-    static constexpr uint32_t max_buf_mutex = kProfile.max_buf_mutex;
-};
-
-struct Ascend910_9382 {
-    static constexpr ArchProfile kProfile = {
-        24U,                        // aic
-        48U,                        // aiv
-        192ULL * 1024ULL,           // ub_bytes (192 KiB usable)
-        192ULL * 1024ULL,           // ub_physical_bytes (192 KiB physical)
-        512ULL * 1024ULL,           // l1_bytes (512 KiB)
-        64ULL * 1024ULL,            // l0a_bytes (64 KiB)
-        64ULL * 1024ULL,            // l0b_bytes (64 KiB)
-        128ULL * 1024ULL,           // l0c_bytes (128 KiB)
-        192ULL * 1024ULL * 1024ULL, // l2_bytes (192 MiB)
-        false,                      // has_l0c2ub
-        false,                      // has_ub2l1
-        false,                      // has_mx_mma
-        false,                      // has_simt
-        false,                      // has_buf_mutex
-        0U,                         // max_buf_mutex
-        8U,                         // max_pipe_events
-        2U,                         // cube_vec_ratio (1C2V)
-        2201U,                      // dav-c220
-    };
-    static constexpr uint32_t aic = kProfile.aic;
-    static constexpr uint32_t aiv = kProfile.aiv;
-    static constexpr uint64_t ub_bytes = kProfile.ub_bytes;
-    static constexpr uint64_t ub_physical_bytes = kProfile.ub_physical_bytes;
-    static constexpr uint64_t l1_bytes = kProfile.l1_bytes;
-    static constexpr uint64_t l0a_bytes = kProfile.l0a_bytes;
-    static constexpr uint64_t l0b_bytes = kProfile.l0b_bytes;
-    static constexpr uint64_t l0c_bytes = kProfile.l0c_bytes;
-    static constexpr uint64_t l2_bytes = kProfile.l2_bytes;
-    static constexpr bool has_l0c2ub = kProfile.has_l0c2ub;
-    static constexpr bool has_ub2l1 = kProfile.has_ub2l1;
-    static constexpr bool has_mx_mma = kProfile.has_mx_mma;
-    static constexpr bool has_simt = kProfile.has_simt;
-    static constexpr bool has_buf_mutex = kProfile.has_buf_mutex;
-    static constexpr uint32_t max_buf_mutex = kProfile.max_buf_mutex;
-};
-
-struct Ascend910_9362 {
-    static constexpr ArchProfile kProfile = {
-        20U,                        // aic
-        40U,                        // aiv
-        192ULL * 1024ULL,           // ub_bytes (192 KiB usable)
-        192ULL * 1024ULL,           // ub_physical_bytes (192 KiB physical)
-        512ULL * 1024ULL,           // l1_bytes (512 KiB)
-        64ULL * 1024ULL,            // l0a_bytes (64 KiB)
-        64ULL * 1024ULL,            // l0b_bytes (64 KiB)
-        128ULL * 1024ULL,           // l0c_bytes (128 KiB)
-        168ULL * 1024ULL * 1024ULL, // l2_bytes (168 MiB)
-        false,                      // has_l0c2ub
-        false,                      // has_ub2l1
-        false,                      // has_mx_mma
-        false,                      // has_simt
-        false,                      // has_buf_mutex
-        0U,                         // max_buf_mutex
-        8U,                         // max_pipe_events
-        2U,                         // cube_vec_ratio (1C2V)
-        2201U,                      // dav-c220
-    };
-    static constexpr uint32_t aic = kProfile.aic;
-    static constexpr uint32_t aiv = kProfile.aiv;
-    static constexpr uint64_t ub_bytes = kProfile.ub_bytes;
-    static constexpr uint64_t ub_physical_bytes = kProfile.ub_physical_bytes;
-    static constexpr uint64_t l1_bytes = kProfile.l1_bytes;
-    static constexpr uint64_t l0a_bytes = kProfile.l0a_bytes;
-    static constexpr uint64_t l0b_bytes = kProfile.l0b_bytes;
-    static constexpr uint64_t l0c_bytes = kProfile.l0c_bytes;
-    static constexpr uint64_t l2_bytes = kProfile.l2_bytes;
-    static constexpr bool has_l0c2ub = kProfile.has_l0c2ub;
-    static constexpr bool has_ub2l1 = kProfile.has_ub2l1;
-    static constexpr bool has_mx_mma = kProfile.has_mx_mma;
-    static constexpr bool has_simt = kProfile.has_simt;
-    static constexpr bool has_buf_mutex = kProfile.has_buf_mutex;
-    static constexpr uint32_t max_buf_mutex = kProfile.max_buf_mutex;
-};
-
-using Ascend910C = Ascend910_9382;
-using A5Profile = Ascend950DT;
-using A3Profile = Ascend910_9382;
-using A3_9382Profile = Ascend910_9382;
-using A3_9362Profile = Ascend910_9362;
-using Dav3510Profile = Ascend950DT;
-using DavC220Profile = Ascend910_9382;
-
-inline constexpr ArchProfile kAscend950DT = Ascend950DT::kProfile;
-inline constexpr ArchProfile kAscend910C = Ascend910_9382::kProfile;
-inline constexpr ArchProfile kAscend910_9382 = Ascend910_9382::kProfile;
-inline constexpr ArchProfile kAscend910_9362 = Ascend910_9362::kProfile;
-
-#if defined(MINDIE_TARGET_ARCH_A3_9362) && MINDIE_TARGET_ARCH_A3_9362
-using ActiveArch = Ascend910_9362;
-#elif defined(__DAV_C220__) || defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__) || \
-    (defined(__CCE_AICORE__) && (__CCE_AICORE__ == 220))
-using ActiveArch = Ascend910_9382;
-#elif defined(__DAV_C310__) || defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__) || \
-      defined(__DAV_M300__) || (defined(__NPU_ARCH__) && (__NPU_ARCH__ >= 3500)) || \
-      (defined(__CCE_AICORE__) && (__CCE_AICORE__ >= 300))
-using ActiveArch = Ascend950DT;
-#elif defined(MINDIE_TARGET_ARCH_A3) && MINDIE_TARGET_ARCH_A3
-using ActiveArch = Ascend910_9382;
-#else
-using ActiveArch = Ascend950DT;
-#endif
-
-inline constexpr ArchProfile kActiveArch = ActiveArch::kProfile;
 
 // Compile-time SRAM capacity guard failing fast before link if UB/L1/L0 overflows.
 template <
@@ -553,12 +426,55 @@ struct CrossCoreFlagWithReverse {
         return true;
     }
 
+    // Wait on an explicit reverse flag ID (allows multi-consumer rings to wait on each AIV's
+    // distinct reverse flag). On dav-3510 Cube (AIC), Fixpipe producers synchronize on PIPE_FIX.
+    MINDIE_DEVICE_INLINE static void hardware_wait_flag_producer(uint16_t flag_id) {
+#if MINDIE_IS_DEVICE_COMPILE
+#if defined(__DAV_C310_CUBE__)
+        asc_sync_block_wait(PIPE_FIX, static_cast<int64_t>(flag_id));
+#elif defined(__DAV_C310__) || defined(__DAV_C310_VEC__)
+        asc_sync_block_wait(PIPE_MTE2, static_cast<int64_t>(flag_id));
+#else
+        wait_flag_dev(static_cast<int64_t>(flag_id));
+#endif
+#else
+        (void)flag_id;
+#endif
+    }
+
+    MINDIE_DEVICE_INLINE static void hardware_arrive_flag_consumer(uint16_t flag_id, uint32_t mode = 2U) {
+#if MINDIE_IS_DEVICE_COMPILE
+#if defined(__DAV_C310_VEC__)
+        // dav-3510 asc_sync_block_arrive encodes group sync implicitly (no separate mode word).
+        (void)mode;
+        asc_sync_block_arrive(PIPE_V, static_cast<int64_t>(flag_id));
+#elif defined(__DAV_C310__) || defined(__DAV_C310_CUBE__)
+        (void)mode;
+        asc_sync_block_arrive(PIPE_FIX, static_cast<int64_t>(flag_id));
+#else
+        ffts_cross_core_sync(PIPE_V, ffts_sync_config(flag_id, mode));
+#endif
+#else
+        (void)flag_id;
+        (void)mode;
+#endif
+    }
+
     // Producer step 1: acquire reverse reuse credit BEFORE touching the shared buffer slot.
     MINDIE_DEVICE_INLINE void produce_acquire() {
         if (needs_reverse_wait()) {
-#if MINDIE_IS_DEVICE_COMPILE
-            wait_flag_dev(static_cast<int64_t>(reverse_flag_id));
-#endif
+            hardware_wait_flag_producer(reverse_flag_id);
+            ++acked;
+        }
+    }
+
+    // Multi-consumer producer acquire waiting on all `num_consumers` distinct reverse flags
+    // [reverse_flag_id, reverse_flag_id + num_consumers).
+    MINDIE_DEVICE_INLINE void produce_acquire_multi(uint32_t num_consumers) {
+        if (needs_reverse_wait()) {
+            for (uint32_t c = 0U; c < num_consumers; ++c) {
+                hardware_wait_flag_producer(static_cast<uint16_t>((reverse_flag_id + c) & 0xFU));
+            }
             ++acked;
         }
     }
@@ -566,7 +482,15 @@ struct CrossCoreFlagWithReverse {
     // Producer step 2: emit forward flag AFTER populating the buffer slot.
     MINDIE_DEVICE_INLINE void produce_commit(uint32_t mode = 2U) {
 #if MINDIE_IS_DEVICE_COMPILE
+#if defined(__DAV_C310_CUBE__)
+        (void)mode;
+        asc_sync_block_arrive(PIPE_FIX, static_cast<int64_t>(forward_flag_id));
+#elif defined(__DAV_C310__) || defined(__DAV_C310_VEC__)
+        (void)mode;
+        asc_sync_block_arrive(PIPE_MTE3, static_cast<int64_t>(forward_flag_id));
+#else
         ffts_cross_core_sync(PIPE_MTE3, ffts_sync_config(forward_flag_id, mode));
+#endif
 #else
         (void)mode;
 #endif
@@ -582,24 +506,28 @@ struct CrossCoreFlagWithReverse {
     // Consumer side: waits on forward flag and immediately emits reverse credit after consumption.
     MINDIE_DEVICE_INLINE void consume_wait() const {
 #if MINDIE_IS_DEVICE_COMPILE
+#if defined(__DAV_C310__) || defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+        asc_sync_block_wait(PIPE_MTE2, static_cast<int64_t>(forward_flag_id));
+#else
         wait_flag_dev(static_cast<int64_t>(forward_flag_id));
+#endif
 #endif
     }
 
     MINDIE_DEVICE_INLINE void consume_ack(uint32_t mode = 2U) const {
-#if MINDIE_IS_DEVICE_COMPILE
-        ffts_cross_core_sync(PIPE_V, ffts_sync_config(reverse_flag_id, mode));
-#else
-        (void)mode;
-#endif
+        hardware_arrive_flag_consumer(reverse_flag_id, mode);
+    }
+
+    MINDIE_DEVICE_INLINE void consume_ack_consumer(uint32_t consumer_idx, uint32_t mode = 2U) const {
+        hardware_arrive_flag_consumer(static_cast<uint16_t>((reverse_flag_id + consumer_idx) & 0xFU), mode);
     }
 
     // Producer drain of all remaining outstanding reverse credits at loop epilogue.
-    MINDIE_DEVICE_INLINE void drain_reverse_acks() {
+    MINDIE_DEVICE_INLINE void drain_reverse_acks(uint32_t num_consumers = 1U) {
         while (acked < sent) {
-#if MINDIE_IS_DEVICE_COMPILE
-            wait_flag_dev(static_cast<int64_t>(reverse_flag_id));
-#endif
+            for (uint32_t c = 0U; c < num_consumers; ++c) {
+                hardware_wait_flag_producer(static_cast<uint16_t>((reverse_flag_id + c) & 0xFU));
+            }
             ++acked;
         }
     }

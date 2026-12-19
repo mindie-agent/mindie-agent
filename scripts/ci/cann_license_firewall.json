@@ -13,15 +13,15 @@
       "destination": "mindie_agent/profiler/capture/_cann9_capture_shim.c",
       "origin_commit": "15ecc58d50612d2bbac81b8d23acf89d3379c81f",
       "source_path": "mindie_profiler/_cann9_capture_shim.c",
-      "sha256": "6045e634de508cc3c257a1522e7ce11e02ef1c4111fac0710dd85ead79fb67fa",
+      "sha256": "3f9a1288a1281751b9139d961ecaae3c6881eb96e55e4883c0f9b4e969659a93",
       "license": "MulanPSL-2.0",
-      "clearance": "L4 Appendix A authored native source"
+      "clearance": "L4 Appendix A authored native source (steady-gate uint64 widening and atomic slot-reclaim fix)"
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
-      "origin_commit": "1cf0eb8b7f46cc9b2ca20d7135314634d536e92f",
+      "origin_commit": "9051c8870d68296623d3a0e9aaaad12bbdc782b9",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel.c",
-      "sha256": "bc5f4621e4830917e4e511318d500ed86d44218b65d54ce2f08e055effdbb899",
+      "sha256": "9968919ed413cbae3e39af084c42285f669bf16cabf1f24c1d877c1bda1cc39b",
       "license": "MulanPSL-2.0",
       "clearance": "P0 OSS CANN clean-room review of the C11 simulator arena and event queues"
     },
@@ -35,9 +35,9 @@
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
-      "origin_commit": "8b5691ed00e722796608eaeff63400c385b5844b",
+      "origin_commit": "9051c8870d68296623d3a0e9aaaad12bbdc782b9",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_core.h",
-      "sha256": "95e3c2c7898a83790d0a5aee19d55a4fa64c0262014d805234b158f57900c436",
+      "sha256": "60cc13be9fc74ef40ec976db2dab85658551a9013af703bd6eec239ac03489be",
       "license": "MulanPSL-2.0",
       "clearance": "P0 OSS CANN clean-room review of C11 simulator state and CPython math.fsum-compatible arithmetic"
     },
@@ -75,9 +75,9 @@
     },
     {
       "destination": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
-      "origin_commit": "9f466f4c3ffc8cef610b3ffe12d922240ea48f26",
+      "origin_commit": "9051c8870d68296623d3a0e9aaaad12bbdc782b9",
       "source_path": "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
-      "sha256": "0ece4d89c5b56de46411abcb3545e44aee8613e530b548b3a6e308d1d1595065",
+      "sha256": "f8a7dab368a2f58a0d7a65706399722d149369e112b1bb0fda355b1588e661fb",
       "license": "MulanPSL-2.0",
       "clearance": "P0 OSS CANN clean-room review of C11 capacity allocation and integration, first-party mixed HBM service correction"
     },
@@ -109,9 +109,17 @@
       "destination": "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
       "origin_commit": "HEAD",
       "source_path": "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
-      "sha256": "3c2b10cc084215f229d3e44ddd9ba0581e22f8e6974705d7e2144d90eb013cd6",
+      "sha256": "8f1c0b3584c56650045b2f1958e44d7045190c2d2bdae3058607bdb129372572",
       "license": "MulanPSL-2.0",
-      "clearance": "Clean-room dual-mode Direct-ELF & torch_npu OpCommand ACLGraph launcher (zero CANN headers)"
+      "clearance": "Clean-room dual-mode Direct-ELF & torch_npu OpCommand ACLGraph launcher with pin rollback and deferred reclaim (zero CANN headers)"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/acl_graph_elf_launcher.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/acl_graph_elf_launcher.hpp",
+      "sha256": "526a114e86db40b1394577c57bbe26cbbb364730aa96cf92b90f208c0237b983",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room C ABI header for Direct-ELF & ACLGraph hot-swap launcher (zero CANN headers)"
     },
     {
       "destination": "mindie_agent/kernel/native/cycle_timer.hpp",
@@ -122,12 +130,20 @@
       "clearance": "Clean-room compile-time-gated system-cycle ring recorder with device get_sys_cnt binding"
     },
     {
+      "destination": "mindie_agent/kernel/native/sku_constants.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/sku_constants.hpp",
+      "sha256": "ea5b3f0a15ebe69d317d59cd7e4870543dd24a71a68af3b41e4ace16722f5a66",
+      "license": "MulanPSL-2.0",
+      "clearance": "Auto-generated clean-room Ascend canonical SKU constexpr header synchronized with contracts/kernel.py"
+    },
+    {
       "destination": "mindie_agent/kernel/native/a5_tile_primitives.hpp",
       "origin_commit": "HEAD",
       "source_path": "mindie_agent/kernel/native/a5_tile_primitives.hpp",
-      "sha256": "c4155bf7f942100f081b10787de36fe47f195dc18aa5ebc9eb8d65c7a0d0a52b",
+      "sha256": "132c6c44bf21c02cd1902ecfa5222ba39f2d9ebbad5f9d67687e00d018f73d65",
       "license": "MulanPSL-2.0",
-      "clearance": "Clean-room Ascend A5/A3 ArchProfile, SramBudget, 5-pipe ablation macros, 64-bit addressing & sync helper header"
+      "clearance": "Clean-room Ascend A5/A3 ArchProfile, SramBudget, 5-pipe ablation macros + DroppablePipeGuard, 64-bit addressing & sync helper header"
     },
     {
       "destination": "mindie_agent/kernel/native/schedule_skeletons.hpp",
@@ -136,6 +152,46 @@
       "sha256": "4233a3cb1979eb8ef3b23f83e852394ad74d97a4cb2564ba304fd5f6f7b1bded",
       "license": "MulanPSL-2.0",
       "clearance": "Clean-room device/host compilable MegaKernel schedule skeletons (double-buffer, triplet UB, Split-K, PartialOLse)"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/a5_tiling_meta.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/a5_tiling_meta.hpp",
+      "sha256": "c973486ec7288673f4775f35cee0708a48e67907aa401b791b7b60a4755ae6f2",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room ACLGraph ABI v2 device-side tiling metadata, 32B-strided per-lane OR status reduction, sparse FIRST/REUSE, Split-KV & shadow batch guard header"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/a5_cube_coroutine.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/a5_cube_coroutine.hpp",
+      "sha256": "8123d64fae2ab90e9100d5def274a74febecba066d5ed46ad905d61ca55160a0",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room Ascend A5 explicit zero-heap Cube FSM, fractal ZN/NZ BF16, MXFP8 & MXFP4 microscaling tile primitive header"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/a5_resident_scheduler.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/a5_resident_scheduler.hpp",
+      "sha256": "5d69ce1c01a80c192fee589217d05fbe015a4af5776ee58bb61cdfe9b6082177",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room Ascend A5 L1 resident panel scheduler (keep-A / keep-B / no-keep) with mutation invalidation and consumer-active eviction guard"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/a5_epilogue_handoff.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/a5_epilogue_handoff.hpp",
+      "sha256": "cab74733f94f487bcb827e74125d70cdcc800c4c292d95b66fa746522f4ed1e8",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room Ascend A5 Fixpipe to AIV zero-HBM-spill epilogue handoff lifecycle and byte/latency separation header"
+    },
+    {
+      "destination": "mindie_agent/kernel/native/a5_comm_fusion.hpp",
+      "origin_commit": "HEAD",
+      "source_path": "mindie_agent/kernel/native/a5_comm_fusion.hpp",
+      "sha256": "031411ab33c0377757b064bd9d868188b6a09fcb522ce4ab9ad2f8d1e0c26845",
+      "license": "MulanPSL-2.0",
+      "clearance": "Clean-room dual-die compute-comm fusion descriptors, DeepEP framing, and slot/credit FSM header (zero CANN headers)"
     }
   ],
   "denied_exact_sha256": [],
@@ -212,9 +268,16 @@
     "mindie_agent/sim/prediction/runtime/_engine_accel_submit.h",
     "mindie_agent/sim/prediction/runtime/_engine_accel_terms.h",
     "mindie_agent/kernel/native/acl_graph_elf_launcher.cpp",
+    "mindie_agent/kernel/native/acl_graph_elf_launcher.hpp",
     "mindie_agent/kernel/native/cycle_timer.hpp",
+    "mindie_agent/kernel/native/sku_constants.hpp",
     "mindie_agent/kernel/native/a5_tile_primitives.hpp",
-    "mindie_agent/kernel/native/schedule_skeletons.hpp"
+    "mindie_agent/kernel/native/schedule_skeletons.hpp",
+    "mindie_agent/kernel/native/a5_tiling_meta.hpp",
+    "mindie_agent/kernel/native/a5_cube_coroutine.hpp",
+    "mindie_agent/kernel/native/a5_resident_scheduler.hpp",
+    "mindie_agent/kernel/native/a5_epilogue_handoff.hpp",
+    "mindie_agent/kernel/native/a5_comm_fusion.hpp"
   ],
   "terms_sha256": "89b1c114df62cfd183004f38d18d07f186436c3b37203dd69c3e84becf9d2282"
 }

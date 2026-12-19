@@ -16,7 +16,7 @@ open FeatureDesign.Tails FeatureDesign.Interval
 
 /-- One rank may receive all the jobs. The smaller checked cap still covers the
     average and the hottest component's mean. -/
-theorem rank_cap (r : Rank) (w h : Nat) (risk : Rat) (ok : r.check w h risk = true) :
+theorem rank_cap (r : Rank) (w h : Nat) (risk : Tails.Rat) (ok : r.check w h risk = true) :
     r.cap.upper ≤ r.jobs ∧
     mass r.cap.p.num r.cap.p.den r.jobs (hit (r.cap.upper+1)) * r.cap.risk.den ≤
       r.cap.p.den^r.jobs * r.cap.risk.num := by

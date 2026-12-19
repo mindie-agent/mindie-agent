@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -29,6 +30,14 @@ from mindie_agent.sim.agent import (
     reconcile,
     sweep,
 )
+from mindie_agent.sim.agent.api import (
+    _published_plan,
+    predict_comparison_baseline,
+    predict_service_summary,
+    predict_step_summary,
+    summarize_prediction,
+)
+from mindie_agent.sim.agent.compare import FrontendCounterfactualEvaluator
 from mindie_agent.sim.ir.comparison import CounterfactualAdmissionTier
 from mindie_agent.sim.resolve import resolve_scenario, resolve_step
 from mindie_agent.sim.spec import (
@@ -75,6 +84,46 @@ def _qwen_spec(
         expert=ExpertOverrides(layers=layers),
         admission_tier="structural_probe",
     )
+
+
+def test_package_explain_forwards_opportunity_options_through_compiled_input() -> None:
+    from inspect import signature
+
+    from mindie_agent.sim.agent.api import explain as explain_step
+
+    public = signature(sim.explain)
+    assert tuple(public.parameters) == tuple(signature(explain_step).parameters)
+    assert public.parameters["max_opportunity_trials"].default == signature(explain_step).parameters[
+        "max_opportunity_trials"
+    ].default
+    scenario = resolve_scenario(_qwen_spec(), enforce_production_admission=False)
+    step = resolve_step(scenario, DecodeRequest(bs=2, ctx=128))
+    compiled = sim.compile_step(step)
+    report = sim.explain(compiled, include_opportunities=True, max_opportunity_trials=1, jobs=1)
+    assert report.physics_profile is not None
+    assert report.physics_profile.modeling_report is not None
+    assert report.prediction.span_ns == sim.predict(compiled).span_ns
+    full = analyze(report.prediction, modeling_report=report.physics_profile.modeling_report)
+    summary = summarize_prediction(report.prediction.summary())
+    assert summary.modeling_report is None and summary.explain_map is None
+    assert summary.top_bottlenecks == full.top_bottlenecks
+    assert summary.summary_text == full.summary_text
+
+
+def test_package_study_remains_callable_after_submodule_import() -> None:
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+    from mindie_agent.sim.resolve.deployment import resolve_deployment
+    from mindie_agent.sim.study import study
+
+    case = resolve_deployment(resolve_scenario(_qwen_spec(tp=1), enforce_production_admission=False)).as_case()
+    assert callable(sim.study) and callable(study)
+    result = sim.study(
+        [{"id": "dense", "case": case}], [{"id": "decode", "phase": "decode", "tokens": 1, "context": 128}],
+        level="graph", admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
+    candidates = result["candidates"]
+    assert isinstance(candidates, list) and len(candidates) == 1
+    assert isinstance(candidates[0], dict) and candidates[0]["status"] == "modeled"
 
 
 def test_real_serve_sh_three_step_from_launch_explain_compare() -> None:
@@ -210,6 +259,73 @@ def test_predict_step_and_service_modes_and_analyze_real_decision_bounds() -> No
     assert 0 < report.hard_lower_bound_ns <= report.conditional_lower_bound_ns <= step_pred.span_ns
     assert len(report.region_decisions) >= 2
     assert all(dec.baseline_ns == step_pred.span_ns for dec in report.region_decisions)
+
+
+@pytest.mark.parametrize("role", ["colocated", "pd_prefill", "pd_decode", "pd_disaggregated"])
+def test_service_summary_preserves_both_phase_metrics(role: str) -> None:
+    spec = _qwen_spec(role=role)
+    if role == "pd_disaggregated":
+        spec = replace(spec, workload=replace(spec.workload, role="pd_disaggregated"))
+    full = predict(spec, mode="service")
+    summary = predict_service_summary(spec, kv_pool_num_blocks=None)
+    assert full.deployment_mode == role
+    assert summary == replace(
+        full,
+        prefill_step=full.prefill_step.summary() if full.prefill_step else None,
+        decode_step=full.decode_step.summary() if full.decode_step else None,
+    )
+    phases = tuple(phase for phase in (full.prefill_step, full.decode_step) if phase is not None)
+    assert (full.prefill_step is None) == (role == "pd_decode")
+    assert (full.decode_step is None) == (role == "pd_prefill")
+    assert all(phase.explain_map is not None and phase.compared_step is not None for phase in phases)
+
+
+def test_single_execution_analysis_and_summary_match_full_prediction() -> None:
+    spec = _qwen_spec(tp=2, layers=2)
+    request = DecodeRequest(bs=2, ctx=128)
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), request)
+    full = predict(step, mode="step")
+    direct = analyze(step)
+    assert direct.prediction.summary() == full.summary()
+    assert direct.prediction.evaluated_origin is not None
+    assert direct.modeling_report is not None
+    assert direct.modeling_report.origin_receipt_sha256 == direct.prediction.evaluated_origin.receipt_sha256
+    assert direct.modeling_report == analyze(full).modeling_report
+    assert predict_step_summary(spec, request=request, kv_pool_num_blocks=None) == full.summary()
+
+    evaluator = FrontendCounterfactualEvaluator(target_ns=full.span_ns)
+    switch = intervene.config("switch_eager", {"opt.graph_capture": "eager"})
+    compare(full, interventions=(switch,), evaluator=evaluator)
+    assert evaluator.prepare_calls == ["switch_eager"]
+    assert not evaluator._base_cache
+    plan = intervene.physical("norm", scope=("norm1",), changes={"hbm_scale": 0.5})
+    compare(full, interventions=(plan,), evaluator=evaluator)
+    assert len(evaluator._base_cache) == 1
+
+
+def test_comparison_reuses_only_a_matching_plan_and_preserves_decisions() -> None:
+    spec = _qwen_spec()
+    request = DecodeRequest(bs=2, ctx=128)
+    step = resolve_step(resolve_scenario(spec, enforce_production_admission=False), request)
+    full = predict(step)
+    published = _published_plan(full, None).value
+    assert published.physical_plan is full.physical_plan
+    blocks = published.physical_plan.execution_envelope.value.capacity_state.kv_pool_blocks
+    assert not _published_plan(full, blocks + 1).present
+    assert not _published_plan(replace(full, resolved_digest="stale"), None).present
+    summary = predict_comparison_baseline(spec, request=request, kv_pool_num_blocks=None)
+    assert summary.summary() == full.summary()
+    assert summary.compared_step == full.compared_step
+    assert summary.explain_map is None and summary.physical_plan is None
+    switch = intervene.config("eager", {"opt.graph_capture": "eager"})
+    plan = intervene.physical("norm", scope=("norm1",), changes={"hbm_scale": 0.5})
+    arms = (plan, switch, intervene.combine("combined", (plan, switch)))
+    expected = compare(summary, interventions=arms)
+    assert compare(full, interventions=arms) == expected
+    direct = compare(step, interventions=arms)
+    assert direct.counterfactual_arms == expected.counterfactual_arms
+    assert direct.pruning_audit == expected.pruning_audit
+    assert direct.baseline.span_ns == expected.baseline.span_ns
 
 
 def test_real_zero_false_pruning_and_sweep_and_csv_reconcile() -> None:

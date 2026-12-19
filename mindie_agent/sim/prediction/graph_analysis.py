@@ -1834,17 +1834,19 @@ def _index_accesses(
     declarations: _StateAccessRows, work: LogicalIterationWork, nodes: Sequence[LogicalOpNode],
 ) -> _AccessIndex:
     """Freeze a shared iterable or named occurrence groups before the first engine submission."""
-    if isinstance(declarations, Mapping):
-        groups: Mapping[str, Iterable[_StateAccessRow] | None] = declarations
-        # A named empty group suppresses derived accesses only for this occurrence.
-        index: dict[str, tuple[_BoundStateAccess, ...]] = {}
-        for op in nodes:
-            if op.op_id in groups:
-                rows = groups[op.op_id]
-                index[op.op_id] = () if rows is None else tuple(_normalise_one(row, op, work) for row in rows)
-        return index
-    shared = tuple(declarations)
-    return {op.op_id: tuple(_normalise_one(row, op, work) for row in shared) for op in nodes}
+    match declarations:
+        case Mapping():
+            groups: Mapping[str, Iterable[_StateAccessRow] | None] = declarations
+            # A named empty group suppresses derived accesses only for this occurrence.
+            index: dict[str, tuple[_BoundStateAccess, ...]] = {}
+            for op in nodes:
+                if op.op_id in groups:
+                    rows = groups[op.op_id]
+                    index[op.op_id] = () if rows is None else tuple(_normalise_one(row, op, work) for row in rows)
+            return index
+        case _:
+            shared = tuple(declarations)
+            return {op.op_id: tuple(_normalise_one(row, op, work) for row in shared) for op in nodes}
 
 
 def bind_op_accesses(
@@ -1919,25 +1921,27 @@ def _allocation_row(
 def _index_allocations(bindings: _MemoryBindingInput, nodes: Sequence[LogicalOpNode]) -> _AllocationIndex:
     """Resolve the producer's occurrence scope once, then snapshot the engine's allocation records."""
     op_ids = {op.op_id for op in nodes}
-    if isinstance(bindings, Mapping):
-        groups: Mapping[str, _StateBindingValue] = bindings
-        if op_ids.intersection(groups):
-            return {
-                owner: tuple(_allocation(name, _allocation_fields(row))
-                             for name, row in _allocation_fields(group).items())
-                for owner, group in groups.items() if owner in op_ids
-            }
-        shared = tuple(_allocation(name, _allocation_fields(row)) for name, row in groups.items())
-        return dict.fromkeys(op_ids, shared)
-    rows: dict[str, dict[str, _AllocationBinding]] = {}
-    for declaration in bindings:
-        owner, binding = _allocation_row(**_allocation_fields(declaration))
-        scoped = rows.setdefault(owner, {})
-        if binding.allocation in scoped:
-            raise ModelingError(f"graph_memory_allocation_duplicate:{owner}:{binding.allocation}")
-        scoped[binding.allocation] = binding
-    common = rows.pop("", {})
-    return {key: tuple((common | LookupResult.find(rows, key).value_or({})).values()) for key in op_ids}
+    match bindings:
+        case Mapping():
+            groups: Mapping[str, _StateBindingValue] = bindings
+            if op_ids.intersection(groups):
+                return {
+                    owner: tuple(_allocation(name, _allocation_fields(row))
+                                 for name, row in _allocation_fields(group).items())
+                    for owner, group in groups.items() if owner in op_ids
+                }
+            shared = tuple(_allocation(name, _allocation_fields(row)) for name, row in groups.items())
+            return dict.fromkeys(op_ids, shared)
+        case _:
+            rows: dict[str, dict[str, _AllocationBinding]] = {}
+            for declaration in bindings:
+                owner, binding = _allocation_row(**_allocation_fields(declaration))
+                scoped = rows.setdefault(owner, {})
+                if binding.allocation in scoped:
+                    raise ModelingError(f"graph_memory_allocation_duplicate:{owner}:{binding.allocation}")
+                scoped[binding.allocation] = binding
+            common = rows.pop("", {})
+            return {key: tuple((common | LookupResult.find(rows, key).value_or({})).values()) for key in op_ids}
 
 
 def _engine_memory_bindings(allocations: _Allocations) -> _MemoryBindings:

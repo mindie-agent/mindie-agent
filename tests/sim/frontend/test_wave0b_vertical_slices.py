@@ -65,6 +65,7 @@ def dense_gqa_baseline() -> tuple[sim.SimulationSpec, sim.ResolvedStep, sim.Step
     return spec, step, sim.predict(step)
 
 
+@pytest.mark.case_timeout(60)
 def test_slice1_dense_gqa_tp_aclgraph(
     dense_gqa_baseline: tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction],
 ) -> None:
@@ -153,6 +154,7 @@ def test_slice1_dense_gqa_tp_aclgraph(
     assert pred.realized_execution_sha256 == compiled.realized_execution_sha256
 
 
+@pytest.mark.case_timeout(60)
 def test_slice1_dense_gqa_analysis_and_explain(
     dense_gqa_baseline: tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction],
 ) -> None:
@@ -169,6 +171,7 @@ def test_slice1_dense_gqa_analysis_and_explain(
     assert "Forward[parallel.tp]" in explained.rendered
 
 
+@pytest.mark.case_timeout(60)
 def test_slice1_dense_gqa_capture_counterfactuals(
     dense_gqa_baseline: tuple[sim.SimulationSpec, sim.ResolvedStep, sim.StepPrediction],
 ) -> None:

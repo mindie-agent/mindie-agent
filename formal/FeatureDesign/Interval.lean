@@ -90,10 +90,10 @@ def Band.check (b : Band) (i : Nat) : Bool :=
   (if delay then x.ok else 0 < x.cons && x.cons ≤ x.mid && x.mid ≤ x.opt) &&
     (b.measured || (x.opt == x.mid && x.mid == x.cons))
 
-def quantized (x : Rat) (scale : Nat) (latency : Bool) : Nat :=
+def quantized (x : Tails.Rat) (scale : Nat) (latency : Bool) : Nat :=
   if latency then up x.num x.den else x.num*scale/x.den
 
-def calibrated (band : Band) (index scale hard : Nat) (mid tail : Rat) (sealed : Bool) : Bool :=
+def calibrated (band : Band) (index scale hard : Nat) (mid tail : Tails.Rat) (sealed : Bool) : Bool :=
   let latency := 12 ≤ index && index < 15
   band.check index && band.measured == sealed && band.rates.opt == hard &&
     (if sealed then 0 < mid.den && 0 < tail.den &&
@@ -110,7 +110,7 @@ structure Ports where
   bandwidth : Nat
   network : Nat
   extra : Nat
-  cube : Rat
+  cube : Tails.Rat
 
 def accumulate (rates : Rates) (join : Bool) (x : Ports) (unit : Nat × Nat) : Ports :=
   let k := unit.1
@@ -183,7 +183,7 @@ structure Demand where
 def capacity (q : Demand) (hbm host : Nat) : Bool :=
   hbm ≤ q.hbm && (match q.host with | some m => decide (host ≤ m) | none => true)
 
-def fits (q : Demand) (split : Bool) (tokens : Rat) (p d : Nat) : Bool :=
+def fits (q : Demand) (split : Bool) (tokens : Tails.Rat) (p d : Nat) : Bool :=
   let pt := q.prompt*q.batch
   let dt := tokens.num*q.batch
   0 < tokens.den && 0 < tokens.num && p ≤ q.ttft && p*q.ptps ≤ pt*1000000000 &&
@@ -195,13 +195,13 @@ def fits (q : Demand) (split : Bool) (tokens : Rat) (p d : Nat) : Bool :=
 structure Point where
   pre : Job
   dec : Job
-  tokens : Rat
+  tokens : Tails.Rat
   hbm : Nat
   host : Nat
   capacityOK : Bool
   p : Nat
   d : Nat
-  tpot : Rat
+  tpot : Tails.Rat
   pass : Bool
   partialService : Bool
 
@@ -281,7 +281,7 @@ def cohort (q : Demand) (split : Bool) (x : Point) (p : Nat)
 def acceptanceTest (q : Demand) (split : Bool) (x : Point) (base : Nat)
     (a : Acceptance) (c : Commits) (tail gain : Bool) (p : Nat) (fs : List Bound)
     (want : Bool) : Bool :=
-  let tokens := if !a.random then Rat.mk (c.base*1000+c.drafts*p) 1000
+  let tokens := if !a.random then Tails.Rat.mk (c.base*1000+c.drafts*p) 1000
       else if tail then guaranteed c.base c.batch fs else expected c.base c.drafts p 1000
   let ok := if gain then decide (x.d*tokens.den < base*tokens.num)
             else x.capacityOK && fits q split tokens x.p x.d

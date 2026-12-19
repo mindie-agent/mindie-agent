@@ -219,6 +219,7 @@ class _EnginePrepareMixin(RuntimeState):
 
     def _prepare_cached_work_task(
         self, name: str, work: _Work, placement: _Placement, coupled: bool, acquire: Sequence[Allocation],
+        caps: _Work = _NoWork,
     ) -> Slot[_PreparedTask]:
         if acquire and not (type(acquire) in (tuple, list) and len(acquire) == 1):
             return EMPTY_SLOT
@@ -228,11 +229,19 @@ class _EnginePrepareMixin(RuntimeState):
         wkey = self._work_placement_fast_key("_c" if coupled else "_u", work, placement)
         if not wkey.present:
             return EMPTY_SLOT
+        key = wkey.value
+        if caps:
+            if type(caps) not in (dict, MappingProxyType) or any(
+                type(k) is not str or type(v) not in (float, int) or v <= 0 or not math.isfinite(v)
+                for k, v in caps.items()
+            ):
+                return EMPTY_SLOT
+            key = (*key, tuple(caps.items()))
         cache = self._stage_prepared
-        static = cache.get(wkey.value)
+        static = cache.get(key)
         if static is None:
-            if coupled:
-                static = self._prepare(name, work, placement=placement, coupled=True)
+            if coupled or caps:
+                static = self._prepare(name, work, placement=placement, coupled=coupled, caps=caps)
             elif not placement:
                 static = self._prepare_plain_work(name, work, ())
             else:
@@ -240,7 +249,7 @@ class _EnginePrepareMixin(RuntimeState):
             if len(cache) >= _STAGE_PREPARATION_CACHE_LIMIT:
                 cache.clear()
                 self._seen_floor_peaks.clear()
-            cache[wkey.value] = static
+            cache[key] = static
         if not acquire:
             return Slot.of(static)
         acq_t = tuple(acquire)
@@ -253,19 +262,19 @@ class _EnginePrepareMixin(RuntimeState):
         cohort_size: int = 1, cohort_widened: Sequence[str] = (), cohort_members: _CohortMembers = (),
         latency_from_first_service: bool = False,
     ) -> _PreparedTask:
-        if (not caps and not priority and cohort_size == 1
+        if (not priority and cohort_size == 1
                 and not cohort_widened and not cohort_members
                 and not latency_from_first_service
                 and type(coupled) is bool
                 and type(latency) in (float, int)
                 and type(priority) is int and type(cohort_size) is int):
-            if work is _NoWork and not acquire and not placement and not coupled:
+            if work is _NoWork and not caps and not acquire and not placement and not coupled:
                 cached = self._prepare_cached_latency_only(name, latency, free)
                 if cached.present:
                     return cached.value
             elif work is not _NoWork and not free and latency == 0.0:
                 cached = self._prepare_cached_work_task(
-                    name, work, placement, coupled, acquire,
+                    name, work, placement, coupled, acquire, caps,
                 )
                 if cached.present:
                     return cached.value

@@ -203,9 +203,45 @@ _WIPEFS_READONLY_FLAGS = frozenset(
 _FDISK_READONLY_FLAGS = frozenset(
     {"-l", "--list", "-s", "--getsz", "-v", "-V", "--version", "-h", "--help"}
 )
+_FDISK_READONLY_SHORT = frozenset({"l", "s", "v", "V", "h"})
+_FDISK_BOOL_PREFIX_SHORT = frozenset({"l", "s", "v", "V", "h", "x"})
+_FDISK_MUTATING_FLAGS = frozenset({"-w", "--wipe", "-W", "--wipe-partitions"})
+_FDISK_MUTATING_SHORT = frozenset({"w", "W"})
 _SFDISK_READONLY_FLAGS = frozenset(
     {"-l", "--list", "-d", "--dump", "-s", "--show-size", "-V", "--verify", "-v", "--version", "-h", "--help"}
 )
+_SFDISK_READONLY_SHORT = frozenset({"l", "d", "s", "V", "v", "h"})
+_SFDISK_BOOL_PREFIX_SHORT = frozenset({"l", "d", "s", "V", "v", "h", "J", "q", "n"})
+_SFDISK_MUTATING_FLAGS = frozenset(
+    {
+        "--delete",
+        "-A",
+        "--activate",
+        "-N",
+        "--partno",
+        "--part-type",
+        "--change-id",
+        "--id",
+        "--part-label",
+        "--part-uuid",
+        "--part-attrs",
+        "--disk-id",
+        "--reorder",
+        "--relocate",
+        "--move-data",
+        "-w",
+        "--wipe",
+        "-W",
+        "--wipe-partitions",
+        "-X",
+        "--label",
+        "-f",
+        "--force",
+        "-a",
+        "--append",
+    }
+)
+_SFDISK_MUTATING_SHORT = frozenset({"A", "N", "w", "W", "X", "f", "a"})
 _SGDISK_READONLY_FLAGS = frozenset(
     {"-p", "--print", "-v", "--verify", "-i", "--info", "-V", "--version", "-h", "--help"}
 )
@@ -280,6 +316,32 @@ def _is_env_assign(token: str) -> bool:
     return (name[0].isalpha() or name[0] == "_") and all(
         ch.isalnum() or ch == "_" for ch in name[1:]
     )
+
+
+def _is_fd_dup_target(target: str) -> bool:
+    """Return True when a `>&` target duplicates or closes a file descriptor (e.g. `2`, `-`, `3-`)."""
+    if not target:
+        return True
+    if target == "-" or target.isdigit():
+        return True
+    return target.endswith("-") and len(target) > 1 and target[:-1].isdigit()
+
+
+def _has_short_flag(
+    arg: str,
+    target_flags: frozenset[str],
+    *,
+    allowed_prefix_flags: frozenset[str] = frozenset(),
+) -> bool:
+    """Match POSIX short flags while rejecting attached option values (e.g. `-c=dos`, `-Walways`)."""
+    if not arg.startswith("-") or arg.startswith("--") or len(arg) < 2:
+        return False
+    for ch in arg[1:]:
+        if ch in target_flags:
+            return True
+        if ch not in allowed_prefix_flags:
+            return False
+    return False
 
 
 def _split_redir_prefix(token: str) -> tuple[str | None, str | None]:
@@ -443,7 +505,7 @@ def _lex_single_level(command: str) -> tuple[list[_LexedCmd], list[str], list[st
         if pending_redir_op is not None:
             op = pending_redir_op
             pending_redir_op = None
-            if op in _WRITE_REDIR_OPS:
+            if op in _WRITE_REDIR_OPS or (op == ">&" and not _is_fd_dup_target(tok)):
                 write_targets.append(tok)
             elif op in ("<<", "<<-", "<<<"):
                 cur_has_stdin_feed = True
@@ -453,7 +515,7 @@ def _lex_single_level(command: str) -> tuple[list[_LexedCmd], list[str], list[st
             if op in ("<<", "<<-", "<<<"):
                 cur_has_stdin_feed = True
             if attached is not None:
-                if op in _WRITE_REDIR_OPS:
+                if op in _WRITE_REDIR_OPS or (op == ">&" and not _is_fd_dup_target(attached)):
                     write_targets.append(attached)
             elif op in _REDIR_TOKENS:
                 pending_redir_op = op
@@ -1028,9 +1090,17 @@ def _match_disk_format(cmd: str, args: Sequence[str]) -> tuple[DangerCategory, s
         is_ro = any(a in _SGDISK_READONLY_FLAGS for a in args)
         return None if is_ro else (DangerCategory.DISK_FORMAT, "disk_sgdisk", "Mutating sgdisk operation blocked")
     if cmd == "sfdisk":
+        has_mutating = any(
+            a in _SFDISK_MUTATING_FLAGS
+            or any(a.startswith(flag + "=") for flag in _SFDISK_MUTATING_FLAGS if flag.startswith("--"))
+            or _has_short_flag(a, _SFDISK_MUTATING_SHORT, allowed_prefix_flags=_SFDISK_BOOL_PREFIX_SHORT)
+            for a in args
+        )
+        if has_mutating:
+            return (DangerCategory.DISK_FORMAT, "disk_sfdisk", "Mutating sfdisk operation blocked")
         is_ro = any(
             a in _SFDISK_READONLY_FLAGS
-            or (a.startswith("-") and not a.startswith("--") and bool(set(a[1:]) & {"l", "d", "s", "V", "v", "h"}))
+            or _has_short_flag(a, _SFDISK_READONLY_SHORT, allowed_prefix_flags=_SFDISK_BOOL_PREFIX_SHORT)
             for a in args
         )
         return None if is_ro else (DangerCategory.DISK_FORMAT, "disk_sfdisk", "Mutating sfdisk operation blocked")
@@ -1048,9 +1118,17 @@ def _match_disk_format(cmd: str, args: Sequence[str]) -> tuple[DangerCategory, s
             return (DangerCategory.DISK_FORMAT, "disk_wipefs_types", "wipefs with -t without read-only flag blocked")
         return None
     if cmd == "fdisk":
+        has_mutating = any(
+            a in _FDISK_MUTATING_FLAGS
+            or any(a.startswith(flag + "=") for flag in _FDISK_MUTATING_FLAGS if flag.startswith("--"))
+            or _has_short_flag(a, _FDISK_MUTATING_SHORT, allowed_prefix_flags=_FDISK_BOOL_PREFIX_SHORT)
+            for a in args
+        )
+        if has_mutating:
+            return (DangerCategory.DISK_FORMAT, "disk_fdisk", "Mutating/interactive fdisk blocked")
         is_ro = any(
             a in _FDISK_READONLY_FLAGS
-            or (a.startswith("-") and not a.startswith("--") and bool(set(a[1:]) & {"l", "s", "v", "V", "h"}))
+            or _has_short_flag(a, _FDISK_READONLY_SHORT, allowed_prefix_flags=_FDISK_BOOL_PREFIX_SHORT)
             for a in args
         )
         return None if is_ro else (DangerCategory.DISK_FORMAT, "disk_fdisk", "Mutating/interactive fdisk blocked")

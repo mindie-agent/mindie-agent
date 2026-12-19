@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
@@ -179,6 +180,7 @@ from mindie_agent.sim.prediction.runtime.engine import (
     SubmissionState,
     check_active_deadline,
 )
+from mindie_agent.sim.prediction.runtime.engine_submit import LiveAccess
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedLeaf
 from mindie_agent.sim.prediction.runtime.host_submission import (
     NS_PER_MS,
@@ -197,7 +199,6 @@ from mindie_agent.sim.prediction.runtime.l2_residency import (
     AdmissionMemoryView,
     LeafMemoryAccessPattern,
     admit_memory_ledger,
-    bind_memory_access,
     cache_policy_for_arch,
     primitive_working_set_sweep,
 )
@@ -212,6 +213,7 @@ from mindie_agent.sim.prediction.runtime.leaf_lowering import (
     resolve_leaf_service_modes,
 )
 from mindie_agent.sim.prediction.runtime.memory_physics import (
+    AccessBinding,
     AddressRun,
     AddressRunPlan,
     BurstTurnRule,
@@ -1499,11 +1501,13 @@ class _LiveTransfer:
         copy_rate = (pipe.rate * len(owners) / pipe.units) / scale
         owner_unit = owners[0]
         geometry = self.geometry
+        access_spec = view.memory_access_for(die)
         runs = AddressRunPlan(
             (AddressRun(offset, 1, size, size),),
             sector_bytes=Slot.of(access.sector_bytes),
             l2_line_bytes=Slot.of(geometry.l2_line_bytes), l2_sector_bytes=Slot.of(geometry.l2_sector_bytes),
             hbm_burst_granule_bytes=geometry.hbm_burst_granule_bytes,
+            hbm_scatter_row_open_bytes=access_spec.value.hbm_scatter_row_open_bytes if access_spec.present else 0,
         )
         def observe_admission(ledger: ByteLedger) -> None:
             if access.direction == "read" and ledger.dram_bus_transaction_bytes > 0:
@@ -1525,25 +1529,27 @@ class _LiveTransfer:
             if (l2 is None and not access.l2_hits_on_copy_pipe
                     and view.preview_access(pattern, Slot.of(pattern.runs.aligned_copy_bytes()))[0]):
                 raise ModelingError(f"l2_service_rate_required:{self.label}")
-            return replace(pattern, blocking=pattern.blocking and not self.cursor.rtt_charged)
+            if pattern.blocking and self.cursor.rtt_charged:
+                return replace(pattern, blocking=False)
+            return pattern
 
         def delivered(ledger: ByteLedger, _coverage: SectorCoverage, _extra: int) -> None:
             self.traffic.record(self.identity, access, ledger,
                                 allocate_output=self.private_write and not self.report_allocation_as_hit)
 
-        bound = bind_memory_access(
-            pattern, EMPTY_SLOT, hbm_bus=bus, copy_hit_bytes_per_ms=copy_rate,
-            copy_miss_bytes_per_ms=copy_rate, l2_bytes_per_ms=l2.rate if l2 is not None else copy_rate,
-            pipe_row_id=row, l2_row_id=l2_row, burst_rules=self.burst_rules,
+        binding = AccessBinding(
+            bus, copy_rate, copy_rate, l2.rate if l2 is not None else copy_rate,
+            row, l2_row, self.burst_rules, copy_rate,
         )
         bus_caps = {row_id: cap for row_id, cap in zip((read_row, write_row), hbm_caps, strict=True) if isfinite(cap)}
         if isfinite(cap):
             bus_caps[row] = cap
-        bound = replace(bound, copy_units=owners, caps=bus_caps, stage_limits=stage_limits)
-        return engine.submit_bound_access(
-            name, bound, after=after, owner=owner, priority=priority,
-            memory_state=view, pattern=resolve_pattern, on_delivery=delivered,
-            on_writeback_service=self.traffic.writeback,
+        live = LiveAccess(
+            view, resolve_pattern, binding, owners, bus_caps, stage_limits,
+            Slot.of(delivered), Slot.of(self.traffic.writeback),
+        )
+        return engine.submit_live_access(
+            name, live, after=after, owner=owner, priority=priority, release=engine.now,
         )
 
 
@@ -3387,10 +3393,10 @@ def submit_iteration_plan(
         cached_launch = launch_programs.get(launch_key) if launch_key is not None else None
         if cached_launch is None:
             bound = leaf
-            if transfers or not reusable:
-                bound = lower_leaf_program(priced, hw, live_accesses=transfers)
-                bound = replace(bound, dispatch_ms=leaf.dispatch_ms)
             view = views[die]
+            if transfers or not reusable:
+                bound = lower_leaf_program(priced, hw, live_accesses=transfers, rank_resources=view.resources)
+                bound = replace(bound, dispatch_ms=leaf.dispatch_ms)
             bound = bound.bind_rank(LeafResourceBinding(view.resources, view.resource_names, view.pool_names))
             has_unmanaged_read = (
                 True
@@ -3575,11 +3581,28 @@ def build_typed_replay(
     """[Cohesive-Pipeline] Replay scheduled occurrences and collect their timing and resource receipts."""
     if not kernels:
         return _Replay((), 0.0, 0.0, frozenset(), subgraph_conservation=_subgraph_supply_receipt(plan, {}, {}, {}))
-    hw = plan.hardware_env
     submitted = submit_iteration_plan(plan, kernels, lower, machine=machine, submission=submission,
                                       primitive_table=primitive_table, external_events=external_events,
                                       reuse_replay=reuse_replay,
                                       runner_step=None, record_execution=step_observer.present)
+    # This call owns the Engine. Shared serving iterations use submit_iteration_plan
+    # directly and retain their frontier across steps.
+    with ExitStack() as resources:
+        resources.callback(submitted.engine.close)
+        replay = _settle_typed_replay(plan, submitted, record_execution=step_observer.present,
+                                      accel_observer=accel_observer)
+        if step_observer.present:
+            step_observer.value(submitted.engine, primitive_table.value)
+            resources.pop_all()
+        return replay
+
+
+def _settle_typed_replay(
+    plan: PhysicalKernelPlan, submitted: _SubmittedIteration, *,
+    record_execution: bool, accel_observer: Slot[_AccelStatusObserver],
+) -> _Replay:
+    """[Cohesive-Pipeline] Settle all timing, service and memory evidence before returning ownership."""
+    hw = plan.hardware_env
     engine = submitted.engine
     engine.advance()
     if accel_observer.present:
@@ -3738,7 +3761,7 @@ def build_typed_replay(
             scalars.add(die)
     max_time = max(map(event_time, (*submitted.completion.values(), *submitted.result_ready)))
     step_span_ns = max(_ns(max_time), max((receipt.end_ns for receipt in receipts), default=0))
-    if step_observer.present:
+    if record_execution:
         engine.set_execution_terminals(
             (*submitted.completion.values(), *submitted.result_ready), physical_plan_sha256=plan.physical_plan_sha256,
             leaves=tuple(RecordedLeaf(
@@ -3747,7 +3770,6 @@ def build_typed_replay(
                 _ns(event_time(submitted.events[key][0])), _ns(event_time(submitted.events[key][1])),
             ) for key, op in submitted.occurrences.items()),
         )
-        step_observer.value(engine, primitive_table.value)
     bounds = (
         submitted.start_ns,
         min(_ns(event_time(ready)) for ready, _, _ in submitted.events.values()),
@@ -4265,19 +4287,18 @@ def evaluate_recorded_plan(
     def collect(engine: Engine, table: PrimitiveTable) -> None:
         if table.envelope_sha256 != envelope.primitive_supply.primitive_table_sha256:
             raise ModelingError("recorded_plan_primitive_table_mismatch")
+        resources.callback(engine.close)
         recorded.append((engine, table))
 
-    receipt = _evaluate_physical_plan(plan, scope=scope, reuse_replay=False, step_observer=Slot.of(collect))
-    if len(recorded) != 1:
-        raise ModelingError("recorded_plan_requires_one_execution")
-    engine, table = recorded[0]
-    try:
+    with ExitStack() as resources:
+        receipt = _evaluate_physical_plan(plan, scope=scope, reuse_replay=False, step_observer=Slot.of(collect))
+        if len(recorded) != 1:
+            raise ModelingError("recorded_plan_requires_one_execution")
+        engine, table = recorded[0]
         _validate_receipt_plan(receipt, plan, scope if scope is not None else envelope.replay_scope.step_scope)
-    except ModelingError:
-        engine.close()
-        raise
-    engine.bind_recorded_origin(receipt.physical_plan_sha256, receipt.receipt_sha256, hardware_env=Slot.of(plan.hardware_env))
-    return receipt, engine, table
+        engine.bind_recorded_origin(receipt.physical_plan_sha256, receipt.receipt_sha256, hardware_env=Slot.of(plan.hardware_env))
+        resources.pop_all()
+        return receipt, engine, table
 
 
 @memoized_operation

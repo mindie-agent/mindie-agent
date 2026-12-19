@@ -16,17 +16,29 @@ import csv
 import hashlib
 import io
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
-from dataclasses import replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import TypeVar
 
+from mindie_agent.contracts.elf64 import ElfInfo
+from mindie_agent.contracts.jit import (
+    PendingDeviceLoad,
+    PhysicalSymbolMapping,
+    TaskImageAttribution,
+    WindowedLoadSnapshot,
+    derive_physical_symbol,
+    derive_variant_digest,
+    parse_physical_symbol,
+)
 from mindie_agent.contracts.kernel import (
     DEVICE_EVIDENCE_KINDS,
     KERNEL_CODEC,
     BuildArtifact,
     BuildManifest,
     BuildMode,
+    BuildPurpose,
     CapturedTask,
     DeviceLoad,
     DevicePlan,
@@ -38,11 +50,32 @@ from mindie_agent.contracts.kernel import (
     InvocationKey,
     LoadLog,
     MatchStatus,
+    ParameterABI,
     Worker,
 )
 from mindie_agent.contracts.reconciliation import ObservedKernelRecord, ReconciliationCoreType
 from mindie_agent.core.artifacts import VerifiedRunArtifact
 from mindie_agent.kernel.build import validate_device_elf, validate_entries
+
+__all__ = (
+    "ActiveLoadBuffer",
+    "HitLoadCrossCheck",
+    "PendingDeviceLoad",
+    "PhysicalSymbolMapping",
+    "TaskImageAttribution",
+    "WindowedLoadSnapshot",
+    "derive_physical_symbol",
+    "derive_variant_digest",
+    "parse_physical_symbol",
+    "physical_symbol_for_variant",
+    "read_tasks",
+    "reverse_attribute_tasks",
+    "validate_physical_symbol_elf",
+    "verify_hit_receipt_against_device_loads",
+    "verify_jit_run",
+    "verify_run",
+    "verify_runs",
+)
 
 _T = TypeVar("_T")
 
@@ -264,7 +297,13 @@ def _check_entry_order(
     return tuple(replace(m, status=MatchStatus.AMBIGUOUS) if m.key in ambiguous else m for m in matches)
 
 
-def verify_run(refs: Sequence[VerifiedRunArtifact], run: str, source_sha256: str) -> DeviceVerification:
+def verify_run(
+    refs: Sequence[VerifiedRunArtifact],
+    run: str,
+    source_sha256: str,
+    *,
+    expected_ranks: frozenset[int] | None = None,
+) -> DeviceVerification:
     """Verify one complete candidate run. Never infer the denominator from a trace."""
     for item in refs:
         if (item.ref.run_id != run or item.ref.kind not in DEVICE_EVIDENCE_KINDS
@@ -275,9 +314,22 @@ def verify_run(refs: Sequence[VerifiedRunArtifact], run: str, source_sha256: str
     plan = _single(refs, "device_plan", DevicePlan)
     if manifest.source_sha256 != source_sha256 or plan.source_sha256 != source_sha256:
         raise ValueError("device plan or build source differs from experiment fingerprint")
+    if manifest.specialized_source_set != plan.specialized_source_set:
+        raise ValueError("device plan and build manifest disagree on specialized_source_set")
+    if manifest.specialized_source_set is not None and (
+        manifest.specialized_source_set.effective_source_digest != source_sha256
+    ):
+        raise ValueError("specialized_source_set effective_source_digest differs from experiment fingerprint")
     workers = {e.key.worker for e in plan.expected}
     if any(w.run != run for w in workers):
         raise ValueError("wrong run in device plan")
+    if expected_ranks is not None:
+        if not expected_ranks or any(type(r) is not int or r < 0 for r in expected_ranks):
+            raise ValueError("expected_ranks must be a nonempty frozenset of non-negative integers")
+        observed_ranks = {w.rank for w in workers}
+        missing = sorted(expected_ranks - observed_ranks)
+        if missing:
+            raise ValueError(f"missing expected rank(s) in multi-rank device evidence: {missing}")
     images = _blobs(refs, "device_elf", {a.artifact_sha256 for a in manifest.artifacts})
     loads, mixes = _check_loads(manifest, plan, _single(refs, "device_loads", LoadLog), images)
     log = _single(refs, "device_dispatch", DispatchLog)
@@ -352,7 +404,11 @@ def verify_run(refs: Sequence[VerifiedRunArtifact], run: str, source_sha256: str
 
 
 def verify_runs(
-    evidence: Iterable[VerifiedRunArtifact], runs: frozenset[str], source_sha256: str,
+    evidence: Iterable[VerifiedRunArtifact],
+    runs: frozenset[str],
+    source_sha256: str,
+    *,
+    expected_ranks: frozenset[int] | None = None,
 ) -> DeviceVerification:
     grouped: dict[str, list[VerifiedRunArtifact]] = defaultdict(list)
     trace_runs: dict[str, str] = {}
@@ -367,8 +423,309 @@ def verify_runs(
             grouped[item.ref.run_id].append(item)
     if not runs or runs != grouped.keys():
         raise ValueError("device coverage must include every candidate run and no other run")
-    reports = [verify_run(grouped[run], run, source_sha256) for run in sorted(runs)]
+    reports = [verify_run(grouped[run], run, source_sha256, expected_ranks=expected_ranks) for run in sorted(runs)]
     return DeviceVerification(
         all(r.loads_verified for r in reports), tuple(m for r in reports for m in r.matches),
         tuple(p for r in reports for p in r.problems),
+    )
+
+
+def physical_symbol_for_variant(
+    logical_entry: str,
+    template_id: str,
+    specialization_params: Mapping[str, object] | Sequence[tuple[str, str]],
+    *,
+    is_mix: bool = False,
+) -> PhysicalSymbolMapping:
+    """Map logical kernel entry + pre-compile specialization params to unique `<entry>_v_<digest>`."""
+    return derive_physical_symbol(logical_entry, template_id, specialization_params, is_mix=is_mix)
+
+
+def validate_physical_symbol_elf(
+    data: bytes,
+    mapping: PhysicalSymbolMapping,
+    abi: ParameterABI | None = None,
+) -> ElfInfo:
+    """Verify a device ELF carries the exact unique physical symbol and MIX pairing contract."""
+    image = validate_device_elf(data, (mapping.physical_entry,), abi)
+    mixes = validate_entries(image.metadata, (mapping.physical_entry,))
+    is_actual_mix = mapping.physical_entry in mixes
+    if is_actual_mix != mapping.is_mix:
+        raise ValueError(
+            f"MIX pairing mismatch for {mapping.physical_entry!r}: "
+            f"expected is_mix={mapping.is_mix}, observed is_mix={is_actual_mix}"
+        )
+    return image
+
+
+class ActiveLoadBuffer:
+    """Buffer unclosed JIT load events and close canonical LoadLog records at true unload timestamps.
+
+    Distinct physical symbols (`<entry>_v_<digestA>`, `<entry>_v_<digestB>`) may coexist during
+    in-process `A -> B -> A` hot swaps while overlapping loads for the identical physical symbol
+    on the same worker remain strictly forbidden.
+    """
+
+    __slots__ = ("_closed", "_last_closed_by_slot", "_open_by_mod", "_open_by_slot", "_seen_fns", "_seen_mods")
+
+    def __init__(self) -> None:
+        self._open_by_mod: dict[tuple[Worker, int], PendingDeviceLoad] = {}
+        self._open_by_slot: dict[tuple[Worker, str], PendingDeviceLoad] = {}
+        self._last_closed_by_slot: dict[tuple[Worker, str], DeviceLoad] = {}
+        self._seen_mods: set[tuple[Worker, int]] = set()
+        self._seen_fns: set[tuple[Worker, int]] = set()
+        self._closed: list[DeviceLoad] = []
+
+    def record_load(
+        self,
+        worker: Worker,
+        *,
+        logical_entry: str,
+        physical_entry: str,
+        device_sha256: str,
+        abi_sha256: str,
+        module_generation: int,
+        function_generation: int,
+        load_rc: int,
+        lookup_rc: int,
+        loaded_ns: int,
+    ) -> PendingDeviceLoad:
+        """Register an active device load before its physical unload timestamp is known."""
+        pending = PendingDeviceLoad(
+            worker=worker,
+            logical_entry=logical_entry,
+            physical_entry=physical_entry,
+            device_sha256=device_sha256,
+            abi_sha256=abi_sha256,
+            module_generation=module_generation,
+            function_generation=function_generation,
+            load_rc=load_rc,
+            lookup_rc=lookup_rc,
+            loaded_ns=loaded_ns,
+        )
+        mod_key = (worker, module_generation)
+        fn_key = (worker, function_generation)
+        if mod_key in self._seen_mods or fn_key in self._seen_fns:
+            raise ValueError("ambiguous device function or module generation")
+        slot = (worker, physical_entry)
+        if slot in self._open_by_slot:
+            raise ValueError(f"ambiguous overlapping active loads for physical entry {physical_entry!r}")
+        if slot in self._last_closed_by_slot and self._last_closed_by_slot[slot].unloaded_ns > loaded_ns:
+            raise ValueError(f"overlapping load timestamp for physical entry {physical_entry!r}")
+        self._seen_mods.add(mod_key)
+        self._seen_fns.add(fn_key)
+        self._open_by_mod[mod_key] = pending
+        self._open_by_slot[slot] = pending
+        return pending
+
+    def record_unload(self, worker: Worker, module_generation: int, unloaded_ns: int) -> DeviceLoad:
+        """Close an active load at its true physical unload timestamp after all references drain."""
+        mod_key = (worker, module_generation)
+        if mod_key not in self._open_by_mod:
+            raise ValueError(f"unknown or already-closed active load for module_generation={module_generation}")
+        pending = self._open_by_mod[mod_key]
+        closed = pending.close(unloaded_ns)
+        del self._open_by_mod[mod_key]
+        del self._open_by_slot[worker, pending.physical_entry]
+        self._last_closed_by_slot[worker, pending.physical_entry] = closed
+        self._closed.append(closed)
+        return closed
+
+    def is_open(self, worker: Worker, module_generation: int) -> bool:
+        return (worker, module_generation) in self._open_by_mod
+
+    def open_loads(self) -> tuple[PendingDeviceLoad, ...]:
+        return tuple(sorted(self._open_by_mod.values(), key=lambda item: (item.loaded_ns, item.module_generation)))
+
+    def closed_loads(self) -> tuple[DeviceLoad, ...]:
+        return tuple(sorted(self._closed, key=lambda item: (item.loaded_ns, item.module_generation)))
+
+    def snapshot_window(self, observation_cutoff_ns: int) -> WindowedLoadSnapshot:
+        """Emit an explicit observation-cutoff window snapshot without fabricating future unload times."""
+        return WindowedLoadSnapshot(
+            observation_cutoff_ns=observation_cutoff_ns,
+            closed_loads=self.closed_loads(),
+            open_loads=self.open_loads(),
+        )
+
+    def finalize_load_log(self) -> LoadLog:
+        """Emit a closed canonical LoadLog once every buffered load has physically unloaded."""
+        if self._open_by_mod:
+            open_gens = sorted(gen for _, gen in self._open_by_mod)
+            raise ValueError(f"cannot finalize LoadLog while active device loads remain unclosed: {open_gens}")
+        return LoadLog(self.closed_loads())
+
+
+def reverse_attribute_tasks(
+    verification: DeviceVerification,
+    symbol_mappings: Mapping[str, PhysicalSymbolMapping] | Sequence[PhysicalSymbolMapping] = (),
+) -> tuple[TaskImageAttribution, ...]:
+    """Reverse-attribute verified raw device tasks back to their exact physical image & logical variant."""
+    if not verification.verified:
+        raise ValueError(f"cannot reverse-attribute unverified run: {verification.problems}")
+    if isinstance(symbol_mappings, Mapping):
+        by_physical = dict(symbol_mappings)
+    else:
+        by_physical = {}
+        for item in symbol_mappings:
+            if item.physical_entry in by_physical:
+                raise ValueError(f"duplicate physical symbol mapping: {item.physical_entry!r}")
+            by_physical[item.physical_entry] = item
+
+    attributions: list[TaskImageAttribution] = []
+    for match in verification.matches:
+        assert match.device_sha256 is not None
+        dispatch = match.dispatches[0]
+        obs = match.observations[0]
+        if obs.source_row_index is None or obs.duration_ns is None:
+            raise ValueError("observed device task missing source_row_index or duration_ns")
+        physical_entry = match.entry
+        if physical_entry in by_physical:
+            mapping = by_physical[physical_entry]
+            if mapping.physical_entry != physical_entry:
+                raise ValueError(f"symbol mapping key mismatch for {physical_entry!r}")
+            logical_entry = mapping.logical_entry
+            variant_digest: str | None = mapping.variant_digest
+        else:
+            parsed = parse_physical_symbol(physical_entry)
+            if parsed is not None:
+                logical_entry, variant_digest = parsed
+            else:
+                logical_entry, variant_digest = physical_entry, None
+        attributions.append(
+            TaskImageAttribution(
+                source_row_index=obs.source_row_index,
+                device_id=obs.device_id,
+                stream_id=obs.stream_id,
+                task_id=obs.task_id,
+                start_ns=obs.start_ns,
+                duration_ns=obs.duration_ns,
+                logical_entry=logical_entry,
+                physical_entry=physical_entry,
+                variant_digest=variant_digest,
+                build_key=match.build_key,
+                device_sha256=match.device_sha256,
+                module_generation=dispatch.module_generation,
+                function_generation=dispatch.function_generation,
+                graph_generation=match.key.graph_generation,
+                step=match.key.step,
+            )
+        )
+    return tuple(attributions)
+
+
+def verify_jit_run(
+    refs: Sequence[VerifiedRunArtifact],
+    run: str,
+    source_sha256: str,
+    *,
+    symbol_mappings: Mapping[str, PhysicalSymbolMapping] | Sequence[PhysicalSymbolMapping] = (),
+    allow_non_release: bool = False,
+    require_specialized_source_set: bool = True,
+) -> tuple[DeviceVerification, tuple[TaskImageAttribution, ...]]:
+    """Verify a JIT multi-generation run and reverse-attribute every observed task to its physical image."""
+    report = verify_run(refs, run, source_sha256)
+    plan = _single(refs, "device_plan", DevicePlan)
+    manifest = _single(refs, "device_build_manifest", BuildManifest)
+    extra_problems: list[str] = []
+    if require_specialized_source_set and (
+        plan.specialized_source_set is None or manifest.specialized_source_set is None
+    ):
+        extra_problems.append("missing_specialized_source_set")
+    if not allow_non_release:
+        extra_problems.extend(
+            f"non_release_artifact:{art.build_key}:{art.purpose.value}"
+            for art in manifest.artifacts
+            if art.purpose is not BuildPurpose.RELEASE
+        )
+    if extra_problems:
+        combined = DeviceVerification(
+            loads_verified=report.loads_verified,
+            matches=report.matches,
+            problems=(*report.problems, *extra_problems),
+        )
+        return combined, ()
+    if not report.verified:
+        return report, ()
+    return report, reverse_attribute_tasks(report, symbol_mappings)
+
+
+@dataclass(frozen=True, slots=True)
+class HitLoadCrossCheck:
+    """Cross-check verdict binding KernelHitTracker runtime receipts to verified DeviceLoad bytes."""
+
+    passed: bool
+    observed_ranks: tuple[int, ...]
+    missing_ranks: tuple[int, ...]
+    observed_loaded_sha256s: tuple[str, ...]
+    problems: tuple[str, ...]
+
+
+def verify_hit_receipt_against_device_loads(
+    receipt_path: Path | str,
+    required_kernels: Sequence[str],
+    load_log: LoadLog,
+    *,
+    expected_ranks: Sequence[int] | None = None,
+    expected_run_id: str | None = None,
+    expected_overlay_sha256: str | None = None,
+    expected_loaded_sha256: str | None = None,
+) -> HitLoadCrossCheck:
+    """Cross-verify KernelHitTracker receipts against actual DeviceLoad SHA-256 records across all ranks.
+
+    Fails closed on: missing measured loaded SHA, wrong loaded image SHA, missing rank,
+    or discrepancy between KernelHitTracker and verified DeviceLoad entries.
+    """
+    from mindie_agent.kernel.target_kit.overlay_stacker import verify_hit_receipt
+
+    loads_by_rank: dict[int, set[str]] = defaultdict(set)
+    for item in load_log.loads:
+        if item.load_rc == 0 and item.lookup_rc == 0:
+            loads_by_rank[item.worker.rank].add(item.device_sha256)
+
+    norm_expected_ranks: tuple[int, ...] = (
+        tuple(sorted(set(expected_ranks)))
+        if expected_ranks is not None
+        else tuple(sorted(loads_by_rank))
+    )
+    check = verify_hit_receipt(
+        Path(receipt_path),
+        required_kernels,
+        min_hits=1,
+        expected_run_id=expected_run_id,
+        expected_overlay_sha256=expected_overlay_sha256,
+        expected_ranks=norm_expected_ranks if norm_expected_ranks else None,
+        require_runtime_exec=True,
+        expected_loaded_sha256=expected_loaded_sha256,
+        require_loaded_sha256=True,
+    )
+    problems: list[str] = []
+    if not check.passed and check.error:
+        problems.append(check.error)
+
+    missing_load_ranks = [r for r in norm_expected_ranks if r not in loads_by_rank]
+    if missing_load_ranks:
+        problems.append(f"missing_rank_in_device_loads:{missing_load_ranks}")
+
+    for rank in norm_expected_ranks:
+        receipt_shas = set(check.per_rank_loaded_sha256s.get(rank, ()))
+        load_shas = loads_by_rank.get(rank, set())
+        if not receipt_shas:
+            problems.append(f"rank{rank}:missing_measured_loaded_sha_in_receipt")
+        elif load_shas and not receipt_shas.issubset(load_shas):
+            problems.append(
+                f"rank{rank}:receipt_loaded_sha_mismatch:receipt={sorted(receipt_shas)}!=loads={sorted(load_shas)}"
+            )
+        if expected_loaded_sha256 is not None and load_shas and expected_loaded_sha256 not in load_shas:
+            problems.append(
+                f"rank{rank}:device_load_missing_expected_sha:{expected_loaded_sha256}"
+            )
+
+    missing_ranks = tuple(sorted(set(check.missing_ranks) | set(missing_load_ranks)))
+    return HitLoadCrossCheck(
+        passed=not problems and not missing_ranks,
+        observed_ranks=check.observed_ranks,
+        missing_ranks=missing_ranks,
+        observed_loaded_sha256s=check.observed_loaded_sha256s,
+        problems=tuple(dict.fromkeys(problems)),
     )

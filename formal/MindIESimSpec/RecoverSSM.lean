@@ -10,7 +10,7 @@ theorem commit_prefix_safe (accepted : Nat) (records : List α) :
 
 theorem commit_prefix_length (accepted : Nat) (records : List α) :
     (commitPrefix accepted records).length = min accepted records.length :=
-  List.length_take accepted records
+  List.length_take
 
 def checkpointBoundary (token stride : Nat) : Nat := token / stride * stride
 

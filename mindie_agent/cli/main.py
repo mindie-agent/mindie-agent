@@ -125,6 +125,9 @@ _JSON_GUARD_SUBCOMMANDS: frozenset[str] = frozenset(
 )
 _READONLY_WORKFLOW_SUBCOMMANDS: frozenset[str] = frozenset({"status", "list", "inspect"})
 _NON_OPERATIONAL_FLAGS: frozenset[str] = frozenset({"--help", "-h", "--schema", "--dry-run", "--stdout-only"})
+_SIM_FAST_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"explain", "predict", "compare", "reconcile", "sweep", "catalog", "calibrate", "ceiling", "formula-score"}
+)
 
 _HELP_TEXT = """usage: mindie-agent <command> [args...]
 
@@ -388,16 +391,16 @@ def _validate_handler_result(subcmd: str, result: object) -> int:
     return normalize_exit_code(result)
 
 
-def _invoke_handler(subcmd: str, handler, argv: list[str]) -> int:
+def _invoke_handler(subcmd: str, handler, forward_argv: list[str]) -> int:
     try:
-        if subcmd == "exp" and _is_operational(subcmd, _cold_args_before_separator(argv)):
+        if subcmd == "exp" and _is_operational(subcmd, _cold_args_before_separator(forward_argv)):
             from mindie_agent.exp.ledger import bind_device_verifier
             from mindie_agent.integrations.kernel_bridge import verify_device_runs
 
             with bind_device_verifier(verify_device_runs):
-                result = handler(argv)
+                result = handler(forward_argv)
         else:
-            result = handler(argv)
+            result = handler(forward_argv)
     except SystemExit as exc:
         if isinstance(exc.code, str):
             sys.stderr.write(f"{exc.code}\n")
@@ -528,26 +531,60 @@ def _invoke_with_trace(subcmd: str, invoke, handler, argv: list[str]) -> int:
         return rc
 
 
-def _dispatch_subcommand(subcmd: str, rest: list[str]) -> int:
+def _configure_stdio_utf8() -> None:
+    """Force UTF-8 stdio on operational subcommands without eagerly loading core.cli_kit."""
+    from io import TextIOWrapper
+
+    os.environ.setdefault("PYTHONUTF8", "1")
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if isinstance(stream, TextIOWrapper):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except TimeoutError:
+                raise
+            except (AttributeError, OSError, ValueError) as exc:
+                from mindie_agent.core.observability import record_degraded
+
+                record_degraded(
+                    "stdio_reconfigure_failed",
+                    f"{type(exc).__name__} (errno={exc.errno if isinstance(exc, OSError) else None})",
+                )
+                continue
+
+
+def _dispatch_subcommand(subcmd: str, rest: list[str], *, standalone: bool = False) -> int:
     if subcmd == "version":
         return run_version(rest)
     if subcmd == "help":
         return run_help(rest)
 
-    from mindie_agent.core.cli_kit import emit_error_result, scan_cli_modes, write_parser_schema
-
     pre = _cold_args_before_separator(rest)
     raw_stdio = subcmd in _RAW_STDIO_SUBCOMMANDS
-    as_json, as_schema = scan_cli_modes(rest, honor_env=not raw_stdio)
-    as_json = as_json and not raw_stdio
+    as_json = (not raw_stdio) and _cold_json_mode(pre)
+    as_schema = "--schema" in pre
     route_spec = SUBCOMMAND_ROUTES[subcmd]
     if subcmd in {"prof", "profiler"} and all(token in {"--help", "-h", "--schema", "--json"} for token in rest):
         route_spec = "mindie_agent.profiler.cli.main:run_cli"
+    elif (
+        subcmd == "sim"
+        and (not rest or as_schema or "-h" in pre or "--help" in pre)
+        and not any(tok in {"--target", "--force-local"} or tok.startswith("--target=") for tok in pre)
+    ):
+        first_pos = next((tok for tok in pre if not tok.startswith("-")), None)
+        if first_pos is None or first_pos in _SIM_FAST_SUBCOMMANDS:
+            route_spec = "mindie_agent.sim.cli:run_cli"
     forward_argv = [subcmd, *rest] if subcmd in _PREFIX_PASSTHROUGH_SUBCOMMANDS else rest
 
     try:
         handler = _resolve_binding(subcmd, route_spec)
+        if standalone and route_spec == SUBCOMMAND_ROUTES["sim"]:
+            from functools import partial
+
+            # Both traced and --stdout-only invocations own this process.
+            handler = partial(handler, standalone=True)
         if as_schema and subcmd in _ROUTED_SCHEMA_SUBCOMMANDS:
+            from mindie_agent.core.cli_kit import write_parser_schema
+
             write_parser_schema(_live_parser(subcmd, forward_argv))
             return 0
         if subcmd == "uninstall":
@@ -563,10 +600,14 @@ def _dispatch_subcommand(subcmd: str, rest: list[str]) -> int:
         return _invoke_with_trace(subcmd, invoke, handler, forward_argv)
     except KeyboardInterrupt:
         if as_json:
+            from mindie_agent.core.cli_kit import emit_error_result
+
             return emit_error_result(KeyboardInterrupt(), as_json=True)
         sys.stderr.write("mindie-agent: interrupted\n")
         return 130
     except Exception as exc:
+        from mindie_agent.core.cli_kit import emit_error_result
+
         return emit_error_result(exc, as_json=as_json)
 
 
@@ -580,9 +621,7 @@ def main(argv: list[str] | None = None) -> int:
     if first in ("", "--help", "-h", "help", "--version", "-V", "version", "--schema"):
         _configure_cold_stdio()
     elif first not in _RAW_STDIO_SUBCOMMANDS:
-        from mindie_agent.core.cli_kit import reconfigure_stdio_utf8
-
-        reconfigure_stdio_utf8()
+        _configure_stdio_utf8()
 
     if not args or first in ("--help", "-h"):
         return run_help(args[1:])
@@ -593,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if first in SUBCOMMAND_ROUTES:
-        return _dispatch_subcommand(first, args[1:])
+        return _dispatch_subcommand(first, args[1:], standalone=argv is None)
 
     difflib_mod = importlib.import_module("difflib")
     all_commands = sorted(SUBCOMMAND_ROUTES)

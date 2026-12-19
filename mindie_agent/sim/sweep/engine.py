@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from contextvars import Token
@@ -71,7 +70,6 @@ from mindie_agent.sim.schema.runtime_contracts import Case as CaseSpec
 from mindie_agent.sim.schema.runtime_contracts import Software
 from mindie_agent.sim.schema.stack_contracts import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import StepRequest
-from mindie_agent.sim.spec.override_codec import parse_bool_token
 from mindie_agent.sim.sweep.resize import (
     _PcpAttention,
     enumerate_parallel_candidates,
@@ -116,12 +114,6 @@ class StaticKind(StrEnum):
 class StaticStatus(StrEnum):
     CAPACITY = "capacity_infeasible"
     BEFORE_EVALUATION = "infeasible_before_evaluation"
-
-
-class _EngineMode(StrEnum):
-    PYTHON = "python"
-    C = "c"
-    AUTO = "auto"
 
 
 STATIC_STAGE = EvaluationStage.STATIC
@@ -285,15 +277,7 @@ def _parallel_short(spec: ParallelSpec) -> dict[str, int]:
 
 def c11_backend_active() -> bool:
     """Probe the validated native library under the current Engine policy."""
-    accel = os.getenv("MINDIE_SIM_ACCEL")
-    backend = os.getenv("MINDIE_SIM_ENGINE_BACKEND")
-    return bool(
-        EPOCH_ENABLED
-        and not parse_bool_token(os.getenv("MINDIE_SIM_DISABLE_ACCEL") or "0", "MINDIE_SIM_DISABLE_ACCEL")
-        and _EngineMode(resolve_mode(Slot.of(accel) if accel is not None else EMPTY_SLOT)) is not _EngineMode.PYTHON
-        and _EngineMode(resolve_mode(Slot.of(backend) if backend is not None else EMPTY_SLOT)) is not _EngineMode.PYTHON
-        and load_prebuilt_accel().present
-    )
+    return EPOCH_ENABLED and resolve_mode() != "python" and load_prebuilt_accel().present
 
 
 def kv_replication_fields(model: ModelSpec, cand_p: ParallelSpec) -> SweepRow:

@@ -2007,6 +2007,8 @@ def _build_topologies(
                 continue
             for dcp in dcps:
                 parallel = ParallelSpec(dp=dp, tp=tp, ep=ep, pp=pp, pcp=pcp, cp=dcp)
+                if parallel.expert_placement_error().present:
+                    continue
                 if validate_dcp_codomain(model_spec, parallel)[0]:
                     candidates.append(parallel)
 
@@ -3297,8 +3299,8 @@ def _rank_pd_prefill_row(row: EvaluatedDeploymentCandidate) -> tuple[float, int,
 
 _CANDIDATE_TOPOLOGY_REJECTION_CODES = frozenset({
     "heads_not_divisible_by_tp", "experts_not_divisible_by_ep",
-    "ep_requires_moe_model", "ep_exceeds_lane_plane", "ep_not_divisor_of_tp",
-    "ep_not_multiple_of_tp", "ep_not_divisor_of_tp_pcp", "ep_not_multiple_of_tp_pcp",
+    "ep_requires_moe_model", "ep_exceeds_lane_plane", "ep_expert_factorization_invalid",
+    "ep_not_divisor_of_tp", "ep_not_multiple_of_tp", "ep_not_divisor_of_tp_pcp", "ep_not_multiple_of_tp_pcp",
     "cp_exceeds_parallel_domain", "dcp_factorization_invalid", "cp_exceeds_gqa_decode_domain",
     "cp_requires_context_attention", "pcp_requires_declared_query_shard_builder",
     "v41_replicated_cache_requires_dcp_1", "pp_partition_empty_stage",

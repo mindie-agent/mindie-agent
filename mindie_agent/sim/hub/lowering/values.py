@@ -227,7 +227,8 @@ def resolve_inputs(node: Node, data_deps: tuple[str, ...], values: _t.ValuesById
     if (
         node.role == _pp.AnalysisPhase.DRAFT.value and node.layer_idx == -1 and node.semantic_kind == ValueOperation.GEMM.value
         and not ex.lowering.context_projection_mode.present and not (len(data_deps) == 1 and data_deps[0] in by_id
-                 and (dep := by_id[data_deps[0]]).semantic_kind == ValueOperation.RMSNORM.value and not dep.execution.lowering.native_implementation.present)
+                 and (dep := by_id[data_deps[0]]).semantic_kind in {ValueOperation.RMSNORM.value, ValueOperation.ALLGATHER.value}
+                 and not dep.execution.lowering.native_implementation.present)
     ):
         return producer_input_values_logical(replace(node, data_deps=()), values, node.quant.input_format.text_or(""))
     match True:

@@ -258,8 +258,85 @@ static int32_t build_order(msim_ctx *c, int32_t r, int32_t *n_out)
 #include "_engine_accel_matrix.h"
 
 #ifndef msim_abi_version
-/* Periodic waves, matrix mapping, and the coupled solver. */
-MSIM_EXPORT uint32_t msim_accel_capabilities(void) { return 7u; }
+/* Periodic waves, matrix mapping, coupled solver and trace paths. */
+MSIM_EXPORT uint32_t msim_accel_capabilities(void) { return 15u; }
+
+/* Two critical paths over the same zero-wire, topologically ordered trace.
+ * Inputs: solo[n], elapsed[n], cumulative predecessor ends[n], sources[m].
+ * Output: solo max, elapsed max, witness length, then sink through root.
+ * Prepending edges in reverse destination order preserves the checked FIFO
+ * traversal, including its first-parent and lowest-index sink tie breaks. */
+typedef struct {
+    uint64_t solo, observed;
+    size_t parent, first, incoming, ready;
+} msim_path_node;
+
+typedef struct { size_t dst, next; } msim_path_edge;
+
+MSIM_EXPORT int32_t msim_trace_paths(size_t n, const uint64_t *input, size_t words,
+                                     uint64_t *out, size_t capacity)
+{
+    if (!input || !out || n == 0 || n > words / 3 || capacity < n + 3)
+        return MSIM_E_RANGE;
+    size_t m = words - 3 * n;
+    const uint64_t *elapsed = input + n, *ends = elapsed + n, *sources = ends + n;
+    if (ends[n - 1] != m) return MSIM_E_RANGE;
+    msim_path_node *nodes = msim_zalloc(n, sizeof(*nodes));
+    msim_path_edge *edges = msim_zalloc(m, sizeof(*edges));
+    int32_t rc = MSIM_E_FULL;
+    if (!nodes || !edges) goto done;
+    rc = MSIM_E_RANGE;
+    for (size_t dst = n; dst-- > 0;) {
+        uint64_t start = dst ? ends[dst - 1] : 0;
+        if (start > ends[dst] || ends[dst] > m || input[dst] > elapsed[dst]) goto done;
+        nodes[dst].solo = input[dst];
+        nodes[dst].observed = elapsed[dst];
+        nodes[dst].incoming = (size_t)(ends[dst] - start);
+        for (size_t i = (size_t)ends[dst]; i > start; --i) {
+            if (sources[i - 1] >= dst) goto done;
+            msim_path_node *src = &nodes[sources[i - 1]];
+            edges[i - 1] = (msim_path_edge){dst, src->first};
+            src->first = i; /* zero denotes an empty list */
+        }
+    }
+    size_t tail = 0, sink = 0, length = 0;
+    uint64_t observed = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (!nodes[i].incoming) nodes[tail++].ready = i;
+    for (size_t head = 0; head < tail; ++head) {
+        size_t src = nodes[head].ready;
+        for (size_t i = nodes[src].first; i; i = edges[i - 1].next) {
+            size_t dst = edges[i - 1].dst;
+            msim_path_node *d = &nodes[dst];
+            uint64_t solo = nodes[src].solo, actual = nodes[src].observed;
+            if (!msim_add_u64(&solo, input[dst]) || !msim_add_u64(&actual, elapsed[dst])) {
+                rc = MSIM_E_ARITH;
+                goto done;
+            }
+            if (solo > d->solo) {
+                d->solo = solo;
+                d->parent = src + 1;
+            }
+            if (actual > d->observed) d->observed = actual;
+            if (!--d->incoming) nodes[tail++].ready = dst;
+        }
+    }
+    if (tail != n) goto done;
+    for (size_t i = 0; i < n; ++i) {
+        if (nodes[i].solo > nodes[sink].solo) sink = i;
+        if (nodes[i].observed > observed) observed = nodes[i].observed;
+    }
+    out[0] = nodes[sink].solo;
+    out[1] = observed;
+    for (size_t p = sink + 1; p; p = nodes[p - 1].parent)
+        out[3 + length++] = p - 1;
+    out[2] = length;
+    rc = 0;
+done:
+    free(edges);
+    free(nodes);
+    return rc;
+}
 
 MSIM_EXPORT int32_t msim_aux_abi_probe(uint64_t *out, size_t n)
 {

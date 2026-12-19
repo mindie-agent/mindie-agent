@@ -34,6 +34,7 @@ import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TextIO, cast
@@ -101,6 +102,7 @@ from mindie_agent.coord.lease_manager import (
     ManagedJobBridge,
     ManagedLeaseReleaseError,
     RemoteManagedJobBridge,
+    _confirm_job_cleanup,
     resolve_lease_target,
     run_with_managed_lease,
 )
@@ -1005,14 +1007,22 @@ def build_coord_parser(
     )
     _add_lease_common_flags(p_l_st)
 
-    p_l_list = lease_sub.add_parser("list", help="List locally indexed unreleased leases (pass --all for history)")
+    p_l_list = lease_sub.add_parser(
+        "list",
+        help="List locally indexed live/unreleased leases (pass --all for history or --include-expired)",
+    )
     p_l_list.add_argument("--active-only", action="store_true", help="Show only non-expired active leases")
+    p_l_list.add_argument(
+        "--include-expired",
+        action="store_true",
+        help="Include expired leases (reported with state='expired') in list output",
+    )
     p_l_list.add_argument(
         "--all",
         "--include-history",
         dest="include_history",
         action="store_true",
-        help="Include historical released leases in list output",
+        help="Include historical released and expired leases in list output",
     )
     p_l_list.add_argument(
         "--host",
@@ -2100,28 +2110,61 @@ def _handle_lease(
         return code
 
     if action == "list":
+        now = datetime.now(tz=UTC)
         include_history = bool(ns.include_history)
+        include_expired = include_history or bool(ns.include_expired)
         host_filter = str(ns.host_alias).strip() if ns.host_alias else None
+        state_dir_filter = str(explicit_state_dir).strip() if explicit_state_dir else None
         entries = list_lease_entries(
             active_only=bool(ns.active_only),
             include_released=include_history,
+            include_expired=include_expired,
             host_alias=host_filter,
+            host_state_dir=state_dir_filter,
+            now=now,
             data_home=deps.data_home,
         )
+        history_count = 0
+        if not include_history:
+            all_scoped = list_lease_entries(
+                host_alias=host_filter,
+                host_state_dir=state_dir_filter,
+                now=now,
+                data_home=deps.data_home,
+            )
+            visible_ids = {e.lease_id for e in entries}
+            history_count = sum(
+                1
+                for e in all_scoped
+                if e.lease_id not in visible_ids and e.state in ("released", "expired", "reclaimed", "cancelled")
+            )
         items = [e.to_dict() for e in entries]
         list_payload: dict[str, Any] = {"ok": True, "command": "lease list", "count": len(items), "leases": items}
         if host_filter is not None:
             list_payload["host_alias"] = host_filter
+        if state_dir_filter is not None:
+            list_payload["host_state_dir"] = state_dir_filter
+        if not include_history and history_count > 0:
+            list_payload["history_count"] = history_count
         lines = [
-            f"{e.lease_id} host={e.host_alias} npus={list(e.npu_ids)} released={bool(e.released_at)}"
+            (
+                f"{e.lease_id} host={e.host_alias} state={e.state} npus={list(e.npu_ids)}"
+                + (f" owner={e.owner}" if e.owner else "")
+                + (f" container={e.container_name}" if e.container_name else "")
+            )
             for e in entries
         ]
+        hist_suffix = (
+            f" ({history_count} historical omitted; pass --all for history)"
+            if history_count > 0
+            else " (pass --all for history)"
+        )
         if host_filter and not include_history:
-            empty_msg = f"No active/unreleased leases indexed for host '{host_filter}' (pass --all for history)."
+            empty_msg = f"No active/unreleased leases indexed for host '{host_filter}'{hist_suffix}."
         elif host_filter:
             empty_msg = f"No locally indexed leases for host '{host_filter}'."
         elif not include_history:
-            empty_msg = "No active/unreleased leases indexed (pass --all for history)."
+            empty_msg = f"No active/unreleased leases indexed{hist_suffix}."
         else:
             empty_msg = "No locally indexed leases."
         _emit_result(
@@ -2179,7 +2222,7 @@ def _handle_lease(
         if st["ok"] and not isinstance(leases, list):
             raise HostQueueError("host_queue_invalid_response", "Successful lease status requires a lease list")
         if st["ok"]:
-            client.project_status(resolved_a, st)
+            client.project_status(resolved_a, st, lease_id=lid_query)
         payload = {"command": "lease status", **st}
         hist_count = st.get("history_count")
         hist_note = f" ({hist_count} historical omitted; pass --all)" if isinstance(hist_count, int) and hist_count > 0 else ""
@@ -2468,6 +2511,20 @@ def _handle_lease(
                     },
                 ) from exc
             obs_rc = obs.exit_code if obs.exit_code is not None else int(ExitCode.RUNTIME_ERROR)
+            try:
+                release_receipt = _confirm_job_cleanup(
+                    obs,
+                    dispatched.job_id,
+                    client,
+                    rec_for_wait,
+                    dispatched.receipt,
+                )
+            except ManagedLeaseReleaseError as exc:
+                record_degraded(
+                    "compile_lease_release_observe_failed",
+                    f"lease_id={dispatched.receipt.lease_id}: {exc.original_error}",
+                )
+                raise
             payload = {
                 "ok": obs_rc == 0,
                 "command": "lease compile",
@@ -2475,9 +2532,10 @@ def _handle_lease(
                 "exit_code": obs_rc,
                 "job_id": dispatched.job_id,
                 "submission_state": "confirmed",
-                "released": bool(obs.drained_clean),
+                "released": release_receipt.resources_released,
                 "drained_clean": obs.drained_clean,
                 "exit_hooks_receipt": obs.exit_hooks_receipt,
+                "release_receipt": release_receipt.to_receipt_dict(),
                 "stdout": obs.stdout,
                 "stderr": obs.stderr,
                 "clamped_jobs": dispatched.clamped_jobs,

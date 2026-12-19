@@ -12,18 +12,31 @@
 
 import ctypes
 import math
+import weakref
+from typing import Literal
 
 import pytest
 from mindie_agent.sim.hub.roofline import _hbm_times
 from mindie_agent.sim.ir.hbm import hbm_linear_alpha
 from mindie_agent.sim.ir.leaf_program import DirectionalHbmAccess
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.program.primitive_lowering import lower_primitive
+from mindie_agent.sim.prediction.runtime import Engine, ExecutionError, Resource
 from mindie_agent.sim.prediction.runtime.accel_abi import MsimHbmBus
 from mindie_agent.sim.prediction.runtime.accel_loader import (
     load_accel_cdll,
     toolchain_or_cache_ready,
 )
-from mindie_agent.sim.prediction.runtime.memory_physics import HbmBusSpec
+from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView, bind_memory_access
+from mindie_agent.sim.prediction.runtime.memory_physics import (
+    AddressRun,
+    AddressRunPlan,
+    ByteLedger,
+    HbmBusSpec,
+    MemoryAccessPattern,
+    ReuseKey,
+    SectorCoverage,
+)
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.device_input import validate_hbm_rw_alpha
@@ -60,7 +73,10 @@ def test_c11_matches_python_without_pure_direction_turnaround(alpha: float) -> N
         assert lib.msim_hbm_terms(ctypes.byref(native), 0, size, ctypes.byref(r), ctypes.byref(w)) != 0
         return
     bus = HbmBusSpec(0, native.bw_r_bytes_per_ms, native.bw_w_bytes_per_ms, alpha)
-    for direction, code, rate in (("read", 0, bus.read_bytes_per_ms), ("write", 1, bus.write_bytes_per_ms)):
+    directions: tuple[tuple[Literal["read", "write"], int, float], ...] = (
+        ("read", 0, bus.read_bytes_per_ms), ("write", 1, bus.write_bytes_per_ms),
+    )
+    for direction, code, rate in directions:
         assert lib.msim_hbm_terms(ctypes.byref(native), code, size, ctypes.byref(r), ctypes.byref(w)) == 0
         assert max(r.value, w.value) == size / rate
         assert (r.value, w.value) == tuple(t.ms_per_progress for t in bus.terms_for(direction, size))
@@ -87,3 +103,54 @@ def test_atomic_rmw_charges_exactly_one_logical_payload(sku: str) -> None:
 def test_invalid_scale_service_cannot_cancel_another_operand(dram: float) -> None:
     with pytest.raises(ModelingError, match="invalid_directional_hbm_traffic"):
         DirectionalHbmAccess(0, "read", 0, 0, 0, 0, 512, dram, "mte2_aic")
+
+
+@pytest.mark.parametrize("backend", ["python", "c"])
+def test_repeated_stage_respects_each_supply_cap(backend: str) -> None:
+    engine = Engine([Resource("copy", 1.0)], backend=Slot.of(backend))
+    caps = {"copy": 1.0}
+    try:
+        for coupled in (False, True):
+            for rate in (0.25, 1.0, 0.25):
+                caps["copy"] = rate
+                start = engine.now
+                event = engine.submit("transfer", {"copy": 1.0}, caps=caps, coupled=coupled)
+                engine.advance()
+                assert event.time == pytest.approx(start + 1 / rate)
+            caps["copy"] = 0.0
+            with pytest.raises(ExecutionError, match="invalid_supply_rate"):
+                engine.submit("invalid", {"copy": 1.0}, caps=caps, coupled=coupled)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("backend", ["python", "c"])
+def test_overlapping_fill_retries_bind_once_and_release_callbacks(backend: str) -> None:
+    size = 4096
+    view = AdmissionMemoryView({0: 16 * size})
+    bus = HbmBusSpec(0, size, size, 1.0)
+    engine = Engine([Resource("copy", size), Resource("l2", size)], backend=Slot.of(backend))
+    engine.add_hbm_bus(bus)
+    pattern = MemoryAccessPattern(
+        "weight", 0, 0, 0, "read", "mte2_aic", size, AddressRunPlan((AddressRun(0, 1, size, size),)),
+        reuse_key=Slot.of(ReuseKey(0, "weight", 0)),
+    )
+    bound = bind_memory_access(
+        pattern, EMPTY_SLOT, hbm_bus=bus, copy_hit_bytes_per_ms=size, copy_miss_bytes_per_ms=size,
+        l2_bytes_per_ms=size, pipe_row_id="copy", l2_row_id="l2",
+    )
+    delivered: list[tuple[int, int, int]] = []
+
+    def observe(ledger: ByteLedger, _resident: SectorCoverage, extra: int) -> None:
+        delivered.append((ledger.l2_hit_bytes, ledger.dram_sector_bytes, extra))
+
+    callback = weakref.ref(observe)
+    try:
+        for name in ("first", "waiting"):
+            engine.submit_bound_access(name, bound, memory_state=view, pattern=pattern, on_delivery=observe)
+        del observe
+        engine.advance()
+        assert delivered == [(0, size, 0), (size, 0, 0)]
+        assert callback() is None
+    finally:
+        engine.close()

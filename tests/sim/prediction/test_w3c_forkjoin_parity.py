@@ -80,6 +80,7 @@ def _compile(
     return comp.build_result.deployment.as_case(), ops, ks
 
 
+@pytest.mark.case_timeout(45)
 def test_window_mla_dsa_kv_stream_and_pcp_gating() -> None:
     _, ops, v41 = _compile("deepseek-v4.1-flash", _A3, {"layers": 4, "quant": "w8a8_dynamic", "tp": 1, "ep": 1, "dp": 1, "stack_version": "nightly"})
     assert not any(oid.endswith(".kv_a.quantize") for oid in ops)

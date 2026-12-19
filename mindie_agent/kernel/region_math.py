@@ -31,21 +31,65 @@ from mindie_agent.kernel.model_config import (
     WeightType,
 )
 
+_FLOATING_STATE_DTYPES: dict[str, WeightType] = {
+    "BF16": WeightType.BF16,
+    "BFLOAT16": WeightType.BF16,
+    "FP16": WeightType.FP16,
+    "FLOAT16": WeightType.FP16,
+    "FP32": WeightType.FP32,
+    "FLOAT32": WeightType.FP32,
+}
+
+
+def parse_state_dtype(raw: str | WeightType) -> WeightType:
+    """Parse a floating recurrent state dtype string or WeightType (BF16/FP16/FP32)."""
+    if isinstance(raw, WeightType):
+        if raw not in (WeightType.BF16, WeightType.FP16, WeightType.FP32):
+            raise ValueError(f"state_dtype_override must be floating (BF16/FP16/FP32), got {raw!r}")
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"invalid state dtype {raw!r}; expected BF16, FP16, or FP32")
+    key = raw.strip().removeprefix("torch.").upper()
+    resolved = _FLOATING_STATE_DTYPES.get(key)
+    if resolved is None:
+        raise ValueError(f"unsupported state dtype {raw!r}; expected BF16, FP16, or FP32")
+    return resolved
+
 
 @dataclass(frozen=True, slots=True)
 class Workload:
     phase: Literal["decode", "prefill"]
     tokens: int
     context: int
+    sequences_override: int | None = None
+    state_dtype_override: WeightType | None = None
+    state_writes_per_step: int = 1
 
     def __post_init__(self) -> None:
         if (self.phase not in ("decode", "prefill") or type(self.tokens) is not int or self.tokens < 1
                 or type(self.context) is not int or self.context < 0):
             raise ValueError("expected decode or prefill, positive tokens and nonnegative cached context")
+        if self.sequences_override is not None and (
+            type(self.sequences_override) is not int or not 1 <= self.sequences_override <= self.tokens
+        ):
+            raise ValueError("sequences_override must be an integer in [1, tokens]")
+        if self.state_dtype_override is not None and (
+            not isinstance(self.state_dtype_override, WeightType)
+            or self.state_dtype_override not in (WeightType.BF16, WeightType.FP16, WeightType.FP32)
+        ):
+            raise ValueError("state_dtype_override must be a floating WeightType (BF16, FP16, FP32)")
+        if type(self.state_writes_per_step) is not int or self.state_writes_per_step < 1:
+            raise ValueError("state_writes_per_step must be an integer >= 1")
 
     @property
     def sequences(self) -> int:
+        if self.sequences_override is not None:
+            return self.sequences_override
         return self.tokens if self.phase == "decode" else 1
+
+    @property
+    def max_queries_per_sequence(self) -> int:
+        return (self.tokens + self.sequences - 1) // self.sequences
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,11 +215,14 @@ class _Region:
             new = min(self.tokens, batch * (s.convolution - 1))
             self.terms.append(WorkTerm("causal_conv", self.p.native, 2 * self.tokens * qkv * s.convolution,
                                        weights + row * history, row * new))
-        # K @ S, outer-product update and Q @ S. The carried state is committed once.
+        # K @ S, outer-product update and Q @ S. Speculative verify may commit k+1 candidate states.
         entries = v * s.key_dim
-        state = batch * entries * _native(s.state_dtype)
-        self.terms.append(WorkTerm("recurrent_state", s.state_dtype, 6 * self.tokens * entries,
-                                   state if prior else 0, state))
+        state_dtype = self.work.state_dtype_override or s.state_dtype
+        state = batch * entries * _native(state_dtype)
+        self.terms.append(WorkTerm(
+            "recurrent_state", state_dtype, 6 * self.tokens * entries,
+            state if prior else 0, state * self.work.state_writes_per_step,
+        ))
 
     def attention(self, s: Attention) -> None:
         h, n, batch, prefix = self.h, self.tokens, self.work.sequences, self.work.context
@@ -208,8 +255,15 @@ class _Region:
             self.matrix("attention.k_proj", h, s.kv_heads * k)
             self.matrix("attention.v_proj", h, s.kv_heads * v)
 
+        q_lo, q_rem = divmod(n, batch)
+        seq_groups: tuple[tuple[int, int], ...] = (
+            ((batch - q_rem, prefix + q_lo), (q_rem, prefix + q_lo + 1))
+            if q_rem
+            else ((batch, prefix + q_lo),)
+        )
+
         def pairs(limit: int = 0, stride: int = 1, *, completed: bool = False) -> int:
-            # Each decode token has its own prefix. A prefill is one triangular sequence.
+            # Each sequence advances from prefix by its query count (equal or balanced-ragged).
             def cumulative(length: int) -> int:
                 if completed:
                     # A compressed key becomes visible only after its last source row.
@@ -218,22 +272,22 @@ class _Region:
                 capped = max(0, length - limit * stride) * limit if limit else 0
                 return stride * full * (full + 1) // 2 + (full + 1) * tail + capped
 
-            return batch * (cumulative(prefix + n // batch) - cumulative(prefix))
+            return sum(count * (cumulative(end) - cumulative(prefix)) for count, end in seq_groups)
 
         combined = s.kind in (RegionKind.MLA, RegionKind.SPARSE_MLA) and not s.kv_rank
         grouped = s.kind is RegionKind.QSA
         row = _cache_bytes(self.p.kv, cache_heads, cache_k, cache_v)
-        final = prefix + n // batch
         if combined:
             query_pairs = pairs(s.window)
             # The current key is still on chip and occupies one slot of a causal window.
             reads, writes = batch * (min(prefix, s.window - 1) if s.window else prefix), n
             if s.compression:
                 query_pairs += pairs(s.budget, s.compression, completed=True)
-                compressed = (prefix if s.kv_owner else final) // s.compression
-                reads += batch * (min(compressed, s.budget) if s.budget else compressed)
-                if s.kv_owner:
-                    writes += batch * (final // s.compression - compressed)
+                for count, end in seq_groups:
+                    compressed = (prefix if s.kv_owner else end) // s.compression
+                    reads += count * (min(compressed, s.budget) if s.budget else compressed)
+                    if s.kv_owner:
+                        writes += count * (end // s.compression - compressed)
         elif grouped:
             # Select complete compressed groups plus every token in the incomplete tail.
             stride = s.compression
@@ -243,7 +297,7 @@ class _Region:
                 return cycles * stride * (stride - 1) // 2 + tail * (tail + 1) // 2
 
             query_pairs = stride * pairs(s.budget // stride, stride, completed=True)
-            query_pairs += batch * (residual_pairs(final) - residual_pairs(prefix))
+            query_pairs += sum(count * (residual_pairs(end) - residual_pairs(prefix)) for count, end in seq_groups)
             # Minimum distinct prefix set under maximal causal reuse, including the group-closing query.
             reads, writes = batch * min(prefix, s.budget + (prefix + 1) % stride - 1), n
         else:
@@ -269,9 +323,9 @@ class _Region:
             def index_rows(length: int) -> int:
                 return length // s.compression if combined or grouped else _ceil(length, s.compression)
 
-            old = index_rows(prefix if s.kv_owner else final)
-            fresh = index_rows(final) - old
-            self.terms.append(WorkTerm("index_cache", self.p.indexer, 0, batch * old * size, batch * fresh * size))
+            old = sum(count * index_rows(prefix if s.kv_owner else end) for count, end in seq_groups)
+            fresh = sum(count * (index_rows(end) - index_rows(prefix if s.kv_owner else end)) for count, end in seq_groups)
+            self.terms.append(WorkTerm("index_cache", self.p.indexer, 0, old * size, fresh * size))
             self.terms.append(WorkTerm("index_scores", _score_type(self.p.indexer, self.p.native),
                                        2 * s.index_heads * s.index_dim *
                                        pairs(stride=s.compression, completed=combined or grouped), 0))

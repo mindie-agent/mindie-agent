@@ -878,6 +878,16 @@ def _gather_rank_scalar_us(torch_mod: Any, dist: Any, rank: int, world_size: int
     return [float(v) for v in gathered.cpu().tolist()]
 
 
+# Public reusable HCCL rendezvous, deadline-join, and dtype helpers shared by target_kit/comm_fusion_bench.py.
+resolve_hccl_init_method = _resolve_init_method
+terminate_and_join_processes = _terminate_and_join_processes
+join_spawn_context_with_deadline = _join_spawn_context_with_deadline
+resolve_wire_dtype = _resolve_wire_dtype
+resolve_compute_dtype = _resolve_compute_dtype
+init_hccl_rank = _init_hccl_rank
+gather_rank_scalar_us = _gather_rank_scalar_us
+
+
 def _rank_fill_value(torch_mod: Any, tdtype: Any, rank: int) -> int | float:
     if tdtype in (torch_mod.int8, torch_mod.uint8):
         return (rank % 7) + 1

@@ -1058,12 +1058,25 @@ def test_redact_local_16kib_under_5ms() -> None:
         f"tok={_GITHUB_PAT} 密码：测试口令99\n"
     )
     chunk_16k = (line * ((16 * 1024 // len(line.encode("utf-8"))) + 1))[: 16 * 1024]
-    # Warmup once
-    redact.redact_local(chunk_16k)
-    samples = []
-    for _ in range(7):
-        res, _ = redact.redact_local(chunk_16k)
-        samples.append(res.elapsed_ms)
+    # Warmup on a single core so Linux ondemand cpufreq reaches peak clock before timing 7 samples.
+    orig_affinity: set[int] | None = None
+    if sys.platform.startswith("linux"):
+        allowed = os.sched_getaffinity(0)
+        if len(allowed) > 1:
+            ordered = sorted(allowed)
+            orig_affinity = allowed
+            os.sched_setaffinity(0, {ordered[os.getpid() % len(ordered)]})
+    try:
+        warm_until = time.perf_counter() + 0.08
+        while time.perf_counter() < warm_until:
+            redact.redact_local(chunk_16k)
+        samples = []
+        for _ in range(7):
+            res, _ = redact.redact_local(chunk_16k)
+            samples.append(res.elapsed_ms)
+    finally:
+        if orig_affinity is not None and sys.platform.startswith("linux"):
+            os.sched_setaffinity(0, orig_affinity)
     median_ms = sorted(samples)[len(samples) // 2]
     assert median_ms < 5.0, f"16 KiB redact_local median {median_ms:.2f} ms >= 5.0 ms"
 

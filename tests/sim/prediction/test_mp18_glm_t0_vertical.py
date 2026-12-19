@@ -111,8 +111,8 @@ def test_glm_flash_c8_consumes_expanded_pool_selection():
     leaf = spine.lower_kernel(kernel, plan.hardware_env).source
     (fetch, repeats), = ((stage, count) for stage, count in leaf.stage_runs() if stage.stage_id == "fetch")
     assert repeats == 1
-    # The fetch reads Q in BF16 and one INT32 index per visible token.
-    assert 64 * 512 * 2 + 257 * 4 in {a.logical_bytes for a in fetch.hbm_accesses if a.direction == "read"}
+    # The fetch reads Q in BF16 and one INT32 index per visible token as separate HBM accesses.
+    assert {64 * 512 * 2, 257 * 4} <= {a.logical_bytes for a in fetch.hbm_accesses if a.direction == "read"}
     assert any("KvQuantSparseFlashAttentionVllm" in row.device_kernel_expansion
                for row in resolve_abi_registry().lookup(symbols.KvQuantSparseFlashAttentionVllm, "A3"))
 

@@ -190,6 +190,7 @@ def test_rt_p2_019_exp_verify_and_promote_to_kb_via_cli(
         compile_ok=True,
         oracle_passed=True,
         generalization_ok=True,
+        build_purpose="release",
     )
 
     art = tmp_path / "pr-ab.json"

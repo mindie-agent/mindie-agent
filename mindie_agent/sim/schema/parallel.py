@@ -610,42 +610,48 @@ class ParallelSpec(_ParallelSpecFields):
             return self.expert_tp.value
         return derive_expert_tp(self.tp, self.ep)
 
-    def validate_expert_placement(self) -> None:
-        """Check that EP groups and tensor shards factor the declared rank plane."""
+    def expert_placement_error(self) -> Slot[str]:
+        """Return the first expert-placement violation, or ``EMPTY_SLOT`` when valid."""
         if self.rank_table.present:
             flat = tuple(rank for group in self.rank_table.value for rank in group)
             groups = {len(group) for group in self.rank_table.value}
             if max(groups, default=0) > self.world_size:
-                raise ModelingError("rank_table_group_exceeds_world")
+                return Slot.of("rank_table_group_exceeds_world")
             if len(flat) > self.world_size:
-                raise ModelingError(
-                    f"rank_table_ranks_exceed_world:{len(flat)}>{self.world_size}"
-                )
+                return Slot.of(f"rank_table_ranks_exceed_world:{len(flat)}>{self.world_size}")
             if groups != {self.ep}:
-                raise ModelingError(f"rank_table_ep_membership_mismatch:{sorted(groups)}!={self.ep}")
+                return Slot.of(f"rank_table_ep_membership_mismatch:{sorted(groups)}!={self.ep}")
         plane = self.ep_domain
         expert_tp = self.etp
         expert_dp = self.expert_dp.value if self.expert_dp.present else plane // (self.ep * expert_tp)
         if self.ep > plane:
-            raise ModelingError(f"ep_exceeds_lane_plane:{self.ep}>{plane}")
+            return Slot.of(f"ep_exceeds_lane_plane:{self.ep}>{plane}")
         if expert_tp < 1 or expert_dp < 1 or self.ep * expert_tp * expert_dp != plane:
-            raise ModelingError(
+            return Slot.of(
                 f"ep_expert_factorization_invalid:"
-                f"ep={self.ep},expert_tp={expert_tp},expert_dp={expert_dp},plane={plane}")
+                f"ep={self.ep},expert_tp={expert_tp},expert_dp={expert_dp},plane={plane}"
+            )
         if self.tp % expert_tp != 0:
-            raise ModelingError(f"expert_tp_not_divisor_of_tp:{expert_tp}!|{self.tp}")
+            return Slot.of(f"expert_tp_not_divisor_of_tp:{expert_tp}!|{self.tp}")
         ep_tp_width = max(1, self.tp // self.etp)
         if not self.ep_spans_pcp:
             if self.ep > 1 and self.ep <= ep_tp_width and ep_tp_width % self.ep != 0:
-                raise ModelingError(f"ep_not_divisor_of_tp:{self.ep}%{ep_tp_width}")
+                return Slot.of(f"ep_not_divisor_of_tp:{self.ep}%{ep_tp_width}")
             if not self.rank_table.present and self.ep > ep_tp_width and self.ep % ep_tp_width != 0:
-                raise ModelingError(f"ep_not_multiple_of_tp:{self.ep}%{ep_tp_width}")
+                return Slot.of(f"ep_not_multiple_of_tp:{self.ep}%{ep_tp_width}")
         else:
             local_domain = ep_tp_width * self.pcp
             if self.ep <= local_domain and local_domain % self.ep != 0:
-                raise ModelingError(f"ep_not_divisor_of_tp_pcp:{local_domain}%{self.ep}")
+                return Slot.of(f"ep_not_divisor_of_tp_pcp:{local_domain}%{self.ep}")
             if self.ep > local_domain and self.ep % local_domain != 0:
-                raise ModelingError(f"ep_not_multiple_of_tp_pcp:{self.ep}%{local_domain}")
+                return Slot.of(f"ep_not_multiple_of_tp_pcp:{self.ep}%{local_domain}")
+        return EMPTY_SLOT
+
+    def validate_expert_placement(self) -> None:
+        """Check that EP groups and tensor shards factor the declared rank plane."""
+        error = self.expert_placement_error()
+        if error.present:
+            raise ModelingError(error.value)
 
     @property
     def rank_lattice(self) -> RankLatticeSpec:

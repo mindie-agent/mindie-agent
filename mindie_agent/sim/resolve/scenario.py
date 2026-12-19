@@ -28,8 +28,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
+from typing import Final
 
 from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.backends import ascend_profiles, resolve_ascend_sku
@@ -56,6 +59,7 @@ from mindie_agent.sim.catalog.model_validation import (
     validate_plane1_executable_model,
 )
 from mindie_agent.sim.catalog.npu_checkpoints import lookup_eco_tech_repo, normalize_model_key
+from mindie_agent.sim.catalog.quant import lookup_quant_recipe
 from mindie_agent.sim.catalog.qwen4_components import is_qwen4_exp_ple
 from mindie_agent.sim.catalog.specs import build_model_spec
 from mindie_agent.sim.catalog.weights import stage_weight_bytes
@@ -67,6 +71,7 @@ from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError
 from mindie_agent.sim.schema.json_wire import decode_json_object, encode_json
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import (
+    MX_SCALE_GROUP_SIZE,
     EngramStorageMode,
     LayerPlan,
     LayerSequence,
@@ -93,6 +98,7 @@ from mindie_agent.sim.spec.types import (
 
 from . import modes
 from .contracts import (
+    _QUANT_PROTOCOL_SPECS,
     AscendProfileFields,
     QuantRequest,
     QuantRequestKind,
@@ -993,6 +999,485 @@ def resolve_model_declaration(spec: SimulationSpec) -> tuple[ModelSpec, Optimiza
     )
 
 
+_MXFP4_FORMAT_TOKENS: Final[frozenset[str]] = frozenset({
+    DTypeCode.MXFP4.value,
+    "mx_fp4",
+    DTypeCode.FP4_E2M1.value,
+    "fp4",
+})
+_MXFP8_FORMAT_TOKENS: Final[frozenset[str]] = frozenset({
+    DTypeCode.MXFP8.value,
+    "mx_fp8",
+    "mxfp8_e4m3",
+})
+_FP8_FORMAT_TOKENS: Final[frozenset[str]] = frozenset({
+    "fp8",
+    DTypeCode.FP8_E4M3.value,
+    "fp8_e4m3fn",
+})
+_MX_SCALE_TOKENS: Final[frozenset[str]] = frozenset({
+    DTypeCode.FP8_E8M0.value,
+    "e8m0",
+    "ue8m0",
+})
+_FLOAT_FORMAT_TOKENS: Final[frozenset[str]] = frozenset({
+    DTypeCode.BF16.value,
+    "bfloat16",
+    DTypeCode.FP16.value,
+    "float16",
+    DTypeCode.FP32.value,
+    "float32",
+    "float",
+})
+_INT4_FORMAT_TOKENS: Final[frozenset[str]] = frozenset({
+    DTypeCode.INT4.value,
+    "w4a8",
+    "w4a8_dynamic",
+    "w4a16",
+    "w4a4",
+})
+_INT8_FORMAT_TOKENS: Final[frozenset[str]] = frozenset({
+    DTypeCode.INT8.value,
+    "w8a8",
+    "w8a8_dynamic",
+    "w8a8_static",
+    "w8a16",
+})
+_REQUEST_QUANT_ALIASES: Final[Mapping[str, str]] = MappingProxyType({
+    "w4a8_c8": "w4a8c8",
+    "w8a8_c8": "w8a8c8",
+    "w8a8s": "w8a8_static",
+    "w8a8_dyn": "w8a8_dynamic",
+    "w8a8_pertoken": "w8a8_dynamic",
+    "mx_fp4": "mxfp4",
+    "fp4": "mxfp4",
+    "fp4_e2m1": "mxfp4",
+    "mx_fp8": "mxfp8",
+    "mxfp8_w8a8": "mxfp8",
+    "mxfp8_dynamic": "mxfp8",
+    "modelopt_mxfp8": "mxfp8",
+})
+_S8S4_GROUP_SIZE: Final[int] = 256
+_INT4_DEFAULT_GROUP_SIZE: Final[int] = 128
+_FP8_BLOCK_GROUP_SIZE: Final[int] = 128
+_PER_CHANNEL_GROUP_SIZE: Final[int] = 1
+_EXPLICIT_MIXED_FP8_MXFP4_KEY: Final[str] = "fp8_dynamic+mxfp4_experts"
+_RECOMMENDABLE_QUANT_RECIPES: Final[tuple[str, ...]] = (
+    "w4a8_mxfp",
+    "mxfp8_mxfp4",
+    "w4a4_mxfp4",
+    "mxfp4",
+    "mxfp8",
+    "mxfp4_routed_only",
+    "fp8",
+    "w4a8",
+    "w8a8",
+    "w4a16",
+    "w8a16",
+    "w4a4",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectionQuantSignature:
+    weight_dtype: str
+    act_dtype: str
+    scale_format: str
+    group_size: int
+    is_mx: bool
+
+    def key(self) -> tuple[str, str, str, int]:
+        return (self.weight_dtype, self.act_dtype, self.scale_format, self.group_size)
+
+
+@dataclass(frozen=True, slots=True)
+class _QuantSemantics:
+    linear: _ProjectionQuantSignature
+    expert: _ProjectionQuantSignature
+    canonical_recipe: str
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointQuantMismatch:
+    """Structured mismatch between an explicit ``--quant`` request and checkpoint precision."""
+
+    reason: str
+    suggested_fix: str
+
+
+def _normalize_quant_scale(raw: str) -> str:
+    tok = raw.strip().lower().replace("-", "_")
+    if tok in _MX_SCALE_TOKENS:
+        return DTypeCode.FP8_E8M0.value
+    if tok in {DTypeCode.BF16.value, "bfloat16"}:
+        return DTypeCode.BF16.value
+    if tok in {DTypeCode.FP16.value, "float16"}:
+        return DTypeCode.FP16.value
+    if tok in {DTypeCode.FP32.value, "float32"}:
+        return DTypeCode.FP32.value
+    if tok in {"", "none"}:
+        return "none"
+    return tok
+
+
+def _normalize_quant_dtype(raw: str, *, is_mx: bool) -> str:
+    tok = raw.strip().lower().replace("-", "_")
+    if tok in _MXFP4_FORMAT_TOKENS:
+        return DTypeCode.MXFP4.value
+    if tok in _MXFP8_FORMAT_TOKENS:
+        return DTypeCode.MXFP8.value
+    if tok in _FP8_FORMAT_TOKENS:
+        return DTypeCode.MXFP8.value if is_mx else DTypeCode.FP8_E4M3.value
+    if tok in _INT4_FORMAT_TOKENS:
+        return DTypeCode.INT4.value
+    if tok in _INT8_FORMAT_TOKENS:
+        return DTypeCode.INT8.value
+    if tok in {DTypeCode.BF16.value, "bfloat16"}:
+        return DTypeCode.BF16.value
+    if tok in {DTypeCode.FP16.value, "float16"}:
+        return DTypeCode.FP16.value
+    if tok in {DTypeCode.FP32.value, "float32"}:
+        return DTypeCode.FP32.value
+    return tok
+
+
+def _normalize_projection_signature(
+    raw_weight: str,
+    raw_act: str,
+    raw_scale: str,
+    group_size: int,
+) -> _ProjectionQuantSignature:
+    w_tok = raw_weight.strip().lower().replace("-", "_")
+    a_tok = raw_act.strip().lower().replace("-", "_")
+    if w_tok in _FLOAT_FORMAT_TOKENS:
+        return _ProjectionQuantSignature(
+            weight_dtype=_normalize_quant_dtype(w_tok, is_mx=False),
+            act_dtype=_normalize_quant_dtype(a_tok or w_tok, is_mx=False),
+            scale_format="none",
+            group_size=0,
+            is_mx=False,
+        )
+    scale = _normalize_quant_scale(raw_scale)
+    explicit_mx_weight = w_tok in _MXFP4_FORMAT_TOKENS or w_tok in _MXFP8_FORMAT_TOKENS
+    is_mx = explicit_mx_weight or (
+        scale == DTypeCode.FP8_E8M0.value
+        and w_tok in _FP8_FORMAT_TOKENS
+        and group_size in {0, MX_SCALE_GROUP_SIZE}
+    )
+    if explicit_mx_weight:
+        scale = DTypeCode.FP8_E8M0.value
+        eff_group = group_size if group_size > 0 else MX_SCALE_GROUP_SIZE
+    elif is_mx:
+        eff_group = MX_SCALE_GROUP_SIZE
+    else:
+        eff_group = group_size
+    return _ProjectionQuantSignature(
+        weight_dtype=_normalize_quant_dtype(w_tok, is_mx=is_mx),
+        act_dtype=_normalize_quant_dtype(a_tok, is_mx=is_mx),
+        scale_format=scale,
+        group_size=eff_group,
+        is_mx=is_mx,
+    )
+
+
+def _qspec_linear_group(qspec: QuantSpec) -> int:
+    if qspec.weight_block and qspec.weight_block[-1] > 0:
+        return qspec.weight_block[-1]
+    if qspec.activation_group_size > 0:
+        return qspec.activation_group_size
+    return 0
+
+
+def _qspec_expert_group(routed: QuantSpec, raw_exp_w: str, raw_exp_scale: str) -> int:
+    w_tok = raw_exp_w.strip().lower().replace("-", "_")
+    scale = _normalize_quant_scale(raw_exp_scale)
+    if (
+        w_tok in _FP8_FORMAT_TOKENS
+        and scale != DTypeCode.FP8_E8M0.value
+        and routed.weight_block
+        and routed.weight_block[-1] > 0
+    ):
+        return routed.weight_block[-1]
+    if routed.expert_block > 0:
+        return routed.expert_block
+    if routed.weight_block and routed.weight_block[-1] > 0:
+        return routed.weight_block[-1]
+    return 0
+
+
+def _profile_from_qspec(
+    qspec: QuantSpec,
+    *,
+    canonical_recipe: str = "",
+    force_group_size: int = 0,
+) -> Slot[_QuantSemantics]:
+    lin_raw_w = qspec.weight_format
+    lin_raw_a = qspec.activation_format
+    lin_raw_s = qspec.scale_format
+    lin_group = force_group_size if force_group_size > 0 else _qspec_linear_group(qspec)
+    linear = _normalize_projection_signature(lin_raw_w, lin_raw_a, lin_raw_s, lin_group)
+
+    routed = qspec.for_category("routed_expert")
+    exp_raw_w = qspec.format_for("routed_expert") or routed.expert_weight_format or routed.weight_format or lin_raw_w
+    exp_raw_a = routed.activation_format or lin_raw_a
+    exp_raw_s = routed.scale_format or lin_raw_s
+    exp_group = (
+        force_group_size
+        if force_group_size > 0
+        else _qspec_expert_group(routed, exp_raw_w, exp_raw_s)
+    )
+    expert = _normalize_projection_signature(exp_raw_w, exp_raw_a, exp_raw_s, exp_group)
+
+    if (
+        (not linear.weight_dtype and not expert.weight_dtype)
+        or (linear.weight_dtype in _FLOAT_FORMAT_TOKENS and expert.weight_dtype in _FLOAT_FORMAT_TOKENS)
+    ):
+        return EMPTY_SLOT
+    return Slot.of(_QuantSemantics(linear=linear, expert=expert, canonical_recipe=canonical_recipe))
+
+
+def _proto_projection_signature(raw_w: str, raw_a: str, *, key: str) -> _ProjectionQuantSignature:
+    w_tok = raw_w.strip().lower().replace("-", "_")
+    a_tok = raw_a.strip().lower().replace("-", "_")
+    if w_tok in _FLOAT_FORMAT_TOKENS:
+        return _normalize_projection_signature(w_tok, a_tok, "none", 0)
+    if w_tok in _MXFP4_FORMAT_TOKENS or w_tok in _MXFP8_FORMAT_TOKENS or (
+        w_tok in _FP8_FORMAT_TOKENS and "mxfp" in key
+    ):
+        return _normalize_projection_signature(w_tok, a_tok, DTypeCode.FP8_E8M0.value, MX_SCALE_GROUP_SIZE)
+    if w_tok in _FP8_FORMAT_TOKENS:
+        return _normalize_projection_signature(w_tok, a_tok, DTypeCode.FP32.value, _FP8_BLOCK_GROUP_SIZE)
+    if a_tok in _FLOAT_FORMAT_TOKENS and w_tok in (_INT4_FORMAT_TOKENS | _INT8_FORMAT_TOKENS):
+        return _normalize_projection_signature(w_tok, a_tok, DTypeCode.BF16.value, _INT4_DEFAULT_GROUP_SIZE)
+    grp = _INT4_DEFAULT_GROUP_SIZE if w_tok in _INT4_FORMAT_TOKENS else _PER_CHANNEL_GROUP_SIZE
+    return _normalize_projection_signature(w_tok, a_tok, DTypeCode.FP32.value, grp)
+
+
+def _profile_from_request(raw_key: str) -> Slot[_QuantSemantics]:
+    norm = raw_key.strip().lower().replace("-", "_")
+    alias = _REQUEST_QUANT_ALIASES.get(norm)
+    key = alias if alias is not None else norm
+    rec = lookup_quant_recipe(key)
+    if rec.found:
+        canon = rec.value.projection_preset
+        force_group = _S8S4_GROUP_SIZE if canon == "w4a8" else 0
+        return _profile_from_qspec(rec.value.spec, canonical_recipe=canon, force_group_size=force_group)
+    proto = _QUANT_PROTOCOL_SPECS.get(key)
+    if proto is None:
+        return EMPTY_SLOT
+    raw_w, raw_a, raw_e, _, _ = proto
+    if key == _EXPLICIT_MIXED_FP8_MXFP4_KEY:
+        linear = _normalize_projection_signature(raw_w, raw_a, DTypeCode.FP32.value, _FP8_BLOCK_GROUP_SIZE)
+        expert = _normalize_projection_signature(raw_e, raw_a, DTypeCode.FP8_E8M0.value, MX_SCALE_GROUP_SIZE)
+        return Slot.of(_QuantSemantics(linear=linear, expert=expert, canonical_recipe=key))
+    linear = _proto_projection_signature(raw_w, raw_a, key=key)
+    expert = _proto_projection_signature(raw_e, raw_a, key=key)
+    if linear.weight_dtype in _FLOAT_FORMAT_TOKENS and expert.weight_dtype in _FLOAT_FORMAT_TOKENS:
+        return EMPTY_SLOT
+    if expert.weight_dtype == DTypeCode.INT4.value and expert.act_dtype in _FLOAT_FORMAT_TOKENS:
+        canon = "w4a16"
+    elif linear.weight_dtype == DTypeCode.FP8_E4M3.value and expert.weight_dtype == DTypeCode.FP8_E4M3.value:
+        canon = "fp8"
+    else:
+        canon = key
+    return Slot.of(_QuantSemantics(linear=linear, expert=expert, canonical_recipe=canon))
+
+
+def _quant_profiles_compatible(req: _QuantSemantics, ckpt: _QuantSemantics) -> bool:
+    if (
+        req.linear.is_mx == ckpt.linear.is_mx
+        and req.expert.is_mx == ckpt.expert.is_mx
+        and req.linear.key() == ckpt.linear.key()
+        and req.expert.key() == ckpt.expert.key()
+    ):
+        return True
+    # ModelSlim W8A8_DYNAMIC+W4A8_DYNAMIC / W4A8_DYNAMIC checkpoints encode per-channel
+    # signed INT8/INT4 tags (group_size=1) that correspond to the signed CLI `--quant w4a8` preset.
+    return (
+        not req.linear.is_mx
+        and not req.expert.is_mx
+        and not ckpt.linear.is_mx
+        and not ckpt.expert.is_mx
+        and req.canonical_recipe == "w4a8"
+        and req.linear.scale_format == DTypeCode.FP32.value
+        and ckpt.linear.scale_format == DTypeCode.FP32.value
+        and req.expert.scale_format == DTypeCode.FP32.value
+        and ckpt.expert.scale_format == DTypeCode.FP32.value
+        and req.linear.act_dtype == DTypeCode.INT8.value
+        and ckpt.linear.act_dtype == DTypeCode.INT8.value
+        and req.expert.act_dtype == DTypeCode.INT8.value
+        and ckpt.expert.act_dtype == DTypeCode.INT8.value
+        and req.expert.weight_dtype == DTypeCode.INT4.value
+        and ckpt.expert.weight_dtype == DTypeCode.INT4.value
+        and req.linear.weight_dtype == DTypeCode.INT4.value
+        and ckpt.linear.weight_dtype in {DTypeCode.INT8.value, DTypeCode.INT4.value}
+        and ckpt.linear.group_size in {_PER_CHANNEL_GROUP_SIZE, req.linear.group_size}
+        and ckpt.expert.group_size in {_PER_CHANNEL_GROUP_SIZE, req.expert.group_size}
+    )
+
+
+def _recipe_protocol_consistent(key: str, profile: _QuantSemantics) -> bool:
+    proto = _QUANT_PROTOCOL_SPECS.get(key)
+    if proto is None:
+        return True
+    raw_w, raw_a, raw_e, _, _ = proto
+    proto_lin_w = _normalize_quant_dtype(raw_w, is_mx=profile.linear.is_mx)
+    proto_lin_a = _normalize_quant_dtype(raw_a, is_mx=profile.linear.is_mx)
+    proto_exp_w = _normalize_quant_dtype(raw_e, is_mx=profile.expert.is_mx)
+    return (
+        proto_lin_w == profile.linear.weight_dtype
+        and proto_lin_a == profile.linear.act_dtype
+        and proto_exp_w == profile.expert.weight_dtype
+    )
+
+
+def _resolve_recommended_quant_recipe(ckpt: _QuantSemantics, *, preferred: str) -> str:
+    candidates: list[str] = []
+    norm_pref = preferred.strip().lower().replace("-", "_")
+    if norm_pref in _RECOMMENDABLE_QUANT_RECIPES:
+        candidates.append(norm_pref)
+    for recipe in _RECOMMENDABLE_QUANT_RECIPES:
+        if recipe not in candidates:
+            candidates.append(recipe)
+    for candidate in candidates:
+        cand_slot = _profile_from_request(candidate)
+        if not cand_slot.present:
+            continue
+        cand = cand_slot.value
+        if _quant_profiles_compatible(cand, ckpt) and _recipe_protocol_consistent(candidate, cand):
+            return candidate
+    return ""
+
+
+def _profile_from_checkpoint(qspec: QuantSpec) -> Slot[_QuantSemantics]:
+    raw_slot = _profile_from_qspec(qspec)
+    if not raw_slot.present:
+        return EMPTY_SLOT
+    raw = raw_slot.value
+    canon_opt = canonical_quant_preset_key(qspec)
+    preferred = canon_opt if canon_opt is not None else ""
+    recommended = _resolve_recommended_quant_recipe(raw, preferred=preferred)
+    return Slot.of(_QuantSemantics(linear=raw.linear, expert=raw.expert, canonical_recipe=recommended))
+
+
+def _projection_family(sig: _ProjectionQuantSignature) -> str:
+    if sig.is_mx:
+        return "MXFP"
+    if sig.weight_dtype in {DTypeCode.INT4.value, DTypeCode.INT8.value}:
+        return "signed INT"
+    if sig.weight_dtype in _FLOAT_FORMAT_TOKENS:
+        return "float"
+    return "FP8"
+
+
+def _format_projection_signature(sig: _ProjectionQuantSignature) -> str:
+    parts = [
+        f"weight={sig.weight_dtype}",
+        f"act={sig.act_dtype}",
+        f"scale={sig.scale_format}",
+    ]
+    if sig.group_size > 0:
+        parts.append(f"group_size={sig.group_size}")
+    return f"[{', '.join(parts)}]"
+
+
+def _describe_quant_profile(profile: _QuantSemantics) -> str:
+    lin, exp = profile.linear, profile.expert
+    lin_fam = _projection_family(lin)
+    exp_fam = _projection_family(exp)
+    if (
+        lin.is_mx == exp.is_mx
+        and lin.act_dtype == exp.act_dtype
+        and lin.scale_format == exp.scale_format
+        and lin.group_size == exp.group_size
+    ):
+        family = exp_fam if lin_fam == exp_fam else f"mixed {lin_fam}/{exp_fam}"
+        parts = [
+            f"linear={lin.weight_dtype}",
+            f"act={lin.act_dtype}",
+            f"expert={exp.weight_dtype}",
+            f"scale={lin.scale_format}",
+        ]
+        if lin.group_size > 0:
+            parts.append(f"group_size={lin.group_size}")
+        return f"{family} ({', '.join(parts)})"
+    family = lin_fam if lin_fam == exp_fam else f"mixed {lin_fam}/{exp_fam}"
+    return (
+        f"{family} (linear={_format_projection_signature(lin)}, "
+        f"expert={_format_projection_signature(exp)})"
+    )
+
+
+def detect_checkpoint_quant_mismatch(
+    request: QuantRequest, qspec: QuantSpec, raw_quant: str,
+) -> Slot[CheckpointQuantMismatch]:
+    """Compare normalized per-projection semantics of an explicit ``--quant`` against a checkpoint."""
+    if request.kind is not QuantRequestKind.PRESET:
+        return EMPTY_SLOT
+    ckpt_slot = _profile_from_checkpoint(qspec)
+    if not ckpt_slot.present:
+        return EMPTY_SLOT
+    req_slot = _profile_from_request(request.key)
+    if not req_slot.present:
+        return EMPTY_SLOT
+    ckpt = ckpt_slot.value
+    req = req_slot.value
+    if _quant_profiles_compatible(req, ckpt):
+        return EMPTY_SLOT
+    ckpt_label = qspec.name.strip() if qspec.name.strip() else ckpt.canonical_recipe
+    if ckpt.canonical_recipe:
+        fix = f"Omit --quant to auto-resolve from checkpoint or pass --quant {ckpt.canonical_recipe}."
+    else:
+        fix = "Omit --quant to auto-resolve from checkpoint."
+    reason = (
+        f"--quant {raw_quant} selects {_describe_quant_profile(req)}, "
+        f"which conflicts with checkpoint's {ckpt_label} {_describe_quant_profile(ckpt)}; "
+        f"{fix[0].lower()}{fix[1:]}"
+    )
+    return Slot.of(CheckpointQuantMismatch(reason=reason, suggested_fix=fix))
+
+
+def _check_checkpoint_quant_conflict(
+    request: QuantRequest, qspec: QuantSpec, raw_quant: str,
+) -> None:
+    """Reject explicit ``--quant`` overrides whose per-projection precision conflicts with the checkpoint."""
+    mismatch = detect_checkpoint_quant_mismatch(request, qspec, raw_quant)
+    if not mismatch.present:
+        return
+    raise invalid_value_error(
+        "opt.quant",
+        raw_quant,
+        reason=mismatch.value.reason,
+        suggested_fix=mismatch.value.suggested_fix,
+        code="SIM_RESOLVE_QUANT_CHECKPOINT_MISMATCH",
+    )
+
+
+def _request_selects_checkpoint_quant(request: QuantRequest, qspec: QuantSpec, recipe: str) -> bool:
+    if request.kind is not QuantRequestKind.PRESET:
+        return request.selects_checkpoint(recipe)
+    norm = request.key.strip().lower().replace("-", "_")
+    alias = _REQUEST_QUANT_ALIASES.get(norm)
+    alias_key = alias if alias is not None else norm
+    rec = lookup_quant_recipe(alias_key)
+    if rec.found and rec.value.cache_bits.present and qspec.kv_dtype.strip().lower() != DTypeCode.INT8.value:
+        return False
+    ckpt_slot = _profile_from_checkpoint(qspec)
+    req_slot = _profile_from_request(request.key)
+    if ckpt_slot.present and req_slot.present:
+        if not _quant_profiles_compatible(req_slot.value, ckpt_slot.value):
+            return False
+        if request.selects_checkpoint(recipe):
+            return True
+        if req_slot.value.canonical_recipe == _EXPLICIT_MIXED_FP8_MXFP4_KEY:
+            return True
+        return (
+            bool(ckpt_slot.value.canonical_recipe)
+            and req_slot.value.canonical_recipe == ckpt_slot.value.canonical_recipe
+        )
+    return request.selects_checkpoint(recipe)
+
+
 def _resolve_ascend_quant_opt(
     raw_model: str,
     model_spec: ModelSpec,
@@ -1004,6 +1489,7 @@ def _resolve_ascend_quant_opt(
     request = QuantRequest.from_options(opt)
     if is_set(opt.quant_spec) or request.kind in (QuantRequestKind.FLOAT, QuantRequestKind.NONE):
         return model_spec, opt
+    raw_quant = opt.quant if is_set(opt.quant) else ""
     if allow_disk_quant_desc and (path := Path(raw_model).expanduser()).exists():
         root = path if path.is_dir() else path.parent
         checkpoint = read_local_checkpoint_quant(
@@ -1023,8 +1509,9 @@ def _resolve_ascend_quant_opt(
             ))
         if checkpoint.description.present:
             qspec = checkpoint.description.value
+            _check_checkpoint_quant_conflict(request, qspec, raw_quant)
             recipe = canonical_quant_preset_key(qspec) or qspec.name.strip().lower()
-            if request.selects_checkpoint(recipe):
+            if _request_selects_checkpoint_quant(request, qspec, recipe):
                 norm_entries.append(NormalizationEntry(
                     field_path="opt.quant", requested_value=request.key, effective_value=recipe,
                     reason="Bound the local ModelSlim weight and cache rules before applying overrides.",
@@ -1036,9 +1523,24 @@ def _resolve_ascend_quant_opt(
                     kv_dtype=qspec.kv_dtype or model_spec.kv_dtype,
                 )
                 return model_spec, replace(opt, quant=UNSET)
+        elif model_spec.quant.present:
+            _check_checkpoint_quant_conflict(request, model_spec.quant.value, raw_quant)
     if not request.selects_loader:
-        if has_checkpoint_quantization(model_spec) and request.selects_checkpoint(model_spec.quantization):
-            return model_spec, replace(opt, quant=UNSET)
+        if has_checkpoint_quantization(model_spec):
+            if model_spec.quant.present:
+                _check_checkpoint_quant_conflict(request, model_spec.quant.value, raw_quant)
+            ckpt_recipe = (
+                canonical_quant_preset_key(model_spec.quant.value)
+                if model_spec.quant.present
+                else None
+            )
+            if request.selects_checkpoint(model_spec.quantization) or (
+                model_spec.quant.present
+                and _request_selects_checkpoint_quant(
+                    request, model_spec.quant.value, ckpt_recipe if ckpt_recipe is not None else model_spec.quantization,
+                )
+            ):
+                return model_spec, replace(opt, quant=UNSET)
         return model_spec, opt
     default_q = (model_spec.quantization or model_spec.weight_dtype).strip()
     if not default_q:
@@ -1218,6 +1720,7 @@ def _resolve_scenario(
     apply_expert_to_bound: bool = False,
     sfa_dcp_force_tmajor_restore: bool = False,
 ) -> ResolvedScenario:
+    """[Cohesive-Pipeline] Resolve a SimulationSpec into a verified ResolvedScenario."""
     if enforce_production_admission:
         spec.validate_admission_for_production()
     if not (0.0 < gpu_memory_utilization <= 1.0):

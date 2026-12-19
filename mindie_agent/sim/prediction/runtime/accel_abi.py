@@ -155,6 +155,9 @@ def install_signatures(library: ctypes.CDLL) -> None:
     aux_abi_probe: CFuncPtr = library.msim_aux_abi_probe
     aux_abi_probe.restype = ctypes.c_int32
     aux_abi_probe.argtypes = [ptr_uint64, ctypes.c_size_t]
+    trace_paths: CFuncPtr = library.msim_trace_paths
+    trace_paths.restype = ctypes.c_int32
+    trace_paths.argtypes = [ctypes.c_size_t, ptr_uint64, ctypes.c_size_t, ptr_uint64, ctypes.c_size_t]
     accel_capabilities: CFuncPtr = library.msim_accel_capabilities
     accel_capabilities.restype = ctypes.c_uint32
     accel_capabilities.argtypes = []
@@ -285,6 +288,7 @@ class MsimDep(ctypes.Structure):
 
 class MsimWavePlan(ctypes.Structure):
     if TYPE_CHECKING:
+        n_waves: int
         max_steps: int
     _fields_ = [
         ("n_cores", ctypes.c_int32),

@@ -42,6 +42,7 @@ from mindie_agent.profiler.bench.l0_presets import build_l0_plan
 from mindie_agent.profiler.capture import lease_receipt
 from mindie_agent.profiler.cli import capture as cli_capture
 from mindie_agent.profiler.sources.errors import ProfilerUsageError
+from tests.profiler.live_npu_bench_support import visible_live_phy_ids
 
 
 def _make_receipt(**overrides: Any) -> dict[str, Any]:
@@ -186,10 +187,8 @@ def _single_case_plan(tmp_path: Path, *, world_size: int = 1, sku: str = "DAV_22
     return path, small_plan
 
 
-def _live_dies() -> tuple[list[int], str]:
-    raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or "5,6"
-    dies = list(lease_receipt.parse_phy_id_list(raw))
-    assert set(dies) <= {5, 6, 7}
+def _live_dies(*, min_count: int = 1) -> tuple[list[int], str]:
+    dies = list(visible_live_phy_ids(min_count=min_count))
     return dies, ",".join(map(str, dies))
 
 
@@ -521,7 +520,7 @@ def test_bench_abi_binds_live_lease_and_standalone_devices(tmp_path, capsys, mon
     # Campaign admission must consume the standalone allowlist even when a
     # launcher supplies a different visibility mask.
     visible_die = allowed[0]
-    excluded_die = min({5, 6, 7} - {visible_die})
+    excluded_die = allowed[1] if len(allowed) >= 2 else (visible_die + 1)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", str(visible_die))
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", "1")
@@ -787,13 +786,14 @@ def test_rc3_campaign_manifest_and_out_seal_valid_with_lease_and_rank0_only_emit
 
 
 @pytest.mark.live_npu
-@pytest.mark.case_timeout(120)
-def test_campaign_live_seal_and_rank0_only_output(tmp_path, monkeypatch):
+@pytest.mark.case_timeout(85)
+def test_campaign_live_seal_and_rank0_only_output(request, tmp_path, monkeypatch):
+    from tests.conftest import record_live_npu_case_evidence
+
     pytest.importorskip("torch_npu")
     from mindie_agent.profiler.bench.campaign_store import verify_seal
 
-    allowed, _ = _live_dies()
-    assert len(allowed) >= 2
+    allowed, _ = _live_dies(min_count=2)
     allowed = allowed[:2]
     mask = ",".join(map(str, allowed))
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", mask)
@@ -824,10 +824,17 @@ raise SystemExit(rc)
         encoding="utf-8",
     )
     repo = Path(campaign_runner.__file__).resolve().parents[3]
+    torchrun_tmp = tmp_path / "torchrun_tmp"
+    torchrun_tmp.mkdir(parents=True, exist_ok=True)
     result = run_owned(ProcessSpec(
         argv=(sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2", str(entry)),
-        env_overrides=(("PYTHONPATH", os.pathsep.join(filter(None, (str(repo), os.environ.get("PYTHONPATH"))))),),
-        deadline=Deadline.from_timeout(100),
+        env_overrides=(
+            ("PYTHONPATH", os.pathsep.join(filter(None, (str(repo), os.environ.get("PYTHONPATH"))))),
+            ("TMPDIR", str(torchrun_tmp)),
+            ("TEMP", str(torchrun_tmp)),
+            ("TMP", str(torchrun_tmp)),
+        ),
+        deadline=Deadline.from_timeout(80),
         max_capture_bytes=256 * 1024,
     ))
     assert result.exit_code == 0, result.stderr.decode()
@@ -843,6 +850,12 @@ raise SystemExit(rc)
     assert rank0 == manifest
     assert rank0["lease"] == lease_receipt.lease_receipt_metadata(lease_receipt.parse_lease_receipt(lease))
     assert abi.portable_violations(rank0) == []
+    record_live_npu_case_evidence(
+        request,
+        execution_mode="eager",
+        backend="hccl",
+        cli_invoked=False,
+    )
 
 
 # ---------------------------------------------------------------------------

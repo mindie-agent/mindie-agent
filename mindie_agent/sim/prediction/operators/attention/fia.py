@@ -1446,8 +1446,7 @@ class _FiaGraph:
         lanes = vec_units if pipe in {TransferPipe.MTE2_AIV.value, TransferPipe.MTE3.value} else aics
         # Tiling names eligible owners. A sector is one indivisible transfer,
         # so a sub-sector payload cannot use every owner's copy lane.
-        if aiv_units is None:
-            lanes = lanes[:sum(aligned // sector for _, aligned, _, _ in amounts)]
+        lanes = lanes[:sum(aligned // sector for _, aligned, _, _ in amounts)]
         if local_hits and pipe == TransferPipe.MTE2_AIC.value and copy_hit_bps > 0 and any(
             aligned > miss for _, aligned, miss, _ in amounts
         ):

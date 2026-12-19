@@ -242,11 +242,11 @@ theorem diagnostic_order {a b : List RegEntry} (p : a.Perm b) (ctx : Ctx) :
     intro x y
     simp [diagLE]
     omega
-  apply List.Perm.eq_of_sorted (le := fun x y => diagLE x y = true)
+  apply List.Perm.eq_of_pairwise (le := fun x y => diagLE x y = true)
   · intro x y _ _ h k
     cases x <;> cases y <;> simp [diagLE,Diag.key] at * <;> omega
-  · exact List.sorted_mergeSort trans total _
-  · exact List.sorted_mergeSort trans total _
+  · exact List.pairwise_mergeSort trans total _
+  · exact List.pairwise_mergeSort trans total _
   · exact (List.mergeSort_perm _ _).trans ((p.filterMap _).trans (List.mergeSort_perm _ _).symm)
 
 theorem combined_failure :
@@ -256,7 +256,7 @@ theorem combined_failure :
       [.MutualExclusion 1 0 0,.CapabilityGap 2 0 0] := by
   have pos : evalRegistry [exclEntry,gapEntry] ⟨true,true,true⟩ =
       [.MutualExclusion 1 0 0,.CapabilityGap 2 0 0] := by
-    apply List.mergeSort_of_sorted
+    apply List.mergeSort_of_pairwise
     change List.Pairwise _ [Diag.MutualExclusion 1 0 0,Diag.CapabilityGap 2 0 0]
     simp [diagLE,Diag.key]
   exact ⟨(diagnostic_order (List.Perm.swap exclEntry gapEntry []) _).trans pos,pos⟩
@@ -510,6 +510,10 @@ structure FusedKernel extends Kernel where
 def ordinary (g : Graph) (i : Nat) : List Checkpoint :=
   (g.ops[i]?.map (fun op => Checkpoint.mk i op.run op.effects)).toList
 def oldBody (g : Graph) := (List.range g.ops.length).flatMap (ordinary g)
+@[local simp] private theorem range_one_eq : List.range 1 = [0] := rfl
+@[local simp] private theorem range_two_eq : List.range 2 = [0, 1] := rfl
+@[local simp] private theorem range_three_eq : List.range 3 = [0, 1, 2] := rfl
+@[local simp] private theorem range_four_eq : List.range 4 = [0, 1, 2, 3] := rfl
 def newBody (g : Graph) (k : FusedKernel) (order : List Nat) :=
   order.flatMap (fun i => if i=g.ops.length then k.body else ordinary g i)
 def effectTrace (body : List Checkpoint) :=
@@ -550,7 +554,7 @@ def originalAt (g : Graph) (e : PortEdge) (s : State) :=
   runOps (g.ops.take (e.src+1)) s e.port
 def replacementAt (g : Graph) (f : List Nat) (k : FusedKernel)
     (order : List Nat) (e : PortEdge) (s : State) :=
-  let position := order.indexOf (rep (view g f) e.src)
+  let position := order.idxOf (rep (view g f) e.src)
   runOps (rewriteOps g k (order.take (position+1))) s e.port
 
 def independentOf (run : State → State) (port : Nat) : Prop :=
@@ -640,8 +644,8 @@ theorem readsPortFor_iff_readsPort {fn : State → State} {q : Nat} :
 
 def NoWriterBetween (body : List Checkpoint) (src dst port : Nat) : Prop :=
   ∀ m ∈ body,
-    (body.map Checkpoint.origin).indexOf src < (body.map Checkpoint.origin).indexOf m.origin →
-    (body.map Checkpoint.origin).indexOf m.origin < (body.map Checkpoint.origin).indexOf dst →
+    (body.map Checkpoint.origin).idxOf src < (body.map Checkpoint.origin).idxOf m.origin →
+    (body.map Checkpoint.origin).idxOf m.origin < (body.map Checkpoint.origin).idxOf dst →
     ¬ writesPort m.run port
 
 def ValidAliasWitness (g : Graph) (k : FusedKernel) (order : List Nat)
@@ -650,10 +654,10 @@ def ValidAliasWitness (g : Graph) (k : FusedKernel) (order : List Nat)
   OperandWitness.alias c.origin outPort realPort origPort origProd origVer realProd realVer ∈ k.operandWitnesses ∧
   readsPortFor op.run outPort origPort ∧
   origProd < g.ops.length ∧
-  ((newBody g k order).map Checkpoint.origin).indexOf origProd <
-    ((newBody g k order).map Checkpoint.origin).indexOf c.origin ∧
-  ((oldBody g).map Checkpoint.origin).indexOf origProd <
-    ((oldBody g).map Checkpoint.origin).indexOf c.origin ∧
+  ((newBody g k order).map Checkpoint.origin).idxOf origProd <
+    ((newBody g k order).map Checkpoint.origin).idxOf c.origin ∧
+  ((oldBody g).map Checkpoint.origin).idxOf origProd <
+    ((oldBody g).map Checkpoint.origin).idxOf c.origin ∧
   (∃ opO, g.ops[origProd]? = some opO ∧ writesPort opO.run origPort) ∧
   (∃ cO ∈ newBody g k order, cO.origin = origProd ∧ writesPort cO.run origPort) ∧
   (∃ e ∈ g.edges, e.dst = c.origin ∧ e.port = origPort ∧ e.src = origProd ∧ e.version = origVer ∧ ¬ EdgeDischarged g k e) ∧
@@ -662,10 +666,10 @@ def ValidAliasWitness (g : Graph) (k : FusedKernel) (order : List Nat)
   NoWriterBetween (newBody g k order) origProd c.origin origPort ∧
   NoWriterBetween (oldBody g) origProd c.origin origPort ∧
   realProd < g.ops.length ∧
-  ((newBody g k order).map Checkpoint.origin).indexOf realProd <
-    ((newBody g k order).map Checkpoint.origin).indexOf c.origin ∧
-  ((oldBody g).map Checkpoint.origin).indexOf realProd <
-    ((oldBody g).map Checkpoint.origin).indexOf c.origin ∧
+  ((newBody g k order).map Checkpoint.origin).idxOf realProd <
+    ((newBody g k order).map Checkpoint.origin).idxOf c.origin ∧
+  ((oldBody g).map Checkpoint.origin).idxOf realProd <
+    ((oldBody g).map Checkpoint.origin).idxOf c.origin ∧
   (∃ opR, g.ops[realProd]? = some opR ∧ writesPort opR.run realPort) ∧
   (∃ cR ∈ newBody g k order, cR.origin = realProd ∧ writesPort cR.run realPort) ∧
   (match realVer with
@@ -691,10 +695,10 @@ def ValidFoldWitness (g : Graph) (k : FusedKernel) (order : List Nat)
   OperandWitness.fold c.origin outPort origPort origProd origVer constVal ∈ k.operandWitnesses ∧
   readsPortFor op.run outPort origPort ∧
   origProd < g.ops.length ∧
-  ((newBody g k order).map Checkpoint.origin).indexOf origProd <
-    ((newBody g k order).map Checkpoint.origin).indexOf c.origin ∧
-  ((oldBody g).map Checkpoint.origin).indexOf origProd <
-    ((oldBody g).map Checkpoint.origin).indexOf c.origin ∧
+  ((newBody g k order).map Checkpoint.origin).idxOf origProd <
+    ((newBody g k order).map Checkpoint.origin).idxOf c.origin ∧
+  ((oldBody g).map Checkpoint.origin).idxOf origProd <
+    ((oldBody g).map Checkpoint.origin).idxOf c.origin ∧
   (∃ opP, g.ops[origProd]? = some opP ∧ writesPort opP.run origPort) ∧
   (∃ cP ∈ newBody g k order, cP.origin = origProd ∧ writesPort cP.run origPort) ∧
   (∃ e ∈ g.edges, e.dst = c.origin ∧ e.port = origPort ∧ e.src = origProd ∧ e.version = origVer ∧ ¬ EdgeDischarged g k e) ∧
@@ -719,7 +723,7 @@ structure FusionTile (g : Graph) (f : List Nat) (k : FusedKernel) (order : List 
   regionConvex : convex (view g f)
   ports : k.ports = boundary g f
   orderIDs : order.Perm (g.ops.length :: (List.range g.ops.length).filter (!f.contains ·))
-  precedence : ∀ a b, quotient (view g f) a b → order.indexOf a < order.indexOf b
+  precedence : ∀ a b, quotient (view g f) a b → order.idxOf a < order.idxOf b
   oldPart : (accessIDs g.ops).Perm (keep++gone)
   newPart : (accessIDs (rewriteOps g k order)).Perm (keep++added)
   distinctTx : ((keep++added++gone).map Prod.fst).Nodup
@@ -731,7 +735,7 @@ structure FusionTile (g : Graph) (f : List Nat) (k : FusedKernel) (order : List 
   observerSites : ∀ pt ∈ obsPoints g f, pt.op < g.ops.length
   bodySites : (k.body.map Checkpoint.origin).Perm f
   internalOrder : ∀ e ∈ g.edges, e.src ∈ f → e.dst ∈ f →
-    (k.body.map Checkpoint.origin).indexOf e.src < (k.body.map Checkpoint.origin).indexOf e.dst ∨
+    (k.body.map Checkpoint.origin).idxOf e.src < (k.body.map Checkpoint.origin).idxOf e.dst ∨
     EdgeDischarged g k e
   internalValues : ∀ e ∈ g.edges, e.src ∈ f → e.dst ∈ f → ¬ EdgeDischarged g k e →
     (∀ s, (stateAfterOrigin (newBody g k order) e.src s e.port -
@@ -773,8 +777,8 @@ structure FusionTile (g : Graph) (f : List Nat) (k : FusedKernel) (order : List 
   opsDetermined : ∀ op ∈ g.ops, readDetermined op.run
   opsFiniteSupport : ∀ op ∈ g.ops, finiteReadSupport op.run
   inversionIndependent : ∀ u v, u < v → v < g.ops.length →
-    ((newBody g k order).map Checkpoint.origin).indexOf v <
-      ((newBody g k order).map Checkpoint.origin).indexOf u →
+    ((newBody g k order).map Checkpoint.origin).idxOf v <
+      ((newBody g k order).map Checkpoint.origin).idxOf u →
     ∃ opU opV, g.ops[u]? = some opU ∧ g.ops[v]? = some opV ∧
       independentOps opU.run opV.run ∧
       ∀ cU ∈ newBody g k order, cU.origin = u →
@@ -807,7 +811,7 @@ structure FusionTile (g : Graph) (f : List Nat) (k : FusedKernel) (order : List 
 theorem fusion_internal_order {g f k order keep added gone budget}
     (h : FusionTile g f k order keep added gone budget) :
     (∀ e ∈ g.edges, e.src ∈ f → e.dst ∈ f →
-      (k.body.map Checkpoint.origin).indexOf e.src < (k.body.map Checkpoint.origin).indexOf e.dst ∨
+      (k.body.map Checkpoint.origin).idxOf e.src < (k.body.map Checkpoint.origin).idxOf e.dst ∨
       EdgeDischarged g k e) ∧
     (∀ e ∈ g.edges, ¬ EdgeDischarged g k e →
       ∀ s, (stateBeforeOrigin (newBody g k order) e.dst s e.port -
@@ -834,8 +838,8 @@ theorem fusion_internal_order {g f k order keep added gone budget}
     (∀ op ∈ g.ops, readDetermined op.run) ∧
     (∀ op ∈ g.ops, finiteReadSupport op.run) ∧
     (∀ u v, u < v → v < g.ops.length →
-      ((newBody g k order).map Checkpoint.origin).indexOf v <
-        ((newBody g k order).map Checkpoint.origin).indexOf u →
+      ((newBody g k order).map Checkpoint.origin).idxOf v <
+        ((newBody g k order).map Checkpoint.origin).idxOf u →
       ∃ opU opV, g.ops[u]? = some opU ∧ g.ops[v]? = some opV ∧
         independentOps opU.run opV.run ∧
         ∀ cU ∈ newBody g k order, cU.origin = u →
@@ -886,7 +890,7 @@ theorem occursBefore_map {α β : Type} (f : α → β) {xs : List α} {y x : α
 theorem occursBefore_mem_left {α : Type} {xs : List α} {y x : α}
     (h : OccursBefore xs y x) : y ∈ xs := by
   induction h with
-  | here _ => exact List.mem_cons_self _ _
+  | here _ => exact List.mem_cons_self
   | there _ ih => exact List.mem_cons_of_mem _ ih
 
 theorem occursBefore_mem_right {α : Type} {xs : List α} {y x : α}
@@ -896,19 +900,19 @@ theorem occursBefore_mem_right {α : Type} {xs : List α} {y x : α}
   | there _ ih => exact List.mem_cons_of_mem _ ih
 
 theorem indexOf_lt_of_occursBefore {α : Type} [BEq α] [LawfulBEq α] :
-    ∀ {xs : List α} {y x : α}, xs.Nodup → OccursBefore xs y x → xs.indexOf y < xs.indexOf x
+    ∀ {xs : List α} {y x : α}, xs.Nodup → OccursBefore xs y x → xs.idxOf y < xs.idxOf x
   | [], _, _, _, h => nomatch h
   | z :: zs, y, x, hnd, h => by
     obtain ⟨hzNot,hzsNd⟩ := List.nodup_cons.mp hnd
     cases h with
     | here hx =>
       have hne : z ≠ x := fun heq => hzNot (heq ▸ hx)
-      simp [List.indexOf_cons,beq_false_of_ne hne]
+      simp [List.idxOf_cons,beq_false_of_ne hne]
     | there h1 =>
       have hzy : z ≠ y := fun heq => hzNot (heq ▸ occursBefore_mem_left h1)
       have hzx : z ≠ x := fun heq => hzNot (heq ▸ occursBefore_mem_right h1)
-      simp only [List.indexOf_cons,beq_false_of_ne hzy,beq_false_of_ne hzx,cond_false]
-      exact Nat.succ_lt_succ (indexOf_lt_of_occursBefore hzsNd h1)
+      simp [List.idxOf_cons,beq_false_of_ne hzy,beq_false_of_ne hzx]
+      exact indexOf_lt_of_occursBefore hzsNd h1
 
 theorem invCount_perm_filter_eq {a b : List Nat} (p : a.Perm b) (x : Nat) :
     (a.filter (fun y => decide (y < x))).length =
@@ -962,7 +966,7 @@ theorem exists_adj_inv : ∀ (xs : List Checkpoint),
           · omega
           · exact hallb y hrest (Nat.lt_of_lt_of_le hylt hge)
         have ha0 : ((b.origin :: rest.map Checkpoint.origin).filter (fun y => decide (y < a.origin))).length = 0 := by
-          rw [List.length_eq_zero]
+          rw [List.length_eq_zero_iff]
           apply List.eq_nil_iff_forall_not_mem.mpr
           intro y hy
           have hf := List.mem_filter.mp hy
@@ -978,8 +982,8 @@ theorem pairwise_lt_perm_eq : ∀ {xs ys : List Nat},
     have hx' := List.pairwise_cons.mp hx
     have hy' := List.pairwise_cons.mp hy
     have hxy : x = y := by
-      have hxIn : x ∈ y :: ys := hp.mem_iff.mp (List.mem_cons_self _ _)
-      have hyIn : y ∈ x :: xs := hp.mem_iff.mpr (List.mem_cons_self _ _)
+      have hxIn : x ∈ y :: ys := hp.mem_iff.mp (List.mem_cons_self)
+      have hyIn : y ∈ x :: xs := hp.mem_iff.mpr (List.mem_cons_self)
       rcases List.mem_cons.mp hxIn with h1 | h1
       · exact h1
       · rcases List.mem_cons.mp hyIn with h2 | h2
@@ -1056,7 +1060,7 @@ theorem nodup_count_of_mem {α : Type} [BEq α] [LawfulBEq α] :
     rcases List.mem_cons.mp hx with rfl | hmem
     · rw [List.count_cons_self,List.count_eq_zero.mpr hyNot]
     · have hne : y ≠ x := fun h => hyNot (h ▸ hmem)
-      rw [List.count_cons_of_ne (Ne.symm hne),nodup_count_of_mem hysNd hmem]
+      rw [List.count_cons_of_ne hne,nodup_count_of_mem hysNd hmem]
 
 theorem adjacent_bernstein_swap (pre post : List Checkpoint) (a b : Checkpoint)
     (hnd : ((pre ++ a :: b :: post).map Checkpoint.origin).Nodup)
@@ -1080,7 +1084,7 @@ theorem adjacent_bernstein_swap (pre post : List Checkpoint) (a b : Checkpoint)
     simpa [List.map_append] using hnd
   have habNe : a.origin ≠ b.origin := by
     have htail := (List.pairwise_append.mp hndSplit).2.1
-    exact fun heq => (List.nodup_cons.mp htail).1 (heq ▸ List.mem_cons_self _ _)
+    exact fun heq => (List.nodup_cons.mp htail).1 (heq ▸ List.mem_cons_self)
   intro c hc s
   by_cases hcPre : c.origin ∈ pre.map Checkpoint.origin
   · rw [stateBeforeOrigin_append,stateBeforeOrigin_append,stateAfterOrigin_append,stateAfterOrigin_append]
@@ -1141,7 +1145,7 @@ theorem bernstein_sort_equiv (n : Nat) (ops : List Kernel) (hlen : ops.length = 
   induction m using Nat.strongRecOn with
   | ind m ih =>
     intro xs hinv hperm hmatch hinvInd
-    have hnd : (xs.map Checkpoint.origin).Nodup := hperm.nodup_iff.mpr (List.nodup_range n)
+    have hnd : (xs.map Checkpoint.origin).Nodup := hperm.nodup_iff.mpr List.nodup_range
     cases m with
     | zero =>
       have hsorted : xs.map Checkpoint.origin = List.range n :=
@@ -1169,7 +1173,7 @@ theorem bernstein_sort_equiv (n : Nat) (ops : List Kernel) (hlen : ops.length = 
           | cons k ks' =>
             simp only [List.map_cons,List.cons.injEq] at hks
             obtain ⟨rfl,htail⟩ := hks
-            obtain ⟨op,hop,hrun⟩ := hm c (List.mem_cons_self _ _)
+            obtain ⟨op,hop,hrun⟩ := hm c (List.mem_cons_self)
             have ⟨hf,hb,ha⟩ := ihls ks' htail (fun x hx => hm x (List.mem_cons_of_mem _ hx))
             refine ⟨fun s => ?_, fun orig s => ?_, fun orig s => ?_⟩
             · simp only [List.flatMap_cons,hop,Option.map_some,Option.toList_some,List.cons_append,
@@ -1199,9 +1203,11 @@ theorem bernstein_sort_equiv (n : Nat) (ops : List Kernel) (hlen : ops.length = 
             have hlt : k < ops.length := hk
             have hget : ops[k]? = some ops[k] := List.getElem?_eq_getElem hlt
             have htake : ops.take (k + 1) = ops.take k ++ [ops[k]] := take_succ_getElem ops k hlt
-            simp [htake,hget,runOps,List.foldl_append]
+            simp only [runOps]
+            rw [htake, List.foldl_append]
+            simp [hget]
         intro s
-        have htakeAll : ops.take n = ops := by rw [←hlen]; exact List.take_length ops
+        have htakeAll : ops.take n = ops := by rw [←hlen]; exact List.take_length
         have hg := hgen n s (Nat.le_of_eq hlen.symm)
         rwa [htakeAll] at hg
       exact ⟨fun s => (hf s).trans (holdFold s),
@@ -1211,7 +1217,7 @@ theorem bernstein_sort_equiv (n : Nat) (ops : List Kernel) (hlen : ops.length = 
       have hobAB : OccursBefore (pre ++ a :: b :: post) a b := by
         clear hinv hperm hmatch hinvInd hnd hba
         induction pre with
-        | nil => exact .here (List.mem_cons_self _ _)
+        | nil => exact .here (List.mem_cons_self)
         | cons _ _ ihp => exact .there ihp
       have hindBA : independentOps b.run a.run := hinvInd a b hobAB hba
       have hindAB : independentOps a.run b.run :=
@@ -1369,7 +1375,7 @@ theorem fusion_zero_budget_exact {g f k order keep added gone}
         | nil => intro _; rfl
         | cons x xs ihls =>
           intro hlt
-          have hx : x < g.ops.length := hlt x (List.mem_cons_self _ _)
+          have hx : x < g.ops.length := hlt x (List.mem_cons_self)
           have hne : x ≠ g.ops.length := Nat.ne_of_lt hx
           have hget : g.ops[x]? = some g.ops[x] := List.getElem?_eq_getElem hx
           simp only [List.flatMap_cons,hne,↓reduceIte]
@@ -1385,7 +1391,7 @@ theorem fusion_zero_budget_exact {g f k order keep added gone}
         · have hxLt : x < g.ops.length := h.members x hx
           have hcf : f.count x = 1 := nodup_count_of_mem h.distinct hx
           have hcr : (List.range g.ops.length).count x = 1 :=
-            nodup_count_of_mem (List.nodup_range g.ops.length) (List.mem_range.mpr hxLt)
+            nodup_count_of_mem List.nodup_range (List.mem_range.mpr hxLt)
           have hcn : ((List.range g.ops.length).filter (!f.contains ·)).count x = 0 := by
             rw [List.count_eq_zero]
             intro hm
@@ -1401,7 +1407,7 @@ theorem fusion_zero_budget_exact {g f k order keep added gone}
     rw [List.flatMap_cons,if_pos rfl,hrest] at h1
     exact h1.trans h2
   have hnd : ((newBody g k order).map Checkpoint.origin).Nodup :=
-    hpermOrig.nodup_iff.mpr (List.nodup_range g.ops.length)
+    hpermOrig.nodup_iff.mpr List.nodup_range
   have hstep : ∀ c ∈ newBody g k order, ∃ op, g.ops[c.origin]? = some op ∧
       ∀ s, c.run (stateBeforeOrigin (newBody g k order) c.origin s) =
            op.run (stateBeforeOrigin (newBody g k order) c.origin s) := by
@@ -1429,15 +1435,15 @@ theorem fusion_zero_budget_exact {g f k order keep added gone}
     obtain ⟨op,hop,_⟩ := hstep c0 hc0
     exact ⟨op,hop,by simp [hop]⟩
   have hndOrigNB : (origNB.map Checkpoint.origin).Nodup :=
-    hpermOrigNB.nodup_iff.mpr (List.nodup_range g.ops.length)
+    hpermOrigNB.nodup_iff.mpr List.nodup_range
   have hinvInd : ∀ b a, OccursBefore origNB b a → a.origin < b.origin →
       independentOps a.run b.run := by
     intro b a hob hab
-    have hidxOrig : (origNB.map Checkpoint.origin).indexOf b.origin <
-        (origNB.map Checkpoint.origin).indexOf a.origin :=
+    have hidxOrig : (origNB.map Checkpoint.origin).idxOf b.origin <
+        (origNB.map Checkpoint.origin).idxOf a.origin :=
       indexOf_lt_of_occursBefore hndOrigNB (occursBefore_map Checkpoint.origin hob)
-    have hidx : ((newBody g k order).map Checkpoint.origin).indexOf b.origin <
-        ((newBody g k order).map Checkpoint.origin).indexOf a.origin := by
+    have hidx : ((newBody g k order).map Checkpoint.origin).idxOf b.origin <
+        ((newBody g k order).map Checkpoint.origin).idxOf a.origin := by
       simpa [origNB,origBody_origins] using hidxOrig
     have hbIn : b ∈ origNB := occursBefore_mem_left hob
     have haIn : a ∈ origNB := occursBefore_mem_right hob
@@ -1466,8 +1472,8 @@ theorem fusion_zero_budget_exact {g f k order keep added gone}
           exact iho (k.run s)
         · simp only [hi,↓reduceIte,ordinary]
           cases hget : g.ops[i]? with
-          | none => simpa [hget] using iho s
-          | some op => simpa [hget,runOps] using iho (op.run s)
+          | none => simpa [hget,ordinary,rewriteOps] using iho s
+          | some op => simpa [hget,runOps,ordinary,rewriteOps,List.foldl_cons] using iho (op.run s)
     intro s
     exact hgen order s
   have ⟨hfold,hio⟩ := bernstein_sort_equiv g.ops.length g.ops rfl
@@ -1480,8 +1486,8 @@ theorem fusion_zero_budget_exact {g f k order keep added gone}
   have hdet : readDetermined op.run := h.opsDetermined op hopMem
   have ⟨hread,hwrite⟩ := hio i op hop
   refine ⟨hfin,hdet, fun s q hq => ?_, fun s p hp => ?_⟩
-  · rw [hprefBefore i s]; simpa [oldBody,ordinary] using hread s q hq
-  · rw [hprefAfter i s]; simpa [oldBody,ordinary] using hwrite s p hp
+  · rw [hprefBefore i s]; exact hread s q hq
+  · rw [hprefAfter i s]; exact hwrite s p hp
 
 theorem fusion_trace_and_elimination {g f k order keep added gone budget}
     (h : FusionTile g f k order keep added gone budget) :
@@ -1612,8 +1618,8 @@ theorem fusion_positive :
   · decide
   · intro t ht
     obtain rfl := List.mem_singleton.mp ht
-    exact ⟨_,List.mem_cons_self _ _,rfl,⟨_,List.mem_cons_self _ _,by decide⟩,
-      ⟨_,List.mem_cons_self _ _,by decide⟩⟩
+    exact ⟨_,List.mem_cons_self,rfl,⟨_,List.mem_cons_self,by decide⟩,
+      ⟨_,List.mem_cons_self,by decide⟩⟩
 
 def reset : Kernel := ⟨fun _ _ => 0,[],[]⟩
 def glitchGraph : Graph := ⟨[reset,reset],[],[0],[⟨0,0⟩],[]⟩
@@ -1660,8 +1666,8 @@ theorem reversed_internal_dep_rejected :
     ¬ FusionTile depGraph [0,1] reversedDepKernel [2] [toyTx 0,toyTx 1] [] [] 0 := by
   refine ⟨fun s => rfl, fun h => ?_⟩
   rcases h.internalOrder toyEdge (by simp [depGraph]) (by simp [toyEdge]) (by simp [toyEdge]) with ord | dis
-  · exact (by decide : ¬ (reversedDepKernel.body.map Checkpoint.origin).indexOf 0 <
-      (reversedDepKernel.body.map Checkpoint.origin).indexOf 1) ord
+  · exact (by decide : ¬ (reversedDepKernel.body.map Checkpoint.origin).idxOf 0 <
+      (reversedDepKernel.body.map Checkpoint.origin).idxOf 1) ord
   · obtain ⟨opU,opV,hu,hv,indep,_⟩ := dis
     simp [depGraph,toyEdge] at hu hv
     subst hu; subst hv
@@ -2594,9 +2600,8 @@ theorem infinite_read_set_not_finitary :
     have hAll0 : ∀ n ≥ 2, (if n = q then (0 : Int) else 0) = 0 := fun n _ => by split <;> rfl
     have hNot0 : ¬ ∀ n ≥ 2, (if n = q then (1 : Int) else 0) = 0 := fun hall => by
       have := hall q hq; simp at this
-    simp [tailWithAllZeroOp,hAll0]
-    rw [if_neg hNot0]
-    decide
+    simp [tailWithAllZeroOp,hAll0,hNot0]
+    exact hq
   have hdet : readDetermined tailWithAllZeroOp := by
     intro s1 s2 hagree p ⟨s0,hs0⟩
     have hge2 : ∀ n ≥ 2, s1 n = s2 n := fun n hn => hagree n (hreadGe2 n hn)
@@ -2857,7 +2862,7 @@ theorem wrong_operand_positive_budget_rejected (budget : Nat) (ws : List Operand
       exact Classical.byContradiction (fun hne => by simp [depRead,Ne.symm hne] at hdiff)
     subst hq0
     have heq := hval.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (fun _ => 0)
-    simp [splitProdGraph,oldBody,ordinary,stateBeforeOrigin,splitProdOp] at heq
+    simp [splitProdGraph,newBody,wrongOperandKernel,oldBody,ordinary,stateBeforeOrigin,splitProdOp] at heq
 
 def copyProdOp : Kernel :=
   ⟨fun s p => if p = 0 then s 5 else if p = 2 then s 5 else s p,[toyTx 0],[]⟩
@@ -3153,7 +3158,7 @@ theorem swapped_live_operands_rejected (d : Int) (budget : Nat) :
         exact Classical.byContradiction (fun hne => by simp [swapOrigOp,Ne.symm hne] at hdiff)
       subst hq0
       have heq := hval.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (fun _ => 0)
-      simp [swapGraph,oldBody,ordinary,stateBeforeOrigin,swapProdOp] at heq
+      simp [swapGraph,newBody,swapKernel,oldBody,ordinary,stateBeforeOrigin,swapProdOp] at heq
       exact hd heq
 
 def dummyEdge9 : PortEdge := ⟨0,1,9,0,1⟩
@@ -3725,7 +3730,7 @@ theorem linked_implies_successful_follows (key : Delivery) (s : Nat) {hs : List 
       | nil => simp [pairs] at hp
       | cons b bs =>
         rcases List.mem_cons.mp hp with rfl | rest
-        · exact List.mem_cons_self _ _
+        · exact List.mem_cons_self
         · exact List.mem_cons_of_mem _ (ih rest)
   have h2mem : p.2 ∈ hs := by
     clear ok links dstEq foll keyCov h1mem
@@ -3736,7 +3741,7 @@ theorem linked_implies_successful_follows (key : Delivery) (s : Nat) {hs : List 
       | nil => simp [pairs] at hp
       | cons b bs =>
         rcases List.mem_cons.mp hp with rfl | rest
-        · exact List.mem_cons_of_mem _ (List.mem_cons_self _ _)
+        · exact List.mem_cons_of_mem _ (List.mem_cons_self)
         · exact List.mem_cons_of_mem _ (ih rest)
   have hop1 := ok p.1 h1mem
   have hop2 := ok p.2 h2mem
@@ -4010,7 +4015,7 @@ theorem premature_forward_rejected : ¬ Follows [⟨0,4,0,2,7⟩] [⟨0,4,1,3,7�
   exact (by decide : ¬ 2 ≤ 1) bad.2
 theorem foreign_delivery_rejected : ¬ HopOK (1,7,0,2) 4 lastHop := by
   intro h
-  have bad := (h.identity _ (List.mem_cons_self _ _)).1
+  have bad := (h.identity _ (List.mem_cons_self)).1
   contradiction
 
 theorem missing_ddr_endpoints_rejected :
@@ -4213,7 +4218,7 @@ structure Cut (α : Type) where
 def save {α} (c : Cut α) := (c.journal,c.clock,c.clock+c.pending)
 def restore {α} (w : α × Nat × Nat) : Cut α := ⟨w.1,w.2.1,w.2.2-w.2.1⟩
 theorem cut_roundtrip {α} (c : Cut α) : restore (save c) = c := by
-  cases c; simp [save,restore]; omega
+  cases c; simp [save,restore]
 theorem splice {α β} (step : Cut α → β → Cut α) (s : Cut α) (xs ys : List β) :
     (xs++ys).foldl step s = ys.foldl step (restore (save (xs.foldl step s))) := by
   rw [cut_roundtrip,List.foldl_append]
@@ -4321,7 +4326,9 @@ theorem disagg_resource_conservation (qs : List (List Act)) (rs : List Nat)
       have one := ok a (by simp)
       have rest := ih (fun x hx => ok x (by simp [hx]))
       simp [sumList,Nat.succ_mul]; omega
-  simpa [loads,dieLoad] using ub loads (maxList loads) h
+  have hres := ub loads (maxList loads) h
+  rw [List.length_map] at hres
+  exact hres
 
 theorem duplicate_resource_rejected :
     Covers [[.kernel 0 99]] [0,0] ∧ ¬ ([0,0] : List Nat).Nodup ∧
@@ -4862,7 +4869,7 @@ theorem pair_left {α : Type} {rs : List α} {e : α × α} (h : e ∈ pairs rs)
     | nil => simp [pairs] at h
     | cons b bs =>
       rcases List.mem_cons.mp h with rfl | rest
-      · exact List.mem_cons_self _ _
+      · exact List.mem_cons_self
       · exact List.mem_cons_of_mem _ (ih rest)
 
 def owns (q plane treeId : Nat) (x : SlotRec) :=
@@ -4907,7 +4914,7 @@ theorem tree_commit (disp : CommitDisposition) (p live rest : List SlotRec)
       resolve (invalidate live rest) x.slotId=some x := by
   obtain ⟨perm,member⟩ := scope_partition g
   have scopedUnique : liveSlotUnique (scopeSlots live q plane treeId) :=
-    ((List.filter_sublist _).map SlotRec.slotId).nodup unique
+    ((List.filter_sublist).map SlotRec.slotId).nodup unique
   have all := (perm.map SlotRec.slotId).nodup_iff.mp scopedUnique
   rw [List.map_append] at all
   have pSurvives : ∀ x ∈ p, resolve (invalidate live rest) x.slotId = some x := by
@@ -4915,7 +4922,7 @@ theorem tree_commit (disp : CommitDisposition) (p live rest : List SlotRec)
     have liveX : x ∈ live := (member x (List.mem_append_left _ hx)).1
     have absent : x.slotId ∉ rest.map SlotRec.slotId := fun present =>
       (List.pairwise_append.mp all).2.2 x.slotId (List.mem_map.mpr ⟨x,hx,rfl⟩) x.slotId present rfl
-    apply resolve_member (((List.filter_sublist _).map SlotRec.slotId).nodup unique)
+    apply resolve_member (((List.filter_sublist).map SlotRec.slotId).nodup unique)
     simpa [invalidate,liveX] using absent
   refine ⟨perm,?_,pSurvives,?_,?_,?_,?_⟩
   · intro e he
@@ -4924,7 +4931,7 @@ theorem tree_commit (disp : CommitDisposition) (p live rest : List SlotRec)
   · intro hact
     subst hact
     obtain ⟨root,tail,rfl,hroot⟩ := auth
-    exact ⟨root,List.mem_cons_self _ _,hroot,pSurvives root (List.mem_cons_self _ _)⟩
+    exact ⟨root,List.mem_cons_self,hroot,pSurvives root (List.mem_cons_self)⟩
   · intro hret
     subst hret
     have hp : p = [] := auth
@@ -4959,7 +4966,7 @@ theorem tree_commit (disp : CommitDisposition) (p live rest : List SlotRec)
       · exact h ownerY.1
       · exact h ownerY.2.1
       · exact h ownerY.2.2
-    apply resolve_member (((List.filter_sublist _).map SlotRec.slotId).nodup unique)
+    apply resolve_member (((List.filter_sublist).map SlotRec.slotId).nodup unique)
     simpa [invalidate,liveX] using absent
 
 def node (q v : Nat) (p : Option Nat) : SlotRec :=

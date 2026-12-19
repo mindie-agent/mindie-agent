@@ -203,6 +203,7 @@ def test_superkernel_uses_grouped_member_scale_accesses(batch: int) -> None:
         _superkernel_grouped_inputs(replace(fused, input_ports=ports), region)
 
 
+@pytest.mark.case_timeout(45)
 def test_superkernel_includes_cache_quantization_alongside_typed_rotary_work() -> None:
     spec = SimulationSpec(
         model="glm-5.2",

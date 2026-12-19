@@ -180,7 +180,10 @@ def test_p1_10_dsh_index_mjs_surfaces_import_attach_and_dispose_errors() -> None
     """P1-10: generated dsh/index.mjs logs and propagates import/attach failures instead of swallowing them."""
     index_mjs = GENERATED_ROOT / "dsh" / "index.mjs"
     node_bin = shutil.which("node")
-    assert node_bin and Path(node_bin).is_file(), "node binary required for DSH ESM verification"
+    if node_bin is None:
+        node_bin = shutil.which("nodejs")
+    if node_bin is None:
+        pytest.skip("Node.js runtime not installed on PATH")
     probe_js = f"""
 const mod = await import({json.dumps(index_mjs.resolve().as_uri())});
 const logs = [];
@@ -293,7 +296,10 @@ def test_p1_11_oc_index_mjs_v2_only_plugin_define_contract(tmp_path: Path) -> No
     skill_file.write_text("# MindIE Skill\n", encoding="utf-8", newline="\n")
 
     node_bin = shutil.which("node")
-    assert node_bin and Path(node_bin).is_file(), "node binary required for OpenCode ESM verification"
+    if node_bin is None:
+        node_bin = shutil.which("nodejs")
+    if node_bin is None:
+        pytest.skip("Node.js runtime not installed on PATH")
     probe_js = f"""
 import defaultV2, {{
   Plugin,
@@ -432,10 +438,16 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
     from mindie_agent.cli.guide import GUIDE_TOPICS, _build_guide_parser, list_guides, load_guide
     from mindie_agent.cli.kernel import parser as build_kernel_parser
     from mindie_agent.coord.cli import build_coord_parser
+    from mindie_agent.debugger.cli import _build_exception_parser, _build_sanitize_parser
     from mindie_agent.exp.cli import build_parser as build_exp_parser
     from mindie_agent.profiler.cli.capture import build_capture_parser
     from mindie_agent.profiler.cli.compare import _parser as compare_parser
-    from mindie_agent.profiler.cli.main import _analyze_parser, _correlate_parser, _inventory_parser
+    from mindie_agent.profiler.cli.main import (
+        _analyze_parser,
+        _correlate_parser,
+        _inventory_parser,
+        _op_pipe_parser,
+    )
     from mindie_agent.sim.cli.parser import build_parser as build_sim_parser
 
     src_skill = (REPO_ROOT / "skills" / "mindie-swarm" / "SKILL.md").read_text(encoding="utf-8")
@@ -518,6 +530,9 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
         BIN="/work/kernel.so",
         ABLATION="/work/ablation.json",
         BIU_DB="/work/biu_perf.db",
+        REP="/work/report.npu-rep",
+        CYCLE_RING="/work/cycle_ring.bin",
+        CYCLE_META="/work/cycle_ring.meta.json",
         BENCH="/work/bench.py",
         BENCH_JSON="/work/universal_bench.json",
         CAPTURE_OPS="/work/capture_ops.json",
@@ -558,6 +573,14 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
         seconds=600,
         ratio=1.02,
         hbm=40960,
+        spec="/work/spec.json",
+        idem="idem-001",
+        contrast_id="fc-001",
+        WORKER_ID="worker-0",
+        LAUNCHER_SO="/work/libmindie_acl_elf.so",
+        PLAN="/work/plan.json",
+        PROBLEM="/work/tile_problem.json",
+        TRACE="/work/overlap_trace.json",
     )
 
     for text in (src_skill, *guide_texts.values()):
@@ -660,6 +683,28 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
                 assert args.lease_file == "lease.json"
                 assert args.command == ["--", "bash", "$replay"]
                 commands.add("profiler capture")
+            elif argv[1:3] == ["profiler", "op-pipe"]:
+                if len(argv) <= 3:
+                    continue
+                _op_pipe_parser().parse_args(argv[3:])
+                commands.add("profiler op-pipe")
+            elif argv[1:3] == ["dbg", "exception"]:
+                if len(argv) <= 3:
+                    continue
+                _build_exception_parser().parse_args(argv[3:])
+                commands.add("dbg exception")
+            elif argv[1:3] == ["dbg", "sanitize"]:
+                if len(argv) <= 3:
+                    continue
+                _build_sanitize_parser().parse_args(argv[3:])
+                commands.add("dbg sanitize")
+            elif argv[1:3] == ["dbg", "triage"]:
+                if len(argv) <= 3:
+                    continue
+                from mindie_agent.debugger.cli import _build_triage_parser
+
+                _build_triage_parser().parse_args(argv[3:])
+                commands.add("dbg triage")
             elif argv[1] == "kernel":
                 if len(argv) <= 3 or any(tok.startswith("{") or tok == "..." for tok in argv[2:]):
                     continue
@@ -667,10 +712,11 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
                 assert kargs.action in {
                     "scaffold",
                     "init",
+                    "tile-solve",
                     "check",
                     "build",
-                    "diagnose",
-                    "sanitize",
+                    "jit",
+                    "comm-fusion",
                     "verify",
                     "overlay",
                 }
@@ -694,6 +740,10 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
         "profiler compare client",
         "profiler compare reports",
         "profiler capture",
+        "profiler op-pipe",
+        "dbg exception",
+        "dbg sanitize",
+        "dbg triage",
         "sim ceiling",
         "sim formula-score",
         "sim catalog",
@@ -712,12 +762,15 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
         "exp verify",
         "exp status",
         "exp journal",
+        "exp factor-contrast",
+        "exp promote",
         "kernel scaffold",
         "kernel init",
+        "kernel tile-solve",
         "kernel check",
         "kernel build",
-        "kernel diagnose",
-        "kernel sanitize",
+        "kernel jit",
+        "kernel comm-fusion",
         "kernel verify",
         "kernel overlay",
     }
@@ -750,6 +803,45 @@ def test_p1_13_mindie_swarm_skill_includes_required_lease_file_flag() -> None:
             openai_yaml = GENERATED_ROOT / "codex" / "plugins/mindie-agent/skills/mindie-swarm/agents/openai.yaml"
             assert openai_yaml.is_file()
             assert "allow_implicit_invocation: false" in openai_yaml.read_text(encoding="utf-8")
+
+    # R49: all 17 operational flags and all 5 exp factor-contrast leaves are present in SKILL.md & 9/9 hosts.
+    required_r49_flags = (
+        "--debug-trace",
+        "--bench-2die",
+        "--verify-overlap",
+        "--sanitizer-report",
+        "--require-sanitizer-check",
+        "--expected-calls",
+        "--worker-id",
+        "--collect",
+        "--cycle-meta",
+        "--launcher-so",
+        "--no-graph-capture",
+        "--low-bit-dtype",
+        "--credit-depth",
+        "--build-purpose",
+        "--experiment-class",
+        "--expected-journal-rev",
+        "--require-serving-acceptance",
+        "--promotion-scope",
+        "--baseline",
+        "--baseline-exp-id",
+        "--launch-cmd-sha256",
+        "--workload-digest",
+        "--overlay-sha256",
+        "--evidence-rev",
+    )
+    required_fc_leaves = ("factors", "record", "list", "show", "serving-accept")
+    for flag in required_r49_flags:
+        assert flag in src_skill, f"skills/mindie-swarm/SKILL.md missing R49 flag {flag}"
+    for leaf in required_fc_leaves:
+        assert leaf in src_skill, f"skills/mindie-swarm/SKILL.md missing exp factor-contrast leaf {leaf}"
+    for hid in ALL_HOST_IDS:
+        host_skill = next((GENERATED_ROOT / hid).rglob("mindie-swarm/SKILL.md")).read_text(encoding="utf-8")
+        for flag in required_r49_flags:
+            assert flag in host_skill, f"plugins/generated/{hid} mindie-swarm/SKILL.md missing {flag}"
+        for leaf in required_fc_leaves:
+            assert leaf in host_skill, f"plugins/generated/{hid} mindie-swarm/SKILL.md missing {leaf}"
 
 
 @pytest.mark.tier0

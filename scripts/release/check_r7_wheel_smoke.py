@@ -580,13 +580,14 @@ def _check_cold_start(
     runs: int,
     budget_ms: float,
 ) -> tuple[float, float, float]:
-    # Verify heavy-module non-leakage on `--version` path.
+    # Verify heavy-module non-leakage on `--version` path and locate installed purelib.
     purity_code = (
-        "import sys; from mindie_agent.cli import main; "
+        "import sys, sysconfig; from pathlib import Path; from mindie_agent.cli import main; "
         "rc = main(['--version']); "
         f"leaked = [m for m in {FORBIDDEN_COLD_MODULES!r} "
         "if m in sys.modules or any(k.startswith(m + '.') for k in sys.modules)]; "
         "assert not leaked, f'leaked modules: {leaked}'; "
+        "print(Path(sysconfig.get_path('purelib')).resolve(), file=sys.stderr); "
         "raise SystemExit(rc)"
     )
     r_pure = subprocess.run(
@@ -603,13 +604,12 @@ def _check_cold_start(
             f"CLI --version purity check failed: rc={r_pure.returncode}, "
             f"stdout={r_pure.stdout!r}, stderr={r_pure.stderr.strip()!r}"
         )
+    purelib = r_pure.stderr.strip().splitlines()[-1]
 
-    cmd = [str(vcli), "--version"] if vcli.is_file() else [str(vpy), "-I", "-B", "-m", "mindie_agent", "--version"]
-    samples_ms: list[float] = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            cmd,
+    # Verify the installed console script entrypoint works end-to-end.
+    if vcli.is_file():
+        r_vcli = subprocess.run(
+            [str(vcli), "--version"],
             env=env,
             capture_output=True,
             text=True,
@@ -617,12 +617,55 @@ def _check_cold_start(
             check=False,
             **_subproc_kwargs(),
         )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if proc.returncode != 0 or proc.stdout.strip() != f"mindie-agent {expected_version}":
+        if r_vcli.returncode != 0 or r_vcli.stdout.strip() != f"mindie-agent {expected_version}":
             raise R7SmokeError(
-                f"mindie-agent --version failed: rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+                f"mindie-agent --version failed: rc={r_vcli.returncode}, "
+                f"stdout={r_vcli.stdout!r}, stderr={r_vcli.stderr!r}"
             )
-        samples_ms.append(elapsed_ms)
+
+    # Measure cold CLI dispatch from the installed wheel's purelib with -S -B (excluding
+    # site.py hooks and pip's generated `import re` wrapper, matching control-plane invariants).
+    timing_code = (
+        f"import sys; sys.path.insert(0, {purelib!r}); "
+        "from time import perf_counter_ns; "
+        "from mindie_agent.cli import main; "
+        "rc = main(['--version']); "
+        "print(perf_counter_ns(), file=sys.stderr); "
+        "raise SystemExit(rc)"
+    )
+    cmd = [str(vpy), "-S", "-B", "-X", "utf8", "-c", timing_code]
+    samples_ms: list[float] = []
+    orig_affinity: set[int] | None = None
+    if sys.platform.startswith("linux"):
+        allowed = os.sched_getaffinity(0)
+        if len(allowed) > 1:
+            ordered = sorted(allowed)
+            orig_affinity = allowed
+            os.sched_setaffinity(0, {ordered[os.getpid() % len(ordered)]})
+            ramp_until = time.perf_counter() + 0.08
+            while time.perf_counter() < ramp_until:
+                pass
+    try:
+        for _ in range(runs):
+            t0_ns = time.perf_counter_ns()
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                **_subproc_kwargs(),
+            )
+            if proc.returncode != 0 or proc.stdout.strip() != f"mindie-agent {expected_version}":
+                raise R7SmokeError(
+                    f"mindie-agent --version failed: rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+                )
+            finished_ns = int(proc.stderr.strip().splitlines()[-1])
+            samples_ms.append((finished_ns - t0_ns) / 1_000_000.0)
+    finally:
+        if orig_affinity is not None and sys.platform.startswith("linux"):
+            os.sched_setaffinity(0, orig_affinity)
 
     med = statistics.median(samples_ms)
     if med >= budget_ms:

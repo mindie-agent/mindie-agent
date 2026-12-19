@@ -378,6 +378,85 @@ def _json_bytes(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+_RAW_DUMP_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".npu-rep",
+        ".bin",
+        ".elf",
+        ".so",
+        ".o",
+        ".dump",
+        ".om",
+        ".cce",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".npy",
+        ".npz",
+        ".pt",
+        ".pth",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".zip",
+        ".core",
+    }
+)
+_RAW_DUMP_NAME_RE = re.compile(
+    r"^(?:exception_info(?:\.|$)|aicore_dump|aiv_dump|device_dump|asys_output_|core\.)",
+    re.IGNORECASE,
+)
+_RAW_DUMP_DIR_NAMES: frozenset[str] = frozenset({"data-dump", "data_dump", "aicore_error", "extra-info"})
+_RAW_DUMP_CONTENT_RE = re.compile(
+    r"(?:Begin\s+to\s+dump\s+callback\s+exception|"
+    r"exception\s+info\s+dump\s+args\s+data|"
+    r"AICORE_ERR_OCCUR_OST|"
+    r"The\s+extend\s+info:\s*errcode\s*:|"
+    r"\b(?:ifu|ccu|biu|mte|cube|vec|sc|su|l1)\s+error\s+info\s*:|"
+    r"\baicore_error_code\s*[:=]|"
+    r"={5}\s*npu_check\s+summary\s*={5}|"
+    r"={5,}\s*NPU-CHECK\b)",
+    re.IGNORECASE,
+)
+
+
+def _reject_raw_business_or_device_dump(path: Path, raw: bytes, *, label: str) -> None:
+    """Enforce Plan §1 boundary #2: ``mindie diag`` NEVER parses raw business or device dumps."""
+    suffix = path.suffix.lower()
+    if suffix in _RAW_DUMP_SUFFIXES:
+        raise ValueError(
+            f"mindie diag refuses raw business/device dump file ({suffix}) for {label}; "
+            "inspect raw dumps with 'mindie dbg exception' or 'mindie dbg triage' and attach only sanitized summaries"
+        )
+    if _RAW_DUMP_NAME_RE.match(path.name) or any(part.lower() in _RAW_DUMP_DIR_NAMES for part in path.parts):
+        raise ValueError(
+            f"mindie diag refuses raw business/device dump artifact for {label}; "
+            "inspect raw dumps with 'mindie dbg exception' or 'mindie dbg triage' and attach only sanitized summaries"
+        )
+    head = raw[:8192]
+    is_safetensors_binary = (
+        len(head) >= 10
+        and head[8:9] == b"{"
+        and 2 <= int.from_bytes(head[:8], "little") <= 100_000_000
+    )
+    if (
+        head.startswith((b"\x7fELF", b"\x1f\x8b", b"PK\x03\x04", b"SQLite format 3\x00"))
+        or (len(head) >= 265 and head[257:262] == b"ustar")
+        or is_safetensors_binary
+        or b"\x00" in head
+    ):
+        raise ValueError(
+            f"mindie diag refuses binary/raw device dump payload for {label}; "
+            "inspect raw dumps with 'mindie dbg exception' or 'mindie dbg triage' and attach only sanitized summaries"
+        )
+    sample_text = raw[:65536].decode("utf-8", errors="replace")
+    if _RAW_DUMP_CONTENT_RE.search(sample_text):
+        raise ValueError(
+            f"mindie diag refuses raw Ascend device exception/register dump text for {label}; "
+            "run 'mindie dbg exception' or 'mindie dbg triage' and pass only sanitized summaries or incident IDs"
+        )
+
+
 def _load_redacted_attachment(
     raw_path: Path | str,
     *,
@@ -385,6 +464,7 @@ def _load_redacted_attachment(
     max_bytes: int,
 ) -> dict[str, object]:
     path, raw = _read_bundle_input(raw_path, max_bytes=max_bytes, label="--file/--include-file")
+    _reject_raw_business_or_device_dump(path, raw, label="--file/--include-file")
     # Discard a partial last line before projection so no identifier is split at the read cap.
     truncated = len(raw) > max_bytes
     if truncated:
@@ -438,12 +518,18 @@ def _load_redacted_triage_input(
         label = "<inline>"
     else:
         path, raw = _read_bundle_input(raw_spec, max_bytes=max_bytes, label="--from-triage")
+        _reject_raw_business_or_device_dump(path, raw, label="--from-triage")
         if len(raw) > max_bytes:
             raise ValueError("--from-triage input exceeds the attachment byte budget")
         raw_text = raw.decode("utf-8", errors="replace")
         label = redact_diagnostic_basename(path.name)
     if len(raw_text.encode("utf-8")) > max_bytes:
         raise ValueError("--from-triage input exceeds the attachment byte budget")
+    if "\x00" in raw_text[:8192] or _RAW_DUMP_CONTENT_RE.search(raw_text[:65536]):
+        raise ValueError(
+            "mindie diag refuses raw Ascend device exception/register dump text for --from-triage; "
+            "run 'mindie dbg exception' or 'mindie dbg triage' and pass only sanitized summaries or incident IDs"
+        )
 
     try:
         parsed = json.loads(raw_text)

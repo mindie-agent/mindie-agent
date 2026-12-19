@@ -165,6 +165,7 @@ _DIFFUSION_MOD = "mindie_agent.sim.frontend.diffusion"
 # The spine publishes the same callable at runtime. The implementation owns
 # its type, since the hub has no explicit type-level re-export.
 if TYPE_CHECKING:
+    from mindie_agent.sim.hub.evaluator import _AccelStatusObserver
     from mindie_agent.sim.prediction.operator_analysis import implicit_analysis_views
 else:
     from mindie_agent.sim.hub.spine import implicit_analysis_views
@@ -1077,13 +1078,16 @@ def compile_iteration_step(step: ResolvedStep, plans_by_replica: Mapping[int, It
     return compile_logical_step(step, kv_pool_num_blocks=kv_pool_num_blocks, iteration_plans=plans_by_replica)
 
 
-def evaluate_compiled_step(compiled: FrontendCompiledStep) -> FrontendCompiledStep:
+def evaluate_compiled_step(
+    compiled: FrontendCompiledStep, *, accel_observer: Slot[_AccelStatusObserver] = EMPTY_SLOT,
+) -> FrontendCompiledStep:
     """Replay a sealed ``PhysicalKernelPlan`` on the real ``prediction/runtime/Engine``."""
     if compiled.evaluated_origin.present:
         return compiled
     built = compiled.build_result
     spine = CanonicalOriginSpine.from_deployment(built.deployment, deployment_primitives(built.step.scenario))
-    receipt = spine.evaluate(compiled.physical_plan, scope=built.request.scope, reuse_periodic_lowering=True)
+    receipt = spine.evaluate(compiled.physical_plan, scope=built.request.scope, reuse_periodic_lowering=True,
+                             accel_observer=accel_observer)
     return replace(compiled, evaluated_origin=Slot.of(receipt))
 
 

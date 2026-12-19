@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import replace
 from fractions import Fraction
 from functools import lru_cache
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
@@ -51,11 +52,12 @@ def _decode_req(dp: int = 1) -> DecodeRequest:
     return DecodeRequest(bs=dp, ctx=16)
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=8)
 def _dense_case(
     quant: str, *, layers: int = 2, tp: int = 1, dp: int = 1, capture: str = "full", hardware: str = "A5",
+    hccl_mode: Literal["AIV", "CCU_SCHED", "AI_CPU"] | None = None,
 ) -> SimulationSpec:
-    return build_modeling_spec(
+    spec = build_modeling_spec(
         "qwen3-32b",
         hardware,
         layers=layers,
@@ -66,13 +68,15 @@ def _dense_case(
         concurrency=dp if dp > 1 else None,
         admission_mode=_PROBE,
     )
+    return spec.with_env(hccl_op_expansion_mode=hccl_mode) if hccl_mode is not None else spec
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=8)
 def _compiled(
     quant: str, *, layers: int = 2, tp: int = 1, dp: int = 1, capture: str = "full", hardware: str = "A5",
+    hccl_mode: Literal["AIV", "CCU_SCHED", "AI_CPU"] | None = None,
 ) -> tuple[LogicalModelGraph, PhysicalKernelPlan, modeling.ModelingExecution]:
-    spec = _dense_case(quant, layers=layers, tp=tp, dp=dp, capture=capture, hardware=hardware)
+    spec = _dense_case(quant, layers=layers, tp=tp, dp=dp, capture=capture, hardware=hardware, hccl_mode=hccl_mode)
     compiled = compile_modeling_step(spec, _decode_req(dp))
     graph, plan = compiled.logical_graph, compiled.physical_plan
     _, execution = record_plan_execution(plan, "model")
@@ -104,8 +108,8 @@ def _degraded_table() -> PrimitiveTable:
 
 def test_quantization_workload_drop_beats_baseline_fixed_bound_without_false_pruning() -> None:
     """Invariant 1 (quantization): w4a4_mxfp4 beats bf16 fixed-work L_hw; retained bounds never prune it."""
-    g_bf16, p_bf16, ex_bf16 = _compiled("bf16", layers=2, tp=1)
-    g_fp4, p_fp4, ex_fp4 = _compiled("w4a4_mxfp4", layers=2, tp=1)
+    g_bf16, p_bf16, ex_bf16 = _compiled("bf16", layers=10, tp=1)
+    g_fp4, p_fp4, ex_fp4 = _compiled("w4a4_mxfp4", layers=10, tp=1)
     bf16_fixed_lb, fp4_span = modeling.build_bounds(ex_bf16).l_hw_global_ns, ex_fp4.trace.span_ns
     assert bf16_fixed_lb > fp4_span > 0
 
@@ -134,7 +138,7 @@ def test_quantization_workload_drop_beats_baseline_fixed_bound_without_false_pru
 
 def test_fusion_and_topology_workload_changes_cannot_inherit_old_fixed_bound() -> None:
     """Invariant 1 (fusion & topology): resident fusion, compare_modeling and TP/DP swap never falsely prune."""
-    graph, plan, base = _compiled("bf16", layers=1, tp=2, capture="none")
+    graph, plan, base = _compiled("bf16", layers=1, tp=2, capture="none", hccl_mode="AIV")
     first, second = plan.kernels_by_rank[0][1][:2]
     pair_keys = (first.occurrence_key, second.occurrence_key)
     sealed = tuple(
@@ -159,7 +163,7 @@ def test_fusion_and_topology_workload_changes_cannot_inherit_old_fixed_bound() -
     assert cmp.baseline.resident.present and trial.step.span_ns < cmp.baseline.span_ns
     assert not trial.decision.prunable and not trial.decision.conditionally_prunable
 
-    _, plan_dp2, ex_dp2 = _compiled("bf16", layers=1, tp=1, dp=2, capture="none")
+    _, plan_dp2, ex_dp2 = _compiled("bf16", layers=1, tp=1, dp=2, capture="none", hccl_mode="AIV")
     assert modeling.build_bounds(ex_dp2).l_hw_global_ns > base.trace.span_ns > 0
     all_dp2 = tuple(leaf.program.occurrence_key for leaf in ex_dp2.trace.leaves)
     with pytest.raises(ModelingError, match="decision_trial_(workload|environment)_mismatch"):

@@ -17,6 +17,7 @@ from itertools import pairwise
 import pytest
 from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.core.memo_scope import memoized_operation
 from mindie_agent.sim.hub.evaluator import (
     _bind_l2_reads,
     _residency_access,
@@ -26,7 +27,12 @@ from mindie_agent.sim.hub.evaluator import (
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.roofline import dram_service, kernel_roofline, step_roofline
+from mindie_agent.sim.hub.roofline import (
+    SettledAccessService,
+    dram_service,
+    kernel_roofline,
+    step_roofline,
+)
 from mindie_agent.sim.ir.bindings import (
     DTypeCode,
     FabricPortKey,
@@ -325,6 +331,29 @@ def test_public_replay_charges_rtt_on_first_blocking_miss(monkeypatch):
         engine.close()
 
 
+@memoized_operation
+def test_stage_attribution_uses_settled_service_and_current_rates():
+    hw = _overlay(_hardware(), (("mte2_aiv", 1e9), ("l2", 1e9)))
+    faster_l2 = _overlay(hw, (("mte2_aiv", 1e9), ("l2", 4e9)))
+    op = _op()
+    stage = _read("addressed", 1024)
+    source = Slot.of(_source(op, hw, (stage,)))
+    service = SettledAccessService(executions=1)
+    settled = {(id(stage), id(stage.hbm_accesses[0])): service}
+
+    def bound(hardware, hits):
+        service.l2_hit_bytes = hits
+        service.dram_bytes = service.miss_copy_bytes = 1024 - hits
+        row, _ = kernel_roofline(op, hardware, 0, 1.024, source, settled_accesses=settled)
+        return row.bound_type
+
+    assert bound(hw, 0) == "hbm"
+    assert bound(hw, 1024) == "l2"
+    assert bound(hw, 640) == "l2"
+    assert bound(faster_l2, 640) == "hbm"
+    assert bound(hw, 0) == "hbm"
+
+
 @pytest.mark.parametrize("on_copy", (False, True))
 def test_copy_pipe_and_shared_l2_agree_with_roofline(on_copy):
     hw = _overlay(_hardware(), (("mte2_aiv", 1e9), ("l2", 1e9)))
@@ -423,7 +452,11 @@ def test_grouped_dequant_emits_separate_parameters_and_output_scale():
                             grouped=Slot.of(GroupedMatrixParams(group_rows=(16,), group_list=(16,))))
     names = ("x", "group_list", "activation_scale", "weight_scale", "bias")
     op = _op("dequant", family="grouped_moe", impl=symbols.DequantSwigluQuant, symbol=symbols.DequantSwigluQuant,
-             spec=spec, inputs=tuple(_port(name, 256) for name in names),
+             spec=spec,
+             inputs=tuple(
+                 replace(_port(name, 256), dtype=DTypeCode.INT64) if name == "group_list" else _port(name, 256)
+                 for name in names
+             ),
              outputs=(_port("output", 256), _port("output_scale", 64)))
     leaf = GroupedMoeKernel().build_program(op, hw)
     reads = {access.operand_port.value.value for stage, _ in leaf.stage_runs()

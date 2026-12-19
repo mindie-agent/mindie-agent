@@ -10,11 +10,14 @@
 
 """Single-execution causal evidence tests using the Engine and sealed plans."""
 
+import sys
+from types import FrameType
+
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
-from mindie_agent.sim.hub.evaluator import evaluate_recorded_plan
+from mindie_agent.sim.hub.evaluator import evaluate_physical_plan, evaluate_recorded_plan
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.total_values import JsonObject, Slot
 from mindie_agent.sim.modeling import (
     ModelingReplay,
     build_modeling_report,
@@ -56,6 +59,41 @@ def test_recording_is_opt_in_and_complete() -> None:
     assert recorded.span_ns == 3_000_000
     with pytest.raises(ExecutionError, match="fresh_engine"):
         engine.enable_execution_recording()
+
+
+def test_replay_ownership_survives_observer_failure_and_recording_handoff() -> None:
+    spec = build_modeling_spec(
+        "qwen3-32b", "A3", layers=1, tp=2, quant="bf16",
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
+    plan = compile_modeling_step(spec, make_step_workload("decode", batch=1, context=16)).physical_plan
+    released: list[Engine] = []
+
+    def observe(frame: FrameType, event: str, _value: object) -> None:
+        if event == "call" and frame.f_code is Engine.close.__code__:
+            released.append(frame.f_locals["self"])
+
+    def stop_after_advance(status: JsonObject) -> None:
+        assert "native_steps" in status and "python_steps" in status
+        raise ValueError("observer stopped")
+
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        normal = evaluate_physical_plan(plan)
+        assert len(released) == 1
+        with pytest.raises(ValueError, match="observer stopped"):
+            evaluate_physical_plan(plan, accel_observer=Slot.of(stop_after_advance))
+        assert len(released) == 2
+        recorded, engine, _ = evaluate_recorded_plan(plan)
+        try:
+            assert engine not in released
+            assert engine.execution_trace().span_ns == recorded.summary.step_span_ns == normal.summary.step_span_ns
+        finally:
+            engine.close()
+        assert len(released) == len(set(map(id, released))) == 3
+    finally:
+        sys.setprofile(previous)
 
 
 def test_evaluator_records_the_actual_plan() -> None:
@@ -122,3 +160,21 @@ def test_complete_recorded_rows(
     assert report.t_sim_ns == receipt.summary.step_span_ns
     assert report.t_sim_ns == spine.evaluate(plan, compiled.compiled.build_result.request.scope).summary.step_span_ns
     assert check_bounds(execution, report.bounds)
+
+
+def test_multi_layer_moe_recording_retains_every_grant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The per-owner stream for this plan used to exhaust its 16 MiB budget."""
+    spec = build_modeling_spec("qwen4-35b-a3b", "A5", layers=8, tp=2, ep=2)
+    compiled = compile_modeling_step(spec, make_step_workload("decode", batch=8, context=4096))
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "c")
+    receipt, engine, table = evaluate_recorded_plan(compiled.physical_plan)
+    try:
+        execution = capture_execution(engine, primitive_table=table)
+        assert engine.accel_status()["obs_overflow_count"] == 0
+        assert engine.accel_status()["native_steps"] != 0
+    finally:
+        engine.close()
+    report = build_modeling_report(execution)
+    assert report.t_sim_ns == receipt.summary.step_span_ns
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
+    assert build_modeling_report(execution) == report

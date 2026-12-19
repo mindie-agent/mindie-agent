@@ -15,11 +15,17 @@ from dataclasses import replace
 import pytest
 from mindie_agent.sim.ir.bindings import ModelingError
 from mindie_agent.sim.ir.hbm import hbm_row_times
-from mindie_agent.sim.ir.leaf_program import LeafStageSpec, ResourceWorkTerms, StageRole
+from mindie_agent.sim.ir.leaf_program import (
+    ComputePrecision,
+    LeafStageSpec,
+    ResourceWorkTerms,
+    StageRole,
+)
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.modeling import (
     Bottleneck,
     ModelingExecution,
+    build_bounds,
     build_device_problem,
     build_modeling_report,
     capture_execution,
@@ -27,6 +33,7 @@ from mindie_agent.sim.modeling import (
     solve_checked_critical_path,
 )
 from mindie_agent.sim.prediction.runtime import Engine, HbmBusSpec, Resource
+from mindie_agent.sim.prediction.runtime.accel_bridge import trace_paths_native
 from mindie_agent.sim.primitives import PrimitiveTable, load_primitives
 
 
@@ -127,7 +134,7 @@ def test_two_direction_bus_and_turnaround(table: PrimitiveTable, alpha: float, r
 
 
 @pytest.mark.parametrize("precision", ["mxfp4", "fp4_e2m1", "hifloat8", "int4"])
-def test_precision_resolves_its_own_cube_mode(precision: str) -> None:
+def test_precision_resolves_its_own_cube_mode(precision: ComputePrecision) -> None:
     table = load_primitives("Ascend910_9382" if precision == "int4" else "Ascend950DT_9582")
     mode = "mxfp4" if precision == "fp4_e2m1" else precision
     rate = table.certified_upper_capacity("P06_mmad", "cube_only_rate", mode=Slot.of(mode))
@@ -166,6 +173,28 @@ def test_sub_nanosecond_stages_aggregate_before_rounding(table: PrimitiveTable) 
     assert dict(report.attribution.by_resource_ns)[Bottleneck.CUBE] == 4
 
 
+def test_mixed_denominators_are_rounded_once_per_row(table: PrimitiveTable) -> None:
+    engine = _engine(Resource("simt", 1.0))
+    term = engine.submit("first", {"simt": 0.125e-6})
+    for demand in (0.375e-6, 0.2e-6, 0.3e-6):
+        term = engine.submit("fraction", {"simt": demand}, after=term)
+    execution = _capture(engine, table)
+    assert build_bounds(execution).resources[0].installed_ns == 1
+
+
+def test_same_demand_keeps_distinct_cap_and_placement_quanta(table: PrimitiveTable) -> None:
+    engine = _engine(Resource("simt", 4.0, units=4))
+    first = engine.submit("capped", {"simt": 1.0}, placement={"simt": (0, 1)}, caps={"simt": 1.0})
+    second = engine.submit("half", {"simt": 1.0}, placement={"simt": (0, 1)}, caps={"simt": 4.0}, after=first)
+    end = engine.submit("full", {"simt": 1.0}, caps={"simt": 4.0}, after=second)
+    engine.set_execution_terminals((end,))
+    execution = _capture(engine, table)
+    assert execution.tasks is execution.trace.tasks
+    bounds = build_bounds(execution)
+    assert bounds.critical_path_ns == 1_750_000
+    assert bounds.resources[0].installed_ns == 750_000
+
+
 def test_device_problem_excludes_delays_and_cross_rank_serialization(table: PrimitiveTable) -> None:
     first_row, peer_row = "die:0:scalar", "die:1:scalar"
     engine = _engine(Resource(first_row, 1.0), Resource(peer_row, 1.0))
@@ -183,3 +212,35 @@ def test_device_problem_excludes_delays_and_cross_rank_serialization(table: Prim
     with pytest.raises(ModelingError, match="device_work_missing"):
         build_device_problem(execution, device_ranks=(3,))
     engine.close()
+
+
+def test_trace_paths_preserve_fifo_ties_and_arbitrary_precision(
+    table: PrimitiveTable, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _engine(Resource("cube", 1.0))
+    try:
+        first = engine.submit("first", latency=1.0)
+        child = engine.submit("child", latency=1.0, after=first)
+        other = engine.submit("other", latency=2.0)
+        end = engine.submit("end", latency=1.0, after=(child, other))
+        engine.advance()
+        trace = engine.execution_trace()
+    finally:
+        engine.close()
+    # A valid topological order can differ from the FIFO order of ready nodes.
+    events = first, child, other, end
+    indexed = {task.sequence: task for task in trace.tasks}
+    tasks = tuple(indexed[event.sequence] for event in events)
+    execution = ModelingExecution(replace(trace, tasks=tasks), table)
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
+    reference = build_bounds(execution)
+    assert reference.critical_task_ids == (other.sequence, end.sequence)
+    monkeypatch.setenv("MINDIE_SIM_ACCEL", "c")
+    assert build_bounds(execution) == reference
+    indices = {task.sequence: i for i, task in enumerate(tasks)}
+    zero = (0,) * len(tasks)
+    assert trace_paths_native(tasks, indices, zero, zero).value == (0, (first.sequence,), 0)
+    assert trace_paths_native(tasks, indices, (1, 1, 2, 1), (1, 4, 2, 1)).value == (
+        3, (other.sequence, end.sequence), 6,
+    )
+    assert not trace_paths_native(tasks, indices, zero, (0, 0, 0, 1 << 64)).present

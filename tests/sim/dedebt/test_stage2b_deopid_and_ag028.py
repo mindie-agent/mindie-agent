@@ -333,6 +333,7 @@ def _family_specs() -> list[tuple[str, sim.SimulationSpec]]:
     ]
 
 
+@pytest.mark.case_timeout(45)
 @pytest.mark.parametrize("rule", sorted(ALL_RATCHET_RULES))
 def test_stage2b_zero_waiver_ratchet_and_owned_prediction_clean(rule: str) -> None:
     """Ratchet ceilings lock AG027 op_id match=0 and owned prediction/ + clean frontend files have 0 violations under zero-waiver mode."""

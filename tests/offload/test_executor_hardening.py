@@ -21,6 +21,7 @@ import shlex
 import shutil
 import stat
 import sys
+import tarfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -40,10 +41,10 @@ from mindie_agent.core.io import sha256_file
 from mindie_agent.offload import executor as ex
 from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
 from mindie_agent.offload.router import RemoteHostCandidate, route_workload
-from mindie_agent.remote import remote_job
 from mindie_agent.remote.api import JobAction, JobLifecycleState, RemoteJobRequest
 from mindie_agent.remote.artifact_stream import ArtifactPushResult
 from mindie_agent.remote.cli import _build_parser as build_remote_parser
+from mindie_agent.remote.ops_exec import remote_job
 from mindie_agent.remote.target import get_job_state, machines_json_path
 
 
@@ -245,9 +246,11 @@ def test_p1_7_background_promotion_recovers_output_when_completed_within_deadlin
     assert receipt.target_key == "build:22:tester:host"
     assert receipt.stdout == "head\n" + "o" * 350_000 + "stdout-tail\n"
     assert receipt.stderr == "e" * 90_000 + "stderr-tail\n"
+    assert receipt.job_id is not None
     state = remote_job(RemoteJobRequest(JobAction.STATUS, target="build", job_id=receipt.job_id))
-    assert not state.is_error and state.payload["state"] == JobLifecycleState.COMPLETED
-    assert get_job_state(receipt.job_id).state is JobLifecycleState.COMPLETED
+    assert not state.is_error and state.payload is not None and state.payload["state"] == JobLifecycleState.COMPLETED
+    saved = get_job_state(receipt.job_id)
+    assert saved is not None and saved.state is JobLifecycleState.COMPLETED
 
 
 @pytest.mark.tier1
@@ -272,12 +275,14 @@ def test_p1_7_background_still_running_at_deadline_returns_unknown_offload_recei
     assert receipt.exit_code == int(ExitCode.UNCERTAIN)
     assert receipt.error_code == "REMOTE_EXEC_BACKGROUNDED"
     job_id = receipt.remote_job_id
-    assert job_id.startswith("job_")
-    assert get_job_state(job_id).target_key == "build:22:tester:host"
+    assert job_id is not None and job_id.startswith("job_")
+    saved = get_job_state(job_id)
+    assert saved is not None and saved.target_key == "build:22:tester:host"
+    assert receipt.error_message is not None
     assert "status=unknown" in receipt.error_message
     assert f"mindie remote job status --job-id {job_id} --target build" in receipt.error_message
     stopped = remote_job(RemoteJobRequest(JobAction.STOP, target="build", job_id=job_id, grace_ms=100))
-    assert not stopped.is_error and stopped.payload["state"] == "killed"
+    assert not stopped.is_error and stopped.payload is not None and stopped.payload["state"] == "killed"
 
 
 @pytest.mark.tier1
@@ -420,7 +425,10 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
     import packaging
     import yaml
 
-    dep_sites = {str(Path(module.__file__).resolve().parent.parent) for module in (yaml, packaging)}
+    dep_sites = set()
+    for module in (yaml, packaging):
+        assert module.__file__ is not None
+        dep_sites.add(str(Path(module.__file__).resolve().parent.parent))
     (base_site / "test-runtime-deps.pth").write_text("\n".join(sorted(dep_sites)) + "\n", encoding="utf-8")
 
     # Install the stale identity in the isolated base interpreter, with no matching build digest.
@@ -569,7 +577,7 @@ def test_p1_6_stale_020_rejected_and_real_isolated_venv_end_to_end(tmp_path: Pat
     )
     assert cache_hit is False
     assert repaired.mode == "wheel_installed"
-    assert Path(repaired.remote_python_bin).is_file()
+    assert repaired.remote_python_bin is not None and Path(repaired.remote_python_bin).is_file()
     assert len(pushed) > pushes_before
 
     # Missing worker entry point MUST fail smoke (never falsely certify!).
@@ -637,8 +645,57 @@ def test_l1_no_pip_engine_archive_closure(tmp_path, engine):
     assert "mindie_agent/contracts/__init__.py" in members
     assert "mindie_agent/core/__init__.py" in members
     assert f"mindie_agent/{engine}/__main__.py" in members
+    metadata = {name for name in members if not name.startswith("mindie_agent/")}
+    assert metadata == ({
+        "mindie_agent-0.2.0.dist-info/entry_points.txt", "mindie_agent-0.2.0.dist-info/METADATA",
+    } if engine == "sim" else set())
     assert all(name == "mindie_agent/__init__.py" or name.split("/")[1] in {"contracts", "core", engine}
-               for name in members)
+               for name in set(members) - metadata)
+
+
+@pytest.mark.tier1
+@pytest.mark.case_timeout(60)
+def test_isolated_sim_bootstrap_survives_wheel_and_no_pip_staging(tmp_path: Path) -> None:
+    package = Path(__file__).resolve().parents[2] / "mindie_agent"
+    wheel, digest = ex.build_pure_python_wheel("mindie-agent", "0.2.0", package, tmp_path)
+    stage = tmp_path / "wheel"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(stage)
+    engine = ex._extract_wheel_engine(wheel, tmp_path / "engine", "sim", digest)
+    tarball = tmp_path / "sim.tar.gz"
+    ex.build_full_package_tarball(engine, tarball, engine="sim")
+    with tarfile.open(tarball) as archive:
+        archive.extractall(tmp_path / "tar", filter="data")
+    check = """
+import importlib.metadata, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root))
+distribution, = importlib.metadata.distributions(path=[str(root)])
+entry, = distribution.entry_points.select(group="mindie_agent.sim.bootstrap", name="builtin")
+from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
+assert type(stack_wire_codec()) is type(entry.load()())
+assert pathlib.Path(sys.modules[entry.module].__file__).is_relative_to(root)
+"""
+    for root in (stage, tmp_path / "tar"):
+        result = run_owned(ProcessSpec(
+            argv=(sys.executable, "-I", "-c", check, str(root)), deadline=Deadline.from_timeout(20),
+        ))
+        assert result.exit_code == 0, result.stderr
+
+
+def test_offload_digest_binds_the_sim_registration(tmp_path: Path) -> None:
+    repo = _make_unified_source_tree(tmp_path / "repo")
+    protocol = repo / "mindie_agent/sim/ir/stack_protocol.py"
+    protocol.parent.mkdir()
+    protocol.write_bytes(b"")
+    manifest = repo / "pyproject.toml"
+    with pytest.raises(ex.WheelSyncError, match="mindie_agent.sim.bootstrap"):
+        ex._compute_local_package_tree_digest("mindie-sim", source_root=repo)
+    with manifest.open("a", encoding="utf-8") as out:
+        out.write('[project.entry-points."mindie_agent.sim.bootstrap"]\nbuiltin = "mindie_agent.sim.api:first"\n')
+    first = ex._compute_local_package_tree_digest("mindie-sim", source_root=repo)
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace(":first", ":second"), encoding="utf-8")
+    assert ex._compute_local_package_tree_digest("mindie-sim", source_root=repo) != first
 
 
 def test_l1_no_pip_prefers_verified_wheel_engine_members(tmp_path):
@@ -757,7 +814,7 @@ def test_local_offload_reports_timeout_after_successful_child_exit(tmp_path: Pat
     assert receipt.exit_code == int(ExitCode.RUNTIME_ERROR)
     assert receipt.error_code == "TIMEOUT"
     assert receipt.receipt_warning == "child_exit_code=0"
-    assert "child exited" in receipt.stdout_text
+    assert receipt.stdout_text is not None and "child exited" in receipt.stdout_text
     assert not output.exists()
 
 

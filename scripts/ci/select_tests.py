@@ -236,12 +236,63 @@ def select_tests(
 
     for rel in changed:
         if rel in {
-            "mindie_agent/contracts/kernel.py", "mindie_agent/integrations/kernel_bridge.py",
-            "mindie_agent/cli/kernel.py", "mindie_agent/exp/ledger.py",
+            "mindie_agent/contracts/kernel.py", "mindie_agent/contracts/jit.py",
+            "mindie_agent/contracts/hw_probe.py", "mindie_agent/contracts/tiling_meta.py",
+            "mindie_agent/contracts/comm_fusion.py",
+            "mindie_agent/contracts/factor_contrast.py",
+            "mindie_agent/integrations/kernel_bridge.py",
+            "mindie_agent/cli/kernel.py", "mindie_agent/cli/kernel_jit.py",
+            "mindie_agent/cli/kernel_comm.py", "mindie_agent/cli/kernel_requests.py",
+            "mindie_agent/exp/ledger.py", "mindie_agent/exp/factor_contrast.py",
             "scripts/ci/cann_license_firewall.json",
-        } or rel.startswith("mindie_agent/kernel/"):
+            "scripts/ci/check_native_sku_constants.py",
+        } or rel.startswith("mindie_agent/kernel/") or rel.endswith((".hpp", ".cpp")):
             add("tests/kernel/")
             add("tests/exp/test_device_elf.py")
+            if rel in {
+                "mindie_agent/contracts/factor_contrast.py",
+                "mindie_agent/exp/factor_contrast.py",
+                "mindie_agent/exp/ledger.py",
+            }:
+                add("tests/exp/")
+            if rel.endswith("cycle_timer.hpp"):
+                add("tests/profiler/test_op_pipe.py")
+            sku_cmd = "python3 scripts/ci/check_native_sku_constants.py --self-test"
+            if (resolved / "scripts/ci/check_native_sku_constants.py").is_file() and sku_cmd not in extra_commands:
+                extra_commands.append(sku_cmd)
+        if rel in {
+            "scripts/ci/check_live_npu_matrix.py",
+            "scripts/ci/run_live_npu_pytest.py",
+            "tests/live_npu_surface_matrix.json",
+            "tests/live_npu_future_surfaces.json",
+            "tests/conftest.py",
+        }:
+            add("tests/gates/test_live_npu_surface_matrix.py")
+            if rel == "scripts/ci/run_live_npu_pytest.py":
+                add("tests/scripts/test_run_live_npu_pytest_unit.py")
+            if rel == "tests/conftest.py":
+                add("tests/core/test_pytest_case_timeout.py")
+        if (
+            rel.startswith(("mindie_agent/_guides/", "skills/", "plugins/", "docs/cli-and-mcp"))
+            or rel in {
+                "mindie_agent/install/plugins_gen.py",
+                "mindie_agent/core/cli_validators.py",
+                "mindie_agent/cli/kernel_requests.py",
+                "mindie_agent/debugger/cli.py",
+                "scripts/ci/check_surface_alignment.py",
+                "tests/live_npu_surface_matrix.json",
+            }
+        ):
+            add("tests/gates/test_surface_alignment.py")
+            add("tests/install/test_plugins_gen_manifest.py")
+            if tier in {"standard", "full"}:
+                add("tests/cli/test_cli_tree_contract.py")
+            sa_cmd = "python3 scripts/ci/check_surface_alignment.py --self-test"
+            if (resolved / "scripts/ci/check_surface_alignment.py").is_file() and sa_cmd not in extra_commands:
+                extra_commands.append(sa_cmd)
+        if rel == "mindie_agent/integrations/profile_analysis.py":
+            add("tests/integrations/test_profile_placement.py")
+            add("tests/profiler/test_op_pipe.py")
         formal_change = rel.startswith(("formal/", "docs/architecture/mindie-sim-closure-spec",
                                         "tests/sim/spec_oracle/")) or rel == "scripts/check_lean_no_sorry.py"
         sim_change = rel.startswith("mindie_agent/sim/")

@@ -25,7 +25,7 @@ import json
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import Generic, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, cast
 
 from mindie_agent.core.outcome import (
     Deadline,
@@ -37,7 +37,9 @@ from mindie_agent.core.outcome import (
     SubmissionState,
     normalize_exit_code,
 )
-from mindie_agent.core.platform import PlatformKind
+
+if TYPE_CHECKING:
+    from mindie_agent.core.platform import PlatformKind
 
 __all__ = (
     "CancellationToken",

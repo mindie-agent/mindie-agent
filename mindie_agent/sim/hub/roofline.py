@@ -17,10 +17,11 @@ from fractions import Fraction
 from functools import lru_cache
 from math import ceil, inf, isfinite
 from types import MappingProxyType
-from typing import Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
 from mindie_agent.contracts.ir.hardware import hbm_service_time
+from mindie_agent.core.memo_scope import IdentityKey, ScopedMemo
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import (
     FabricPortKey,
@@ -304,6 +305,42 @@ def _hw_scheduled_pipe_tables(
     return MappingProxyType(rates), modes, vector_rate
 
 
+class _PipeContext(NamedTuple):
+    hardware: IdentityKey[ResolvedHardwareEnv]
+    aic_units: int
+    aiv_units: int
+    bus_policy: str
+    vector_core: bool
+    barrier: bool
+    link_group: bool
+    collective_sync: bool
+    link_rate: float
+
+
+_AdmittedBytes: TypeAlias = tuple[tuple[float, float, float], ...]
+_StageTimes: TypeAlias = tuple[float, float, float, float, float]
+_ServiceKey: TypeAlias = tuple[_PipeContext, LeafStageSpec, int, _AdmittedBytes]
+_STAGE_TIMES = ScopedMemo[_ServiceKey, _StageTimes]()
+_STAGE_MEMO_LIMIT = 16384
+
+
+def _admitted_bytes(
+    stage: LeafStageSpec, settled_accesses: Mapping[LeafAccessKey, SettledAccessService] | None,
+) -> _AdmittedBytes:
+    """Snapshot actual per-execution service before reusing a stage projection."""
+    if not stage.hbm_accesses:
+        return ()
+    values: list[tuple[float, float, float]] = []
+    for access in stage.hbm_accesses:
+        settled = settled_accesses.get((id(stage), id(access))) if settled_accesses else None
+        if settled:
+            values.append((settled.dram_bytes / settled.executions, settled.l2_hit_bytes / settled.executions,
+                           settled.miss_copy_bytes / settled.executions))
+        else:
+            values.append((access.dram_service_bytes, access.hit_bytes, access.miss_bytes))
+    return tuple(values)
+
+
 def _scheduled_pipe_times_us(
     kernel: PhysicalKernelOp, leaf: LeafExecutionProgram, hw: ResolvedHardwareEnv, floors: Mapping[BoundType, float],
     group: HcclCommGroup | None, link_pipe: Literal["link", "host_dma"],
@@ -362,8 +399,14 @@ def _scheduled_pipe_times_us(
         isinstance(kernel.spec, CollectiveKernelSpec)
         or (isinstance(kernel.spec, VectorNormKernelSpec) and kernel.abi_binding.implementation_id == "allreduce")
     )
-    for stage, repeats, owners in leaf.service_runs():
-        count = repeats * owners
+    context = _PipeContext(
+        IdentityKey(hw), len(leaf.stream_overlap.aic_core_partition), len(leaf.stream_overlap.aiv_core_partition),
+        leaf.hbm_bus_policy, leaf.core_type == "AIV", kernel.family == "barrier",
+        group is not None, collective_sync, link_rate,
+    )
+    cache = _STAGE_TIMES.table()
+
+    def project(stage: LeafStageSpec, owners: int, admitted: _AdmittedBytes) -> _StageTimes:
         work = stage.work
         vector = pipe_time(stage, work.vector_time_us(peaks) * vector_rate / US_PER_MS, "aiv")
         cube = pipe_time(stage, sum(flops / (hw.native_cube_peak_tflops(dtype) * _TFLOPS_TO_OPS_PER_MS)
@@ -387,19 +430,14 @@ def _scheduled_pipe_times_us(
         if stage.hbm_accesses:
             read = write = 0.0
             copy_bytes: defaultdict[str, float] = defaultdict(float)
-            for access in stage.hbm_accesses:
-                settled = settled_accesses.get((id(stage), id(access))) if settled_accesses else None
-                # Compressed stage runs share the mean service of their actual admissions.
-                dram = settled.dram_bytes / settled.executions if settled else access.dram_service_bytes
+            for access, (dram, hit, miss) in zip(stage.hbm_accesses, admitted, strict=True):
                 if access.direction == "read":
                     read += dram
                 else:
                     write += dram
-                hit = settled.l2_hit_bytes / settled.executions if settled else access.hit_bytes
                 if not (access.l2_bypass or access.l2_hits_on_copy_pipe):
                     hits += hit
                 if access.copy_pipe != "fixpipe":
-                    miss = settled.miss_copy_bytes / settled.executions if settled else access.miss_bytes
                     # Attribute warm service to shared L2 when it has its own row.
                     copy_bytes[access.copy_pipe] += miss + (hit if access.l2_hits_on_copy_pipe else 0)
             copy_us = max((pipe_time(stage, amount, pipe) for pipe, amount in copy_bytes.items()), default=0.0)
@@ -431,12 +469,14 @@ def _scheduled_pipe_times_us(
                 port_rates[row] = binding.port_rate or port_rate(port)
             elif term.pipe in {"hccl_tx", "hccl_rx", "switch_plane"}:
                 port_work[term.pipe] += term.amount
+                port_rates.setdefault(term.pipe, link_rate)
         for port_term in work.fabric_work:
             row = port_term.port.engine_resource_name
             port_work[row] += port_term.byte_count
             port_rates[row] = next(iter(port_term.explicit_bytes_per_ms), port_rate(port_term.port))
         if work.hccl_bytes:
             port_work["hccl"] += work.hccl_bytes
+            port_rates.setdefault("hccl", link_rate)
         local_memory = (stage.hbm_accesses or read or write or hits
                         or work.mte2_aic_bytes or work.mte2_aiv_bytes or work.mte3_bytes)
         is_fixpipe_setup = stage.stage_role == "fixpipe_setup" or any(
@@ -447,11 +487,12 @@ def _scheduled_pipe_times_us(
             and (collective_sync or stage.stage_role in _LINK_SYNC_ROLES)
             and latency and not (aic or aiv or work.aicpu_ms or local_memory or is_fixpipe_setup)
         )
+        link = 0.0
         if port_work or link_wait:
-            transfer = max((pipe_time(stage, amount, pipe, default_rate=port_rates.get(pipe, link_rate), fabric_pipe=True)
+            transfer = max((pipe_time(stage, amount, pipe, fabric_pipe=True, default_rate=port_rates[pipe])
                             for pipe, amount in port_work.items()), default=0.0)
             # The replay stage completes after both its latency and wire service.
-            link_us += count * max(transfer, latency)
+            link = max(transfer, latency)
         elif fixpipe or is_fixpipe_setup:
             aic += latency
         elif local_memory:
@@ -461,11 +502,24 @@ def _scheduled_pipe_times_us(
         elif aiv or (leaf.core_type == "AIV" and kernel.family != "barrier" and not work.aicpu_ms
                      and stage.stage_role != "launch"):
             aiv += latency
+        l2 = pipe_time(stage, hits, "l2") if leaf.hbm_bus_policy != "l2_bypass" else 0.0
+        return aiv, aic, hbm, l2, link
+
+    for stage, repeats, owners in leaf.service_runs():
+        admitted = _admitted_bytes(stage, settled_accesses)
+        key = context, stage, owners, admitted
+        times = cache.get(key)
+        if times is None:
+            times = project(stage, owners, admitted)
+            if len(cache) < _STAGE_MEMO_LIMIT:
+                cache[key] = times
+        aiv, aic, hbm, l2, link = times
+        count = repeats * owners
         aiv_us += aiv * count
         aic_us += aic * count
         hbm_us += hbm * count
-        if leaf.hbm_bus_policy != "l2_bypass":
-            l2_us += pipe_time(stage, hits, "l2") * count
+        l2_us += l2 * count
+        link_us += count * link
     stage_times: dict[BoundType, float] = {
         "aiv": aiv_us, "aic": aic_us, "hbm": hbm_us, "l2": l2_us, link_pipe: link_us,
     }

@@ -177,6 +177,7 @@ def test_ac13_1_dedup_presubmit_gate_blocks_redundant_burn(tmp_path: Path) -> No
         trials=qualified_trials(fp, retry.exp_id, card_seconds=3),
         conditions=scope, baseline_source_digest=BASELINE, workload_id=WORKLOAD,
         compile_ok=True, oracle_passed=True, generalization_ok=True,
+        build_purpose="release",
     )
     assert receipt.record.gate_verdict.verdict == "supported"
 
@@ -325,6 +326,7 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
         trials=qualified_trials(_fp("opt-a"), "exp-a", (1.10,) * 5),
         baseline_source_digest=BASELINE, workload_id=WORKLOAD,
         compile_ok=True, oracle_passed=True, generalization_ok=True,
+        build_purpose="release",
     ).record
     rec_b = ledger.record_experiment(
         "camp-comp",
@@ -334,6 +336,7 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
         trials=qualified_trials(_fp("opt-b"), "exp-b", (1.12,) * 5),
         baseline_source_digest=BASELINE, workload_id=WORKLOAD,
         compile_ok=True, oracle_passed=True, generalization_ok=True,
+        build_purpose="release",
     ).record
     assert (rec_a.joint_measurement_digest or "").startswith("sha256:")
     assert len(rec_a.joint_measurement_digest or "") == 71
@@ -365,6 +368,7 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
         baseline_source_digest=BASELINE, workload_id=WORKLOAD,
         compile_ok=True, oracle_passed=True, generalization_ok=True,
             joint_measurement_digest=rec_a.joint_measurement_digest,
+            build_purpose="release",
         )
 
     # 3. Fresh joint AB/BA measurement with fresh digest succeeds
@@ -380,6 +384,7 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
         compile_ok=True, oracle_passed=True, generalization_ok=True,
         joint_measurement_digest=fresh_digest,
         ablation_retained=True,
+        build_purpose="release",
     ).record
     assert rec_ab.gate_verdict.verdict == "supported"
     assert rec_ab.gate_verdict.joint_measurement_verified is True
@@ -679,7 +684,8 @@ def test_four_stage_ab_ba_gate_and_evidence_helpers() -> None:
 
     fp = _fp("qualified")
     expected = dict(source_digest=fp.source_digest, baseline_source_digest=BASELINE,
-                    candidate_id="A", config_key=fp.config_key, workload_id=WORKLOAD, metric_name="throughput_tok_s")
+                    candidate_id="A", config_key=fp.config_key, workload_id=WORKLOAD, metric_name="throughput_tok_s",
+                    build_purpose="release")
     trials = qualified_trials(fp, "A")
     g3_abl = evaluate_ab_gate(trials, ablation_retained=False, **expected)
     assert g3_abl.verdict == "refuted" and g3_abl.gate_reached == 3

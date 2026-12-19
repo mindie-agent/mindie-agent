@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -44,10 +44,14 @@ __all__ = (
     "MAX_LEASE_INDEX_ENTRIES",
     "LeaseIndexEntry",
     "default_leases_index_path",
+    "effective_lease_state",
+    "is_lease_entry_expired",
     "list_lease_entries",
     "load_leases_index",
     "lookup_lease_entry",
     "mark_lease_released",
+    "parse_lease_expiry",
+    "reconcile_host_leases",
     "update_lease_expiry",
     "upsert_lease_entry",
 )
@@ -55,6 +59,37 @@ __all__ = (
 LEASES_INDEX_SCHEMA_VERSION = "mindie-leases-index/1"
 MAX_LEASE_INDEX_ENTRIES = 512
 _LOCK_TIMEOUT_S = 5.0
+_TERMINAL_LEASE_STATES: frozenset[str] = frozenset({"released", "expired", "reclaimed", "cancelled"})
+
+
+def _iso_from_epoch(ts: float) -> str:
+    return datetime.fromtimestamp(float(ts), tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_optional_timestamp(value: Any, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value or value.strip() != value or not value.isprintable():
+            raise ValueError(f"invalid {field_name}")
+        parse_lease_expiry(value)
+        return value
+    if type(value) in (float, int) and math.isfinite(value):
+        try:
+            return _iso_from_epoch(float(value))
+        except TimeoutError:
+            raise
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError(f"invalid {field_name}") from exc
+    raise ValueError(f"invalid {field_name}")
+
+
+def _validate_optional_text(value: Any, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{field_name} must be a nonempty printable string or null")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +107,9 @@ class LeaseIndexEntry:
     expires_at: str = ""
     released_at: str | None = None
     state: str | None = None
-    last_heartbeat_at: float | None = None
+    last_heartbeat_at: str | None = None
+    owner: str | None = None
+    container_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +125,8 @@ class LeaseIndexEntry:
             "released_at": self.released_at,
             "state": self.state,
             "last_heartbeat_at": self.last_heartbeat_at,
+            "owner": self.owner,
+            "container_name": self.container_name,
         }
 
     @classmethod
@@ -119,15 +158,21 @@ class LeaseIndexEntry:
         released_at = data.get("released_at")
         if released_at is not None and (not isinstance(released_at, str) or not released_at.strip()):
             raise ValueError("released_at must be a nonempty string or null")
+        acquired_at = text_field("acquired_at", default="")
+        if acquired_at:
+            parse_lease_expiry(acquired_at)
         expiry = text_field("expires_at", default="")
         if expiry:
             parse_lease_expiry(expiry)
         state = data.get("state")
         if state not in (None, "queued", "active", "orphaned_busy", "released", "expired", "reclaimed", "cancelled"):
             raise ValueError("invalid lease state")
-        heartbeat = data.get("last_heartbeat_at")
-        if heartbeat is not None and (type(heartbeat) not in (float, int) or not math.isfinite(heartbeat)):
-            raise ValueError("invalid last_heartbeat_at")
+        heartbeat = _normalize_optional_timestamp(
+            data.get("last_heartbeat_at"),
+            field_name="last_heartbeat_at",
+        )
+        owner = _validate_optional_text(data.get("owner"), field_name="owner")
+        container_name = _validate_optional_text(data.get("container_name"), field_name="container_name")
         return cls(
             lease_id=text_field("lease_id"),
             host_alias=_validate_alias(text_field("host_alias")),
@@ -136,13 +181,14 @@ class LeaseIndexEntry:
             host_state_dir=directory,
             npu_ids=tuple(npu_ids),
             gang_members=tuple(gang),
-            acquired_at=text_field("acquired_at", default=""),
+            acquired_at=acquired_at,
             expires_at=expiry,
             released_at=released_at,
             state=state,
             last_heartbeat_at=heartbeat,
+            owner=owner,
+            container_name=container_name,
         )
-
 
 
 def parse_lease_expiry(value: str) -> datetime:
@@ -150,6 +196,33 @@ def parse_lease_expiry(value: str) -> datetime:
     if expiry.utcoffset() != UTC.utcoffset(expiry):
         raise ValueError("Lease expiry must be expressed in UTC")
     return expiry
+
+
+def is_lease_entry_expired(entry: LeaseIndexEntry, *, now: datetime | None = None) -> bool:
+    """Return True when an entry is explicitly expired or its non-orphaned TTL has elapsed."""
+    if entry.state in _TERMINAL_LEASE_STATES:
+        return entry.state == "expired"
+    if entry.released_at is not None or entry.state == "orphaned_busy":
+        return False
+    if not entry.expires_at:
+        return True
+    ref = datetime.now(tz=UTC) if now is None else now
+    return parse_lease_expiry(entry.expires_at) <= ref
+
+
+def effective_lease_state(entry: LeaseIndexEntry, *, now: datetime | None = None) -> str:
+    """Derive honest lease state so clearly expired entries are never reported as `active`."""
+    if entry.state in _TERMINAL_LEASE_STATES:
+        return entry.state
+    if entry.released_at is not None:
+        return "released"
+    if entry.state == "orphaned_busy":
+        return "orphaned_busy"
+    if is_lease_entry_expired(entry, now=now):
+        return "expired"
+    if entry.state in ("active", "queued"):
+        return entry.state
+    return "active" if entry.fence_token > 0 else "queued"
 
 
 def _utc_now_iso() -> str:
@@ -216,12 +289,19 @@ def _write_index_entries_unlocked(
     index_path: Path,
     entries: Mapping[str, LeaseIndexEntry],
 ) -> None:
-    # Retain all active (unreleased) entries plus most recent released entries up to cap.
-    active = [e for e in entries.values() if e.released_at is None]
-    released = [e for e in entries.values() if e.released_at is not None]
-    released.sort(key=lambda e: e.released_at or e.acquired_at, reverse=True)
-    budget_rel = max(0, MAX_LEASE_INDEX_ENTRIES - len(active))
-    kept = {e.lease_id: e for e in (*active, *released[:budget_rel])}
+    # Retain all live (unreleased, non-expired, or orphaned_busy) entries plus most recent history up to cap.
+    now = datetime.now(tz=UTC)
+    live: list[LeaseIndexEntry] = []
+    historical: list[LeaseIndexEntry] = []
+    for entry in entries.values():
+        eff = effective_lease_state(entry, now=now)
+        if entry.released_at is None and eff in ("active", "queued", "orphaned_busy"):
+            live.append(entry)
+        else:
+            historical.append(entry)
+    historical.sort(key=lambda e: e.released_at or e.expires_at or e.acquired_at, reverse=True)
+    budget_hist = max(0, MAX_LEASE_INDEX_ENTRIES - len(live))
+    kept = {e.lease_id: e for e in (*live, *historical[:budget_hist])}
     payload = {
         "schema_version": LEASES_INDEX_SCHEMA_VERSION,
         "updated_at": _utc_now_iso(),
@@ -253,24 +333,35 @@ def list_lease_entries(
     *,
     active_only: bool = False,
     include_released: bool = True,
+    include_expired: bool = True,
     host_alias: str | None = None,
+    host_state_dir: str | None = None,
+    now: datetime | None = None,
     data_home: Path | None = None,
 ) -> tuple[LeaseIndexEntry, ...]:
-    """Return indexed leases sorted newest-first."""
-    entries = list(load_leases_index(data_home=data_home).values())
+    """Return indexed leases sorted newest-first with derived effective states."""
+    ref = datetime.now(tz=UTC) if now is None else now
+    raw_entries = list(load_leases_index(data_home=data_home).values())
     if host_alias is not None:
         normalized_host = host_alias.strip()
         if normalized_host:
-            entries = [e for e in entries if e.host_alias == normalized_host]
-    if not include_released:
-        entries = [e for e in entries if e.released_at is None]
-    if active_only:
-        now = datetime.now(tz=UTC)
-        entries = [
-            e for e in entries
-            if e.released_at is None and e.fence_token > 0 and e.state in (None, "active")
-            and e.expires_at and parse_lease_expiry(e.expires_at) > now
-        ]
+            raw_entries = [e for e in raw_entries if e.host_alias == normalized_host]
+    if host_state_dir is not None:
+        normalized_dir = host_state_dir.strip()
+        if normalized_dir:
+            raw_entries = [e for e in raw_entries if e.host_state_dir == normalized_dir]
+
+    entries: list[LeaseIndexEntry] = []
+    for entry in raw_entries:
+        eff = effective_lease_state(entry, now=ref)
+        projected = entry if entry.state == eff else replace(entry, state=eff)
+        if not include_released and (entry.released_at is not None or eff in ("released", "reclaimed", "cancelled")):
+            continue
+        if not include_expired and eff == "expired":
+            continue
+        if active_only and not (entry.released_at is None and entry.fence_token > 0 and eff == "active"):
+            continue
+        entries.append(projected)
     entries.sort(key=lambda e: e.acquired_at or e.expires_at, reverse=True)
     return tuple(entries)
 
@@ -301,15 +392,20 @@ def update_lease_expiry(
     host_alias: str | None = None,
     host_state_dir: str | None = None,
     state: str = "active",
-    last_heartbeat_at: float | None = None,
+    last_heartbeat_at: str | float | None = None,
     npu_ids: tuple[int, ...] | None = None,
+    owner: str | None = None,
+    container_name: str | None = None,
     data_home: Path | None = None,
     timeout_s: float = _LOCK_TIMEOUT_S,
 ) -> LeaseIndexEntry | None:
-    """Atomically update `expires_at` (and optional `fence_token`) for an indexed lease."""
+    """Atomically update `expires_at` (and optional `fence_token`/metadata) for an indexed lease."""
     index_path = default_leases_index_path(data_home=data_home)
     if not index_path.exists():
         return None
+    normalized_hb = _normalize_optional_timestamp(last_heartbeat_at, field_name="last_heartbeat_at")
+    normalized_owner = owner.strip() or None if isinstance(owner, str) else None
+    normalized_container = container_name.strip() or None if isinstance(container_name, str) else None
     lock_path = _lock_path_for(index_path)
     with FileLock(lock_path, shared=False, deadline=Deadline.from_timeout(timeout_s)):
         entries = _read_index_entries_unlocked(index_path)
@@ -323,15 +419,20 @@ def update_lease_expiry(
         ) or (fence_token is not None and existing.fence_token not in (0, fence_token)):
             return None
         if (
-            last_heartbeat_at is not None and existing.last_heartbeat_at is not None
-            and last_heartbeat_at < existing.last_heartbeat_at
+            normalized_hb is not None
+            and existing.last_heartbeat_at is not None
+            and parse_lease_expiry(normalized_hb) < parse_lease_expiry(existing.last_heartbeat_at)
         ):
             return existing
         updated = replace(
-            existing, expires_at=expires_at, state=state,
+            existing,
+            expires_at=expires_at,
+            state=state,
             fence_token=existing.fence_token if fence_token is None else fence_token,
-            last_heartbeat_at=existing.last_heartbeat_at if last_heartbeat_at is None else last_heartbeat_at,
+            last_heartbeat_at=existing.last_heartbeat_at if normalized_hb is None else normalized_hb,
             npu_ids=existing.npu_ids if npu_ids is None else npu_ids,
+            owner=existing.owner if normalized_owner is None else normalized_owner,
+            container_name=existing.container_name if normalized_container is None else normalized_container,
         )
         if existing == updated:
             return existing
@@ -349,6 +450,8 @@ def mark_lease_released(
     host_alias: str | None = None,
     host_state_dir: str | None = None,
     state: str = "released",
+    owner: str | None = None,
+    container_name: str | None = None,
     data_home: Path | None = None,
     timeout_s: float = _LOCK_TIMEOUT_S,
 ) -> LeaseIndexEntry | None:
@@ -356,6 +459,8 @@ def mark_lease_released(
     index_path = default_leases_index_path(data_home=data_home)
     if not index_path.exists():
         return None
+    normalized_owner = owner.strip() or None if isinstance(owner, str) else None
+    normalized_container = container_name.strip() or None if isinstance(container_name, str) else None
     lock_path = _lock_path_for(index_path)
     ts = released_at or _utc_now_iso()
     with FileLock(lock_path, shared=False, deadline=Deadline.from_timeout(timeout_s)):
@@ -370,9 +475,66 @@ def mark_lease_released(
         if existing.released_at is not None:
             return existing
         updated = replace(
-            existing, released_at=ts, state=state,
+            existing,
+            released_at=ts,
+            state=state,
             fence_token=existing.fence_token if fence_token is None else fence_token,
+            owner=existing.owner if normalized_owner is None else normalized_owner,
+            container_name=existing.container_name if normalized_container is None else normalized_container,
         )
         entries[lease_id] = updated
         _write_index_entries_unlocked(index_path, entries)
         return updated
+
+
+def reconcile_host_leases(
+    *,
+    host_alias: str,
+    host_state_dir: str,
+    coordination_epoch: str | None,
+    live_lease_ids: Collection[str],
+    only_lease_id: str | None = None,
+    observed_before: datetime | None = None,
+    now: datetime | None = None,
+    data_home: Path | None = None,
+    timeout_s: float = _LOCK_TIMEOUT_S,
+) -> tuple[LeaseIndexEntry, ...]:
+    """Atomically reconcile locally indexed leases absent from an authoritative host status snapshot."""
+    if observed_before is None:
+        return ()
+    if not host_alias.strip() or not host_state_dir.strip():
+        raise ValueError("host_alias and host_state_dir must be non-empty")
+    if only_lease_id is not None and not only_lease_id.strip():
+        raise ValueError("only_lease_id must be non-empty when provided")
+    if observed_before.tzinfo is None or observed_before.utcoffset() != UTC.utcoffset(observed_before):
+        raise ValueError("observed_before must be expressed in UTC")
+    index_path = default_leases_index_path(data_home=data_home)
+    if not index_path.exists():
+        return ()
+    ref = datetime.now(tz=UTC) if now is None else now
+    reconciled_ts = ref.strftime("%Y-%m-%dT%H:%M:%SZ")
+    live_set = frozenset(live_lease_ids)
+    lock_path = _lock_path_for(index_path)
+    with FileLock(lock_path, shared=False, deadline=Deadline.from_timeout(timeout_s)):
+        entries = _read_index_entries_unlocked(index_path)
+        reconciled: list[LeaseIndexEntry] = []
+        for lid, entry in list(entries.items()):
+            if only_lease_id is not None and lid != only_lease_id:
+                continue
+            if entry.host_alias != host_alias or entry.host_state_dir != host_state_dir:
+                continue
+            if entry.released_at is not None:
+                continue
+            if coordination_epoch is not None and entry.coordination_epoch == coordination_epoch and lid in live_set:
+                continue
+            if not entry.acquired_at:
+                continue
+            if parse_lease_expiry(entry.acquired_at) >= observed_before:
+                continue
+            terminal_state = "expired" if is_lease_entry_expired(entry, now=ref) else "released"
+            updated = replace(entry, released_at=reconciled_ts, state=terminal_state)
+            entries[lid] = updated
+            reconciled.append(updated)
+        if reconciled:
+            _write_index_entries_unlocked(index_path, entries)
+        return tuple(reconciled)

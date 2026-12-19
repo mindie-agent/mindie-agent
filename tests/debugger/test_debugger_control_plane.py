@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-import importlib.abc
 import json
 import os
 import struct
@@ -61,24 +60,20 @@ from mindie_agent.debugger.triage import (
     triage_stream,
     verify_triage_payload_contract,
 )
+from tests.gates.isolated_python import check_in_fresh_python
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DBG_PKG_DIR = REPO_ROOT / "mindie_agent" / "debugger"
 CONTROL_PLANE_FILES: tuple[str, ...] = (
     "api.py",
     "error_codes.py",
+    "exception_dump.py",
+    "sanitize.py",
     "triage.py",
     "slim_moe.py",
     "trace_compare.py",
     "cli.py",
 )
-
-
-class _TorchImportBlocker(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname == "torch" or fullname.startswith(("torch.", "torch_npu")):
-            raise AssertionError(f"Forbidden torch import attempted: {fullname}")
-        return None
 
 
 def _write_safetensors(
@@ -114,17 +109,30 @@ def test_debugger_control_plane_zero_torch() -> None:
                     assert alias.name.split(".")[0] not in forbidden, f"{fname}: imports {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in forbidden, f"{fname}: imports {node.module}"
-    blocker = _TorchImportBlocker()
-    sys.meta_path.insert(0, blocker)
-    try:
-        res = decode_cann_error_code("507015")
-        assert res.documented is True
-        rep = triage_stream(["2026-11-29 10:00:00.000 ERROR 507015 AICORE_ERROR MTE2"])
-        assert rep.root_cause_category == "aicore_exception"
-        assert "torch" not in sys.modules
-        assert "torch_npu" not in sys.modules
-    finally:
-        sys.meta_path.remove(blocker)
+    check_in_fresh_python(
+        "import importlib.abc, sys\n"
+        "class _Blocker(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        "        if fullname == 'torch' or fullname.startswith(('torch.', 'torch_npu')):\n"
+        "            raise AssertionError(f'Forbidden torch import attempted: {fullname}')\n"
+        "        return None\n"
+        "blocker = _Blocker()\n"
+        "sys.meta_path.insert(0, blocker)\n"
+        "try:\n"
+        "    from mindie_agent.debugger.error_codes import decode_cann_error_code\n"
+        "    from mindie_agent.debugger.triage import triage_stream\n"
+        "    assert decode_cann_error_code('507015').documented is True\n"
+        "    assert triage_stream(['2026-11-29 10:00:00.000 ERROR 507015 AICORE_ERROR MTE2']).root_cause_category == 'aicore_exception'\n"
+        "    assert 'torch' not in sys.modules\n"
+        "    assert 'torch_npu' not in sys.modules\n"
+        "finally:\n"
+        "    sys.meta_path.remove(blocker)\n"
+    )
+    res = decode_cann_error_code("507015")
+    assert res.documented is True
+    rep = triage_stream(["2026-11-29 10:00:00.000 ERROR 507015 AICORE_ERROR MTE2"])
+    assert rep.root_cause_category == "aicore_exception"
+    assert "torch_npu" not in sys.modules
 
 
 @pytest.mark.tier0
@@ -681,8 +689,16 @@ def test_debugger_cli_control_plane_commands(
     assert cmd_watch([str(b_path), "--json"]) == 0
     assert debug_cli_main(["--help"]) == 0
     assert debug_cli_main(["nonexistent"]) == 2
-    assert "torch" not in sys.modules
     assert "torch_npu" not in sys.modules
+    # Verify in a clean interpreter so prior CPU-torch tests sharing an xdist worker cannot mask or false-fail.
+    check_in_fresh_python(
+        "import sys\n"
+        "from mindie_agent.debugger.cli import cmd_decode_code, cmd_triage, main\n"
+        "assert cmd_decode_code(['507015', '--json']) == 0\n"
+        "assert cmd_triage(['--text', '2026-11-29 10:00:01.000 ERROR 107003 cross-thread', '--json']) == 0\n"
+        "assert main(['--help']) == 0\n"
+        "assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules\n"
+    )
 
 
 @pytest.mark.tier0

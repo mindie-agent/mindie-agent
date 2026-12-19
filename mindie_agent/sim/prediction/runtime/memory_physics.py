@@ -21,6 +21,7 @@ from types import MappingProxyType
 from typing import Literal, NamedTuple, TypedDict
 
 from mindie_agent.contracts.ir.hardware import MAX_HBM_RW_ALPHA
+from mindie_agent.core.memo_scope import _bounded_lru_cache
 from mindie_agent.sim.ir.hbm import hbm_linear_alpha, hbm_row_times
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
@@ -232,6 +233,15 @@ class SectorCoverage(_SectorCoverageFields):
         )
 
 
+EMPTY_COVERAGE = SectorCoverage()
+
+
+@_bounded_lru_cache(maxsize=_SECTOR_INTERVAL_CACHE_LIMIT)
+def _single_sector_span(start: int, end: int) -> SectorCoverage:
+    """Share immutable aligned spans without retaining a transfer or its allocation."""
+    return SectorCoverage(((start, end),))
+
+
 @dataclass(frozen=True, slots=True)
 class _AddressRunFields:
     runs: tuple[AddressRun, ...]
@@ -307,6 +317,8 @@ class AddressRunPlan(_AddressRunFields):
 
     def aligned_copy_bytes(self) -> int:
         """Exact owner-pipe layout transfer bytes (A_f), deduplicating proven aliases."""
+        if not self.scale_bytes and len(self.runs) == 1 and self.runs[0].rows == 1:
+            return _align_up(self.runs[0].row_bytes, self.alignment_bytes)
         seen_aliases: set[str] = set()
         total = 0
         for run in self.runs:
@@ -326,7 +338,7 @@ class AddressRunPlan(_AddressRunFields):
     def dram_sector_and_service(self, burst_rules: Sequence[BurstTurnRule] = ()) -> tuple[int, float]:
         """Exact integer 32 B sector bytes and burst-adjusted DRAM service bytes (D_f)."""
         ordered = _canonical_dram_runs(self, burst_rules)
-        covered = SectorCoverage()
+        covered = EMPTY_COVERAGE
         sector_total, service_total = 0, 0.0
         single_run = len(ordered) == 1
         sec = self._resolved_sector_bytes()
@@ -362,6 +374,15 @@ class AddressRunPlan(_AddressRunFields):
 
     def sector_coverage(self) -> SectorCoverage:
         """Exact sector coverage retaining periodic strided sets and disjoint scale sectors."""
+        if not self.scale_bytes and len(self.runs) == 1:
+            run = self.runs[0]
+            if not run.rows or not run.row_bytes:
+                return EMPTY_COVERAGE
+            if run.rows == 1:
+                sec = self._resolved_sector_bytes()
+                return _single_sector_span(
+                    run.base_byte // sec * sec, _align_up(run.base_byte + run.row_bytes, sec),
+                )
         return SectorCoverage(
             intervals=self.sector_intervals(),
             periodic=self.periodic_sector_runs(),
@@ -824,6 +845,19 @@ class StageLimit(NamedTuple):
     gate: str
 
 
+class AccessBinding(NamedTuple):
+    """Physical rates and rows needed to bind a transfer at admission."""
+
+    bus: HbmBusSpec
+    hit_rate: float
+    miss_rate: float
+    l2_rate: float
+    pipe_row: str
+    l2_row: str
+    burst_rules: tuple[BurstTurnRule, ...]
+    nominal_rate: float
+
+
 @dataclass(frozen=True, slots=True)
 class BoundAccess:
     """Lowered physical constraints, directional deliveries, and 3-ledger audit."""
@@ -836,7 +870,7 @@ class BoundAccess:
     pipe_row_id: str = ""
     l2_row_id: str = ""
     row_rates: Mapping[str, float] = field(default_factory=dict)
-    bind_config: Slot[tuple[HbmBusSpec, float, float, float, str, str, tuple[BurstTurnRule, ...], float]] = EMPTY_SLOT
+    bind_config: Slot[AccessBinding] = EMPTY_SLOT
     access_record: Slot[DirectionalAccessRecord] = EMPTY_SLOT
     copy_units: tuple[int, ...] = ()
     caps: Mapping[str, float] = field(default_factory=dict)
@@ -868,11 +902,11 @@ class BoundAccess:
             # still require conversion to the requested resource's units.
             if rate is None:
                 amt = term.ms_per_progress
-            elif self.bind_config.present and term.row_id == self.l2_row_id and rate == self.bind_config.value[3]:
+            elif self.bind_config.present and term.row_id == self.l2_row_id and rate == self.bind_config.value.l2_rate:
                 amt = float(self.ledger.l2_hit_bytes)
             elif (self.bind_config.present and term.row_id == self.pipe_row_id
-                  and (not self.ledger.l2_hit_bytes or rate == self.bind_config.value[1])
-                  and (not self.ledger.dram_miss_copy_bytes or rate == self.bind_config.value[2])):
+                  and (not self.ledger.l2_hit_bytes or rate == self.bind_config.value.hit_rate)
+                  and (not self.ledger.dram_miss_copy_bytes or rate == self.bind_config.value.miss_rate)):
                 amt = float(self.ledger.aligned_transfer_bytes)
             else:
                 amt = term.ms_per_progress * rate

@@ -34,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from typing import NotRequired, Protocol, TypeAlias, TypedDict, TypeVar
+from typing import NotRequired, TypeAlias, TypedDict, TypeVar
 
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
@@ -45,6 +45,7 @@ from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, Evaluated
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
 from mindie_agent.sim.schema.json_wire import (
+    JsonObject,
     JsonTree,
     PlainJsonValue,
     normalize_json_object,
@@ -69,13 +70,16 @@ from .prediction.runtime.exposed_observer import (
     ObservedInterval,
     attribute_stream0_intervals,
 )
-from .prediction.structure import parse_case
+from .resolve import resolve_scenario
+from .resolve.deployment import resolve_deployment
 from .schema.common import ModelingError, SimulationDeadlineExceeded
 from .schema.datapath import datapath_for_die
 from .schema.model import RequestSpec
 from .schema.parallel import GlobalRank
 from .schema.runtime_contracts import Case
 from .schema.step import NS_PER_SECOND, Phase, Scope, StepRequest
+from .spec import HardwareTarget, SimulationSpec
+from .spec.override_codec import apply_spec_overrides, parse_bool_token, parse_int_token
 from .sweep.mapreduce import (
     SMALL_RAM_HOST_GIB,
     BoundedMapPool,
@@ -97,28 +101,33 @@ FAMILY_KEYS = (
     "attention", "moe_routed", "moe_dispatch_combine", "dense_gemm",
     "collective", "norm_activation",
 )
-#: Compose options other than the model, hardware and quantization inputs supplied by compare_skus.
-_COMPOSE_OPTION_NAMES = frozenset({
-    "tp", "dp", "ep", "pp", "pcp", "dcp", "parallel", "layers", "runtime_stack",
-    "feature_track", "kv_cache_dtype", "indexer_kv_dtype", "topology_preset",
-    "ranks_per_node", "prompt_tokens", "output_tokens", "concurrency",
-    "ttft_slo_ms", "tpot_slo_ms", "max_num_seqs", "max_num_batched_tokens",
-    "mtp_proposal_tokens", "mtp_acceptance_length", "role", "optimizations",
-    "exclude_optimizations", "sp", "graph_capture_mode", "engram_cpu_offload",
-    "admission_mode",
+# Public comparison spellings map to the same decoder as SimulationSpec overrides.
+_SPEC_FIELDS = {
+    **{name: f"parallel.{name}" for name in ("tp", "dp", "ep", "pp", "pcp", "dcp", "sp")},
+    **{name: f"workload.{name}" for name in (
+        "prompt_tokens", "output_tokens", "concurrency", "ttft_slo_ms", "tpot_slo_ms",
+        "max_num_seqs", "max_num_batched_tokens", "role",
+    )},
+    **{name: f"opt.{name}" for name in (
+        "quant", "feature_track", "kv_cache_dtype", "indexer_kv_dtype", "engram_cpu_offload",
+    )},
+    "layers": "expert.layers", "topology_preset": "hardware.topology_preset",
+    "ranks_per_node": "hardware.ranks_per_node", "runtime_stack": "env.stack",
+    "graph_capture_mode": "opt.graph_capture", "mtp_proposal_tokens": "speculation.proposal_tokens",
+    "mtp_acceptance_length": "speculation.acceptance_length",
+}
+_BOOLEAN_OPTIMIZATIONS = frozenset({
+    "torch_compile", "npugraph_ex", "enable_super_kernel", "flashcomm1", "prefill_mc2", "force_eplb",
+    "mlapo", "multistream_shared_expert", "mix_placement", "sfa_dcp_sharded_indexer",
+    "engram_cpu_offload", "sparse_kv_offload",
 })
-#: Parallel overrides applied onto ``case["runtime"]["parallel"]`` after ``compose_case``.
+_COMPOSE_OPTION_NAMES = frozenset(_SPEC_FIELDS) | {
+    "num_devices", "parallel", "optimizations", "exclude_optimizations", "admission_mode",
+}
+# These constraints describe a resolved layout. They must never patch a sealed case.
 _POST_PARALLEL_KEYS = frozenset({"cp_plan", "enable_dsa_cp", "expert_tp", "expert_dp"})
 _PARALLEL_ALIAS_KEYS = frozenset({"cp", "etp"})
 _ACCEPTED_COMPARE_KEYS = _COMPOSE_OPTION_NAMES | _POST_PARALLEL_KEYS | _PARALLEL_ALIAS_KEYS
-#: Hardware-profile fields kept on inline hardware dicts rather than popped as compose kwargs.
-_INLINE_HARDWARE_ONLY_KEYS = frozenset({
-    "hardware_derivation", "aic_count", "aiv_count", "memory_bytes",
-    "hbm_peak_bytes_per_s", "hbm_efficiency", "mte2_ceiling_bytes_per_s", "mte2_efficiency",
-})
-#: Per-SKU mapping keys routed as compose/parallel overrides rather than raw hardware fields.
-_SKU_COMPOSE_OVERRIDE_KEYS = (_ACCEPTED_COMPARE_KEYS - _INLINE_HARDWARE_ONLY_KEYS) | frozenset({"quant"})
-#: Flat parallel axis keys that a nested ``parallel`` mapping or ``parallel="auto"`` supersedes.
 _FLAT_PARALLEL_AXIS_KEYS = frozenset({"tp", "dp", "ep", "pp", "pcp", "dcp"})
 
 
@@ -129,19 +138,13 @@ _SlaScenario: TypeAlias = Mapping[str, JsonTree]
 _SlaRow: TypeAlias = dict[str, SlaReportValue]
 
 
-class _SkuComposer(Protocol):
-    def __call__(
-        self, *, model: str, hardware: str | Mapping[str, JsonTree], **options: _ComposeValue,
-    ) -> dict[str, JsonTree]: ...
-
-
 def _record(value: JsonTree) -> Mapping[str, JsonTree]:
     return value if isinstance(value, Mapping) else {}
 
 
 def _axis_value(value: _ComposeValue, name: str) -> int:
-    if isinstance(value, (int, float, str)):
-        return int(value)
+    if isinstance(value, (int, str)) and not isinstance(value, bool):
+        return parse_int_token(value, name)
     raise ModelingError(f"invalid_parallel_axis:{name}:{value!r}")
 
 
@@ -154,13 +157,13 @@ def _number(value: JsonTree, name: str) -> float:
 def _resolve_sku_label(spec: str | Mapping[str, JsonTree]) -> str:
     if isinstance(spec, str):
         return spec
-    return str(spec.get("name") or spec.get("sku") or "custom_sku")
+    return str(spec.get("name") or spec.get("sku") or spec.get("base_hardware") or "custom_sku")
 
 
 def _unpack_parallel_mapping(
     raw_parallel: Mapping[str, JsonTree],
 ) -> tuple[dict[str, JsonTree], dict[str, JsonTree]]:
-    """Split a nested ``parallel`` dict into compose axes and post-parallel overrides."""
+    """Separate editable axes from constraints on the resolved layout."""
     allowed = _FLAT_PARALLEL_AXIS_KEYS | _POST_PARALLEL_KEYS | _PARALLEL_ALIAS_KEYS
     unknown = sorted(str(k) for k in raw_parallel if str(k) not in allowed)
     if unknown:
@@ -191,7 +194,7 @@ def _unpack_parallel_mapping(
 def _extract_compose_and_parallel(
     options: Mapping[str, _ComposeValue], *, strict: bool = True,
 ) -> tuple[dict[str, _ComposeValue], dict[str, JsonTree]]:
-    """Split canonical compose kwargs and post-compose ParallelSpec overrides."""
+    """Split comparison arguments into spec overrides and topology constraints."""
     if strict:
         unknown = sorted(key for key in options if key not in _ACCEPTED_COMPARE_KEYS)
         if unknown:
@@ -201,10 +204,18 @@ def _extract_compose_and_parallel(
     raw_parallel = options.get("parallel")
     if isinstance(raw_parallel, Mapping):
         p_compose, p_post = _unpack_parallel_mapping(normalize_json_object(raw_parallel))
+        flat = {k for k, v in options.items() if v is not None}
+        if "cp" in flat:
+            flat.add("dcp")
+        if "etp" in flat:
+            flat.add("expert_tp")
+        duplicate = flat & (p_compose.keys() | p_post.keys())
+        if duplicate:
+            raise ModelingError(f"sku_comparison_duplicate_parallel_axes:{','.join(sorted(duplicate))}")
         kwargs.update(p_compose)
         post_parallel.update(p_post)
     elif raw_parallel is not None:
-        kwargs["parallel"] = raw_parallel
+        raise ModelingError("sku_comparison_requires_explicit_parallel_axes")
     dcp_val = options.get("dcp")
     cp_val = options.get("cp")
     if dcp_val is not None and cp_val is not None and _axis_value(dcp_val, "dcp") != _axis_value(cp_val, "cp"):
@@ -230,24 +241,6 @@ def _extract_compose_and_parallel(
         if options.get(key) is not None:
             post_parallel[key] = normalize_json_object({key: options[key]})[key]
     return kwargs, post_parallel
-
-
-def _apply_post_parallel(
-    composed: dict[str, JsonTree], post_parallel: Mapping[str, JsonTree],
-) -> dict[str, JsonTree]:
-    """Apply canonical ParallelSpec-only overrides and revalidate the composed case."""
-    if not post_parallel:
-        return composed
-    runtime = dict(_record(composed.get("runtime")))
-    parallel = dict(_record(runtime.get("parallel")))
-    parallel.update(post_parallel)
-    if post_parallel.get("cp_plan") == "dsa_cp":
-        parallel["enable_dsa_cp"] = True
-    runtime["parallel"] = parallel
-    updated = {**composed, "runtime": runtime}
-    parsed = parse_case(updated)
-    updated["runtime"] = {**runtime, "parallel": plain_json_object(parsed.runtime.parallel.to_dict())}
-    return updated
 
 
 def _workload_geometry(parsed: Case, *, context: int | None,
@@ -373,20 +366,18 @@ def _model_mbu_pct(
     return traffic.total_bytes * NS_PER_SECOND * PERCENT / (peak * span) if peak and span else None
 
 
-def _runtime_profile(case_dict: Mapping[str, JsonTree]) -> dict[str, JsonTree]:
-    """Declared quantization / kernel profile of this SKU's own composition."""
-    runtime = _record(case_dict.get("runtime"))
-    model = _record(case_dict.get("model"))
-    quant = _record(model.get("quant"))
-    profile = _record(_record(runtime.get("metadata")).get("va_profile"))
+def _runtime_profile(case: Case) -> dict[str, JsonTree]:
+    """Report resolved formats from the same typed case evaluated by the Engine."""
+    quant = case.model.quant
+    contract = case.runtime.spine_contract
     return {
-        "quantization": quant.get("name"),
-        "weight_format": quant.get("weight_format"),
-        "expert_weight_format": quant.get("expert_weight_format"),
-        "kv_dtype": quant.get("kv_dtype"),
-        "hardware_sku": profile.get("sku"),
-        "graph_capture_mode": runtime.get("graph_capture_mode"),
-        "quantization_basis": profile.get("quantization_basis"),
+        "quantization": quant.value.name if quant.present else case.model.quantization,
+        "weight_format": quant.value.weight_format if quant.present else None,
+        "expert_weight_format": quant.value.expert_weight_format if quant.present else None,
+        "kv_dtype": quant.value.kv_dtype if quant.present else None,
+        "hardware_sku": case.machine.sku,
+        "graph_capture_mode": case.runtime.graph_capture_mode,
+        "quantization_basis": contract.value.quant_provenance if contract.present else None,
     }
 
 
@@ -394,7 +385,7 @@ def _runtime_profile(case_dict: Mapping[str, JsonTree]) -> dict[str, JsonTree]:
 class _SkuWork:
     sku: str
     sku_index: int
-    case: Mapping[str, JsonTree]
+    case: Case
     geometry: Mapping[str, int]
     phase: Phase
     scope: Scope
@@ -439,8 +430,7 @@ class _ScenarioResult:
 def _evaluate_sku(payload: _SkuWork) -> _SkuRow:
     """Evaluate one SKU's efficiency point and, when requested, its baseline SLA."""
     started = time.perf_counter()
-    case_dict = payload.case
-    parsed = parse_case(case_dict)
+    parsed = payload.case
     num_dies = max(1, len(parsed.machine.dies))
     geometry = payload.geometry
     step_tokens, step_seqs = _step_geometry(parsed, geometry, phase=payload.phase)
@@ -451,11 +441,10 @@ def _evaluate_sku(payload: _SkuWork) -> _SkuRow:
     spine = CanonicalOriginSpine(parsed)
     invocation = spine.resolve_invocation(request)
     compiled = spine.compile_invocation(invocation.program, invocation)
-    origin = spine.evaluate(compiled.physical_plan, request.scope)
-    accel_status = {
-        "native_steps": origin.summary.native_op_count,
-        "python_steps": origin.summary.python_continuation_count,
-    }
+    status: JsonObject = {}
+    origin = spine.evaluate(compiled.physical_plan, request.scope, accel_observer=Slot.of(status.update))
+    counts = runtime_advisor.ReplayStepCounts.from_status(status)
+    accel_status = {"native_steps": counts.native_steps, "python_steps": counts.python_steps}
     row: _SkuRow = {
         "sku": payload.sku,
         "sku_index": payload.sku_index,
@@ -465,9 +454,9 @@ def _evaluate_sku(payload: _SkuWork) -> _SkuRow:
         "metrics": {**_summary_metrics(origin), "model_mbu_pct": _model_mbu_pct(compiled.case, compiled.logical_nodes, origin)},
         "origin_sha256": origin.receipt_sha256,
         "fits_hbm": origin.memory.fits_hbm,
-        "runtime_profile": _runtime_profile(case_dict),
+        "runtime_profile": _runtime_profile(parsed),
         "accel_status": accel_status,
-        "engine_backend": runtime_advisor.canonical_engine_backend(accel_status),
+        "engine_backend": counts.backend,
         "elapsed_ms": 0.0,
     }
     if payload.sla_ms is not None:
@@ -507,7 +496,7 @@ def _evaluate_scenario(payload: _SkuWork) -> _ScenarioResult:
     """One ``(sku, scenario)`` counterfactual in its own worker."""
     if payload.sla_ms is None:
         raise ModelingError("sku_comparison_missing_sla")
-    sla = _size_sla(parse_case(payload.case), payload, payload.sla_ms)
+    sla = _size_sla(payload.case, payload, payload.sla_ms)
     return _ScenarioResult(payload.sku_index, sla["scenarios"][0])
 
 
@@ -541,27 +530,59 @@ def comparison_candidate_count(sku_count: int, sla_ms: float | None, sensitivity
     return sku_count * max(1, len(_comparison_scenarios(sla_ms, sensitivity)))
 
 
-def _compose_with_post_parallel(
+def _resolved_sku_case(
     model: str, hardware_target: str | Mapping[str, JsonTree],
-    sku_kwargs: Mapping[str, _ComposeValue], sku_post: Mapping[str, JsonTree],
-) -> dict[str, JsonTree]:
-    """Compose a SKU case, deferring ``ep`` validation when ``expert_tp`` alters EP divisibility."""
-    call_kwargs = dict(sku_kwargs)
-    effective_post = dict(sku_post)
-    etp_val = effective_post.get("expert_tp")
-    ep_val = call_kwargs.get("ep")
-    if etp_val is not None and _axis_value(etp_val, "etp") > 1 and ep_val is not None and _axis_value(ep_val, "ep") > 1:
-        tp_v = max(1, _axis_value(call_kwargs.get("tp") or 1, "tp"))
-        dp_v = max(1, _axis_value(call_kwargs.get("dp") or 1, "dp"))
-        pcp_v = max(1, _axis_value(call_kwargs.get("pcp") or 1, "pcp"))
-        ep_v, etp_v = _axis_value(ep_val, "ep"), _axis_value(etp_val, "etp")
-        if tp_v % ep_v != 0 and ep_v % tp_v != 0:
-            world_dp = dp_v * tp_v * pcp_v
-            ep_proxy = ep_v * etp_v if (world_dp % (ep_v * etp_v) == 0) else world_dp
-            call_kwargs["ep"] = ep_proxy
-            effective_post["ep"] = ep_v
-    del model, hardware_target, call_kwargs, effective_post
-    raise ModelingError("sku_comparison_requires_sim_resolve")
+    sku_kwargs: Mapping[str, _ComposeValue], constraints: Mapping[str, JsonTree],
+) -> Case:
+    """Resolve once, before dispatch. Never mutate a sealed rank layout in a worker."""
+    if isinstance(hardware_target, str):
+        sku = hardware_target
+    else:
+        extra = sorted(key for key in hardware_target if key not in {"sku", "name", "hardware_derivation"})
+        if extra:
+            raise ModelingError(f"sku_comparison_unsupported_hardware_fields:{','.join(extra)}")
+        sku = str(hardware_target["sku"])
+    mode = SimulationAdmissionMode(str(sku_kwargs["admission_mode"]))
+    certified = mode is SimulationAdmissionMode.CERTIFIED_SHIPPING
+    world = 1
+    for axis in ("tp", "dp", "pp", "pcp"):
+        if axis in sku_kwargs:
+            world *= _axis_value(sku_kwargs[axis], axis)
+    devices = _axis_value(sku_kwargs["num_devices"], "num_devices") if "num_devices" in sku_kwargs else world
+    spec = SimulationSpec(
+        model=model,
+        hardware=HardwareTarget(sku=sku, num_devices=devices),
+        admission_tier="certified_shipping" if certified else "structural_probe",
+    )
+    overrides = {_SPEC_FIELDS[key]: value for key, value in sku_kwargs.items() if key in _SPEC_FIELDS}
+    if not isinstance(hardware_target, str) and "hardware_derivation" in hardware_target:
+        overrides["expert.hardware_derivation"] = hardware_target["hardware_derivation"]
+    fields = normalize_json_object(overrides)
+    for option, enabled in (("optimizations", True), ("exclude_optimizations", False)):
+        if option not in sku_kwargs:
+            continue
+        flags = sku_kwargs[option]
+        if not isinstance(flags, (list, tuple)):
+            raise ModelingError(f"sku_comparison_expected_optimization_names:{option}")
+        for flag in flags:
+            if not isinstance(flag, str) or flag not in _BOOLEAN_OPTIMIZATIONS:
+                raise ModelingError(f"sku_comparison_expected_boolean_optimization:{flag}")
+            path = f"opt.{flag}"
+            if path in fields and parse_bool_token(fields[path], path) != enabled:
+                raise ModelingError(f"sku_comparison_conflicting_optimization:{flag}")
+            fields[path] = enabled
+    spec = apply_spec_overrides(spec, fields, [])
+    case = resolve_deployment(resolve_scenario(spec, enforce_production_admission=certified)).as_case()
+    if constraints:
+        parallel = case.runtime.parallel
+        effective = {
+            "cp_plan": parallel.cp_plan, "enable_dsa_cp": parallel.enable_dsa_cp, "expert_tp": parallel.etp,
+            "expert_dp": parallel.expert_dp.value_or(parallel.ep_domain // (parallel.ep * parallel.etp)),
+        }
+        for name, requested in constraints.items():
+            if requested != effective[name]:
+                raise ModelingError(f"sku_parallel_constraint_mismatch:{name}:{requested}!={effective[name]}")
+    return case
 
 
 def _resolve_sku_case(
@@ -569,7 +590,7 @@ def _resolve_sku_case(
     spec: str | Mapping[str, JsonTree],
     base_kwargs: Mapping[str, _ComposeValue],
     base_post_parallel: Mapping[str, JsonTree],
-) -> tuple[str, dict[str, JsonTree]]:
+) -> tuple[str, Case]:
     """Compose and validate one SKU entry, honoring per-SKU compose/parallel overrides."""
     label = _resolve_sku_label(spec)
     sku_kwargs = dict(base_kwargs)
@@ -578,41 +599,19 @@ def _resolve_sku_case(
     if isinstance(spec, str):
         hardware_target = spec
     else:
-        per_sku_raw = {k: v for k, v in spec.items() if k in _SKU_COMPOSE_OVERRIDE_KEYS}
-        hw_only = {k: v for k, v in spec.items() if k not in _SKU_COMPOSE_OVERRIDE_KEYS}
-        if "quant" in per_sku_raw and per_sku_raw["quant"] is not None:
-            sku_kwargs["quant"] = per_sku_raw.pop("quant")
+        per_sku_raw = {k: v for k, v in spec.items() if k in _ACCEPTED_COMPARE_KEYS}
+        hw_only = {k: v for k, v in spec.items() if k not in _ACCEPTED_COMPARE_KEYS}
         per_compose, per_post = _extract_compose_and_parallel(per_sku_raw, strict=False)
-        if isinstance(per_compose.get("parallel"), str):
-            for axis in _FLAT_PARALLEL_AXIS_KEYS:
-                sku_kwargs.pop(axis, None)
-        elif any(axis in per_compose for axis in _FLAT_PARALLEL_AXIS_KEYS):
-            sku_kwargs.pop("parallel", None)
         sku_kwargs.update(per_compose)
         sku_post.update(per_post)
-        base_hw = hw_only.get("base_hardware")
-        has_inline_hw = (
-            ("device" in hw_only and "links" in hw_only)
-            or any(k in hw_only for k in (
-                "archetype", "hbm_gb", "hbm_bw_gbps", "cube_fp16_tflops",
-            ))
-        )
-        if base_hw:
-            extras = {
-                k: v for k, v in hw_only.items()
-                if k not in {"name", "base_hardware"}
-            }
-            if extras:
-                hardware_target = {**extras, "sku": str(hw_only.get("sku") or base_hw)}
-            else:
-                hardware_target = str(base_hw)
-        elif hw_only.get("sku") or has_inline_hw:
-            if not hw_only.get("sku"):
-                hw_only["sku"] = str(hw_only.get("name") or "CUSTOM_INLINE_SKU")
-            hardware_target = hw_only
-        else:
+        base_hw = hw_only.pop("base_hardware", None)
+        if base_hw and hw_only.get("sku") and base_hw != hw_only["sku"]:
+            raise ModelingError(f"sku_comparison_conflicting_hardware:{base_hw}!={hw_only['sku']}")
+        sku = hw_only.get("sku") or base_hw
+        if not isinstance(sku, str) or not sku:
             raise ModelingError(f"sku_comparison_hardware_spec_missing:{label}")
-    return label, _compose_with_post_parallel(model, hardware_target, sku_kwargs, sku_post)
+        hardware_target = {**hw_only, "sku": sku}
+    return label, _resolved_sku_case(model, hardware_target, sku_kwargs, sku_post)
 
 
 def compare_skus(
@@ -682,7 +681,7 @@ def compare_skus(
     base_kwargs["admission_mode"] = admission_mode
     if quant is not None:
         base_kwargs["quant"] = quant
-    resolved: list[tuple[str, dict[str, JsonTree], dict[str, int]]] = []
+    resolved: list[tuple[str, Case, dict[str, int]]] = []
     for spec in skus:
         if deadline.is_expired():
             break
@@ -690,7 +689,7 @@ def compare_skus(
             model, spec, base_kwargs, base_post_parallel,
         )
         sku_geometry = _workload_geometry(
-            parse_case(composed), context=context,
+            composed, context=context,
             query_tokens=query_tokens_per_sequence,
             phase=phase,
         )
@@ -702,10 +701,10 @@ def compare_skus(
             "compare-skus", workers=workers, work_units=work_units)
     tasks = [
         (_evaluate_sku, _SkuWork(
-            label, idx, case_dict, sku_geom, step_phase, step_scope, sla_ms if scenarios else None,
+            label, idx, case, sku_geom, step_phase, step_scope, sla_ms if scenarios else None,
             max_batch, output_budget, scenarios[0] if scenarios else None, sensitivity, admission_mode,
         ), deadline)
-        for idx, (label, case_dict, sku_geom) in enumerate(resolved)
+        for idx, (label, case, sku_geom) in enumerate(resolved)
     ]
     completed = 0
 
@@ -730,10 +729,10 @@ def compare_skus(
             reports_by_index = {row.pop("sku_index"): row for row in baseline.items if row is not None}
             follow_tasks = [
                 (_evaluate_scenario, _SkuWork(
-                    label, idx, case_dict, sku_geom, step_phase, step_scope, sla_ms,
+                    label, idx, case, sku_geom, step_phase, step_scope, sla_ms,
                     max_batch, output_budget, scenario, sensitivity, admission_mode, reports_by_index[idx]["base_b_hint"],
                 ), deadline)
-                for idx, (label, case_dict, sku_geom) in enumerate(resolved)
+                for idx, (label, case, sku_geom) in enumerate(resolved)
                 if idx in reports_by_index
                 for scenario in scenarios[1:]
             ]
@@ -770,17 +769,17 @@ def compare_skus(
     comparisons = [_compare_pair(reference, candidate) for candidate in reports[1:]] if reference else []
     elapsed_s = time.monotonic() - wall_start
     wall_ms = round(elapsed_s * MS_PER_SECOND, 2)
-    statuses = [row.get("accel_status") for row in reports if row.get("accel_status")]
-    coverage = _coverage(statuses)
-    c11_active = bool(coverage["native_steps"]) if statuses else bool(c11_active)
-    env, advisory = runtime_advisor.build_runtime_environment(
-        workers_used=workers, estimated_work_units=work_units)
-    environment = {
-        **env, "wall_ms": wall_ms, "workers_used": workers,
-        "execution_backend": coverage["execution_backend"], "engine_backend": coverage["execution_backend"],
-        "c11_accel_active": c11_active, "native_steps": coverage["native_steps"],
-        "python_steps": coverage["python_steps"],
+    telemetry = runtime_advisor.aggregate_execution_telemetry(
+        {**row["accel_status"], "accel_backend": row["engine_backend"]} for row in reports
+    )
+    coverage = {
+        "execution_backend": telemetry["execution_backend"], "engines_reported": len(reports),
+        "native_steps": telemetry["native_steps"], "python_steps": telemetry["python_steps"],
     }
+    env, advisory = runtime_advisor.build_runtime_environment(
+        workers_used=workers, estimated_work_units=work_units, telemetry=telemetry,
+    )
+    environment = {**env, "wall_ms": wall_ms}
     evaluated = {item["scenario_id"] for row in reports for item in row["sla_scenarios"]}
     result = {
         "schema": "mindie-sim.sku-comparison/1",
@@ -808,32 +807,11 @@ def compare_skus(
         result.update(
             status="partial_budget_exceeded", budget_exceeded=True,
             completed_candidates=completed, total_candidates=work_units, budget_s=budget_s,
-            elapsed_s=elapsed_s, c11_active=c11_active,
+            elapsed_s=elapsed_s, c11_active=telemetry["native_steps"] > 0,
             remediation="Increase --budget-s, compare fewer SKUs/scenarios, or use --target auto.",
         )
         result["best_feasible_so_far"] = plain_json_object(normalize_json_object(best)) if best is not None else None
     return plain_json_object(normalize_json_object(result))
-
-
-class _Coverage(TypedDict):
-    execution_backend: str
-    native_steps: int
-    python_steps: int
-    engines_reported: int
-
-
-def _coverage(statuses: Sequence[Mapping[str, int]]) -> _Coverage:
-    native = sum(row.get("native_steps", 0) for row in statuses)
-    python = sum(row.get("python_steps", 0) for row in statuses)
-    backend: str
-    if native and python:
-        backend = runtime_advisor.BACKEND_MIXED
-    elif native:
-        backend = runtime_advisor.BACKEND_C11
-    else:
-        backend = runtime_advisor.BACKEND_PYTHON
-    return {"execution_backend": backend, "native_steps": native,
-            "python_steps": python, "engines_reported": len(statuses)}
 
 
 def _family_totals(row: _SkuRow) -> dict[str, float]:

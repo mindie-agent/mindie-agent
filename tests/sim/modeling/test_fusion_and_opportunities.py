@@ -12,6 +12,7 @@
 
 from dataclasses import replace
 from functools import lru_cache
+from typing import Literal
 
 import pytest
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
@@ -40,6 +41,7 @@ from tests.sim.modeling._helpers import (
 @lru_cache(maxsize=8)
 def _compile(
     capture: str = "none", *, context: int = 16, tp: int = 1, hardware: str = "A5", tokens: int = 1,
+    hccl_mode: Literal["AIV", "CCU_SCHED", "AI_CPU"] | None = None,
 ) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
     probe = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     spec = build_modeling_spec(
@@ -51,6 +53,8 @@ def _compile(
         capture=capture,
         admission_mode=probe,
     )
+    if hccl_mode is not None:
+        spec = spec.with_env(hccl_op_expansion_mode=hccl_mode)
     request = make_step_workload("decode" if tokens == 1 else "prefill", batch=1, tokens=tokens, context=context)
     compiled = compile_modeling_step(spec, request)
     return compiled.logical_graph, compiled.physical_plan
@@ -156,7 +160,7 @@ def test_sram_spill_or_ambiguous_port_blocks_pair() -> None:
 def test_automatic_alternatives(kind: str) -> None:
     from mindie_agent.sim.modeling.opportunity_engine import local_optimization_trials
 
-    graph, plan = _compile(tp=2)
+    graph, plan = _compile(tp=2, hccl_mode="AIV" if kind == "collective" else None)
 
     def baseline(op: PhysicalKernelOp) -> PhysicalKernelOp:
         if op.spec.kind != kind:

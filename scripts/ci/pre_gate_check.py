@@ -939,6 +939,52 @@ def _reconnected_legacy_gate_callables(
     sim_touched = full_scan or any(r.startswith("mindie_agent/sim/") for r in changed_all)
     prims_touched = full_scan or any(r.startswith("mindie_agent/sim/_data/primitives/") for r in changed_all)
     docs_or_sim_touched = sim_touched or any(r.startswith("docs/") for r in changed_all)
+    surface_touched = full_scan or any(
+        r.startswith(
+            (
+                "mindie_agent/cli/",
+                "mindie_agent/core/cli_",
+                "mindie_agent/profiler/",
+                "mindie_agent/kernel/",
+                "mindie_agent/debugger/",
+                "mindie_agent/exp/",
+                "mindie_agent/check/",
+                "mindie_agent/coord/",
+                "mindie_agent/diagnostics/",
+                "mindie_agent/knowledge/",
+                "mindie_agent/workflows/",
+                "mindie_agent/remote/",
+                "mindie_agent/mcp/",
+                "mindie_agent/sim/cli",
+                "mindie_agent/install/",
+                "mindie_agent/integrations/",
+                "mindie_agent/_guides/",
+                "skills/",
+                "plugins/",
+                "docs/cli-and-mcp",
+            )
+        )
+        or r.endswith((".hpp", ".cpp"))
+        or r in {"scripts/ci/check_surface_alignment.py", "tests/live_npu_surface_matrix.json"}
+        for r in changed_all
+    )
+    live_npu_matrix_touched = full_scan or any(
+        r.startswith(("mindie_agent/", "tests/"))
+        or r in {"scripts/ci/check_live_npu_matrix.py", "scripts/ci/run_live_npu_pytest.py"}
+        for r in changed_all
+    )
+    sku_constants_touched = full_scan or any(
+        r in {
+            "mindie_agent/contracts/kernel.py",
+            "mindie_agent/kernel/motif_generator.py",
+            "mindie_agent/kernel/target_kit/direct_elf_harness.py",
+            "mindie_agent/kernel/native/sku_constants.hpp",
+            "mindie_agent/kernel/native/a5_tile_primitives.hpp",
+            "scripts/ci/check_native_sku_constants.py",
+        }
+        or r.startswith("mindie_agent/kernel/native/")
+        for r in changed_all
+    )
 
     ad_args = ["--root", str(git_root), "--base", base_ref or "HEAD~1"]
     ref_args = ["--root", str(git_root), "--base", base_ref or "HEAD~1"]
@@ -996,6 +1042,36 @@ def _reconnected_legacy_gate_callables(
                 [],
                 root=effective_root,
                 skip_reason=None if docs_or_sim_touched else "sim/docs unchanged",
+            ),
+        ),
+        (
+            "surface_alignment",
+            lambda: _run_subprocess_gate(
+                "surface_alignment",
+                "scripts/ci/check_surface_alignment.py",
+                ["--root", str(effective_root)],
+                root=effective_root,
+                skip_reason=None if surface_touched else "CLI/docs/guides/skills/plugins unchanged",
+            ),
+        ),
+        (
+            "live_npu_matrix",
+            lambda: _run_subprocess_gate(
+                "live_npu_matrix",
+                "scripts/ci/check_live_npu_matrix.py",
+                ["--root", str(effective_root)],
+                root=effective_root,
+                skip_reason=None if live_npu_matrix_touched else "mindie_agent/ and tests/ unchanged",
+            ),
+        ),
+        (
+            "native_sku_constants",
+            lambda: _run_subprocess_gate(
+                "native_sku_constants",
+                "scripts/ci/check_native_sku_constants.py",
+                ["--root", str(effective_root), "--check"],
+                root=effective_root,
+                skip_reason=None if sku_constants_touched else "SKU SSOT and native headers unchanged",
             ),
         ),
         (

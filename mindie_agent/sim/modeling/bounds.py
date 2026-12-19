@@ -23,15 +23,17 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
-from math import floor, isfinite
+from math import floor, inf, isfinite
 from typing import Literal
 
+from mindie_agent.core.memo_scope import _bounded_lru_cache
 from mindie_agent.sim.ir.bindings import ModelingError, ResourceKey
 from mindie_agent.sim.ir.ceiling_ir import DagEdge, EventDagSpec
 from mindie_agent.sim.ir.hbm import hbm_linear_alpha
 from mindie_agent.sim.ir.leaf_program import LeafStageSpec
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.runtime import HbmBusSpec, Resource
+from mindie_agent.sim.prediction.runtime.accel_bridge import trace_paths_native
 from mindie_agent.sim.prediction.runtime.execution_trace import RecordedTask
 from mindie_agent.sim.primitives import PrimitiveTable
 from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS, NS_PER_SECOND
@@ -76,10 +78,50 @@ _ALIASES = {
 _HOST = frozenset({"host_rc", "pcie_rc", "host_solo", "h2d_dma", "d2h_dma", "offload_dma"})
 _SOFTWARE = frozenset({"framework_dispatch", "host_dispatch", "host", "launch", "stars", "stars_sq", "stars_issue"})
 _Source = Literal["engine", "primitive", "software"]
+_SCALAR_CACHE_SIZE = 4096
+_ZERO = Fraction()
 
 
+@_bounded_lru_cache(maxsize=_SCALAR_CACHE_SIZE)
 def _q(value: float) -> Fraction:
+    """Keep the decimal interpretation of rates, including near clock boundaries."""
     return Fraction(str(value))
+
+
+@_bounded_lru_cache(maxsize=_SCALAR_CACHE_SIZE)
+def _scaled(value: float) -> Fraction:
+    return _q(value) * NS_PER_MS
+
+
+@_bounded_lru_cache(maxsize=_SCALAR_CACHE_SIZE)
+def _installed_ns(demand: float, rate: float) -> Fraction:
+    return _scaled(demand) / _q(rate)
+
+
+@_bounded_lru_cache(maxsize=_SCALAR_CACHE_SIZE)
+def _solo_ns(demand: float, rate: float, placed: int, units: int, cap: float) -> int:
+    """Round only after applying both placement and the per-event service cap."""
+    if placed == units and cap >= rate:
+        return floor(_installed_ns(demand, rate))
+    effective = _q(rate) * placed / units
+    if isfinite(cap):
+        effective = min(effective, _q(cap))
+    return floor(_scaled(demand) / effective)
+
+
+class _RowSum:
+    """Group equal denominators before the exact sum, never floor individual charges."""
+
+    __slots__ = ("_numerators",)
+
+    def __init__(self) -> None:
+        self._numerators: defaultdict[int, int] = defaultdict(int)
+
+    def add(self, cost: Fraction) -> None:
+        self._numerators[cost.denominator] += cost.numerator
+
+    def floor_ns(self) -> int:
+        return floor(sum((Fraction(n, d) for d, n in self._numerators.items()), _ZERO))
 
 
 def _upper(table: PrimitiveTable, cell: str, metric: str) -> Fraction:
@@ -201,21 +243,19 @@ class _Obligations:
             for bus in execution.trace.buses:
                 self.buses[bus.row_r] = self.buses[bus.row_w] = _BusRelaxation.from_table(bus, self.table)
         self.rates: dict[str, tuple[Fraction, _Source]] = {}
-        self.installed: defaultdict[str, Fraction] = defaultdict(Fraction)
-        self.hardware: defaultdict[str, Fraction] = defaultdict(Fraction)
+        self.installed: defaultdict[str, _RowSum] = defaultdict(_RowSum)
+        self.hardware: defaultdict[str, _RowSum] = defaultdict(_RowSum)
         self.sources: dict[str, _Source] = {}
 
-    def charge(self, task: RecordedTask, name: str, demand: float) -> Fraction:
-        """Add one physical work term and return its peak-capacity cost in ns."""
+    def charge(self, task: RecordedTask, name: str, demand: float) -> tuple[Fraction, Fraction]:
+        """Accumulate one term and return its installed and peak-capacity costs in ns."""
         row = self.rows[name]
-        amount = _q(demand) * NS_PER_MS
-        rate = _q(row.rate)
-        installed = amount / rate
-        self.installed[name] += installed
+        installed = _installed_ns(demand, row.rate)
+        self.installed[name].add(installed)
         if self.sku_scope:
             # Fixed physical obligations come from the settled leaf and
             # typed inventory, not an equivalent rate in Engine units.
-            return Fraction()
+            return installed, _ZERO
         if name not in self.rates:
             self.rates[name] = _capacity(row, self.table)
         upper, source = self.rates[name]
@@ -227,41 +267,43 @@ class _Obligations:
             charge = min(installed, _cube_ns(task, row, self.table))
             source = "primitive"
         elif source == "software":
-            charge = Fraction()
+            charge = _ZERO
         else:
-            charge = amount / upper
-        self.hardware[name] += charge
+            charge = installed if upper == _q(row.rate) else _scaled(demand) / upper
+        self.hardware[name].add(charge)
         if name in self.sources and self.sources[name] != source:
             source = "engine"
         self.sources[name] = source
-        return charge
+        return installed, charge
 
     def issue(self, task: RecordedTask) -> int:
         # P12..P17 latencies and dispatch floors already belong to the Engine
         # stage. They overlap its work. They are never charged a second time.
-        solo = _q(task.latency_ms) * NS_PER_MS
+        # Floor commutes with max, but not with a resource sum. Keep the
+        # unrounded charge above separate from this per-event path quantum.
+        solo = floor(_scaled(task.latency_ms)) if task.latency_ms else 0
+        if not task.demand:
+            return solo
         caps, placements = dict(task.caps), dict(task.placement)
         for name, demand in task.demand:
             if not demand:
                 continue
-            self.charge(task, name, demand)
             row = self.rows[name]
-            amount = _q(demand) * NS_PER_MS
-            rate = _q(row.rate)
-            if row.policy != "fifo" and name in placements:
-                rate = rate * len(placements[name]) / row.units
-            if name in caps and isfinite(caps[name]):
-                rate = min(rate, _q(caps[name]))
-            if rate <= 0:
+            self.charge(task, name, demand)
+            placed = len(placements[name]) if row.policy != "fifo" and name in placements else row.units
+            # A task may omit a cap when only the installed resource limits service.
+            limit = caps.get(name)
+            cap = inf if limit is None else limit
+            if not placed or (isfinite(cap) and cap <= 0):
                 raise ModelingError(f"modeling_invalid_solo_rate:{name}")
-            solo = max(solo, amount / rate)
-        return floor(solo)
+            solo = max(solo, _solo_ns(demand, row.rate, placed, row.units, cap))
+        return solo
 
     def freeze(self) -> tuple[ResourceBound, ...]:
         if self.sku_scope:
             rows: list[ResourceBound] = []
             for name, service in sorted(self.installed.items()):
-                installed = floor(service)
+                installed = service.floor_ns()
                 cut = self.cuts.get(name)
                 if cut and 0 < cut.lower_ns <= installed:
                     rows.append(ResourceBound(_resource_key(name), cut.lower_ns, installed, "sku", cut.upper_evidence_ref))
@@ -273,7 +315,7 @@ class _Obligations:
                     ))
             return tuple(rows)
         return tuple(
-            ResourceBound(_resource_key(name), floor(self.hardware[name]), floor(self.installed[name]), self.sources[name])
+            ResourceBound(_resource_key(name), self.hardware[name].floor_ns(), self.installed[name].floor_ns(), self.sources[name])
             for name in sorted(self.installed)
         )
 
@@ -316,8 +358,8 @@ def build_device_problem(
         for name, demand in task.demand:
             if demand and name in rows:
                 rank = rows[name]
-                cost = floor(obligations.charge(task, name, demand))
-                charges[rank] = max(charges.get(rank, 0), cost)
+                _, cost = obligations.charge(task, name, demand)
+                charges[rank] = max(charges.get(rank, 0), floor(cost))
         for rank, quantum in sorted(charges.items()):
             dst = len(quanta)
             indices[(rank, task.sequence)] = dst
@@ -330,18 +372,20 @@ def build_device_problem(
     return _program(obligations.freeze()), EventDagSpec(tuple(quanta), tuple(edges))
 
 
-def _paths(execution: ModelingExecution, quanta: tuple[int, ...]) -> tuple[int, tuple[int, ...], int]:
+def _paths(tasks: tuple[RecordedTask, ...], quanta: tuple[int, ...]) -> tuple[int, tuple[int, ...], int]:
     if not quanta:
         return 0, (), 0
-    tasks = execution.tasks
     indices = {task.sequence: index for index, task in enumerate(tasks)}
+    elapsed = tuple(task.end_ns - task.start_ns for task in tasks)
+    if any(solo > observed for solo, observed in zip(quanta, elapsed, strict=True)):
+        raise ModelingError("modeling_solo_obligation_exceeds_observation")
+    result = trace_paths_native(tasks, indices, quanta, elapsed)
+    if result.present:
+        return result.value
     edges = tuple(
         DagEdge(indices[src], index, 0)
         for index, task in enumerate(tasks) for src in task.predecessors
     )
-    elapsed = tuple(task.end_ns - task.start_ns for task in tasks)
-    if any(solo > observed for solo, observed in zip(quanta, elapsed, strict=True)):
-        raise ModelingError("modeling_solo_obligation_exceeds_observation")
     path, sink, duration = solve_checked_critical_path(EventDagSpec(quanta, edges))
     witness = tuple(tasks[edges[i].src].sequence for i in path) + (tasks[sink].sequence,)
     _, _, realized = solve_checked_critical_path(EventDagSpec(elapsed, edges))
@@ -357,12 +401,13 @@ def build_bounds(execution: ModelingExecution) -> BoundSummary:
     is a counterfactual speedup.
     """
     obligations = _Obligations(execution)
-    quanta = tuple(obligations.issue(task) for task in execution.tasks)
+    tasks = execution.tasks
+    quanta = tuple(obligations.issue(task) for task in tasks)
     rows = obligations.freeze()
     certificate, _ = solve_farkas_dual(_program(rows))
     hardware = certificate.lower_bound_ns
     installed = max((row.installed_ns for row in rows), default=0)
-    critical, witness, realized = _paths(execution, quanta)
+    critical, witness, realized = _paths(tasks, quanta)
     practical = max(critical, installed)
     occupied = max(realized, installed)
     span = execution.trace.span_ns
@@ -376,7 +421,8 @@ def build_bounds(execution: ModelingExecution) -> BoundSummary:
 def check_bounds(execution: ModelingExecution, summary: BoundSummary) -> bool:
     """Rebuild obligations from evidence and verify the supplied dual and path witness."""
     obligations = _Obligations(execution)
-    quanta = tuple(obligations.issue(task) for task in execution.tasks)
+    tasks = execution.tasks
+    quanta = tuple(obligations.issue(task) for task in tasks)
     rows = obligations.freeze()
     if rows != summary.resources or not check_farkas_dual(_program(rows), summary.farkas):
         return False
@@ -384,7 +430,7 @@ def check_bounds(execution: ModelingExecution, summary: BoundSummary) -> bool:
         execution.trace.span_ns == summary.t_sim_ns
         and summary.scope == ("fixed_issued_work" if obligations.sku_scope else "fixed_engine_service")
         and summary.l_hw_global_ns == max((row.hardware_ns for row in rows), default=0)
-        and _paths(execution, quanta) == (
+        and _paths(tasks, quanta) == (
             summary.critical_path_ns, summary.critical_task_ids, summary.realized_path_ns,
         )
     )

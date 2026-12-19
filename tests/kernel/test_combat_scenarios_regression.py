@@ -34,7 +34,8 @@ from mindie_agent.contracts.kernel import (
     SiliconCeilingVerdict,
 )
 from mindie_agent.core.outcome import ExitCode
-from mindie_agent.kernel.diagnostics import analyze_pipe_ablation, parse_biu_perf_db
+from mindie_agent.debugger.sanitize import parse_mssanitizer_output
+from mindie_agent.kernel.compile_diagnostics import diagnose_compile_log
 from mindie_agent.kernel.evaluate import evaluate_universal_bench
 from mindie_agent.kernel.motif_generator import SUPPORTED_MOTIFS
 from mindie_agent.kernel.target_kit.capture_replay import (
@@ -58,7 +59,6 @@ from mindie_agent.kernel.target_kit.overlay_stacker import (
     build_symlink_overlay,
     verify_hit_receipt,
 )
-from mindie_agent.kernel.target_kit.sanitizer_runner import parse_mssanitizer_output
 from mindie_agent.kernel.target_kit.stateful_verify import verify_slot_addressing_64bit
 from mindie_agent.kernel.target_kit.stride_diagnostic import (
     StrideBenchmarkInputs,
@@ -164,10 +164,15 @@ def test_combat_01_trace_driven_scaffold_catches_hc_and_glue_with_zero_ftl_gates
     for track in plan["tracks"]:
         assert track["pipeline"]["wall_limit_for_overlap_us"] >= track["l_star_us"] - 1e-6
 
-    # 2. Unmodeled HC and MoE routing/quant glue MUST surface as top-2 recoverable hotspots.
+    # 2. Honest critical-path ranking: dominant unmodeled HC surfaces #1 without
+    #    demoting busy-but-heavy MoE/QSA kernels via (1 - peak_pipe_util); both
+    #    unmodeled HC and MoE routing/quant glue surface with briefs & ranking.
     hotspots = plan["trace_tracks"]
     assert hotspots[0]["track_id"] == "residual_hc_norm"
-    assert hotspots[1]["track_id"] == "moe_routing_quant_glue"
+    hotspot_ids = [item["track_id"] for item in hotspots]
+    assert "moe_routing_quant_glue" in hotspot_ids
+    assert hotspot_ids.index("moe") < hotspot_ids.index("moe_routing_quant_glue")
+    assert plan["trace"]["step_wall_span_us"] >= plan["trace"]["kernel_union_us"] - 1e-6
     assert (out_dir / "tracks" / "residual_hc_norm_brief.md").is_file()
     assert (out_dir / "tracks" / "moe_routing_quant_glue_brief.md").is_file()
     assert (out_dir / "tracks" / "hotspot_ranking.md").is_file()
@@ -195,6 +200,7 @@ def test_combat_02_universal_bench_decouples_v7_hc_v6_triton_wave1_serial_and_sp
         "schema": "mindie-universal-bench/1",
         "kernel_name": "self_certified_stub",
         "backend": "direct_elf",
+        "build_purpose": "release",
         "timing": {"baseline_us": 200.0, "candidate_us": 100.0},
         "parity": {"passed": True},
     }
@@ -206,6 +212,7 @@ def test_combat_02_universal_bench_decouples_v7_hc_v6_triton_wave1_serial_and_sp
         "schema": "mindie-universal-bench/1",
         "kernel_name": "prefill_hc_fused",
         "backend": "shared_lib",
+        "build_purpose": "release",
         "region": "residual_hc_norm",
         "artifact_sha256": "b" * 64,
         "timing": {
@@ -319,6 +326,7 @@ def test_combat_02_universal_bench_decouples_v7_hc_v6_triton_wave1_serial_and_sp
         kernel_identity="triton:moe_unpermute_gate_add@" + "c" * 16,
         checked_outputs=1,
         graph_replay_checks=10,
+        build_purpose="release",
     )
     v_triton = evaluate_universal_bench(triton_receipt.to_dict())
     assert v_triton.promotion_verdict is PromotionVerdict.PASS
@@ -329,6 +337,7 @@ def test_combat_02_universal_bench_decouples_v7_hc_v6_triton_wave1_serial_and_sp
         "schema": "mindie-universal-bench/1",
         "kernel_name": "wave1_moe_serial",
         "backend": "direct_elf",
+        "build_purpose": "release",
         "artifact_sha256": "d" * 64,
         "timing": {
             "baseline_us": 1750.0,
@@ -363,6 +372,7 @@ def test_combat_02_universal_bench_decouples_v7_hc_v6_triton_wave1_serial_and_sp
         "schema": "mindie-universal-bench/1",
         "kernel_name": "hc_splitk_fused",
         "backend": "direct_elf",
+        "build_purpose": "release",
         "artifact_sha256": "e" * 64,
         "timing": {
             "baseline_us": 46.2,
@@ -414,28 +424,22 @@ def test_combat_03_interleaved_131072_kv_stride_triggers_codesign_order() -> Non
     assert diag.codesign_order.kind is CoDesignKind.FRAMEWORK_LAYOUT
 
 
-def test_combat_04_whitebox_pipe_ablation_and_biu_perf_catch_real_bottlenecks(tmp_path: Path) -> None:
-    """Scenario 4: 5-PIPE ablation catches serial double-buffer & 6/32 core stall; biu_perf parses CANN 9.3 schema."""
-    from mindie_agent.kernel.diagnostics import PipeAblationSample
+def test_combat_04_compile_diagnostics_and_biu_gate_catch_real_issues(tmp_path: Path) -> None:
+    """Scenario 4: Offline compile-log diagnostics & Direct-ELF BIU evaluator catch real A5 issues."""
+    from mindie_agent.contracts.kernel import BiuStart, Lane, Verdict
+    from mindie_agent.kernel.evaluate import evaluate_biu
 
-    # Wave-1 serial multi-pipe anti-pattern + 6/32 core underutilization
-    report = analyze_pipe_ablation(
-        (
-            PipeAblationSample("baseline", 100.0),
-            PipeAblationSample("mte2", 52.0),   # 48 us exposed
-            PipeAblationSample("cube", 55.0),   # 45 us exposed
-            PipeAblationSample("vec", 95.0),    # 5 us exposed
-        ),
-        active_cores=6,
-        total_cores=32,
-        real_stride_ratio=8.01,
+    comp = diagnose_compile_log(
+        "/work/gdn.asc:18:5: error: unknown type name 'CastTrait'\n"
+        "/work/gdn.asc:31:27: error: reinterpret_cast from '__gm__ uint8_t *' to 'const uint16_t *' is not allowed\n"
     )
-    codes = {h.code for h in report.hints}
-    assert "SERIAL_PIPE_NO_OVERLAP" in codes
-    assert "CORE_UNDERUTILIZATION_TRY_SPLIT_K" in codes
-    assert "HBM_STRIDE_BANK_CONFLICT" in codes
+    assert comp.status == "diagnosed" and comp.error_count == 2 and comp.diagnostic_only is True
+    assert {f.code for f in comp.findings} == {
+        "A5_REGBASE_MISSING_MICROAPI_NAMESPACE",
+        "A5_ADDRESS_SPACE_CAST_MISMATCH",
+    }
 
-    # Real CANN 9.3 7-column BiuInstrStatus schema
+    # Real CANN 9.3 BiuInstrStatus schema via kernel.evaluate.evaluate_biu
     db_path = tmp_path / "biu_perf.db"
     conn = sqlite3.connect(db_path)
     conn.execute(
@@ -453,8 +457,16 @@ def test_combat_04_whitebox_pipe_ablation_and_biu_perf_catch_real_bottlenecks(tm
     )
     conn.commit()
     conn.close()
-    biu = parse_biu_perf_db(db_path)
-    assert biu.status == "parsed" and biu.total_events == 3
+    lane = Lane(0, "aic")
+    biu = evaluate_biu(
+        db_path,
+        (BiuStart(lane, 0, "MTE2", 1000), BiuStart(lane, 0, "CUBE", 1200), BiuStart(lane, 0, "FIXP", 5000)),
+        expected_lanes=(lane,),
+        hwts_frequency_mhz=1000.0,
+        window_ns=(0, 10000),
+    )
+    assert biu.verdict is Verdict.ATTRIBUTION_UNKNOWN
+    assert biu.reason == "misaligned_block_pipe_or_checkpoint"
 
 
 def test_combat_05_mssanitizer_blocks_silent_rc0_42_oob_and_zero_hits() -> None:
@@ -617,8 +629,9 @@ def test_combat_09_gdn_64bit_high_slot_and_all_4_motifs_generate_cleanly(capsys,
 def test_combat_10_astra_p0_and_p1_negative_counterexamples(tmp_path: Path) -> None:
     """Permanent negative guards for every Astra review P0/P1 evidence-integrity loophole."""
     from mindie_agent.contracts.kernel import LinearityPoint, StageTiming, Verdict
-    from mindie_agent.kernel.diagnostics import extract_fault_pcs
-    from mindie_agent.kernel.evaluate import evaluate_linearity, evaluate_overlap, parse_sanitizer
+    from mindie_agent.debugger.exception_dump import extract_fault_pcs
+    from mindie_agent.debugger.sanitize import parse_direct_elf_sanitizer_log
+    from mindie_agent.kernel.evaluate import evaluate_linearity, evaluate_overlap
 
     # 1. P0-01: overlay inside base_package is rejected (cannot destroy deployment)
     base_pkg = tmp_path / "site_pkg"
@@ -654,8 +667,8 @@ def test_combat_10_astra_p0_and_p1_negative_counterexamples(tmp_path: Path) -> N
         "======    code in pc current 0xb4 (serialNo:13)\n"
         "[mssanitizer] Sanitizer finished on kernel k_target. No error detected.\n"
     )
-    bundle_san = parse_sanitizer(bundle_oob_log, "k_target", 1, 0, tool="memcheck")
-    assert bundle_san.verdict is Verdict.FAIL and bundle_san.errors >= 1
+    bundle_san = parse_direct_elf_sanitizer_log(bundle_oob_log, "k_target", 1, 0, tool="memcheck")
+    assert bundle_san.verdict is Verdict.FAIL and bundle_san.errors is not None and bundle_san.errors >= 1
 
     # 3. P1-18: GM address is NEVER mistaken for a PC while pc current 0xb4 is preserved
     pcs = extract_fault_pcs(bundle_oob_log)

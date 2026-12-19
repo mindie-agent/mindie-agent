@@ -1,0 +1,5 @@
+{
+  "schema": "mindie-live-npu-future-surfaces/1",
+  "note": "Planned W1/W2/W3 surfaces not yet landed. They do NOT count toward current matrix coverage; scripts/ci/check_live_npu_matrix.py fails CI the moment any entry lands in code until it is promoted into tests/live_npu_surface_matrix.json with real positive and negative tests.",
+  "surfaces": []
+}

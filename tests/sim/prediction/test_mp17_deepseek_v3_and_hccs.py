@@ -167,14 +167,14 @@ def test_a3_switched_hccs_small_allreduce_pulls_every_rank():
     assert tier.protocol == "HCCS_SW"
     leaf = CollectiveLeaf().build_program(op, hw)
     stages = {stage.stage_id: stage for stage in leaf.stages}
-    assert tuple(stages) == ("publish_operand", "wait_rank_flags", "exchange.0", "reduce.0")
+    assert tuple(stages) == ("publish_operand", "wait_rank_flags", "exchange.0", "arrival.exchange.0", "reduce.0")
     assert stages["publish_operand"].work.hbm_write_bytes == 2 * payload
     assert {term.counter_id: term.amount for term in stages["exchange.0"].deliveries} == {
         "hccl_tx_bytes": peers * payload, "hccl_rx_bytes": peers * payload,
     }
-    exchange, reduce = stages["exchange.0"], stages["reduce.0"]
+    exchange, arrival, reduce = stages["exchange.0"], stages["arrival.exchange.0"], stages["reduce.0"]
     assert exchange.coupled
-    assert exchange.latency_ms * 1000 == pytest.approx(tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us)
+    assert arrival.latency_ms * 1000 == pytest.approx(tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us)
     # A switched port is shared by all peers. Sealed P18 AIV collective
     # observations cap the switched cut below nominal tier service bandwidth.
     from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (

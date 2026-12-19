@@ -11,9 +11,17 @@
 """Structural equality of exact sector coverage."""
 
 import pytest
+from mindie_agent.sim.prediction.runtime.l2_residency import _cov_overlap
 from mindie_agent.sim.prediction.runtime.memory_physics import PeriodicSectorRun, SectorCoverage
 
 pytestmark = pytest.mark.tier0
+
+
+@pytest.mark.parametrize(("lo", "hi", "payload"), ((0, 8, 0), (4, 12, 4), (8, 16, 8), (12, 14, 2), (16, 20, 0)))
+def test_contiguous_fill_overlap_keeps_scale_and_payload_separate(lo: int, hi: int, payload: int) -> None:
+    request = SectorCoverage(((8, 16),), scale_intervals=((0, 8),))
+    filling = SectorCoverage(((lo, hi),), scale_intervals=((4, 12),))
+    assert _cov_overlap(request, filling) == _cov_overlap(filling, request) == payload + 4
 
 
 def test_equal_coverage_canonicalizes_payload_and_scale_intervals() -> None:

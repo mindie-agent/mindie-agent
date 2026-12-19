@@ -277,6 +277,7 @@ def _record_ab_measurement(
         evidence += _worker_load_evidence(worker_library, exp_id, run_ids[0])
     if record_options.get("parent_exp_ids"):
         record_options.setdefault("joint_measurement_digest", f"sha256:{measurement.ref.sha256}")
+    record_options.setdefault("build_purpose", "release")
 
     receipt = ledger.record_experiment(
         campaign_id, exp_id=exp_id, fingerprint=fingerprint, baseline_source_digest=baseline_source_digest,

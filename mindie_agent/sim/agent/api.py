@@ -60,6 +60,9 @@ from mindie_agent.sim.ir.decision_contracts import CandidateDecision
 from mindie_agent.sim.ir.modeling_contracts import Bottleneck, ModelingReport
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.modeling.contracts import ModelingExecution
+from mindie_agent.sim.modeling.report_builder import record_plan_execution
 from mindie_agent.sim.resolve import (
     ResolvedScenario,
     ResolvedStep,
@@ -101,8 +104,10 @@ from .compare import (
     baseline_context_from_step,
     build_compared_step_from_compiled,
     extract_bottlenecks_ns,
+    needs_baseline_recording,
 )
 from .compare import compare as compare_counterfactuals
+from .evaluator import EvaluatedCounterfactualPlan
 from .intervene import InterventionSpec
 
 AgentStepPhase = Literal["prefill", "decode", "verify", "denoise", "mixed"]
@@ -516,23 +521,61 @@ def _resolve_target_to_step(target: _TargetT, request: _ReqT | None = None) -> R
             raise ModelingError(f"agent_unsupported_step_target:{type(target).__name__}")
 
 
+def _compile_for_prediction(
+    target: _TargetT, *, request: _ReqT | None, kv_pool_num_blocks: int | None,
+) -> FrontendCompiledStep:
+    match target:
+        case CompiledStep() if target.frontend_compiled is not None:
+            return target.frontend_compiled
+        case CompiledStep() if target.resolved_step is not None:
+            step = target.resolved_step
+        case _:
+            step = _resolve_target_to_step(target, request=request)
+    return admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False)
+
+
 def _predict_step_default(
     target: _TargetT, *, request: _ReqT | None = None, kv_pool_num_blocks: int | None = None,
 ) -> StepPrediction:
-    match target:
-        case StepPrediction():
-            return target
-        case CompiledStep() if target.frontend_compiled is not None:
-            return _prediction_from_compiled(target.frontend_compiled)
-        case CompiledStep() if target.resolved_step is not None:
-            compiled = admit_and_compile_step(
-                target.resolved_step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=True,
-            )
-            return _prediction_from_compiled(compiled)
-        case _:
-            step = _resolve_target_to_step(target, request=request)
-            compiled = admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=True)
-            return _prediction_from_compiled(compiled)
+    if isinstance(target, StepPrediction):
+        return target
+    compiled = _compile_for_prediction(target, request=request, kv_pool_num_blocks=kv_pool_num_blocks)
+    return _prediction_from_compiled(compiled)
+
+
+def predict_step_summary(
+    spec: SimulationSpec | ResolvedStep, *, request: StepWorkloadRequest | None, kv_pool_num_blocks: int | None,
+) -> StepPrediction:
+    """Return display and ranking metrics without building an unused causal map."""
+    compiled = _compile_for_prediction(spec, request=request, kv_pool_num_blocks=kv_pool_num_blocks)
+    return _prediction_from_compiled(compiled, include_details=False).summary()
+
+
+def predict_comparison_baseline(
+    spec: SimulationSpec, *, request: StepWorkloadRequest | None, kv_pool_num_blocks: int | None,
+) -> StepPrediction:
+    """Keep the comparison identity and counters without an unused causal map."""
+    compiled = evaluate_compiled_step(_compile_for_prediction(
+        spec, request=request, kv_pool_num_blocks=kv_pool_num_blocks,
+    ))
+    summary = _prediction_from_compiled(compiled, include_details=False).summary()
+    return replace(
+        summary, resolved_step=compiled.build_result.step,
+        compared_step=build_compared_step_from_compiled("baseline", compiled),
+    )
+
+
+def _recorded_prediction(
+    target: _TargetT, *, request: _ReqT | None = None, kv_pool_num_blocks: int | None,
+) -> tuple[StepPrediction, Slot[ModelingExecution]]:
+    """Project both the prediction and its evidence from the same Engine run."""
+    compiled = _compile_for_prediction(target, request=request, kv_pool_num_blocks=kv_pool_num_blocks)
+    if compiled.evaluated_origin.present:
+        # Preserve an already published receipt, including its backend telemetry.
+        return _prediction_from_compiled(compiled), EMPTY_SLOT
+    receipt, execution = record_plan_execution(compiled.physical_plan, compiled.build_result.request.scope)
+    evaluated = replace(compiled, evaluated_origin=Slot.of(receipt))
+    return _prediction_from_compiled(evaluated), Slot.of(execution)
 
 
 def _service_request(spec: SimulationSpec, phase: Phase) -> PrefillRequest | DecodeRequest:
@@ -545,7 +588,7 @@ def _service_request(spec: SimulationSpec, phase: Phase) -> PrefillRequest | Dec
 
 @dataclass(frozen=True, slots=True)
 class ServicePhaseResult:
-    """A completed service phase without the worker-local plan and execution DAG."""
+    """A completed phase with its resolved batch, acceptance and scenario identity."""
 
     scenario_digest: str
     prediction: StepPrediction
@@ -557,10 +600,16 @@ class ServicePhaseResult:
         cls, spec: SimulationSpec, phase: Phase, *, kv_pool_num_blocks: int | None,
     ) -> ServicePhaseResult:
         step = _resolve_target_to_step(spec, _service_request(spec, phase))
+        return cls.from_step(step, kv_pool_num_blocks=kv_pool_num_blocks, include_details=False)
+
+    @classmethod
+    def from_step(
+        cls, step: ResolvedStep, *, kv_pool_num_blocks: int | None, include_details: bool,
+    ) -> ServicePhaseResult:
         compiled = admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False)
-        pred = _prediction_from_compiled(compiled, include_details=False)
+        pred = _prediction_from_compiled(compiled, include_details=include_details)
         return cls(
-            step.scenario.resolved_digest, pred.summary(), step.batch_size,
+            step.scenario.resolved_digest, pred if include_details else pred.summary(), step.batch_size,
             step.scenario.speculation.expected_acceptance_length,
         )
 
@@ -576,7 +625,7 @@ class ServicePhaseResult:
 
 
 def _predict_service_default(
-    target: _TargetT, *, kv_pool_num_blocks: int | None = None,
+    target: _TargetT, *, kv_pool_num_blocks: int | None = None, include_details: bool = True,
 ) -> ServicePrediction:
     scen: ResolvedScenario
     match target:
@@ -594,7 +643,7 @@ def _predict_service_default(
     role = resolve_or(wl.role, Mode.COLOCATED.value)
     mode = next((item for item in Mode if role == item.value), Mode.COLOCATED)
 
-    def run_phase(phase: Phase) -> StepPrediction:
+    def run_phase(phase: Phase) -> ServicePhaseResult:
         # Only the disaggregated deployment needs separate role-specific policies.
         current = scen
         if mode is Mode.PD:
@@ -604,15 +653,22 @@ def _predict_service_default(
                 spec, enforce_production_admission=spec.admission_tier == AdmissionTier.CERTIFIED_SHIPPING.value,
             )
         step = resolve_step(current, _service_request(current.spec, phase))
-        return _predict_step_default(step, kv_pool_num_blocks=kv_pool_num_blocks)
+        return ServicePhaseResult.from_step(
+            step, kv_pool_num_blocks=kv_pool_num_blocks, include_details=include_details,
+        )
 
     prefill = run_phase(Phase.PREFILL) if mode is not Mode.DECODE else None
     decode = run_phase(Phase.DECODE) if mode is not Mode.PREFILL else None
-    batch = (decode.resolved_step.batch_size if decode is not None and decode.resolved_step is not None
-             else resolve_or(wl.concurrency, 1))
+    batch = decode.batch_size if decode is not None else resolve_or(wl.concurrency, 1)
     return _assemble_service(
-        scen.spec, mode.value, scen.speculation.expected_acceptance_length, batch, prefill, decode,
+        scen.spec, mode.value, scen.speculation.expected_acceptance_length, batch,
+        prefill.prediction if prefill is not None else None, decode.prediction if decode is not None else None,
     )
+
+
+def predict_service_summary(spec: SimulationSpec, *, kv_pool_num_blocks: int | None) -> ServicePrediction:
+    """Keep both phase metrics while releasing each graph as soon as its phase ends."""
+    return _predict_service_default(spec, kv_pool_num_blocks=kv_pool_num_blocks, include_details=False)
 
 
 def _assemble_service(
@@ -742,6 +798,15 @@ def _explain_payload_from_prediction(
     )
 
 
+def summarize_prediction(prediction: StepPrediction, *, fmt: RenderFormat = "text") -> AnalysisReport:
+    """Project the measured bottleneck shares and renderer without requesting causal replay."""
+    ranked = sorted(prediction.bottlenecks, key=_bottleneck_sort_key)
+    total = prediction.span_ns
+    top = tuple((res, ns, round((ns * _PERCENT_SCALE) / total, 4)) for res, ns in ranked)
+    summary = render_explain(_explain_payload_from_prediction(prediction), fmt=fmt)
+    return AnalysisReport(prediction, None, prediction.explain_map, top, summary)
+
+
 def analyze(
     target: _TargetT, *, modeling_report: ModelingReport | None = None,
     explain_map: CausalExplainMap | None = None, backend: AnalysisBackend | None = None,
@@ -749,12 +814,16 @@ def analyze(
     target_reduction_pct: int | float = 10,
 ) -> AnalysisReport:
     """Analyze bottlenecks and attach real ``modeling/decision.py`` attribution and bounds."""
-    if not isinstance(target, StepPrediction):
-        if backend is not None:
-            return backend.analyze_step(target)
-        prediction = _predict_step_default(target, kv_pool_num_blocks=kv_pool_num_blocks)
-    else:
+    prediction: StepPrediction
+    recorded: Slot[ModelingExecution] = EMPTY_SLOT
+    if isinstance(target, StepPrediction):
         prediction = target
+    elif backend is not None:
+        return backend.analyze_step(target)
+    elif modeling_report is None:
+        prediction, recorded = _recorded_prediction(target, kv_pool_num_blocks=kv_pool_num_blocks)
+    else:
+        prediction = _predict_step_default(target, kv_pool_num_blocks=kv_pool_num_blocks)
     effective_report = modeling_report
     hard_lb: int | None = None
     cond_lb: int | None = None
@@ -762,7 +831,7 @@ def analyze(
     if effective_report is None and prediction.physical_plan is not None:
         scope = prediction.evaluated_origin.scope if prediction.evaluated_origin is not None else "model"
         decision_analysis = run_step_analysis(
-            prediction.physical_plan, scope=scope, target_reduction_pct=target_reduction_pct,
+            prediction.physical_plan, scope=scope, target_reduction_pct=target_reduction_pct, recorded=recorded,
         )
         effective_report = decision_analysis.modeling_report
         hard_lb = decision_analysis.hard_lower_bound_ns
@@ -771,13 +840,9 @@ def analyze(
     elif effective_report is not None:
         hard_lb = effective_report.bounds.l_hw_global_ns
         cond_lb = effective_report.bounds.l_arch_practical_ns
-    effective_map = explain_map if explain_map is not None else prediction.explain_map
-    ranked = sorted(prediction.bottlenecks, key=_bottleneck_sort_key)
-    total = prediction.span_ns
-    top = tuple((res, ns, round((ns * _PERCENT_SCALE) / total, 4)) for res, ns in ranked)
-    summary = render_explain(_explain_payload_from_prediction(prediction), fmt=fmt)
-    return AnalysisReport(
-        prediction, effective_report, effective_map, top, summary,
+    return replace(
+        summarize_prediction(prediction, fmt=fmt), modeling_report=effective_report,
+        explain_map=explain_map if explain_map is not None else prediction.explain_map,
         hard_lower_bound_ns=hard_lb, conditional_lower_bound_ns=cond_lb,
         region_decisions=region_decisions,
     )
@@ -795,10 +860,13 @@ def explain(
 ) -> ExplainReport:
     """Explain one step bidirectionally (Spec -> Kernel -> Bottleneck) and optionally diff a trace."""
     prediction: StepPrediction
+    recorded: Slot[ModelingExecution] = EMPTY_SLOT
     if isinstance(target, StepPrediction):
         prediction = target
     elif backend is not None:
         prediction = backend.predict_step(target, request=request)
+    elif include_opportunities:
+        prediction, recorded = _recorded_prediction(target, request=request, kv_pool_num_blocks=kv_pool_num_blocks)
     else:
         prediction = _predict_step_default(target, request=request, kv_pool_num_blocks=kv_pool_num_blocks)
     emap = prediction.explain_map or CausalExplainMap.empty(total_step_ns=prediction.span_ns)
@@ -830,6 +898,7 @@ def explain(
         include_opportunities=include_opportunities,
         max_opportunity_trials=max_opportunity_trials,
         observed_entries=observed_entries,
+        recorded=recorded,
         jobs=jobs,
     )
     rendered = render_explain(
@@ -862,6 +931,24 @@ def _baseline_from_prediction(
     raise ModelingError("comparison_step_prediction_missing_baseline_context")
 
 
+def _published_plan(
+    prediction: StepPrediction, kv_pool_num_blocks: int | None,
+) -> Slot[EvaluatedCounterfactualPlan]:
+    """Reuse only the sealed placement that produced this exact prediction."""
+    step, plan, receipt = prediction.resolved_step, prediction.physical_plan, prediction.evaluated_origin
+    if step is None or plan is None or receipt is None or not plan.execution_envelope.present:
+        return EMPTY_SLOT
+    envelope = plan.execution_envelope.value
+    if kv_pool_num_blocks is not None and kv_pool_num_blocks != envelope.capacity_state.kv_pool_blocks:
+        return EMPTY_SLOT
+    if (step.resolved_digest != prediction.resolved_digest or step.spec_digest != prediction.spec_digest
+            or step.effective_table_sha256 != prediction.effective_table_sha256
+            or step.table_sha256 != prediction.table_sha256 or receipt.scope != envelope.replay_scope.step_scope
+            or receipt.physical_plan_sha256 != plan.physical_plan_sha256):
+        return EMPTY_SLOT
+    return Slot.of(EvaluatedCounterfactualPlan(step, plan, receipt.scope, prediction.realized_execution_sha256))
+
+
 def compare(
     baseline: ComparedStep | BaselineContext | ResolvedStep | StepPrediction, *,
     target_reduction_pct: int | float = 10, interventions: Sequence[InterventionSpec],
@@ -870,13 +957,16 @@ def compare(
 ) -> ModelingComparison:
     """Run controlled counterfactual comparison against one baseline step."""
     resolved_baseline: ComparedStep | BaselineContext | ResolvedStep
+    published: Slot[EvaluatedCounterfactualPlan] = EMPTY_SLOT
     if isinstance(baseline, StepPrediction):
         resolved_baseline = _baseline_from_prediction(baseline, kv_pool_num_blocks=kv_pool_num_blocks)
+        if evaluator is None and needs_baseline_recording(interventions):
+            published = _published_plan(baseline, kv_pool_num_blocks)
     else:
         resolved_baseline = baseline
     return compare_counterfactuals(
         resolved_baseline, target_reduction_pct=target_reduction_pct, interventions=interventions,
-        evaluator=evaluator, screens=screens, kv_pool_num_blocks=kv_pool_num_blocks,
+        evaluator=evaluator, screens=screens, kv_pool_num_blocks=kv_pool_num_blocks, published_plan=published,
     )
 
 

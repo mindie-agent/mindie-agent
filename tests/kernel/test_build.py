@@ -25,11 +25,13 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
-from mindie_agent.contracts.kernel import KERNEL_CODEC, BuildMode, ElfKind, FieldKind
+from mindie_agent.contracts.kernel import KERNEL_CODEC, BuildMode, BuildPurpose, ElfKind, FieldKind
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.integrations.kernel_bridge import BuildPaths, finish_stage
 from mindie_agent.kernel.build import (
+    A5_NPU_ARCH,
+    DIRECT_ELF_LINK_FLAGS,
     BuildInputs,
     BuildKind,
     BuildRequest,
@@ -43,6 +45,8 @@ from mindie_agent.kernel.build import (
     compile_device,
     compile_shared_lib,
     detect_sdk_identity,
+    direct_elf_compile_command,
+    direct_elf_link_command,
     parse_clangd,
     parse_elf64,
     publish,
@@ -165,7 +169,7 @@ def test_compiler_dependency_resolution_and_framing(tmp_path: Path):
     assert build_key(base) != key
     with pytest.raises(ValueError):
         read_depfile("unit: missing.h", tmp_path)
-    req = BuildRequest(src, ("probe",), ABI, BuildMode.RELEASE, "9.3")
+    req = BuildRequest(src, ("probe",), ABI, BuildMode.RELEASE, "9.3", sku="Ascend950DT_9582")
     assert "--cce-enable-sanitizer" not in req.compile_flags
     assert "--cce-enable-sanitizer" in replace(req, mode=BuildMode.SANITIZER).compile_flags
     with pytest.raises(ValueError):
@@ -228,7 +232,7 @@ def test_lease_publication_rejects_untrusted_and_mixed_stages(tmp_path: Path):
     assert not (cache / image.build_key).exists()
     (stage / "unrelated").unlink()
     with pytest.raises(ValueError, match="requested mode"):
-        finish_stage(job, stage.name, replace(image, mode=BuildMode.SANITIZER), False)
+        finish_stage(job, stage.name, replace(image, mode=BuildMode.SANITIZER, purpose=BuildPurpose.SANITIZER), False)
     assert not finish_stage(job, stage.name, image, False)
     assert not stage.exists() and read_artifact(cache / image.build_key, image.build_key) == image
 
@@ -287,6 +291,7 @@ def test_bisheng_flag_allowlist_and_injection_rejection(tmp_path: Path):
         ABI,
         BuildMode.RELEASE,
         "cann-9.3.0",
+        sku="Ascend950DT_9582",
         flags=(
             "-lineinfo",
             "-mllvm",
@@ -307,10 +312,12 @@ def test_bisheng_flag_allowlist_and_injection_rejection(tmp_path: Path):
     assert "-simplifycfg-hoist-common=false" in cflags
     assert "-cce-aicore-merge-function=false" in cflags
 
-    # Overriding arch avoids duplicating default --npu-arch=dav-3510.
-    a3_req = replace(req, flags=("--npu-arch=dav-c220", "-lineinfo"))
+    # Switching to an A3 canonical SKU emits --npu-arch=dav-c220 and rejects conflicting A5 flags.
+    a3_req = replace(req, sku="Ascend910_9362", flags=("--npu-arch=dav-c220", "-lineinfo"))
     assert "--npu-arch=dav-c220" in a3_req.compile_flags
     assert "--npu-arch=dav-3510" not in a3_req.compile_flags
+    with pytest.raises(ValueError, match="conflicts with canonical SKU"):
+        replace(req, flags=("--npu-arch=dav-c220", "-lineinfo"))
 
     # BuildKind.SHARED_LIB omits --cce-aicore-only and adds -fPIC/-shared.
     so_req = replace(req, flags=("-lineinfo",), build_kind=BuildKind.SHARED_LIB)
@@ -341,7 +348,7 @@ def test_bisheng_flag_allowlist_and_injection_rejection(tmp_path: Path):
 def test_pipe_ablation_matrix_and_macro_guard(tmp_path: Path):
     src = tmp_path / "vec.asc"
     src.write_text("// stub\n", encoding="utf-8")
-    base_req = BuildRequest(src, ("probe",), ABI, BuildMode.RELEASE, "cann-9.3.0")
+    base_req = BuildRequest(src, ("probe",), ABI, BuildMode.RELEASE, "cann-9.3.0", sku="Ascend950DT_9582")
 
     assert PipeAblationKind.NONE.macro is None
     assert PipeAblationKind.DROP_MTE2.macro == "MINDIE_DROP_PIPE_MTE2=1"
@@ -402,14 +409,14 @@ def test_pipe_ablation_matrix_and_macro_guard(tmp_path: Path):
 def test_shared_lib_cache_publish_race_and_validation(tmp_path: Path):
     src = tmp_path / "kernel.asc"
     src.write_text("// stub\n", encoding="utf-8")
-    req = SharedLibRequest(src, "cann-9.3.0", flags=("-lineinfo", "-fPIC", "-shared", "-x", "asc"))
+    req = SharedLibRequest(src, "cann-9.3.0", sku="Ascend950DT_9582", flags=("-lineinfo", "-fPIC", "-shared", "-x", "asc"))
     assert "-shared" not in req.preprocess_flags
     assert "-shared" in req.compile_flags and "-fPIC" in req.compile_flags
 
     with pytest.raises(ValueError, match="Ascend C or C\\+\\+"):
-        SharedLibRequest(tmp_path / "bad.py", "cann-9.3.0")
+        SharedLibRequest(tmp_path / "bad.py", "cann-9.3.0", sku="Ascend950DT_9582")
     with pytest.raises(ValueError, match="--cce-aicore-only"):
-        SharedLibRequest(src, "cann-9.3.0", flags=("--cce-aicore-only",))
+        SharedLibRequest(src, "cann-9.3.0", sku="Ascend950DT_9582", flags=("--cce-aicore-only",))
 
     host_so = elf(11, typ=3, machine=183, metadata=())
     expected = SharedLibArtifact(digest(b"shared-key"), digest(host_so), BuildMode.RELEASE, "cann-9.3.0")
@@ -708,7 +715,7 @@ def test_compile_shared_lib_verifies_compile_dependencies_against_preprocess(tmp
         os.chmod(driver, 0o755)
         return driver
 
-    req = SharedLibRequest(src, "cann-9.3.0", includes=(tmp_path,))
+    req = SharedLibRequest(src, "cann-9.3.0", sku="Ascend950DT_9582", includes=(tmp_path,))
     ok_driver = _make_driver("cc_ok", tamper_compile_dep=False)
     res = compile_shared_lib(req, tmp_path / "cache_ok", compiler=str(ok_driver))
     assert not res.cache_hit and res.library.is_file()
@@ -798,7 +805,7 @@ def test_motif_safe_force_overwrite_skus_dma_contracts_and_triton_bench(tmp_path
     )
     assert "(out_row_bytes_u64 & 31ULL) != 0ULL" in paged_src
     assert "out_ub[d] = 0.0F;" in paged_src
-    assert "approx_log_f32(running_sum)" in paged_src
+    assert "approx_log_f32(split_sum)" in paged_src
 
     rec_dir = tmp_path / "rec_check"
     rec_src = generate_motif_project(MotifKind.STATEFUL_RECURRENCE, rec_dir, sku="A3").kernel_source.read_text(
@@ -865,3 +872,104 @@ def test_native_launcher_requires_host_args_and_validates_module_generation(tmp_
     # expected_module_generation == 0 rejected with -1; unknown/unloaded module or missing runtime rejected cleanly.
     assert lib.mindie_elf_launch_checked(ctypes.c_void_p(0x1000), 0, 1, buf, 8, None) == -1
     assert lib.mindie_elf_launch_checked(ctypes.c_void_p(0x1000), 42, 1, buf, 8, None) in (-2, -6)
+
+
+@pytest.mark.tier0
+def test_a5_direct_elf_build_commands_flags_and_raw_diagnostic_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "regbase.asc"
+    src.write_text("// stub\n", encoding="utf-8")
+    req = BuildRequest(src, ("a5_regbase_vector_kernel",), ABI, BuildMode.RELEASE, "cann-9.3.0", sku="Ascend950DT_9582")
+    obj = tmp_path / "regbase.o"
+    dep = tmp_path / "regbase.d"
+    elf_out = tmp_path / "regbase.elf"
+
+    assert A5_NPU_ARCH == "dav-3510"
+    assert DIRECT_ELF_LINK_FLAGS == ("-m", "aicorelinux", "-Ttext", "0", "--no-mmap-output-file")
+
+    cc_cmd = direct_elf_compile_command(req, obj, dep_path=dep)
+    assert cc_cmd[0] == "bisheng"
+    assert "--npu-arch=dav-3510" in cc_cmd
+    assert "--cce-aicore-only" in cc_cmd
+    assert "-std=c++20" in cc_cmd
+    assert "-O2" in cc_cmd
+    assert "-cce-aicore-dcpreload-args=false" in cc_cmd
+    assert ("-MD", "-MF", str(dep), "-MT", "kernel") == cc_cmd[cc_cmd.index("-MD") : cc_cmd.index("-MD") + 5]
+    assert cc_cmd[-2:] == ("-o", str(obj))
+
+    ld_cmd = direct_elf_link_command(obj, elf_out)
+    assert ld_cmd == (
+        "ld.lld",
+        "-m",
+        "aicorelinux",
+        "-Ttext",
+        "0",
+        "--no-mmap-output-file",
+        str(obj),
+        "-o",
+        str(elf_out),
+    )
+
+    # Explicit -std= / -O flags avoid duplicate conflicting defaults.
+    override_req = replace(req, flags=("-std=c++17", "-O3", "-lineinfo"))
+    assert override_req.compile_flags.count("-std=c++17") == 1
+    assert "-std=c++20" not in override_req.compile_flags
+    assert override_req.compile_flags.count("-O3") == 1
+    assert "-O2" not in override_req.compile_flags
+
+    # Shared-lib requests reject direct_elf_compile_command explicitly.
+    with pytest.raises(ValueError, match="DEVICE_ELF"):
+        direct_elf_compile_command(replace(req, build_kind=BuildKind.SHARED_LIB), obj)
+
+    # parse_clangd preserves raw_output for downstream A5 compile-error diagnostics.
+    raw = "regbase.asc:7:5: error: unknown type name 'MaskReg'; did you mean 'AscendC::Reg::MaskReg'?\n"
+    parsed = parse_clangd(raw, cold_ms=12.5)
+    assert parsed.raw_output == raw
+    assert len(parsed.findings) == 1 and parsed.findings[0].severity == "error"
+
+    # Real failing bisheng CLI executable through kernel_bridge --syntax-only surfaces remediation hints.
+    from mindie_agent.integrations.kernel_bridge import build_shared_or_ablation_kernel
+
+    diag_bin = tmp_path / "diag_bin"
+    diag_bin.mkdir()
+    bisheng_driver = diag_bin / "bisheng"
+    bisheng_driver.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write(\n"
+        "    'regbase.asc:10:5: error: unknown type name \\'CastTrait\\'\\n'\n"
+        "    'regbase.asc:14:27: error: reinterpret_cast from \\'__gm__ uint8_t *\\' to \\'const uint16_t *\\' is not allowed\\n'\n"
+        "    'regbase.asc:20:12: error: use of undeclared identifier \\'expf\\'\\n'\n"
+        ")\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    os.chmod(bisheng_driver, 0o755)
+    monkeypatch.setenv("PATH", str(diag_bin) + os.pathsep + os.environ.get("PATH", ""))
+    ok, payload = build_shared_or_ablation_kernel(
+        source=src,
+        sdk=None,
+        output=None,
+        mode=BuildMode.RELEASE,
+        kind="elf",
+        entries=(),
+        abi=None,
+        includes=(),
+        defines=(),
+        flags=(),
+        ablate=(),
+        ablate_all=False,
+        syntax_only=True,
+        sku="Ascend950DT_9582",
+    )
+    assert ok is False
+    assert payload["error_count"] == 3
+    diag_doc = payload["compile_diagnosis"]
+    assert isinstance(diag_doc, dict) and diag_doc["status"] == "diagnosed"
+    hints = payload["remediation_hints"]
+    assert isinstance(hints, list) and len(hints) == 3
+    assert any("AscendC::MicroAPI" in str(h) for h in hints)
+    assert any("__gm__" in str(h) for h in hints)
+    assert any("expf" in str(h) or "<cmath>" in str(h) for h in hints)

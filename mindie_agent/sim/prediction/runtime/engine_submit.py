@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import heapq
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, runtime_checkable
 
 from mindie_agent.sim.ir.leaf_program import LeafStageSpec, StageRole
@@ -70,6 +71,8 @@ from .memory_physics import (
     CACHE_POLICY_DISABLE,
     CACHE_POLICY_LAST_USE,
     CACHE_POLICY_STREAMING,
+    EMPTY_COVERAGE,
+    AccessBinding,
     AddressRun,
     BoundAccess,
     BurstTurnRule,
@@ -79,6 +82,7 @@ from .memory_physics import (
     MemoryAccessPattern,
     PeriodicSectorRun,
     SectorCoverage,
+    StageLimit,
     _align_up,
     _measure_byte_intervals,
     _merge_byte_intervals,
@@ -123,6 +127,22 @@ class _BoundAccessOptions(_CustomAccessOptions, _RttOptions, total=False):
     release: float
     memory_state: AdmissionMemoryView | _AccessState
     pattern: MemoryAccessPattern | Callable[[], MemoryAccessPattern]
+
+
+@dataclass(frozen=True, slots=True)
+class LiveAccess:
+    """Inputs retained until the actual admission, including fill/writeback retries."""
+
+    state: AdmissionMemoryView
+    pattern: MemoryAccessPattern | Callable[[], MemoryAccessPattern]
+    binding: AccessBinding
+    copy_units: tuple[int, ...]
+    caps: Mapping[str, float]
+    stage_limits: tuple[StageLimit, ...]
+    on_delivery: Slot[_DeliveryObserver]
+    on_writeback: Slot[_WritebackObserver]
+    aligned: Slot[int] = EMPTY_SLOT
+    rtt: _RttOptions = field(default_factory=_RttOptions)
 
 
 class _AccessStartOptions(TypedDict, total=False):
@@ -790,10 +810,6 @@ class _EngineSubmitMixin(RuntimeState):
         release = options.get("release", self.now)
         memory_state = options.get("memory_state")
         pattern = options.get("pattern")
-        on_delivery = options.get("on_delivery")
-        on_writeback_service = options.get("on_writeback_service")
-        writeback_observer = Slot.of(on_writeback_service) if on_writeback_service is not None else EMPTY_SLOT
-        rtt_options = _access_rtt(options)
         if memory_state is None or pattern is None:
             return self._submit_access_flow(name, bound, after=after, release=release,
                                             owner=owner, priority=priority)
@@ -803,128 +819,152 @@ class _EngineSubmitMixin(RuntimeState):
                 name, bound, memory_state, pattern, after, release, owner, priority, options,
             )
 
+        on_delivery = options.get("on_delivery")
+        on_writeback = options.get("on_writeback_service")
+        access = LiveAccess(
+            memory_state, pattern, bound.bind_config.value, bound.copy_units, bound.caps, bound.stage_limits,
+            Slot.of(on_delivery) if on_delivery is not None else EMPTY_SLOT,
+            Slot.of(on_writeback) if on_writeback is not None else EMPTY_SLOT,
+            EMPTY_SLOT if callable(pattern) else Slot.of(bound.ledger.aligned_transfer_bytes),
+            _access_rtt(options),
+        )
+        return self.submit_live_access(name, access, after=after, owner=owner, priority=priority, release=release)
+
+    def submit_live_access(
+        self, name: str, access: LiveAccess, *, after: Sequence[Event], owner: str, priority: int, release: float,
+    ) -> Event:
+        """Bind the transfer once its dependencies and preceding writes are settled."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         done = self.future(name)
-        aligned = bound.ledger.aligned_transfer_bytes
-        bus = bound.bind_config.value[0]
-        burst_rules = bound.bind_config.value[6]
-        admit_extra = 0
-
-        def admit(event: Event, resolved: Slot[MemoryAccessPattern] = EMPTY_SLOT) -> None:
-            nonlocal admit_extra
-            pat = resolved.value if resolved.present else pattern() if callable(pattern) else pattern
-            pat_aligned = pat.runs.aligned_copy_bytes() if callable(pattern) else aligned
-            resident = memory_state.resident_coverage_for(pat, Slot.of(pat_aligned))
-            coverage, working_set = memory_state.access_geometry(pat, Slot.of(pat_aligned))
-            wb_die, wb_alloc, wb_ver = _backing_identity(pat)
-            if pat.direction == "read" and not coverage.empty:
-                extra, wb_waits = self._wait_for_dirty_sectors(
-                    name, memory_state, bus, event, (wb_die, wb_alloc, wb_ver), coverage, resident,
-                    owner, priority, burst_rules, writeback_observer,
-                )
-                admit_extra += extra
-                if wb_waits:
-                    def retry_wb(ready: Event) -> None:
-                        resolved = pat
-                        if not callable(pattern) and pat.reuse_key.present:
-                            reuse = memory_state.resolve_reuse_key(pat.reuse_key.value)
-                            if memory_state.is_resident(reuse):
-                                resolved = replace(pat, reuse_key=Slot.of(reuse))
-                        admit(ready, Slot.of(resolved))
-
-                    self.submit(name + ":wait_writeback", {}, after=wb_waits, owner=owner, priority=priority,
-                                on_complete=retry_wb, native_hook=True)
-                    return
-
-            key = pat.reuse_key.value if pat.reuse_key.present else None
-            identity = None
-            cacheable = (key is not None and pat_aligned > 0
-                         and pat.cache_policy not in (CACHE_POLICY_DISABLE, CACHE_POLICY_STREAMING))
-            if key is not None and cacheable and key.die == pat.die and pat.direction == "read":
-                identity = memory_state, key.die, key.backing_allocation, key.tensor_version
-            fills = self._inflight_l2_fills
-            pending = fills.get(identity) if identity is not None else None
-            eff_l2 = memory_state._preview_effective_l2(key) if key is not None else 0
-            can_fill = (
-                eff_l2 > 0
-                and memory_state._hit_fraction(working_set, eff_l2, die=key.die) > 0.0
-            ) if key is not None else False
-            waits = _overlapping_fills(pending, coverage, resident) if pending and can_fill else ()
-            if waits:
-                def retry(ready: Event) -> None:
-                    # Primitive callers may name different reuse streams for
-                    # the same allocation. Template lifetimes pin their key.
-                    resolved = pat
-                    if not callable(pattern) and key is not None:
-                        reuse = memory_state.resolve_reuse_key(key)
-                        if memory_state.is_resident(reuse):
-                            resolved = replace(pat, reuse_key=Slot.of(reuse))
-                    admit(ready, Slot.of(resolved))
-
-                self.submit(name + ":wait_fill", {}, after=waits, owner=owner, priority=priority,
-                            on_complete=retry, native_hook=True)
-                return
-
-            live = _rebind_access(bound, pat, memory_state, commit=False)
-            if key is not None and cacheable:
-                # Other streams see the working-set pressure during the copy.
-                memory_state._activate_key(key)
-            ledger = live.ledger
-            if not ledger.l2_hit_bytes:
-                resident = SectorCoverage()
-            fill = None
-            retains_fill = not (not memory_state.arch_id.present and pat.cache_policy == CACHE_POLICY_LAST_USE)
-            if identity is not None and key is not None and ledger.dram_sector_bytes and retains_fill:
-                eff_post = memory_state._preview_effective_l2(key)
-                if eff_post > 0 and memory_state._hit_fraction(working_set, eff_post, die=key.die) > 0.0:
-                    fill = self.future(name + ":l2_fill")
-                    fills.setdefault(identity, {})[fill] = coverage, resident
-
-            def publish(extra: int) -> None:
-                if fill is not None and identity is not None:
-                    del fills[identity][fill]
-                    if not fills[identity]:
-                        del fills[identity]
-                    self.resolve(fill)
-                if on_delivery is not None:
-                    on_delivery(ledger, resident, extra)
-                self.resolve(done)
-
-            def complete(transfer: Event) -> None:
-                extra_self = _settle_access(memory_state, pat, ledger, resident, coverage)
-                drained = memory_state.drain_writebacks(bus.die)
-                entries = []
-                if extra_self:
-                    entries.append((wb_die, wb_alloc, wb_ver, coverage, extra_self))
-                entries.extend(_dirty_entries(drained))
-                extra = sum(amt for _, _, _, _, amt in entries)
-                if entries:
-                    self._launch_access_writebacks(
-                        name + ":dirty_writeback", entries, (transfer,),
-                        memory_state, bus, owner, priority, burst_rules=burst_rules,
-                        on_done=Slot.of(lambda: publish(admit_extra + extra)),
-                        writeback_observer=writeback_observer)
-                else:
-                    publish(admit_extra)
-
-            exposed_rtt_ms = resolve_admission_cold_read_rtt_ms(
-                pat, ledger, Slot.of(bus), **rtt_options,
-            )
-            transfer_after = (event,)
-            if exposed_rtt_ms > 0.0:
-                rtt_ev = self.submit(
-                    name + ":cold_read_rtt", {}, after=(event,),
-                    latency=exposed_rtt_ms, owner=owner, priority=priority,
-                )
-                transfer_after = (rtt_ev,)
-            done.started = event.time
-            self._submit_access_flow(
-                name, live, after=transfer_after, owner=owner, priority=priority,
-                callback=complete,
-            )
-
+        admit = partial(self._admit_live_access, access, name, done, owner, priority)
         self.submit(name + ":admit", {}, after=after, release=release, owner=owner, priority=priority,
                     on_complete=admit, native_hook=True)
         return done
+
+    def _admit_live_access(
+        self, access: LiveAccess, name: str, done: Event, owner: str, priority: int,
+        event: Event, resolved: Slot[MemoryAccessPattern] = EMPTY_SLOT, admit_extra: int = 0,
+    ) -> None:
+        # Retry via the method, never a recursive closure retaining the Engine
+        # and the entire transfer graph until a cyclic collection.
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
+        pattern, memory_state = access.pattern, access.state
+        bus, burst_rules = access.binding.bus, access.binding.burst_rules
+        writeback_observer = access.on_writeback
+        pat = resolved.value if resolved.present else pattern() if callable(pattern) else pattern
+        aligned = access.aligned if access.aligned.present else Slot.of(pat.runs.aligned_copy_bytes())
+        resident = memory_state.resident_coverage_for(pat, aligned)
+        coverage, working_set = memory_state.access_geometry(pat, aligned)
+        wb_die, wb_alloc, wb_ver = _backing_identity(pat)
+        if pat.direction == "read" and not coverage.empty:
+            extra, wb_waits = self._wait_for_dirty_sectors(
+                name, memory_state, bus, event, (wb_die, wb_alloc, wb_ver), coverage, resident,
+                owner, priority, burst_rules, writeback_observer,
+            )
+            admit_extra += extra
+            if wb_waits:
+                def retry_wb(ready: Event) -> None:
+                    resolved = pat
+                    if not callable(pattern) and pat.reuse_key.present:
+                        reuse = memory_state.resolve_reuse_key(pat.reuse_key.value)
+                        if memory_state.is_resident(reuse):
+                            resolved = replace(pat, reuse_key=Slot.of(reuse))
+                    self._admit_live_access(access, name, done, owner, priority, ready, Slot.of(resolved), admit_extra)
+
+                self.submit(name + ":wait_writeback", {}, after=wb_waits, owner=owner, priority=priority,
+                            on_complete=retry_wb, native_hook=True)
+                return
+
+        key = pat.reuse_key.value if pat.reuse_key.present else None
+        identity = None
+        cacheable = (key is not None and aligned.value > 0
+                     and pat.cache_policy not in (CACHE_POLICY_DISABLE, CACHE_POLICY_STREAMING))
+        if key is not None and cacheable and key.die == pat.die and pat.direction == "read":
+            identity = memory_state, key.die, key.backing_allocation, key.tensor_version
+        fills = self._inflight_l2_fills
+        pending = fills.get(identity) if identity is not None else None
+        eff_l2 = memory_state._preview_effective_l2(key) if key is not None else 0
+        can_fill = (
+            eff_l2 > 0
+            and memory_state._hit_fraction(working_set, eff_l2, die=key.die) > 0.0
+        ) if key is not None else False
+        waits = _overlapping_fills(pending, coverage, resident) if pending and can_fill else ()
+        if waits:
+            def retry(ready: Event) -> None:
+                # Primitive callers may name different reuse streams for
+                # the same allocation. Template lifetimes pin their key.
+                resolved = pat
+                if not callable(pattern) and key is not None:
+                    reuse = memory_state.resolve_reuse_key(key)
+                    if memory_state.is_resident(reuse):
+                        resolved = replace(pat, reuse_key=Slot.of(reuse))
+                self._admit_live_access(access, name, done, owner, priority, ready, Slot.of(resolved), admit_extra)
+
+            self.submit(name + ":wait_fill", {}, after=waits, owner=owner, priority=priority,
+                        on_complete=retry, native_hook=True)
+            return
+
+        live = _rebind_access(
+            access.binding, pat, memory_state, access.copy_units, access.caps, access.stage_limits,
+        )
+        if key is not None and cacheable:
+            # Other streams see the working-set pressure during the copy.
+            memory_state._activate_key(key)
+        ledger = live.ledger
+        if not ledger.l2_hit_bytes:
+            resident = EMPTY_COVERAGE
+        fill = None
+        retains_fill = not (not memory_state.arch_id.present and pat.cache_policy == CACHE_POLICY_LAST_USE)
+        if identity is not None and key is not None and ledger.dram_sector_bytes and retains_fill:
+            eff_post = memory_state._preview_effective_l2(key)
+            if eff_post > 0 and memory_state._hit_fraction(working_set, eff_post, die=key.die) > 0.0:
+                fill = self.future(name + ":l2_fill")
+                fills.setdefault(identity, {})[fill] = coverage, resident
+
+        def publish(extra: int) -> None:
+            if fill is not None and identity is not None:
+                del fills[identity][fill]
+                if not fills[identity]:
+                    del fills[identity]
+                self.resolve(fill)
+            if access.on_delivery.present:
+                access.on_delivery.value(ledger, resident, extra)
+            self.resolve(done)
+
+        def complete(transfer: Event) -> None:
+            extra_self = _settle_access(memory_state, pat, ledger, resident, coverage)
+            drained = memory_state.drain_writebacks(bus.die)
+            entries = []
+            if extra_self:
+                entries.append((wb_die, wb_alloc, wb_ver, coverage, extra_self))
+            entries.extend(_dirty_entries(drained))
+            extra = sum(amt for _, _, _, _, amt in entries)
+            if entries:
+                self._launch_access_writebacks(
+                    name + ":dirty_writeback", entries, (transfer,),
+                    memory_state, bus, owner, priority, burst_rules=burst_rules,
+                    on_done=Slot.of(lambda: publish(admit_extra + extra)),
+                    writeback_observer=writeback_observer)
+            else:
+                publish(admit_extra)
+
+        exposed_rtt_ms = resolve_admission_cold_read_rtt_ms(
+            pat, ledger, Slot.of(bus), **access.rtt,
+        )
+        transfer_after = (event,)
+        if exposed_rtt_ms > 0.0:
+            rtt_ev = self.submit(
+                name + ":cold_read_rtt", {}, after=(event,),
+                latency=exposed_rtt_ms, owner=owner, priority=priority,
+            )
+            transfer_after = (rtt_ev,)
+        done.started = event.time
+        self._submit_access_flow(
+            name, live, after=transfer_after, owner=owner, priority=priority,
+            callback=complete,
+        )
 
     def _launch_access_writebacks(
         self, tag: str, entries: Sequence[_WritebackEntry], after_events: Sequence[Event],
@@ -990,8 +1030,8 @@ class _EngineSubmitMixin(RuntimeState):
         is_view = isinstance(state, AdmissionMemoryView)
         live_pat = None
         live_ledger = bound.ledger
-        live_resident = SectorCoverage()
-        live_cov = SectorCoverage()
+        live_resident = EMPTY_COVERAGE
+        live_cov = EMPTY_COVERAGE
         done = self.future(name) if is_view else None
 
         def admit(event: Event) -> None:
@@ -1003,10 +1043,12 @@ class _EngineSubmitMixin(RuntimeState):
                 live_resident = state.resident_coverage_for(pat, Slot.of(pat_aligned))
                 live_cov, _ = state.access_geometry(pat, Slot.of(pat_aligned))
                 if not bound.ledger.l2_hit_bytes:
-                    live_resident = SectorCoverage()
+                    live_resident = EMPTY_COVERAGE
             if not bound.bind_config.present:
                 return
-            live = _rebind_access(bound, pat, state, commit=False)
+            live = _rebind_access(
+                bound.bind_config.value, pat, state, bound.copy_units, bound.caps, bound.stage_limits,
+            )
             live_ledger = live.ledger
             live_work, live_place, live_deliveries = self._bound_access_work_and_place(live)
             task = self._tasks[event.sequence]
@@ -1022,7 +1064,7 @@ class _EngineSubmitMixin(RuntimeState):
             if not isinstance(state, AdmissionMemoryView):
                 state.admit_access(pat, live_ledger.aligned_transfer_bytes)
                 if on_delivery is not None:
-                    on_delivery(live_ledger, SectorCoverage(), 0)
+                    on_delivery(live_ledger, EMPTY_COVERAGE, 0)
                 return
             extra_self = _settle_access(state, pat, live_ledger, live_resident, live_cov)
             drained = state.drain_writebacks(pat.die)
@@ -1098,28 +1140,16 @@ class _EngineSubmitMixin(RuntimeState):
 
 
 def _rebind_access(
-    bound: BoundAccess, pattern: MemoryAccessPattern, state: AdmissionMemoryView | _AccessState,
-    *, commit: bool,
+    config: AccessBinding, pattern: MemoryAccessPattern, state: AdmissionMemoryView | _AccessState,
+    copy_units: tuple[int, ...], caps: Mapping[str, float], stage_limits: tuple[StageLimit, ...],
 ) -> BoundAccess:
-    if not bound.bind_config.present:
-        raise ExecutionError("admission_memory_bind_config_required")
-    config = bound.bind_config.value
-    bus: HbmBusSpec = config[0]
-    hit: float = config[1]
-    miss: float = config[2]
-    l2: float = config[3]
-    pipe_row: str = config[4]
-    l2_row: str = config[5]
-    rules: tuple[BurstTurnRule, ...] = config[6]
-    nominal: float = config[7]
-    rebound = bind_memory_access(
-        pattern, Slot.of(state) if isinstance(state, AdmissionMemoryView) else EMPTY_SLOT, hbm_bus=bus, copy_hit_bytes_per_ms=hit, copy_miss_bytes_per_ms=miss,
-        l2_bytes_per_ms=l2, pipe_row_id=pipe_row, l2_row_id=l2_row, burst_rules=rules,
-        nominal_pipe_bytes_per_ms=Slot.of(nominal), commit=commit,
+    return bind_memory_access(
+        pattern, Slot.of(state) if isinstance(state, AdmissionMemoryView) else EMPTY_SLOT,
+        hbm_bus=config.bus, copy_hit_bytes_per_ms=config.hit_rate, copy_miss_bytes_per_ms=config.miss_rate,
+        l2_bytes_per_ms=config.l2_rate, pipe_row_id=config.pipe_row, l2_row_id=config.l2_row,
+        burst_rules=config.burst_rules, nominal_pipe_bytes_per_ms=Slot.of(config.nominal_rate),
+        copy_units=copy_units, caps=caps, stage_limits=stage_limits,
     )
-    return replace(
-        rebound, copy_units=bound.copy_units, caps=bound.caps, stage_limits=bound.stage_limits,
-    ) if bound.copy_units or bound.caps or bound.stage_limits else rebound
 
 
 def _writeback_service_bytes(cov: SectorCoverage, payload_amt: int, spec: Slot[MemoryAccessSpec], burst_rules: Sequence[BurstTurnRule]) -> float:
@@ -1191,6 +1221,9 @@ def _overlapping_fills(
     for done, (filling, previously_resident) in pending.items():
         overlap = _cov_overlap(requested, filling)
         if overlap:
+            if resident.empty and previously_resident.empty:
+                waits.append(done)
+                continue
             available = resident.union(previously_resident)
             excluded = (_cov_overlap(requested, available) + _cov_overlap(filling, available)
                         - _cov_overlap(requested.union(filling), available))
@@ -1245,7 +1278,7 @@ def _admit_cold_scale_intervals(
         ov = _cov_overlap(scale_cov, existing.value.coverage_snapshot())
         if state._merge_entry_inplace(
             existing.value, pattern, scale_cov, ws, eff,
-            True, False, SectorCoverage(), scale_bytes, ov,
+            True, False, EMPTY_COVERAGE, scale_bytes, ov,
         ):
             state._evict_over_capacity(key.die, protect_key=Slot.of(key))
             return

@@ -88,21 +88,29 @@ def _declared_rows(leaf: RecordedLeaf) -> dict[str, int]:
 def _work(
     execution: ModelingExecution, leaves: Mapping[OccurrenceKey, RecordedLeaf], *, fixed_issued: bool = False,
 ) -> dict[OccurrenceKey, Mapping[str, int]]:
+    # Strip the die prefix once per registered row, keeping rank ownership exact.
+    ranks = {str(key[2]): key[2] for key in leaves}
+    local: defaultdict[int, dict[str, str]] = defaultdict(dict)
+    for row in execution.trace.resources:
+        parts = row.name.split(":", 2)
+        if len(parts) == 3 and parts[0] == "die" and parts[1] in ranks:
+            local[ranks[parts[1]]][row.name] = parts[2]
     delivered: defaultdict[OccurrenceKey, Counter[str]] = defaultdict(Counter)
     for task in execution.tasks:
-        if not task.occurrence.present:
+        if not task.demand or not task.occurrence.present:
             continue
         key = task.occurrence.value
-        prefix = f"die:{key[2]}:"
+        pipes = local[key[2]]
+        totals = delivered[key]
         for name, amount in task.demand:
-            if amount > 0 and name.startswith(prefix):
+            if amount > 0 and name in pipes:
                 # Normalized cube and HBM rows are times. Use their presence
                 # only. Their units of work come from the typed program.
-                pipe = name[len(prefix):]
+                pipe = pipes[name]
                 if pipe in {"cube", "hbm_read", "hbm_write", "hbm"}:
-                    delivered[key][pipe] = 1
+                    totals[pipe] = 1
                 else:
-                    delivered[key][pipe] += floor(amount)
+                    totals[pipe] += floor(amount)
     result: dict[OccurrenceKey, Mapping[str, int]] = {}
     for key, leaf in leaves.items():
         if not leaf.start_ns < leaf.end_ns <= execution.trace.span_ns:

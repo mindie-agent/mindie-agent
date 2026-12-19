@@ -150,16 +150,19 @@ def real_scanners() -> list[Scanner]:
 
 
 @pytest.mark.parametrize("scanner", real_scanners(), ids=lambda scanner: scanner.name)
-def test_scanner_reads_real_files(scanner, monkeypatch):
-    visited = set()
+def test_scanner_reads_real_files(scanner, monkeypatch, tmp_path):
+    visited: set[Path] = set()
     real_open, real_os_open = Path.open, os.open
     scope = ROOT / scanner.scope
+    visit_log = tmp_path / "visited_paths.txt"
+    visit_fd = real_os_open(str(visit_log), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
 
     def record(path):
         if isinstance(path, (str, Path)):
             candidate = Path(path)
             if candidate.is_relative_to(scope) and candidate.is_file():
                 visited.add(candidate)
+                os.write(visit_fd, (str(candidate) + "\n").encode("utf-8"))
 
     def path_open(path, *args, **kwargs):
         record(path)
@@ -171,7 +174,14 @@ def test_scanner_reads_real_files(scanner, monkeypatch):
 
     monkeypatch.setattr(Path, "open", path_open)
     monkeypatch.setattr(os, "open", os_open)
-    run_scanner(monkeypatch, scanner.name, arguments(scanner, ROOT), ROOT)
+    try:
+        run_scanner(monkeypatch, scanner.name, arguments(scanner, ROOT), ROOT)
+    finally:
+        os.close(visit_fd)
+    if not visited and visit_log.is_file():
+        visited.update(
+            Path(line) for line in visit_log.read_text(encoding="utf-8").splitlines() if line
+        )
     assert visited, f"{scanner.name} did not read a real file under {scanner.scope}"
 
 

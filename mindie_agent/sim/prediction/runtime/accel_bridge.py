@@ -38,9 +38,11 @@ import sys
 import threading
 import weakref
 from _thread import RLock
+from array import array
 from collections import deque
 from collections.abc import Iterable, Sequence
 from enum import Enum
+from itertools import pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -53,12 +55,15 @@ if TYPE_CHECKING:
     from _ctypes import CFuncPtr
 
     from .engine_types import Event, _PreparedTask, _Task
+    from .execution_trace import RecordedTask
 
 from . import accel_build, accel_cache, accel_loader
 from .accel_loader import AccelUnavailable, load_library
 from .accel_runtime import NativeRuntime
 from .accel_sync import (
+    accel_read_only,
     adopt_frontier,
+    auto_build_allowed,
     can_rearm,
     deliver_slots,
     drain_output,
@@ -162,6 +167,17 @@ def _attach_native() -> tuple[JsonObject, Slot[ctypes.CDLL]]:
     with _PROCESS_ATTACH_LOCK:
         status, library = _attach_for_process(accel_loader.attach_cache_key())
     return normalize_json_object(status), library
+
+
+def _auto_attach(*, read_only: bool) -> tuple[JsonObject, Slot[ctypes.CDLL]]:
+    """Resolve an eligible workload without compiling during capability probes."""
+    attached = accel_loader.load_prebuilt_accel()
+    if attached.present:
+        status, library = attached.value
+        return status, Slot.of(library)
+    if read_only or not auto_build_allowed() or not accel_loader.toolchain_or_cache_ready():
+        return {"ok": False, "reason": "library_not_built"}, EMPTY_SLOT
+    return _attach_native()
 
 
 _WINDOW_REARM_MAX_COOLDOWN = 64
@@ -356,6 +372,26 @@ class NativeBackend:
         self._cohort_stop_key: tuple[int | bool, ...] = ()
         self._prep_cache_ver = -1
     # -- lifecycle -----------------------------------------------------
+    def ensure_library(self) -> bool:
+        """Attach under the backend lock once a wave or epoch is eligible."""
+        if self.library.present:
+            return True
+        try:
+            if self.mode == "auto" or self.read_only:
+                self.status_dict, self.library = _auto_attach(read_only=self.read_only)
+            else:
+                self.status_dict, self.library = _attach_native()
+        except TimeoutError:
+            raise
+        except (AccelUnavailable, OSError, MemoryError, KernelFault) as error:
+            return self._attach_failed(error)
+        if self.library.present and self.status_dict.get("ok"):
+            return True
+        self.dormant = True
+        self.recoverable = False
+        reason = accel_loader._build_reason(self.status_dict)
+        return self._attach_failed(AccelUnavailable(reason, Slot.of(self.status_dict)))
+
     @_serialized
     def try_attach(self, engine: NativeRuntime) -> bool:
         if self.closed:
@@ -368,26 +404,8 @@ class NativeBackend:
         signature = resource_signature(engine)
         reuse_config = False
         if not self.arena.present:
-            if self.read_only or self.mode == "auto":
-                attached = accel_loader.load_prebuilt_accel()
-                if not attached.present:
-                    # The loader caches this miss. Avoid probing it for every eligible task.
-                    self.dormant = True
-                    self.recoverable = False
-                    return self._attach_failed(AccelUnavailable("library_not_built"))
-                status, loaded = attached.value
-                self.status_dict = dict(status)
-                self.library = Slot.of(loaded)
-            if not self.library.present:
-                try:
-                    self.status_dict, self.library = _attach_native()
-                except TimeoutError:
-                    raise
-                except (AccelUnavailable, OSError, MemoryError, KernelFault) as error:
-                    return self._attach_failed(error)
-            if not self.status_dict.get("ok"):
-                reason = accel_loader._build_reason(self.status_dict)
-                return self._attach_failed(AccelUnavailable(reason, Slot.of(self.status_dict)))
+            if not self.ensure_library():
+                return False
             try:
                 arena = Arena(self.library.value)
                 self.arena = Slot.of(arena)
@@ -1740,7 +1758,7 @@ def make_backend(
     requested: Slot[str] = EMPTY_SLOT, *, eager_attach: bool = False, read_only: bool = False,
 ) -> tuple[Slot[NativeBackend], JsonObject]:
     """Return ``(backend_or_none, telemetry)`` for one Engine."""
-    read_only = read_only or os.environ.get("MINDIE_SIM_ACCEL_READ_ONLY") == "1"
+    read_only = read_only or accel_read_only()
     mode = resolve_mode(requested)
     if mode == "python":
         return EMPTY_SLOT, {
@@ -1807,6 +1825,67 @@ def _matrix_rows(
     return Slot.of((ctypes.c_int64 * len(rows))(*rows))
 
 
+_TRACE_PATH_HEADER_WORDS = 3  # Solo duration, observed duration and witness length.
+
+
+def trace_paths_native(
+    tasks: tuple[RecordedTask, ...], indices: dict[int, int], solo: tuple[int, ...], elapsed: tuple[int, ...],
+) -> Slot[tuple[int, tuple[int, ...], int]]:
+    """Compute both trace distances and check the returned solo witness in Python.
+
+    Python retains arbitrary precision when total elapsed time exceeds the
+    wire range. Only the prebuilt library is probed in automatic mode.
+    """
+    n = len(tasks)
+    mode = resolve_mode()
+    if not n or mode == "python" or (mode == "auto" and n < AUTO_MIN_TASKS):
+        return EMPTY_SLOT
+    total = sum(elapsed)
+    if (len(solo) != n or len(elapsed) != n or total >= 1 << 64 or any(
+            type(t) is not int or type(q) is not int or not 0 <= q <= t
+            for q, t in zip(solo, elapsed, strict=True))):
+        return EMPTY_SLOT
+    if mode == "c":
+        entry = accel_loader.load_prebuilt_accel()
+        library = entry.value[1] if entry.present else accel_loader.load_accel_cdll(read_only=accel_read_only())[1]
+    else:
+        try:
+            _, loaded = _auto_attach(read_only=accel_read_only())
+        except TimeoutError:
+            raise
+        except (AccelUnavailable, OSError, MemoryError, KernelFault) as error:
+            from mindie_agent.core.observability import record_degraded
+
+            record_degraded("sim_c11_trace_attach_failed", str(error))
+            return EMPTY_SLOT
+        if not loaded.present:
+            return EMPTY_SLOT
+        library = loaded.value
+
+    packed = array("Q", solo)
+    packed.extend(elapsed)
+    end = 0
+    for task in tasks:
+        end += len(task.predecessors)
+        packed.append(end)
+    packed.extend(indices[source] for task in tasks for source in task.predecessors)
+    data = (ctypes.c_uint64 * len(packed)).from_buffer(packed)
+    out = (ctypes.c_uint64 * (n + _TRACE_PATH_HEADER_WORDS))()
+    paths: CFuncPtr = library.msim_trace_paths
+    rc: int = paths(n, data, len(data), out, len(out))
+    if rc:
+        raise KernelFault(rc, "trace_paths")
+    duration, realized, length = out[:_TRACE_PATH_HEADER_WORDS]
+    if not 1 <= length <= n or not duration <= realized <= total:
+        raise KernelFault(E_STATE, "trace_path_distances")
+    path = out[_TRACE_PATH_HEADER_WORDS:_TRACE_PATH_HEADER_WORDS + length]
+    path.reverse()
+    if (any(i >= n for i in path) or sum(solo[i] for i in path) != duration
+            or any(tasks[src].sequence not in tasks[dst].predecessors for src, dst in pairwise(path))):
+        raise KernelFault(E_STATE, "trace_path_witness")
+    return Slot.of((duration, tuple(tasks[i].sequence for i in path), realized))
+
+
 def grouped_owner_rectangles_native(
     group_rows: Iterable[int], n: int, tm: int, tn: int, cores: int, *,
     tail_counts: bool = False,
@@ -1816,6 +1895,8 @@ def grouped_owner_rectangles_native(
     An empty result slot requests the Python fallback when the optional library
     or the fixed-width wire cannot represent the inputs.
     """
+    if resolve_mode() == "python":
+        return EMPTY_SLOT
     rows = _matrix_rows(group_rows, n, cores)
     if (not rows.present or any(type(tile) is not int or not 1 <= tile < 1 << 64 for tile in (tm, tn))
             or not (entry := accel_loader.load_prebuilt_accel()).present):
@@ -1846,6 +1927,8 @@ def select_matrix_mapping_native(
     """
     from .accel_abi import _MATRIX_CANDIDATE_TYPE
 
+    if resolve_mode() == "python":
+        return EMPTY_SLOT
     rows = _matrix_rows(group_rows, n, cores)
     if not rows.present:
         return EMPTY_SLOT

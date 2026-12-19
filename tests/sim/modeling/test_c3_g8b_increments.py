@@ -45,7 +45,7 @@ _A5 = "Ascend950DT_9582"
 
 
 @lru_cache(maxsize=6)
-def _case_a3b(*, mode: int = 0, capture: str = "full") -> SimulationSpec:
+def _case_a3b(*, mode: int = 0, capture: str = "full", batch: int = 1) -> SimulationSpec:
     return build_modeling_spec(
         "qwen3.6-35b-a3b",
         _A5,
@@ -54,7 +54,7 @@ def _case_a3b(*, mode: int = 0, capture: str = "full") -> SimulationSpec:
         dp=2,
         ep=2,
         quant="w8a8_mxfp8",
-        concurrency=2,
+        concurrency=2 * batch,
         prompt_tokens=4096,
         output_tokens=128,
         moe_comm_mode="dynamic",
@@ -67,19 +67,19 @@ def _case_a3b(*, mode: int = 0, capture: str = "full") -> SimulationSpec:
     )
 
 
-def _req_a3b() -> DecodeRequest:
-    return DecodeRequest(bs=1, ctx=4096)
+def _req_a3b(batch: int = 1) -> DecodeRequest:
+    return DecodeRequest(bs=batch, ctx=4096)
 
 
-@lru_cache(maxsize=4)
-def _compiled_a3b(*, mode: int = 0) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
-    compiled = compile_modeling_step(_case_a3b(mode=mode), _req_a3b())
+@lru_cache(maxsize=8)
+def _compiled_a3b(*, mode: int = 0, batch: int = 1) -> tuple[LogicalModelGraph, PhysicalKernelPlan]:
+    compiled = compile_modeling_step(_case_a3b(mode=mode, batch=batch), _req_a3b(batch))
     return compiled.logical_graph, compiled.physical_plan
 
 
-@lru_cache(maxsize=4)
-def _executed_a3b(*, mode: int = 0) -> tuple[PhysicalKernelPlan, ModelingExecution]:
-    _, plan = _compiled_a3b(mode=mode)
+@lru_cache(maxsize=8)
+def _executed_a3b(*, mode: int = 0, batch: int = 1) -> tuple[PhysicalKernelPlan, ModelingExecution]:
+    _, plan = _compiled_a3b(mode=mode, batch=batch)
     _, execution = record_plan_execution(plan, "model")
     return plan, execution
 
@@ -156,7 +156,7 @@ def test_residency_edge_change_blocks_subtraction_while_zero_control_stays_zero(
 def test_collective_local_substitution_must_not_match_across_different_hccl_rank_sets() -> None:
     spec = build_modeling_spec(
         "qwen3-32b", _A5, layers=1, tp=2, quant="bf16", capture="none", admission_mode=_MODE,
-    )
+    ).with_env(hccl_op_expansion_mode="AIV")
     compiled = compile_modeling_step(spec, DecodeRequest(bs=1, ctx=16))
     graph, plan = compiled.logical_graph, compiled.physical_plan
 
@@ -242,8 +242,8 @@ def test_combined_local_fusion_and_switch_marginals_preserve_zero_and_negative_s
 
 
 def test_signed_economics_when_added_cost_exceeds_replay_gain_and_target_budget() -> None:
-    p0, e0 = _executed_a3b(mode=0)
-    pm, em = _executed_a3b(mode=2)
+    p0, e0 = _executed_a3b(mode=0, batch=16)
+    pm, em = _executed_a3b(mode=2, batch=16)
     t0, t1 = e0.trace.span_ns, em.trace.span_ns
     gross = t0 - t1
     assert gross > 0

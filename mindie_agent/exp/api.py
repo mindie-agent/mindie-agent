@@ -23,6 +23,153 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
+from mindie_agent.contracts.factor_contrast import (
+    CANONICAL_ABLATION_CORPUS_RELPATH as CANONICAL_ABLATION_CORPUS_RELPATH,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CANONICAL_FACTOR_IDS as CANONICAL_FACTOR_IDS,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CANONICAL_SINGLE_FACTORS as CANONICAL_SINGLE_FACTORS,
+)
+from mindie_agent.contracts.factor_contrast import (
+    EXPERIMENT_CLASSES as EXPERIMENT_CLASSES,
+)
+from mindie_agent.contracts.factor_contrast import (
+    FACTOR_ALIASES as FACTOR_ALIASES,
+)
+from mindie_agent.contracts.factor_contrast import (
+    FACTOR_CONTRAST_SCHEMA as FACTOR_CONTRAST_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    HOST_GAP_PROVENANCE_SCHEMA as HOST_GAP_PROVENANCE_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    NON_PROMOTABLE_PURPOSES as NON_PROMOTABLE_PURPOSES,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SERVING_AB_ROLLBACK_SCHEMA as SERVING_AB_ROLLBACK_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SERVING_CLIENT_TRIALS_SCHEMA as SERVING_CLIENT_TRIALS_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SERVING_COMPARISON_MANIFEST_SCHEMA as SERVING_COMPARISON_MANIFEST_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SERVING_ROLLBACK_RECEIPT_SCHEMA as SERVING_ROLLBACK_RECEIPT_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SPECIALIZED_SOURCE_SET_SCHEMA as SPECIALIZED_SOURCE_SET_SCHEMA,
+)
+from mindie_agent.contracts.factor_contrast import (
+    VALID_BUILD_PURPOSE_TAGS as VALID_BUILD_PURPOSE_TAGS,
+)
+from mindie_agent.contracts.factor_contrast import (
+    VALID_PERSISTED_BUILD_PURPOSE_TAGS as VALID_PERSISTED_BUILD_PURPOSE_TAGS,
+)
+from mindie_agent.contracts.factor_contrast import (
+    VALID_SERVING_VERDICTS as VALID_SERVING_VERDICTS,
+)
+from mindie_agent.contracts.factor_contrast import (
+    BuildPurposeTag as BuildPurposeTag,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CanonicalFactorId as CanonicalFactorId,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CanonicalFactorSpec as CanonicalFactorSpec,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CompileInputsSpec as CompileInputsSpec,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CounterDelta as CounterDelta,
+)
+from mindie_agent.contracts.factor_contrast import (
+    CounterDirection as CounterDirection,
+)
+from mindie_agent.contracts.factor_contrast import (
+    ExperimentClass as ExperimentClass,
+)
+from mindie_agent.contracts.factor_contrast import (
+    FactorAliasSpec as FactorAliasSpec,
+)
+from mindie_agent.contracts.factor_contrast import (
+    FactorContrast as FactorContrast,
+)
+from mindie_agent.contracts.factor_contrast import (
+    FactorialInteraction2x2 as FactorialInteraction2x2,
+)
+from mindie_agent.contracts.factor_contrast import (
+    FactorMechanismVerdict as FactorMechanismVerdict,
+)
+from mindie_agent.contracts.factor_contrast import (
+    HostGapProvenance as HostGapProvenance,
+)
+from mindie_agent.contracts.factor_contrast import (
+    OpPipeCounterSnapshot as OpPipeCounterSnapshot,
+)
+from mindie_agent.contracts.factor_contrast import (
+    OpPipeEvidenceRef as OpPipeEvidenceRef,
+)
+from mindie_agent.contracts.factor_contrast import (
+    OpPipeMetricState as OpPipeMetricState,
+)
+from mindie_agent.contracts.factor_contrast import (
+    PersistedBuildPurposeTag as PersistedBuildPurposeTag,
+)
+from mindie_agent.contracts.factor_contrast import (
+    RollbackVerification as RollbackVerification,
+)
+from mindie_agent.contracts.factor_contrast import (
+    ServingAbRollbackRecord as ServingAbRollbackRecord,
+)
+from mindie_agent.contracts.factor_contrast import (
+    ServingAcceptanceVerdict as ServingAcceptanceVerdict,
+)
+from mindie_agent.contracts.factor_contrast import (
+    ServingComparisonManifest as ServingComparisonManifest,
+)
+from mindie_agent.contracts.factor_contrast import (
+    ServingMetricsSnapshot as ServingMetricsSnapshot,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SpecializedSourceEntry as SpecializedSourceEntry,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SpecializedSourceRole as SpecializedSourceRole,
+)
+from mindie_agent.contracts.factor_contrast import (
+    SpecializedSourceSet as SpecializedSourceSet,
+)
+from mindie_agent.contracts.factor_contrast import (
+    StepWorkloadAlignmentResult as StepWorkloadAlignmentResult,
+)
+from mindie_agent.contracts.factor_contrast import (
+    StepWorkloadSignature as StepWorkloadSignature,
+)
+from mindie_agent.contracts.factor_contrast import (
+    WorkloadRole as WorkloadRole,
+)
+from mindie_agent.contracts.factor_contrast import (
+    compute_serving_comparison_digest as compute_serving_comparison_digest,
+)
+from mindie_agent.contracts.factor_contrast import (
+    recompute_effective_source_digest as recompute_effective_source_digest,
+)
+from mindie_agent.contracts.factor_contrast import (
+    resolve_canonical_factor as resolve_canonical_factor,
+)
+from mindie_agent.contracts.factor_contrast import (
+    validate_single_factor_isolation as validate_single_factor_isolation,
+)
+from mindie_agent.contracts.factor_contrast import (
+    verify_specialized_source_distinctness as verify_specialized_source_distinctness,
+)
+from mindie_agent.contracts.factor_contrast import (
+    verify_step_workload_alignment as verify_step_workload_alignment,
+)
 from mindie_agent.contracts.sim_screen import MetricDirection as MetricDirection
 from mindie_agent.contracts.sim_screen import ScreenStatus as ScreenCandidateStatus
 from mindie_agent.contracts.sim_screen import SimScreenEntry as ScreenCandidateLike
@@ -32,16 +179,41 @@ from mindie_agent.contracts.sim_screen import SimScreenResult as ScreenResultRec
 from mindie_agent.contracts.trace_structure import ProfileWindow
 
 __all__ = (
-    "AbGateVerdict", "AblationReceipt", "CriticReview", "CriticVerdict",
-    "DISTILL_CANDIDATE_SCHEMA", "DistillCandidate",
-    "ExperimentBudget", "ExperimentFingerprint", "ExperimentRecord", "ExperimentVerdict",
-    "IslandSummary", "JournalLayer", "JournalNodeStatus",
-    "LoadedNativeLib", "MetricDirection", "OptimizationPlan", "OptimizationPoint", "OptimizationQueue",
-    "OptimizationTask", "PreSubmitGateDecision", "PremiseInvalidationReceipt",
-    "RunStatus", "SearchFrontier", "SearchJournalNode", "TaskDispatch",
+    "AbGateVerdict", "AblationReceipt", "BuildPurposeTag",
+    "CANONICAL_ABLATION_CORPUS_RELPATH", "CANONICAL_FACTOR_IDS", "CANONICAL_SINGLE_FACTORS",
+    "CRITIC_VERDICTS", "CanonicalFactorId", "CanonicalFactorSpec", "CompileInputsSpec",
+    "CounterDelta", "CounterDirection", "CriticReview", "CriticVerdict",
+    "DEFAULT_CEILING_CONVERGENCE_RATIO", "DISTILL_CANDIDATE_SCHEMA", "DistillCandidate",
+    "EXPERIMENT_CLASSES", "ExperimentBudget", "ExperimentClass", "ExperimentFingerprint",
+    "ExperimentRecord", "ExperimentVerdict",
+    "FACTOR_ALIASES", "FACTOR_CONTRAST_SCHEMA", "FactorAliasSpec", "FactorContrast",
+    "FactorContrastBindingReceipt", "FactorMechanismVerdict", "FactorialInteraction2x2",
+    "GOAL_MODES", "GoalMode", "HOST_GAP_PROVENANCE_SCHEMA", "HostGapProvenance", "IslandSummary",
+    "JOURNAL_EMPIRICAL_PROMOTION_STAGES", "JOURNAL_EVIDENCE_SCOPES", "JOURNAL_LAYERS",
+    "JOURNAL_NODE_STATUSES", "JOURNAL_OWNER_ROLES", "JOURNAL_PROMOTION_STAGES",
+    "JOURNAL_SERVING_EVIDENCE_SCOPES",
+    "JournalEvidenceScope", "JournalLayer", "JournalNodeStatus",
+    "JournalOwnerRole", "JournalPromotionStage",
+    "LoadedNativeLib", "METRIC_DIRECTIONS", "MetricDirection", "NON_PROMOTABLE_PURPOSES",
+    "OpPipeCounterSnapshot", "OpPipeEvidenceRef", "OpPipeMetricState",
+    "OptimizationPlan", "OptimizationPoint", "OptimizationQueue",
+    "OptimizationTask", "PersistedBuildPurposeTag", "PreSubmitGateDecision", "PremiseInvalidationReceipt",
+    "RollbackVerification", "RunStatus", "SERVING_AB_ROLLBACK_SCHEMA",
+    "SERVING_CLIENT_TRIALS_SCHEMA", "SERVING_COMPARISON_MANIFEST_SCHEMA",
+    "SERVING_ROLLBACK_RECEIPT_SCHEMA",
+    "SPECIALIZED_SOURCE_SET_SCHEMA", "SearchFrontier", "SearchJournalNode",
+    "ServingAbRollbackRecord", "ServingAcceptanceBindingReceipt", "ServingAcceptanceVerdict",
+    "ServingComparisonManifest",
+    "ServingMetricsSnapshot", "SpecializedSourceEntry", "SpecializedSourceRole",
+    "SpecializedSourceSet", "StepWorkloadAlignmentResult", "StepWorkloadSignature", "TaskDispatch",
     "ScreenCandidateLike", "ScreenCandidateRecord", "ScreenCandidateStatus", "ScreenImportSummary",
     "ScreenLifecycleState", "ScreenResultLike", "ScreenResultRecord", "SimGateCalibration",
     "StagnationStatus", "StagnationVerdict", "TrialMeasurement",
+    "VALID_BUILD_PURPOSE_TAGS", "VALID_PERSISTED_BUILD_PURPOSE_TAGS", "VALID_SERVING_VERDICTS", "WorkloadRole",
+    "compute_serving_comparison_digest",
+    "recompute_effective_source_digest", "resolve_canonical_factor",
+    "validate_single_factor_isolation", "verify_specialized_source_distinctness",
+    "verify_step_workload_alignment",
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -51,10 +223,42 @@ DISTILL_CANDIDATE_SCHEMA: Literal["mindie-distill-candidate/1"] = "mindie-distil
 EXP_RECORD_SCHEMA: Literal["mindie-exp-record/1"] = "mindie-exp-record/1"
 
 ExperimentVerdict = Literal["supported", "subtarget_valid", "refuted", "inconclusive"]
+METRIC_DIRECTIONS: tuple[MetricDirection, ...] = ("maximize", "minimize")
 JournalLayer = Literal["framework", "kernel", "lower_layer"]
 JournalNodeStatus = Literal["open", "active", "supported", "pruned", "blocked", "reopened"]
-CriticVerdict = Literal["continue", "stop_converged", "stop_budget"]
+JournalEvidenceScope = Literal[
+    "compile_only", "unit_op", "min_group_serving", "full_target_serving"
+]
+JournalPromotionStage = Literal[
+    "none", "candidate_stackable", "scale_up_justified", "goal_converged"
+]
+JournalOwnerRole = Literal["fast_track", "core_codesign", "infra", "unspecified"]
+CriticVerdict = Literal["continue", "stop_converged", "stop_budget", "stop_interrupted"]
+GoalMode = Literal["ceiling_ratio", "explicit_target", "exploratory"]
 JOURNAL_LAYERS: tuple[JournalLayer, ...] = ("framework", "kernel", "lower_layer")
+JOURNAL_NODE_STATUSES: tuple[JournalNodeStatus, ...] = (
+    "open", "active", "supported", "pruned", "blocked", "reopened",
+)
+JOURNAL_EVIDENCE_SCOPES: tuple[JournalEvidenceScope, ...] = (
+    "compile_only", "unit_op", "min_group_serving", "full_target_serving",
+)
+JOURNAL_SERVING_EVIDENCE_SCOPES: tuple[JournalEvidenceScope, ...] = (
+    "min_group_serving", "full_target_serving",
+)
+JOURNAL_PROMOTION_STAGES: tuple[JournalPromotionStage, ...] = (
+    "none", "candidate_stackable", "scale_up_justified", "goal_converged",
+)
+JOURNAL_EMPIRICAL_PROMOTION_STAGES: tuple[JournalPromotionStage, ...] = (
+    "candidate_stackable", "scale_up_justified", "goal_converged",
+)
+_EMPIRICAL_PROMOTION_STAGES: tuple[JournalPromotionStage, ...] = JOURNAL_EMPIRICAL_PROMOTION_STAGES
+JOURNAL_OWNER_ROLES: tuple[JournalOwnerRole, ...] = (
+    "fast_track", "core_codesign", "infra", "unspecified",
+)
+CRITIC_VERDICTS: tuple[CriticVerdict, ...] = (
+    "continue", "stop_converged", "stop_budget", "stop_interrupted",
+)
+GOAL_MODES: tuple[GoalMode, ...] = ("ceiling_ratio", "explicit_target", "exploratory")
 ScreenLifecycleState = Literal["queued", "screened_out", "pending", "measured"]
 RunStatus = Literal[
     "completed",
@@ -224,6 +428,7 @@ class ExperimentFingerprint:
     untracked_files: int = 0
     submodules: int = 0
     target_knobs: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    specialized_source_set: SpecializedSourceSet | None = None
 
     def __post_init__(self) -> None:
         digest_hex = self.source_digest.removeprefix("sha256:").lower()
@@ -231,6 +436,25 @@ class ExperimentFingerprint:
             raise ValueError(f"invalid source_digest: {self.source_digest!r}")
         if not _HEX40_RE.match(self.git_head.lower()):
             raise ValueError(f"git_head must be 40-char lowercase hex, got {self.git_head!r}")
+        if self.specialized_source_set is not None:
+            if not isinstance(self.specialized_source_set, SpecializedSourceSet):
+                raise ValueError("specialized_source_set must be a SpecializedSourceSet")
+            if digest_hex != self.specialized_source_set.effective_source_digest:
+                raise ValueError(
+                    f"ExperimentFingerprint.source_digest ({digest_hex}) does not match "
+                    f"recomputed specialized_source_set.effective_source_digest "
+                    f"({self.specialized_source_set.effective_source_digest})"
+                )
+
+    @property
+    def effective_source_digest(self) -> str:
+        return self.source_digest
+
+    @property
+    def base_repo_source_digest(self) -> str:
+        if self.specialized_source_set is not None:
+            return self.specialized_source_set.prefixed_base_repo_digest
+        return self.source_digest
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,12 +620,18 @@ class ExperimentRecord:
     target_knobs: tuple[tuple[str, str], ...] = field(default_factory=tuple)
     sim_headroom_ratio: float | None = None
     admission: Literal["reserved", "out_of_band", "overrun", "unknown_cost"] = "out_of_band"
+    experiment_class: ExperimentClass = "standard"
+    build_purpose: PersistedBuildPurposeTag = "unknown"
 
     def __post_init__(self) -> None:
         if self.sim_headroom_ratio is not None and (
             not math.isfinite(self.sim_headroom_ratio) or self.sim_headroom_ratio <= 0.0
         ):
             raise ValueError("sim_headroom_ratio must be finite and > 0")
+        if self.experiment_class not in EXPERIMENT_CLASSES:
+            raise ValueError(f"Unknown experiment_class: {self.experiment_class!r}")
+        if self.build_purpose not in VALID_BUILD_PURPOSE_TAGS and self.build_purpose != "unknown":
+            raise ValueError(f"Unknown build_purpose: {self.build_purpose!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,16 +686,70 @@ class SearchJournalNode:
     note: str = ""
     created_at_utc: str = ""
     updated_at_utc: str = ""
+    metric_name: str | None = None
+    metric_unit: str | None = None
+    metric_direction: MetricDirection | None = None
+    workload_tag: str | None = None
+    evidence_scope: JournalEvidenceScope | None = None
+    promotion_stage: JournalPromotionStage | None = None
+    owner_role: JournalOwnerRole | None = None
+    evidence_run_id: str | None = None
+    updated_rev: int | None = None
+    quarantined_promotion_stage: JournalPromotionStage | None = None
 
     def __post_init__(self) -> None:
         if self.layer not in JOURNAL_LAYERS:
             raise ValueError(f"Unknown journal layer: {self.layer!r}")
-        if self.status not in ("open", "active", "supported", "pruned", "blocked", "reopened"):
+        if self.status not in JOURNAL_NODE_STATUSES:
             raise ValueError(f"Unknown journal node status: {self.status!r}")
         if not self.island.strip() or not self.hypothesis.strip():
             raise ValueError("Journal node requires nonempty island and hypothesis")
-        if self.metric_value is not None and not math.isfinite(self.metric_value):
+        if self.metric_value is not None and (
+            isinstance(self.metric_value, bool)
+            or not isinstance(self.metric_value, (int, float))
+            or not math.isfinite(self.metric_value)
+        ):
             raise ValueError("Journal node metric_value must be finite")
+        if self.metric_direction is not None and self.metric_direction not in METRIC_DIRECTIONS:
+            raise ValueError(f"Unknown journal metric_direction: {self.metric_direction!r}")
+        if self.evidence_scope is not None and self.evidence_scope not in JOURNAL_EVIDENCE_SCOPES:
+            raise ValueError(f"Unknown journal evidence_scope: {self.evidence_scope!r}")
+        if self.promotion_stage is not None and self.promotion_stage not in JOURNAL_PROMOTION_STAGES:
+            raise ValueError(f"Unknown journal promotion_stage: {self.promotion_stage!r}")
+        if (
+            self.evidence_scope == "compile_only"
+            and self.promotion_stage in JOURNAL_EMPIRICAL_PROMOTION_STAGES
+        ):
+            raise ValueError(
+                f"compile_only journal node cannot claim empirical promotion_stage={self.promotion_stage!r}"
+            )
+        if self.quarantined_promotion_stage is not None:
+            if self.quarantined_promotion_stage not in JOURNAL_EMPIRICAL_PROMOTION_STAGES:
+                raise ValueError(
+                    "quarantined_promotion_stage must be an empirical promotion stage, "
+                    f"got {self.quarantined_promotion_stage!r}"
+                )
+            if self.evidence_scope != "compile_only" or self.promotion_stage is not None:
+                raise ValueError(
+                    "quarantined_promotion_stage requires evidence_scope='compile_only' and promotion_stage=None"
+                )
+        if self.owner_role is not None and self.owner_role not in JOURNAL_OWNER_ROLES:
+            raise ValueError(f"Unknown journal owner_role: {self.owner_role!r}")
+        if self.updated_rev is not None and (type(self.updated_rev) is not int or self.updated_rev < 0):
+            raise ValueError("Journal node updated_rev must be a nonnegative integer")
+        for field_name, field_value in (
+            ("metric_name", self.metric_name),
+            ("metric_unit", self.metric_unit),
+            ("workload_tag", self.workload_tag),
+            ("evidence_run_id", self.evidence_run_id),
+        ):
+            if field_value is not None and (
+                not isinstance(field_value, str)
+                or not field_value.strip()
+                or not field_value.isprintable()
+                or len(field_value) > 128
+            ):
+                raise ValueError(f"Journal node {field_name} must be 1..128 printable characters")
 
 
 DEFAULT_CEILING_CONVERGENCE_RATIO: float = 0.65
@@ -483,14 +767,28 @@ class CriticReview:
     created_at_utc: str = ""
     achieved_ceiling_ratio: float | None = None
     profile_wave: int | None = None
+    goal_mode: GoalMode = "ceiling_ratio"
+    reviewed_journal_rev: int | None = None
+    interrupted_node_ids: tuple[str, ...] = field(default_factory=tuple)
+    ceiling_target_ratio: float | None = None
+    target_metric_name: str | None = None
+    target_metric_unit: str | None = None
+    target_metric_direction: MetricDirection | None = None
+    target_threshold: float | None = None
+    target_workload_tag: str | None = None
+    target_evidence_scope: JournalEvidenceScope | None = None
 
     def __post_init__(self) -> None:
-        if self.verdict not in ("continue", "stop_converged", "stop_budget"):
+        if self.verdict not in CRITIC_VERDICTS:
             raise ValueError(f"Unknown critic verdict: {self.verdict!r}")
+        if self.goal_mode not in GOAL_MODES:
+            raise ValueError(f"Unknown goal mode: {self.goal_mode!r}")
         if not self.summary.strip():
             raise ValueError("Critic review requires a nonempty summary")
         if self.achieved_ceiling_ratio is not None and (
-            not math.isfinite(self.achieved_ceiling_ratio)
+            isinstance(self.achieved_ceiling_ratio, bool)
+            or not isinstance(self.achieved_ceiling_ratio, (int, float))
+            or not math.isfinite(self.achieved_ceiling_ratio)
             or self.achieved_ceiling_ratio <= 0.0
             or self.achieved_ceiling_ratio > 2.0
         ):
@@ -499,6 +797,54 @@ class CriticReview:
             type(self.profile_wave) is not int or self.profile_wave < 1
         ):
             raise ValueError("profile_wave must be an integer >= 1")
+        if self.reviewed_journal_rev is not None and (
+            type(self.reviewed_journal_rev) is not int or self.reviewed_journal_rev < 0
+        ):
+            raise ValueError("reviewed_journal_rev must be a nonnegative integer")
+        if self.ceiling_target_ratio is not None and (
+            isinstance(self.ceiling_target_ratio, bool)
+            or not isinstance(self.ceiling_target_ratio, (int, float))
+            or not math.isfinite(self.ceiling_target_ratio)
+            or self.ceiling_target_ratio <= 0.0
+            or self.ceiling_target_ratio > 1.0
+        ):
+            raise ValueError("ceiling_target_ratio must be finite in (0, 1]")
+        for node_id in self.interrupted_node_ids:
+            if not isinstance(node_id, str) or not node_id.strip() or not node_id.isprintable():
+                raise ValueError("interrupted_node_ids entries must be nonempty printable strings")
+        if (
+            self.target_metric_direction is not None
+            and self.target_metric_direction not in METRIC_DIRECTIONS
+        ):
+            raise ValueError(
+                f"Unknown critic target_metric_direction: {self.target_metric_direction!r}"
+            )
+        if self.target_threshold is not None and (
+            isinstance(self.target_threshold, bool)
+            or not isinstance(self.target_threshold, (int, float))
+            or not math.isfinite(self.target_threshold)
+        ):
+            raise ValueError("target_threshold must be finite")
+        if (
+            self.target_evidence_scope is not None
+            and self.target_evidence_scope not in JOURNAL_SERVING_EVIDENCE_SCOPES
+        ):
+            raise ValueError(
+                "target_evidence_scope must be a serving scope "
+                f"({', '.join(JOURNAL_SERVING_EVIDENCE_SCOPES)}), got {self.target_evidence_scope!r}"
+            )
+        for field_name, field_value in (
+            ("target_metric_name", self.target_metric_name),
+            ("target_metric_unit", self.target_metric_unit),
+            ("target_workload_tag", self.target_workload_tag),
+        ):
+            if field_value is not None and (
+                not isinstance(field_value, str)
+                or not field_value.strip()
+                or not field_value.isprintable()
+                or len(field_value) > 128
+            ):
+                raise ValueError(f"Critic review {field_name} must be 1..128 printable characters")
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,6 +862,15 @@ class IslandSummary:
     best_metric: float | None
     best_node_id: str | None
     layers: tuple[JournalLayer, ...] = field(default_factory=tuple)
+    metric_unit: str | None = None
+    metric_direction: MetricDirection | None = None
+    workload_tag: str | None = None
+    mixed_metric_units: tuple[str, ...] = field(default_factory=tuple)
+    comparable_groups_count: int = 0
+    open_core_codesign_count: int = 0
+    highest_promotion_stage: JournalPromotionStage | None = None
+    metric_name: str | None = None
+    evidence_scope: JournalEvidenceScope | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -548,3 +903,35 @@ class SearchFrontier:
     ceiling_target_ratio: float = DEFAULT_CEILING_CONVERGENCE_RATIO
     latest_ceiling_ratio: float | None = None
     latest_profile_wave: int | None = None
+    goal_mode: GoalMode = "ceiling_ratio"
+    active_node_ids: tuple[str, ...] = field(default_factory=tuple)
+    open_core_codesign_node_ids: tuple[str, ...] = field(default_factory=tuple)
+    interrupted_node_ids: tuple[str, ...] = field(default_factory=tuple)
+    snapshot_journal_rev: int = 0
+    quarantined_node_ids: tuple[str, ...] = field(default_factory=tuple)
+    target_metric_name: str | None = None
+    target_metric_unit: str | None = None
+    target_metric_direction: MetricDirection | None = None
+    target_threshold: float | None = None
+    target_workload_tag: str | None = None
+    target_evidence_scope: JournalEvidenceScope | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FactorContrastBindingReceipt:
+    """Receipt returned after atomically recording a `FactorContrast` and binding `journal_rev`."""
+
+    contrast: FactorContrast
+    journal_rev: int
+    idempotent_replay: bool
+    bound_node_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServingAcceptanceBindingReceipt:
+    """Receipt returned after atomically recording a `ServingAbRollbackRecord` and binding `journal_rev`."""
+
+    acceptance: ServingAbRollbackRecord
+    journal_rev: int
+    idempotent_replay: bool
+    bound_node_id: str | None = None

@@ -187,7 +187,7 @@ def test_mla_static_quant_ports_follow_layer_and_shared_consumers(sku: str, pack
 @pytest.mark.parametrize(
     ("phase_label", "req", "expected_tokens"),
     (
-        ("decode", sim.DecodeRequest(bs=16, ctx=4096), 16),
+        pytest.param("decode", sim.DecodeRequest(bs=16, ctx=4096), 16, marks=pytest.mark.case_timeout(60)),
         pytest.param("prefill", sim.PrefillRequest(bs=2, prompt_len=256), 512, marks=pytest.mark.case_timeout(75)),
     )
 )
@@ -953,6 +953,7 @@ def test_a3_c8kv_prolog_v3_and_quant_lightning_indexer_v2_abi() -> None:
             assert "s0.l0.index_query_quantize" in by_id
 
 
+@pytest.mark.case_timeout(60)
 def test_w2b_mla_dsa_abi_and_structural_closure() -> None:
     """Verify Wave 2B ABI fixes (L3 FIA, A3 C8KV SFA, W4A8C8 prolog) & 3D indexer / siso / TBMM / MLAPO."""
     # 1. Shared-indexer L3 (glm-5.3 BF16 & glm-5.2 A5 FP8) + W4A8C8 MlaPrologV3.

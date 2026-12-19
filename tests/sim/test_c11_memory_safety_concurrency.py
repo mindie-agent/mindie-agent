@@ -30,6 +30,9 @@ from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime import accel_build, accel_loader, accel_terms, accel_waves
+from mindie_agent.sim.prediction.runtime.accel_abi import MsimObs
+from mindie_agent.sim.prediction.runtime.execution_trace import ExecutionRecorder
+from mindie_agent.sim.prediction.runtime.exposed_observer import ServiceGrantObserver
 from mindie_agent.sim.schema.runtime_contracts import Case
 from mindie_agent.sim.schema.step import StepRequest
 from tests.sim._support.accel import sku_resources
@@ -397,3 +400,54 @@ def test_periodic_wave_contexts_are_isolated_across_concurrent_engines() -> None
         futures = [pool.submit(exercise, worker) for worker in range(THREADS)]
         for future in futures:
             future.result()
+
+
+def test_execution_stream_reuses_drained_space_without_splitting_owners() -> None:
+    engine = Engine([Resource("cube", 8.0, units=8)], backend=Slot.of("c"))
+    try:
+        engine.attach_wave_recorder(ExecutionRecorder(""), byte_budget=ctypes.sizeof(MsimObs))
+        for _ in range(16):
+            engine.submit("work", {"cube": 0.125})
+            engine.advance()
+        trace = engine.execution_trace()
+        assert engine.accel_status()["native_steps"] == 16
+        assert engine.accel_status()["obs_overflow_count"] == 0
+        assert len(trace.tasks) == 16
+        assert all(len(task.grants) == 1 and task.grants[0].delivered == 0.125 for task in trace.tasks)
+    finally:
+        engine.close()
+
+
+def test_diagnostic_budget_remains_cumulative_across_drains() -> None:
+    engine = Engine([Resource("cube", 1.0)], backend=Slot.of("c"))
+    try:
+        observer = ServiceGrantObserver()
+        observer.current_node_idx = Slot.of(1)
+        engine.attach_wave_recorder(observer, byte_budget=ctypes.sizeof(MsimObs))
+        for _ in range(3):
+            engine.submit("work", {"cube": 1.0})
+            engine.advance()
+        assert engine.accel_status()["obs_overflow_count"] == 2
+        assert observer.grants == [(0.0, 1.0, "cube", 1, 1.0)]
+    finally:
+        engine.close()
+
+
+def test_trace_paths_reject_invalid_offsets_cycles_and_overflow() -> None:
+    _, lib = accel_loader.load_accel_cdll()
+    out = (ctypes.c_uint64 * 5)()
+    limit = (1 << 64) - 1
+    for words in (
+        (1, 1, 1, 1, 2, 1, 0),  # bad predecessor offset
+        (1, 1, 1, 1, 0, 1, 1),  # self edge
+        (1, 1, 1, 1, 0, 1, limit),  # source outside trace
+        (2, 1, 1, 1, 0, 1, 0),  # solo exceeds observed
+        (1, 1, limit, 1, 0, 1, 0),  # observed path exceeds wire
+    ):
+        data = (ctypes.c_uint64 * len(words))(*words)
+        assert lib.msim_trace_paths(2, data, len(data), out, len(out)) != 0
+    valid = (ctypes.c_uint64 * 7)(1, 1, 2, 2, 0, 1, 0)
+    assert lib.msim_trace_paths(2, valid, len(valid) - 1, out, len(out)) != 0
+    assert lib.msim_trace_paths(2, valid, len(valid), out, len(out) - 1) != 0
+    assert lib.msim_trace_paths(2, valid, len(valid), out, len(out)) == 0
+    assert tuple(out) == (2, 4, 2, 1, 0)

@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from mindie_agent.contracts.kernel import KERNEL_CODEC, BuildMode, MatchStatus
+from mindie_agent.contracts.kernel import KERNEL_CODEC, BuildMode, BuildPurpose, MatchStatus
 from mindie_agent.integrations.kernel_bridge import read_bundle, verify_bundle, verify_device_runs
 from mindie_agent.kernel.attribution import read_tasks
 
@@ -141,7 +141,7 @@ def test_ambiguous_module_and_wrong_abi_fail_load_chain(tmp_path: Path):
         changed = replace(case, loads=replace(case.loads, loads=(a, bad, last)))
         with pytest.raises(ValueError):
             verify_bundle(changed.write(tmp_path))
-    bad_build = replace(artifact(), mode=BuildMode.SANITIZER)
+    bad_build = replace(artifact(), mode=BuildMode.SANITIZER, purpose=BuildPurpose.SANITIZER)
     with pytest.raises(ValueError, match="instrumented"):
         verify_bundle(replace(case, manifest=replace(case.manifest, artifacts=(bad_build, artifact(18)))).write(tmp_path))
     case.write(tmp_path)

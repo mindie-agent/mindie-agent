@@ -268,6 +268,7 @@ def test_exp_distill_candidate_export_helper_and_cli(
         trials=trials, baseline_source_digest=BASELINE, workload_id=WORKLOAD,
         compile_ok=True, oracle_passed=True, generalization_ok=True,
         conditions={"sku": "A3", "deployment_mode": "pd_decode"}, ablation_retained=True,
+        build_purpose="release",
     )
     sample_home = "/Users/" + "alice"
     cand = build_distill_candidate(

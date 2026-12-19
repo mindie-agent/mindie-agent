@@ -30,6 +30,7 @@ from mindie_agent.contracts.kernel import (
     Verdict,
 )
 from mindie_agent.core.sqlite import open_database
+from mindie_agent.debugger.sanitize import parse_direct_elf_sanitizer_log as parse_sanitizer
 from mindie_agent.integrations.kernel_bridge import inspect_biu
 from mindie_agent.kernel.evaluate import (
     UNIVERSAL_BENCH_SCHEMA,
@@ -41,11 +42,12 @@ from mindie_agent.kernel.evaluate import (
     evaluate_numeric,
     evaluate_quality,
     evaluate_replay,
+    evaluate_sanitizer_gate,
     evaluate_silicon_decoupled,
     evaluate_state,
     evaluate_timing,
     evaluate_universal_bench,
-    parse_sanitizer,
+    extract_service_trace_delta,
 )
 
 from .records import SOURCE, digest
@@ -102,6 +104,35 @@ def test_sanitizer_requires_observed_call_and_complete_correct_markers():
     # P0-11: Completed call followed by unfinished Start (pending_starts > 0) MUST fail.
     dangling_start = LOG + "[mssanitizer] Start memcheck sanitizer on kernel probe\n"
     assert parse_sanitizer(dangling_start, "probe", 1, 0).verdict is Verdict.FAIL
+
+    # Typed pure sanitizer gate evaluates frozen required checks without raw-log parsing.
+    from mindie_agent.contracts.sanitizer import SanitizerCheckEvaluation, SanitizerRequiredCheck
+
+    req_mem = SanitizerRequiredCheck("v1", "probe", "mssanitizer", "memcheck", "case0")
+    req_sync = SanitizerRequiredCheck("v1", "probe", "mssanitizer", "synccheck", "case0")
+    ev_mem_ok = SanitizerCheckEvaluation(
+        check=req_mem,
+        verdict=Verdict.PASS,
+        report_path="mem.json",
+        raw_log_path="mem.log",
+        raw_log_sha256="a" * 64,
+        reparsed_in_place=True,
+        starts=1,
+        ends=1,
+        harness_calls=1,
+        expected_calls=1,
+        verified_hits=1,
+        unfinished_launches=0,
+        errors=0,
+        dangerous_warnings=0,
+        rc=0,
+        identity_verified=True,
+    )
+    partial_gate = evaluate_sanitizer_gate((req_mem, req_sync), (ev_mem_ok,))
+    assert partial_gate.verdict is Verdict.UNCOLLECTED and partial_gate.missing_checks == (req_sync,)
+    ev_sync_ok = replace(ev_mem_ok, check=req_sync, report_path="sync.json", raw_log_path="sync.log")
+    pass_gate = evaluate_sanitizer_gate((req_mem, req_sync), (ev_mem_ok, ev_sync_ok))
+    assert pass_gate.verdict is Verdict.PASS and pass_gate.missing_checks == ()
 
 
 def test_replay_separates_repeatability_reference_interchange_and_streams():
@@ -311,6 +342,7 @@ def test_decoupled_silicon_and_universal_bench_real_combat_cases():
         "kernel_name": "q4PrefillHCD",
         "region": "residual_hc_norm",
         "backend": "shared_lib",
+        "build_purpose": "release",
         "artifact_sha256": SOURCE,
         "cold_l2": True,
         "achieved_cold_l2": True,
@@ -345,6 +377,7 @@ def test_decoupled_silicon_and_universal_bench_real_combat_cases():
         "kernel_name": "k6_moe_glue_triton",
         "region": "moe_routing_quant_glue",
         "backend": "triton",
+        "build_purpose": "release",
         "kernel_identity": "triton:k6_moe_glue_v6",
         "timing": {
             "pairs": [
@@ -372,6 +405,7 @@ def test_decoupled_silicon_and_universal_bench_real_combat_cases():
             "schema": UNIVERSAL_BENCH_SCHEMA,
             "kernel_name": f"fused_norm_{backend_name}",
             "backend": backend_name,
+            "build_purpose": "release",
             "source_sha256": SOURCE,
             "timing": {
                 "pairs": _balanced_pairs(108.0, 100.0, 4),
@@ -389,6 +423,7 @@ def test_decoupled_silicon_and_universal_bench_real_combat_cases():
         "kernel_name": "moe_wave1_serial",
         "region": "moe",
         "backend": "direct_elf",
+        "build_purpose": "release",
         "artifact_sha256": SOURCE,
         "timing": {"pairs": _balanced_pairs(1738.5, 3050.0, 4)},
         "parity": _verified_parity(),
@@ -418,6 +453,7 @@ def test_decoupled_silicon_and_universal_bench_real_combat_cases():
     converged_card = dict(hcd_scorecard, l_star_us=90.0, cube_floor_us=90.0, measured_us=100.0)
     conv = evaluate_universal_bench({
         "schema": UNIVERSAL_BENCH_SCHEMA, "kernel_name": "q4_hc_wave2", "backend": "direct_elf",
+        "build_purpose": "release",
         "artifact_sha256": SOURCE,
         "timing": {"pairs": _balanced_pairs(300.0, 100.0, 4)},
         "parity": _verified_parity(),
@@ -436,6 +472,7 @@ def test_universal_bench_blocks_self_certified_promotion_and_physical_contradict
         "schema": UNIVERSAL_BENCH_SCHEMA,
         "kernel_name": "unverified_kernel",
         "backend": "direct_elf",
+        "build_purpose": "release",
         "timing": {"baseline_us": 200.0, "candidate_us": 100.0},
         "parity": {"passed": True},
     })
@@ -447,6 +484,7 @@ def test_universal_bench_blocks_self_certified_promotion_and_physical_contradict
         "schema": UNIVERSAL_BENCH_SCHEMA,
         "kernel_name": "verified_op",
         "backend": "triton",
+        "build_purpose": "release",
         "artifact_sha256": SOURCE,
         "cold_l2": True,
         "achieved_cold_l2": True,
@@ -554,7 +592,23 @@ def test_universal_bench_blocks_self_certified_promotion_and_physical_contradict
         {**base_valid, "graph_replay": _verified_replay(eager_vs_graph_cosine=0.95)},
     ).promotion_verdict is PromotionVerdict.FAIL
 
-    # ACLGraph integration health: coverage drop, dropped buckets, or host-gap inflation past device savings -> FAIL.
+    # ACLGraph integration health: hand-filled host gaps without provenance fail closed;
+    # coverage drop, dropped buckets, or host-gap inflation past device savings -> FAIL.
+    acl_hand_filled = evaluate_universal_bench({
+        **base_valid,
+        "graph_replay": _verified_replay(
+            baseline_captured_ratio=1.0,
+            candidate_captured_ratio=1.0,
+            baseline_captured_buckets=[64, 128, 6144],
+            candidate_captured_buckets=[64, 128, 6144],
+            baseline_host_gap_us=3990.0,
+            candidate_host_gap_us=4100.0,
+            device_savings_us=45300.0,
+        ),
+    })
+    assert acl_hand_filled.promotion_verdict is PromotionVerdict.FAIL
+    assert any("hand_filled_host_gap_rejected" in r for r in acl_hand_filled.promotion_reasons)
+
     acl_clean = evaluate_universal_bench({
         **base_valid,
         "graph_replay": _verified_replay(
@@ -565,6 +619,15 @@ def test_universal_bench_blocks_self_certified_promotion_and_physical_contradict
             baseline_host_gap_us=3990.0,
             candidate_host_gap_us=4100.0,
             device_savings_us=45300.0,
+            host_gap_provenance={
+                "source": "measured_trace_timestamps",
+                "baseline_trace_sha256": "1" * 64,
+                "candidate_trace_sha256": "2" * 64,
+                "baseline_span_us": 53990.0,
+                "baseline_kernel_union_us": 50000.0,
+                "candidate_span_us": 8800.0,
+                "candidate_kernel_union_us": 4700.0,
+            },
         ),
     })
     assert acl_clean.promotion_verdict is PromotionVerdict.PASS and acl_clean.graph_replay_verdict is Verdict.PASS
@@ -665,6 +728,1128 @@ def test_universal_bench_blocks_self_certified_promotion_and_physical_contradict
         checked_outputs=1,
         graph_replay_checks=10,
         graph_replay_nonfinite=0,
+        build_purpose="release",
     )
     rt = evaluate_universal_bench(harness_receipt.to_dict(), require_cold_l2=True)
     assert rt.promotion_verdict is PromotionVerdict.PASS and rt.speedup_x == pytest.approx(2.0)
+    assert rt.evaluation_scope == "unit_op_only" and rt.service_trace_verified is False
+
+
+def _write_trace_csv(
+    path: Path,
+    rows: list[tuple[str, str, float, float]] | list[tuple[str, str, float, float, str]],
+    *,
+    op_summary_format: bool = False,
+    omit_start_col: bool = False,
+    include_step_col: bool = False,
+    default_step_id: str = "1",
+    step_phase: str | None = None,
+    step_phases: list[str] | None = None,
+    query_tokens: list[str] | None = None,
+    device_ids: list[str] | None = None,
+) -> Path:
+    base_cols = (
+        ["Op Name", "OP Type", *([] if omit_start_col else ["Task Start Time(us)"]), "Task Duration(us)"]
+        if op_summary_format
+        else ["Name", "Type", *([] if omit_start_col else ["Start Time(us)"]), "Duration(us)"]
+    )
+    if include_step_col:
+        base_cols.append("Step ID")
+    if step_phase is not None or step_phases is not None:
+        base_cols.append("Step Phase")
+    if query_tokens is not None:
+        base_cols.append("Query Tokens")
+    if device_ids is not None:
+        base_cols.append("Device_id")
+    lines = [",".join(base_cols) + "\n"]
+    for idx, row in enumerate(rows):
+        name, op_type, start_us, dur_us = row[0], row[1], row[2], row[3]
+        step_val = row[4] if len(row) == 5 else default_step_id
+        cells = [name, op_type]
+        if not omit_start_col:
+            cells.append(f"{start_us:.3f}\t")
+        cells.append(f"{dur_us:.3f}")
+        if include_step_col:
+            cells.append(step_val)
+        if step_phases is not None:
+            cells.append(step_phases[idx])
+        elif step_phase is not None:
+            cells.append(step_phase)
+        if query_tokens is not None:
+            cells.append(query_tokens[idx])
+        if device_ids is not None:
+            cells.append(device_ids[idx])
+        lines.append(",".join(cells) + "\n")
+    path.write_text("".join(lines), encoding="utf-8")
+    return path
+
+
+def test_p04_service_trace_delta_v9_v10_genuine_win_and_scope_separation(tmp_path: Path) -> None:
+    """P0.4: Auto-extracted ServiceTraceDelta catches v9 gap expansion, v10 launch explosion, and separates Gate-1/Gate-2."""
+    unit_receipt: dict[str, object] = {
+        "schema": UNIVERSAL_BENCH_SCHEMA,
+        "kernel_name": "hc_fused_pre_post",
+        "region": "residual_hc_norm",
+        "backend": "shared_lib",
+        "build_purpose": "release",
+        "artifact_sha256": SOURCE,
+        "cold_l2": True,
+        "achieved_cold_l2": True,
+        "timing": {
+            "pairs": _balanced_pairs(300.0, 100.0, 4),
+            "launch_count_before": 4,
+            "launch_count_after": 1,
+        },
+        "parity": _verified_parity(),
+        "graph_replay": _verified_replay(),
+    }
+
+    # 1. Single-op receipt without service traces explicitly reports unit_op_only and service_trace_verified=False.
+    unit_v = evaluate_universal_bench(unit_receipt)
+    assert unit_v.promotion_verdict is PromotionVerdict.PASS
+    assert unit_v.evaluation_scope == "unit_op_only"
+    assert unit_v.service_trace_verified is False
+    assert unit_v.service_trace_delta is None
+    assert unit_v.numerical_policy_note is not None and "separate from end-to-end" in unit_v.numerical_policy_note
+
+    # Requiring service trace without supplying traces yields UNCOLLECTED (never pretends to be service-verified).
+    req_v = evaluate_universal_bench(unit_receipt, require_service_trace=True)
+    assert req_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert req_v.evaluation_scope == "unit_op_only" and req_v.service_trace_verified is False
+
+    # 2. v9 combat regression: uncovered gap expands 3.99 ms -> 188.36 ms, eating -62.54 ms device savings -> FAIL!
+    # Baseline: kernel union = 200,000 us, uncovered gap = 3,990 us -> span = 203,990 us.
+    # Candidate: kernel union = 137,460 us (+62,540 us device savings), uncovered gap = 188,360 us -> span = 325,820 us!
+    epoch = 1792733126700000.0
+    v9_base = _write_trace_csv(
+        tmp_path / "v9_base.csv",
+        [
+            ("aclnnTextGatedResidual_0", "TextGatedResidual", epoch + 0.0, 100_000.0),
+            ("aclnnGroupedMatmul_0", "GroupedMatmul", epoch + 103_990.0, 100_000.0),
+        ],
+        include_step_col=True,
+    )
+    v9_cand = _write_trace_csv(
+        tmp_path / "v9_cand.csv",
+        [
+            ("hc_fused_pre_post_0", "HcFused", epoch + 0.0, 37_460.0),
+            ("aclnnGroupedMatmul_0", "GroupedMatmul", epoch + 37_460.0 + 188_360.0, 100_000.0),
+        ],
+        include_step_col=True,
+    )
+    v9_delta = extract_service_trace_delta(v9_base, v9_cand, target_op_pattern=r"hc_fused")
+    assert v9_delta.baseline_host_gap_us == pytest.approx(3990.0)
+    assert v9_delta.candidate_host_gap_us == pytest.approx(188360.0)
+    assert v9_delta.host_gap_delta_us == pytest.approx(184370.0)
+    assert v9_delta.device_savings_us == pytest.approx(62540.0)
+    assert v9_delta.net_wall_delta_us == pytest.approx(184370.0 - 62540.0)
+    assert v9_delta.target_branch_hits == 1
+    assert v9_delta.window_matched is True and v9_delta.comparison_basis == "per_step_matched"
+    v9_verdict = evaluate_universal_bench(unit_receipt, service_trace_delta=v9_delta)
+    assert v9_verdict.promotion_verdict is PromotionVerdict.FAIL
+    assert v9_verdict.graph_replay_verdict is Verdict.PASS
+    assert v9_verdict.evaluation_scope == "service_trace_failed"
+    assert v9_verdict.service_trace_verified is False
+    assert any("uncovered inter-kernel gap expanded" in r for r in v9_verdict.promotion_reasons)
+
+    # 3. v10 hc_pf2 combat regression: +237 launches (100 -> 337) + uncovered gap eating device savings -> FAIL!
+    v10_base_rows = [(f"aclnnTextGatedResidual_{i}", "TextGatedResidual", epoch + i * 102.0, 100.0) for i in range(100)]
+    # 100 kernels x 100 us = 10,000 us device, 99 gaps x 2 us = 198 us gap -> span = 10,198 us.
+    v10_cand_rows = [(f"hc_pf2_frag_{i}", "HcPf2Frag", epoch + i * 31.0, 28.0) for i in range(337)]
+    # 337 kernels x 28 us = 9,436 us device (+564 us device savings), 336 gaps x 3 us = 1,008 us (+810 us gap) -> span = 10,444 us (+246 us regression!).
+    v10_base = _write_trace_csv(tmp_path / "v10_base.csv", v10_base_rows, op_summary_format=True, include_step_col=True)
+    v10_cand = _write_trace_csv(tmp_path / "v10_cand.csv", v10_cand_rows, op_summary_format=True, include_step_col=True)
+    v10_delta = extract_service_trace_delta(v10_base, v10_cand, target_op_pattern=r"hc_pf2")
+    assert (v10_delta.launch_count_before, v10_delta.launch_count_after) == (100, 337)
+    assert v10_delta.device_savings_us == pytest.approx(564.0)
+    assert v10_delta.host_gap_delta_us == pytest.approx(810.0)
+    assert v10_delta.net_wall_delta_us == pytest.approx(246.0)
+    assert v10_delta.target_branch_hits == 337
+    v10_verdict = evaluate_universal_bench(unit_receipt, service_trace_delta=v10_delta)
+    assert v10_verdict.promotion_verdict is PromotionVerdict.FAIL
+    assert v10_verdict.graph_replay_verdict is Verdict.PASS
+    assert v10_verdict.evaluation_scope == "service_trace_failed"
+    # Gate-1 launch counts stay immutable; Gate-2 launch counts live on service_trace_delta.
+    assert (v10_verdict.launch_count_before, v10_verdict.launch_count_after) == (4, 1)
+    assert v10_verdict.service_trace_delta is not None
+    assert (v10_verdict.service_trace_delta.launch_count_before, v10_verdict.service_trace_delta.launch_count_after) == (100, 337)
+    assert v10_verdict.service_trace_verified is False
+    assert any("launch_delta=+237" in r for r in v10_verdict.promotion_reasons)
+
+    # 4. Genuine net win: regex alone is discovery-only (never certifies service_trace_verified);
+    # with verified runtime_exec KernelHitTracker carrying real loaded_artifact_sha256 -> PASS!
+    win_cand_rows = [(f"hc_fused_pre_post_{i}", "HcFused", epoch + i * 181.0, 180.0) for i in range(50)]
+    # 50 kernels x 180 us = 9,000 us device (+1,000 us device savings), 49 gaps x 1 us = 49 us (-149 us gap) -> span = 9,049 us (-1,149 us net wall saved!).
+    win_cand = _write_trace_csv(tmp_path / "win_cand.csv", win_cand_rows, op_summary_format=True, include_step_col=True)
+    regex_only_delta = extract_service_trace_delta(v10_base, win_cand, target_op_pattern=r"hc_fused_pre_post")
+    assert regex_only_delta.service_execution_attributed is False
+    assert regex_only_delta.attribution_mode == "regex_discovery_only"
+    regex_only_verdict = evaluate_universal_bench(unit_receipt, service_trace_delta=regex_only_delta, require_service_trace=True)
+    assert regex_only_verdict.service_trace_verified is False
+
+    win_hit_path = tmp_path / "win_hits.json"
+    from mindie_agent.kernel.target_kit.overlay_stacker import KernelHitTracker
+
+    win_tracker = KernelHitTracker(register_atexit=False, run_id="win-run-1", worker_rank=0)
+    win_tracker.record(
+        "hc_fused_pre_post",
+        shape=(128, 2048),
+        backend="shared_lib",
+        phase="runtime_exec",
+        loaded_artifact_sha256=SOURCE,
+    )
+    win_tracker.write_receipt(win_hit_path)
+    win_delta = extract_service_trace_delta(
+        v10_base,
+        win_cand,
+        target_op_pattern=r"hc_fused_pre_post",
+        candidate_hit_receipt=win_hit_path,
+        candidate_kernel_id="hc_fused_pre_post",
+        candidate_artifact_sha256=SOURCE,
+        expected_run_id="win-run-1",
+    )
+    assert win_delta.device_savings_us == pytest.approx(1000.0)
+    assert win_delta.net_wall_delta_us == pytest.approx(-1149.0)
+    assert win_delta.target_branch_hits == 50
+    assert win_delta.window_matched is True and win_delta.comparison_basis == "per_step_matched"
+    assert win_delta.service_execution_attributed is True
+    assert win_delta.attribution_mode == "verified_loaded_sha_receipt"
+    win_verdict = evaluate_universal_bench(unit_receipt, service_trace_delta=win_delta, require_service_trace=True)
+    assert win_verdict.promotion_verdict is PromotionVerdict.PASS
+    assert win_verdict.graph_replay_verdict is Verdict.PASS
+    assert win_verdict.evaluation_scope == "service_trace_verified"
+    assert win_verdict.service_trace_verified is True
+    assert win_verdict.measured_boundary == "service_step_trace"
+    assert (win_verdict.launch_count_before, win_verdict.launch_count_after) == (4, 1)
+    assert win_verdict.service_trace_delta is not None
+    assert (win_verdict.service_trace_delta.launch_count_before, win_verdict.service_trace_delta.launch_count_after) == (100, 50)
+
+    # 5. Candidate trace with 0 hits matching target_op_pattern fails closed.
+    zero_hit_delta = extract_service_trace_delta(v10_base, win_cand, target_op_pattern=r"nonexistent_custom_op")
+    assert zero_hit_delta.target_branch_hits == 0
+    zero_hit_v = evaluate_universal_bench(unit_receipt, service_trace_delta=zero_hit_delta)
+    assert zero_hit_v.promotion_verdict is PromotionVerdict.FAIL
+    assert zero_hit_v.evaluation_scope == "service_trace_failed"
+    assert zero_hit_v.service_trace_verified is False
+    assert any("0 hits matching target_op_pattern" in r for r in zero_hit_v.promotion_reasons)
+
+    # 6. Missing or incomplete timestamps fail closed (never fabricate zero uncovered gap!).
+    no_ts_csv = _write_trace_csv(tmp_path / "no_ts.csv", [("op_a", "OpA", 0.0, 100.0)], omit_start_col=True)
+    with pytest.raises(ValueError, match="missing Start Time"):
+        extract_service_trace_delta(v10_base, no_ts_csv)
+
+    partial_ts_csv = tmp_path / "partial_ts.csv"
+    partial_ts_csv.write_text(
+        "Name,Type,Start Time(us),Duration(us)\n"
+        "op_a,OpA,0.0,100.0\n"
+        "op_b,OpB,,50.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="incomplete or negative start timestamp"):
+        extract_service_trace_delta(v10_base, partial_ts_csv)
+
+
+def test_p01_p02_service_trace_unequal_steps_and_bypasses_rejected(tmp_path: Path) -> None:
+    """P0-1 & P0-2: Unequal step counts, same-CSV bypass, omitted target_op_pattern, and Gate-1 contamination fail closed."""
+    unit_receipt: dict[str, object] = {
+        "schema": UNIVERSAL_BENCH_SCHEMA,
+        "kernel_name": "hc_fused_pre_post",
+        "region": "residual_hc_norm",
+        "backend": "shared_lib",
+        "build_purpose": "release",
+        "artifact_sha256": SOURCE,
+        "cold_l2": True,
+        "achieved_cold_l2": True,
+        "timing": {
+            "pairs": _balanced_pairs(300.0, 100.0, 4),
+            "launch_count_before": 4,
+            "launch_count_after": 1,
+        },
+        "parity": _verified_parity(),
+        "graph_replay": _verified_replay(),
+    }
+
+    # P0-1a: Baseline has 2 steps @ 100 us each (200 us raw total), Candidate has 1 step @ 150 us (50% per-step regression!).
+    base_2step = _write_trace_csv(
+        tmp_path / "base_2step.csv",
+        [
+            ("stock_op_0", "StockOp", 0.0, 100.0, "1"),
+            ("stock_op_1", "StockOp", 100.0, 100.0, "2"),
+        ],
+        include_step_col=True,
+    )
+    cand_1step_regress = _write_trace_csv(
+        tmp_path / "cand_1step_regress.csv",
+        [
+            ("hc_fused_0", "HcFused", 0.0, 150.0, "1"),
+        ],
+        include_step_col=True,
+    )
+    unequal_delta = extract_service_trace_delta(base_2step, cand_1step_regress, target_op_pattern=r"hc_fused")
+    assert (unequal_delta.baseline_steps, unequal_delta.candidate_steps) == (2, 1)
+    assert unequal_delta.baseline_span_us == pytest.approx(100.0)
+    assert unequal_delta.candidate_span_us == pytest.approx(150.0)
+    assert unequal_delta.net_wall_delta_us == pytest.approx(50.0)
+    assert unequal_delta.window_matched is False
+    assert unequal_delta.comparison_basis == "per_step_unmatched"
+    unequal_v = evaluate_universal_bench(unit_receipt, service_trace_delta=unequal_delta, require_service_trace=True)
+    assert unequal_v.promotion_verdict is PromotionVerdict.FAIL
+    assert unequal_v.evaluation_scope == "service_trace_failed"
+    assert unequal_v.service_trace_verified is False
+
+    # P0-1b: Unequal step counts WITHOUT per-step regression (2 steps @ 100 us vs 1 step @ 90 us) -> UNCOLLECTED (not verified).
+    cand_1step_fast = _write_trace_csv(
+        tmp_path / "cand_1step_fast.csv",
+        [("hc_fused_0", "HcFused", 0.0, 90.0, "1")],
+        include_step_col=True,
+    )
+    unmatched_fast = extract_service_trace_delta(base_2step, cand_1step_fast, target_op_pattern=r"hc_fused")
+    assert unmatched_fast.window_matched is False and unmatched_fast.net_wall_delta_us == pytest.approx(-10.0)
+    unmatched_v = evaluate_universal_bench(unit_receipt, service_trace_delta=unmatched_fast, require_service_trace=True)
+    assert unmatched_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert unmatched_v.evaluation_scope == "service_trace_failed"
+    assert unmatched_v.service_trace_verified is False
+
+    # P0-1c: Traces without Step ID column: raw unverified window refuses service_trace_verified=True; explicit step counts normalize!
+    raw_base_2step = _write_trace_csv(
+        tmp_path / "raw_base_2step.csv",
+        [("stock_op_0", "StockOp", 0.0, 100.0), ("stock_op_1", "StockOp", 100.0, 100.0)],
+    )
+    raw_cand_1step = _write_trace_csv(
+        tmp_path / "raw_cand_1step.csv",
+        [("hc_fused_0", "HcFused", 0.0, 150.0)],
+    )
+    raw_unverified = extract_service_trace_delta(raw_base_2step, raw_cand_1step, target_op_pattern=r"hc_fused")
+    assert raw_unverified.window_matched is False and raw_unverified.comparison_basis == "unverified_raw_window"
+    raw_v = evaluate_universal_bench(unit_receipt, service_trace_delta=raw_unverified, require_service_trace=True)
+    assert raw_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert raw_v.service_trace_verified is False and raw_v.evaluation_scope == "service_trace_failed"
+
+    explicit_norm = extract_service_trace_delta(
+        raw_base_2step, raw_cand_1step, target_op_pattern=r"hc_fused", baseline_steps=2, candidate_steps=1,
+    )
+    assert explicit_norm.baseline_span_us == pytest.approx(100.0)
+    assert explicit_norm.candidate_span_us == pytest.approx(150.0)
+    assert explicit_norm.net_wall_delta_us == pytest.approx(50.0)
+    assert explicit_norm.window_matched is False and explicit_norm.comparison_basis == "explicit_step_unmatched"
+    explicit_v = evaluate_universal_bench(unit_receipt, service_trace_delta=explicit_norm, require_service_trace=True)
+    assert explicit_v.promotion_verdict is PromotionVerdict.FAIL and explicit_v.service_trace_verified is False
+
+    # P0-1d: Step ID present in only one trace OR multi-device CSV fails closed with ValueError; phase mismatch refuses verification.
+    with pytest.raises(ValueError, match="schema mismatch"):
+        extract_service_trace_delta(base_2step, raw_cand_1step, target_op_pattern=r"hc_fused")
+    multi_dev = _write_trace_csv(
+        tmp_path / "multi_dev.csv",
+        [("op0", "Op", 0.0, 50.0, "1"), ("op1", "Op", 50.0, 50.0, "1")],
+        include_step_col=True,
+        device_ids=["0", "1"],
+    )
+    with pytest.raises(ValueError, match="multiple devices"):
+        extract_service_trace_delta(multi_dev, cand_1step_fast, target_op_pattern=r"hc_fused")
+    prefill_csv = _write_trace_csv(
+        tmp_path / "prefill.csv",
+        [("stock_op_0", "StockOp", 0.0, 200.0, "1")],
+        include_step_col=True,
+        step_phase="prefill",
+    )
+    decode_csv = _write_trace_csv(
+        tmp_path / "decode.csv",
+        [("hc_fused_0", "HcFused", 0.0, 100.0, "1")],
+        include_step_col=True,
+        step_phase="decode",
+    )
+    phase_delta = extract_service_trace_delta(prefill_csv, decode_csv, target_op_pattern=r"hc_fused")
+    assert phase_delta.window_matched is False and phase_delta.window_mismatch_reason is not None
+    assert "step phase mismatch" in phase_delta.window_mismatch_reason
+
+    # P0-2 Bypass #1a: Supplying the SAME CSV twice fails with service_trace_identical_baseline_and_candidate.
+    same_delta = extract_service_trace_delta(cand_1step_fast, cand_1step_fast, target_op_pattern=r"hc_fused")
+    same_v = evaluate_universal_bench(unit_receipt, service_trace_delta=same_delta, require_service_trace=True)
+    assert same_v.promotion_verdict is PromotionVerdict.FAIL
+    assert same_v.evaluation_scope == "service_trace_failed"
+    assert same_v.service_trace_verified is False
+    assert any("service_trace_identical_baseline_and_candidate" in r for r in same_v.promotion_reasons)
+
+    # P0-2 Bypass #1b: Omitting target_op_pattern on distinct winning traces cannot earn service_trace_verified=True.
+    base_1step = _write_trace_csv(
+        tmp_path / "base_1step.csv",
+        [("stock_op_0", "StockOp", 0.0, 120.0, "1"), ("stock_op_1", "StockOp", 125.0, 80.0, "1")],
+        include_step_col=True,
+    )
+    no_pat_delta = extract_service_trace_delta(base_1step, cand_1step_fast)
+    no_pat_v = evaluate_universal_bench(unit_receipt, service_trace_delta=no_pat_delta, require_service_trace=True)
+    assert no_pat_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert no_pat_v.evaluation_scope == "service_trace_failed"
+    assert no_pat_v.service_trace_verified is False
+    assert any("target_op_pattern" in r for r in no_pat_v.promotion_reasons)
+
+    # P0-2 Bypass #2a: Local 1.03x receipt with unchanged Gate-1 launches (4->4) CANNOT be rescued by Gate-2 launch reduction!
+    win_delta = extract_service_trace_delta(base_1step, cand_1step_fast, target_op_pattern=r"hc_fused")
+    assert win_delta.launch_count_before == 2 and win_delta.launch_count_after == 1
+    weak_local_receipt = {
+        **unit_receipt,
+        "timing": {
+            "pairs": _balanced_pairs(103.0, 100.0, 4),
+            "launch_count_before": 4,
+            "launch_count_after": 4,
+        },
+    }
+    weak_v = evaluate_universal_bench(weak_local_receipt, service_trace_delta=win_delta, require_service_trace=True)
+    assert weak_v.promotion_verdict is PromotionVerdict.FAIL
+    assert (weak_v.launch_count_before, weak_v.launch_count_after) == (4, 4)
+    assert weak_v.service_trace_verified is False
+    assert weak_v.evaluation_scope == "service_trace_failed"
+    assert any("below promotion bar" in r for r in weak_v.promotion_reasons)
+
+    # P0-2 Bypass #2b: Existing Gate-1 graph_replay host-gap failure MUST NOT be overwritten by a passing Gate-2 trace!
+    bad_replay_receipt = {
+        **unit_receipt,
+        "graph_replay": _verified_replay(
+            baseline_host_gap_us=3990.0,
+            candidate_host_gap_us=188360.0,
+            device_savings_us=45300.0,
+        ),
+    }
+    bad_replay_v = evaluate_universal_bench(bad_replay_receipt, service_trace_delta=win_delta, require_service_trace=True)
+    assert bad_replay_v.promotion_verdict is PromotionVerdict.FAIL
+    assert bad_replay_v.graph_replay_verdict is Verdict.FAIL
+    assert bad_replay_v.service_trace_verified is False
+    assert bad_replay_v.evaluation_scope == "service_trace_failed"
+    assert any("host-side dispatch gap expanded" in r for r in bad_replay_v.promotion_reasons)
+
+    # P0-2 Bypass #3: Failed Gate-1 parity cannot coexist with service_trace_verified=True.
+    bad_parity_receipt = {
+        **unit_receipt,
+        "parity": _verified_parity(relative_l2=0.5),
+    }
+    bad_parity_v = evaluate_universal_bench(bad_parity_receipt, service_trace_delta=win_delta, require_service_trace=True)
+    assert bad_parity_v.promotion_verdict is PromotionVerdict.FAIL
+    assert bad_parity_v.parity_verdict is Verdict.FAIL
+    assert bad_parity_v.service_trace_verified is False
+    assert bad_parity_v.evaluation_scope == "service_trace_failed"
+
+
+def test_r2_p01_p02_workload_multiset_explicit_steps_and_binary_attribution(tmp_path: Path) -> None:
+    """Round-2 P0-1 & P0-2: Workload multiset regression, unverified explicit steps, and unchanged-baseline bypasses."""
+    from mindie_agent.kernel.target_kit.overlay_stacker import KernelHitTracker
+
+    unit_receipt: dict[str, object] = {
+        "schema": UNIVERSAL_BENCH_SCHEMA,
+        "kernel_name": "hc_fused_pre_post",
+        "region": "residual_hc_norm",
+        "backend": "shared_lib",
+        "build_purpose": "release",
+        "artifact_sha256": SOURCE,
+        "cold_l2": True,
+        "achieved_cold_l2": True,
+        "timing": {
+            "pairs": _balanced_pairs(300.0, 100.0, 4),
+            "launch_count_before": 4,
+            "launch_count_after": 1,
+        },
+        "parity": _verified_parity(),
+        "graph_replay": _verified_replay(),
+    }
+
+    # P0-1a (Exact Astra repro): 3 decode steps with identical token sets {1, 128} but shifted multiplicities!
+    # Baseline: [128, 128, 1] -> durations [100, 100, 10] (mean 70 us)
+    # Candidate: [128, 1, 1]  -> durations [110, 11, 11]  (mean 44 us, 10% regression on BOTH buckets!)
+    base_multiset = _write_trace_csv(
+        tmp_path / "base_multiset.csv",
+        [
+            ("stock_op_0", "StockOp", 0.0, 100.0, "1"),
+            ("stock_op_1", "StockOp", 200.0, 100.0, "2"),
+            ("stock_op_2", "StockOp", 400.0, 10.0, "3"),
+        ],
+        include_step_col=True,
+        step_phase="decode",
+        query_tokens=["128", "128", "1"],
+    )
+    cand_multiset_regress = _write_trace_csv(
+        tmp_path / "cand_multiset_regress.csv",
+        [
+            ("hc_fused_pre_post_0", "HcFused", 0.0, 110.0, "1"),
+            ("hc_fused_pre_post_1", "HcFused", 200.0, 11.0, "2"),
+            ("hc_fused_pre_post_2", "HcFused", 400.0, 11.0, "3"),
+        ],
+        include_step_col=True,
+        step_phase="decode",
+        query_tokens=["128", "1", "1"],
+    )
+    ms_delta = extract_service_trace_delta(base_multiset, cand_multiset_regress, target_op_pattern=r"hc_fused")
+    assert (ms_delta.baseline_steps, ms_delta.candidate_steps) == (3, 3)
+    assert ms_delta.window_matched is False
+    assert ms_delta.comparison_basis == "per_step_unmatched"
+    assert ms_delta.window_mismatch_reason is not None
+    assert "step_workload_distribution_mismatch" in ms_delta.window_mismatch_reason
+    ms_v = evaluate_universal_bench(unit_receipt, service_trace_delta=ms_delta, require_service_trace=True)
+    assert ms_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert ms_v.service_trace_verified is False
+    assert ms_v.evaluation_scope == "service_trace_failed"
+
+    # P0-1b: Matching multiset [128, 128, 1] in both traces + verified runtime hit receipt with loaded SHA passes cleanly!
+    cand_multiset_ok = _write_trace_csv(
+        tmp_path / "cand_multiset_ok.csv",
+        [
+            ("hc_fused_pre_post_0", "HcFused", 0.0, 90.0, "1"),
+            ("hc_fused_pre_post_1", "HcFused", 200.0, 90.0, "2"),
+            ("hc_fused_pre_post_2", "HcFused", 400.0, 9.0, "3"),
+        ],
+        include_step_col=True,
+        step_phase="decode",
+        query_tokens=["128", "128", "1"],
+    )
+    ms_hit_path = tmp_path / "ms_ok_hits.json"
+    ms_tracker = KernelHitTracker(register_atexit=False, run_id="ms-ok-run", worker_rank=0)
+    ms_tracker.record(
+        "hc_fused_pre_post",
+        shape=(128, 2048),
+        backend="shared_lib",
+        phase="runtime_exec",
+        loaded_artifact_sha256=SOURCE,
+    )
+    ms_tracker.write_receipt(ms_hit_path)
+    ms_ok_delta = extract_service_trace_delta(
+        base_multiset,
+        cand_multiset_ok,
+        target_op_pattern=r"hc_fused",
+        candidate_hit_receipt=ms_hit_path,
+        candidate_kernel_id="hc_fused_pre_post",
+        candidate_artifact_sha256=SOURCE,
+        expected_run_id="ms-ok-run",
+    )
+    assert ms_ok_delta.window_matched is True
+    assert ms_ok_delta.comparison_basis == "per_step_matched"
+    assert ms_ok_delta.baseline_target_branch_hits == 0 and ms_ok_delta.target_branch_hits == 3
+    assert ms_ok_delta.service_execution_attributed is True
+    ms_ok_v = evaluate_universal_bench(unit_receipt, service_trace_delta=ms_ok_delta, require_service_trace=True)
+    assert ms_ok_v.promotion_verdict is PromotionVerdict.PASS
+    assert ms_ok_v.service_trace_verified is True
+    assert ms_ok_v.evaluation_scope == "service_trace_verified"
+
+    # P0-1c: Explicit equal step counts on raw CSVs lacking Step ID NEVER certify service_trace_verified=True!
+    raw_base = _write_trace_csv(tmp_path / "raw_eq_base.csv", [("stock_op_0", "StockOp", 0.0, 120.0)])
+    raw_cand = _write_trace_csv(tmp_path / "raw_eq_cand.csv", [("hc_fused_pre_post_0", "HcFused", 0.0, 80.0)])
+    explicit_eq = extract_service_trace_delta(
+        raw_base, raw_cand, target_op_pattern=r"hc_fused", baseline_steps=1, candidate_steps=1,
+    )
+    assert explicit_eq.window_matched is False
+    assert explicit_eq.comparison_basis == "explicit_step_unverified"
+    assert explicit_eq.window_mismatch_reason is not None
+    assert "explicit_step_boundaries_unverified" in explicit_eq.window_mismatch_reason
+    explicit_eq_v = evaluate_universal_bench(unit_receipt, service_trace_delta=explicit_eq, require_service_trace=True)
+    assert explicit_eq_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert explicit_eq_v.service_trace_verified is False
+    assert explicit_eq_v.evaluation_scope == "service_trace_failed"
+
+    # P0-2a (Exact Astra repro): Unchanged baseline captured twice with different timestamps + stock op GroupedMatmul!
+    base_cap1 = _write_trace_csv(
+        tmp_path / "unchanged_base_1.csv",
+        [
+            ("aclnnTextGatedResidual_0", "TextGatedResidual", 1000.0, 100.0, "1"),
+            ("aclnnGroupedMatmul_0", "GroupedMatmul", 1105.0, 200.0, "1"),
+        ],
+        include_step_col=True,
+    )
+    base_cap2 = _write_trace_csv(
+        tmp_path / "unchanged_base_2.csv",
+        [
+            ("aclnnTextGatedResidual_0", "TextGatedResidual", 5000.0, 100.0, "1"),
+            ("aclnnGroupedMatmul_0", "GroupedMatmul", 5105.0, 200.0, "1"),
+        ],
+        include_step_col=True,
+    )
+    unchanged_delta = extract_service_trace_delta(base_cap1, base_cap2, target_op_pattern="GroupedMatmul")
+    assert unchanged_delta.baseline_trace_sha256 != unchanged_delta.candidate_trace_sha256
+    assert unchanged_delta.baseline_target_branch_hits == 1
+    assert unchanged_delta.target_branch_hits == 1
+    assert unchanged_delta.net_wall_delta_us == pytest.approx(0.0)
+    assert unchanged_delta.service_execution_attributed is False
+    unchanged_v = evaluate_universal_bench(
+        unit_receipt, service_trace_delta=unchanged_delta, require_service_trace=True,
+    )
+    assert unchanged_v.promotion_verdict is PromotionVerdict.UNCOLLECTED
+    assert unchanged_v.service_trace_verified is False
+    assert unchanged_v.evaluation_scope == "service_trace_failed"
+    assert any("service_trace_unattributed_candidate_execution" in r for r in unchanged_v.promotion_reasons)
+
+    # P0-2b: Explicit KernelHitTracker runtime_exec receipt binds an in-place stock-op name cleanly;
+    # capture-only receipts and mismatched artifact SHA-256 fail closed!
+    hit_path = tmp_path / "svc_hits.json"
+    tracker = KernelHitTracker(register_atexit=False, run_id="svc-r2-run", worker_rank=0)
+    tracker.record(
+        "hc_fused_pre_post",
+        shape=(128, 2048),
+        backend="shared_lib",
+        phase="runtime_exec",
+        loaded_artifact_sha256=SOURCE,
+    )
+    tracker.write_receipt(hit_path)
+
+    cand_inplace_win = _write_trace_csv(
+        tmp_path / "cand_inplace_win.csv",
+        [
+            ("aclnnTextGatedResidual_0", "TextGatedResidual", 5000.0, 60.0, "1"),
+            ("aclnnGroupedMatmul_0", "GroupedMatmul", 5065.0, 200.0, "1"),
+        ],
+        include_step_col=True,
+    )
+    receipt_delta = extract_service_trace_delta(
+        base_cap1,
+        cand_inplace_win,
+        target_op_pattern="GroupedMatmul",
+        candidate_hit_receipt=hit_path,
+        candidate_kernel_id="hc_fused_pre_post",
+        expected_run_id="svc-r2-run",
+    )
+    assert receipt_delta.baseline_target_branch_hits == 1 and receipt_delta.target_branch_hits == 1
+    assert receipt_delta.service_execution_attributed is True
+    assert receipt_delta.verified_execution_run_id == "svc-r2-run"
+    assert receipt_delta.candidate_artifact_sha256 == SOURCE
+    receipt_v = evaluate_universal_bench(unit_receipt, service_trace_delta=receipt_delta, require_service_trace=True)
+    assert receipt_v.promotion_verdict is PromotionVerdict.PASS
+    assert receipt_v.service_trace_verified is True
+    assert receipt_v.evaluation_scope == "service_trace_verified"
+
+    # Capture-only hit receipt MUST fail closed.
+    cap_hit_path = tmp_path / "svc_hits_cap_only.json"
+    cap_tracker = KernelHitTracker(register_atexit=False, run_id="svc-r2-cap", worker_rank=0)
+    cap_tracker.record("hc_fused_pre_post", shape=(128, 2048), backend="shared_lib", in_graph_capture=True)
+    cap_tracker.write_receipt(cap_hit_path)
+    cap_delta = extract_service_trace_delta(
+        base_cap1,
+        cand_inplace_win,
+        target_op_pattern="GroupedMatmul",
+        candidate_hit_receipt=cap_hit_path,
+        candidate_kernel_id="hc_fused_pre_post",
+    )
+    assert cap_delta.service_execution_attributed is False
+    cap_v = evaluate_universal_bench(unit_receipt, service_trace_delta=cap_delta, require_service_trace=True)
+    assert cap_v.promotion_verdict is PromotionVerdict.FAIL
+    assert cap_v.service_trace_verified is False
+    assert cap_v.evaluation_scope == "service_trace_failed"
+    assert any("service_trace_unattributed_candidate_execution" in r for r in cap_v.promotion_reasons)
+
+    # Mismatched candidate artifact SHA-256 against Gate-1 receipt MUST fail closed.
+    wrong_sha_path = tmp_path / "svc_hits_wrong_sha.json"
+    wrong_tracker = KernelHitTracker(register_atexit=False, run_id="svc-r2-run", worker_rank=0)
+    wrong_tracker.record(
+        "hc_fused_pre_post",
+        shape=(128, 2048),
+        backend="shared_lib",
+        phase="runtime_exec",
+        loaded_artifact_sha256="f" * 64,
+    )
+    wrong_tracker.write_receipt(wrong_sha_path)
+    wrong_sha_delta = extract_service_trace_delta(
+        base_cap1,
+        cand_inplace_win,
+        target_op_pattern="GroupedMatmul",
+        candidate_hit_receipt=wrong_sha_path,
+        candidate_kernel_id="hc_fused_pre_post",
+    )
+    wrong_sha_v = evaluate_universal_bench(
+        unit_receipt, service_trace_delta=wrong_sha_delta, require_service_trace=True,
+    )
+    assert wrong_sha_v.promotion_verdict is PromotionVerdict.FAIL
+    assert wrong_sha_v.service_trace_verified is False
+    assert wrong_sha_v.evaluation_scope == "service_trace_failed"
+    assert any("service_trace_artifact_sha256_mismatch" in r for r in wrong_sha_v.promotion_reasons)
+
+
+def test_r21_no_cross_kernel_sha_borrowing_and_legitimate_multi_image_worker(tmp_path: Path) -> None:
+    """R21: Never borrow loaded SHA from another kernel or top-level worker field; support legitimate multi-image workers."""
+    import json
+
+    from mindie_agent.kernel.target_kit.overlay_stacker import (
+        HIT_RECEIPT_SCHEMA,
+        KernelHitTracker,
+        verify_hit_receipt,
+    )
+
+    sha_a = "1" * 64
+    sha_b = "2" * 64
+
+    # 1. Cross-kernel SHA borrowing veto: kernel_a has sha_a, target kernel_b has runtime_exec hits WITHOUT its own SHA,
+    #    and top-level loaded_artifact_sha256 is set to sha_a. MUST FAIL CLOSED for kernel_b!
+    borrow_path = tmp_path / "borrow_hits.json"
+    borrow_payload = {
+        "schema": HIT_RECEIPT_SCHEMA,
+        "run_id": "r21-borrow-run",
+        "worker_rank": 0,
+        "worker_incarnation": "pid:1001",
+        "pid": 1001,
+        "loaded_artifact_sha256": sha_a,
+        "loaded_artifact_sha256s": [sha_a],
+        "kernels": {
+            "other_kernel_a": {
+                "hits": 5,
+                "runtime_exec_hits": 5,
+                "graph_capture_hits": 0,
+                "backends": ["direct_elf"],
+                "entries": ["other_entry_a"],
+                "loaded_artifact_sha256": sha_a,
+                "loaded_artifact_sha256s": [sha_a],
+                "buckets": [64],
+                "dispatch_slices": [
+                    {
+                        "entry": "other_entry_a",
+                        "bucket": 64,
+                        "loaded_artifact_sha256": sha_a,
+                        "hits": 5,
+                        "runtime_exec_hits": 5,
+                        "graph_capture_hits": 0,
+                    },
+                ],
+            },
+            "target_kernel_b": {
+                "hits": 4,
+                "runtime_exec_hits": 4,
+                "graph_capture_hits": 0,
+                "backends": ["direct_elf"],
+                "entries": ["target_entry_b"],
+                "buckets": [64],
+                # Intentionally omitted loaded_artifact_sha256 / loaded_artifact_sha256s
+            },
+        },
+    }
+    borrow_path.write_text(json.dumps(borrow_payload), encoding="utf-8")
+
+    borrow_check = verify_hit_receipt(
+        borrow_path,
+        required_kernels=("target_kernel_b",),
+        expected_run_id="r21-borrow-run",
+        expected_loaded_sha256=sha_a,
+        require_loaded_sha256=True,
+    )
+    assert borrow_check.passed is False
+    assert borrow_check.per_kernel_loaded_sha256s.get("target_kernel_b") == ()
+    assert borrow_check.error is not None and "missing measured loaded_artifact_sha256" in borrow_check.error
+    assert any(
+        da.kernel_id == "other_kernel_a" and da.loaded_artifact_sha256s == (sha_a,)
+        for da in borrow_check.dispatch_attributions
+    )
+    assert any(
+        da.kernel_id == "target_kernel_b" and da.loaded_artifact_sha256s == () and da.unattributed_runtime_exec_hits == 4
+        for da in borrow_check.dispatch_attributions
+    )
+
+    # Same borrowing attempt through extract_service_trace_delta MUST NOT certify service execution!
+    base_csv = _write_trace_csv(
+        tmp_path / "r21_base.csv",
+        [("stock_op_0", "StockOp", 0.0, 200.0, "1")],
+        include_step_col=True,
+    )
+    cand_csv = _write_trace_csv(
+        tmp_path / "r21_cand.csv",
+        [("target_kernel_b_0", "TargetB", 0.0, 100.0, "1")],
+        include_step_col=True,
+    )
+    borrow_delta = extract_service_trace_delta(
+        base_csv,
+        cand_csv,
+        target_op_pattern="target_kernel_b",
+        candidate_hit_receipt=borrow_path,
+        candidate_kernel_id="target_kernel_b",
+        candidate_artifact_sha256=sha_a,
+        expected_run_id="r21-borrow-run",
+    )
+    assert borrow_delta.service_execution_attributed is False
+
+    # 2. Partially unattributed dispatch slice veto: 1 hit with sha_b + 1 runtime_exec hit with NO SHA -> FAIL CLOSED!
+    partial_path = tmp_path / "partial_unattributed.json"
+    partial_tracker = KernelHitTracker(
+        register_atexit=False,
+        run_id="r21-partial-run",
+        worker_rank=0,
+        worker_incarnation="pid:1002",
+    )
+    partial_tracker.record(
+        "target_kernel_b",
+        shape=(128, 2048),
+        backend="direct_elf",
+        phase="runtime_exec",
+        entry="target_entry_b",
+        bucket=64,
+        loaded_artifact_sha256=sha_b,
+    )
+    partial_tracker.record(
+        "target_kernel_b",
+        shape=(128, 2048),
+        backend="direct_elf",
+        phase="runtime_exec",
+        entry="target_entry_b",
+        bucket=64,
+        loaded_artifact_sha256=None,
+    )
+    partial_tracker.write_receipt(partial_path)
+    partial_check = verify_hit_receipt(
+        partial_path,
+        required_kernels=("target_kernel_b",),
+        expected_run_id="r21-partial-run",
+        expected_loaded_sha256=sha_b,
+        require_loaded_sha256=True,
+    )
+    assert partial_check.passed is False
+    assert partial_check.error is not None and "unattributed runtime dispatches" in partial_check.error
+
+    # 3. Legitimate multi-image worker across 2 ranks: kernel_a uses sha_a, target kernel_b uses sha_b -> PASS!
+    multi_dir = tmp_path / "multi_image_hits"
+    multi_dir.mkdir()
+    for rank in (0, 1):
+        tr = KernelHitTracker(
+            register_atexit=False,
+            run_id="r21-multi-run",
+            worker_rank=rank,
+            worker_incarnation=f"worker-r{rank}-inc1",
+        )
+        tr.record(
+            "other_kernel_a",
+            shape=(64, 1024),
+            backend="direct_elf",
+            phase="runtime_exec",
+            entry="other_entry_a",
+            bucket=64,
+            loaded_artifact_sha256=sha_a,
+        )
+        tr.record(
+            "target_kernel_b",
+            shape=(128, 2048),
+            backend="direct_elf",
+            phase="runtime_exec",
+            entry="target_entry_b",
+            bucket=64,
+            loaded_artifact_sha256=sha_b,
+        )
+        tr.write_receipt(multi_dir)
+
+    multi_check = verify_hit_receipt(
+        multi_dir,
+        required_kernels=("target_kernel_b",),
+        expected_run_id="r21-multi-run",
+        expected_ranks=(0, 1),
+        expected_entry="target_entry_b",
+        expected_loaded_sha256=sha_b,
+        require_loaded_sha256=True,
+    )
+    assert multi_check.passed is True, multi_check.error
+    assert multi_check.per_kernel_loaded_sha256s["target_kernel_b"] == (sha_b,)
+    assert multi_check.observed_loaded_sha256s == (sha_b,)
+    assert multi_check.per_rank_kernel_loaded_sha256s[0]["target_kernel_b"] == (sha_b,)
+    assert multi_check.per_rank_kernel_loaded_sha256s[1]["target_kernel_b"] == (sha_b,)
+    assert any(
+        da.kernel_id == "target_kernel_b"
+        and da.physical_entry == "target_entry_b"
+        and da.rank == 1
+        and da.worker_incarnation == "worker-r1-inc1"
+        and da.bucket == 64
+        and da.loaded_artifact_sha256s == (sha_b,)
+        for da in multi_check.dispatch_attributions
+    )
+    assert any(
+        da.kernel_id == "other_kernel_a"
+        and da.physical_entry == "other_entry_a"
+        and da.rank == 0
+        and da.loaded_artifact_sha256s == (sha_a,)
+        for da in multi_check.dispatch_attributions
+    )
+
+    multi_delta = extract_service_trace_delta(
+        base_csv,
+        cand_csv,
+        target_op_pattern="target_kernel_b",
+        candidate_hit_receipt=multi_dir,
+        candidate_kernel_id="target_kernel_b",
+        candidate_artifact_sha256=sha_b,
+        expected_run_id="r21-multi-run",
+        expected_ranks=(0, 1),
+    )
+    assert multi_delta.service_execution_attributed is True
+    assert multi_delta.candidate_artifact_sha256 == sha_b
+
+    unit_b: dict[str, object] = {
+        "schema": UNIVERSAL_BENCH_SCHEMA,
+        "kernel_name": "target_kernel_b",
+        "region": "residual_hc_norm",
+        "backend": "direct_elf",
+        "build_purpose": "release",
+        "artifact_sha256": sha_b,
+        "cold_l2": True,
+        "achieved_cold_l2": True,
+        "timing": {"pairs": _balanced_pairs(300.0, 100.0, 4)},
+        "parity": _verified_parity(),
+        "graph_replay": _verified_replay(),
+    }
+    multi_v = evaluate_universal_bench(unit_b, service_trace_delta=multi_delta, require_service_trace=True)
+    assert multi_v.promotion_verdict is PromotionVerdict.PASS
+    assert multi_v.service_trace_verified is True
+
+
+def test_r22_evaluate_universal_bench_hard_cut_missing_purpose() -> None:
+    """R22: Missing, empty, invalid, or diagnostic build_purpose MUST fail closed as non-release."""
+    base_doc: dict[str, object] = {
+        "schema": UNIVERSAL_BENCH_SCHEMA,
+        "kernel_name": "r22_target_op",
+        "region": "residual_hc_norm",
+        "backend": "direct_elf",
+        "artifact_sha256": SOURCE,
+        "cold_l2": True,
+        "achieved_cold_l2": True,
+        "timing": {"pairs": _balanced_pairs(300.0, 100.0, 4)},
+        "parity": _verified_parity(),
+        "graph_replay": _verified_replay(),
+    }
+    # Missing build_purpose -> FAIL (never eligible for release!)
+    missing_v = evaluate_universal_bench(base_doc)
+    assert missing_v.promotion_verdict is PromotionVerdict.FAIL
+    assert any("build_purpose" in r for r in missing_v.promotion_reasons)
+
+    # Empty / whitespace / None / unknown / diagnostic -> ALL FAIL
+    for bad_val in ("", "   ", None, "unknown", "debug_trace", "pipe_drop", "sanitizer", "cycle_trace"):
+        bad_v = evaluate_universal_bench({**base_doc, "build_purpose": bad_val})
+        assert bad_v.promotion_verdict is PromotionVerdict.FAIL, f"expected FAIL for build_purpose={bad_val!r}"
+
+    # Unrecognized build_purpose string fails closed with ValueError
+    with pytest.raises(ValueError, match="BuildPurpose"):
+        evaluate_universal_bench({**base_doc, "build_purpose": "prod"})
+
+    # Explicit release -> PASS
+    ok_v = evaluate_universal_bench({**base_doc, "build_purpose": "release"})
+    assert ok_v.promotion_verdict is PromotionVerdict.PASS
+
+
+@pytest.mark.tier0
+def test_r2_08_exact_hit_reconciliation_and_per_rank_entry_veto(tmp_path: Path) -> None:
+    """R2-08: Exact runtime_exec_hits == attributed + unattributed reconciliation & per-rank expected_entry enforcement."""
+    import json
+
+    from mindie_agent.kernel.target_kit.overlay_stacker import (
+        HIT_RECEIPT_SCHEMA,
+        KernelHitTracker,
+        verify_hit_receipt,
+    )
+
+    sha_b = "b" * 64
+
+    # 1. Exact Codex repro: kernel claims runtime_exec_hits=10 with ONLY 1 attributed dispatch slice and 0 unattributed!
+    partial_slices_path = tmp_path / "r2_08_partial_slices.json"
+    partial_slices_path.write_text(
+        json.dumps(
+            {
+                "schema": HIT_RECEIPT_SCHEMA,
+                "run_id": "r2-08-repro",
+                "worker_rank": 0,
+                "worker_incarnation": "wk-r0-inc1",
+                "pid": 2001,
+                "loaded_artifact_sha256": sha_b,
+                "loaded_artifact_sha256s": [sha_b],
+                "kernels": {
+                    "target_kernel": {
+                        "hits": 10,
+                        "runtime_exec_hits": 10,
+                        "graph_capture_hits": 0,
+                        "unattributed_runtime_exec_hits": 0,
+                        "backends": ["direct_elf"],
+                        "entries": ["target_entry"],
+                        "loaded_artifact_sha256": sha_b,
+                        "loaded_artifact_sha256s": [sha_b],
+                        "buckets": [64],
+                        "dispatch_slices": [
+                            {
+                                "entry": "target_entry",
+                                "bucket": 64,
+                                "loaded_artifact_sha256": sha_b,
+                                "hits": 1,
+                                "runtime_exec_hits": 1,
+                                "attributed_runtime_exec_hits": 1,
+                                "unattributed_runtime_exec_hits": 0,
+                                "graph_capture_hits": 0,
+                            },
+                        ],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    chk_partial = verify_hit_receipt(
+        partial_slices_path,
+        required_kernels=("target_kernel",),
+        expected_run_id="r2-08-repro",
+        expected_ranks=(0,),
+        expected_entry="target_entry",
+        expected_loaded_sha256=sha_b,
+        require_loaded_sha256=True,
+    )
+    assert chk_partial.passed is False
+    assert chk_partial.error is not None and "reconciliation" in chk_partial.error
+
+    # 2. Missing dispatch_slices with aggregate SHA and runtime_exec_hits > 0 MUST fail closed!
+    no_slices_path = tmp_path / "r2_08_missing_slices.json"
+    no_slices_path.write_text(
+        json.dumps(
+            {
+                "schema": HIT_RECEIPT_SCHEMA,
+                "run_id": "r2-08-noslice",
+                "worker_rank": 0,
+                "worker_incarnation": "wk-r0-inc1",
+                "pid": 2002,
+                "kernels": {
+                    "target_kernel": {
+                        "hits": 5,
+                        "runtime_exec_hits": 5,
+                        "graph_capture_hits": 0,
+                        "unattributed_runtime_exec_hits": 0,
+                        "backends": ["direct_elf"],
+                        "entries": ["target_entry"],
+                        "loaded_artifact_sha256s": [sha_b],
+                        "buckets": [64],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    chk_noslice = verify_hit_receipt(
+        no_slices_path,
+        required_kernels=("target_kernel",),
+        expected_run_id="r2-08-noslice",
+        expected_ranks=(0,),
+        expected_loaded_sha256=sha_b,
+        require_loaded_sha256=True,
+    )
+    assert chk_noslice.passed is False
+    assert chk_noslice.error is not None and "dispatch_slices" in chk_noslice.error
+
+    # 3. Mismatched total hits != runtime_exec_hits + graph_capture_hits MUST fail closed!
+    bad_sum_path = tmp_path / "r2_08_bad_sum.json"
+    bad_sum_path.write_text(
+        json.dumps(
+            {
+                "schema": HIT_RECEIPT_SCHEMA,
+                "run_id": "r2-08-badsum",
+                "worker_rank": 0,
+                "worker_incarnation": "wk-r0-inc1",
+                "pid": 2003,
+                "kernels": {
+                    "target_kernel": {
+                        "hits": 8,
+                        "runtime_exec_hits": 5,
+                        "graph_capture_hits": 1,
+                        "attributed_runtime_exec_hits": 5,
+                        "unattributed_runtime_exec_hits": 0,
+                        "loaded_artifact_sha256s": [sha_b],
+                        "entries": ["target_entry"],
+                        "dispatch_slices": [
+                            {
+                                "entry": "target_entry",
+                                "bucket": 64,
+                                "loaded_artifact_sha256": sha_b,
+                                "hits": 6,
+                                "runtime_exec_hits": 5,
+                                "attributed_runtime_exec_hits": 5,
+                                "unattributed_runtime_exec_hits": 0,
+                                "graph_capture_hits": 1,
+                            },
+                        ],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    chk_badsum = verify_hit_receipt(
+        bad_sum_path,
+        required_kernels=("target_kernel",),
+        expected_run_id="r2-08-badsum",
+        expected_ranks=(0,),
+        expected_loaded_sha256=sha_b,
+        require_loaded_sha256=True,
+    )
+    assert chk_badsum.passed is False
+    assert chk_badsum.error is not None and "reconciliation" in chk_badsum.error
+
+    # 4. Per-rank expected_entry enforcement: rank 0 has target_entry, rank 1 has other_entry -> MUST FAIL CLOSED!
+    cross_rank_dir = tmp_path / "r2_08_cross_rank_entry"
+    cross_rank_dir.mkdir()
+    tr0 = KernelHitTracker(register_atexit=False, run_id="r2-08-rank", worker_rank=0, worker_incarnation="wk-0")
+    tr0.record(
+        "target_kernel",
+        shape=(64, 128),
+        backend="direct_elf",
+        phase="runtime_exec",
+        entry="target_entry",
+        bucket=64,
+        loaded_artifact_sha256=sha_b,
+    )
+    tr0.write_receipt(cross_rank_dir)
+
+    tr1 = KernelHitTracker(register_atexit=False, run_id="r2-08-rank", worker_rank=1, worker_incarnation="wk-1")
+    tr1.record(
+        "target_kernel",
+        shape=(64, 128),
+        backend="direct_elf",
+        phase="runtime_exec",
+        entry="other_entry_only",
+        bucket=64,
+        loaded_artifact_sha256=sha_b,
+    )
+    tr1.write_receipt(cross_rank_dir)
+
+    chk_cross = verify_hit_receipt(
+        cross_rank_dir,
+        required_kernels=("target_kernel",),
+        expected_run_id="r2-08-rank",
+        expected_ranks=(0, 1),
+        expected_entry="target_entry",
+        expected_loaded_sha256=sha_b,
+        require_loaded_sha256=True,
+    )
+    assert chk_cross.passed is False
+    assert chk_cross.error is not None and "rank 1" in chk_cross.error and "target_entry" in chk_cross.error
+
+
+@pytest.mark.tier0
+def test_r2_09_build_artifact_default_purpose_unknown_and_ineligible() -> None:
+    """R2-09: BuildArtifact omitting purpose defaults to BuildPurpose.UNKNOWN and is NEVER release-eligible."""
+    from mindie_agent.contracts.codec import CodecError
+    from mindie_agent.contracts.kernel import (
+        KERNEL_CODEC,
+        BuildArtifact,
+        BuildMode,
+        BuildPurpose,
+        validate_build_purpose_and_defines,
+    )
+
+    from .records import ABI, elf
+
+    art_default = BuildArtifact(digest(b"bk-default"), digest(elf(11)), ("probe",), ABI, BuildMode.RELEASE)
+    assert art_default.purpose is BuildPurpose.UNKNOWN
+    assert art_default.is_release_eligible is False
+
+    # Wire JSON with explicit 'unknown' purpose round-trips as BuildPurpose.UNKNOWN (ineligible!).
+    decoded_unknown = KERNEL_CODEC.loads(KERNEL_CODEC.dumps(art_default), expect=BuildArtifact)
+    assert decoded_unknown.purpose is BuildPurpose.UNKNOWN
+    assert decoded_unknown.is_release_eligible is False
+
+    # Truncated/legacy wire JSON omitting 'purpose' fails closed under strict IRCodec schema validation.
+    encoded_legacy = json.loads(KERNEL_CODEC.dumps(art_default))
+    encoded_legacy.pop("purpose", None)
+    with pytest.raises(CodecError, match="record_fields"):
+        KERNEL_CODEC.loads(json.dumps(encoded_legacy).encode("utf-8"), expect=BuildArtifact)
+
+    # Build requests must never admit BuildPurpose.UNKNOWN.
+    with pytest.raises(ValueError, match="UNKNOWN"):
+        validate_build_purpose_and_defines(BuildPurpose.UNKNOWN, ())
+
+    # Only explicit BuildPurpose.RELEASE + BuildMode.RELEASE is release-eligible!
+    art_release = BuildArtifact(
+        digest(b"bk-release"),
+        digest(elf(11)),
+        ("probe",),
+        ABI,
+        BuildMode.RELEASE,
+        purpose=BuildPurpose.RELEASE,
+    )
+    assert art_release.purpose is BuildPurpose.RELEASE
+    assert art_release.is_release_eligible is True

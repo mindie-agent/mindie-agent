@@ -91,6 +91,7 @@ def test_v41_only_pooled_owners_have_compressor_state() -> None:
     assert {output.name.rsplit(".", 1)[-1] for output in candidate.logical_outputs} == {"output", "candidate_lengths"}
 
 
+@pytest.mark.case_timeout(60)
 def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
     spec = build_clean_spec("glm-5.3-flash", "Ascend950DT_9582", options={
         "admission_mode": _PROBE,

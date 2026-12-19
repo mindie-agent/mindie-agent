@@ -52,7 +52,10 @@ from .api import (
     explain,
     inspect_checkpoint,
     predict,
+    predict_service_summary,
+    predict_step_summary,
     reconcile,
+    summarize_prediction,
     sweep,
 )
 from .calibration import one_layer_probe_plan, reconcile_calibration
@@ -167,11 +170,14 @@ __all__ = [
     "intervene",
     "one_layer_probe_plan",
     "predict",
+    "predict_service_summary",
+    "predict_step_summary",
     "project_efficiency",
     "project_profile_structure",
     "read_profiler_case",
     "reconcile",
     "resolve_profiler_step",
     "reconcile_calibration",
+    "summarize_prediction",
     "sweep",
 ]

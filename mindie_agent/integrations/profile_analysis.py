@@ -16,18 +16,21 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, TextIO
 
+from mindie_agent.coord.api import LeaseReceipt
 from mindie_agent.core.dfx_trace import dfx_child_env
+from mindie_agent.core.io import safe_read_bounded
 from mindie_agent.core.observability import generate_op_id
 from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError, OutcomeState
-from mindie_agent.offload.api import OffloadPolicy, OffloadReceipt, WorkloadTier
+from mindie_agent.offload.api import OffloadDecision, OffloadPolicy, OffloadReceipt, WorkloadTier
 from mindie_agent.offload.router import RemoteHostCandidate, route_workload
 
 if TYPE_CHECKING:
-    from mindie_agent.offload.executor import RemoteRunnerFn
+    from mindie_agent.offload.executor import GoGatedFn, PrepareGatedFn, RemoteRunnerFn
 
 _REMOTE_RETURN_BYTES = 35_840
 _CLI_TIMEOUT_S = 265.0  # Leave 15 seconds for worker cleanup inside the 280-second T2 deadline.
@@ -146,6 +149,23 @@ def run_inplace_profile_analysis(
 
 
 def _data_paths(command: str, options: Namespace) -> list[str]:
+    if command == "op-pipe":
+        # Note: --lease-file is a coordinator-local receipt file validated before T3 submission,
+        # NOT a remote data-host path (it is forwarded remotely as validated --lease-json).
+        op_pipe_paths = (
+            options.biu_db,
+            options.profile_dir,
+            options.biu_timeline,
+            options.npu_rep,
+            options.ablation_json,
+            options.cycle_ring,
+            options.cycle_meta,
+            options.provenance,
+            options.binary,
+            options.output,
+            options.output_dir,
+        )
+        return [path for path in op_pipe_paths if path]
     if command == "export-raw":
         return [options.root]
     if command == "sql":
@@ -181,8 +201,67 @@ def _data_paths(command: str, options: Namespace) -> list[str]:
 
 
 def _analysis_receipt(command: str, options: Namespace, receipt: OffloadReceipt) -> Mapping[str, object]:
+    from mindie_agent.contracts.op_pipe import OP_PIPE_RECEIPT_SCHEMA, OP_PIPE_SCHEMA
     from mindie_agent.offload.executor import require_success_json
     from mindie_agent.profiler.analyze.inventory import INVENTORY_SCHEMA
+
+    if command == "op-pipe":
+        if receipt.returned_bytes > _REMOTE_RETURN_BYTES or receipt.spill is not None:
+            raise MindieCoreError(
+                f"Remote op-pipe response exceeded {_REMOTE_RETURN_BYTES} byte return cap",
+                error_code="REMOTE_OUTPUT_LIMIT_EXCEEDED",
+            )
+        expected_output = options.output
+        expected_output_dir = options.output_dir
+        collect_mode = options.collect
+        if collect_mode is not None and receipt.decision.tier is WorkloadTier.T3:
+            if (
+                receipt.outcome is not OutcomeState.SUCCEEDED
+                or receipt.exit_code != 0
+                or not receipt.remote_job_id
+            ):
+                raise MindieCoreError(
+                    receipt.error_message or "Remote T3 op-pipe collection submission failed",
+                    error_code=receipt.error_code or "REMOTE_T3_SUBMISSION_FAILED",
+                    exit_code=ExitCode.RUNTIME_ERROR,
+                )
+            inj = receipt.decision.lease_injection
+            return {
+                "schema_version": OP_PIPE_RECEIPT_SCHEMA,
+                "report_schema_version": OP_PIPE_SCHEMA,
+                "mode": "collect",
+                "submitted": True,
+                "remote_job_id": receipt.remote_job_id,
+                "lease_id": inj.lease_id if inj is not None else None,
+                "output": expected_output,
+                "output_dir": expected_output_dir,
+                "verdict": "pass",
+                "ok": True,
+            }
+        if (
+            receipt.exit_code in {ExitCode.DOMAIN_GATE_3, ExitCode.PRECONDITION_DENIED}
+            and receipt.outcome is OutcomeState.FAILED
+            and isinstance(receipt.parsed_json, Mapping)
+        ):
+            result = receipt.parsed_json
+        else:
+            result = require_success_json(receipt)
+        expected_mode = "collect" if collect_mode is not None else "analyze"
+        raw_leak_keys = {"biu_perf", "npu_rep", "cycle_ring", "pipe_ablation", "collection"}
+        valid = (
+            result.get("schema_version") == OP_PIPE_RECEIPT_SCHEMA
+            and result.get("report_schema_version") == OP_PIPE_SCHEMA
+            and result.get("mode") == expected_mode
+            and result.get("output") == expected_output
+            and (expected_output_dir is None or result.get("output_dir") == expected_output_dir)
+            and result.get("verdict") in ("pass", "attribution_unknown", "tool_unavailable", "fail")
+            and type(result.get("ok")) is bool
+            and result["ok"] is (receipt.exit_code == ExitCode.OK)
+            and not (set(result) & raw_leak_keys)
+        )
+        if not valid:
+            raise MindieCoreError("Unexpected remote op-pipe response", error_code="INVALID_PROFILE_RESPONSE")
+        return result
 
     # Strict comparison has a useful negative answer. Keep its reason and exit code for the caller.
     if (command == "compare" and receipt.exit_code in {ExitCode.DOMAIN_GATE_3, ExitCode.DOMAIN_GATE_4}
@@ -192,10 +271,11 @@ def _analysis_receipt(command: str, options: Namespace, receipt: OffloadReceipt)
     else:
         result = require_success_json(receipt)
     if command == "export-raw":
+        coverage = result.get("coverage_by_dir")
         valid = (isinstance(result.get("offline_exported_dirs"), list)
-                 and isinstance(result.get("coverage_by_dir"), Mapping)
+                 and isinstance(coverage, Mapping)
                  and all(type(result.get(key)) is int for key in ("csv_dir_count", "db_dir_count", "trace_view_dir_count"))
-                 and (not options.db_only or result["db_dir_count"] == len(result["coverage_by_dir"]) > 0))
+                 and (not options.db_only or result["db_dir_count"] == len(coverage) > 0))
     elif command == "kernels":
         valid = (result.get("db") == str(PurePosixPath(options.output_dir) / "kernels.sqlite")
                  and result.get("failures") == [] and type(result.get("variants")) is int)
@@ -252,7 +332,18 @@ def run_analysis_cli(
     try:
         if any(not PurePosixPath(path).is_absolute() for path in _data_paths(argv[0], options)):
             raise InputPayloadError("Use absolute input and output paths on the data host")
-        receipt, resolved = _execute_remote_analysis(argv, host, _CLI_TIMEOUT_S, _REMOTE_RETURN_BYTES, None, None)
+        if argv[0] == "op-pipe" and options.collect is not None:
+            lease_input = options.lease_json or options.lease_file
+            receipt, resolved = _execute_remote_op_pipe_collect(
+                argv,
+                host,
+                _CLI_TIMEOUT_S,
+                _REMOTE_RETURN_BYTES,
+                None,
+                lease_receipt=lease_input,
+            )
+        else:
+            receipt, resolved = _execute_remote_analysis(argv, host, _CLI_TIMEOUT_S, _REMOTE_RETURN_BYTES, None, None)
         result = _analysis_receipt(argv[0], options, receipt)
         payload = dict(result, host=resolved, location="remote", zero_raw_pull=True)
         if argv[0] == "inventory" and as_json:
@@ -261,6 +352,272 @@ def run_analysis_cli(
         return receipt.exit_code
     except MindieCoreError as exc:
         return emit_error_result(exc, as_json=as_json, stdout=stdout)
+
+
+def _load_lease_receipt_source(source: str | Path) -> Mapping[str, object]:
+    if isinstance(source, str) and source.strip().startswith("{"):
+        try:
+            loaded = json.loads(source.strip().lstrip("\ufeff"))
+        except ValueError as exc:
+            raise MindieCoreError(
+                f"Malformed lease receipt JSON: {exc}",
+                error_code="INVALID_LEASE_RECEIPT",
+                exit_code=ExitCode.USAGE_ERROR,
+            ) from exc
+        if not isinstance(loaded, Mapping):
+            raise MindieCoreError(
+                "Lease receipt JSON must be an object",
+                error_code="INVALID_LEASE_RECEIPT",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        return loaded
+    path = Path(source).resolve(strict=True)
+    bounded = safe_read_bounded(path, root=path.parent, max_bytes=1 << 20)
+    if bounded.truncated:
+        raise MindieCoreError(
+            f"Lease receipt file {path} exceeds 1 MiB limit",
+            error_code="INVALID_LEASE_RECEIPT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    loaded = json.loads(bounded.data.decode("utf-8-sig"))
+    if not isinstance(loaded, Mapping):
+        raise MindieCoreError(
+            f"Lease receipt file {path} must contain a JSON object",
+            error_code="INVALID_LEASE_RECEIPT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    return loaded
+
+
+def _decode_source_lease_receipt(
+    lease_receipt: LeaseReceipt | Mapping[str, object] | str | Path | None,
+) -> Mapping[str, object] | None:
+    """Decode and unwrap the validated source lease receipt mapping (raw, JSON string, file path, or envelope)."""
+    if lease_receipt is None:
+        return None
+    if isinstance(lease_receipt, LeaseReceipt):
+        raw: Mapping[str, object] = lease_receipt.to_receipt_dict()
+    elif isinstance(lease_receipt, Mapping):
+        raw = lease_receipt
+    else:
+        raw = _load_lease_receipt_source(lease_receipt)
+
+    cur: Mapping[str, object] = raw
+    payload_obj = cur.get("payload")
+    if cur.get("schema") == "mindie.result/1" and isinstance(payload_obj, Mapping):
+        cur = payload_obj
+    receipt_obj = cur.get("receipt")
+    if cur.get("schema_version") != "mindie-lease-receipt/1" and isinstance(receipt_obj, Mapping):
+        cur = receipt_obj
+    return cur
+
+
+def _serialize_lease_injection(
+    decision: OffloadDecision,
+    *,
+    lease_receipt: LeaseReceipt | Mapping[str, object] | str | Path | None = None,
+) -> str:
+    inj = decision.lease_injection
+    if inj is None:
+        raise MindieCoreError(
+            "T3 op-pipe collection decision missing validated lease injection",
+            error_code="MISSING_LEASE_RECEIPT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    raw_receipt = _decode_source_lease_receipt(lease_receipt)
+    if raw_receipt is None:
+        raise MindieCoreError(
+            "T3 op-pipe collection forwarding requires the validated source lease receipt with expires_at",
+            error_code="MISSING_LEASE_EXPIRY",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    raw_expires = raw_receipt.get("expires_at")
+    if not isinstance(raw_expires, str) or not raw_expires.strip():
+        raise MindieCoreError(
+            "T3 op-pipe collection lease receipt missing mandatory ISO-8601 expires_at timestamp",
+            error_code="MISSING_LEASE_EXPIRY",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    expires_at = raw_expires.strip()
+    try:
+        expires_dt = datetime.fromisoformat(expires_at)
+    except ValueError as exc:
+        raise MindieCoreError(
+            f"T3 op-pipe collection lease receipt has invalid expires_at {expires_at!r}",
+            error_code="INVALID_LEASE_RECEIPT",
+            exit_code=ExitCode.USAGE_ERROR,
+        ) from exc
+    if expires_dt.tzinfo is None or expires_dt <= datetime.now(UTC):
+        raise MindieCoreError(
+            f"T3 op-pipe collection lease receipt expired or lacks timezone ({expires_at!r})",
+            error_code="LEASE_EXPIRED",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+
+    if raw_receipt.get("receipt_unconfirmed") is True:
+        raise MindieCoreError(
+            "T3 op-pipe collection lease receipt is unconfirmed",
+            error_code="INVALID_LEASE_RECEIPT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    if raw_receipt.get("resources_released") is True:
+        raise MindieCoreError(
+            "T3 op-pipe collection lease resources were already released",
+            error_code="LEASE_NOT_ACTIVE",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    raw_state = raw_receipt.get("state")
+    if raw_state is not None and str(raw_state).strip().lower() != "active":
+        raise MindieCoreError(
+            f"T3 op-pipe collection lease receipt state is {raw_state!r}, expected 'active'",
+            error_code="LEASE_NOT_ACTIVE",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    state_str = str(raw_state).strip().lower() if isinstance(raw_state, str) and raw_state.strip() else "active"
+
+    raw_lease_id = str(raw_receipt.get("lease_id") or "").strip()
+    if raw_lease_id and raw_lease_id != inj.lease_id:
+        raise MindieCoreError(
+            f"Source lease receipt lease_id {raw_lease_id!r} disagrees with decision {inj.lease_id!r}",
+            error_code="LEASE_RECEIPT_CONFLICT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    raw_epoch = raw_receipt.get("coordination_epoch")
+    if raw_epoch is not None and str(raw_epoch).strip() != str(inj.coordination_epoch).strip():
+        raise MindieCoreError(
+            f"Source lease receipt coordination_epoch {raw_epoch!r} disagrees with decision {inj.coordination_epoch!r}",
+            error_code="LEASE_RECEIPT_CONFLICT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+    raw_host = str(raw_receipt.get("host_alias") or raw_receipt.get("host") or "").strip()
+    if raw_host and raw_host != inj.host:
+        raise MindieCoreError(
+            f"Source lease receipt host {raw_host!r} disagrees with decision {inj.host!r}",
+            error_code="LEASE_RECEIPT_CONFLICT",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
+
+    payload: dict[str, str | int | bool | list[int]] = {
+        "schema_version": "mindie-lease-receipt/1",
+        "lease_id": inj.lease_id,
+        "fence_token": inj.fence_token,
+        "coordination_epoch": inj.coordination_epoch,
+        "host": inj.host,
+        "allowed_phy_ids": list(inj.allowed_phy_ids),
+        "devices": list(inj.allowed_phy_ids),
+        "ascend_rt_visible_devices": inj.ascend_rt_visible_devices,
+        "expires_at": expires_at,
+        "state": state_str,
+        "resources_released": False,
+    }
+    raw_host_alias = raw_receipt.get("host_alias")
+    if isinstance(raw_host_alias, str) and raw_host_alias.strip():
+        payload["host_alias"] = raw_host_alias.strip()
+    if inj.container is not None:
+        payload["container"] = inj.container
+    raw_mode = raw_receipt.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip():
+        payload["mode"] = raw_mode.strip()
+    raw_fault_iso = raw_receipt.get("fault_isolated")
+    if type(raw_fault_iso) is bool:
+        payload["fault_isolated"] = raw_fault_iso
+    raw_owner = raw_receipt.get("owner")
+    if isinstance(raw_owner, str) and raw_owner.strip():
+        payload["owner"] = raw_owner.strip()
+    if inj.local_rank is not None:
+        payload["local_rank"] = inj.local_rank
+    if inj.master_addr is not None:
+        payload["master_addr"] = inj.master_addr
+    if inj.master_port is not None:
+        payload["master_port"] = inj.master_port
+    if inj.nnodes > 1:
+        payload["nnodes"] = inj.nnodes
+        payload["node_rank"] = inj.node_rank
+        payload["nproc_per_node"] = inj.nproc_per_node
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def _rewrite_remote_collect_args(collect_args: tuple[str, ...], lease_json_str: str) -> tuple[str, ...]:
+    """Replace coordinator-local --lease-file with validated inline --lease-json before '--'."""
+    sep = collect_args.index("--") if "--" in collect_args else len(collect_args)
+    head = collect_args[:sep]
+    tail = collect_args[sep:]
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(head):
+        tok = head[idx]
+        if tok in {"--lease-file", "--lease-json"}:
+            idx += 2
+            continue
+        if tok.startswith(("--lease-file=", "--lease-json=")):
+            idx += 1
+            continue
+        cleaned.append(tok)
+        idx += 1
+    cleaned.extend(["--lease-json", lease_json_str])
+    return tuple(cleaned) + tail
+
+
+def _execute_remote_op_pipe_collect(
+    collect_args: tuple[str, ...],
+    host: str,
+    timeout_s: float,
+    bounded_return: int,
+    machines: Sequence[RemoteHostCandidate] | Mapping[str, object] | None,
+    *,
+    lease_receipt: Mapping[str, object] | str | Path | None = None,
+    prepare_fn: PrepareGatedFn | None = None,
+    go_fn: GoGatedFn | None = None,
+) -> tuple[OffloadReceipt, str]:
+    """Run active ``op-pipe --collect`` on a leased T3 target isolated from read-only T2 analysis."""
+    from mindie_agent.offload.executor import execute_offloaded
+
+    policy = OffloadPolicy(
+        tier=WorkloadTier.T3,
+        command_domain="profiler",
+        command_name="op-pipe-collect",
+        target=host,
+        requires_npu_lease=True,
+        requires_zero_raw_pull=True,
+        max_return_bytes=bounded_return,
+        outer_timeout_s=max(30.0, float(timeout_s) + 15.0),
+    )
+    decision = route_workload(policy, machines=machines, lease_receipt=lease_receipt)
+    req_target = host.strip()
+    if req_target and req_target != "auto":
+        req_host, _, req_container = req_target.partition("/")
+        if decision.target_host != req_host:
+            raise MindieCoreError(
+                f"Lease host {decision.target_host!r} does not match explicit --target {req_target!r}",
+                error_code="LEASE_TARGET_HOST_MISMATCH",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+        if req_container and decision.target_container != req_container:
+            raise MindieCoreError(
+                f"Lease container {decision.target_container!r} does not match explicit --target {req_target!r}",
+                error_code="LEASE_TARGET_HOST_MISMATCH",
+                exit_code=ExitCode.USAGE_ERROR,
+            )
+    forwarded_args = _rewrite_remote_collect_args(
+        collect_args,
+        _serialize_lease_injection(decision, lease_receipt=lease_receipt),
+    )
+    op_id = generate_op_id()
+    env = {"MINDIE_PROFILER_MAX_RETURN_BYTES": str(bounded_return)}
+    if decision.target_host:
+        env["MINDIE_TARGET_HOST"] = decision.target_host
+    if decision.target_container:
+        env["MINDIE_TARGET_CONTAINER"] = decision.target_container
+    env_overrides = tuple(sorted(dfx_child_env(op_id, base_env=env).items()))
+    receipt = execute_offloaded(
+        policy,
+        decision,
+        ("python3", "-m", "mindie_agent.profiler", *forwarded_args),
+        env_overrides=env_overrides,
+        prepare_fn=prepare_fn,
+        go_fn=go_fn,
+    )
+    return receipt, decision.target_host or host
 
 
 def _execute_remote_analysis(

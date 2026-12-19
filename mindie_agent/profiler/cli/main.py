@@ -54,11 +54,8 @@ from mindie_agent.core.cli_kit import (
     scan_cli_modes,
     write_parser_schema,
 )
-from mindie_agent.core.io import atomic_write_text, read_text_utf8
 from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError
-from mindie_agent.core.task_target import resolve_task_target, task_target
 
-from ..sources import _dfx_trace
 from ..sources.assets import MAX_JSON_INPUT_BYTES as _MAX_JSON_INPUT_BYTES
 from ..sources.assets import PROFILER_VERSION as __version__
 from ..sources.assets import knowledge_file
@@ -70,6 +67,12 @@ from ..sources.errors import (
     ProfilerUsageError,
 )
 
+
+def _dfx():
+    from ..sources import _dfx_trace
+
+    return _dfx_trace
+
 SUBCOMMANDS = (
     "inventory",
     "analyze",
@@ -80,6 +83,7 @@ SUBCOMMANDS = (
     "advisor",
     "sql",
     "kernels",
+    "op-pipe",
     "export-sim-case",
     "export-raw",
     "capture",
@@ -93,11 +97,11 @@ SUBCOMMANDS = (
     "bench",
 )
 _PRIMARY_COMMANDS = ("capture", "analyze", "compare", "reconcile", "inventory", "export-sim-case", "doctor")
-EXPLICIT_STREAM_COMMANDS = frozenset({"version", "doctor", "inventory", "analyze", "correlate", "sql"})
+EXPLICIT_STREAM_COMMANDS = frozenset({"version", "doctor", "inventory", "analyze", "correlate", "sql", "op-pipe"})
 _HIDDEN_SUBCOMMANDS = ("profile",)
 _INSPECT_COMMANDS = frozenset({"inspect-op", "inspect-op-abi"})
 _REMOTE_REPORTS = frozenset({"advisor", "compare", "correlate", "sql"})
-_DATA_HOST_COMMANDS = _REMOTE_REPORTS | {"analyze", "inventory", "kernels", "export-raw"}
+_DATA_HOST_COMMANDS = _REMOTE_REPORTS | {"analyze", "inventory", "kernels", "export-raw", "op-pipe"}
 
 
 def _unknown_command_message(command: str, *, include_choices: bool = False) -> str:
@@ -115,6 +119,8 @@ def load_cli_contracts() -> Mapping[str, Any]:
 
 
 def write_json_report(payload: Mapping[str, Any], output: str | Path) -> None:
+    from mindie_agent.core.io import atomic_write_text
+
     text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     atomic_write_text(Path(output).expanduser(), text)
 
@@ -168,7 +174,7 @@ def _configure_standalone_stdio() -> None:
             except TimeoutError:
                 raise
             except (AttributeError, OSError, ValueError) as exc:
-                _dfx_trace.record_degraded(f"{name}_utf8_reconfigure_failed", str(exc))
+                _dfx().record_degraded(f"{name}_utf8_reconfigure_failed", str(exc))
 
 
 def _remaining_budget(deadline_monotonic: float | None, default_s: float) -> float:
@@ -206,7 +212,7 @@ def _peak_rss_bytes() -> int | None:
     except TimeoutError:
         raise
     except (OSError, ValueError, ImportError, RuntimeError) as exc:
-        _dfx_trace.record_degraded("peak_rss_unavailable", str(exc))
+        _dfx().record_degraded("peak_rss_unavailable", str(exc))
         return None
 
 
@@ -238,7 +244,7 @@ def _apply_linux_heap_rlimit(max_rss_mib: float | None) -> None:
     except TimeoutError:
         raise
     except (OSError, ValueError, ImportError) as exc:
-        _dfx_trace.record_degraded("rss_rlimit_unavailable", str(exc))
+        _dfx().record_degraded("rss_rlimit_unavailable", str(exc))
 
 
 def _jobs_value(raw: str) -> int | None:
@@ -524,6 +530,122 @@ def _sql_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.A
     return parser
 
 
+def _op_pipe_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.ArgumentParser:
+    from ..op_pipe import (
+        DEFAULT_COLLECT_TIMEOUT_S,
+        VALID_NPU_COMPUTE_SECTIONS,
+        VALID_NPU_COMPUTE_SETS,
+    )
+    from ..sources.op_pipe_sources import DEFAULT_MAX_BIU_ROWS
+
+    parser = _StreamArgumentParser(
+        prog="mindie profiler op-pipe",
+        description=(
+            "Operator-level Ascend hardware pipe analysis (--biu-db, --profile-dir, --npu-rep, "
+            "--ablation-json, --cycle-ring) and isolated active collection (--collect npu-compute -- <cmd>)."
+        ),
+        allow_abbrev=False,
+        out_stream=out_stream,
+        err_stream=err_stream,
+    )
+    parser.add_argument("--biu-db", default=None, help="read-only msprof biu_perf.db SQLite file")
+    parser.add_argument("--profile-dir", default=None, help="PROF_* capture directory for strict BIU alignment")
+    parser.add_argument("--biu-timeline", default=None, help="msprof_*.json timeline paired with --biu-db")
+    parser.add_argument("--npu-rep", default=None, help=".npu-rep archive or unpacked npu-compute directory")
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="run ID to stamp on --collect npu-compute provenance or enforce on --npu-rep analysis (fails closed on mismatch)",
+    )
+    parser.add_argument(
+        "--expected-sku",
+        default=None,
+        help="expected Ascend SKU to stamp on --collect or enforce on --npu-rep analysis (fails closed on mismatch)",
+    )
+    parser.add_argument(
+        "--expected-artifact-sha256",
+        default=None,
+        help="expected 64-hex kernel artifact SHA-256 to stamp on --collect or enforce on --npu-rep analysis",
+    )
+    parser.add_argument(
+        "--expected-binary-sha256",
+        default=None,
+        help="expected 64-hex binary SHA-256 to stamp on --collect or enforce on --npu-rep analysis",
+    )
+    parser.add_argument(
+        "--provenance",
+        default=None,
+        help="explicit mindie-npu-compute-provenance/1 sidecar JSON for --npu-rep anti-stale verification",
+    )
+    parser.add_argument(
+        "--binary",
+        default=None,
+        help="target binary path to hash into provenance sidecar during --collect npu-compute",
+    )
+    parser.add_argument("--ablation-json", default=None, help="5-PIPE ablation measurement JSON (preserves signed delta_drop)")
+    parser.add_argument("--cycle-ring", default=None, help="24B cycle_timer.hpp or 32B MCR1 CycleRing artifact")
+    parser.add_argument(
+        "--cycle-format",
+        choices=("auto", "mcr1_32b", "timer_24b"),
+        default="auto",
+        help="explicit CycleRing wire format (strictly separates 24B timer_24b from 32B mcr1_32b)",
+    )
+    parser.add_argument("--cycle-meta", default=None, help="mindie-cycle-timer-meta/1 sidecar JSON for 24B buffers")
+    parser.add_argument(
+        "--expected-lane",
+        action="append",
+        default=[],
+        help="expected lane (GROUP:CORE for BIU, integer lane_id for CycleRing; repeatable)",
+    )
+    parser.add_argument("--window-ns", default=None, metavar="START:END", help="strict BIU alignment window in nanoseconds")
+    parser.add_argument("--hwts-freq-mhz", type=float, default=None, help="HWTS clock frequency in MHz for strict BIU alignment")
+    parser.add_argument("--device", type=int, default=None, help="target device ID for BIU timeline / PROF_* alignment")
+    parser.add_argument("--overlap", action="store_true", help="mark overlapping tasks in window (fails strict attribution)")
+    parser.add_argument(
+        "--pmu-join-key",
+        action="append",
+        default=[],
+        help="PMU correlation key(s) to audit (rejects globalTaskId-only joins)",
+    )
+    parser.add_argument("--max-rows", type=int, default=DEFAULT_MAX_BIU_ROWS, help="bounded BIU SQLite row cap")
+    parser.add_argument(
+        "--collect",
+        choices=("npu-compute",),
+        default=None,
+        help="run isolated active hardware collection (mutually exclusive with read-only inputs)",
+    )
+    parser.add_argument(
+        "--set",
+        dest="metric_set",
+        choices=VALID_NPU_COMPUTE_SETS,
+        default=None,
+        help="npu-compute metric set for --collect npu-compute",
+    )
+    parser.add_argument(
+        "--section",
+        action="append",
+        choices=VALID_NPU_COMPUTE_SECTIONS,
+        default=[],
+        help="npu-compute metric section (repeatable; requires --collect npu-compute)",
+    )
+    parser.add_argument("--output-dir", default=None, help="directory for active --collect npu-compute artifacts")
+    parser.add_argument("--lease-file", default=None, help="mindie-lease-receipt/1 JSON file for --collect")
+    parser.add_argument("--lease-json", default=None, help="inline mindie-lease-receipt/1 JSON for --collect")
+    parser.add_argument("--devices", default=None, help="device IDs checked against lease receipt for --collect")
+    parser.add_argument("--allowed-phy-ids", default=None, help="allowed physical device IDs checked against lease receipt")
+    parser.add_argument("--fence-token", default=None, help="lease fence token checked against lease receipt")
+    parser.add_argument("--timeout-s", type=float, default=DEFAULT_COLLECT_TIMEOUT_S, help="operation deadline in seconds")
+    parser.add_argument("--output", default=None, help="write full mindie-op-pipe-report/1 JSON here (atomic)")
+    report_mode = parser.add_mutually_exclusive_group()
+    report_mode.add_argument("--summary-only", action="store_true", help="emit bounded mindie-op-pipe-receipt/1 summary")
+    report_mode.add_argument("--full-report", action="store_true", help="emit full report on local stdout")
+    parser.add_argument("--json", action="store_true", help="emit structured JSON output")
+    parser.add_argument("--schema", action="store_true", help="print the command schema as JSON and exit")
+    add_analysis_target(parser)
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="target workload command after '--' for --collect")
+    return parser
+
+
 def _collect_windows(args: argparse.Namespace):
     from ..analyze.segment import load_steps_file, parse_step_windows, parse_windows
 
@@ -697,12 +819,13 @@ def _run_analyze(
     if graph is not None:
         report["graph_execution"] = graph
     _check_deadline(deadline_monotonic)
-    if _dfx_trace.is_active():
-        _dfx_trace.record_integrity(
+    dfx_trace = _dfx()
+    if dfx_trace.is_active():
+        dfx_trace.record_integrity(
             kernels_parsed=sum(row["event_count"] for row in report["window_accounting"]),
         )
         for reason in report.get("degradation_reasons", ()):
-            _dfx_trace.record_degraded(reason["code"], reason["detail"])
+            dfx_trace.record_degraded(reason["code"], reason["detail"])
     exit_code = 1 if _analyze_failed_hard(report) else 0
     if command == "advisor":
         from .advisor import emit_advice
@@ -1041,6 +1164,96 @@ def _run_sql(
     return emit_report(result, None, stdout=stdout)
 
 
+def _op_pipe_exit_code(verdict: str) -> int:
+    if verdict == "pass":
+        return int(ExitCode.OK)
+    if verdict == "attribution_unknown":
+        return int(ExitCode.DOMAIN_GATE_3)
+    if verdict == "tool_unavailable":
+        return int(ExitCode.PRECONDITION_DENIED)
+    return int(ExitCode.RUNTIME_ERROR)
+
+
+def _run_op_pipe(
+    argv: Sequence[str],
+    *,
+    stdout: Any = None,
+    stderr: Any = None,
+    deadline_monotonic: float | None = None,
+) -> int:
+    from mindie_agent.core.cli_validators import validate_profiler_op_pipe_args
+
+    from ..op_pipe import analyze_op_pipe, build_op_pipe_receipt
+    from ..sources._host_exec import which_native
+    from .workflow_analysis import MAX_ANALYSIS_RETURN_BYTES
+
+    parser = _op_pipe_parser(out_stream=stdout, err_stream=stderr)
+    args = parser.parse_args(argv)
+    try:
+        need_local_collect_lease = bool(
+            args.collect == "npu-compute" and which_native("npu-compute") is not None
+        )
+        validate_profiler_op_pipe_args(args, require_collect_lease=need_local_collect_lease)
+    except ValueError as exc:
+        raise ProfilerUsageError(str(exc)) from exc
+    if args.target != "local":
+        raise ProfilerUsageError("Use mindie-agent profiler op-pipe to route to a data host")
+    timeout_s = _remaining_budget(deadline_monotonic, float(args.timeout_s))
+    report = analyze_op_pipe(
+        biu_db=args.biu_db,
+        profile_dir=args.profile_dir,
+        biu_timeline=args.biu_timeline,
+        npu_rep=args.npu_rep,
+        ablation_json=args.ablation_json,
+        cycle_ring=args.cycle_ring,
+        cycle_format=args.cycle_format,
+        cycle_meta=args.cycle_meta,
+        expected_lanes=tuple(args.expected_lane),
+        window_ns=args.window_ns,
+        hwts_freq_mhz=args.hwts_freq_mhz,
+        device=0 if args.device is None else int(args.device),
+        overlap=bool(args.overlap),
+        max_rows=int(args.max_rows),
+        timeout_s=timeout_s,
+        pmu_join_keys=tuple(args.pmu_join_key) if args.pmu_join_key else None,
+        collect=args.collect,
+        metric_set=args.metric_set,
+        sections=tuple(args.section),
+        command=tuple(args.command),
+        output_dir=args.output_dir,
+        lease_file=args.lease_file,
+        lease_json=args.lease_json,
+        allowed_phy_ids=args.allowed_phy_ids,
+        fence_token=args.fence_token,
+        devices=args.devices,
+        run_id=args.run_id,
+        expected_sku=args.expected_sku,
+        expected_artifact_sha256=args.expected_artifact_sha256,
+        expected_binary_sha256=args.expected_binary_sha256,
+        provenance_path=args.provenance,
+        binary_path=args.binary,
+    )
+    _check_deadline(deadline_monotonic)
+    exit_code = _op_pipe_exit_code(str(report.get("verdict") or "fail"))
+    emit_bounded = bool(args.output or args.summary_only or "MINDIE_PROFILER_MAX_RETURN_BYTES" in os.environ)
+    if args.output:
+        write_json_report(report, args.output)
+    if emit_bounded and not (args.full_report and not args.output and "MINDIE_PROFILER_MAX_RETURN_BYTES" not in os.environ):
+        receipt = build_op_pipe_receipt(report, output=args.output, output_dir=args.output_dir)
+        budget = _return_budget(MAX_ANALYSIS_RETURN_BYTES)
+        encoded = (json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        if len(encoded) > budget:
+            raise ProfilerQueryError(
+                f"op-pipe receipt ({len(encoded)} bytes) exceeds return budget ({budget} bytes); write full output with --output"
+            )
+        target = sys.stdout if stdout is None else stdout
+        target.write(encoded.decode("utf-8"))
+        target.flush()
+        return exit_code
+    emit_report(report, None, stdout=stdout)
+    return exit_code
+
+
 def _root_parser(*, out_stream: Any = None, err_stream: Any = None) -> argparse.ArgumentParser:
     parser = _StreamArgumentParser(
         prog="mindie profiler",
@@ -1196,6 +1409,12 @@ def _dispatch_command(
             if use_explicit
             else _run_sql(rest)
         )
+    if command == "op-pipe":
+        return (
+            _run_op_pipe(rest, stdout=stdout, stderr=stderr, deadline_monotonic=deadline_monotonic)
+            if use_explicit
+            else _run_op_pipe(rest)
+        )
     if command in {"profile", "advisor"}:
         return _run_analyze(
             rest, stdout=stdout, stderr=stderr, deadline_monotonic=deadline_monotonic, command=command,
@@ -1233,6 +1452,7 @@ def _schema_request(argv: Sequence[str], stdout: Any, stderr: Any) -> int | None
         "inventory": _inventory_parser, "correlate": _correlate_parser,
         "sql": _sql_parser, "fabric-probe": _fabric_probe_parser,
         "export-raw": _export_raw_parser, "build-shim": _build_shim_parser,
+        "op-pipe": _op_pipe_parser,
     }
     if command in builders:
         return _print_schema(builders[command](out_stream=stdout, err_stream=stderr), stdout)
@@ -1256,6 +1476,9 @@ def _subcommand_schema_parser(
 
     if command == "capture":
         return _capture_schema(rest)
+
+    if command == "op-pipe":
+        return _op_pipe_parser(), ()
 
     parsers = {
         "comm": (".comm", "_parser"),
@@ -1417,7 +1640,13 @@ def _emit_fabric_dry_run(args: argparse.Namespace, stdout: Any) -> int:
         error = MindieCoreError("Fabric probe dry run failed.", error_code="FABRIC_PROBE_FAILED",
                                 exit_code=ExitCode(normalize_exit_code(rc)))
         return emit_error_result(error, as_json=True, stdout=stdout)
-    plan = json.loads(read_text_utf8(args.output) if args.output else captured.getvalue())
+    if args.output:
+        from mindie_agent.core.io import read_text_utf8
+
+        raw_plan = read_text_utf8(args.output)
+    else:
+        raw_plan = captured.getvalue()
+    plan = json.loads(raw_plan)
     return _emit_readonly_result({**plan, "lease_check_skipped": True}, stdout, spill_threshold_bytes=sys.maxsize)
 
 
@@ -1435,7 +1664,12 @@ def _fabric_route(
     if as_json and args.dry_run:
         return _emit_fabric_dry_run(args, stdout)
     _, forwarded = _fabric_placement_parser().parse_known_args(rest)
-    host = None if args.dry_run else resolve_task_target(args.target)
+    if args.dry_run:
+        host = None
+    else:
+        from mindie_agent.core.task_target import resolve_task_target
+
+        host = resolve_task_target(args.target)
     if host and host not in {"local", "auto"}:
         if run_remote is None:
             raise ProfilerUsageError("Use `mindie profiler fabric-probe` to route to a named target")
@@ -1463,10 +1697,18 @@ def _route_profile_data(
     command: str, rest: Sequence[str], *, as_json: bool, stdout: Any, stderr: Any,
     run_analysis: Callable[..., int] | None,
 ) -> int | None:
+    rest_list = list(rest)
+    sep_idx = rest_list.index("--") if "--" in rest_list else len(rest_list)
+    rest_head = rest_list[:sep_idx]
+    rest_tail = rest_list[sep_idx:]
+
     placement = _StreamArgumentParser(add_help=False, allow_abbrev=False, out_stream=stdout, err_stream=stderr)
     add_analysis_target(placement)
     placement.set_defaults(target=None)
-    target, forwarded = placement.parse_known_args(rest)
+    target, forwarded_head = placement.parse_known_args(rest_head)
+    forwarded = [*forwarded_head, *rest_tail]
+    from mindie_agent.core.task_target import resolve_task_target
+
     host = resolve_task_target(target.target)
     if host is None or host == "local":
         return None
@@ -1484,9 +1726,29 @@ def _route_profile_data(
         parser = _correlate_parser(out_stream=stdout, err_stream=stderr)
     elif command == "sql":
         parser = _sql_parser(out_stream=stdout, err_stream=stderr)
+    elif command == "op-pipe":
+        parser = _op_pipe_parser(out_stream=stdout, err_stream=stderr)
     else:
         parser, _ = _subcommand_schema_parser(command, forwarded)
     options = parser.parse_args(forwarded)
+    if command == "op-pipe":
+        from mindie_agent.core.cli_validators import validate_profiler_op_pipe_args
+
+        try:
+            validate_profiler_op_pipe_args(options)
+        except ValueError as exc:
+            raise ProfilerUsageError(str(exc)) from exc
+        if options.full_report:
+            raise ProfilerUsageError("Remote op-pipe returns a bounded summary. Use --output on the data host.")
+        if options.collect is not None:
+            if options.lease_file is None and options.lease_json is None:
+                raise ProfilerUsageError(
+                    "Remote op-pipe --collect requires --lease-file or --lease-json on the leased target host"
+                )
+            if options.output_dir is None and options.output is None:
+                raise ProfilerUsageError(
+                    "Remote op-pipe --collect requires an absolute --output-dir or --output path on the target host"
+                )
     if command in {"analyze", "advisor"} and options.full_report:
         raise ProfilerUsageError("Remote analysis returns a summary. Use --output on the data host.")
     if command in _REMOTE_REPORTS and not options.output:
@@ -1514,9 +1776,12 @@ def run_cli(
         parser.print_help()
         return 0
     command, *rest = args
-    if command in _DATA_HOST_COMMANDS and not {"-h", "--help"}.intersection(rest):
+    rest_head = rest[:rest.index("--")] if "--" in rest else rest
+    if command in _DATA_HOST_COMMANDS and not {"-h", "--help"}.intersection(rest_head):
         try:
-            if task_target() or any(token.partition("=")[0] == "--target" for token in rest):
+            from mindie_agent.core.task_target import task_target
+
+            if task_target() or any(token.partition("=")[0] == "--target" for token in rest_head):
                 result = _route_profile_data(
                     command, rest, as_json=as_json, stdout=stdout, stderr=stderr, run_analysis=run_analysis,
                 )
@@ -1535,6 +1800,22 @@ def run_cli(
         if as_json:
             rest = ["--json", *rest]
         return _run_reconciliation(rest, stdout=stdout, stderr=stderr, guard_write=guard_write)
+    if command == "op-pipe" and as_json:
+        try:
+            return _run_op_pipe(["--json", *rest], stdout=stdout, stderr=stderr)
+        except ProfilerUsageError as exc:
+            return emit_error_result(
+                InputPayloadError(str(exc), error_code="INVALID_ARGUMENTS"),
+                as_json=True, stdout=stdout, stderr=stderr, read_only=True,
+            )
+        except (ProfilerSchemaError, ProfilerQueryError, ProfilerError, FileNotFoundError) as exc:
+            err = MindieCoreError(
+                str(exc),
+                error_code="OP_PIPE_SCHEMA_ERROR" if isinstance(exc, ProfilerSchemaError) else "OP_PIPE_FAILED",
+                exit_code=ExitCode.RUNTIME_ERROR,
+                reportable=False,
+            )
+            return emit_error_result(err, as_json=True, stdout=stdout, stderr=stderr, read_only=True)
     if command not in {"fabric-probe", "version", "doctor"}:
         return main(args, stdout=stdout, stderr=stderr)
     try:
@@ -1580,7 +1861,8 @@ def main(
     if schema_exit is not None:
         return schema_exit
     standalone_cli = argv is None and stdout is None and stderr is None
-    _dfx_trace.reset(op_id=op_id, active=dfx_trace)
+    dfx_trace_mod = _dfx()
+    dfx_trace_mod.reset(op_id=op_id, active=dfx_trace)
     if standalone_cli:
         _configure_standalone_stdio()
     out_stream = sys.stdout if stdout is None else stdout
@@ -1610,7 +1892,8 @@ def main(
         command = raw[0] if raw and raw[0] in known_commands else "analyze"
         rest = raw[1:] if raw and raw[0] in known_commands else raw
         try:
-            if command in _DATA_HOST_COMMANDS and not {"-h", "--help"}.intersection(rest) and os.environ.get(
+            rest_head = rest[:rest.index("--")] if "--" in rest else rest
+            if command in _DATA_HOST_COMMANDS and not {"-h", "--help"}.intersection(rest_head) and os.environ.get(
                 "MINDIE_TASK_TARGET",
             ):
                 raise ProfilerUsageError("Use mindie-agent profiler to dispatch analysis to the task host")
@@ -1634,7 +1917,7 @@ def main(
             exit_code = 2
             from ..sources.events import remote_guide_hint
 
-            _dfx_trace.emit_child_error(exc, exit_code=2, stream=err_stream, message=remote_guide_hint(exc))
+            dfx_trace_mod.emit_child_error(exc, exit_code=2, stream=err_stream, message=remote_guide_hint(exc))
             return 2
         except (
             ProfilerLockTimeoutError,
@@ -1643,25 +1926,25 @@ def main(
             ProfilerError,
         ) as exc:
             exit_code = 1
-            _dfx_trace.record_degraded(type(exc).__name__, str(exc))
+            dfx_trace_mod.record_degraded(type(exc).__name__, str(exc))
             from ..sources.events import remote_guide_hint
 
-            _dfx_trace.emit_child_error(exc, exit_code=1, stream=err_stream, message=remote_guide_hint(exc))
+            dfx_trace_mod.emit_child_error(exc, exit_code=1, stream=err_stream, message=remote_guide_hint(exc))
             return 1
         except TimeoutError as exc:
             exit_code = 1
-            _dfx_trace.record_degraded("timeout", f"{type(exc).__name__}: {exc}")
+            dfx_trace_mod.record_degraded("timeout", f"{type(exc).__name__}: {exc}")
             raise
         except OSError as exc:
             exit_code = 1
-            _dfx_trace.record_degraded("os_error", f"{type(exc).__name__}: {exc}")
-            _dfx_trace.emit_child_error(exc, exit_code=1, stream=err_stream, message=f"filesystem error: {exc}")
+            dfx_trace_mod.record_degraded("os_error", f"{type(exc).__name__}: {exc}")
+            dfx_trace_mod.emit_child_error(exc, exit_code=1, stream=err_stream, message=f"filesystem error: {exc}")
             return 1
     except SystemExit as exc:
         exit_code = exc.code if isinstance(exc.code, int) else 1
         raise
     finally:
-        _dfx_trace.emit_sentinel(stream=err_stream, command=command, exit_code=exit_code)
+        dfx_trace_mod.emit_sentinel(stream=err_stream, command=command, exit_code=exit_code)
 
 
 if __name__ == "__main__":

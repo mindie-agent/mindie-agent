@@ -179,10 +179,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "LEASES_INDEX_SCHEMA_VERSION": ("mindie_agent.coord.lease_index", "LEASES_INDEX_SCHEMA_VERSION"),
     "LeaseIndexEntry": ("mindie_agent.coord.lease_index", "LeaseIndexEntry"),
     "default_leases_index_path": ("mindie_agent.coord.lease_index", "default_leases_index_path"),
+    "effective_lease_state": ("mindie_agent.coord.lease_index", "effective_lease_state"),
+    "is_lease_entry_expired": ("mindie_agent.coord.lease_index", "is_lease_entry_expired"),
     "list_lease_entries": ("mindie_agent.coord.lease_index", "list_lease_entries"),
     "load_leases_index": ("mindie_agent.coord.lease_index", "load_leases_index"),
     "lookup_lease_entry": ("mindie_agent.coord.lease_index", "lookup_lease_entry"),
     "mark_lease_released": ("mindie_agent.coord.lease_index", "mark_lease_released"),
+    "reconcile_host_leases": ("mindie_agent.coord.lease_index", "reconcile_host_leases"),
     "update_lease_expiry": ("mindie_agent.coord.lease_index", "update_lease_expiry"),
     "upsert_lease_entry": ("mindie_agent.coord.lease_index", "upsert_lease_entry"),
     # lease_manager.py

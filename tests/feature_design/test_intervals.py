@@ -91,7 +91,7 @@ def test_physical_9362_and_separate_fixed_delays() -> None:
     assert lanes["hbm"].optimistic == 1_600_000_000_000
     assert lanes["hbm"].conservative == 1_474_717_260_307
     assert lanes["fabric"].optimistic == 196_000_000_000
-    assert dict(lanes["fabric"].source.quantiles)["p05"] == Fraction("97605716046.76201")
+    assert dict(lanes["fabric"].source.quantiles)["p05"] == Fraction("109961990839.16306")
     assert lanes["cast"].optimistic == 40 * 633_600_000_000
     assert dict(lanes["cast"].source.quantiles)["p05"] == Fraction("387328583783.5466")
     assert lanes["startup_ns"].source.status == "high_cv_unsealed"
@@ -158,7 +158,7 @@ def test_worth_and_must_separate_the_optimistic_and_robust_choices() -> None:
     assert thresholds["joint_recovery_per_mille"] == 397
     assert plans[2]["uncalibrated_lanes"] == ["startup_ns"]
     (latency,) = records(obj(plans[2]["thresholds"])["single_lane"])
-    assert latency["direction"] == "at_most_ns" and latency["threshold"] == 21098
+    assert latency["direction"] == "at_most_ns" and latency["threshold"] == 21102
     complete = solve(cast_case(active=40))
     assert obj(obj(complete["joint"])["worth"])["pareto"] == [1]
 
@@ -335,7 +335,12 @@ def test_link_modes_preserve_partial_distributions_and_unit_scaling() -> None:
     inventory = {x.key: x for x in primitive_metrics(A3)}
     assert inventory["P04.indexed_update_bytes_per_s"].complete
     assert inventory["P10.sort32_mrgsort4.sort_elems_per_s_per_aiv"].complete
-    assert dict(inventory["P15.async.issue_interval_ns"].quantiles) == {"p50": Fraction(851)}
+    assert dict(inventory["P15.async.issue_interval_ns"].quantiles) == {
+        "p05": Fraction("1033.874956"),
+        "p50": Fraction("1045.937475"),
+        "p95": Fraction("1065.781264"),
+        "p99": Fraction("1069.656266"),
+    }
     assert inventory["P19.hccl_duplex_4k_ns"].status == "high_cv_unsealed"
 
 

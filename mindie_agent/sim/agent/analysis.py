@@ -31,7 +31,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 from mindie_agent.sim.explain import KernelTraceEntry
-from mindie_agent.sim.ir.bindings import DieMicroarchSpec, OccurrenceKey
+from mindie_agent.sim.ir.bindings import DieMicroarchSpec, ModelingError, OccurrenceKey
 from mindie_agent.sim.ir.decision_contracts import CandidateDecision, DecisionCandidate
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
 from mindie_agent.sim.ir.modeling_contracts import ModelingReport
@@ -629,6 +629,7 @@ def build_step_physics_profile(
     max_opportunity_trials: int = DEFAULT_OPPORTUNITY_TRIALS,
     observed_entries: Sequence[KernelTraceEntry] = (),
     jobs: int | str | None = None,
+    recorded: Slot[ModelingExecution] = EMPTY_SLOT,
 ) -> StepPhysicsProfile | None:
     """Build per-op MFU/MBU/pipes, GM fusion boundaries, and optional modeling opportunities."""
     if receipt is None:
@@ -636,16 +637,15 @@ def build_step_physics_profile(
     execution: ModelingExecution | None = None
     modeling_report: ModelingReport | None = None
     if include_opportunities and plan is not None:
-        analysis = run_step_analysis(
-            plan,
-            scope=receipt.scope,
+        if recorded.present and recorded.value.trace.origin_receipt_sha256 != receipt.receipt_sha256:
+            raise ModelingError("modeling_recorded_origin_mismatch")
+        execution, modeling_report = _model_step(
+            plan, receipt.scope, recorded,
             logical_graph=logical_graph,
             include_opportunities=True,
             max_trials=max_opportunity_trials,
             jobs=jobs,
         )
-        execution = analysis.execution
-        modeling_report = analysis.modeling_report
     op_physics = build_op_physics_summaries(receipt, execution=execution)
     fusion_boundaries = build_fusion_boundaries(plan, receipt) if plan is not None else ()
     observed_deltas = build_observed_op_deltas(op_physics, observed_entries) if observed_entries else ()
@@ -749,18 +749,17 @@ def screen_scope_bounds(
     return hard_ns, hard_ref, cond_ns, cond_ref, matched
 
 
-def run_step_analysis(
-    plan: PhysicalKernelPlan,
-    *,
-    scope: ReceiptScope = "model",
-    target_reduction_pct: int | float = 10,
-    logical_graph: LogicalModelGraph | None = None,
-    include_opportunities: bool = False,
-    max_trials: int = DEFAULT_OPPORTUNITY_TRIALS,
-    jobs: int | str | None = None,
-) -> StepDecisionAnalysis:
-    """Record a real Engine execution and compute ModelingReport + region decision screens."""
-    _, execution = record_plan_execution(plan, scope)
+def _model_step(
+    plan: PhysicalKernelPlan, scope: ReceiptScope, recorded: Slot[ModelingExecution], *,
+    logical_graph: LogicalModelGraph | None, include_opportunities: bool, max_trials: int, jobs: int | str | None,
+) -> tuple[ModelingExecution, ModelingReport]:
+    """Only decision consumers need the additional per-region screens."""
+    if recorded.present:
+        execution = recorded.value
+        if execution.trace.physical_plan_sha256 != plan.physical_plan_sha256:
+            raise ModelingError("modeling_recorded_plan_mismatch")
+    else:
+        _, execution = record_plan_execution(plan, scope)
     replay_slot: Slot[ModelingReplay] = EMPTY_SLOT
     if include_opportunities and logical_graph is not None and plan.execution_envelope.present:
         replay_slot = Slot.of(
@@ -774,6 +773,25 @@ def run_step_analysis(
             )
         )
     report = build_modeling_report(execution, replay=replay_slot)
+    return execution, report
+
+
+def run_step_analysis(
+    plan: PhysicalKernelPlan,
+    *,
+    scope: ReceiptScope = "model",
+    target_reduction_pct: int | float = 10,
+    logical_graph: LogicalModelGraph | None = None,
+    include_opportunities: bool = False,
+    max_trials: int = DEFAULT_OPPORTUNITY_TRIALS,
+    jobs: int | str | None = None,
+    recorded: Slot[ModelingExecution] = EMPTY_SLOT,
+) -> StepDecisionAnalysis:
+    """Compute the modeling report and region decision screens for one execution."""
+    execution, report = _model_step(
+        plan, scope, recorded, logical_graph=logical_graph, include_opportunities=include_opportunities,
+        max_trials=max_trials, jobs=jobs,
+    )
     span_ns = execution.trace.span_ns
     target_ns = max(1, round(span_ns * (100.0 - float(target_reduction_pct)) / 100.0))
     if target_ns >= span_ns and span_ns > 1:

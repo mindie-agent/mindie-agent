@@ -159,15 +159,7 @@ def attention_types(model: ModelSpec) -> set[str]:
 
 
 def ep_layout_valid(spec: ParallelSpec) -> bool:
-    if spec.ep > spec.ep_domain or spec.ep_domain % spec.ep != 0:
-        return False
-    if not spec.ep_spans_pcp:
-        return not (spec.ep > 1 and spec.ep <= spec.tp
-                    and spec.tp % spec.ep != 0)
-    local_domain = spec.tp * spec.pcp
-    if spec.ep <= local_domain and local_domain % spec.ep != 0:
-        return False
-    return not (spec.ep > local_domain and spec.ep % local_domain != 0)
+    return not spec.expert_placement_error().present
 
 
 class _ModelGeometry(TypedDict):

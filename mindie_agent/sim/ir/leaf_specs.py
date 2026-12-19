@@ -728,7 +728,11 @@ def attention_matrix_work(pairs: int, heads: int, qk: int, pv: int) -> tuple[int
 
 
 def pool_index_wave_work(scans: int, rows: int, heads: int, width: int, sparse_count: int, sort: bool) -> tuple[int, int, int]:
-    return 2 * scans * heads * width, 3 * scans * heads, scans + rows * sparse_count if scans and sort else 0
+    return (
+        2 * scans * heads * width,
+        scans * (3 * heads - 1) if heads > 0 else 0,
+        scans + rows * sparse_count if scans and sort else 0,
+    )
 
 
 def pool_index_publication_work(rows: int, columns: int) -> int:

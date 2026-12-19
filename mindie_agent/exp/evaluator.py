@@ -40,16 +40,24 @@ from mindie_agent.core.outcome import OutcomeState
 from mindie_agent.core.result import unwrap_mindie_result
 from mindie_agent.exp.api import (
     EXP_RECORD_SCHEMA,
+    EXPERIMENT_CLASSES,
+    NON_PROMOTABLE_PURPOSES,
+    VALID_PERSISTED_BUILD_PURPOSE_TAGS,
     AbGateVerdict,
     ExperimentBudget,
+    ExperimentClass,
     ExperimentRecord,
     ExperimentVerdict,
     MetricDirection,
+    PersistedBuildPurposeTag,
     RunStatus,
     SimGateCalibration,
+    SpecializedSourceSet,
     StagnationStatus,
     StagnationVerdict,
     TrialMeasurement,
+    recompute_effective_source_digest,
+    verify_specialized_source_distinctness,
 )
 
 __all__ = (
@@ -494,6 +502,11 @@ def evaluate_ab_gate(
     estimated_by_product: bool = False,
     require_paired_order: bool = True,
     min_paired_rounds: int = 1,
+    build_purpose: PersistedBuildPurposeTag | None = None,
+    experiment_class: ExperimentClass = "standard",
+    specialized_source_set: SpecializedSourceSet | None = None,
+    baseline_specialized_source_set: SpecializedSourceSet | None = None,
+    prior_gate_verdict: AbGateVerdict | None = None,
 ) -> AbGateVerdict:
     """Run the 4-stage scientific experiment gate with AB/BA stats and anti-multiply guard."""
     if min_speedup_ratio < 1.0 or not math.isfinite(min_speedup_ratio):
@@ -509,6 +522,74 @@ def evaluate_ab_gate(
         raise ValueError("ablation_retained must be a boolean")
     if direction not in ("minimize", "maximize"):
         raise ValueError("direction must be minimize or maximize")
+    resolved_purpose: PersistedBuildPurposeTag = "unknown" if build_purpose is None else build_purpose
+    if resolved_purpose not in VALID_PERSISTED_BUILD_PURPOSE_TAGS:
+        raise ValueError(f"unknown build_purpose: {build_purpose!r}")
+    if experiment_class not in EXPERIMENT_CLASSES:
+        raise ValueError(f"unknown experiment_class: {experiment_class!r}")
+    if specialized_source_set is not None and not isinstance(specialized_source_set, SpecializedSourceSet):
+        raise ValueError("specialized_source_set must be a SpecializedSourceSet")
+    if (
+        baseline_specialized_source_set is not None
+        and not isinstance(baseline_specialized_source_set, SpecializedSourceSet)
+    ):
+        raise ValueError("baseline_specialized_source_set must be a SpecializedSourceSet")
+    if experiment_class == "config_only" and (
+        specialized_source_set is not None or baseline_specialized_source_set is not None
+    ):
+        raise ValueError("config_only experiment_class forbids specialized_source_set")
+    if prior_gate_verdict is not None and not isinstance(prior_gate_verdict, AbGateVerdict):
+        raise ValueError("prior_gate_verdict must be an AbGateVerdict")
+    is_diagnostic_non_promotable = (
+        resolved_purpose in NON_PROMOTABLE_PURPOSES or experiment_class == "pipe_drop_diagnostic"
+    )
+    is_missing_purpose_non_promotable = (
+        resolved_purpose == "unknown" and experiment_class != "config_only"
+    )
+    spec_problems: list[str] = []
+    if specialized_source_set is not None:
+        recomputed = recompute_effective_source_digest(
+            specialized_source_set.base_repo_source_sha256,
+            specialized_source_set.compile_inputs_sha256,
+            specialized_source_set.entries,
+        )
+        if recomputed != specialized_source_set.effective_source_digest:
+            spec_problems.append("forged_specialized_source_digest")
+        if source_digest is not None and _sha256(source_digest) != specialized_source_set.effective_source_digest:
+            spec_problems.append("specialized_source_digest_mismatch")
+    if baseline_specialized_source_set is not None:
+        base_recomputed = recompute_effective_source_digest(
+            baseline_specialized_source_set.base_repo_source_sha256,
+            baseline_specialized_source_set.compile_inputs_sha256,
+            baseline_specialized_source_set.entries,
+        )
+        if base_recomputed != baseline_specialized_source_set.effective_source_digest:
+            spec_problems.append("forged_baseline_specialized_source_digest")
+        if (
+            baseline_source_digest is not None
+            and _sha256(baseline_source_digest) != baseline_specialized_source_set.effective_source_digest
+        ):
+            spec_problems.append("baseline_specialized_source_digest_mismatch")
+    eff_base_digest = baseline_source_digest
+    if eff_base_digest is None:
+        for trial in trials:
+            if trial.baseline_source_digest:
+                eff_base_digest = trial.baseline_source_digest
+                break
+    eff_cand_digest = source_digest
+    if eff_cand_digest is None:
+        for trial in trials:
+            if trial.candidate_source_digest:
+                eff_cand_digest = trial.candidate_source_digest
+                break
+    spec_distinct_ok, spec_distinct_reason = verify_specialized_source_distinctness(
+        baseline_specialized_source_set,
+        specialized_source_set,
+        baseline_source_digest=eff_base_digest,
+        candidate_source_digest=eff_cand_digest,
+    )
+    if not spec_distinct_ok and spec_distinct_reason is not None:
+        spec_problems.append(spec_distinct_reason)
     has_guard_reg, guard_reasons = guard_regression(
         guard_workloads, max_regression_pct=max_guard_regression_pct
     )
@@ -565,6 +646,9 @@ def evaluate_ab_gate(
         require_paired_order and paired and stats_ok and not missing
         and run_status == "completed"
         and compile_ok is True and oracle_passed is True and generalization_ok is True
+        and not is_diagnostic_non_promotable
+        and not is_missing_purpose_non_promotable
+        and not spec_problems
         and _sha256(source_digest) != _sha256(baseline_source_digest)
         and (not is_composite or bool(joint_measurement_digest and joint_measurement_digest.strip()))
     )
@@ -654,7 +738,26 @@ def evaluate_ab_gate(
             m_ok=False,
         )
 
-    # Gate 2: measurement integrity & source distinctness
+    # Gate 1c: strict 3-category separation — pipe-drop / diagnostic builds can NEVER be promoted.
+    if is_diagnostic_non_promotable:
+        if resolved_purpose in NON_PROMOTABLE_PURPOSES:
+            problems.append(f"diagnostic_purpose_not_promotable:{resolved_purpose}")
+        if experiment_class == "pipe_drop_diagnostic":
+            problems.append("pipe_drop_diagnostic_not_promotable")
+        return _build(
+            "inconclusive",
+            "diagnostic_only_not_promotable",
+            2,
+            c_ok=True,
+            o_ok=True,
+            m_ok=False,
+        )
+
+    # Gate 2: measurement integrity & source distinctness (including recomputable JIT source sets)
+    if spec_problems:
+        problems.extend(spec_problems)
+        return _build("inconclusive", "measurement_invalid", 2, c_ok=True, o_ok=True, m_ok=False)
+
     if (
         source_digest
         and baseline_source_digest
@@ -704,6 +807,54 @@ def evaluate_ab_gate(
         problems.append(CI_LOWER_NOT_ABOVE_UNITY)
     if speedup <= high_band or ci_lower <= 1.0:
         return _build("inconclusive", "speedup_within_noise", 4, c_ok=True, o_ok=True, m_ok=True)
+
+    # Non-upgrade monotonicity guard: a weaker reevaluation can NEVER upgrade a previously
+    # refuted or non-passing immutable ledger gate verdict into supported/subtarget_valid.
+    if prior_gate_verdict is not None and prior_gate_verdict.verdict not in ("supported", "subtarget_valid"):
+        merged_problems = tuple(
+            dict.fromkeys(
+                (
+                    *problems,
+                    *prior_gate_verdict.problems,
+                    f"cannot_upgrade_rejected_ledger_gate:{prior_gate_verdict.verdict}:{prior_gate_verdict.outcome}",
+                )
+            )
+        )
+        return AbGateVerdict(
+            verdict=prior_gate_verdict.verdict,
+            outcome=prior_gate_verdict.outcome,
+            gate_reached=prior_gate_verdict.gate_reached,
+            compile_ok=bool(compile_ok) and prior_gate_verdict.compile_ok,
+            oracle_passed=bool(oracle_passed and generalization_ok) and prior_gate_verdict.oracle_passed,
+            measurement_passed=prior_gate_verdict.measurement_passed,
+            ablation_retained=False if prior_gate_verdict.verdict == "refuted" else ablation_retained,
+            paired_rounds=len(stats.pairs),
+            direction=direction,
+            baseline_median=stats.baseline_median,
+            candidate_median=stats.candidate_median,
+            speedup_ratio=speedup,
+            min_speedup_ratio=min_speedup_ratio,
+            noise_margin=noise_margin,
+            ci_lower_ratio=ci_lower,
+            joint_measurement_verified=False,
+            distill_ready=False,
+            problems=merged_problems,
+            independent_block_count=len(ratios),
+            pair_ratios=stats.pairs,
+            block_ratios=stats.blocks,
+            order_effects=stats.order_effects,
+        )
+
+    if is_missing_purpose_non_promotable:
+        problems.append("missing_build_purpose_not_promotable")
+        return _build(
+            "inconclusive",
+            "missing_build_purpose_not_promotable",
+            2,
+            c_ok=True,
+            o_ok=True,
+            m_ok=False,
+        )
 
     if speedup >= min_speedup_ratio:
         distill_ok = joint_verified and (not is_composite or ablation_retained is True)

@@ -236,7 +236,12 @@ def _apply_quant_to_model(
                 engram_table_mode=EngramStorageMode.DEVICE_BF16,
             )
         elif request.kind is QuantRequestKind.PRESET and not (
-            has_checkpoint_quantization(model) and request.selects_checkpoint(model.quantization)
+            has_checkpoint_quantization(model)
+            and (
+                request.selects_checkpoint(model.quantization)
+                or method == model.quantization.strip().lower()
+                or (model.quant.present and method == model.quant.value.name.strip().lower())
+            )
         ):
             curated_match = _match_curated_quant_checkpoint(
                 model.name, opt.quant, hw_family=arch_family,
@@ -252,7 +257,11 @@ def _apply_quant_to_model(
                 preset_key = alias_key if alias_key is not None else q.quant_method
                 preset = exact_quant_preset(preset_key, cur)
             kv_keep = preset.kv_dtype if preset.kv_dtype != preset.native_format else cur.kv_dtype
-            merged_overrides = dict(cur.category_overrides)
+            merged_overrides = {
+                role: fields
+                for role, fields in cur.category_overrides
+                if role in {"ple_table", "engram_table"}
+            }
             merged_overrides.update(preset.category_overrides)
             updated_quant = replace(
                 EngramStorageMode(cur.engram_table_mode).bind(preset),

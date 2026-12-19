@@ -748,7 +748,9 @@ def _pack_profiler_tar() -> bytes:
 
 
 @pytest.mark.live_npu
-def test_live_cann921_npugraph_gear1_and_gear2() -> None:
+def test_live_cann921_npugraph_gear1_and_gear2(request: pytest.FixtureRequest) -> None:
+    from tests.conftest import record_live_npu_case_evidence
+
     host = _probe_live_cann9_host()
     if host is None:
         pytest.skip("MINDIE_LIVE_CANN9_HOST is not configured or unreachable on current network")
@@ -885,6 +887,19 @@ PYEOF
     assert matmul_rows and matmul_rows[0]["call_count"] == 5
     assert "4096" in str(matmul_rows[0].get("input_shapes") or "")
     assert CAPTURE_SCHEMA == "mindie-native-capture/1"
+    record_live_npu_case_evidence(
+        request,
+        execution_mode="eager",
+        backend="shared_lib",
+        cli_invoked=True,
+    )
+    record_live_npu_case_evidence(
+        request,
+        execution_mode="graph",
+        backend="msprof",
+        graph_captured=True,
+        cli_invoked=True,
+    )
 
 
 @pytest.mark.live_npu

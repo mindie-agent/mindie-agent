@@ -543,17 +543,22 @@ def _validate_known_tag(raw_tag: str) -> str:
     return tag
 
 
+_CANONICAL_TAGS = MappingProxyType({
+    **{tag: ModelSlimQuantTag(tag) for tag in TAG_SPEC_TABLE},
+    **{alias: ModelSlimQuantTag(tag) for alias, tag in TAG_ALIASES.items()},
+})
+
+
 def normalize_quant_tag_strict(raw_tag: str) -> ModelSlimQuantTag:
     """Validate and canonicalize a quant tag; unknown non-empty tags raise."""
+    if (direct := _CANONICAL_TAGS.get(raw_tag)) is not None:
+        return direct
     cleaned = str(raw_tag or "").strip()
     if not cleaned:
         return ModelSlimQuantTag.FLOAT
-    upper = cleaned.upper().replace("-", "_")
-    canonical = TAG_ALIASES.get(upper)
+    canonical = _CANONICAL_TAGS.get(cleaned.upper().replace("-", "_"))
     if canonical is not None:
-        return ModelSlimQuantTag(canonical)
-    if upper in TAG_SPEC_TABLE:
-        return ModelSlimQuantTag(upper)
+        return canonical
     raise ModelingError(f"unknown_checkpoint_quant_tag:{cleaned}")
 
 
@@ -3533,6 +3538,8 @@ def _layer_quant_overrides_from_exceptions(
 
 
 def _pick_category_majority_tag(tags: Sequence[str]) -> str:
+    if tags and (len(tags) == 1 or tags.count(tags[0]) == len(tags)):
+        return normalize_quant_tag_strict(tags[0])
     counts: dict[str, int] = {}
     for tag in tags:
         norm = normalize_quant_tag_strict(tag)

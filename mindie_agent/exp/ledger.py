@@ -84,19 +84,29 @@ from mindie_agent.core.sqlite import transaction
 from mindie_agent.exp.api import (
     DISTILL_CANDIDATE_SCHEMA,
     EXP_RECORD_SCHEMA,
+    EXPERIMENT_CLASSES,
+    NON_PROMOTABLE_PURPOSES,
+    VALID_PERSISTED_BUILD_PURPOSE_TAGS,
     AbGateVerdict,
     AblationReceipt,
+    CompileInputsSpec,
     DistillCandidate,
     ExperimentBudget,
+    ExperimentClass,
     ExperimentFingerprint,
     ExperimentRecord,
     LoadedNativeLib,
     MetricDirection,
+    PersistedBuildPurposeTag,
     PreSubmitGateDecision,
     RunStatus,
     ScreenImportSummary,
+    SpecializedSourceEntry,
+    SpecializedSourceRole,
+    SpecializedSourceSet,
     StagnationVerdict,
     TrialMeasurement,
+    compute_serving_comparison_digest,
 )
 from mindie_agent.exp.evaluator import (
     CI_LOWER_NOT_ABOVE_UNITY,
@@ -125,6 +135,7 @@ __all__ = (
     "RecordCommitReceipt",
     "build_distill_candidate",
     "build_experiment_fingerprint",
+    "build_specialized_source_set_from_files",
     "bind_device_verifier",
     "canonical_conditions_json",
     "get_run_manifest",
@@ -530,6 +541,55 @@ def _is_ignored_ledger_relpath(rel_path: str) -> bool:
     return name in _IGNORED_LEDGER_BASENAMES
 
 
+def build_specialized_source_set_from_files(
+    base_repo_source_digest: str,
+    files: Sequence[tuple[str, SpecializedSourceRole, Path | str]],
+    *,
+    generator_id: str,
+    template_version: str,
+    compile_inputs: CompileInputsSpec | None = None,
+    compile_inputs_sha256: str | None = None,
+) -> SpecializedSourceSet:
+    """Hash actual compiled sources & generated headers on disk into a recomputable `SpecializedSourceSet`."""
+    if (
+        compile_inputs is not None
+        and compile_inputs_sha256 is not None
+        and compile_inputs.digest() != compile_inputs_sha256.removeprefix("sha256:").lower()
+    ):
+        raise ValueError("compile_inputs and compile_inputs_sha256 disagree")
+    resolved_inputs_sha = (
+        compile_inputs.digest()
+        if compile_inputs is not None
+        else (compile_inputs_sha256 or "")
+    )
+    if not resolved_inputs_sha:
+        raise ValueError("supply compile_inputs or compile_inputs_sha256")
+    if not files:
+        raise ValueError("build_specialized_source_set_from_files requires at least one file")
+    entries: list[SpecializedSourceEntry] = []
+    for logical_path, role, file_path in files:
+        path_obj = Path(file_path).resolve()
+        if not path_obj.is_file():
+            raise FileNotFoundError(f"Specialized source file not found: {path_obj}")
+        size_bytes = path_obj.stat().st_size
+        digest = sha256_file(path_obj)
+        entries.append(
+            SpecializedSourceEntry(
+                logical_path=logical_path,
+                role=role,
+                content_sha256=digest,
+                size_bytes=size_bytes,
+            )
+        )
+    return SpecializedSourceSet.from_entries(
+        base_repo_source_sha256=base_repo_source_digest,
+        generator_id=generator_id,
+        template_version=template_version,
+        compile_inputs_sha256=resolved_inputs_sha,
+        entries=tuple(entries),
+    )
+
+
 def build_experiment_fingerprint(
     repo_dir: Path | str,
     *,
@@ -538,6 +598,7 @@ def build_experiment_fingerprint(
     loaded_native_libs: Sequence[LoadedNativeLib] = (),
     env: Mapping[str, str] | None = None,
     target_knobs: Sequence[tuple[str, str]] | Mapping[str, Any] | None = None,
+    specialized_source_set: SpecializedSourceSet | None = None,
     deadline: Deadline | None = None,
 ) -> ExperimentFingerprint:
     """Compute source & native library fingerprint (never fakes zero SHAs)."""
@@ -711,8 +772,20 @@ def build_experiment_fingerprint(
         merged_libs[lib.path] = LoadedNativeLib(path=lib.path, sha256=norm)
 
     dirty_flag = bool(has_tracked_diff or untracked_count > 0)
+    repo_digest_hex = hasher.hexdigest()
+    if specialized_source_set is not None:
+        if not isinstance(specialized_source_set, SpecializedSourceSet):
+            raise ValueError("specialized_source_set must be a SpecializedSourceSet")
+        if specialized_source_set.base_repo_source_sha256 != repo_digest_hex:
+            raise ValueError(
+                "specialized_source_set.base_repo_source_sha256 does not match repository source digest "
+                f"({specialized_source_set.base_repo_source_sha256} != {repo_digest_hex})"
+            )
+        effective_source_digest = specialized_source_set.prefixed_effective_digest
+    else:
+        effective_source_digest = f"sha256:{repo_digest_hex}"
     return ExperimentFingerprint(
-        source_digest=f"sha256:{hasher.hexdigest()}",
+        source_digest=effective_source_digest,
         git_head=git_head,
         dirty=dirty_flag,
         config_key=config_key,
@@ -721,6 +794,7 @@ def build_experiment_fingerprint(
         untracked_files=untracked_count,
         submodules=len(submodule_lines),
         target_knobs=normalize_conditions_tuple(target_knobs),
+        specialized_source_set=specialized_source_set,
     )
 
 
@@ -840,6 +914,9 @@ class CampaignSelection:
     exp_id: str | None
     previous_exp_id: str | None
     revision: int
+    promotion_scope: Literal["unit_op", "serving"] = "unit_op"
+    serving_acceptance_id: str | None = None
+    serving_comparison_digest: str | None = None
 
 
 class ExperimentLedger:
@@ -1402,11 +1479,19 @@ class ExperimentLedger:
         target_knobs: Sequence[tuple[str, str]] | Mapping[str, Any] | None = None,
         sim_headroom_ratio: float | None = None,
         workload_id: str | None = None,
+        build_purpose: PersistedBuildPurposeTag | None = None,
+        experiment_class: ExperimentClass = "standard",
         evidence: Sequence[EvidenceIntent] = (),
         deadline: Deadline | None = None,
     ) -> RecordCommitReceipt:
         """Validate native and device evidence and the A/B gates before committing atomically."""
         from mindie_agent.contracts.kernel import DEVICE_EVIDENCE_KINDS
+
+        resolved_purpose: PersistedBuildPurposeTag = "unknown" if build_purpose is None else build_purpose
+        if resolved_purpose not in VALID_PERSISTED_BUILD_PURPOSE_TAGS:
+            raise ValueError(f"Unknown build_purpose: {build_purpose!r}")
+        if experiment_class not in EXPERIMENT_CLASSES:
+            raise ValueError(f"Unknown experiment_class: {experiment_class!r}")
 
         eid = validate_artifact_id(exp_id)
         campaign_id = validate_artifact_id(campaign_id)
@@ -1451,7 +1536,20 @@ class ExperimentLedger:
                                          if ref.kind in DEVICE_EVIDENCE_KINDS and _device_ref_key(ref) not in supplied))
             devices = tuple(item.ref for item in evidence if item.ref.kind in DEVICE_EVIDENCE_KINDS)
             device_required = require_device_elf or bool(devices)
-            request_digest = _record_digest((
+            has_executable_artifacts = bool(
+                norm_fp.loaded_so_sha256
+                or norm_fp.specialized_source_set is not None
+                or require_loaded_so
+                or device_required
+                or any(item.ref.kind in {"loaded_so", "worker_load_receipt"} for item in evidence)
+            )
+            if experiment_class == "config_only" and has_executable_artifacts:
+                raise ValueError(
+                    "config_only experiment_class forbids executable artifacts "
+                    "(loaded_so, device_elf, worker_load_receipt, specialized_source_set); "
+                    "record executable artifacts with explicit build_purpose='release'"
+                )
+            digest_payload: tuple[object, ...] = (
                 hypothesis, asdict(norm_fp), [asdict(t) for t in trials_tuple], run_status, tuple(run_ids),
                 cond_json, parent_tuple, is_stacked_patch, estimated_by_product, claimed_speedup_ratio,
                 baseline_exp_id, baseline_source_digest, joint_measurement_digest, compile_ok, oracle_passed,
@@ -1460,7 +1558,10 @@ class ExperimentLedger:
                 require_loaded_so, candidate_id, computed_card_s, supersedes_exp_id, new_observation,
                 divergent_layer_identified, sim_headroom_ratio, workload_id,
                 [(item.ref.kind, item.ref.schema, item.ref.path, item.ref.sha256, item.ref.run_id) for item in evidence],
-            ))
+                resolved_purpose,
+                experiment_class,
+            )
+            request_digest = _record_digest(digest_payload)
             with transaction(conn):
                 campaign = self._fetch_campaign(conn, campaign_id)
                 for item in evidence:
@@ -1510,11 +1611,22 @@ class ExperimentLedger:
                     related = {}
                     for related_id in sorted(set(parent_tuple) | {x for x in (baseline_exp_id, supersedes_exp_id) if x}):
                         related[related_id] = self._related_experiment(conn, campaign_id, related_id)
+                    baseline_specialized_source_set: SpecializedSourceSet | None = None
                     if baseline_exp_id is not None:
                         baseline = related[baseline_exp_id][0]
                         if baseline_source_digest is not None and baseline != baseline_source_digest:
                             raise ValueError("Baseline source digest conflicts with campaign baseline experiment")
                         baseline_source_digest = baseline
+                        base_detail_row = conn.execute(
+                            "SELECT gate_detail_json FROM experiments WHERE campaign_id = ? AND exp_id = ?",
+                            (campaign_id, baseline_exp_id),
+                        ).fetchone()
+                        if base_detail_row is not None and base_detail_row[0]:
+                            base_detail = json.loads(base_detail_row[0])
+                            if isinstance(base_detail, Mapping) and base_detail.get("specialized_source_set") is not None:
+                                baseline_specialized_source_set = SpecializedSourceSet.from_mapping(
+                                    base_detail["specialized_source_set"]
+                                )
                     parent_digests = {related[parent][2] for parent in parent_tuple if related[parent][2]}
                     parent_arm_hashes = set()
                     parent_run_ids = set()
@@ -1553,6 +1665,9 @@ class ExperimentLedger:
                         parent_measurement_digests=frozenset(parent_digests), estimated_by_product=estimated_by_product,
                         parent_arm_hashes=frozenset(parent_arm_hashes), parent_run_ids=frozenset(parent_run_ids),
                         require_paired_order=require_paired_order, min_paired_rounds=min_paired_rounds,
+                        build_purpose=resolved_purpose, experiment_class=experiment_class,
+                        specialized_source_set=norm_fp.specialized_source_set,
+                        baseline_specialized_source_set=baseline_specialized_source_set,
                     )
                     if supersedes_exp_id is not None:
                         prior_verdict = related[supersedes_exp_id][1]
@@ -1600,6 +1715,35 @@ class ExperimentLedger:
                     ):
                         detail.pop(column)
                     detail.update(untracked_files=norm_fp.untracked_files, submodules=norm_fp.submodules)
+                    if norm_fp.specialized_source_set is not None:
+                        detail["specialized_source_set"] = norm_fp.specialized_source_set.to_dict()
+                    detail["build_purpose"] = resolved_purpose
+                    if experiment_class != "standard":
+                        detail["experiment_class"] = experiment_class
+                    detail["original_gate_inputs"] = {
+                        "compile_ok": compile_ok,
+                        "oracle_passed": oracle_passed,
+                        "generalization_ok": generalization_ok,
+                        "ablation_retained": ablation_retained,
+                        "require_ablation": require_ablation,
+                        "guard_workloads": guard_workloads,
+                        "max_guard_regression_pct": max_guard_regression_pct,
+                        "workspace_delta_bytes": workspace_delta_bytes,
+                        "max_workspace_delta_bytes": max_workspace_delta_bytes,
+                        "parent_exp_ids": list(parent_tuple),
+                        "is_stacked_patch": is_stacked_patch,
+                        "claimed_speedup_ratio": claimed_speedup_ratio,
+                        "joint_measurement_digest": joint_measurement_digest,
+                        "parent_measurement_digests": sorted(parent_digests),
+                        "estimated_by_product": estimated_by_product,
+                        "parent_arm_hashes": sorted(parent_arm_hashes),
+                        "parent_run_ids": sorted(parent_run_ids),
+                        "require_paired_order": require_paired_order,
+                        "min_paired_rounds": min_paired_rounds,
+                        "workload_id": workload_id,
+                        "build_purpose": resolved_purpose,
+                        "experiment_class": experiment_class,
+                    }
                     if device_required:
                         detail["device_evidence_sha256"] = _device_evidence_digest(devices)
                     conn.execute(
@@ -1760,14 +1904,65 @@ class ExperimentLedger:
                     exit_code=ExitCode.RUNTIME_ERROR, reportable=False,
                 )
             knobs = normalize_conditions_tuple(json.loads(target_knobs))
+            raw_sss = detail.pop("specialized_source_set", None)
+            loaded_sss = SpecializedSourceSet.from_mapping(raw_sss) if raw_sss is not None else None
+            detail.pop("original_gate_inputs", None)
+            has_purpose_key = "build_purpose" in detail
+            raw_purpose_val = detail.pop("build_purpose", None)
+            resolved_purpose: PersistedBuildPurposeTag
+            if (
+                not has_purpose_key
+                or raw_purpose_val is None
+                or (isinstance(raw_purpose_val, str) and not raw_purpose_val.strip())
+                or raw_purpose_val == "unknown"
+            ):
+                resolved_purpose = "unknown"
+            elif raw_purpose_val == "release":
+                resolved_purpose = "release"
+            elif raw_purpose_val == "debug_trace":
+                resolved_purpose = "debug_trace"
+            elif raw_purpose_val == "pipe_drop":
+                resolved_purpose = "pipe_drop"
+            elif raw_purpose_val == "sanitizer":
+                resolved_purpose = "sanitizer"
+            elif raw_purpose_val == "cycle_trace":
+                resolved_purpose = "cycle_trace"
+            else:
+                raise ValueError(f"Unsupported persisted build_purpose: {raw_purpose_val!r}")
+            raw_class = detail.pop("experiment_class", "standard")
+            if raw_class not in EXPERIMENT_CLASSES:
+                raise ValueError(f"Unsupported persisted experiment_class: {raw_class!r}")
             fp = ExperimentFingerprint(
                 source, head, bool(dirty), config, tuple(libs.get(eid, ())),
                 tuple(sorted(json.loads(env).items())), detail.pop("untracked_files"), detail.pop("submodules"), knobs,
+                specialized_source_set=loaded_sss,
             )
             # Custody is rechecked by _verify_record and is not an A/B metric.
             detail.pop("device_evidence_sha256", None)
             detail["problems"] = tuple(detail["problems"])
             rows = canonical_trials(trials.get(eid, ()))
+            if (resolved_purpose in NON_PROMOTABLE_PURPOSES or raw_class == "pipe_drop_diagnostic") and verdict in (
+                "supported",
+                "subtarget_valid",
+            ):
+                verdict, outcome, gate_reached = "inconclusive", "diagnostic_only_not_promotable", 2
+                detail.update(measurement_passed=False, joint_measurement_verified=False, distill_ready=False)
+                detail["problems"] += (f"diagnostic_purpose_not_promotable:{resolved_purpose}",)
+            elif resolved_purpose == "unknown" and raw_class != "config_only" and verdict in (
+                "supported",
+                "subtarget_valid",
+            ):
+                verdict, outcome, gate_reached = "inconclusive", "missing_build_purpose_not_promotable", 2
+                detail.update(measurement_passed=False, joint_measurement_verified=False, distill_ready=False)
+                detail["problems"] += ("missing_build_purpose_not_promotable",)
+            elif (
+                raw_class == "config_only"
+                and (bool(libs.get(eid)) or loaded_sss is not None)
+                and verdict in ("supported", "subtarget_valid")
+            ):
+                verdict, outcome, gate_reached = "inconclusive", "config_only_with_executable_artifacts_rejected", 2
+                detail.update(measurement_passed=False, joint_measurement_verified=False, distill_ready=False)
+                detail["problems"] += ("config_only_with_executable_artifacts_rejected",)
             # Reapply the same coverage rule as the live gate to stored winners.
             if verdict in ("supported", "subtarget_valid") and detail["paired_rounds"] != required_pair_count(rows):
                 verdict, outcome, gate_reached = "inconclusive", "measurement_invalid", 2
@@ -1795,8 +1990,23 @@ class ExperimentLedger:
                 card_seconds=cost, supersedes_exp_id=supersedes, new_observation=bool(new_observation),
                 divergent_layer_identified=bool(divergent), created_at_utc=created, target_knobs=knobs,
                 sim_headroom_ratio=headroom, admission=admission,
+                experiment_class=raw_class, build_purpose=resolved_purpose,
             ))
         return tuple(records)
+
+    def _get_original_gate_inputs(
+        self, conn: sqlite3.Connection, campaign_id: str, exp_id: str
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT gate_detail_json FROM experiments WHERE campaign_id = ? AND exp_id = ?",
+            (campaign_id, exp_id),
+        ).fetchone()
+        if row is None:
+            raise ExperimentNotFoundError(exp_id, campaign_id)
+        detail = json.loads(str(row[0]))
+        if isinstance(detail, Mapping) and isinstance(detail.get("original_gate_inputs"), Mapping):
+            return dict(detail["original_gate_inputs"])
+        return {}
 
     def _get_record(self, conn: sqlite3.Connection, campaign: CampaignConfig, exp_id: str) -> ExperimentRecord:
         records = self._load_experiments_with_conn(conn, campaign, exp_id)
@@ -2253,14 +2463,78 @@ class ExperimentLedger:
                                     baseline, candidate, delta)
 
     def select_experiment(
-        self, campaign_id: str, exp_id: str | None = None, *, require_device_elf: bool = False,
+        self,
+        campaign_id: str,
+        exp_id: str | None = None,
+        *,
+        require_device_elf: bool = False,
+        require_serving_acceptance: bool = False,
+        promotion_scope: Literal["unit_op", "serving"] | None = None,
+        expected_baseline_exp_id: str | None = None,
+        expected_launch_command_sha256: str | None = None,
+        expected_workload_digest: str | None = None,
+        expected_overlay_sha256: str | None = None,
+        expected_evidence_rev: int | None = None,
     ) -> CampaignSelection:
-        """Promote a verified experiment, or roll back to the previous selection."""
+        """Promote a verified experiment (unit_op selection vs serving promotion), or roll back."""
+        if promotion_scope not in (None, "unit_op", "serving"):
+            raise ValueError(f"Unsupported promotion_scope: {promotion_scope!r}; expected 'unit_op' or 'serving'")
+        if promotion_scope == "unit_op" and require_serving_acceptance:
+            raise ValueError("promotion_scope='unit_op' conflicts with require_serving_acceptance=True")
+        if expected_evidence_rev is not None and (
+            type(expected_evidence_rev) is not int or expected_evidence_rev < 0
+        ):
+            raise ValueError("expected_evidence_rev must be a non-negative integer")
+
+        def _norm_opt_sha(val: str | None, label: str) -> str | None:
+            if val is None:
+                return None
+            if type(val) is not str:
+                raise ValueError(f"{label} must be a 64-char hex SHA-256 string")
+            cleaned = val.removeprefix("sha256:").lower()
+            if not _HEX64_RE.fullmatch(cleaned) or cleaned == _ZERO_SHA256:
+                raise ValueError(f"invalid or all-zero {label}: {val!r}")
+            return cleaned
+
+        norm_launch = _norm_opt_sha(expected_launch_command_sha256, "expected_launch_command_sha256")
+        norm_workload = _norm_opt_sha(expected_workload_digest, "expected_workload_digest")
+        norm_overlay = _norm_opt_sha(expected_overlay_sha256, "expected_overlay_sha256")
+        clean_expected_base = (
+            validate_artifact_id(expected_baseline_exp_id)
+            if expected_baseline_exp_id is not None
+            else None
+        )
+        has_explicit_serving_binding = any(
+            x is not None
+            for x in (norm_launch, norm_workload, norm_overlay, expected_evidence_rev)
+        )
+        if promotion_scope == "unit_op" and has_explicit_serving_binding:
+            raise ValueError(
+                "serving comparison identity constraints require promotion_scope='serving' or require_serving_acceptance=True"
+            )
+
+        is_rollback = exp_id is None
         with self._connect(create=False) as conn:
             if conn is None:
                 raise KeyError(f"Ledger does not exist: {self.db_path}")
             with transaction(conn):
                 campaign = self._fetch_campaign(conn, campaign_id)
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS serving_selections (
+                        campaign_id           TEXT PRIMARY KEY REFERENCES campaigns(campaign_id),
+                        exp_id                TEXT NOT NULL,
+                        baseline_exp_id       TEXT NOT NULL,
+                        acceptance_id         TEXT NOT NULL,
+                        launch_command_sha256 TEXT NOT NULL,
+                        workload_digest       TEXT NOT NULL,
+                        overlay_sha256        TEXT NOT NULL,
+                        evidence_rev          INTEGER NOT NULL,
+                        comparison_digest     TEXT NOT NULL,
+                        updated_at_utc        TEXT NOT NULL
+                    )
+                    """
+                )
                 current = conn.execute(
                     "SELECT exp_id, revision FROM selections WHERE campaign_id = ?", (campaign_id,),
                 ).fetchone()
@@ -2274,6 +2548,7 @@ class ExperimentLedger:
                     ).fetchone()
                     if parent is None:
                         conn.execute("DELETE FROM selections WHERE campaign_id = ?", (campaign_id,))
+                        conn.execute("DELETE FROM serving_selections WHERE campaign_id = ?", (campaign_id,))
                         return CampaignSelection(campaign_id, None, previous_id, 0)
                     exp_id, = conn.execute(
                         "SELECT exp_id FROM selection_history WHERE campaign_id = ? AND revision = ?",
@@ -2291,11 +2566,317 @@ class ExperimentLedger:
                 ).fetchone():
                     raise ValueError("Cannot select a superseded experiment")
                 record = self._get_record(conn, campaign, exp_id)
+                if (
+                    record.build_purpose in NON_PROMOTABLE_PURPOSES
+                    or record.experiment_class == "pipe_drop_diagnostic"
+                ):
+                    raise ValueError(
+                        f"Cannot promote diagnostic experiment {exp_id!r} "
+                        f"(build_purpose={record.build_purpose!r}, experiment_class={record.experiment_class!r})"
+                    )
+                strict_serving = (
+                    not is_rollback
+                    and (
+                        promotion_scope == "serving"
+                        or require_serving_acceptance
+                        or has_explicit_serving_binding
+                        or record.experiment_class == "serving_ab_rollback"
+                    )
+                )
+                is_valid_config_only = (
+                    record.experiment_class == "config_only"
+                    and record.build_purpose == "unknown"
+                    and not strict_serving
+                    and not record.fingerprint.loaded_so_sha256
+                    and record.fingerprint.specialized_source_set is None
+                )
+                if record.build_purpose != "release" and not is_valid_config_only:
+                    raise ValueError(
+                        f"Cannot promote experiment {exp_id!r} with missing or unknown build_purpose "
+                        f"({record.build_purpose!r}); record with explicit build_purpose='release' "
+                        "(or experiment_class='config_only' for non-artifact configs)"
+                    )
+                effective_scope: Literal["unit_op", "serving"] = "serving" if strict_serving else "unit_op"
+                matched_acceptance_id: str | None = None
+                matched_comparison_digest: str | None = None
+                matched_serving_meta: tuple[str, str, str, str, str, int, str] | None = None
+
+                has_serving_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'serving_ab_rollbacks'"
+                ).fetchone() is not None
+                active_srv = conn.execute(
+                    """
+                    SELECT exp_id, baseline_exp_id, acceptance_id, launch_command_sha256,
+                           workload_digest, overlay_sha256, evidence_rev
+                    FROM serving_selections
+                    WHERE campaign_id = ?
+                    """,
+                    (campaign_id,),
+                ).fetchone()
+
+                if not is_rollback:
+                    # Resolve authoritative current baseline for comparison binding.
+                    # For serving promotions, anchor strictly on active serving_selections (never
+                    # allow a prior unit_op selection of exp_id to bypass an active serving baseline!).
+                    if strict_serving and active_srv is not None:
+                        active_srv_exp = str(active_srv[0])
+                        active_srv_base = str(active_srv[1])
+                        if active_srv_exp != exp_id:
+                            if clean_expected_base is not None and clean_expected_base != active_srv_exp:
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: "
+                                    f"expected_baseline_exp_id={clean_expected_base!r} "
+                                    f"conflicts with active serving selection {active_srv_exp!r}"
+                                )
+                            required_baseline: str | None = active_srv_exp
+                        else:
+                            if clean_expected_base is not None and clean_expected_base != active_srv_base:
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: "
+                                    f"expected_baseline_exp_id={clean_expected_base!r} "
+                                    f"conflicts with active serving baseline {active_srv_base!r}"
+                                )
+                            required_baseline = active_srv_base
+                    elif previous_id is not None and previous_id != exp_id:
+                        if clean_expected_base is not None and clean_expected_base != previous_id:
+                            raise ValueError(
+                                f"Cannot promote {exp_id!r}: expected_baseline_exp_id={clean_expected_base!r} "
+                                f"conflicts with current campaign baseline selection {previous_id!r}"
+                            )
+                        required_baseline = previous_id
+                    else:
+                        required_baseline = clean_expected_base or record.baseline_exp_id
+
+                    if has_serving_table:
+                        srv_cols = {
+                            str(col[1])
+                            for col in conn.execute("PRAGMA table_info(serving_ab_rollbacks)").fetchall()
+                        }
+                        has_identity_cols = {
+                            "launch_command_sha256",
+                            "workload_digest",
+                            "overlay_sha256",
+                            "evidence_rev",
+                            "comparison_digest",
+                        }.issubset(srv_cols)
+
+                        if strict_serving:
+                            if required_baseline is None:
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: no current campaign baseline or "
+                                    "baseline_exp_id is bound to anchor comparison identity"
+                                )
+                            if not has_identity_cols:
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: serving_ab_rollbacks table "
+                                    "lacks comparison identity columns; re-record serving acceptance"
+                                )
+                            matching_rows = conn.execute(
+                                """
+                                SELECT acceptance_id, baseline_exp_id, launch_command_sha256,
+                                       workload_digest, overlay_sha256, evidence_rev, comparison_digest,
+                                       verdict, promotion_allowed, payload_json
+                                FROM serving_ab_rollbacks
+                                WHERE campaign_id = ? AND candidate_exp_id = ? AND baseline_exp_id = ?
+                                ORDER BY evidence_rev DESC, bound_journal_rev DESC, rowid DESC
+                                """,
+                                (campaign_id, exp_id, required_baseline),
+                            ).fetchall()
+                            if not matching_rows:
+                                stale_bases = [
+                                    str(r[0])
+                                    for r in conn.execute(
+                                        """
+                                        SELECT DISTINCT baseline_exp_id
+                                        FROM serving_ab_rollbacks
+                                        WHERE campaign_id = ? AND candidate_exp_id = ?
+                                        """,
+                                        (campaign_id, exp_id),
+                                    ).fetchall()
+                                ]
+                                if stale_bases:
+                                    raise ValueError(
+                                        f"Cannot promote {exp_id!r} for serving: stale serving acceptance only "
+                                        f"covers baseline(s) {stale_bases}, not current baseline {required_baseline!r}"
+                                    )
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: verified serving AB/BA + rollback "
+                                    f"acceptance against baseline {required_baseline!r} is required"
+                                )
+                            # R2-12: Determine the authoritative LATEST applicable comparison FIRST
+                            # (filtering strictly by deployment identity, NEVER skipping newer rows
+                            # because of expected_evidence_rev or verdict!), then validate revision,
+                            # active-serving freshness (even when active_exp == exp_id), and verdict!
+                            authoritative_row = None
+                            mismatch_details: list[str] = []
+                            for row in matching_rows:
+                                (
+                                    r_acc_id, _r_base, r_launch, r_workload, r_overlay,
+                                    _r_ev_rev, _r_comp_digest, _r_verdict, _r_promo, _r_payload,
+                                ) = row
+                                row_mismatches: list[str] = []
+                                if norm_launch is not None and str(r_launch) != norm_launch:
+                                    row_mismatches.append(f"launch_command_sha256({str(r_launch)[:12]}!={norm_launch[:12]})")
+                                if norm_workload is not None and str(r_workload) != norm_workload:
+                                    row_mismatches.append(f"workload_digest({str(r_workload)[:12]}!={norm_workload[:12]})")
+                                if norm_overlay is not None and str(r_overlay) != norm_overlay:
+                                    row_mismatches.append(f"overlay_sha256({str(r_overlay)[:12]}!={norm_overlay[:12]})")
+                                if active_srv is not None:
+                                    _active_exp, _, _, active_launch, active_wl, _active_ov, _active_ev_rev = active_srv
+                                    if norm_launch is None and str(r_launch) != str(active_launch):
+                                        row_mismatches.append(
+                                            f"launch_command_sha256_drifted_from_active_serving({str(r_launch)[:12]}!={str(active_launch)[:12]})"
+                                        )
+                                    if norm_workload is None and str(r_workload) != str(active_wl):
+                                        row_mismatches.append(
+                                            f"workload_digest_drifted_from_active_serving({str(r_workload)[:12]}!={str(active_wl)[:12]})"
+                                        )
+                                if not row_mismatches:
+                                    authoritative_row = row
+                                    break
+                                mismatch_details.append(f"{r_acc_id}: " + ", ".join(row_mismatches))
+
+                            if authoritative_row is None:
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: no verified serving acceptance "
+                                    f"matches full comparison identity (baseline={required_baseline!r}); "
+                                    f"stale/mismatched records: {'; '.join(mismatch_details[:3])}"
+                                )
+                            (
+                                s_acc_id, s_base, s_launch, s_workload, s_overlay,
+                                s_ev_rev, s_comp_digest, s_verdict, s_promo, _s_payload,
+                            ) = authoritative_row
+                            if expected_evidence_rev is not None and int(s_ev_rev) != expected_evidence_rev:
+                                if expected_evidence_rev < int(s_ev_rev):
+                                    raise ValueError(
+                                        f"Cannot promote {exp_id!r} for serving: requested "
+                                        f"expected_evidence_rev={expected_evidence_rev} is superseded by newer "
+                                        f"authoritative serving acceptance evidence_rev={int(s_ev_rev)} "
+                                        f"(acceptance_id={s_acc_id!r}, verdict={s_verdict!r}); "
+                                        "use explicit rollback semantics for historical decisions"
+                                    )
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r} for serving: expected_evidence_rev="
+                                    f"{expected_evidence_rev} does not match authoritative latest "
+                                    f"evidence_rev={int(s_ev_rev)}"
+                                )
+                            if active_srv is not None:
+                                active_ev_rev = int(active_srv[6])
+                                if int(s_ev_rev) < active_ev_rev:
+                                    raise ValueError(
+                                        f"Cannot promote {exp_id!r} for serving: stale_evidence_rev"
+                                        f"({int(s_ev_rev)}<{active_ev_rev}) precedes active serving selection"
+                                    )
+                            if not bool(s_promo):
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r}: latest serving AB/BA acceptance verdict "
+                                    f"is {s_verdict!r} (promotion_allowed=False)"
+                                )
+                            expected_comp = compute_serving_comparison_digest(
+                                campaign_id=campaign_id,
+                                candidate_exp_id=exp_id,
+                                baseline_exp_id=str(s_base),
+                                launch_command_sha256=str(s_launch),
+                                workload_digest=str(s_workload),
+                                overlay_sha256=str(s_overlay),
+                                evidence_rev=int(s_ev_rev),
+                            )
+                            if str(s_comp_digest) != expected_comp:
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r}: serving acceptance comparison_digest integrity mismatch"
+                                )
+                            matched_acceptance_id = str(s_acc_id)
+                            matched_comparison_digest = str(s_comp_digest)
+                            matched_serving_meta = (
+                                str(s_base),
+                                str(s_acc_id),
+                                str(s_launch),
+                                str(s_workload),
+                                str(s_overlay),
+                                int(s_ev_rev),
+                                str(s_comp_digest),
+                            )
+                        else:
+                            # Unit-op selection: still block if latest serving acceptance for this
+                            # candidate+baseline explicitly rejected it (promotion_allowed=False).
+                            order_clause = (
+                                "evidence_rev DESC, bound_journal_rev DESC, rowid DESC"
+                                if has_identity_cols
+                                else "bound_journal_rev DESC, rowid DESC"
+                            )
+                            if required_baseline is not None:
+                                serving_row = conn.execute(
+                                    f"""
+                                    SELECT verdict, promotion_allowed
+                                    FROM serving_ab_rollbacks
+                                    WHERE campaign_id = ? AND candidate_exp_id = ? AND baseline_exp_id = ?
+                                    ORDER BY {order_clause}
+                                    LIMIT 1
+                                    """,
+                                    (campaign_id, exp_id, required_baseline),
+                                ).fetchone()
+                            else:
+                                serving_row = conn.execute(
+                                    f"""
+                                    SELECT verdict, promotion_allowed
+                                    FROM serving_ab_rollbacks
+                                    WHERE campaign_id = ? AND candidate_exp_id = ?
+                                    ORDER BY {order_clause}
+                                    LIMIT 1
+                                    """,
+                                    (campaign_id, exp_id),
+                                ).fetchone()
+                            if serving_row is not None and not bool(serving_row[1]):
+                                raise ValueError(
+                                    f"Cannot promote {exp_id!r}: latest serving AB/BA acceptance verdict "
+                                    f"is {serving_row[0]!r} (promotion_allowed=False)"
+                                )
+                    elif strict_serving:
+                        raise ValueError(
+                            f"Cannot promote {exp_id!r}: verified serving AB/BA + rollback acceptance is required"
+                        )
+
+                def _upsert_serving_selection(meta: tuple[str, str, str, str, str, int, str]) -> None:
+                    s_base, s_acc_id, s_launch, s_workload, s_overlay, s_ev_rev, s_comp = meta
+                    conn.execute(
+                        """
+                        INSERT INTO serving_selections (
+                            campaign_id, exp_id, baseline_exp_id, acceptance_id,
+                            launch_command_sha256, workload_digest, overlay_sha256,
+                            evidence_rev, comparison_digest, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(campaign_id) DO UPDATE SET
+                            exp_id = excluded.exp_id,
+                            baseline_exp_id = excluded.baseline_exp_id,
+                            acceptance_id = excluded.acceptance_id,
+                            launch_command_sha256 = excluded.launch_command_sha256,
+                            workload_digest = excluded.workload_digest,
+                            overlay_sha256 = excluded.overlay_sha256,
+                            evidence_rev = excluded.evidence_rev,
+                            comparison_digest = excluded.comparison_digest,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            campaign_id, exp_id, s_base, s_acc_id,
+                            s_launch, s_workload, s_overlay, s_ev_rev, s_comp, _utc_now_iso(),
+                        ),
+                    )
+
                 _require_verified(self._verify_record(conn, record, require_device_elf=require_device_elf))
                 if exp_id == previous_id:
                     if current_revision is None:
                         raise ValueError("Current selection has no revision")
-                    return CampaignSelection(campaign_id, exp_id, previous_id, current_revision)
+                    if matched_serving_meta is not None:
+                        _upsert_serving_selection(matched_serving_meta)
+                    return CampaignSelection(
+                        campaign_id,
+                        exp_id,
+                        previous_id,
+                        current_revision,
+                        promotion_scope=effective_scope,
+                        serving_acceptance_id=matched_acceptance_id,
+                        serving_comparison_digest=matched_comparison_digest,
+                    )
                 if exp_id is not None and revision != current_revision and (
                     current is None or revision > current_revision
                 ):
@@ -2310,7 +2891,19 @@ class ExperimentLedger:
                     """,
                     (campaign_id, exp_id, revision),
                 )
-                return CampaignSelection(campaign_id, exp_id, previous_id, revision)
+                if matched_serving_meta is not None:
+                    _upsert_serving_selection(matched_serving_meta)
+                elif is_rollback:
+                    conn.execute("DELETE FROM serving_selections WHERE campaign_id = ?", (campaign_id,))
+                return CampaignSelection(
+                    campaign_id,
+                    exp_id,
+                    previous_id,
+                    revision,
+                    promotion_scope=effective_scope,
+                    serving_acceptance_id=matched_acceptance_id,
+                    serving_comparison_digest=matched_comparison_digest,
+                )
 
     def export_distill_candidate(
         self,

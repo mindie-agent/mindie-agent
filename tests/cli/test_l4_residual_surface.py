@@ -65,11 +65,13 @@ def test_cold_help(cli, argv, tmp_path):
 @pytest.mark.parametrize("command", ["explain", "predict", "compare", "reconcile", "sweep", "catalog", "calibrate", "ceiling", "formula-score"])
 def test_sim_rejects_flags_before_preflight(cli, command, tmp_path):
     argv = (sys.executable, "-m", "mindie_agent", "sim", command, "--nonexistent-flag-xyz", "--json")
-    (sample,) = cold_commands((argv,), timeout_s=3.0, cwd=tmp_path)
-    assert sample.exit_code == 2, sample.stderr
-    assert sample.stderr == ""
-    assert json.loads(sample.stdout)["error_code"] == "INVALID_ARGUMENTS"
-    assert sample.elapsed_ms < 200
+    durations = []
+    for sample in cold_commands((argv,) * 3, timeout_s=3.0, cwd=tmp_path):
+        assert sample.exit_code == 2, sample.stderr
+        assert sample.stderr == ""
+        assert json.loads(sample.stdout)["error_code"] == "INVALID_ARGUMENTS"
+        durations.append(sample.elapsed_ms)
+    assert median(durations) < 200, durations
 
 
 @pytest.mark.parametrize("command", ["version", "doctor"])

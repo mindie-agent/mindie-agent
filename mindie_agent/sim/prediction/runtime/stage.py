@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
-from typing import Protocol, TypedDict, Unpack
+from typing import Never, Protocol, TypedDict, Unpack
 
 from mindie_agent.sim.ir.leaf_program import LeafStageSpec, StageRole
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -36,6 +36,7 @@ _StageValue = bool | int | float | str
 _CohortMembers = Mapping[str, tuple[tuple[int, ...], ...]]
 _ScopeAllocations = Callable[[tuple[Allocation, ...]], tuple[Allocation, ...]]
 _StageDependencies: tuple[str, ...] = ()
+_EMPTY_MAP: Mapping[str, Never] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -48,11 +49,13 @@ class StageAnnotations(Mapping[str, _StageValue]):
     def snapshot(
         cls, name: str, entries: Mapping[str, _StageValue],
     ) -> StageAnnotations:
+        if not entries:
+            return _EMPTY_ANNOTATIONS
         values = dict(entries)
         for key, value in values.items():
             if type(key) is not str or key == "occurrence" or type(value) not in _STAGE_METADATA_BUILTINS:
                 raise ModelingError(f"stage_metadata_invalid:{name}:{key!r}")
-        return cls(MappingProxyType(values)) if values else _EMPTY_ANNOTATIONS
+        return cls(MappingProxyType(values))
 
     def __getitem__(self, key: str) -> _StageValue:
         return self.values_by_key[key]
@@ -172,15 +175,17 @@ class Stage(_StageFields):
             raise ModelingError(f"stage_keep_empty_invalid:{name}")
         if fragment.present and not isinstance(fragment.value, ProgramFragment):
             raise ModelingError(f"stage_fragment_invalid:{name}")
-        units = dict(work_units)
-        if any(not isinstance(key, str) or not isinstance(unit, str) or not unit
-               for key, unit in units.items()):
+        units = MappingProxyType(dict(work_units)) if work_units else _EMPTY_MAP
+        if units and any(not isinstance(key, str) or not isinstance(unit, str) or not unit
+                         for key, unit in units.items()):
             raise ModelingError(f"stage_work_unit_invalid:{name}")
         widened = tuple(cohort_widened)
-        if any(type(key) is not str for key in widened):
+        if widened and any(type(key) is not str for key in widened):
             raise ModelingError(f"stage_cohort_widened_invalid:{name}")
-        members = {key: tuple(tuple(row) for row in rows) for key, rows in cohort_members.items()}
-        if any(type(key) is not str or not rows for key, rows in members.items()):
+        members = MappingProxyType({
+            key: tuple(tuple(row) for row in rows) for key, rows in cohort_members.items()
+        }) if cohort_members else _EMPTY_MAP
+        if members and any(type(key) is not str or not rows for key, rows in members.items()):
             raise ModelingError(f"stage_cohort_members_invalid:{name}")
         if deliveries is not None:
             delivery_terms = tuple(_StageDelivery(label, amount) for label, amount in deliveries)
@@ -193,12 +198,12 @@ class Stage(_StageFields):
                 raise ModelingError(f"stage_previous_lags_invalid:{name}")
             normalized_lags.append(_PreviousLag(dep, delta))
         _StageFields.__init__(
-            self, name, MappingProxyType(dict(work)), tuple(after), latency,
-            MappingProxyType(dict(caps)), tuple(acquire), tuple(free),
+            self, name, MappingProxyType(dict(work)) if work else _EMPTY_MAP, tuple(after), latency,
+            MappingProxyType(dict(caps)) if caps else _EMPTY_MAP, tuple(acquire), tuple(free),
             program,
-            MappingProxyType({key: tuple(rows) for key, rows in placement.items()}),
-            tuple(previous), coupled, MappingProxyType(units), priority,
-            fragment, cohort_size, keep_empty, widened, MappingProxyType(members),
+            MappingProxyType({key: tuple(rows) for key, rows in placement.items()}) if placement else _EMPTY_MAP,
+            tuple(previous), coupled, units, priority,
+            fragment, cohort_size, keep_empty, widened, members,
             StageAnnotations.snapshot(name, metadata),
             delivery_terms, latency_from_first_service, tuple(normalized_lags), execution_origin,
         )

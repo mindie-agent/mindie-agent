@@ -31,6 +31,7 @@ from ..runtime.coupled import _coupled_demand_and_cap_limit
 from ._engine_hbm_bus import _hbm_delivery_fraction, _sync_task_hbm_accounting
 from .contracts import EngineObserver
 from .engine_types import ExecutionError, Resource, _Task
+from .execution_trace import ExecutionRecorder
 from .prepared_terms import RESIDUAL_SNAP_ULPS
 from .state import RuntimeState
 
@@ -60,6 +61,9 @@ def _emit_wave_service(
     owner_weights: tuple[tuple[int, float], ...] = (),
 ) -> None:
     """Publish service across exact per-owner weights or uniform owners with conservation."""
+    if isinstance(wave_rec, ExecutionRecorder):
+        wave_rec.on_service(key, rname, 0, t0_ms, t1_ms, used)
+        return
     if owner_weights:
         n_w = len(owner_weights)
         if n_w == 1:

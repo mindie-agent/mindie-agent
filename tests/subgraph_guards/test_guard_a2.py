@@ -187,7 +187,7 @@ def test_gemma_parallel_ffn_and_mxfp4_scale_planes() -> None:
     assert (qspec.format_for("routed_expert"), qspec.scale_format, qspec.activation_group_size) == (
         "mxfp4", "fp8_e8m0", 32,
     )
-    contracts = resolve_contracts(build_spec(GEMMA_MX, PR, tp=4, ep=4, quant="mxfp4"))
+    contracts = resolve_contracts(build_spec(GEMMA_MX, PR, tp=4, ep=4))
     plan = contracts.case.model.layer_plans
     assert len(plan) == 30
     assert tuple(p.index for p in plan if p.k_eq_v) == (5, 11, 17, 23, 29)
@@ -195,7 +195,7 @@ def test_gemma_parallel_ffn_and_mxfp4_scale_planes() -> None:
     assert (plan[0].window, plan[0].head_dim, plan[0].num_kv_heads) == (1024, 256, 8)
     assert (plan[5].window, plan[5].head_dim, plan[5].num_kv_heads) == (0, 512, 2)
     nodes = rank_nodes(
-        build_clean_graph(build_spec(GEMMA_MX, PR, tp=4, ep=4, quant="mxfp4", layers=6), DecodeRequest(bs=16, ctx=CONTEXT)).nodes_by_rank,
+        build_clean_graph(build_spec(GEMMA_MX, PR, tp=4, ep=4, layers=6), DecodeRequest(bs=16, ctx=CONTEXT)).nodes_by_rank,
         0,
     )
     assert find_op_suffix(nodes, ".qkv", layer=5).logical_outputs[0].shape[0] == 16

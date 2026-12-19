@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, TypedDict, TypeGuard, Unpack, runtime_checkable
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.core.memo_scope import IdentityKey, ScopedMemo
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract
 from mindie_agent.sim.ir.leaf_program import (
@@ -141,7 +142,19 @@ def _service_modes(
     return LeafServiceModes(MappingProxyType(modes))
 
 
+_RESOLVED_MODES = ScopedMemo[IdentityKey[ResolvedHardwareEnv], LeafServiceModes]()
+_HBM_BUSES = ScopedMemo[tuple[IdentityKey[ResolvedHardwareEnv], int], HbmBusSpec]()
+
+
 def resolve_leaf_service_modes(hw: ResolvedHardwareEnv) -> LeafServiceModes:
+    cache = _RESOLVED_MODES.table()
+    key = IdentityKey(hw)
+    if key not in cache:
+        cache[key] = _resolve_leaf_service_modes(hw)
+    return cache[key]
+
+
+def _resolve_leaf_service_modes(hw: ResolvedHardwareEnv) -> LeafServiceModes:
     if not hw.microarch.present:
         return LeafServiceModes(MappingProxyType({}))
     arch = hw.microarch.value
@@ -260,6 +273,10 @@ class _StageLowering:
         return _PIPE_ROWS.get(pipe, pipe)
 
     def bus(self, die: int) -> HbmBusSpec:
+        buses = _HBM_BUSES.table()
+        key = IdentityKey(self.hw), die
+        if key in buses:
+            return buses[key]
         microarch = (self.hw.microarch.value if self.hw.microarch.present else None)
         read = (microarch.hbm_read_gbps if microarch else self.hw.hbm_peak_gbps) * 1e6
         write = (microarch.hbm_write_gbps if microarch else self.hw.hbm_peak_gbps) * 1e6
@@ -270,7 +287,8 @@ class _StageLowering:
             read = read_rate.value / 1_000 if read_rate.status == "present" else read
             write = write_rate.value / 1_000 if write_rate.status == "present" else write
             alpha = interleave.value if interleave.status == "present" else alpha
-        return HbmBusSpec(die, read, write, alpha)
+        bus = buses[key] = HbmBusSpec(die, read, write, alpha)
+        return bus
 
     def hbm(
         self, work: defaultdict[str, float], deliveries: list[tuple[str, float]],
@@ -299,8 +317,8 @@ class _StageLowering:
             terms = replace(terms, aiv_ops=terms.vector_time_us(peaks) * peaks["vector"] * 1e6)
         work = defaultdict(float, primitive_work(terms, self.hw))
         units = {}
-        aicpu_row = self.row("aicpu")
         if stage.work.aicpu_ms:
+            aicpu_row = self.row("aicpu")
             work[aicpu_row] = work.pop("host")
             units[aicpu_row] = "ms"
         deliveries = [(term.counter_id, term.amount) for term in stage.deliveries]
@@ -382,7 +400,7 @@ class _StageLowering:
         # Replace the copy's static service as well as its DRAM rows. Other
         # work and buffer lifetimes remain attached to the original stage.
         static_rows = {self.row(access.copy_pipe) for access in stage.hbm_accesses
-                       if (id(stage), id(access)) not in self.live_accesses}
+                       if (id(stage), id(access)) not in self.live_accesses} if bound else set()
         for (access, _), transfer in zip(transfers, bound, strict=True):
             if transfer.row not in static_rows:
                 work.pop(transfer.row, None)
@@ -394,7 +412,8 @@ class _StageLowering:
         cohort = (stage.cohort.value if stage.cohort.present else None)
         lowered = Stage(
             stage.stage_id, work=work, after=tuple(edge.src_stage for edge in edges if not edge.iteration_lag),
-            latency=stage.latency_ms, caps=caps, acquire=acquire, free=free, placement=placement,
+            latency=stage.latency_ms, caps=caps, acquire=() if bound else acquire, free=() if bound else free,
+            placement=placement,
             previous=tuple(edge.src_stage for edge in edges if edge.iteration_lag == 1),
             previous_lags=tuple((edge.src_stage, edge.iteration_lag) for edge in edges if edge.iteration_lag > 1),
             coupled=stage.coupled, priority=stage.priority, keep_empty=stage.keep_empty,
@@ -406,11 +425,11 @@ class _StageLowering:
         )
         if not bound:
             return lowered
-        residual = replace(lowered, acquire=(), free=())
+        # The outer stage holds buffers until both static work and all live copies finish.
         return Stage(
             lowered.name, after=lowered.after, previous=lowered.previous, previous_lags=lowered.previous_lags,
-            priority=lowered.priority, acquire=lowered.acquire, free=lowered.free,
-            program=Slot.of(_AccessStage(tuple(bound), residual)),
+            priority=lowered.priority, acquire=acquire, free=free,
+            program=Slot.of(_AccessStage(tuple(bound), lowered)),
         )
 
     def cap_rows(self, pipe: str, rate: float, stage: LeafStageSpec) -> Iterator[tuple[str, float]]:
@@ -443,6 +462,8 @@ class _StageLowering:
         by_id = {stage.stage_id: stage for stage in stages}
         if len(by_id) != len(stages):
             raise ValueError("leaf_stage_ids_must_be_unique")
+        if not edges:
+            return tuple(self.stage(stage, []) for stage in stages)
         incoming: dict[str, list[SyncEdge]] = {stage_id: [] for stage_id in by_id}
         order: TopologicalSorter[str] = TopologicalSorter({stage_id: () for stage_id in by_id})
         for edge in edges:
@@ -900,6 +921,7 @@ class _LeafStartOptions(TypedDict, total=False):
 class _LeafLoweringOptions(TypedDict, total=False):
     bind_native_peer: NativePeerBinder
     live_accesses: Mapping[LeafAccessKey, LeafAccessSubmit]
+    rank_resources: Mapping[str, Resource]
 
 
 @runtime_checkable
@@ -1389,7 +1411,6 @@ def lower_leaf_program(
             raise ValueError("leaf_native_peer_requires_protocol_binder")
         program = bind_native_peer(leaf, hw)
     else:
-        program = _lower_stage_program(leaf, lowering)
         if any(
             stage.work.aicpu_ms
             or any(term.fabric.present or lowering.pipe_modes.has(term.pipe) for term in stage.work.extended)
@@ -1397,7 +1418,11 @@ def lower_leaf_program(
             or any(lowering.pipe_modes.has(access.copy_pipe) for access in stage.hbm_accesses)
             for stage in stages
         ):
-            resource_lowering = Slot.of(lowering)
+            if "rank_resources" in options:
+                lowering = replace(lowering, resources=options["rank_resources"])
+            else:
+                resource_lowering = Slot.of(lowering)
+        program = _lower_stage_program(leaf, lowering)
     dies = {access.die for stage in stages for access in stage.hbm_accesses if access.dram_service_bytes}
     if any(stage.work.total_hbm_bytes and not stage.hbm_accesses for stage in stages):
         dies.add(die)

@@ -537,7 +537,7 @@ class LeaseReceipt:
     bound: bool = True
     health_warnings: tuple[str, ...] = ()
     busy_evidence: LeaseBusyEvidence | None = None
-    last_heartbeat_at: float | None = None
+    last_heartbeat_at: str | None = None
 
     def to_receipt_dict(self) -> dict[str, object]:
         """Serialize to canonical mindie-lease-receipt/1 JSON object."""

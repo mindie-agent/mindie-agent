@@ -28,10 +28,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
+from mindie_agent.contracts.kernel import require_sha256, resolve_scaffold_sku
+from mindie_agent.contracts.sanitizer import (
+    VALID_EXECUTION_MODES,
+    VALID_SANITIZER_BACKENDS,
+    VALID_SANITIZER_TOOLS,
+    SanitizerBackend,
+    SanitizerExecutionMode,
+    SanitizerImageIdentity,
+    SanitizerTool,
+)
 from mindie_agent.core.cli_kit import (
     EXIT_USAGE_ERROR,
     AgentArgumentParser,
@@ -63,6 +75,15 @@ from mindie_agent.debugger.aclgraph import (
 from mindie_agent.debugger.api import CapsuleOperationReport, ErrorCodeDecodeResult, TriageReport
 from mindie_agent.debugger.capsule import CapsuleError, redact_capsule, save_capsule
 from mindie_agent.debugger.error_codes import decode_cann_error_code
+from mindie_agent.debugger.exception_dump import (
+    FaultDiagnosisReport,
+    diagnose_fault_log_file,
+)
+from mindie_agent.debugger.sanitize import (
+    SanitizerRunConfig,
+    SanitizerRunReport,
+    run_isolated_sanitizer,
+)
 from mindie_agent.debugger.slim_moe import (
     SlimMoeReport,
     UnsupportedExpertLayoutError,
@@ -100,12 +121,18 @@ from mindie_agent.debugger.watchpoint import (
 )
 
 __all__ = (
+    "ResolvedExceptionRequest",
+    "ResolvedSanitizeRequest",
     "cmd_compare_traces",
     "cmd_decode_code",
+    "cmd_exception",
+    "cmd_sanitize",
     "cmd_slim_moe",
     "cmd_triage",
     "cmd_watch",
     "main",
+    "resolve_exception_request",
+    "resolve_sanitize_request",
 )
 
 
@@ -182,6 +209,397 @@ def _format_watch_text(report: WatchSummaryReport) -> str:
         f"watch: records={report.total_records} nonfinite={report.nonfinite_records} "
         f"first_bad={report.first_bad_name}@{report.first_bad_step} ({report.first_bad_issue})\n"
     )
+
+
+def _format_exception_text(report: FaultDiagnosisReport) -> str:
+    lines = [
+        f"exception: status={report.status} binary={report.binary_path} "
+        f"codes={','.join(report.error_codes) or 'none'} "
+        f"incomplete={report.symbolization_incomplete}",
+    ]
+    if report.register_decode is not None:
+        rd = report.register_decode
+        subs = ",".join(rd.decoded_subunits) or "none"
+        lines.append(
+            f"  registers: family={rd.decoder_family} basis={rd.dispatch_basis} "
+            f"subunits={subs} degraded={rd.degraded}"
+        )
+    for fault in report.faults[:10]:
+        loc = f"{fault.frames[0].file}:{fault.frames[0].line}:{fault.frames[0].column}" if fault.frames else fault.detail
+        lines.append(f"  pc={fault.pc_hex} ({fault.status}, core={fault.core_type or 'unknown'}): {loc}")
+    if report.remediation_hints:
+        lines.append("  hints:")
+        for hint in report.remediation_hints:
+            lines.append(f"    - {hint}")
+    return "\n".join(lines) + "\n"
+
+
+def _format_sanitize_text(report: SanitizerRunReport) -> str:
+    reasons = ",".join(report.failure_reasons) if report.failure_reasons else "none"
+    lines = [
+        f"sanitize: {report.verdict.value.upper()} backend={report.backend} tool={report.tool} "
+        f"scope={report.qualification_scope} "
+        f"rc={report.exit_code} timed_out={report.timed_out} hits={report.verified_kernel_hits} "
+        f"errors={report.error_count} warnings={report.warning_count} "
+        f"elapsed_s={report.elapsed_s:.3f} reasons={reasons}",
+    ]
+    for finding in report.findings[:10]:
+        loc = f" at {finding.source_location}" if finding.source_location else ""
+        pc = f" pc={finding.pc_hex}" if finding.pc_hex else ""
+        lines.append(f"  - [{finding.severity}] {finding.category}{pc}{loc}: {finding.raw_line}")
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedExceptionRequest:
+    """Validated zero-I/O request for `mindie dbg exception`."""
+
+    fault_log: Path
+    binary: Path
+    pc_start: int | None
+    core_type: str | None
+    entry_name: str | None
+    expected_sha256: str | None
+    symbolizer: str
+    objdump: str
+    timeout_s: float
+    product: str | None = None
+    tool_version: str | None = None
+    tool_exit_code: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedSanitizeRequest:
+    """Validated zero-I/O request for `mindie dbg sanitize`."""
+
+    config: SanitizerRunConfig
+    log_dir: Path | None
+    report_out: Path | None
+    sanitizer_bin: str | None
+    symbolizer_bin: str
+    objdump_bin: str
+
+
+def resolve_exception_request(ns: argparse.Namespace) -> ResolvedExceptionRequest:
+    """Pure zero-I/O validator for `mindie dbg exception` argument combinations."""
+    fault_log = ns.fault_log
+    binary = ns.binary
+    if fault_log is None or binary is None:
+        raise ValueError("dbg exception requires both --fault-log and --binary")
+    raw_pc_start = ns.pc_start
+    pc_start: int | None = None
+    if raw_pc_start is not None:
+        text = str(raw_pc_start).strip()
+        if not text:
+            raise ValueError("--pc-start must not be empty")
+        try:
+            pc_start = int(text, 0)
+        except ValueError as exc:
+            raise ValueError(f"invalid --pc-start address {raw_pc_start!r}") from exc
+        if pc_start < 0:
+            raise ValueError("--pc-start must be non-negative")
+    core_type = ns.core_type
+    if core_type is not None and core_type not in ("AIC", "AIV", "MIX"):
+        raise ValueError(f"unsupported --core-type {core_type!r}; expected AIC, AIV, or MIX")
+    expected_sha = ns.expected_sha256
+    if expected_sha is not None:
+        require_sha256(str(expected_sha))
+    timeout_s = float(ns.timeout)
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("--timeout must be finite and positive")
+    entry_raw = ns.entry
+    entry_name = str(entry_raw).strip() if entry_raw is not None and str(entry_raw).strip() else None
+    raw_product = vars(ns).get("product")
+    product = str(raw_product).strip() if raw_product is not None and str(raw_product).strip() else None
+    raw_tool_ver = vars(ns).get("tool_version")
+    tool_version = str(raw_tool_ver).strip() if raw_tool_ver is not None and str(raw_tool_ver).strip() else None
+    raw_tool_exit = vars(ns).get("tool_exit_code")
+    tool_exit_code: int | None = None
+    if raw_tool_exit is not None:
+        if type(raw_tool_exit) is bool:
+            raise ValueError("--tool-exit-code must be an integer")
+        try:
+            tool_exit_code = int(raw_tool_exit)
+        except ValueError as exc:
+            raise ValueError(f"invalid --tool-exit-code {raw_tool_exit!r}") from exc
+    return ResolvedExceptionRequest(
+        fault_log=Path(fault_log),
+        binary=Path(binary),
+        pc_start=pc_start,
+        core_type=core_type,
+        entry_name=entry_name,
+        expected_sha256=str(expected_sha) if expected_sha is not None else None,
+        symbolizer=str(ns.symbolizer),
+        objdump=str(ns.objdump),
+        timeout_s=timeout_s,
+        product=product,
+        tool_version=tool_version,
+        tool_exit_code=tool_exit_code,
+    )
+
+
+def resolve_sanitize_request(ns: argparse.Namespace) -> ResolvedSanitizeRequest:
+    """Pure zero-I/O validator for `mindie dbg sanitize` argument combinations."""
+    raw_backend = ns.backend
+    if raw_backend == "mssanitizer":
+        backend: SanitizerBackend = "mssanitizer"
+    elif raw_backend == "npu-check":
+        backend = "npu-check"
+    else:
+        raise ValueError(
+            f"unsupported --backend {raw_backend!r}; expected one of {sorted(VALID_SANITIZER_BACKENDS)}"
+        )
+    raw_tool = ns.tool
+    if raw_tool == "memcheck":
+        tool: SanitizerTool = "memcheck"
+    elif raw_tool == "synccheck":
+        tool = "synccheck"
+    elif raw_tool == "racecheck":
+        tool = "racecheck"
+    else:
+        raise ValueError(f"unsupported --tool {raw_tool!r}; expected one of {sorted(VALID_SANITIZER_TOOLS)}")
+
+    raw_mode = ns.execution_mode
+    if raw_mode == "direct_elf":
+        execution_mode: SanitizerExecutionMode = "direct_elf"
+    elif raw_mode == "standalone_binary":
+        execution_mode = "standalone_binary"
+    elif raw_mode == "python_script":
+        execution_mode = "python_script"
+    elif raw_mode == "pytorch_process":
+        execution_mode = "pytorch_process"
+    elif raw_mode == "unknown":
+        execution_mode = "unknown"
+    else:
+        raise ValueError(
+            f"unsupported --execution-mode {raw_mode!r}; expected one of {sorted(VALID_EXECUTION_MODES)}"
+        )
+
+    raw_cmd = list(ns.command or [])
+    if raw_cmd and raw_cmd[0] == "--":
+        raw_cmd = raw_cmd[1:]
+    if not raw_cmd:
+        raise ValueError("command to run under sanitizer is required after '--'")
+
+    env_pairs: list[tuple[str, str]] = []
+    for raw_env in ns.env or []:
+        key, sep, val = str(raw_env).partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"invalid --env value {raw_env!r}; expected KEY=VALUE")
+        env_pairs.append((key, val))
+
+    raw_sku = ns.sku
+    canonical_sku = resolve_scaffold_sku(str(raw_sku)) if raw_sku is not None else None
+
+    target_kernel = ns.target_kernel
+    entry = ns.entry or target_kernel
+    inst_flags = tuple(ns.instrumentation_flag or ())
+    has_identity = any(
+        val is not None
+        for val in (
+            ns.variant,
+            entry,
+            ns.artifact_sha256,
+            ns.release_artifact_sha256,
+            ns.source_sha256,
+            ns.headers_sha256,
+            ns.gen_params_sha256,
+            ns.abi_sha256,
+            canonical_sku,
+            ns.toolchain,
+            ns.numeric_layout_policy,
+            ns.case_id,
+            ns.worker_id,
+            ns.run_id,
+            ns.backend_kind,
+        )
+    ) or bool(inst_flags)
+    identity: SanitizerImageIdentity | None = None
+    if has_identity:
+        identity = SanitizerImageIdentity(
+            variant=ns.variant,
+            entry=entry,
+            artifact_sha256=ns.artifact_sha256,
+            release_artifact_sha256=ns.release_artifact_sha256,
+            source_sha256=ns.source_sha256,
+            headers_sha256=ns.headers_sha256,
+            gen_params_sha256=ns.gen_params_sha256,
+            abi_sha256=ns.abi_sha256,
+            sku=canonical_sku,
+            toolchain=ns.toolchain,
+            numeric_layout_policy=ns.numeric_layout_policy,
+            instrumentation_delta=inst_flags,
+            case_id=ns.case_id,
+            worker_id=ns.worker_id,
+            run_id=ns.run_id,
+            backend_kind=ns.backend_kind,
+        )
+
+    binary = ns.binary
+    if ns.artifact_sha256 is not None and binary is None:
+        from mindie_agent.debugger.sanitize import _is_known_interpreter
+
+        cmd0_path = Path(str(raw_cmd[0]))
+        if (
+            execution_mode in ("direct_elf", "standalone_binary")
+            and cmd0_path.is_file()
+            and not _is_known_interpreter(cmd0_path)
+        ):
+            binary = cmd0_path
+        else:
+            raise ValueError(
+                "--artifact-sha256 requires --binary <path> so the actual executed binary SHA-256 can be measured and verified"
+            )
+    cwd = ns.cwd
+    log_dir = ns.log_dir
+    report_out = ns.report_out
+    config = SanitizerRunConfig(
+        backend=backend,
+        tool=tool,
+        command=tuple(str(part) for part in raw_cmd),
+        target_kernel=str(target_kernel) if target_kernel is not None else None,
+        min_expected_hits=int(ns.min_hits),
+        expected_calls=int(ns.expected_calls) if ns.expected_calls is not None else None,
+        timeout_s=float(ns.timeout),
+        binary_path=Path(binary) if binary is not None else None,
+        cwd=Path(cwd) if cwd is not None else None,
+        env_overrides=tuple(env_pairs),
+        execution_mode=execution_mode,
+        sku=canonical_sku,
+        identity=identity,
+    )
+    return ResolvedSanitizeRequest(
+        config=config,
+        log_dir=Path(log_dir) if log_dir is not None else None,
+        report_out=Path(report_out) if report_out is not None else None,
+        sanitizer_bin=ns.sanitizer_bin,
+        symbolizer_bin=str(ns.symbolizer_bin),
+        objdump_bin=str(ns.objdump_bin),
+    )
+
+
+DEBUGGER_COMBO_VALIDATORS = {
+    ("dbg", "exception"): resolve_exception_request,
+    ("dbg", "sanitize"): resolve_sanitize_request,
+    ("debug", "exception"): resolve_exception_request,
+    ("debug", "sanitize"): resolve_sanitize_request,
+}
+
+
+def _build_exception_parser() -> AgentArgumentParser:
+    parser = AgentArgumentParser(
+        prog="mindie dbg exception",
+        description="Read-only device fault PC extraction, ELF64 offset mapping, and fat-binary symbolization.",
+    )
+    parser.add_argument(
+        "--fault-log",
+        type=Path,
+        default=None,
+        help="Crash/plog/sanitizer log containing 507015/507035 or device PC offsets.",
+    )
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=None,
+        help="Compiled Direct-ELF or fat .so binary with -lineinfo for PcSourceMapper.",
+    )
+    parser.add_argument("--pc-start", default=None, help="Optional load base PC (hex or int) for subtraction.")
+    parser.add_argument("--core-type", choices=("AIC", "AIV", "MIX"), default=None, help="Core filter for fat .so.")
+    parser.add_argument("--entry", default=None, help="Logical/physical kernel entry filter for fat .so.")
+    parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Expected binary SHA-256; rejects symbolization if binary was rebuilt.",
+    )
+    parser.add_argument(
+        "--product",
+        "--sku",
+        dest="product",
+        default=None,
+        help="Target Ascend product/SKU for versioned register decoding (e.g. Ascend950DT_9582, Ascend910B4, Ascend910_9362).",
+    )
+    parser.add_argument(
+        "--tool-version",
+        default=None,
+        help="Optional exception tool version namespace (e.g. msaicerr/cann-9.3.0) for version-scoped conclusion codes.",
+    )
+    parser.add_argument(
+        "--tool-exit-code",
+        type=int,
+        default=None,
+        help="Optional raw tool exit code preserved separately from runtime error codes and msaicerr conclusions.",
+    )
+    parser.add_argument("--symbolizer", default="llvm-symbolizer", help="Path or name of llvm-symbolizer.")
+    parser.add_argument("--objdump", default="msobjdump", help="Path or name of msobjdump for fat .so extraction.")
+    parser.add_argument("--timeout", type=float, default=15.0, help="Bounded tool timeout in seconds.")
+    _add_output_modes(parser)
+    return parser
+
+
+def _build_sanitize_parser() -> AgentArgumentParser:
+    parser = AgentArgumentParser(
+        prog="mindie dbg sanitize",
+        description="Timeout-isolated Ascend sanitizer runner (`mssanitizer` | `npu-check`) emitting canonical reports.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("mssanitizer", "npu-check"),
+        default="mssanitizer",
+        help="Sanitizer backend (zero silent fallback between backends).",
+    )
+    parser.add_argument(
+        "--tool",
+        choices=("memcheck", "synccheck", "racecheck"),
+        default="memcheck",
+        help="Sanitizer checking mode.",
+    )
+    parser.add_argument("--target-kernel", default=None, help="Expected kernel name to verify hits against.")
+    parser.add_argument("--min-hits", type=int, default=1, help="Minimum verified kernel hits required to pass.")
+    parser.add_argument("--expected-calls", type=int, default=None, help="Exact expected kernel invocation count.")
+    parser.add_argument("--timeout", type=float, default=120.0, help="Hard wall-clock deadline in seconds.")
+    parser.add_argument("--binary", type=Path, default=None, help="Optional ELF/.so for PC symbolization and SHA binding.")
+    parser.add_argument("--cwd", type=Path, default=None, help="Optional working directory for target command.")
+    parser.add_argument("--log-dir", type=Path, default=None, help="Directory to persist raw sanitizer logs.")
+    parser.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help="Output path to write canonical mindie.sanitizer-run-report/2 JSON.",
+    )
+    parser.add_argument(
+        "--execution-mode",
+        choices=("direct_elf", "standalone_binary", "python_script", "pytorch_process", "unknown"),
+        default="unknown",
+        help="Execution mode for backend capability & Direct-ELF strictness checks.",
+    )
+    parser.add_argument("--sku", default=None, help="Exact target SKU or alias (e.g. Ascend950DT_9582).")
+    parser.add_argument("--variant", default=None, help="Variant identifier for cross-image identity binding.")
+    parser.add_argument("--entry", default=None, help="Physical kernel entry name for cross-image identity binding.")
+    parser.add_argument("--artifact-sha256", default=None, help="Sanitizer-instrumented binary SHA-256.")
+    parser.add_argument("--release-artifact-sha256", default=None, help="Paired release binary SHA-256.")
+    parser.add_argument("--source-sha256", default=None, help="Source+headers SHA-256 shared with release build.")
+    parser.add_argument("--headers-sha256", default=None, help="Header closure SHA-256 shared with release build.")
+    parser.add_argument("--gen-params-sha256", default=None, help="Generator parameter SHA-256 shared with release.")
+    parser.add_argument("--abi-sha256", default=None, help="ParameterABI digest shared with release build.")
+    parser.add_argument("--toolchain", default=None, help="Compiler/SDK toolchain identity shared with release.")
+    parser.add_argument("--numeric-layout-policy", default=None, help="Numeric/layout policy shared with release.")
+    parser.add_argument(
+        "--instrumentation-flag",
+        action="append",
+        default=[],
+        help="Explicit instrumentation-only compile flag delta (repeatable).",
+    )
+    parser.add_argument("--case-id", default=None, help="Test case identifier bound to this sanitizer run.")
+    parser.add_argument("--worker-id", default=None, help="Worker identifier bound to this sanitizer run.")
+    parser.add_argument("--run-id", default=None, help="Run identifier bound to this sanitizer run.")
+    parser.add_argument("--backend-kind", default=None, help="Kernel artifact kind (direct_elf, shared_lib, triton, etc.).")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="Environment override (repeatable).")
+    parser.add_argument("--sanitizer-bin", default=None, help="Explicit sanitizer executable path or name.")
+    parser.add_argument("--symbolizer-bin", default="llvm-symbolizer", help="Path or name of llvm-symbolizer.")
+    parser.add_argument("--objdump-bin", default="msobjdump", help="Path or name of msobjdump.")
+    _add_output_modes(parser)
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Target command to run after '--'.")
+    return parser
 
 
 def _build_decode_parser() -> AgentArgumentParser:
@@ -409,6 +827,8 @@ def _build_root_parser() -> AgentArgumentParser:
     sub = parser.add_subparsers(dest="subcommand")
     sub.add_parser("decode-code", help="Decode Ascend CANN / RTS error codes.")
     sub.add_parser("triage", help="Streaming Ascend plog fault triage.")
+    sub.add_parser("exception", help="Read-only device fault PC extraction and ELF64/fat-.so symbolization.")
+    sub.add_parser("sanitize", help="Run timeout-isolated mssanitizer or npu-check and emit canonical reports.")
     sub.add_parser("slim-moe", help="Streaming safetensors MoE expert slicer.")
     sub.add_parser("precision", help="Compare tensor values with dtype and shape evidence.")
     sub.add_parser("compare-traces", help="Compare numerical traces, tensors or verified capsule members.")
@@ -851,6 +1271,124 @@ def cmd_watch(argv: Sequence[str] | None = None) -> int:
     return emit_tool_result(res, as_json=as_json, text_renderer=_format_watch_text)
 
 
+def cmd_exception(argv: Sequence[str] | None = None) -> int:
+    """Execute read-only `mindie dbg exception --fault-log L --binary B [--json]`."""
+    reconfigure_stdio_utf8()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = scan_cli_modes(raw_argv)[0]
+    parser = _build_exception_parser()
+    ns = parse_with_exit_guard(parser, raw_argv)
+    if isinstance(ns, int):
+        return ns
+
+    as_json = bool(ns.as_json or as_json)
+    try:
+        req = resolve_exception_request(ns)
+        report = diagnose_fault_log_file(
+            req.binary,
+            req.fault_log,
+            pc_start=req.pc_start,
+            core_type=req.core_type,
+            entry_name=req.entry_name,
+            expected_binary_sha256=req.expected_sha256,
+            product=req.product,
+            tool_version=req.tool_version,
+            tool_exit_code=req.tool_exit_code,
+            symbolizer=req.symbolizer,
+            objdump=req.objdump,
+            timeout_s=req.timeout_s,
+        )
+    except TimeoutError:
+        raise
+    except ValueError as exc:
+        return emit_error_result(
+            InputPayloadError(
+                str(exc),
+                error_code="INVALID_ARGUMENTS",
+                remediation="Run 'mindie dbg exception --schema'.",
+            ),
+            as_json=as_json,
+            read_only=True,
+        )
+    except (MindieCoreError, FileNotFoundError, OSError, KeyboardInterrupt) as exc:
+        return emit_error_result(exc, as_json=as_json, read_only=True)
+
+    ok = report.status in {"resolved", "partial"} and not report.binary_identity_mismatch
+    res = ToolResult(
+        outcome=OutcomeState.SUCCEEDED if ok else OutcomeState.FAILED,
+        op_id=generate_op_id(),
+        payload=report,
+        submission=SubmissionState.COMMITTED,
+        is_error=not ok,
+        exit_code=ExitCode.OK if ok else ExitCode.DOMAIN_GATE_3,
+        error_code=None if ok else "EXCEPTION_SYMBOLIZATION_INCOMPLETE",
+        message=None if ok else f"Device fault symbolization status={report.status}.",
+        reportable=False,
+        effect_state=EffectState.COMPLETED,
+    )
+    return emit_tool_result(res, as_json=as_json, text_renderer=_format_exception_text, read_only=True)
+
+
+def cmd_sanitize(argv: Sequence[str] | None = None) -> int:
+    """Execute `mindie dbg sanitize --backend mssanitizer|npu-check [opts] -- prog args`."""
+    reconfigure_stdio_utf8()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = scan_cli_modes(raw_argv)[0]
+    parser = _build_sanitize_parser()
+    ns = parse_with_exit_guard(parser, raw_argv)
+    if isinstance(ns, int):
+        return ns
+
+    as_json = bool(ns.as_json or as_json)
+    try:
+        req = resolve_sanitize_request(ns)
+        report = run_isolated_sanitizer(
+            req.config,
+            log_dir=req.log_dir,
+            report_out=req.report_out,
+            sanitizer_bin=req.sanitizer_bin,
+            symbolizer_bin=req.symbolizer_bin,
+            objdump_bin=req.objdump_bin,
+        )
+    except TimeoutError:
+        raise
+    except ValueError as exc:
+        return emit_error_result(
+            InputPayloadError(
+                str(exc),
+                error_code="INVALID_ARGUMENTS",
+                remediation="Run 'mindie dbg sanitize --schema'.",
+            ),
+            as_json=as_json,
+        )
+    except (MindieCoreError, FileNotFoundError, OSError, KeyboardInterrupt) as exc:
+        return emit_error_result(exc, as_json=as_json)
+
+    res = ToolResult(
+        outcome=OutcomeState.SUCCEEDED if report.passed else OutcomeState.FAILED,
+        op_id=generate_op_id(),
+        payload=report.to_dict(),
+        submission=SubmissionState.COMMITTED,
+        is_error=not report.passed,
+        exit_code=ExitCode.OK if report.passed else ExitCode.DOMAIN_GATE_3,
+        error_code=None if report.passed else "SANITIZER_GATE_FAILED",
+        message=(
+            None
+            if report.passed
+            else f"Sanitizer {report.backend}/{report.tool} verdict={report.verdict.value}: "
+            f"{', '.join(report.failure_reasons) or 'failed'}"
+        ),
+        reportable=False,
+        effect_state=EffectState.COMPLETED if report.passed else EffectState.FAILED,
+    )
+    return emit_tool_result(
+        res,
+        as_json=as_json,
+        text_renderer=lambda _p: _format_sanitize_text(report),
+        artifact_path=str(req.report_out) if req.report_out is not None else None,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Dispatch the public debugger command group."""
     reconfigure_stdio_utf8()
@@ -884,6 +1422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     dispatch = {
         "decode-code": cmd_decode_code,
         "triage": cmd_triage,
+        "exception": cmd_exception,
+        "sanitize": cmd_sanitize,
         "slim-moe": cmd_slim_moe,
         "compare-traces": cmd_compare_traces,
         "watch": cmd_watch,

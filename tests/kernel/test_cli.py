@@ -44,7 +44,17 @@ def test_help_schema_and_validation(capsys):
     assert main(["--help"]) == 0 and "kernel " in capsys.readouterr().out
     assert main(["--schema"]) == 0 and "kernel" in json.loads(capsys.readouterr().out)["subcommands"]
     assert main(["kernel", "--schema"]) == 0
-    expected_subcommands = ["build", "check", "diagnose", "init", "overlay", "sanitize", "scaffold", "verify"]
+    expected_subcommands = [
+        "build",
+        "check",
+        "comm-fusion",
+        "init",
+        "jit",
+        "overlay",
+        "scaffold",
+        "tile-solve",
+        "verify",
+    ]
     assert json.loads(capsys.readouterr().out)["subcommands"] == expected_subcommands
     for command in expected_subcommands:
         assert main(["kernel", command, "--schema"]) == 0
@@ -69,13 +79,41 @@ def test_check_and_verify_read_only(capsys, tmp_path: Path):
     summary = json.loads(capsys.readouterr().out)["payload"]
     assert summary["expected"] == summary["matched"] == 6
     assert summary["performance"] == summary["quality"] == "uncollected"
+    assert summary["sanitizer_verdict"] == "uncollected"
+    assert "sanitizer" not in summary["requested_scope"]
+
+    # Unified --sanitizer-report rejects zero-hit raw log in-place and records explicit scope separation.
     raw = tmp_path / "san.log"
-    raw.write_text("direct-elf kernel=probe calls=1\n")
-    assert main([*verify, "--sanitizer-log", str(raw), "--sanitizer-tool", "memcheck", "--sanitizer-target",
-                 "probe", "--sanitizer-rc", "0", "--sanitizer-calls", "1"]) == ExitCode.DOMAIN_GATE_3
+    raw.write_text("direct-elf kernel=probe calls=1\n", encoding="utf-8")
+    san_rep = tmp_path / "san_report.json"
+    san_rep.write_text(
+        json.dumps(
+            {
+                "schema": "mindie.sanitizer-run-report/2",
+                "backend": "mssanitizer",
+                "tool": "memcheck",
+                "execution_mode": "direct_elf",
+                "exit_code": 0,
+                "timed_out": False,
+                "elapsed_s": 0.1,
+                "verdict": "pass",
+                "passed": True,
+                "target_kernel": "probe",
+                "expected_calls": 1,
+                "raw_log_path": str(raw),
+                "raw_log_sha256": digest(raw.read_bytes()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main([*verify, "--sanitizer-report", str(san_rep)]) == ExitCode.DOMAIN_GATE_3
     rejected = json.loads(capsys.readouterr().out)
-    assert rejected["payload"]["structure"] == "pass" and rejected["payload"]["sanitizer"]["verdict"] == "fail"
-    assert main([*verify, "--sanitizer-rc", "0"]) == ExitCode.USAGE_ERROR
+    assert rejected["payload"]["structure"] == "pass"
+    assert rejected["payload"]["sanitizer_verdict"] == "fail"
+    assert "sanitizer" in rejected["payload"]["requested_scope"]
+    assert "sanitizer" not in rejected["payload"]["achieved_scope"]
+    # Legacy flags and removed subcommands fail with USAGE_ERROR (zero compatibility shims).
+    assert main(["kernel", "verify", "--bundle", str(folder), "--require-sanitizer-check", "bad_spec", "--json"]) == ExitCode.USAGE_ERROR
     assert json.loads(capsys.readouterr().out)["is_error"]
 
 
@@ -218,12 +256,24 @@ def test_new_cli_subcommands_init_diagnose_verify_universal_and_overlay(capsys, 
     init_a3 = json.loads(capsys.readouterr().out)["payload"]
     assert init_a3["npu_arch"] == "dav-c220" and (motif_a3 / "kernel.asc").is_file()
 
+    # 1b. A5 RegBase + Direct-ELF motif succeeds on A5 and rejects A3 cleanly.
+    motif_regbase = tmp_path / "motif_a5_regbase"
+    assert main(["kernel", "init", "--motif", "a5_regbase_vector", "--sku", "A5",
+                 "--out", str(motif_regbase), "--json"]) == ExitCode.OK
+    init_rb = json.loads(capsys.readouterr().out)["payload"]
+    assert init_rb["motif"] == "a5_regbase_vector" and init_rb["npu_arch"] == "dav-3510"
+    assert (motif_regbase / "kernel.asc").is_file() and (motif_regbase / "abi.json").is_file()
+    assert main(["kernel", "init", "--motif", "a5_regbase_vector", "--sku", "A3",
+                 "--out", str(tmp_path / "motif_regbase_a3_fail"), "--json"]) == ExitCode.USAGE_ERROR
+    assert json.loads(capsys.readouterr().out)["error_code"] == "KERNEL_INVALID_INPUT"
+
     # 2a. Self-certified stub receipt MUST fail with UNCOLLECTED (P0-02)
     stub_receipt = tmp_path / "stub_receipt.json"
     stub_receipt.write_text(json.dumps({
         "schema": "mindie-universal-bench/1",
         "kernel_name": "unverified_stub",
         "backend": "direct_elf",
+        "build_purpose": "release",
         "timing": {"baseline_us": 200.0, "candidate_us": 100.0},
         "parity": {"passed": True},
     }))
@@ -231,12 +281,27 @@ def test_new_cli_subcommands_init_diagnose_verify_universal_and_overlay(capsys, 
     stub_out = json.loads(capsys.readouterr().out)["payload"]
     assert stub_out["promotion_verdict"] == "uncollected"
 
+    # 2a-bis. Missing build_purpose MUST fail closed as non-release (R22 hard cut)
+    no_purpose_receipt = tmp_path / "no_purpose_receipt.json"
+    no_purpose_receipt.write_text(json.dumps({
+        "schema": "mindie-universal-bench/1",
+        "kernel_name": "legacy_missing_purpose",
+        "backend": "direct_elf",
+        "timing": {"baseline_us": 200.0, "candidate_us": 100.0},
+        "parity": {"passed": True},
+    }))
+    assert main(["kernel", "verify", "--universal-bench", str(no_purpose_receipt), "--json"]) == ExitCode.DOMAIN_GATE_3
+    no_purpose_out = json.loads(capsys.readouterr().out)["payload"]
+    assert no_purpose_out["promotion_verdict"] == "fail"
+    assert any("build_purpose" in r for r in no_purpose_out["promotion_reasons"])
+
     # 2b. Complete format-agnostic Triton receipt (balanced AB/BA, measured parity, graph replay, source_sha256)
     receipt = tmp_path / "triton_receipt.json"
     receipt.write_text(json.dumps({
         "schema": "mindie-universal-bench/1",
         "kernel_name": "k6_moe_unpermute_gate_add",
         "backend": "triton",
+        "build_purpose": "release",
         "region": "moe_routing_quant_glue",
         "source_sha256": "a" * 64,
         "timing": {
@@ -277,6 +342,198 @@ def test_new_cli_subcommands_init_diagnose_verify_universal_and_overlay(capsys, 
     assert main(["kernel", "verify", "--universal-bench", str(receipt), "--json"]) == ExitCode.OK
     ver_out = json.loads(capsys.readouterr().out)["payload"]
     assert ver_out["promotion_verdict"] == "pass" and ver_out["et_exec_required"] is False
+    assert ver_out["evaluation_scope"] == "unit_op_only" and ver_out["service_trace_verified"] is False
+
+    # 2b-service-trace: --require-service-trace without traces -> UNCOLLECTED; paired traces enforce host-gap & branch hits.
+    assert main(["kernel", "verify", "--universal-bench", str(receipt),
+                 "--require-service-trace", "--json"]) == ExitCode.DOMAIN_GATE_3
+    req_st = json.loads(capsys.readouterr().out)["payload"]
+    assert req_st["promotion_verdict"] == "uncollected" and req_st["evaluation_scope"] == "unit_op_only"
+    assert req_st["service_trace_verified"] is False
+
+    st_base = tmp_path / "svc_base.csv"
+    st_base.write_text(
+        "Step ID,Name,Type,Start Time(us),Duration(us)\n"
+        "1,aclnnMoeUnpermute_0,MoeUnpermute,1000.0,100.0\n"
+        "1,aclnnMoeUnpermute_1,MoeUnpermute,1105.0,100.0\n"
+        "1,aclnnGroupedMatmul,GroupedMatmul,1210.0,500.0\n",
+        encoding="utf-8",
+    )
+    st_win = tmp_path / "svc_win.csv"
+    st_win.write_text(
+        "Step ID,Name,Type,Start Time(us),Duration(us)\n"
+        "1,k6_moe_unpermute_gate_add,K6Fused,1000.0,60.0\n"
+        "1,aclnnGroupedMatmul,GroupedMatmul,1065.0,500.0\n",
+        encoding="utf-8",
+    )
+    # Regex alone is discovery-only and fails closed without verified hit receipt + measured loaded SHA.
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_win),
+        "--target-op-pattern", "k6_moe_unpermute", "--require-service-trace", "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    svc_regex_only = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_regex_only["service_trace_verified"] is False
+    assert svc_regex_only["service_trace_delta"]["attribution_mode"] == "regex_discovery_only"
+
+    svc_win_hit_file = tmp_path / "svc_win_hits.json"
+    svc_win_tracker = KernelHitTracker(register_atexit=False, run_id="cli-win-1", worker_rank=0)
+    svc_win_tracker.record(
+        "k6_moe_unpermute_gate_add",
+        shape=(128, 2048),
+        backend="triton",
+        phase="runtime_exec",
+        loaded_artifact_sha256="b" * 64,
+    )
+    svc_win_tracker.write_receipt(svc_win_hit_file)
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_win),
+        "--target-op-pattern", "k6_moe_unpermute",
+        "--candidate-hit-receipt", str(svc_win_hit_file),
+        "--service-run-id", "cli-win-1",
+        "--artifact-sha256", "b" * 64,
+        "--require-service-trace", "--json",
+    ]) == ExitCode.OK
+    svc_ok = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_ok["promotion_verdict"] == "pass"
+    assert svc_ok["evaluation_scope"] == "service_trace_verified"
+    assert svc_ok["service_trace_verified"] is True
+    # Gate-1 launches remain immutable (4->1); Gate-2 trace launches live on service_trace_delta (3->2).
+    assert (svc_ok["launch_count_before"], svc_ok["launch_count_after"]) == (4, 1)
+    assert (svc_ok["service_trace_delta"]["launch_count_before"], svc_ok["service_trace_delta"]["launch_count_after"]) == (3, 2)
+    assert svc_ok["service_trace_delta"]["target_branch_hits"] == 1
+    assert svc_ok["service_trace_delta"]["window_matched"] is True
+
+    # P0-1 CLI regression: raw traces lacking Step ID with explicit --baseline-steps / --candidate-steps
+    # normalize spans for diagnostics ONLY and NEVER certify service_trace_verified=True!
+    st_base_nostep = tmp_path / "svc_base_nostep.csv"
+    st_base_nostep.write_text(
+        "Name,Type,Start Time(us),Duration(us)\n"
+        "aclnnMoeUnpermute_0,MoeUnpermute,1000.0,100.0\n"
+        "aclnnGroupedMatmul,GroupedMatmul,1105.0,500.0\n",
+        encoding="utf-8",
+    )
+    st_win_nostep = tmp_path / "svc_win_nostep.csv"
+    st_win_nostep.write_text(
+        "Name,Type,Start Time(us),Duration(us)\n"
+        "k6_moe_unpermute_gate_add,K6Fused,1000.0,60.0\n"
+        "aclnnGroupedMatmul,GroupedMatmul,1065.0,500.0\n",
+        encoding="utf-8",
+    )
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base_nostep), "--candidate-trace", str(st_win_nostep),
+        "--baseline-steps", "1", "--candidate-steps", "1",
+        "--target-op-pattern", "k6_moe_unpermute", "--require-service-trace", "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    svc_explicit = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_explicit["promotion_verdict"] == "uncollected"
+    assert svc_explicit["service_trace_verified"] is False
+    assert svc_explicit["evaluation_scope"] == "service_trace_failed"
+    assert svc_explicit["service_trace_delta"]["window_matched"] is False
+    assert svc_explicit["service_trace_delta"]["comparison_basis"] == "explicit_step_unverified"
+
+    # P0-2 CLI regression: unchanged baseline captured twice (different timestamps/SHA-256) matching an
+    # existing stock op (GroupedMatmul) MUST return UNCOLLECTED without a verified --candidate-hit-receipt,
+    # and passes cleanly once a runtime_exec KernelHitTracker receipt binds candidate execution!
+    st_base_copy2 = tmp_path / "svc_base_copy2.csv"
+    st_base_copy2.write_text(
+        "Step ID,Name,Type,Start Time(us),Duration(us)\n"
+        "1,aclnnMoeUnpermute_0,MoeUnpermute,5000.0,100.0\n"
+        "1,aclnnMoeUnpermute_1,MoeUnpermute,5105.0,100.0\n"
+        "1,aclnnGroupedMatmul,GroupedMatmul,5210.0,500.0\n",
+        encoding="utf-8",
+    )
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_base_copy2),
+        "--target-op-pattern", "GroupedMatmul", "--require-service-trace", "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    svc_unattr = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_unattr["promotion_verdict"] == "uncollected"
+    assert svc_unattr["service_trace_verified"] is False
+    assert svc_unattr["evaluation_scope"] == "service_trace_failed"
+    assert svc_unattr["service_trace_delta"]["baseline_target_branch_hits"] == 1
+    assert svc_unattr["service_trace_delta"]["target_branch_hits"] == 1
+    assert svc_unattr["service_trace_delta"]["service_execution_attributed"] is False
+    assert any("service_trace_unattributed_candidate_execution" in r for r in svc_unattr["promotion_reasons"])
+
+    # Receipt lacking measured loaded_artifact_sha256 fails closed even if CLI supplies --artifact-sha256.
+    svc_no_sha_file = tmp_path / "svc_cli_hits_no_sha.json"
+    svc_no_sha_tracker = KernelHitTracker(register_atexit=False, run_id="cli-svc-nosha", worker_rank=0)
+    svc_no_sha_tracker.record("k6_moe_unpermute_gate_add", shape=(128, 2048), backend="triton", phase="runtime_exec")
+    svc_no_sha_tracker.write_receipt(svc_no_sha_file)
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_win),
+        "--target-op-pattern", "GroupedMatmul",
+        "--candidate-hit-receipt", str(svc_no_sha_file), "--service-run-id", "cli-svc-nosha",
+        "--artifact-sha256", "c" * 64,
+        "--require-service-trace", "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    svc_nosha_out = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_nosha_out["service_trace_verified"] is False
+    assert svc_nosha_out["service_trace_delta"]["service_execution_attributed"] is False
+
+    svc_hit_file = tmp_path / "svc_cli_hits.json"
+    svc_tracker = KernelHitTracker(register_atexit=False, run_id="cli-svc-1", worker_rank=0)
+    svc_tracker.record(
+        "k6_moe_unpermute_gate_add",
+        shape=(128, 2048),
+        backend="triton",
+        phase="runtime_exec",
+        loaded_artifact_sha256="c" * 64,
+    )
+    svc_tracker.write_receipt(svc_hit_file)
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_win),
+        "--target-op-pattern", "GroupedMatmul",
+        "--candidate-hit-receipt", str(svc_hit_file), "--service-run-id", "cli-svc-1",
+        "--artifact-sha256", "c" * 64,
+        "--require-service-trace", "--json",
+    ]) == ExitCode.OK
+    svc_attr_ok = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_attr_ok["promotion_verdict"] == "pass"
+    assert svc_attr_ok["service_trace_verified"] is True
+    assert svc_attr_ok["evaluation_scope"] == "service_trace_verified"
+    assert svc_attr_ok["service_trace_delta"]["service_execution_attributed"] is True
+    assert svc_attr_ok["service_trace_delta"]["verified_execution_run_id"] == "cli-svc-1"
+    assert svc_attr_ok["service_trace_delta"]["candidate_artifact_sha256"] == "c" * 64
+
+    # P0-2 CLI regression: same CSV twice with omitted --target-op-pattern fails closed.
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_win), "--candidate-trace", str(st_win),
+        "--require-service-trace", "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    svc_same = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_same["promotion_verdict"] == "fail"
+    assert svc_same["evaluation_scope"] == "service_trace_failed"
+    assert svc_same["service_trace_verified"] is False
+
+    st_gap = tmp_path / "svc_gap_regressed.csv"
+    st_gap.write_text(
+        "Step ID,Name,Type,Start Time(us),Duration(us)\n"
+        "1,k6_moe_unpermute_gate_add,K6Fused,1000.0,60.0\n"
+        "1,aclnnGroupedMatmul,GroupedMatmul,1800.0,500.0\n",
+        encoding="utf-8",
+    )
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_gap),
+        "--target-op-pattern", "k6_moe_unpermute", "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    svc_bad = json.loads(capsys.readouterr().out)["payload"]
+    assert svc_bad["promotion_verdict"] == "fail"
+    assert svc_bad["evaluation_scope"] == "service_trace_failed"
+    assert svc_bad["service_trace_verified"] is False
+
+    # Unpaired --baseline-trace fails loudly with USAGE_ERROR.
+    assert main(["kernel", "verify", "--universal-bench", str(receipt),
+                 "--baseline-trace", str(st_base), "--json"]) == ExitCode.USAGE_ERROR
+    assert json.loads(capsys.readouterr().out)["error_code"] == "KERNEL_INVALID_INPUT"
 
     # 2b-aclgraph. --capture-operations on --universal-bench enforces ACLGraphCaptureGuard (clean PASS vs hazard FAIL)
     clean_ops = tmp_path / "aclgraph_clean_ops.json"
@@ -294,6 +551,22 @@ def test_new_cli_subcommands_init_diagnose_verify_universal_and_overlay(capsys, 
     assert acl_bad["promotion_verdict"] == "fail" and acl_bad["graph_replay_verdict"] == "fail"
     assert acl_bad["capture_guard"]["status"] == "capture_hazard"
 
+    # P0-2 CLI regression: capture guard failure MUST clear service_trace_verified & mark evaluation_scope=service_trace_failed!
+    assert main([
+        "kernel", "verify", "--universal-bench", str(receipt),
+        "--baseline-trace", str(st_base), "--candidate-trace", str(st_win),
+        "--target-op-pattern", "k6_moe_unpermute",
+        "--candidate-hit-receipt", str(svc_win_hit_file), "--service-run-id", "cli-win-1",
+        "--artifact-sha256", "b" * 64,
+        "--require-service-trace",
+        "--capture-operations", str(hazard_ops), "--json",
+    ]) == ExitCode.DOMAIN_GATE_3
+    acl_svc_bad = json.loads(capsys.readouterr().out)["payload"]
+    assert acl_svc_bad["promotion_verdict"] == "fail"
+    assert acl_svc_bad["graph_replay_verdict"] == "fail"
+    assert acl_svc_bad["service_trace_verified"] is False
+    assert acl_svc_bad["evaluation_scope"] == "service_trace_failed"
+
     # 2c. Incompatible --bench-mode with --universal-bench fails loudly (P1-02)
     assert main(["kernel", "verify", "--universal-bench", str(receipt),
                  "--bench-mode", "steady", "--json"]) == ExitCode.USAGE_ERROR
@@ -308,28 +581,30 @@ def test_new_cli_subcommands_init_diagnose_verify_universal_and_overlay(capsys, 
                  "--json"]) == ExitCode.USAGE_ERROR
     assert json.loads(capsys.readouterr().out)["error_code"] == "KERNEL_INVALID_INPUT"
 
-    # 3a. mindie-agent kernel diagnose --ablation-json (accepts drop_<pipe> too, P1-04)
-    ablation = tmp_path / "ablation.json"
-    ablation.write_text(json.dumps({
-        "active_cores": 6,
-        "total_cores": 32,
-        "samples": [
-            {"pipe": "baseline", "median_us": 71.1},
-            {"pipe": "drop_mte2", "median_us": 20.0},
-            {"pipe": "cube", "median_us": 56.0},
-            {"pipe": "drop_vec", "median_us": 68.0},
-        ],
-    }))
-    assert main(["kernel", "diagnose", "--ablation-json", str(ablation), "--json"]) == ExitCode.OK
-    diag_out = json.loads(capsys.readouterr().out)["payload"]["pipe_ablation"]
-    hint_codes = {h["code"] for h in diag_out["hints"]}
-    assert "CORE_UNDERUTILIZATION_TRY_SPLIT_K" in hint_codes
+    # 3. mindie-agent kernel build --explain-log diagnoses A5 RegBase / Direct-ELF pitfalls offline (read-only)
+    compile_log = tmp_path / "bisheng_err.log"
+    compile_log.write_text(
+        "/work/gdn.asc:10:5: error: unknown type name 'CastTrait'\n"
+        "/work/gdn.asc:14:27: error: reinterpret_cast from '__gm__ uint8_t *' to 'const uint16_t *' is not allowed\n"
+        "/work/gdn.asc:22:12: error: use of undeclared identifier 'expf'\n",
+        encoding="utf-8",
+    )
+    assert main(["kernel", "build", "--explain-log", str(compile_log), "--json"]) == ExitCode.OK
+    explain_payload = json.loads(capsys.readouterr().out)["payload"]
+    assert explain_payload["mode"] == "explain_log" and explain_payload["read_only"] is True
+    comp_diag = explain_payload["compile_diagnosis"]
+    assert comp_diag["status"] == "diagnosed" and comp_diag["error_count"] == 3
+    assert {f["code"] for f in comp_diag["findings"]} == {
+        "A5_REGBASE_MISSING_MICROAPI_NAMESPACE",
+        "A5_ADDRESS_SPACE_CAST_MISMATCH",
+        "A5_DEVICE_UNDECLARED_HOST_CMATH",
+    }
 
-    # 3b. Malformed ablation row returns structured KERNEL_INVALID_INPUT (P2-02)
-    bad_ablation = tmp_path / "bad_ablation.json"
-    bad_ablation.write_text(json.dumps({"samples": [{"pipe": "baseline"}]}))
-    assert main(["kernel", "diagnose", "--ablation-json", str(bad_ablation), "--json"]) == ExitCode.USAGE_ERROR
-    assert json.loads(capsys.readouterr().out)["error_code"] == "KERNEL_INVALID_INPUT"
+    unknown_compile_log = tmp_path / "unknown_err.log"
+    unknown_compile_log.write_text("/work/gdn.asc:5:1: error: expected '}'\n", encoding="utf-8")
+    assert main(["kernel", "build", "--explain-log", str(unknown_compile_log), "--json"]) == ExitCode.DOMAIN_GATE_3
+    unk_diag = json.loads(capsys.readouterr().out)["payload"]["compile_diagnosis"]
+    assert unk_diag["status"] == "no_known_patterns" and unk_diag["error_count"] == 1
 
     # 4. mindie-agent kernel overlay compose + safe rollback + runtime_exec verify-receipt (P1-08 / P1-22)
     base_pkg = tmp_path / "base_pkg"

@@ -156,19 +156,16 @@ static MindieWorkerSlot *ensure_worker_slot_locked(int32_t dev_hint) {
     uint64_t cur_gen = __atomic_load_n(&g_shm->header.generation, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < MINDIE_MAX_WORKERS; ++i) {
         MindieWorkerSlot *slot = &g_shm->slots[i];
-        int32_t old_pid = slot->pid;
-        if (__atomic_load_n(&slot->claimed, __ATOMIC_ACQUIRE) == 2U &&
-            slot->acked_generation != cur_gen &&
+        if (__atomic_load_n(&slot->claimed, __ATOMIC_ACQUIRE) != 2U) continue;
+        int32_t old_pid = __atomic_load_n(&slot->pid, __ATOMIC_ACQUIRE);
+        if (slot->acked_generation != cur_gen &&
             old_pid > 0 && kill((pid_t)old_pid, 0) != 0 && errno == ESRCH) {
-            uint32_t expected = 2U;
-            if (__atomic_compare_exchange_n(&slot->claimed, &expected, 1U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                if (slot->pid != old_pid) {
-                    __atomic_store_n(&slot->claimed, 2U, __ATOMIC_RELEASE);
-                    continue;
-                }
+            int32_t expected_pid = old_pid;
+            if (__atomic_compare_exchange_n(&slot->pid, &expected_pid, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&slot->claimed, 1U, __ATOMIC_RELEASE);
                 memset(((char *)slot) + offsetof(MindieWorkerSlot, pid), 0,
                        sizeof(*slot) - offsetof(MindieWorkerSlot, pid));
-                slot->pid = (int32_t)g_pid;
+                __atomic_store_n(&slot->pid, (int32_t)g_pid, __ATOMIC_RELEASE);
                 slot->logical_device_id = g_logical_dev;
                 slot->physical_device_id = g_physical_dev;
                 slot->worker_state = WORKER_IDLE;
@@ -528,7 +525,7 @@ static int evaluate_steady_gate_locked(MindieWorkerSlot *slot) {
     if (win_steps == 0U) win_steps = 1U;
     if (win_steps > MINDIE_MAX_WINDOW_STEPS) win_steps = MINDIE_MAX_WINDOW_STEPS;
     uint64_t gen_steps = slot->total_steps >= g_gen_start_step ? (slot->total_steps - g_gen_start_step) : slot->total_steps;
-    if (gen_steps < (uint64_t)(min_warm + win_steps)) return 0;
+    if (gen_steps < (uint64_t)min_warm + (uint64_t)win_steps) return 0;
     if (g_shm->header.require_zero_alloc_steps &&
         slot->alloc_calls_total > 0ULL &&
         (slot->total_steps - slot->last_alloc_step) < (uint64_t)win_steps) {

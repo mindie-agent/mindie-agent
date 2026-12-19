@@ -21,7 +21,7 @@ from mindie_agent.profiler.__main__ import SUBCOMMANDS, main
 def test_root_help_lists_all_commands(capsys):
     expected = {
         "inventory", "analyze", "correlate", "compare", "reconcile", "comm", "advisor", "sql",
-        "kernels", "export-sim-case", "export-raw", "capture", "build-shim", "inspect-op",
+        "kernels", "op-pipe", "export-sim-case", "export-raw", "capture", "build-shim", "inspect-op",
         "inspect-op-abi", "fabric-probe", "aclgraph", "version", "doctor", "bench",
     }
     assert set(SUBCOMMANDS) == expected

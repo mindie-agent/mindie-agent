@@ -208,7 +208,7 @@ def test_glm53_a5_mxfp8_megamoe3_mtp3_sp_fused_eh_norm_and_kpool_reuse() -> None
         assert gather.data_deps == (packed.occurrence_key[-1],)
         left, right = (by_name[dep] for dep in norm.data_deps)
         for half, transfer in enumerate((left, right)):
-            assert transfer.abi_binding.aclnn_symbol == symbols.Contiguous
+            assert transfer.abi_binding.aclnn_symbol == symbols.Slice
             assert transfer.data_deps == (gather.occurrence_key[-1],)
             source = transfer.inputs[0].affine_view.value
             assert source.alloc_id == gather.outputs[0].name

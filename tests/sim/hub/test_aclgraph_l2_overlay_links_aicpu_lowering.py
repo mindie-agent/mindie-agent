@@ -98,6 +98,21 @@ def symmetric_tp4():
     return spine, spine.compile_physical_plan(invocation.program, invocation)
 
 
+def test_aicpu_known_resources_match_late_binding():
+    hw = resolve_hardware_env("Ascend910_9382")
+    engine, _, _ = _cohort_engine(hw, {}, {0: 0}, {})
+    try:
+        leaf = _lower(ResourceWorkTerms(aicpu_ms=0.008), "AICPU")(_op("aicpu"), hw)
+        known = lower_leaf_program(leaf.source, hw, rank_resources=engine.resources)
+        assert known == leaf.bind_resources(engine.resources)
+        known.start(engine, "aicpu", engine.submit("ready"))
+        engine.advance()
+        assert engine.serviced["die:0:aicpu"] == 0.008
+        assert engine.now == pytest.approx(0.008)
+    finally:
+        engine.close()
+
+
 def test_aicpu_uses_physical_die_and_completes_at_one_core_rate():
     hw = resolve_hardware_env("Ascend910_9382")
     first, second = _op("first"), _op("second", replica=1)

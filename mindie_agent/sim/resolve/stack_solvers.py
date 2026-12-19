@@ -320,9 +320,8 @@ def solve_qwen4_exp_length_sync_for_scenario(
         else "other"
     )
     draft = model.auxiliary.value.mtp if model.auxiliary.present else EMPTY_SLOT
-    eligible = eligible_qwen4_exp_builders(model.layer_plans) and (
-        draft.present and eligible_qwen4_exp_builders(draft.value.layer_plans)
-    )
+    # The length-sync solver checks the target inventory when resolving applicability.
+    eligible = draft.present and eligible_qwen4_exp_builders(draft.value.layer_plans)
     return resolve_qwen4_exp_length_sync(
         model,
         hardware=arch_family.lower(),
@@ -548,14 +547,7 @@ def solve_block_geometry(
     )
 
 
-def _dtype_bytes(token: str) -> float:
-    rule = lookup_quant_rule(token)
-    return rule.weight_bytes_per_elem if rule is not None else 2.0
-
-
-def _requires_a5_isa(token: str) -> bool:
-    rule = lookup_quant_rule(token)
-    return rule.requires_a5_isa if rule is not None else False
+_UNQUANTIZED_BYTES = 2.0
 
 
 def solve_quant_binding(
@@ -585,7 +577,9 @@ def solve_quant_binding(
         norms.append(NormalizationEntry("opt.quant", raw_quant, quant_method, f"Normalized HF FP8 quant recipe alias {raw_quant!r} to {quant_method}.", "QUANT_RECIPE_ALIAS", _QUANT_SOURCE_REF))
     else:
         quant_method = raw_quant
-    if (_requires_a5_isa(quant_method) or quant_method == modes.ModelPrecision.MXFP8_MXFP4) and arch_family != modes.AscendFamily.A5:
+    method_rule = lookup_quant_rule(quant_method)
+    needs_a5 = (method_rule is not None and method_rule.requires_a5_isa) or quant_method == modes.ModelPrecision.MXFP8_MXFP4
+    if needs_a5 and arch_family != modes.AscendFamily.A5:
         raise invalid_value_error("opt.quant", quant_method, reason=f"Quantization format {quant_method!r} requires Ascend A5 (got {arch_family}).", suggested_fix="Use w8a8/bf16 on A2/A3 or target an A5 SKU.", code="SIM_RESOLVE_QUANT_ISA_UNSUPPORTED")
     weight_dtype = model.weight_dtype.strip().lower() if quant_method in {modes.Loader.NONE, modes.Loader.AUTO} else quant_method
     explicit_float = request.key if request.kind is QuantRequestKind.FLOAT else ""
@@ -593,37 +587,25 @@ def solve_quant_binding(
     if not activation_dtype:
         raise invalid_value_error("model.activation_dtype", model.activation_dtype, reason="ModelSpec must declare activation_dtype.", suggested_fix="Provide an explicit activation_dtype in the model catalog.", code="SIM_RESOLVE_MODEL_DTYPE_MISSING")
     base_q = model.quant.value if model.quant.present else QuantSpec(name=activation_dtype, native_format=activation_dtype)
-    preset_res = (
-        lookup_exact_quant_preset(quant_method, base_q)
-        if request.kind is QuantRequestKind.PRESET and quant_method
-        else None
-    )
+    requested_preset = request.kind is QuantRequestKind.PRESET
+    preset_res = lookup_exact_quant_preset(quant_method, base_q) if requested_preset and quant_method else None
     if (
-        request.kind is QuantRequestKind.PRESET
-        and lookup_quant_rule(quant_method) is None
-        and not (preset_res is not None and preset_res.found)
-        and quant_method not in QUANT_PROTOCOL_PRESETS
+        requested_preset and method_rule is None
+        and not (preset_res is not None and preset_res.found) and quant_method not in QUANT_PROTOCOL_PRESETS
         and not (model.quant.present and quant_method == model.quant.value.name.strip().lower())
     ):
         known = ", ".join(sorted(QUANT_PROTOCOL_PRESETS))
         raise invalid_value_error(
-            "opt.quant",
-            opt.quant,
+            "opt.quant", opt.quant,
             reason=f"Unknown quantization preset {opt.quant!r} (normalized {quant_method!r}).",
-            suggested_fix=(
-                f"Use a supported preset ({known}) or omit --quant to auto-detect from a local checkpoint directory."
-            ),
+            suggested_fix=f"Use a supported preset ({known}) or omit --quant to auto-detect from a local checkpoint directory.",
             code="SIM_RESOLVE_QUANT_UNKNOWN",
         )
     raw_kv = opt.kv_cache_dtype.strip().lower() if is_set(opt.kv_cache_dtype) else "auto"
     raw_idx = opt.indexer_kv_dtype.strip().lower() if is_set(opt.indexer_kv_dtype) else "auto"
     preset_kv = explicit_float if (explicit_float and model.kv_dtype.strip().lower() == model.activation_dtype.strip().lower()) else ""
     preset_idx = ""
-    if (
-        (raw_kv == modes.CacheFormat.AUTO or raw_idx == modes.CacheFormat.AUTO)
-        and preset_res is not None
-        and preset_res.found
-    ):
+    if preset_res is not None and preset_res.found and modes.CacheFormat.AUTO in (raw_kv, raw_idx):
         preset_spec = preset_res.value
         if preset_spec.kv_dtype and preset_spec.kv_dtype != preset_spec.native_format:
             preset_kv = preset_spec.kv_dtype.strip().lower()
@@ -632,7 +614,8 @@ def solve_quant_binding(
     kv_dtype = (preset_kv or model.kv_dtype.strip().lower()) if raw_kv == modes.CacheFormat.AUTO else raw_kv
     if not kv_dtype:
         raise invalid_value_error("opt.kv_cache_dtype", raw_kv, reason="Neither ModelSpec.kv_dtype nor opt.kv_cache_dtype is declared.", suggested_fix="Provide an explicit kv_cache_dtype.", code="SIM_RESOLVE_KV_DTYPE_MISSING")
-    if _requires_a5_isa(kv_dtype) and arch_family != modes.AscendFamily.A5:
+    kv_rule = lookup_quant_rule(kv_dtype)
+    if kv_rule is not None and kv_rule.requires_a5_isa and arch_family != modes.AscendFamily.A5:
         raise invalid_value_error("opt.kv_cache_dtype", kv_dtype, reason=f"KV cache dtype {kv_dtype!r} requires Ascend A5 (got {arch_family}).", suggested_fix="Use bf16/fp16/int8 KV cache on A2/A3 or target an A5 SKU.", code="SIM_RESOLVE_KV_DTYPE_ISA_UNSUPPORTED")
     indexer_dtype = (preset_idx or kv_dtype) if raw_idx == modes.CacheFormat.AUTO else raw_idx
     if arch_family == modes.AscendFamily.A5 and uses_gated_ring_indexer(model):
@@ -654,12 +637,13 @@ def solve_quant_binding(
                 reason=f"The {arch_family} weighted-pool indexer stores {indexer_dtype} keys.",
                 suggested_fix=f"Use auto or {indexer_dtype}.", code="SIM_RESOLVE_INDEXER_DTYPE_ISA_UNSUPPORTED",
             )
-    if _requires_a5_isa(indexer_dtype) and arch_family != modes.AscendFamily.A5:
+    index_rule = kv_rule if indexer_dtype == kv_dtype else lookup_quant_rule(indexer_dtype)
+    if index_rule is not None and index_rule.requires_a5_isa and arch_family != modes.AscendFamily.A5:
         raise invalid_value_error("opt.indexer_kv_dtype", indexer_dtype, reason=f"Indexer KV dtype {indexer_dtype!r} requires Ascend A5 (got {arch_family}).", suggested_fix="Use int8/bf16 indexer KV dtype on A2/A3 or target an A5 SKU.", code="SIM_RESOLVE_INDEXER_DTYPE_ISA_UNSUPPORTED")
 
     validate_sparse_kv_offload(model, arch_family, sparse_kv_offload=resolve_or(opt.sparse_kv_offload, False), kv_cache_dtype=kv_dtype)
 
-    q_rule = lookup_quant_rule(weight_dtype)
+    q_rule = method_rule if weight_dtype == quant_method else lookup_quant_rule(weight_dtype)
     weight_nz_mode = 1 if (arch_family in {modes.AscendFamily.A2, modes.AscendFamily.A3} and q_rule is not None and q_rule.prefers_weight_nz_on_a2_a3) else 0
     resolved = (
         ResolvedFieldEntry("opt.quant", quant_method, "explicit_caller" if is_set(opt.quant) else "model_catalog", source_ref=_QUANT_SOURCE_REF),
@@ -670,7 +654,9 @@ def solve_quant_binding(
     return (
         SolvedQuantBinding(
             quant_method, weight_dtype, activation_dtype, kv_dtype, indexer_dtype,
-            _dtype_bytes(weight_dtype), _dtype_bytes(kv_dtype), _dtype_bytes(indexer_dtype),
+            q_rule.weight_bytes_per_elem if q_rule else _UNQUANTIZED_BYTES,
+            kv_rule.weight_bytes_per_elem if kv_rule else _UNQUANTIZED_BYTES,
+            index_rule.weight_bytes_per_elem if index_rule else _UNQUANTIZED_BYTES,
         ),
         resolved,
         tuple(norms),
@@ -784,21 +770,11 @@ def solve_capture_plan(
     return SolvedCapturePlan(capture_mode, torch_compile, npugraph_ex, super_kernel, verify_width, decode_buckets, piecewise_buckets), tuple(resolved_list), tuple(norms)
 
 
-def select_capture_bucket(
-    capture: SolvedCapturePlan,
-    phase: str,
-    active_tokens: int,
-) -> tuple[int, int]:
+def select_capture_bucket(capture: SolvedCapturePlan, phase: str, active_tokens: int) -> tuple[int, int]:
     """Return ``(padded_tokens, capture_bucket)`` for ``phase`` and ``active_tokens``."""
-    return impl_select_capture_bucket(
-        CaptureBucketContext(
-            capture_mode=capture.capture_mode,
-            phase=phase,
-            active_tokens=active_tokens,
-            decode_capture_buckets=capture.decode_capture_buckets,
-            piecewise_capture_buckets=capture.piecewise_capture_buckets,
-        )
-    )
+    return impl_select_capture_bucket(CaptureBucketContext(
+        capture.capture_mode, phase, active_tokens, capture.decode_capture_buckets, capture.piecewise_capture_buckets,
+    ))
 
 
 def solve_force_eplb_plan(

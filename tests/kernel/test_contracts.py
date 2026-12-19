@@ -16,12 +16,14 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.kernel import (
     KERNEL_CODEC,
+    RUNTIME_SPEC_SCHEMA,
     UINT64_MAX,
     Acceptance,
     Access,
     Bucket,
     Buffer,
     BuildMode,
+    BuildPurpose,
     Capability,
     Capacity,
     CoverageDenominators,
@@ -32,9 +34,12 @@ from mindie_agent.contracts.kernel import (
     ParameterABI,
     Port,
     RegionSpec,
+    ResolvedRuntimeSpec,
     ResourcePlan,
     Role,
+    ScheduleStatus,
     Selector,
+    ServiceTraceDelta,
     StateAccess,
     StateCommit,
     StepBinding,
@@ -151,7 +156,7 @@ def test_selector_exhaustive_and_graph_hot_fallback():
         check(graph=replace(GRAPH, role=Role.DRAFT)),
         check(graph=replace(GRAPH, artifact_sha256=artifact(18).artifact_sha256)),
         check(graph=replace(GRAPH, address_generations=(("x", 1),))),
-        check(build=replace(artifact(), mode=BuildMode.SANITIZER)),
+        check(build=replace(artifact(), mode=BuildMode.SANITIZER, purpose=BuildPurpose.SANITIZER)),
         check(caps=tuple(replace(c, size=256) for c in CAPS)),
     ]:
         assert not decision.supported and decision.implementation == "baseline"
@@ -259,3 +264,150 @@ def test_launch_budget_and_distinct_denominators():
     for status, verdict in ((MatchStatus.TOOL_UNAVAILABLE, Verdict.TOOL_UNAVAILABLE),
                             (MatchStatus.DUPLICATE, Verdict.FAIL), (MatchStatus.UNCOLLECTED, Verdict.UNCOLLECTED)):
         assert verdicts((Capability.SUPPORTED,), (status,)).structure is verdict
+
+
+def test_runtime_spec_service_trace_delta_and_candidate_schedule_contracts():
+    spec = ResolvedRuntimeSpec.from_mapping({
+        "schema": RUNTIME_SPEC_SCHEMA,
+        "role": "draft",
+        "phase": "decode",
+        "tokens": 128,
+        "context": 4096,
+        "num_sequences": 32,
+        "state_dtype_override": "BF16",
+        "state_writes_per_step": 4,
+        "kv_cache_dtype_override": "BF16",
+        "quant_desc_loaded": True,
+        "tp": 2,
+        "dp": 1,
+        "ep": 4,
+        "mismatch_warnings": ["note"],
+    })
+    assert spec.role == "draft"
+    assert spec.num_sequences == 32 and spec.state_writes_per_step == 4 and spec.mismatch_warnings == ("note",)
+    assert ResolvedRuntimeSpec.from_mapping(spec.to_dict()) == spec
+    default_role_spec = ResolvedRuntimeSpec.from_mapping({
+        "schema": RUNTIME_SPEC_SCHEMA,
+        "phase": "decode",
+        "tokens": 4,
+        "context": 0,
+    })
+    assert default_role_spec.role == "main" and default_role_spec.to_dict()["role"] == "main"
+    assert ScheduleStatus.CANDIDATE == "candidate"
+    for bad in (
+        {"schema": "wrong/1", "phase": "decode", "tokens": 4, "context": 0},
+        {"schema": RUNTIME_SPEC_SCHEMA, "role": "vision", "phase": "decode", "tokens": 4, "context": 0},
+        {"schema": RUNTIME_SPEC_SCHEMA, "phase": "decode", "tokens": 4, "context": 0, "num_sequences": 5},
+        {"schema": RUNTIME_SPEC_SCHEMA, "phase": "decode", "tokens": 4, "context": 0, "state_writes_per_step": 0},
+        {"schema": RUNTIME_SPEC_SCHEMA, "phase": "decode", "tokens": 4, "context": 0, "unknown_key": 1},
+    ):
+        with pytest.raises(ValueError):
+            ResolvedRuntimeSpec.from_mapping(bad)
+
+    delta = ServiceTraceDelta(
+        baseline_trace_path="/tmp/base.csv",
+        candidate_trace_path="/tmp/cand.csv",
+        baseline_trace_sha256=SOURCE,
+        candidate_trace_sha256=digest(b"cand"),
+        baseline_span_us=200.0,
+        candidate_span_us=150.0,
+        baseline_kernel_union_us=180.0,
+        candidate_kernel_union_us=130.0,
+        baseline_host_gap_us=20.0,
+        candidate_host_gap_us=20.0,
+        host_gap_delta_us=0.0,
+        device_savings_us=50.0,
+        net_wall_delta_us=-50.0,
+        launch_count_before=10,
+        launch_count_after=4,
+        target_op_pattern="fused_op",
+        target_branch_hits=4,
+        baseline_steps=1,
+        candidate_steps=1,
+        window_matched=True,
+        comparison_basis="per_step_matched",
+    )
+    assert delta.net_wall_delta_us == -50.0
+    assert delta.window_matched is True and delta.comparison_basis == "per_step_matched"
+    with pytest.raises(ValueError, match="provided together"):
+        replace(delta, target_branch_hits=None)
+    with pytest.raises(ValueError, match="SHA-256"):
+        replace(delta, baseline_trace_sha256="not-a-sha")
+    # P0-2 arithmetic self-consistency invariants reject independently fabricated fields.
+    for bad_delta_kwargs in (
+        {"baseline_host_gap_us": 25.0},
+        {"candidate_host_gap_us": 25.0},
+        {"host_gap_delta_us": 5.0},
+        {"device_savings_us": 60.0},
+        {"net_wall_delta_us": 50.0},
+        {"baseline_steps": 2, "candidate_steps": 1, "window_matched": True},
+        {"baseline_steps": None, "candidate_steps": None, "window_matched": True},
+        {"window_matched": False, "comparison_basis": "per_step_matched"},
+        {"window_matched": True, "comparison_basis": "explicit_step_unverified"},
+        {"window_matched": True, "comparison_basis": "explicit_step_matched"},
+        {"baseline_target_branch_hits": 2, "target_branch_hits": 2, "service_execution_attributed": True},
+        {"verified_execution_receipt_path": "/tmp/hits.json", "verified_execution_run_id": None},
+        {"target_op_pattern": None, "target_branch_hits": None, "baseline_target_branch_hits": 1},
+    ):
+        with pytest.raises(ValueError):
+            replace(delta, **bad_delta_kwargs)
+
+    # Round-2 P0-2: Large-span arithmetic drift (1e6 vs 1e6+5 with net_wall_delta=-1) and sub-1e-6 sign flip fail!
+    with pytest.raises(ValueError, match="net_wall_delta_us"):
+        ServiceTraceDelta(
+            baseline_trace_path="/tmp/base.csv",
+            candidate_trace_path="/tmp/cand.csv",
+            baseline_trace_sha256=SOURCE,
+            candidate_trace_sha256=digest(b"cand2"),
+            baseline_span_us=1_000_000.0,
+            candidate_span_us=1_000_005.0,
+            baseline_kernel_union_us=1_000_000.0,
+            candidate_kernel_union_us=1_000_005.0,
+            baseline_host_gap_us=0.0,
+            candidate_host_gap_us=0.0,
+            host_gap_delta_us=0.0,
+            device_savings_us=-5.0,
+            net_wall_delta_us=-1.0,
+            launch_count_before=1,
+            launch_count_after=1,
+            baseline_steps=1,
+            candidate_steps=1,
+            window_matched=True,
+            comparison_basis="per_step_matched",
+        )
+    with pytest.raises(ValueError, match="net_wall_delta_us"):
+        ServiceTraceDelta(
+            baseline_trace_path="/tmp/base.csv",
+            candidate_trace_path="/tmp/cand.csv",
+            baseline_trace_sha256=SOURCE,
+            candidate_trace_sha256=digest(b"cand3"),
+            baseline_span_us=1_000_000.0,
+            candidate_span_us=1_000_000.0000004,
+            baseline_kernel_union_us=1_000_000.0,
+            candidate_kernel_union_us=1_000_000.0000004,
+            baseline_host_gap_us=0.0,
+            candidate_host_gap_us=0.0,
+            host_gap_delta_us=0.0,
+            device_savings_us=-0.0000004,
+            net_wall_delta_us=-0.0000001,
+            launch_count_before=1,
+            launch_count_after=1,
+            baseline_steps=1,
+            candidate_steps=1,
+            window_matched=True,
+            comparison_basis="per_step_matched",
+        )
+
+    # Regex-only newly introduced op CANNOT set service_execution_attributed=True;
+    # real attribution strictly requires verified execution receipt + run_id + measured loaded SHA.
+    with pytest.raises(ValueError, match="verified execution receipt"):
+        replace(delta, baseline_target_branch_hits=0, service_execution_attributed=True)
+    attributed_receipt = replace(
+        delta,
+        baseline_target_branch_hits=4,
+        verified_execution_receipt_path="/tmp/hits.json",
+        verified_execution_run_id="run-1",
+        candidate_artifact_sha256=SOURCE,
+        service_execution_attributed=True,
+    )
+    assert attributed_receipt.service_execution_attributed is True

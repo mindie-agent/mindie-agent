@@ -724,6 +724,20 @@ class _WireFragment(str):
         return fragment
 
 
+class _TupleField(str):
+    """Defer a direct tuple field until its position in the sorted wire."""
+
+    __slots__ = ("items",)
+    items: tuple[object, ...]
+
+    def __new__(cls, items: tuple[object, ...]) -> "_TupleField":
+        field = super().__new__(cls)
+        field.items = items
+        return field
+
+
+_ROOT_TUPLE_LIMIT = 8
+_RECORD_BATCH_SIZE = 8192
 _EMPTY_SLOT_FRAGMENT = _WireFragment(b'{"$slot":false}')
 _EMPTY_TUPLE_FRAGMENT = _WireFragment(b'{"$tuple":[]}')
 _EMPTY_SLOT_WIRE = _EMPTY_SLOT_FRAGMENT.data
@@ -926,6 +940,8 @@ class _CanonicalHashWriter:
         if type(value) is _WireFragment:
             return value.data
         match value:
+            case _TupleField():
+                return self._bytes(value.items)
             case _WireFragment():
                 return value.data
             case list():
@@ -980,7 +996,66 @@ class _CanonicalHashWriter:
         fields = b",".join(b"[" + self._string(key) + b"," + self._json_bytes(raw[key]) + b"]" for key in names)
         return b'{"$type":' + name + b',"fields":[' + fields + b"]}"
 
+    def _stream_field(self, value: object) -> JsonValue:
+        if type(value) is tuple and value:
+            if TYPE_CHECKING:
+                assert _is_tuple(value)
+            return _TupleField(value)
+        return self._field(value)
+
+    def _write_tuple(self, items: tuple[object, ...], out: Callable[[bytes], object]) -> None:
+        # A graph contains (rank, (nodes...)) pairs. Never flatten the
+        # complete rank or the complete graph into an intermediate bytestring.
+        out(_TUPLE_TAG)
+        for index, item in enumerate(items):
+            if index:
+                out(b",")
+            if type(item) is tuple:
+                if TYPE_CHECKING:
+                    assert _is_tuple(item)
+                self._write_tuple(item, out)
+            else:
+                out(self._bytes(item))
+                if len(self._record_bytes) >= _RECORD_BATCH_SIZE:
+                    self._record_bytes.clear()
+        out(b"]}")
+
     def write(self, value: object, out: Callable[[bytes], object]) -> None:
+        if type(value) is tuple:
+            if TYPE_CHECKING:
+                assert _is_tuple(value)
+            if len(value) > _ROOT_TUPLE_LIMIT:
+                self._write_tuple(value, out)
+                return
+            # A normalized plan and its selected feature states share a digest.
+            out(_TUPLE_TAG)
+            for index, item in enumerate(value):
+                if index:
+                    out(b",")
+                self.write(item, out)
+            out(b"]}")
+            return
+        cls = type(value)
+        if (cls.__module__.startswith(_BUILTIN_RECORD_MODULES) and _declares_canonical_fields(cls)
+                and (layout := _record_template(cls)) is not None):
+            if TYPE_CHECKING:
+                assert is_canonical_record(value)
+            names, expected, _ = layout
+            raw = value.canonical_fields(self._stream_field)
+            _check_field_names(cls, raw, expected)
+            out(b'{"$type":' + self._string(f"{cls.__module__}.{cls.__qualname__}") + b',"fields":[')
+            for index, name in enumerate(names):
+                if index:
+                    out(b",")
+                out(b"[" + self._string(name) + b",")
+                field = raw[name]
+                if isinstance(field, _TupleField):
+                    self._write_tuple(field.items, out)
+                else:
+                    out(self._json_bytes(field))
+                out(b"]")
+            out(b"]}")
+            return
         out(self._bytes(value))
 
 

@@ -230,7 +230,11 @@ class NpuCheckpointSpec:
         if not curated.present:
             return EMPTY_SLOT
         if normalize_hw_family(self.hw_family) in A2_A3_INT_ONLY_FAMILIES:
-            curated_q = quant_spec_from_checkpoint_map(curated.value)
+            # Use the same provenance key as build_quant_spec so the ISA
+            # check and the default projection share the immutable result.
+            curated_q = quant_spec_from_checkpoint_map(
+                curated.value, checkpoint_url=self.modelers_url or self.modelscope_url or self.hf_url,
+            )
             if _validate_quant_spec_for_hardware(Slot.of(curated_q), self.hw_family):
                 return EMPTY_SLOT
         return curated

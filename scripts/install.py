@@ -31,15 +31,16 @@ P4.1 Receipt Honesty.
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, NamedTuple
+
+_TYPE_CHECKING = False
+if _TYPE_CHECKING:
+    import subprocess
+    from typing import Any
 
 ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode")
 _VALID_HOSTS: frozenset[str] = frozenset(ALL_HOST_IDS)
@@ -228,6 +229,19 @@ def _is_pe_binary(path: Path) -> bool:
         return False
 
 
+def _which_posix(name: str, search_path: str | None) -> str | None:
+    if os.path.dirname(name):
+        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+    raw_path = os.environ.get("PATH", os.defpath) if search_path is None else search_path
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        cand = os.path.join(entry, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def _which_native(name: str, plat: str) -> Path | None:
     search_path: str | None = None
     if plat == "wsl2":
@@ -239,7 +253,12 @@ def _which_native(name: str, plat: str) -> Path | None:
                 if entry and not (entry.startswith("/mnt/") and len(entry) >= 6 and entry[5].isalpha() and (len(entry) == 6 or entry[6] == "/"))
             ]
             search_path = os.pathsep.join(posix_entries)
-    raw = shutil.which(name, path=search_path)
+    if os.name == "nt":
+        import shutil
+
+        raw = shutil.which(name, path=search_path)
+    else:
+        raw = _which_posix(name, search_path)
     if not raw:
         return None
     cand = Path(raw)
@@ -481,6 +500,7 @@ def _active_https_proxy() -> str | None:
 
 
 def _probe_python_min_version(cand: Path, min_version: tuple[int, int] = (3, 11)) -> bool:
+    import subprocess
 
     try:
         proc = subprocess.run(
@@ -590,7 +610,13 @@ def _check_free_disk_bytes(target: Path) -> int:
             break
         probe = probe.parent
     try:
-        free = int(shutil.disk_usage(probe).free)
+        if os.name != "nt" and hasattr(os, "statvfs"):
+            vfs = os.statvfs(probe)
+            free = int(vfs.f_bavail * vfs.f_frsize)
+        else:
+            import shutil
+
+            free = int(shutil.disk_usage(probe).free)
     except TimeoutError:
         raise
     except OSError as exc:
@@ -625,8 +651,6 @@ def _detect_gh_hosts_readonly(plat: str) -> bool:
 
 
 def _read_saved_channel_url(config_home: Path) -> str | None:
-    import urllib.parse
-
     cfg = config_home / "config.json"
     try:
         try:
@@ -641,6 +665,8 @@ def _read_saved_channel_url(config_home: Path) -> str | None:
         saved = parsed["channel_url"]
         if not isinstance(saved, str) or not saved.strip():
             raise ValueError("channel_url must be a nonempty URL")
+        import urllib.parse
+
         url = urllib.parse.urlsplit(saved.strip())
         if not ((url.scheme == "https" and url.hostname) or (url.scheme == "file" and url.path)):
             raise ValueError("channel_url must use HTTPS or file")
@@ -1124,6 +1150,8 @@ def _lookup_sha256sum_standalone(entries: dict[str, str], filename: str) -> str 
 
 
 def _win_k32_lock_fns() -> tuple[Any, Any]:
+    import ctypes
+
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.LockFileEx.argtypes = [
         ctypes.c_void_p,
@@ -1145,23 +1173,29 @@ def _win_k32_lock_fns() -> tuple[Any, Any]:
     return k32.LockFileEx, k32.UnlockFileEx
 
 
-class _WinOverlapped(ctypes.Structure):
-    _fields_ = [
-        ("Internal", ctypes.c_void_p),
-        ("InternalHigh", ctypes.c_void_p),
-        ("Offset", ctypes.c_uint32),
-        ("OffsetHigh", ctypes.c_uint32),
-        ("hEvent", ctypes.c_void_p),
-    ]
+def _win_overlapped(offset: int) -> Any:
+    import ctypes
+
+    class _WinOverlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    return _WinOverlapped(Offset=offset)
 
 
 def _try_standalone_lock(fd: int, *, generation: bool = False) -> bool:
     if _is_nt_platform():
+        import ctypes
         import msvcrt
 
         lock_fn, _ = _win_k32_lock_fns()
         offset, length = _WIN_GENERATION_LOCK_RANGE if generation else _WIN_FILE_LOCK_RANGE
-        overlapped = _WinOverlapped(Offset=offset)
+        overlapped = _win_overlapped(offset)
         if lock_fn(msvcrt.get_osfhandle(fd), 3, 0, length, 0, ctypes.byref(overlapped)):
             return True
         error = ctypes.get_last_error()
@@ -1220,11 +1254,12 @@ def _acquire_standalone_lock(lock_path: Path, *, timeout_s: float = 0.0) -> int:
 def _release_standalone_lock(fd: int, *, generation: bool = False) -> None:
     try:
         if _is_nt_platform():
+            import ctypes
             import msvcrt
 
             _, unlock_fn = _win_k32_lock_fns()
             offset, length = _WIN_GENERATION_LOCK_RANGE if generation else _WIN_FILE_LOCK_RANGE
-            overlapped = _WinOverlapped(Offset=offset)
+            overlapped = _win_overlapped(offset)
             if not unlock_fn(msvcrt.get_osfhandle(fd), 0, length, 0, ctypes.byref(overlapped)):
                 raise ctypes.WinError(ctypes.get_last_error())
         else:
@@ -1239,6 +1274,7 @@ def _open_retirement_lock(path: Path) -> int:
     if not _is_nt_platform():
         return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
 
+    import ctypes
     import msvcrt
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1297,6 +1333,8 @@ def _collect_standalone_slots(runtimes: Path, trash: Path, protected: set[str | 
             os.rename(slot, retired)
     trash_path = Path(to_win_extended_path(trash))
     if trash_path.exists():
+        import shutil
+
         shutil.rmtree(trash_path)
 
 
@@ -1804,6 +1842,8 @@ def _ingest_corpora_standalone(archive_path: Path, data_home: Path, expected_sha
                 raise
         except BaseException:
             if os.path.exists(to_win_extended_path(stage)):
+                import shutil
+
                 shutil.rmtree(to_win_extended_path(stage), ignore_errors=True)
             raise
     else:
@@ -1823,6 +1863,7 @@ def _ingest_corpora_standalone(archive_path: Path, data_home: Path, expected_sha
 
 
 def _warm_kb_snapshot_standalone(python_bin: Path, data_home: Path, env: dict[str, str]) -> bool:
+    import subprocess
     """Warm `<data_home>/kb/snapshots/` index via installed runtime (non-fatal with warning on failure)."""
 
     warm_env = dict(env)
@@ -2102,10 +2143,20 @@ def _read_standalone_pointers(path: Path) -> dict[str, Any] | None:
         raise _InstallCliError(f"Invalid runtime pointers at {path}: {exc}", error_code="CONFIG_CORRUPT") from exc
 
 
-class _WheelSet(NamedTuple):
-    platform: str
-    python_abi: str
-    wheel_set_sha256: str
+class _WheelSet:
+    __slots__ = ("platform", "python_abi", "wheel_set_sha256")
+
+    def __init__(self, platform: str, python_abi: str, wheel_set_sha256: str) -> None:
+        self.platform = platform
+        self.python_abi = python_abi
+        self.wheel_set_sha256 = wheel_set_sha256
+
+    def _asdict(self) -> dict[str, str]:
+        return {
+            "platform": self.platform,
+            "python_abi": self.python_abi,
+            "wheel_set_sha256": self.wheel_set_sha256,
+        }
 
 
 def _file_sha256(path: Path) -> str:
@@ -2152,6 +2203,8 @@ def _standalone_wheel_set(
     platform_key = f"{plat}-{'x86_64' if arch == 'amd64' else arch or 'unknown'}"
     abi = f"py{sys.version_info.major}{sys.version_info.minor}"
     if not python.samefile(sys.executable):
+        import subprocess
+
         proc = subprocess.run(
             [str(python), "-I", "-c", "import sys; print('py%d%d' % sys.version_info[:2])"],
             capture_output=True, text=True, timeout=5.0, creationflags=_win_creationflags(),
@@ -2209,6 +2262,7 @@ def _register_standalone_hosts(
     hosts: list[str], python: str, data_home: Path, signed_python: Path, surface: str, env: dict[str, str],
     *, requested: tuple[str, ...],
 ) -> tuple[list[dict[str, Any]], str | None]:
+    import subprocess
 
     if not hosts:
         return [], None
@@ -2253,6 +2307,8 @@ def _run_standalone_install(opts: dict[str, Any], started: float) -> tuple[int, 
     import hashlib
     import re
     import shlex
+    import shutil
+    import subprocess
     import tempfile
     import urllib.parse
     from datetime import datetime, timezone
@@ -2866,14 +2922,24 @@ def main(argv: list[str] | None = None) -> int:
 
         # Always execute the standalone slot builder directly so an older mindie_agent
         # checkout in CWD or ambient site-packages can never hijack an upgrade.
-        rc, payload = _run_standalone_install(opts, started)
+        import subprocess
+
+        try:
+            rc, payload = _run_standalone_install(opts, started)
+        except subprocess.SubprocessError as exc:
+            return _write_install_error(
+                _InstallCliError(
+                    str(exc), exit_code=1, error_code=type(exc).__name__, winerror=getattr(exc, "winerror", None),
+                ),
+                as_json=opts["json"],
+            )
     except _InstallCliError as exc:
         return _write_install_error(exc, as_json=opts["json"])
     except TimeoutError as exc:
         return _write_install_error(
             _InstallCliError(str(exc), exit_code=1, error_code="TimeoutError"), as_json=opts["json"],
         )
-    except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, ImportError) as exc:
         return _write_install_error(
             _InstallCliError(
                 str(exc), exit_code=1, error_code=type(exc).__name__, winerror=getattr(exc, "winerror", None),

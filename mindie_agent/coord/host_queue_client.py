@@ -73,6 +73,7 @@ from mindie_agent.coord.lease_index import (
     LeaseIndexEntry,
     lookup_lease_entry,
     mark_lease_released,
+    reconcile_host_leases,
     update_lease_expiry,
     upsert_lease_entry,
 )
@@ -109,7 +110,9 @@ __all__ = (
     "HostQueuePayload",
     "HostQueueTransport",
     "LocalHostQueueTransport",
+    "ObservedStatusResponse",
     "SshHostQueueTransport",
+    "StatusObservationProvenance",
     "SubreaperBridge",
     "build_lease_attachment",
     "build_subreaper_exit_hook",
@@ -118,6 +121,42 @@ __all__ = (
     "remote_script_path",
     "validate_user_env",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class StatusObservationProvenance:
+    """Immutable query scope and request-start timestamp bound to one status snapshot."""
+
+    host_alias: str
+    host_state_dir: str
+    lease_id: str | None
+    active_only: bool
+    observed_at: datetime
+
+    def __post_init__(self) -> None:
+        if not self.host_alias.strip() or not self.host_state_dir.strip():
+            raise ValueError("host_alias and host_state_dir must be non-empty")
+        if self.lease_id is not None and not self.lease_id.strip():
+            raise ValueError("lease_id must be non-empty when provided")
+        if self.lease_id is not None and self.active_only:
+            raise ValueError("active_only cannot be combined with a single-lease status scope")
+        if self.observed_at.tzinfo is None or self.observed_at.utcoffset() != UTC.utcoffset(self.observed_at):
+            raise ValueError("observed_at must be expressed in UTC")
+
+
+class ObservedStatusResponse(dict[str, Any]):
+    """Wire-identical HostQueue status dict carrying immutable observation provenance."""
+
+    __slots__ = ("observation_provenance",)
+
+    def __init__(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        provenance: StatusObservationProvenance,
+    ) -> None:
+        super().__init__(payload)
+        self.observation_provenance: StatusObservationProvenance = provenance
 
 _MAX_REMOTE_SCRIPT_BYTES = 96 * 1024
 _CACHE_MISS_EXIT_CODE = 42
@@ -951,9 +990,18 @@ def _receipt_from_wire(
             container_name=lease.get("container_name"),
             host_state_dir=host_state_dir,
         )
-    heartbeat = lease.get("last_heartbeat_at")
-    if heartbeat is not None and (type(heartbeat) not in (float, int) or not math.isfinite(heartbeat)):
-        raise invalid("last_heartbeat_at")
+    raw_heartbeat = lease.get("last_heartbeat_at")
+    if raw_heartbeat is None:
+        heartbeat: str | None = None
+    else:
+        if type(raw_heartbeat) not in (float, int) or not math.isfinite(raw_heartbeat):
+            raise invalid("last_heartbeat_at")
+        try:
+            heartbeat = _iso_from_epoch(raw_heartbeat)
+        except TimeoutError:
+            raise
+        except (ValueError, OverflowError, OSError) as exc:
+            raise invalid("last_heartbeat_at") from exc
     evidence = lease.get("busy_evidence")
     busy_evidence = None
     if evidence is not None:
@@ -1032,6 +1080,8 @@ class HostQueueClient:
     def _record_index_acquired(self, receipt: LeaseReceipt) -> LeaseReceipt:
         if not receipt.lease_id or receipt.state in ("released", "expired"):
             return receipt
+        owner_val = receipt.owner.strip() or None
+        container_val = (receipt.container.strip() or None) if isinstance(receipt.container, str) else None
         try:
             upsert_lease_entry(
                 LeaseIndexEntry(
@@ -1046,6 +1096,8 @@ class HostQueueClient:
                     expires_at=receipt.expires_at,
                     state=receipt.state,
                     last_heartbeat_at=receipt.last_heartbeat_at,
+                    owner=owner_val,
+                    container_name=container_val,
                 ),
                 data_home=self._data_home,
             )
@@ -1065,6 +1117,8 @@ class HostQueueClient:
     def _record_index_expiry(self, receipt: LeaseReceipt) -> LeaseReceipt:
         if not receipt.lease_id:
             return receipt
+        owner_val = receipt.owner.strip() or None
+        container_val = (receipt.container.strip() or None) if isinstance(receipt.container, str) else None
         try:
             update_lease_expiry(
                 receipt.lease_id,
@@ -1076,6 +1130,8 @@ class HostQueueClient:
                 state=receipt.state,
                 last_heartbeat_at=receipt.last_heartbeat_at,
                 npu_ids=receipt.allowed_phy_ids,
+                owner=owner_val,
+                container_name=container_val,
                 data_home=self._data_home,
             )
             self.last_index_warning = None
@@ -1094,10 +1150,18 @@ class HostQueueClient:
     def _record_index_released(self, receipt: LeaseReceipt) -> LeaseReceipt:
         if not receipt.lease_id:
             return receipt
+        owner_val = receipt.owner.strip() or None
+        container_val = (receipt.container.strip() or None) if isinstance(receipt.container, str) else None
         try:
             mark_lease_released(
-                receipt.lease_id, coordination_epoch=receipt.coordination_epoch, fence_token=receipt.fence_token,
-                host_alias=receipt.host_alias, host_state_dir=self._host_state_dir, state=receipt.state,
+                receipt.lease_id,
+                coordination_epoch=receipt.coordination_epoch,
+                fence_token=receipt.fence_token,
+                host_alias=receipt.host_alias,
+                host_state_dir=self._host_state_dir,
+                state=receipt.state,
+                owner=owner_val,
+                container_name=container_val,
                 data_home=self._data_home,
             )
             self.last_index_warning = None
@@ -1208,12 +1272,23 @@ class HostQueueClient:
             body["lease_id"] = lease_id
         elif active_only:
             body["active_only"] = True
+        started_at = datetime.now(tz=UTC)
         status = self._rpc(machine, "status", body, timeout_s=timeout_s)
         self._verify_queue_directory(status)
         if status["ok"]:
             rows = status.get("leases")
             if not isinstance(rows, list) or any(not isinstance(item, dict) for item in rows):
                 raise HostQueueError("host_queue_invalid_response", "Lease status requires a list of queue rows")
+            return ObservedStatusResponse(
+                status,
+                provenance=StatusObservationProvenance(
+                    host_alias=machine.alias,
+                    host_state_dir=self._host_state_dir,
+                    lease_id=lease_id,
+                    active_only=active_only and lease_id is None,
+                    observed_at=started_at,
+                ),
+            )
         return status
 
     def _verify_queue_directory(self, response: Mapping[str, Any]) -> None:
@@ -1253,19 +1328,97 @@ class HostQueueClient:
     def record_observed_disposition(self, receipt: LeaseReceipt) -> LeaseReceipt:
         if receipt.resources_released:
             return self._record_index_released(receipt)
-        if receipt.state in ("active", "orphaned_busy"):
+        if receipt.state in ("queued", "active", "orphaned_busy"):
             return self._record_index_expiry(receipt)
         return receipt
 
-    def project_status(self, host: str, response: Mapping[str, Any]) -> None:
-        """Project the observed queue state for locally indexed leases."""
+    def project_status(
+        self,
+        host: str,
+        response: Mapping[str, Any],
+        *,
+        lease_id: str | None = None,
+        observed_before: datetime | None = None,
+    ) -> None:
+        """Project observed queue state and reconcile absent locally indexed leases."""
         rec = self._resolve_machine(host)
+        if "ok" not in response or response["ok"] is not True:
+            return
+        if "host_state_dir" in response and response["host_state_dir"] != self._host_state_dir:
+            record_degraded(
+                "leases_index_reconcile_scope_mismatch",
+                f"host={rec.alias}: status host_state_dir mismatch",
+            )
+            return
+        provenance = (
+            response.observation_provenance
+            if isinstance(response, ObservedStatusResponse)
+            else None
+        )
+        if provenance is not None and (
+            provenance.host_alias != rec.alias or provenance.host_state_dir != self._host_state_dir
+        ):
+            record_degraded(
+                "leases_index_reconcile_scope_mismatch",
+                f"host={rec.alias}: status provenance host={provenance.host_alias} dir={provenance.host_state_dir}",
+            )
+            return
+
+        live_ids: set[str] = set()
         for item in response["leases"]:
-            if item.get("state") in ("active", "orphaned_busy", "released", "expired"):
+            item_state = item.get("state")
+            if item_state in ("queued", "active", "orphaned_busy", "released", "expired"):
                 receipt = _receipt_from_wire(
                     rec, response.get("coordination_epoch"), item, host_state_dir=self._host_state_dir,
                 )
+                if receipt.state in ("queued", "active", "orphaned_busy"):
+                    live_ids.add(receipt.lease_id)
                 self.record_observed_disposition(receipt)
+
+        if provenance is None:
+            record_degraded(
+                "leases_index_reconcile_missing_provenance",
+                f"host={rec.alias}: absence reconciliation requires ObservedStatusResponse provenance",
+            )
+            return
+        if provenance.lease_id != lease_id:
+            record_degraded(
+                "leases_index_reconcile_scope_mismatch",
+                f"host={rec.alias}: query_lease_id={provenance.lease_id!r} projection_lease_id={lease_id!r}",
+            )
+            return
+        if observed_before is not None:
+            if observed_before.tzinfo is None or observed_before.utcoffset() != UTC.utcoffset(observed_before):
+                record_degraded(
+                    "leases_index_reconcile_invalid_timestamp",
+                    f"host={rec.alias}: observed_before must be expressed in UTC",
+                )
+                return
+            boundary = min(observed_before, provenance.observed_at)
+        else:
+            boundary = provenance.observed_at
+
+        raw_epoch = response.get("coordination_epoch")
+        valid_epoch = isinstance(raw_epoch, str) and bool(raw_epoch.strip()) and raw_epoch != "auto"
+        uninitialized = response.get("initialized") is False and raw_epoch is None
+        if not (valid_epoch or uninitialized):
+            return
+        try:
+            reconcile_host_leases(
+                host_alias=rec.alias,
+                host_state_dir=self._host_state_dir,
+                coordination_epoch=raw_epoch if valid_epoch else None,
+                live_lease_ids=live_ids,
+                only_lease_id=lease_id,
+                observed_before=boundary,
+                data_home=self._data_home,
+            )
+        except TimeoutError:
+            raise
+        except LockContentionError as exc:
+            record_degraded("leases_index_lock_contended", f"host={rec.alias}: {exc}")
+        except (OSError, StateCorruptError, ValueError) as exc:
+            record_degraded("leases_index_reconcile_failed", f"host={rec.alias}: {exc}")
 
     def ensure_helper_deployed(
         self,

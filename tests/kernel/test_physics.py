@@ -218,8 +218,14 @@ def test_standalone_requires_a_matching_record(kind, floor):
 def test_two_distinct_modeled_schedules_and_one_nonserial_choice():
     winner = ScheduleCandidate("one", StrategyKind.PIPELINE, 20, 26, 0.41, ScheduleStatus.SELECTED, "local flags")
     loser = ScheduleCandidate("two", StrategyKind.SERIAL, 20, 51, 0, ScheduleStatus.REJECTED, "grid waits")
+    near_tie = ScheduleCandidate(
+        "three", StrategyKind.PERSISTENT, 20, 26.2, 0.40, ScheduleStatus.CANDIDATE,
+        "discriminating_probe: within simplified model resolution",
+    )
     assert evaluate_schedules((winner, loser)).code == GateCode.PASS
-    for rows in ((), (winner,), (winner, replace(loser, schedule_id="one")),
+    assert evaluate_schedules((winner, near_tie)).code == GateCode.PASS
+    for rows in ((), (winner,), (near_tie, replace(near_tie, schedule_id="four", strategy_kind=StrategyKind.SPLIT_KV)),
+                 (winner, replace(loser, schedule_id="one")),
                  (winner, replace(winner, schedule_id="alias", status=ScheduleStatus.LOSER)),
                  (winner, replace(loser, status=ScheduleStatus.SELECTED)),
                  (replace(winner, strategy_kind=StrategyKind.SERIAL), loser),

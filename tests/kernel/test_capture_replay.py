@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
 import pickle
 import random
+import struct
 import sys
 import time
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,18 +33,225 @@ import pytest
 from mindie_agent.kernel.target_kit.capture_replay import (
     CAPTURE_MANIFEST_SCHEMA,
     CaptureAdapter,
+    CaptureCompletenessReport,
     CapturedCallRecord,
     CaptureManifest,
+    SubgraphCaptureContract,
     TensorMeta,
     _load_artifact_data,
     analyze_routing_histogram,
     capture_module_calls,
     compare_logits_k3,
     evaluate_prefill_vs_decode_k3_kl,
+    grouped_moe_contract,
+    indexed_sparse_attention_contract,
     load_captured_manifest,
     main,
     replay_captured_call,
+    stateful_recurrence_contract,
+    verify_capture_completeness,
 )
+
+_DTYPE_ITEMSIZE: dict[str, int] = {
+    "torch.float32": 4,
+    "torch.float16": 2,
+    "torch.bfloat16": 2,
+    "torch.float64": 8,
+    "torch.int8": 1,
+    "torch.uint8": 1,
+    "torch.int16": 2,
+    "torch.int32": 4,
+    "torch.int64": 8,
+    "torch.bool": 1,
+}
+
+
+class _PureStorageMarker:
+    """Marker representing a 1D CPU uint8 tensor storage for pure-Python PyTorch ZIP serialization."""
+
+    def __init__(self, key: str, data: bytes) -> None:
+        self.key = key
+        self.data = data
+
+
+def _emit_pytorch_protocol2_obj(out: io.BytesIO, obj: Any) -> None:
+    """Emit authentic protocol-2 pickle opcodes (including PyTorch storage tensors) without importing torch."""
+    if isinstance(obj, _PureStorageMarker):
+        nbytes = len(obj.data)
+        key_bytes = obj.key.encode("utf-8")
+        out.write(b"ctorch._utils\n_rebuild_tensor_v2\n(")
+        out.write(b"(")
+        out.write(b"X" + struct.pack("<I", 7) + b"storage")
+        out.write(b"ctorch\nByteStorage\n")
+        out.write(b"X" + struct.pack("<I", len(key_bytes)) + key_bytes)
+        out.write(b"X" + struct.pack("<I", 3) + b"cpu")
+        out.write(b"J" + struct.pack("<i", nbytes))
+        out.write(b"tQ")
+        out.write(b"K\x00")
+        out.write(b"J" + struct.pack("<i", nbytes) + b"\x85")
+        out.write(b"K\x01\x85")
+        out.write(b"\x89")
+        out.write(b"ccollections\nOrderedDict\n)R")
+        out.write(b"tR")
+        return
+    if obj is None:
+        out.write(b"N")
+        return
+    if type(obj) is bool:
+        out.write(b"\x88" if obj else b"\x89")
+        return
+    if type(obj) is int:
+        if -2147483648 <= obj <= 2147483647:
+            out.write(b"J" + struct.pack("<i", obj))
+        else:
+            out.write(b"I" + str(obj).encode("ascii") + b"\n")
+        return
+    if type(obj) is float:
+        out.write(b"G" + struct.pack(">d", obj))
+        return
+    if type(obj) is str:
+        raw = obj.encode("utf-8")
+        out.write(b"X" + struct.pack("<I", len(raw)) + raw)
+        return
+    if type(obj) is tuple:
+        if not obj:
+            out.write(b")")
+            return
+        out.write(b"(")
+        for item in obj:
+            _emit_pytorch_protocol2_obj(out, item)
+        out.write(b"t")
+        return
+    if type(obj) is list:
+        out.write(b"]")
+        if obj:
+            out.write(b"(")
+            for item in obj:
+                _emit_pytorch_protocol2_obj(out, item)
+            out.write(b"e")
+        return
+    if type(obj) is dict:
+        out.write(b"}")
+        if obj:
+            out.write(b"(")
+            for k, v in obj.items():
+                _emit_pytorch_protocol2_obj(out, k)
+                _emit_pytorch_protocol2_obj(out, v)
+            out.write(b"u")
+        return
+    raise TypeError(f"unsupported payload helper type: {type(obj).__name__}")
+
+
+def _dumps_pytorch_protocol2(obj: Any) -> bytes:
+    buf = io.BytesIO()
+    buf.write(b"\x80\x02")
+    _emit_pytorch_protocol2_obj(buf, obj)
+    buf.write(b".")
+    return buf.getvalue()
+
+
+def _tensor_entry_from_meta(meta: TensorMeta, storage_id: int | None) -> dict[str, Any]:
+    return {
+        "__mindie_captured_tensor__": True,
+        "storage_id": storage_id,
+        "storage_offset": meta.storage_offset,
+        "shape": list(meta.shape),
+        "stride": list(meta.stride),
+        "dtype": meta.dtype,
+        "device": meta.device,
+        "is_contiguous": meta.is_contiguous,
+    }
+
+
+def _insert_dotted_key(target: dict[str, Any], dotted: str, value: Any) -> None:
+    parts = dotted.split(".")
+    cur = target
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def _write_pytorch_capture_zip(
+    path: Path,
+    *,
+    call_index: int,
+    module_name: str,
+    kwargs_metas: tuple[TensorMeta, ...] = (),
+    input_metas: tuple[TensorMeta, ...] = (),
+    output_metas: tuple[TensorMeta, ...] = (),
+    metadata_values: Mapping[str, Any] | None = None,
+    extra_opaque_kwarg: tuple[str, str] | None = None,
+) -> tuple[str, str]:
+    """Write a genuine torch.load(weights_only=True)-compatible capture ZIP archive without importing torch."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    storages: list[_PureStorageMarker] = []
+    output_storages: list[_PureStorageMarker] = []
+    blob_map: dict[str, bytes] = {}
+    key_counter = 0
+
+    def _alloc_storage(meta: TensorMeta, target_list: list[_PureStorageMarker]) -> int | None:
+        nonlocal key_counter
+        if meta.numel == 0:
+            return None
+        elem_size = _DTYPE_ITEMSIZE[meta.dtype]
+        max_elem = meta.storage_offset + sum((sz - 1) * st for sz, st in zip(meta.shape, meta.stride, strict=True))
+        req_bytes = (max_elem + 1) * elem_size
+        key = str(key_counter)
+        key_counter += 1
+        raw = bytes([0]) * req_bytes
+        blob_map[key] = raw
+        sid = len(target_list)
+        target_list.append(_PureStorageMarker(key, raw))
+        return sid
+
+    args_payload: list[Any] = []
+    for meta in input_metas:
+        sid = _alloc_storage(meta, storages)
+        args_payload.append(_tensor_entry_from_meta(meta, sid))
+
+    kwargs_payload: dict[str, Any] = {}
+    for meta in kwargs_metas:
+        sid = _alloc_storage(meta, storages)
+        _insert_dotted_key(kwargs_payload, meta.name, _tensor_entry_from_meta(meta, sid))
+    if metadata_values is not None:
+        for mkey, mval in metadata_values.items():
+            _insert_dotted_key(kwargs_payload, mkey, mval)
+    if extra_opaque_kwarg is not None:
+        op_name, op_type = extra_opaque_kwarg
+        _insert_dotted_key(kwargs_payload, op_name, {"__mindie_captured_opaque__": True, "type": op_type})
+
+    outputs_payload: Any
+    if len(output_metas) == 1 and output_metas[0].name == "out":
+        sid = _alloc_storage(output_metas[0], output_storages)
+        outputs_payload = _tensor_entry_from_meta(output_metas[0], sid)
+    else:
+        outputs_payload = [
+            _tensor_entry_from_meta(meta, _alloc_storage(meta, output_storages)) for meta in output_metas
+        ]
+
+    payload_obj = {
+        "schema_version": CAPTURE_MANIFEST_SCHEMA,
+        "call_index": call_index,
+        "module_name": module_name,
+        "storages": storages,
+        "output_storages": output_storages,
+        "args": tuple(args_payload),
+        "kwargs": kwargs_payload,
+        "outputs": outputs_payload,
+    }
+    pkl_bytes = _dumps_pytorch_protocol2(payload_obj)
+    prefix = path.stem
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(f"{prefix}/version", b"3\n")
+        zf.writestr(f"{prefix}/byteorder", b"little")
+        zf.writestr(f"{prefix}/data.pkl", pkl_bytes)
+        for key, raw in blob_map.items():
+            zf.writestr(f"{prefix}/data/{key}", raw)
+    return path.name, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _write_real_manifest(
@@ -582,6 +792,860 @@ def test_capture_adapter_protocol_and_storage_offset_meta() -> None:
     assert "torch_npu" not in sys.modules
 
 
+@pytest.mark.tier0
+def test_subgraph_capture_completeness_contracts_and_remediation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import mindie_agent.kernel.target_kit as tk
+
+    # Verify target_kit public re-exports stay lazy and torch-free.
+    assert tk.SubgraphCaptureContract is SubgraphCaptureContract
+    assert tk.CaptureCompletenessReport is CaptureCompletenessReport
+    assert tk.verify_capture_completeness is verify_capture_completeness
+    assert tk.indexed_sparse_attention_contract is indexed_sparse_attention_contract
+    assert tk.grouped_moe_contract is grouped_moe_contract
+    assert tk.stateful_recurrence_contract is stateful_recurrence_contract
+
+    # 1. Generic preset contract factories round-trip cleanly and stay model-agnostic.
+    sparse_contract = indexed_sparse_attention_contract()
+    moe_contract = grouped_moe_contract()
+    rec_contract = stateful_recurrence_contract()
+    assert sparse_contract.name == "indexed_sparse_attention"
+    assert moe_contract.name == "grouped_moe"
+    assert rec_contract.name == "stateful_recurrence"
+    assert SubgraphCaptureContract.from_dict(sparse_contract.to_dict()) == sparse_contract
+
+    def _meta(name: str, shape: tuple[int, ...] = (4, 8)) -> TensorMeta:
+        numel = 1
+        for d in shape:
+            numel *= d
+        stride = (shape[1], 1) if len(shape) == 2 else (1,)
+        return TensorMeta(name, shape, stride, "torch.bfloat16", "npu:0", True, numel, numel * 2)
+
+    # 2. Incomplete capture: downstream sparse attention tensors present, upstream indexing tensors missing!
+    partial_record = CapturedCallRecord(
+        call_index=0,
+        module_name="sparse_attn_block",
+        inputs=(_meta("q"), _meta("k"), _meta("v"), _meta("compact")),
+        kwargs_meta=(_meta("attn_meta.page_table"),),
+        outputs=(_meta("out"),),
+        payload_file=None,
+        payload_sha256=None,
+        phase="decode",
+        metadata_keys=("seq_lens", "block_size", "topk"),
+    )
+    partial_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="sparse_attn_partial",
+        module_class="engine.attention.SparseAttention",
+        calls=(partial_record,),
+    )
+    partial_path = tmp_path / "partial_cap" / "capture_manifest.json"
+    partial_path.parent.mkdir(parents=True)
+    partial_path.write_text(json.dumps(partial_manifest.to_dict(), indent=2), encoding="utf-8")
+
+    rep_partial = verify_capture_completeness(partial_path.parent, sparse_contract)
+    assert rep_partial.complete is False
+    assert rep_partial.contract_name == "indexed_sparse_attention"
+    assert rep_partial.present_inputs == ("q", "k", "v", "page_table")
+    assert rep_partial.missing_inputs == ("index_q", "index_k_compressed", "index_scales")
+    assert rep_partial.missing_metadata == ()
+    assert rep_partial.covered_phases == ("decode",)
+    assert rep_partial.missing_phases == ("prefill",)
+    assert rep_partial.opaque_blockers == ()
+    assert any("index_q" in msg and "index_k_compressed" in msg and "index_scales" in msg for msg in rep_partial.remediation)
+    assert any("prefill" in msg for msg in rep_partial.remediation)
+
+    # 3a. Payload-free multi-phase capture (save_tensors=False) has inventory_complete=True
+    #     but MUST FAIL replay_ready and complete under default require_payloads=True (P0-3).
+    no_payload_decode = CapturedCallRecord(
+        call_index=0,
+        module_name="sparse_attn_full",
+        inputs=(
+            _meta("q"),
+            _meta("k"),
+            _meta("v"),
+            _meta("compact"),
+            _meta("indexer.index_q"),
+            _meta("indexer.index_k_compressed"),
+            _meta("indexer.index_scales"),
+        ),
+        kwargs_meta=(_meta("meta.page_table"), _meta("meta.seq_lens", (4,))),
+        outputs=(_meta("out"),),
+        payload_file=None,
+        payload_sha256=None,
+        phase="decode",
+        metadata_keys=("meta.block_size", "meta.topk"),
+    )
+    no_payload_prefill = CapturedCallRecord(
+        call_index=1,
+        module_name="sparse_attn_full",
+        inputs=no_payload_decode.inputs,
+        kwargs_meta=no_payload_decode.kwargs_meta,
+        outputs=no_payload_decode.outputs,
+        payload_file=None,
+        payload_sha256=None,
+        phase="prefill",
+        metadata_keys=no_payload_decode.metadata_keys,
+    )
+    no_payload_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="sparse_attn_no_payload",
+        module_class="engine.attention.SparseAttention",
+        calls=(no_payload_decode, no_payload_prefill),
+    )
+    no_payload_path = tmp_path / "no_payload_cap" / "manifest.json"
+    no_payload_path.parent.mkdir(parents=True)
+    no_payload_path.write_text(json.dumps(no_payload_manifest.to_dict(), indent=2), encoding="utf-8")
+
+    for source in (no_payload_manifest, no_payload_manifest.to_dict(), no_payload_path):
+        rep_no_pay = verify_capture_completeness(source, sparse_contract)
+        assert rep_no_pay.inventory_complete is True
+        assert rep_no_pay.replay_ready is False
+        assert rep_no_pay.complete is False
+        assert rep_no_pay.missing_inputs == ()
+        assert rep_no_pay.missing_metadata == ()
+        assert rep_no_pay.covered_phases == ("decode", "prefill")
+        assert rep_no_pay.missing_phases == ()
+        assert rep_no_pay.replayable_phases == ()
+        assert rep_no_pay.unreplayable_phases == ("decode", "prefill")
+        assert len(rep_no_pay.payload_blockers) == 2
+        assert any("save_tensors=True" in msg for msg in rep_no_pay.remediation)
+
+    rep_inv_only = verify_capture_completeness(no_payload_path, sparse_contract, require_payloads=False)
+    assert rep_inv_only.inventory_complete is True
+    assert rep_inv_only.replay_ready is False
+    assert rep_inv_only.complete is True
+
+    # 3b. Plain ASCII byte strings with matching SHA-256 MUST FAIL replay_ready and complete (P0-3)!
+    fake_dir = tmp_path / "fake_bytes_cap"
+    fake_dir.mkdir(parents=True)
+    dec_bytes = b"decode-verified-payload-bytes"
+    pre_bytes = b"prefill-verified-payload-bytes"
+    (fake_dir / "call_000.pt").write_bytes(dec_bytes)
+    (fake_dir / "call_001.pt").write_bytes(pre_bytes)
+    fake_decode = CapturedCallRecord(
+        call_index=0,
+        module_name="sparse_attn_full",
+        inputs=no_payload_decode.inputs,
+        kwargs_meta=no_payload_decode.kwargs_meta,
+        outputs=no_payload_decode.outputs,
+        payload_file="call_000.pt",
+        payload_sha256=hashlib.sha256(dec_bytes).hexdigest(),
+        phase="decode",
+        metadata_keys=no_payload_decode.metadata_keys,
+    )
+    fake_prefill = CapturedCallRecord(
+        call_index=1,
+        module_name="sparse_attn_full",
+        inputs=no_payload_decode.inputs,
+        kwargs_meta=no_payload_decode.kwargs_meta,
+        outputs=no_payload_decode.outputs,
+        payload_file="call_001.pt",
+        payload_sha256=hashlib.sha256(pre_bytes).hexdigest(),
+        phase="prefill",
+        metadata_keys=no_payload_decode.metadata_keys,
+    )
+    fake_path = fake_dir / "manifest.json"
+    fake_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="sparse_attn_fake_bytes",
+        module_class="engine.attention.SparseAttention",
+        calls=(fake_decode, fake_prefill),
+        manifest_path=str(fake_path),
+    )
+    fake_path.write_text(json.dumps(fake_manifest.to_dict(), indent=2), encoding="utf-8")
+
+    rep_fake_bytes = verify_capture_completeness(fake_path, sparse_contract)
+    assert rep_fake_bytes.inventory_complete is True
+    assert rep_fake_bytes.replay_ready is False
+    assert rep_fake_bytes.complete is False
+    assert rep_fake_bytes.payload_schema_verified is False
+    assert rep_fake_bytes.unreplayable_phases == ("decode", "prefill")
+    assert any("invalid_payload_format:call_000.pt" in msg for msg in rep_fake_bytes.payload_blockers)
+    assert any("invalid_payload_format:call_001.pt" in msg for msg in rep_fake_bytes.payload_blockers)
+    assert main(["manifest", str(fake_path), "--contract", "indexed_sparse_attention", "--json"]) == 1
+    cli_fake = json.loads(capsys.readouterr().out)
+    assert cli_fake["completeness"]["replay_ready"] is False
+    assert cli_fake["completeness"]["complete"] is False
+
+    # 3c. Complete multi-phase capture WITH valid PyTorch ZIP payloads + matching SHA-256 passes replay_ready!
+    full_dir = tmp_path / "full_cap"
+    full_dir.mkdir(parents=True)
+    full_kw_metas = (
+        _meta("compact"),
+        _meta("indexer.index_k_compressed"),
+        _meta("indexer.index_q"),
+        _meta("indexer.index_scales"),
+        _meta("k"),
+        _meta("meta.page_table"),
+        _meta("meta.seq_lens", (4,)),
+        _meta("q"),
+        _meta("v"),
+    )
+    full_out_metas = (_meta("out"),)
+    full_meta_vals = {"meta.block_size": 16, "meta.topk": 2048}
+    dec_file, dec_sha = _write_pytorch_capture_zip(
+        full_dir / "call_000.pt",
+        call_index=0,
+        module_name="sparse_attn_full",
+        kwargs_metas=full_kw_metas,
+        output_metas=full_out_metas,
+        metadata_values=full_meta_vals,
+    )
+    pre_file, pre_sha = _write_pytorch_capture_zip(
+        full_dir / "call_001.pt",
+        call_index=1,
+        module_name="sparse_attn_full",
+        kwargs_metas=full_kw_metas,
+        output_metas=full_out_metas,
+        metadata_values=full_meta_vals,
+    )
+    full_decode = CapturedCallRecord(
+        call_index=0,
+        module_name="sparse_attn_full",
+        inputs=(),
+        kwargs_meta=full_kw_metas,
+        outputs=full_out_metas,
+        payload_file=dec_file,
+        payload_sha256=dec_sha,
+        phase="decode",
+        metadata_keys=("meta.block_size", "meta.topk"),
+    )
+    full_prefill = CapturedCallRecord(
+        call_index=1,
+        module_name="sparse_attn_full",
+        inputs=(),
+        kwargs_meta=full_kw_metas,
+        outputs=full_out_metas,
+        payload_file=pre_file,
+        payload_sha256=pre_sha,
+        phase="prefill",
+        metadata_keys=("meta.block_size", "meta.topk"),
+    )
+    full_path = full_dir / "manifest.json"
+    full_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="sparse_attn_full",
+        module_class="engine.attention.SparseAttention",
+        calls=(full_decode, full_prefill),
+        manifest_path=str(full_path),
+    )
+    full_path.write_text(json.dumps(full_manifest.to_dict(), indent=2), encoding="utf-8")
+
+    for source, extra_kw in (
+        (full_manifest, {}),
+        (load_captured_manifest(full_path, verify_sha256=True), {}),
+        (full_manifest.to_dict(), {"manifest_dir": full_dir}),
+        (full_path, {}),
+    ):
+        rep_full = verify_capture_completeness(source, sparse_contract, **extra_kw)
+        assert rep_full.complete is True
+        assert rep_full.inventory_complete is True
+        assert rep_full.replay_ready is True
+        assert rep_full.payload_schema_verified is True
+        assert rep_full.missing_inputs == ()
+        assert rep_full.missing_metadata == ()
+        assert rep_full.covered_phases == ("decode", "prefill")
+        assert rep_full.missing_phases == ()
+        assert rep_full.replayable_phases == ("decode", "prefill")
+        assert rep_full.unreplayable_phases == ()
+        assert rep_full.opaque_blockers == ()
+        assert rep_full.payload_blockers == ()
+        assert rep_full.replayable_call_indices == (0, 1)
+        assert rep_full.remediation == ()
+
+    # P0-3: Disabling SHA-256 verification (verify_sha256=False / CLI --no-verify) MUST FAIL replay_ready!
+    rep_no_sha = verify_capture_completeness(full_path, sparse_contract, verify_sha256=False)
+    assert rep_no_sha.inventory_complete is True
+    assert rep_no_sha.replay_ready is False
+    assert rep_no_sha.complete is False
+    assert "sha256_verification_disabled" in rep_no_sha.payload_blockers
+    assert main(["manifest", str(full_path), "--no-verify", "--contract", "indexed_sparse_attention", "--json"]) == 1
+    cli_no_sha = json.loads(capsys.readouterr().out)
+    assert cli_no_sha["completeness"]["inventory_complete"] is True
+    assert cli_no_sha["completeness"]["replay_ready"] is False
+    assert cli_no_sha["completeness"]["complete"] is False
+    assert "sha256_verification_disabled" in cli_no_sha["completeness"]["payload_blockers"]
+
+    # Raw in-memory dict without manifest_dir cannot verify on-disk payloads -> fails closed.
+    rep_bare_dict = verify_capture_completeness(full_manifest.to_dict(), sparse_contract)
+    assert rep_bare_dict.inventory_complete is True
+    assert rep_bare_dict.replay_ready is False
+    assert rep_bare_dict.complete is False
+
+    # 4. Opaque fields ALWAYS block replay_ready (even extra non-required opaque args or allow_opaque_required=True)!
+    opaque_dir = tmp_path / "opaque_cap"
+    opaque_dir.mkdir(parents=True)
+    rec_kw_metas = (
+        _meta("conv_state"),
+        _meta("decay"),
+        _meta("k"),
+        _meta("q"),
+        _meta("slot_ids"),
+        _meta("state_pool"),
+        _meta("v"),
+    )
+    op_file, op_sha = _write_pytorch_capture_zip(
+        opaque_dir / "call_000.pt",
+        call_index=0,
+        module_name="rec_layer",
+        kwargs_metas=rec_kw_metas,
+        output_metas=(_meta("out"),),
+        metadata_values={"seq_lens": [4], "num_candidates": 2},
+        extra_opaque_kwarg=("accept_lens", "engine.OpaqueAcceptLens"),
+    )
+    opaque_rec = CapturedCallRecord(
+        call_index=0,
+        module_name="rec_layer",
+        inputs=(),
+        kwargs_meta=rec_kw_metas,
+        outputs=(_meta("out"),),
+        payload_file=op_file,
+        payload_sha256=op_sha,
+        phase="decode",
+        metadata_keys=("seq_lens", "num_candidates"),
+        opaque_fields=("accept_lens",),
+    )
+    opaque_path = opaque_dir / "manifest.json"
+    opaque_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="rec_opaque",
+        module_class="engine.recurrence.StatefulLayer",
+        calls=(opaque_rec,),
+        manifest_path=str(opaque_path),
+    )
+    rep_opaque_block = verify_capture_completeness(
+        opaque_manifest,
+        stateful_recurrence_contract(expected_phases=("decode",), allow_opaque_required=False),
+    )
+    assert rep_opaque_block.complete is False
+    assert rep_opaque_block.inventory_complete is False
+    assert rep_opaque_block.replay_ready is False
+    assert rep_opaque_block.missing_metadata == ("accept_lens",)
+    assert rep_opaque_block.opaque_blockers == ("accept_lens",)
+    assert any("unrestorable_opaque_fields" in msg for msg in rep_opaque_block.payload_blockers)
+    assert any("CaptureAdapter" in msg for msg in rep_opaque_block.remediation)
+
+    # Even with allow_opaque_required=True, inventory_complete=True ONLY (require_payloads=False), NEVER replay_ready!
+    rep_opaque_allow = verify_capture_completeness(
+        opaque_manifest,
+        stateful_recurrence_contract(expected_phases=("decode",), allow_opaque_required=True),
+    )
+    assert rep_opaque_allow.inventory_complete is True
+    assert rep_opaque_allow.replay_ready is False
+    assert rep_opaque_allow.complete is False
+    assert any("unrestorable_opaque_fields" in msg for msg in rep_opaque_allow.payload_blockers)
+
+    rep_opaque_inv_only = verify_capture_completeness(
+        opaque_manifest,
+        stateful_recurrence_contract(expected_phases=("decode",), allow_opaque_required=True),
+        require_payloads=False,
+    )
+    assert rep_opaque_inv_only.inventory_complete is True
+    assert rep_opaque_inv_only.replay_ready is False
+    assert rep_opaque_inv_only.complete is True
+
+    # Extra unrelated opaque argument on an otherwise complete call MUST STILL FAIL replay_ready!
+    extra_op_dir = tmp_path / "extra_opaque_cap"
+    extra_op_file, extra_op_sha = _write_pytorch_capture_zip(
+        extra_op_dir / "call_000.pt",
+        call_index=0,
+        module_name="rec_layer",
+        kwargs_metas=rec_kw_metas,
+        output_metas=(_meta("out"),),
+        metadata_values={"seq_lens": [4], "num_candidates": 2, "accept_lens": [1]},
+        extra_opaque_kwarg=("engine_ctx", "engine.RuntimeContext"),
+    )
+    extra_op_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="rec_extra_opaque",
+        module_class="engine.recurrence.StatefulLayer",
+        calls=(
+            CapturedCallRecord(
+                call_index=0,
+                module_name="rec_layer",
+                inputs=(),
+                kwargs_meta=rec_kw_metas,
+                outputs=(_meta("out"),),
+                payload_file=extra_op_file,
+                payload_sha256=extra_op_sha,
+                phase="decode",
+                metadata_keys=("seq_lens", "num_candidates", "accept_lens"),
+                opaque_fields=("engine_ctx",),
+            ),
+        ),
+        manifest_path=str(extra_op_dir / "manifest.json"),
+    )
+    rep_extra_op = verify_capture_completeness(
+        extra_op_manifest,
+        stateful_recurrence_contract(expected_phases=("decode",), allow_opaque_required=False),
+    )
+    assert rep_extra_op.replay_ready is False
+    assert rep_extra_op.complete is False
+    assert rep_extra_op.opaque_blockers == ("engine_ctx",)
+    assert any("unrestorable_opaque_fields" in msg for msg in rep_extra_op.payload_blockers)
+
+    # Even if manifest omits opaque_fields, an embedded opaque node inside .pt MUST STILL FAIL replay_ready!
+    forged_no_opaque_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="rec_forged_opaque",
+        module_class="engine.recurrence.StatefulLayer",
+        calls=(
+            CapturedCallRecord(
+                call_index=0,
+                module_name="rec_layer",
+                inputs=(),
+                kwargs_meta=rec_kw_metas,
+                outputs=(_meta("out"),),
+                payload_file=extra_op_file,
+                payload_sha256=extra_op_sha,
+                phase="decode",
+                metadata_keys=("seq_lens", "num_candidates", "accept_lens"),
+                opaque_fields=(),
+            ),
+        ),
+        manifest_path=str(extra_op_dir / "manifest.json"),
+    )
+    rep_forged_op = verify_capture_completeness(
+        forged_no_opaque_manifest,
+        stateful_recurrence_contract(expected_phases=("decode",)),
+    )
+    assert rep_forged_op.replay_ready is False
+    assert rep_forged_op.complete is False
+    assert any("unrestorable_opaque_fields" in msg for msg in rep_forged_op.payload_blockers)
+
+    # 4b. Malformed/unsafe ZIP payloads (missing data.pkl, unsafe __reduce__ pickle, wrong schema) MUST FAIL safely!
+    _PICKLE_PROBE_EXECUTED.clear()
+    evil_zip_dir = tmp_path / "evil_zip_cap"
+    evil_zip_dir.mkdir(parents=True)
+    evil_zip_path = evil_zip_dir / "call_000.pt"
+    with zipfile.ZipFile(evil_zip_path, "w") as zf:
+        zf.writestr("call_000/data.pkl", pickle.dumps(_UnsafePicklePayload()))
+    evil_zip_sha = hashlib.sha256(evil_zip_path.read_bytes()).hexdigest()
+    evil_zip_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="evil_zip",
+        module_class="engine.recurrence.StatefulLayer",
+        calls=(
+            CapturedCallRecord(
+                call_index=0,
+                module_name="rec_layer",
+                inputs=(),
+                kwargs_meta=rec_kw_metas,
+                outputs=(_meta("out"),),
+                payload_file="call_000.pt",
+                payload_sha256=evil_zip_sha,
+                phase="decode",
+                metadata_keys=("seq_lens", "num_candidates", "accept_lens"),
+            ),
+        ),
+        manifest_path=str(evil_zip_dir / "manifest.json"),
+    )
+    rep_evil_zip = verify_capture_completeness(
+        evil_zip_manifest,
+        stateful_recurrence_contract(expected_phases=("decode",)),
+    )
+    assert _PICKLE_PROBE_EXECUTED == []
+    assert rep_evil_zip.replay_ready is False
+    assert rep_evil_zip.complete is False
+    assert any("invalid_payload_format:call_000.pt" in msg for msg in rep_evil_zip.payload_blockers)
+
+    # Truncated storage blob & manifest-vs-payload tensor shape drift MUST FAIL replay_ready!
+    trunc_dir = tmp_path / "trunc_zip_cap"
+    trunc_file, _trunc_orig_sha = _write_pytorch_capture_zip(
+        trunc_dir / "call_000.pt",
+        call_index=0,
+        module_name="rec_layer",
+        kwargs_metas=rec_kw_metas,
+        output_metas=(_meta("out"),),
+        metadata_values={"seq_lens": [4], "num_candidates": 2, "accept_lens": [1]},
+    )
+    trunc_path = trunc_dir / trunc_file
+    with zipfile.ZipFile(trunc_path, "r") as zin:
+        entries = [(info.filename, zin.read(info.filename)) for info in zin.infolist()]
+    with zipfile.ZipFile(trunc_path, "w", compression=zipfile.ZIP_STORED) as zout:
+        for fname, fbytes in entries:
+            zout.writestr(fname, fbytes[:4] if fname.endswith("/data/0") else fbytes)
+    trunc_sha = hashlib.sha256(trunc_path.read_bytes()).hexdigest()
+    trunc_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="trunc_zip",
+        module_class="engine.recurrence.StatefulLayer",
+        calls=(
+            CapturedCallRecord(
+                call_index=0,
+                module_name="rec_layer",
+                inputs=(),
+                kwargs_meta=rec_kw_metas,
+                outputs=(_meta("out"),),
+                payload_file=trunc_file,
+                payload_sha256=trunc_sha,
+                phase="decode",
+                metadata_keys=("seq_lens", "num_candidates", "accept_lens"),
+            ),
+        ),
+        manifest_path=str(trunc_dir / "manifest.json"),
+    )
+    rep_trunc = verify_capture_completeness(trunc_manifest, stateful_recurrence_contract(expected_phases=("decode",)))
+    assert rep_trunc.replay_ready is False
+    assert rep_trunc.complete is False
+    assert any("truncated storage blob" in msg for msg in rep_trunc.payload_blockers)
+
+    drift_dir = tmp_path / "drift_zip_cap"
+    drift_file, drift_sha = _write_pytorch_capture_zip(
+        drift_dir / "call_000.pt",
+        call_index=0,
+        module_name="rec_layer",
+        kwargs_metas=rec_kw_metas,
+        output_metas=(_meta("out"),),
+        metadata_values={"seq_lens": [4], "num_candidates": 2, "accept_lens": [1]},
+    )
+    drifted_kw_metas = (_meta("conv_state", (8, 8)), *rec_kw_metas[1:])
+    drift_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="drift_zip",
+        module_class="engine.recurrence.StatefulLayer",
+        calls=(
+            CapturedCallRecord(
+                call_index=0,
+                module_name="rec_layer",
+                inputs=(),
+                kwargs_meta=drifted_kw_metas,
+                outputs=(_meta("out"),),
+                payload_file=drift_file,
+                payload_sha256=drift_sha,
+                phase="decode",
+                metadata_keys=("seq_lens", "num_candidates", "accept_lens"),
+            ),
+        ),
+        manifest_path=str(drift_dir / "manifest.json"),
+    )
+    rep_drift = verify_capture_completeness(drift_manifest, stateful_recurrence_contract(expected_phases=("decode",)))
+    assert rep_drift.replay_ready is False
+    assert rep_drift.complete is False
+    assert any("tensor mismatch" in msg for msg in rep_drift.payload_blockers)
+
+    # 5. Empty manifest fails closed.
+    empty_manifest = CaptureManifest(CAPTURE_MANIFEST_SCHEMA, "empty", "engine.Empty", ())
+    rep_empty = verify_capture_completeness(empty_manifest, grouped_moe_contract(expected_phases=("decode",)))
+    assert rep_empty.complete is False
+    assert rep_empty.inventory_complete is False
+    assert rep_empty.replay_ready is False
+    assert rep_empty.missing_inputs == grouped_moe_contract().required_inputs
+    assert any("0 recorded calls" in msg for msg in rep_empty.remediation)
+
+    # 6. CLI manifest --contract returns 1 on incomplete/payload-free and 0 on SHA-verified complete.
+    assert main(["manifest", str(partial_path), "--no-verify", "--contract", "indexed_sparse_attention", "--json"]) == 1
+    cli_partial = json.loads(capsys.readouterr().out)
+    assert cli_partial["completeness"]["complete"] is False
+    assert cli_partial["completeness"]["missing_inputs"] == ["index_q", "index_k_compressed", "index_scales"]
+
+    assert main(["manifest", str(no_payload_path), "--contract", "indexed_sparse_attention", "--json"]) == 1
+    cli_no_pay = json.loads(capsys.readouterr().out)
+    assert cli_no_pay["completeness"]["inventory_complete"] is True
+    assert cli_no_pay["completeness"]["replay_ready"] is False
+    assert cli_no_pay["completeness"]["complete"] is False
+
+    assert main(["manifest", str(full_path), "--contract", "indexed_sparse_attention", "--json"]) == 0
+    cli_full = json.loads(capsys.readouterr().out)
+    assert cli_full["completeness"]["complete"] is True
+    assert cli_full["completeness"]["inventory_complete"] is True
+    assert cli_full["completeness"]["replay_ready"] is True
+
+    assert "torch" not in sys.modules
+    assert "torch_npu" not in sys.modules
+
+
+@pytest.mark.tier0
+def test_capture_completeness_rejects_split_phase_unlinked_null_meta_and_bad_sha(tmp_path: Path) -> None:
+    """P0-3 regression: reject cross-phase/unlinked unioning, manufactured phases, null metadata, and bad SHA."""
+
+    def _meta(name: str, shape: tuple[int, ...] = (4, 8)) -> TensorMeta:
+        numel = 1
+        for d in shape:
+            numel *= d
+        stride = (shape[1], 1) if len(shape) == 2 else (1,)
+        return TensorMeta(name, shape, stride, "torch.bfloat16", "npu:0", True, numel, numel * 2)
+
+    contract = SubgraphCaptureContract(
+        name="mini_attn",
+        required_inputs=("q", "k", "v"),
+        required_metadata=("seq_lens", "block_size"),
+        expected_phases=("decode", "prefill"),
+    )
+
+    def _write_call_payload(root: Path, filename: str, content: bytes) -> tuple[str, str]:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / filename).write_bytes(content)
+        return filename, hashlib.sha256(content).hexdigest()
+
+    # (a) Decode-only `q` + prefill-only `k, v` MUST FAIL even with valid on-disk payloads.
+    split_dir = tmp_path / "split_phase"
+    f0, s0 = _write_call_payload(split_dir, "call_000.pt", b"decode-only-q")
+    f1, s1 = _write_call_payload(split_dir, "call_001.pt", b"prefill-only-kv")
+    split_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="split_phase_attn",
+        module_class="engine.MiniAttn",
+        calls=(
+            CapturedCallRecord(
+                call_index=0,
+                module_name="attn",
+                inputs=(_meta("q"),),
+                kwargs_meta=(),
+                outputs=(_meta("out"),),
+                payload_file=f0,
+                payload_sha256=s0,
+                phase="decode",
+                metadata_keys=("seq_lens", "block_size"),
+            ),
+            CapturedCallRecord(
+                call_index=1,
+                module_name="attn",
+                inputs=(_meta("k"), _meta("v")),
+                kwargs_meta=(),
+                outputs=(_meta("out"),),
+                payload_file=f1,
+                payload_sha256=s1,
+                phase="prefill",
+                metadata_keys=("seq_lens", "block_size"),
+            ),
+        ),
+        manifest_path=str(split_dir / "manifest.json"),
+    )
+    rep_split = verify_capture_completeness(split_manifest, contract)
+    assert rep_split.inventory_complete is False
+    assert rep_split.replay_ready is False
+    assert rep_split.complete is False
+    assert rep_split.unreplayable_phases == ("decode", "prefill")
+    assert set(rep_split.missing_inputs) == {"q", "k", "v"}
+
+    # (b) Same-phase unrelated calls (no shared capture_group_id / step_id / call_index) MUST FAIL.
+    decode_only_contract = SubgraphCaptureContract(
+        name="mini_attn_decode",
+        required_inputs=("q", "k", "v"),
+        required_metadata=("seq_lens", "block_size"),
+        expected_phases=("decode",),
+    )
+    unlinked_dir = tmp_path / "unlinked_decode"
+    u0, us0 = _write_pytorch_capture_zip(
+        unlinked_dir / "call_000.pt",
+        call_index=0,
+        module_name="m0",
+        kwargs_metas=(_meta("q"),),
+        output_metas=(_meta("out"),),
+        metadata_values={"seq_lens": [4]},
+    )
+    u1, us1 = _write_pytorch_capture_zip(
+        unlinked_dir / "call_001.pt",
+        call_index=1,
+        module_name="m1",
+        kwargs_metas=(_meta("k"), _meta("v")),
+        output_metas=(_meta("out"),),
+        metadata_values={"block_size": 16},
+    )
+    unlinked_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="unlinked_decode",
+        module_class="engine.MiniAttn",
+        calls=(
+            CapturedCallRecord(
+                0, "m0", (), (_meta("q"),), (_meta("out"),), u0, us0, phase="decode", metadata_keys=("seq_lens",)
+            ),
+            CapturedCallRecord(
+                1, "m1", (), (_meta("k"), _meta("v")), (_meta("out"),), u1, us1, phase="decode", metadata_keys=("block_size",)
+            ),
+        ),
+        manifest_path=str(unlinked_dir / "manifest.json"),
+    )
+    rep_unlinked = verify_capture_completeness(unlinked_manifest, decode_only_contract)
+    assert rep_unlinked.inventory_complete is False
+    assert rep_unlinked.replay_ready is False
+    assert rep_unlinked.complete is False
+
+    # (c) Explicitly linked call group sharing capture_group_id within SAME phase passes; across phases still fails.
+    linked_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="linked_decode",
+        module_class="engine.MiniAttn",
+        calls=(
+            CapturedCallRecord(
+                0,
+                "m0",
+                (),
+                (_meta("q"),),
+                (_meta("out"),),
+                u0,
+                us0,
+                phase="decode",
+                metadata_keys=("seq_lens",),
+                capture_group_id="step0_blk0",
+            ),
+            CapturedCallRecord(
+                1,
+                "m1",
+                (),
+                (_meta("k"), _meta("v")),
+                (_meta("out"),),
+                u1,
+                us1,
+                phase="decode",
+                metadata_keys=("block_size",),
+                capture_group_id="step0_blk0",
+            ),
+        ),
+        manifest_path=str(unlinked_dir / "manifest.json"),
+    )
+    rep_linked = verify_capture_completeness(linked_manifest, decode_only_contract)
+    assert rep_linked.inventory_complete is True
+    assert rep_linked.replay_ready is True
+    assert rep_linked.payload_schema_verified is True
+    assert rep_linked.complete is True
+    assert rep_linked.replayable_call_indices == (0, 1)
+
+    # Caller's explicit captured_phases=("prefill",) MUST NOT manufacture prefill coverage on decode calls!
+    rep_fake_phase = verify_capture_completeness(linked_manifest, contract, captured_phases=("prefill",))
+    assert rep_fake_phase.complete is False
+    assert rep_fake_phase.replay_ready is False
+    assert rep_fake_phase.covered_phases == ("decode",)
+    assert rep_fake_phase.missing_phases == ("prefill",)
+    assert rep_fake_phase.unreplayable_phases == ("prefill",)
+
+    # P0-3: Untagged calls (phase=None) MUST NOT satisfy single- OR multi-phase coverage via caller captured_phases
+    # or manifest-level captured_phases! Authoritative phase linkage comes strictly from record.phase.
+    untagged_dir = tmp_path / "untagged"
+    ut0, uts0 = _write_pytorch_capture_zip(
+        untagged_dir / "call_000.pt",
+        call_index=0,
+        module_name="attn",
+        kwargs_metas=(_meta("k"), _meta("q"), _meta("v")),
+        output_metas=(_meta("out"),),
+        metadata_values={"seq_lens": [4], "block_size": 16},
+    )
+    untagged_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="untagged_attn",
+        module_class="engine.MiniAttn",
+        calls=(
+            CapturedCallRecord(
+                0,
+                "attn",
+                (),
+                (_meta("k"), _meta("q"), _meta("v")),
+                (_meta("out"),),
+                ut0,
+                uts0,
+                phase=None,
+                metadata_keys=("seq_lens", "block_size"),
+            ),
+        ),
+        manifest_path=str(untagged_dir / "manifest.json"),
+    )
+    rep_untagged_single = verify_capture_completeness(
+        untagged_manifest, decode_only_contract, captured_phases=("decode",)
+    )
+    assert rep_untagged_single.complete is False
+    assert rep_untagged_single.replay_ready is False
+    assert rep_untagged_single.covered_phases == ()
+    assert rep_untagged_single.missing_phases == ("decode",)
+
+    rep_untagged_manifest_tag = verify_capture_completeness(
+        CaptureManifest(
+            schema_version=CAPTURE_MANIFEST_SCHEMA,
+            name="untagged_attn_manifest_tag",
+            module_class="engine.MiniAttn",
+            calls=untagged_manifest.calls,
+            manifest_path=untagged_manifest.manifest_path,
+            captured_phases=("decode",),
+        ),
+        decode_only_contract,
+    )
+    assert rep_untagged_manifest_tag.complete is False
+    assert rep_untagged_manifest_tag.replay_ready is False
+    assert rep_untagged_manifest_tag.missing_phases == ("decode",)
+
+    rep_untagged_multi = verify_capture_completeness(
+        untagged_manifest, contract, captured_phases=("decode", "prefill")
+    )
+    assert rep_untagged_multi.complete is False
+    assert rep_untagged_multi.missing_phases == ("decode", "prefill")
+
+    # (d) Null or empty metadata values MUST NOT satisfy required_metadata.
+    null_meta_dir = tmp_path / "null_meta"
+    nm0, nms0 = _write_call_payload(null_meta_dir, "call_000.pt", b"nm0")
+    null_meta_raw = {
+        "schema_version": CAPTURE_MANIFEST_SCHEMA,
+        "name": "null_meta_attn",
+        "module_class": "engine.MiniAttn",
+        "calls": [
+            {
+                "call_index": 0,
+                "module_name": "attn",
+                "inputs": [_meta("q").to_dict(), _meta("k").to_dict(), _meta("v").to_dict()],
+                "kwargs_meta": [],
+                "outputs": [_meta("out").to_dict()],
+                "payload_file": nm0,
+                "payload_sha256": nms0,
+                "phase": "decode",
+                "metadata_keys": ["seq_lens", "block_size"],
+                "metadata": {"seq_lens": [], "block_size": None},
+            }
+        ],
+    }
+    null_meta_path = null_meta_dir / "manifest.json"
+    null_meta_path.write_text(json.dumps(null_meta_raw, indent=2), encoding="utf-8")
+    rep_null_meta = verify_capture_completeness(null_meta_path, decode_only_contract)
+    assert rep_null_meta.complete is False
+    assert rep_null_meta.inventory_complete is False
+    assert rep_null_meta.missing_metadata == ("seq_lens", "block_size")
+
+    # (e) Corrupted payload SHA-256 on disk MUST FAIL by default on path AND CaptureManifest inputs!
+    corrupt_dir = tmp_path / "corrupt_sha"
+    c0, cs0 = _write_call_payload(corrupt_dir, "call_000.pt", b"original-payload")
+    corrupt_manifest = CaptureManifest(
+        schema_version=CAPTURE_MANIFEST_SCHEMA,
+        name="corrupt_attn",
+        module_class="engine.MiniAttn",
+        calls=(
+            CapturedCallRecord(
+                0,
+                "attn",
+                (_meta("q"), _meta("k"), _meta("v")),
+                (),
+                (_meta("out"),),
+                c0,
+                cs0,
+                phase="decode",
+                metadata_keys=("seq_lens", "block_size"),
+            ),
+        ),
+        manifest_path=str(corrupt_dir / "manifest.json"),
+    )
+    corrupt_path = corrupt_dir / "manifest.json"
+    corrupt_path.write_text(json.dumps(corrupt_manifest.to_dict(), indent=2), encoding="utf-8")
+    # Tamper with payload after manifest creation.
+    (corrupt_dir / c0).write_bytes(b"tampered-payload")
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_capture_completeness(corrupt_path, decode_only_contract)
+    unverified_loaded = load_captured_manifest(corrupt_path, verify_sha256=False)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_capture_completeness(unverified_loaded, decode_only_contract)
+
+    # Missing payload on disk fails under both verify_sha256=True and verify_sha256=False.
+    (corrupt_dir / c0).unlink()
+    with pytest.raises(FileNotFoundError, match="captured payload missing"):
+        verify_capture_completeness(corrupt_path, decode_only_contract)
+    rep_missing_file = verify_capture_completeness(corrupt_path, decode_only_contract, verify_sha256=False)
+    assert rep_missing_file.inventory_complete is True
+    assert rep_missing_file.replay_ready is False
+    assert rep_missing_file.complete is False
+    assert any("missing on disk" in msg for msg in rep_missing_file.payload_blockers)
+    assert "sha256_verification_disabled" in rep_missing_file.payload_blockers
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("torch") is None,
     reason="requires PyTorch for tensor capture/replay verification",
@@ -774,6 +1838,87 @@ def test_torch_cpu_prehook_aliasing_weights_only_adapter_and_chunked_k3(
             device="cpu",
         )
 
+    # 5b. P0-3 live torch verification: verify_capture_completeness checks real torch.save archives,
+    #     rejects missing adapters / opaque objects, and verifies our pure-Python ZIP helper loads with torch.load!
+    adapter_contract = SubgraphCaptureContract(
+        name="engine_attn_adapter",
+        required_inputs=("arg_0", "slot_mapping", "kv_cache_view"),
+        required_metadata=("num_prefill_tokens", "is_decode"),
+        expected_phases=(),
+    )
+    rep_missing_adapter = verify_capture_completeness(cap_adapter / "manifest.json", adapter_contract)
+    assert rep_missing_adapter.replay_ready is False
+    assert rep_missing_adapter.complete is False
+    assert any("missing_capture_adapter:" in msg for msg in rep_missing_adapter.payload_blockers)
+
+    rep_with_adapter = verify_capture_completeness(
+        cap_adapter / "manifest.json",
+        adapter_contract,
+        adapters=(adapter,),
+        verify_torch_load=True,
+    )
+    assert rep_with_adapter.replay_ready is True
+    assert rep_with_adapter.complete is True
+    assert rep_with_adapter.payload_schema_verified is True
+    assert rep_with_adapter.torch_restore_verified is True
+
+    class _OpaqueBox:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+    class _KwAttnOp(torch.nn.Module):
+        def forward(
+            self,
+            *,
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            block_size: int,
+            extra: Any = None,
+        ) -> torch.Tensor:
+            _ = (block_size, extra)
+            return q + k + v
+
+    kw_mod = _KwAttnOp()
+    kw_contract = SubgraphCaptureContract(
+        name="kw_attn",
+        required_inputs=("q", "k", "v"),
+        required_metadata=("block_size",),
+        expected_phases=("decode",),
+    )
+    cap_kw_ok = tmp_path / "kw_ok_cap"
+    tq = torch.randn((2, 4), dtype=torch.float32)
+    with capture_module_calls(kw_mod, cap_kw_ok, max_calls=1, name="kw_ok", phase="decode"):
+        _ = kw_mod(q=tq, k=tq, v=tq, block_size=16)
+    rep_kw_ok = verify_capture_completeness(cap_kw_ok / "manifest.json", kw_contract, verify_torch_load=True)
+    assert rep_kw_ok.replay_ready is True
+    assert rep_kw_ok.complete is True
+    assert rep_kw_ok.payload_schema_verified is True
+    assert rep_kw_ok.torch_restore_verified is True
+
+    cap_kw_opaque = tmp_path / "kw_opaque_cap"
+    with capture_module_calls(kw_mod, cap_kw_opaque, max_calls=1, name="kw_opaque", phase="decode"):
+        _ = kw_mod(q=tq, k=tq, v=tq, block_size=16, extra=_OpaqueBox("unserializable"))
+    rep_kw_opaque = verify_capture_completeness(cap_kw_opaque / "manifest.json", kw_contract, verify_torch_load=True)
+    assert rep_kw_opaque.replay_ready is False
+    assert rep_kw_opaque.complete is False
+    assert any("unrestorable_opaque_fields" in msg for msg in rep_kw_opaque.payload_blockers)
+
+    # Confirm pure-Python ZIP helper output loads cleanly under real torch.load(weights_only=True).
+    pure_pt = tmp_path / "pure_helper_check.pt"
+    _write_pytorch_capture_zip(
+        pure_pt,
+        call_index=0,
+        module_name="pure_check",
+        kwargs_metas=(TensorMeta("q", (2, 4), (4, 1), "torch.float32", "cpu", True, 8, 32),),
+        output_metas=(TensorMeta("out", (2, 4), (4, 1), "torch.float32", "cpu", True, 8, 32),),
+        metadata_values={"block_size": 16},
+    )
+    loaded_pure = torch.load(pure_pt, map_location="cpu", weights_only=True)
+    assert loaded_pure["schema_version"] == CAPTURE_MANIFEST_SCHEMA
+    assert len(loaded_pure["storages"]) == 1
+    assert loaded_pure["storages"][0].dtype == torch.uint8 and loaded_pure["storages"][0].numel() == 32
+
     # 6. P1-17: Chunked compare_logits_k3 matches full-batch calculation on contiguous & non-contiguous tensors.
     gen = torch.Generator(device="cpu").manual_seed(20260409)
     p_full = torch.randn((3, 25, 64), generator=gen, dtype=torch.float32)
@@ -802,8 +1947,10 @@ def test_torch_cpu_prehook_aliasing_weights_only_adapter_and_chunked_k3(
     os.environ.get("MINDIE_LIVE_NPU") != "1",
     reason="Set MINDIE_LIVE_NPU=1 on a leased Ascend NPU target",
 )
-@pytest.mark.case_timeout(90)
-def test_live_npu_capture_replay_routing_and_logits_k3(tmp_path: Path) -> None:
+@pytest.mark.case_timeout(85)
+def test_live_npu_capture_replay_routing_and_logits_k3(request: pytest.FixtureRequest, tmp_path: Path) -> None:
+    from tests.conftest import record_live_npu_case_evidence
+
     visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
     assert visible, "ASCEND_RT_VISIBLE_DEVICES must be bound by the active lease"
 
@@ -990,3 +2137,9 @@ def test_live_npu_capture_replay_routing_and_logits_k3(tmp_path: Path) -> None:
     assert rep_perm_bug.passed is False
     assert rep_nan_bug.passed is False and rep_nan_bug.nan_or_inf_count == 1
     assert elapsed_s < 2.0
+    record_live_npu_case_evidence(
+        request,
+        execution_mode="eager",
+        backend="torch_npu",
+        cli_invoked=False,
+    )

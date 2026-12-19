@@ -606,10 +606,10 @@ def test_pbt_wave_p1a_profiler_ast_dag_acyclicity_root_hygiene_and_zero_torch() 
     cyclic_sccs = _tarjan_cyclic_sccs(graph)
     assert cyclic_sccs == [], f"Cyclic SCCs found in mindie_agent/profiler/: {cyclic_sccs}"
 
-    # 3. Root directory must contain STRICTLY 2 `.py` files: `__init__.py` and `__main__.py`.
+    # 3. Root directory must contain STRICTLY the declared root `.py` modules.
     root_py_files = sorted(p.name for p in PROFILER_ROOT.glob("*.py"))
-    assert root_py_files == ["__init__.py", "__main__.py"], (
-        'Unexpected root .py files in mindie_agent/profiler/: '
+    assert root_py_files == ["__init__.py", "__main__.py", "op_pipe.py"], (
+        f"Unexpected root .py files in mindie_agent/profiler/: {root_py_files}"
     )
 
     # 4. Zero top-level `torch` or `torch_npu` imports across `src/mindie_profiler/`.

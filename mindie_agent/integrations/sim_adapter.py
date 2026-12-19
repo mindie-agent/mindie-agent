@@ -242,7 +242,9 @@ def _sim_placement(argv: Sequence[str]) -> tuple[tuple[str, ...], str, bool] | N
     return (*rest, *argv[limit:]), resolved_target or _TargetSelector.LOCAL_ONLY.value, options.force_local
 
 
-def run_cli(argv: Sequence[str], *, on_dispatch: Callable[[], None] | None = None) -> int:
+def run_cli(
+    argv: Sequence[str], *, on_dispatch: Callable[[], None] | None = None, standalone: bool = False,
+) -> int:
     from contextlib import ExitStack, redirect_stderr
     from io import StringIO
 
@@ -282,7 +284,7 @@ def run_cli(argv: Sequence[str], *, on_dispatch: Callable[[], None] | None = Non
                 if on_dispatch is not None:
                     on_dispatch()
 
-            code = _cli_executor(argv, finish_parsing=parsed)
+            code = _cli_executor(argv, finish_parsing=parsed, standalone=standalone)
         if code == ExitCode.USAGE_ERROR and errors.getvalue():
             raise InputPayloadError(errors.getvalue().strip().splitlines()[-1], error_code="INVALID_ARGUMENTS")
         if errors.getvalue():
@@ -409,7 +411,7 @@ def _decode_service_capacity(payload: Mapping[str, PlainJsonValue]) -> _ServiceC
     raise ValueError("invalid_service_capacity_document")
 
 
-def _cli_executor(argv: Sequence[str], *, finish_parsing: Callable[[], None]) -> int:
+def _cli_executor(argv: Sequence[str], *, finish_parsing: Callable[[], None], standalone: bool) -> int:
     """Keep the concrete Sim command and result types inside the lazy integration."""
     from mindie_agent.sim.cli import _main
     if TYPE_CHECKING:
@@ -503,11 +505,11 @@ def _cli_executor(argv: Sequence[str], *, finish_parsing: Callable[[], None]) ->
             return resolve_profiler_step(case, replace(request, admission_mode=mode))
 
         def predict_profiler_step(args: SimCliArgs, step: ResolvedStep) -> CliCommandOutput:
-            from mindie_agent.sim.agent import predict
+            from mindie_agent.sim.agent import predict_step_summary
             from mindie_agent.sim.cli.commands import _render_fmt
             from mindie_agent.sim.cli.render import render_step_prediction
 
-            prediction = predict(step, mode="step", kv_pool_num_blocks=args.kv_pool_num_blocks)
+            prediction = predict_step_summary(step, request=None, kv_pool_num_blocks=args.kv_pool_num_blocks)
             payload, rendered = render_step_prediction(prediction, fmt=_render_fmt(args))
             return CliCommandOutput(command="predict", payload=payload, rendered=rendered)
 
@@ -551,7 +553,7 @@ def _cli_executor(argv: Sequence[str], *, finish_parsing: Callable[[], None]) ->
                 raise _SimDomainFailure(receipt)
         return output
 
-    return _main(argv, preflight=preflight, execute=execute_output)
+    return _main(argv, preflight=preflight, execute=execute_output, standalone=standalone)
 
 
 def canonical_sim_weight_preset(recipe: str) -> str:
@@ -746,6 +748,9 @@ class _WorkerDocument:
 
 def _decode_worker_document(command: str, result: IntegrationOutcome) -> _WorkerDocument | None:
     """Accept a success only if the transport, envelope and command payload all agree."""
+    if result.exit_code not in (ExitCode.OK, ExitCode.DOMAIN_GATE_3):
+        # A usage or runtime error has no command payload to normalize.
+        return None
     raw = result.parsed_json
     if raw is None:
         return None
@@ -806,12 +811,58 @@ def _decode_worker_document(command: str, result: IntegrationOutcome) -> _Worker
     return _WorkerDocument(document, envelope, _decode_domain_receipt(document))
 
 
+def _sim_worker_error(result: IntegrationOutcome) -> Exception:
+    """Recover worker diagnostics only when the failure agrees with the transport."""
+    from mindie_agent.core.result import rehydrate_worker_error
+
+    code = result.exit_code
+    if code == ExitCode.OK:
+        code = ExitCode.UNCERTAIN if result.outcome is OutcomeState.UNKNOWN else ExitCode.RUNTIME_ERROR
+    error: dict[str, int | str | None] = {
+        "error_type": "MindieCoreError", "exit_code": code, "error_code": result.error_code,
+    }
+    if (result.outcome is OutcomeState.FAILED and result.parsed_json is not None
+            and not result.error_code and not result.error_message):
+        match result.parsed_json:
+            case {
+                "schema": "mindie.result/1", "outcome": "failed", "is_error": True, "exit_code": status,
+                "error_code": str() as name, "message": str() as message,
+            } as envelope if type(status) is int and status == result.exit_code != 0 and name and message:
+                error.update(error_code=name, message=message)
+                if isinstance(remediation := envelope.get("remediation"), str):
+                    error["remediation"] = remediation
+    return rehydrate_worker_error(
+        error, default_message=result.error_message or result.stderr_tail or "Simulation failed",
+        default_error_code="SIM_EXECUTION_FAILED",
+    )
+
+
+def _sim_worker_acceleration_env() -> tuple[tuple[str, str], ...]:
+    """Propagate the caller's execution policy, leaving paths and toolchains on the worker."""
+    import os
+
+    from mindie_agent.sim.prediction.runtime.accel_sync import accel_disabled, resolve_mode
+
+    env: list[tuple[str, str]] = []
+    if "MINDIE_SIM_ACCEL" in os.environ or "MINDIE_SIM_ENGINE_BACKEND" in os.environ:
+        env.append(("MINDIE_SIM_ACCEL", resolve_mode()))
+    if accel_disabled():
+        env.append(("MINDIE_SIM_DISABLE_ACCEL", "1"))
+    for name in ("MINDIE_SIM_ACCEL_READ_ONLY", "MINDIE_SIM_NO_AUTO_BUILD"):
+        if os.environ.get(name) == "1":
+            env.append((name, "1"))
+    if os.environ.get("MINDIE_SIM_ACCEL_EPOCH") == "0":
+        env.append(("MINDIE_SIM_ACCEL_EPOCH", "0"))
+    return tuple(env)
+
+
 def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_json: bool) -> int:
     from mindie_agent.core.cli_kit import emit_error_result, emit_tool_result
     from mindie_agent.core.observability import generate_op_id
     from mindie_agent.core.outcome import Deadline, SubmissionState
-    from mindie_agent.core.result import ToolResult, rehydrate_worker_error
+    from mindie_agent.core.result import ToolResult
     from mindie_agent.sim.cli.parser import SimCommand
+    from mindie_agent.sim.cli.runner import _ACCEL_COMPUTE_COMMANDS
 
     from .api import IntegrationBudget, IntegrationRequest
     from .context import placement_target
@@ -822,6 +873,8 @@ def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_js
         "T0" if (force_local and command == SimCommand.CATALOG) else ("T2" if heavy else "T1")
     )
     target = placement_target(host, force_local=force_local, tier=tier)
+    if command in _ACCEL_COMPUTE_COMMANDS and target.host != _TargetSelector.LOCAL_ONLY:
+        target = replace(target, env=_sim_worker_acceleration_env())
     try:
         result = _run_placed_sim(
             IntegrationRequest("sim", (command, "--json", *options), 8 if heavy else 1),
@@ -848,15 +901,7 @@ def run_placed_cli(argv: tuple[str, ...], host: str, *, force_local: bool, as_js
             return int(ExitCode.DOMAIN_GATE_3)
         return _emit_sim_domain_failure(document.failure, as_json=as_json)
     if result.outcome is not OutcomeState.SUCCEEDED or result.exit_code != 0:
-        code = result.exit_code
-        if code == ExitCode.OK:
-            code = ExitCode.UNCERTAIN if result.outcome is OutcomeState.UNKNOWN else ExitCode.RUNTIME_ERROR
-        error = rehydrate_worker_error(
-            {"error_type": "MindieCoreError", "exit_code": code, "error_code": result.error_code},
-            default_message=result.error_message or result.stderr_tail or "Simulation failed",
-            default_error_code="SIM_EXECUTION_FAILED",
-        )
-        return emit_error_result(error, as_json=as_json)
+        return emit_error_result(_sim_worker_error(result), as_json=as_json)
     if document is not None:
         if as_json and document.envelope is not None:
             print(json.dumps(document.envelope, ensure_ascii=False, allow_nan=False))
@@ -1217,11 +1262,11 @@ def analyze_sim_efficiency_4d(
     from mindie_agent.contracts.ir.types import Phase
     from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
     from mindie_agent.sim.agent import (
-        analyze,
         decode_efficiency_target,
         decode_simulation_options,
         evaluate_efficiency,
-        predict,
+        predict_step_summary,
+        summarize_prediction,
     )
     from mindie_agent.sim.calibration import load_bound_primitives, load_calibration_bundle
     from mindie_agent.sim.primitives.schema import PrimitiveTable
@@ -1290,8 +1335,8 @@ def analyze_sim_efficiency_4d(
         PrefillRequest(bs=bs, prompt_len=ctx if tokens is None else tokens)
         if phase == TextPhase.PREFILL.value else DecodeRequest(bs=bs, ctx=ctx)
     )
-    pred = predict(target, request=req, mode="step")
-    rep = analyze(pred)
+    pred = predict_step_summary(target, request=req, kv_pool_num_blocks=None)
+    rep = summarize_prediction(pred)
     shares: dict[str, PlainJsonValue] = {bn.value: share for bn, _, share in rep.top_bottlenecks}
     return {
         "schema": "mindie-sim.efficiency-4d/2",
@@ -1319,7 +1364,11 @@ def compare_sim_skus(
     **kwargs: _JsonInput,
 ) -> dict[str, PlainJsonValue]:
     """Compare one model across multiple Ascend SKUs via clean-sheet ``sim.agent``."""
-    from mindie_agent.sim.agent import decode_simulation_options, decode_simulation_spec, predict
+    from mindie_agent.sim.agent import (
+        decode_simulation_options,
+        decode_simulation_spec,
+        predict_service_summary,
+    )
 
     assert_dev_zero_ctx()
     mode = _require_valid_deployment_mode(deployment_mode, command_name="compare")
@@ -1333,7 +1382,7 @@ def compare_sim_skus(
                 calibration_bundle, target_sku=target_sku, allow_cross_sku_overlay=allow_cross_sku_overlay,
             )
         spec = template.with_hardware(sku=target_sku).with_env(stack=normalize_serving_stack_id(stack))
-        svc = predict(spec, mode="service")
+        svc = predict_service_summary(spec, kv_pool_num_blocks=None)
         rows.append({
             "sku": svc.calibration.sku,
             "feasible": svc.feasible,
@@ -1668,10 +1717,10 @@ def formulate_sim_rsi_targets(
 ) -> dict[str, PlainJsonValue]:
     """Emit ranked RSI optimization targets via clean-sheet ``sim.spec`` + ``sim.agent``."""
     from mindie_agent.sim.agent import (
-        analyze,
         decode_simulation_options,
         decode_simulation_spec,
-        predict,
+        predict_step_summary,
+        summarize_prediction,
     )
     from mindie_agent.sim.schema.json_wire import normalize_json_object, plain_json_object
     from mindie_agent.sim.spec import SimulationSpec, from_launch
@@ -1687,8 +1736,8 @@ def formulate_sim_rsi_targets(
             else plain_json_object(normalize_json_object(case_or_spec))
         )
         spec = decode_simulation_spec(declaration, sku, decode_simulation_options(kwargs))
-    pred = predict(spec, mode="step")
-    rep = analyze(pred)
+    pred = predict_step_summary(spec, request=None, kv_pool_num_blocks=None)
+    rep = summarize_prediction(pred)
     if isinstance(candidate_knobs, str):
         raise ValueError("candidate_knobs_must_be_a_sequence")
     knobs = list(candidate_knobs) if candidate_knobs is not None else ["opt.graph_capture", "opt.quant", "opt.fused_mc2", "parallel.tp"]

@@ -172,6 +172,7 @@ _RUNTIME_DEP_IMPORT_MAP: dict[str, str] = {
 _NATIVE_EXT_SUFFIXES: frozenset[str] = frozenset({".so", ".pyd", ".dll", ".dylib"})
 _MINDIE_BUILD_DIGEST_FILENAME: str = "MINDIE_BUILD_DIGEST"
 _VENV_DIGEST_STAMP_FILENAME: str = ".mindie-build-digest"
+_SIM_BOOTSTRAP = "mindie_agent.sim.bootstrap"
 _TERMINAL_JOB_STATES: frozenset[str] = frozenset(
     {
         JobLifecycleState.COMPLETED.value,
@@ -1006,6 +1007,40 @@ def _iter_package_tree_files(
     return files
 
 
+def _sim_entry_points(package: Path) -> bytes:
+    """Carry the owning checkout or distribution's bootstrap into isolated workers."""
+    if not (package / "sim" / "ir" / "stack_protocol.py").is_file():
+        return b""
+    root = package.parent
+    manifest = (root.parent if root.name == "src" else root) / "pyproject.toml"
+    try:
+        if manifest.is_file():
+            project = tomllib.loads(manifest.read_text(encoding="utf-8"))["project"]
+            if canonicalize_name(project["name"]) != UNIFIED_PACKAGE_NAME:
+                raise ValueError("unexpected project name")
+            target = project["entry-points"][_SIM_BOOTSTRAP]["builtin"]
+        else:
+            # Never borrow the coordinator's registration for a different tree.
+            entries = [
+                entry for directory in root.glob("mindie_agent-*.dist-info")
+                for entry in importlib.metadata.PathDistribution(directory).entry_points.select(
+                    group=_SIM_BOOTSTRAP, name="builtin",
+                )
+            ]
+            if len(entries) != 1:
+                raise ValueError(f"expected one builtin registration, got {len(entries)}")
+            target = entries[0].value
+        if not isinstance(target, str) or not re.fullmatch(r"mindie_agent\.sim\.[\w.]+:\w+", target):
+            raise ValueError("invalid builtin registration")
+    except TimeoutError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise WheelSyncError(
+            f"Invalid {_SIM_BOOTSTRAP} for {package}: {exc}", error_code="SIM_BOOTSTRAP_INVALID",
+        ) from exc
+    return f"[{_SIM_BOOTSTRAP}]\nbuiltin = {target}\n".encode()
+
+
 def _engine_members(package: Path, engine: str) -> list[Path]:
     if engine not in {"sim", "profiler"}:
         raise WheelSyncError(f"Unsupported offload engine {engine!r}")
@@ -1033,9 +1068,14 @@ def _unpack_wheel_members(archive: zipfile.ZipFile, destination: Path, engine: s
     seen: set[PurePosixPath] = set()
     for info in archive.infolist():
         member = PurePosixPath(info.filename)
-        if info.is_dir() or member.parts[:1] != ("mindie_agent",) or len(member.parts) < 2:
+        if info.is_dir() or len(member.parts) < 2:
             continue
-        if member.parts[1] not in {"__init__.py", "contracts", "core", engine}:
+        bootstrap = engine == "sim" and re.fullmatch(
+            r"mindie_agent-[\w.+!-]+\.dist-info/entry_points\.txt", info.filename,
+        )
+        if not bootstrap and (
+            member.parts[0] != "mindie_agent" or member.parts[1] not in {"__init__.py", "contracts", "core", engine}
+        ):
             continue
         if ".." in member.parts or "\\" in info.filename or member in seen or (info.external_attr >> 16) & 0o170000 == 0o120000:
             raise WheelSyncError(f"Invalid archive member {info.filename}", error_code="WHEEL_UNSAFE_MEMBER")
@@ -1055,6 +1095,7 @@ def build_full_package_tarball(
     extra_package_roots: Mapping[str, Path] | None = None,
     build_digest: str | None = None,
     engine: str | None = None,
+    package_version: str = "0.2.0",
 ) -> tuple[str, tuple[str, ...]]:
     """Pack the selected engine, shared package resources and runtime dependencies.
 
@@ -1099,18 +1140,22 @@ def build_full_package_tarball(
             info.gname = ""
             tf.addfile(info, io.BytesIO(data))
             rel_paths.append(arcname)
+        metadata: dict[str, bytes] = {}
+        if (engine != "profiler" and "mindie_agent" in root_map
+                and (entry_points := _sim_entry_points(root_map["mindie_agent"]))):
+            version = str(Version(package_version))
+            dist_info = f"mindie_agent-{version}.dist-info"
+            metadata[f"{dist_info}/entry_points.txt"] = entry_points
+            metadata[f"{dist_info}/METADATA"] = (
+                f"Metadata-Version: 2.1\nName: {UNIFIED_PACKAGE_NAME}\nVersion: {version}\n"
+            ).encode()
         if build_digest:
-            stamp_data = f"{build_digest}\n".encode()
-            stamp_info = tarfile.TarInfo(name=_VENV_DIGEST_STAMP_FILENAME)
-            stamp_info.size = len(stamp_data)
-            stamp_info.mode = 0o644
-            stamp_info.mtime = 0
-            stamp_info.uid = 0
-            stamp_info.gid = 0
-            stamp_info.uname = ""
-            stamp_info.gname = ""
-            tf.addfile(stamp_info, io.BytesIO(stamp_data))
-            rel_paths.append(_VENV_DIGEST_STAMP_FILENAME)
+            metadata[_VENV_DIGEST_STAMP_FILENAME] = f"{build_digest}\n".encode()
+        for name, contents in metadata.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(contents)
+            tf.addfile(info, io.BytesIO(contents))
+            rel_paths.append(name)
 
     return sha256_file(output_tar_gz), tuple(rel_paths)
 
@@ -1176,6 +1221,8 @@ def build_pure_python_wheel(
         (f"{dist_info}/METADATA", metadata_bytes),
         (f"{dist_info}/WHEEL", wheel_meta_bytes),
     ]
+    if "mindie_agent" in root_map and (entry_points := _sim_entry_points(root_map["mindie_agent"])):
+        meta_entries.append((f"{dist_info}/entry_points.txt", entry_points))
     if build_digest:
         meta_entries.append(
             (f"{dist_info}/{_MINDIE_BUILD_DIGEST_FILENAME}", f"{build_digest}\n".encode())
@@ -1212,7 +1259,7 @@ def _runtime_dependency_source(req_spec: str) -> tuple[str, str, str, Path]:
         dep_version = str(Version(dist.version))
         if not requirement.specifier.contains(dep_version):
             raise ValueError(f"installed version {dep_version} does not satisfy {requirement.specifier}")
-        dep_dir = Path(dist.locate_file(import_name)).resolve()
+        dep_dir = Path(str(dist.locate_file(import_name))).resolve()
         if not (dep_dir / "__init__.py").is_file():
             raise ValueError(f"distribution does not contain the package {import_name!r}")
     except TimeoutError:
@@ -2313,6 +2360,7 @@ def sync_remote_package(
             extra_package_roots=extra_tar_roots or None,
             build_digest=stage_digest,
             engine=engine,
+            package_version=package_version,
         )
         stage_slug = f"{package_name}-{package_version}-{stage_digest[:12]}"
         remote_tar = f"{resolved_stage_root}/{stage_slug}.tar.gz"
@@ -2398,6 +2446,8 @@ def _compute_local_package_tree_digest(
     runtime_deps = _load_declared_runtime_dependencies(source_root)
     hasher = hashlib.sha256()
     hasher.update(f"{canonical_dist}:{package_version}\n".encode())
+    if "mindie_agent" in pkg_roots:
+        hasher.update(_sim_entry_points(pkg_roots["mindie_agent"]))
     for dep in runtime_deps:
         hasher.update(f"dep:{dep}\n".encode())
     for top_pkg in sorted(pkg_roots):
@@ -2463,6 +2513,7 @@ def _read_stage_cache_receipt(
         "target_container", "remote_pythonpath", "remote_python_bin",
     } <= doc.keys():
         return None
+    required_specifier = f"sha256:{local_digest[:16]}"
     identity = {
         "schema": _REMOTE_STAGE_CACHE_SCHEMA,
         "target_host": target_host,
@@ -2470,7 +2521,7 @@ def _read_stage_cache_receipt(
         "package_name": package_name,
         "local_digest": local_digest,
         "entry_point": ep_norm,
-        "required_specifier": f"sha256:{local_digest[:16]}",
+        "required_specifier": required_specifier,
         "installed_version": package_version,
     }
     if any(doc.get(key) != value for key, value in identity.items()) or doc.get("import_smoke_passed") is not True:
@@ -2510,7 +2561,7 @@ def _read_stage_cache_receipt(
         mode=mode,
         target_host=target_host,
         target_container=target_container,
-        required_specifier=identity["required_specifier"],
+        required_specifier=required_specifier,
         installed_version=package_version,
         wheel_sha256=artifact_digest,
         remote_pythonpath=staged_path,
@@ -2782,7 +2833,7 @@ _STDERR_TAIL_MAX_BYTES = 512
 _CHILD_TRACE_MAX_BYTES = 2048
 
 
-def _parse_degraded_reason_entry(raw: Any) -> DegradedReason:
+def _parse_degraded_reason_entry(raw: object) -> DegradedReason:
     if isinstance(raw, DegradedReason):
         return raw
     if isinstance(raw, Mapping):
@@ -2841,7 +2892,8 @@ def _extract_payload_and_dfx(
         child_trace_json = encoded_trace
         if child_trace_dict.get("degraded"):
             degraded = True
-        for item in child_trace_dict.get("degraded_reasons") or ():
+        entries = child_trace_dict.get("degraded_reasons") or []
+        for item in entries if isinstance(entries, list) else [entries]:
             reasons.append(_parse_degraded_reason_entry(item))
             degraded = True
 
@@ -3045,7 +3097,7 @@ def execute_offloaded(
             and not has_custom_pythonpath
             and not is_local_external_module_installed(target_mod)
         ):
-            missing_pkg = _EXTERNAL_MODULE_TO_PACKAGE[target_mod]
+            local_package = _EXTERNAL_MODULE_TO_PACKAGE[target_mod]
             return OffloadReceipt(
                 decision=decision,
                 outcome=OutcomeState.FAILED,
@@ -3059,9 +3111,9 @@ def execute_offloaded(
                 stdout_json_path=None,
                 error_code="MISSING_EXTERNAL_PACKAGE",
                 error_message=(
-                    f"Runtime module '{missing_pkg}' (module '{target_mod}') "
+                    f"Runtime module '{local_package}' (module '{target_mod}') "
                     "is not available in the local Python environment. "
-                    + missing_external_package_remediation(missing_pkg, location="local")
+                    + missing_external_package_remediation(local_package, location="local")
                 ),
             )
 

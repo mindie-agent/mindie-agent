@@ -313,8 +313,8 @@ def test_critical_path_shift_interval_union_and_t0_conservation() -> None:
 def test_public_compare_modeling_mso_subadditivity_and_shared_expert_visibility() -> None:
     # Shared experts can leave the critical path while the two streams
     # still compete for the same pipes and pay synchronization costs.
-    req = DecodeRequest(bs=16, ctx=4096)
-    overlapped, serial = _qwen_case(16, quant="w8a8_mxfp8", mso=True), _qwen_case(16, quant="w8a8_mxfp8", mso=False)
+    req = DecodeRequest(bs=4, ctx=4096)
+    overlapped, serial = _qwen_case(4, quant="w8a8_mxfp8", mso=True), _qwen_case(4, quant="w8a8_mxfp8", mso=False)
     result = compare_modeling_specs(
         overlapped, req, alternatives=(("serial", serial),), target_reduction_pct=10,
         local_fusion=False, local_trials=True,

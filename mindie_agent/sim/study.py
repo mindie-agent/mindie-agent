@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import fields
 from hashlib import sha256
-from typing import Protocol, TypeAlias
+from typing import Protocol, TypeAlias, TypedDict
 
 from mindie_agent.contracts.ir.types import AccuracyTier
 from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
@@ -79,6 +79,21 @@ from .schema.step import Phase, Scope, StepRequest
 _StudyRow: TypeAlias = dict[str, JsonTree]
 _CandidateInput: TypeAlias = Mapping[str, JsonTree | Case]
 _ObservedSteps: TypeAlias = Mapping[str, Mapping[str, StepObservation | Mapping[str, JsonTree]]]
+
+
+class _StudyOptions(TypedDict, total=False):
+    """Keyword-only options forwarded by the callable study module."""
+
+    level: str
+    serving: bool
+    primitives: PrimitiveStore | None
+    top_families: int
+    include_submission: bool
+    max_evaluations: int
+    tracker: ProgressTracker | None
+    observed_steps: _ObservedSteps | None
+    accuracy_tier: AccuracyTier
+    admission_mode: SimulationAdmissionMode
 
 _PARALLEL_ALIAS_GROUPS = (
     ("tp", "tensor_parallel_size"),

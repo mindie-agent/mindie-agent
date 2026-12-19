@@ -34,10 +34,9 @@ from typing import Final, TypeVar, get_args
 from mindie_agent.sim.frontend import (
     FrontendCompiledStep,
     admit_and_compile_step,
-    evaluate_compiled_step,
 )
 from mindie_agent.sim.frontend.driver import _compute_realized_execution_sha256
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine, evaluate_physical_plan
 from mindie_agent.sim.ir.bindings import ModelingError, OccurrenceKey, canonical_sha256
 from mindie_agent.sim.ir.comparison import COUNTERFACTUAL_ADMISSION_TIER
 from mindie_agent.sim.ir.leaf_program import (
@@ -46,7 +45,8 @@ from mindie_agent.sim.ir.leaf_program import (
     ResourceWorkTerms,
     WavePhaseSpec,
 )
-from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.origin_receipt import ReceiptScope
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.modeling.contracts import ModelingExecution
 from mindie_agent.sim.modeling.report_builder import record_plan_execution
@@ -328,9 +328,9 @@ def _sealed_item_key(item: tuple[OccurrenceKey, LeafExecutionProgram]) -> Occurr
 
 
 def apply_plan_intervention(
-    compiled: FrontendCompiledStep,
+    compiled: EvaluatedCounterfactualPlan,
     intervention: PlanIntervention,
-) -> tuple[FrontendCompiledStep, tuple[str, ...]]:
+) -> tuple[EvaluatedCounterfactualPlan, tuple[str, ...]]:
     """Apply a ``logical_graph`` or ``physical_plan`` intervention onto a sealed ``PhysicalKernelPlan``."""
     plan = compiled.physical_plan
     matched = set(match_scope_occurrences(plan, intervention.target_scope))
@@ -341,11 +341,11 @@ def apply_plan_intervention(
     comm_scale = intervention.comm_scale
     floor_scale = intervention.floor_scale
 
-    from mindie_agent.sim.resolve.deployment import deployment_primitives
+    from mindie_agent.sim.resolve.deployment import deployment_primitives, resolve_deployment
 
-    built = compiled.build_result
+    scenario = compiled.step.scenario
     spine = CanonicalOriginSpine.from_deployment(
-        built.deployment, deployment_primitives(built.step.scenario), resource_fusion=False,
+        resolve_deployment(scenario), deployment_primitives(scenario), resource_fusion=False,
     )
     sealed_map: dict[OccurrenceKey, LeafExecutionProgram] = dict(plan.sealed_leaf_programs)
     need_leaf_scale = any(abs(s - 1.0) > 1e-12 for s in (hbm_scale, compute_scale, comm_scale, floor_scale))
@@ -382,7 +382,7 @@ def apply_plan_intervention(
         kernels_by_rank=tuple(new_kbr),
         sealed_leaf_programs=sealed_items,
     )
-    base_sha = _compute_realized_execution_sha256(updated_plan, compiled.effective_table_sha256)
+    base_sha = _compute_realized_execution_sha256(updated_plan, compiled.step.effective_table_sha256)
     realized_sha = (
         canonical_sha256((base_sha, sealed_items)) if sealed_items else base_sha
     )
@@ -395,7 +395,6 @@ def apply_plan_intervention(
         replace(
             compiled,
             physical_plan=updated_plan,
-            evaluated_origin=Slot(),
             realized_execution_sha256=realized_sha,
         ),
         tuple(extra_assumptions),
@@ -406,9 +405,15 @@ def apply_plan_intervention(
 class EvaluatedCounterfactualPlan:
     """Internal compiled payload handed from ``prepare()`` to ``replay()``."""
 
-    compiled: FrontendCompiledStep
-    spec_digest: str
-    resolved_digest: str
+    step: ResolvedStep
+    physical_plan: PhysicalKernelPlan
+    scope: ReceiptScope
+    realized_execution_sha256: str
+
+    @classmethod
+    def from_compiled(cls, compiled: FrontendCompiledStep) -> EvaluatedCounterfactualPlan:
+        built = compiled.build_result
+        return cls(built.step, compiled.physical_plan, built.request.scope, compiled.realized_execution_sha256)
 
 
 def compile_base_and_record(
@@ -417,16 +422,15 @@ def compile_base_and_record(
     kv_pool_num_blocks: int | None,
 ) -> tuple[FrontendCompiledStep, ModelingExecution]:
     compiled = admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False)
-    _, execution = record_plan_execution(compiled.physical_plan, compiled.build_result.request.scope)
-    return compiled, execution
+    receipt, execution = record_plan_execution(compiled.physical_plan, compiled.build_result.request.scope)
+    return replace(compiled, evaluated_origin=Slot.of(receipt)), execution
 
 
 def compile_three_layer_intervention(
     base_step: ResolvedStep,
-    base_compiled: FrontendCompiledStep,
-    base_execution: ModelingExecution,
     intervention: InterventionSpec,
     *,
+    record_baseline: Callable[[ResolvedStep], tuple[EvaluatedCounterfactualPlan, ModelingExecution]],
     kv_pool_num_blocks: int | None,
     target_ns: int | None,
 ) -> tuple[
@@ -454,6 +458,8 @@ def compile_three_layer_intervention(
     extra_assumptions: list[str] = []
 
     if not cfg_atoms and plan_atoms:
+        # Config arms compile their own plan, including mixed config/plan arms.
+        base_compiled, base_execution = record_baseline(base_step)
         # Pure localized logical_graph/physical_plan intervention on baseline plan:
         # screen_regions gives mathematically proven L_hard and L_cond (0% false pruning).
         combined_scope = tuple(tok for atom in plan_atoms for tok in atom.target_scope)
@@ -492,7 +498,9 @@ def compile_three_layer_intervention(
                 None,
             )
         cand_step = resolve_step(cand_scenario, base_step.request)
-        working = admit_and_compile_step(cand_step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False)
+        working = EvaluatedCounterfactualPlan.from_compiled(
+            admit_and_compile_step(cand_step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=False),
+        )
         spec_digest = cand_step.spec_digest
         resolved_digest = cand_step.resolved_digest
 
@@ -511,13 +519,12 @@ def compile_three_layer_intervention(
         cond_ns,
         cond_ref,
         tuple(extra_assumptions),
-        EvaluatedCounterfactualPlan(working, spec_digest, resolved_digest),
+        working,
     )
 
 
-def replay_counterfactual_plan(payload: EvaluatedCounterfactualPlan) -> tuple[FrontendCompiledStep, int]:
-    evaluated = evaluate_compiled_step(payload.compiled)
-    receipt = evaluated.evaluated_origin.value
+def replay_counterfactual_plan(payload: EvaluatedCounterfactualPlan) -> int:
+    receipt = evaluate_physical_plan(payload.physical_plan, scope=payload.scope)
     s = receipt.summary
     span_ns = s.step_span_ns if s.step_span_ns > 0 else max(1, round(s.step_span_us * _NS_PER_US_INT))
-    return evaluated, span_ns
+    return span_ns

@@ -22,11 +22,10 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
-import tempfile
+import sys
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -35,8 +34,6 @@ from pathlib import Path
 from typing import Literal, cast
 
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
-from mindie_agent.core.platform import _notify_degraded, is_subpath, resolve_data_home, which_native
-from mindie_agent.core.process import ProcessSpec, run_owned
 
 __all__ = [
     "RedactionFinding",
@@ -64,16 +61,21 @@ _PYTHON_SOURCE_MAX_BYTES = 8 * 1024 * 1024
 _REDACT_MARKER = "[REDACTED:"
 _PASSWORD_MASK_RE = re.compile(r"\[REDACTED:[A-Z0-9_]+\]")
 _GITLEAKS_ALLOW = "gitleaks:allow"
-_PASSWORD_NEEDLES: tuple[str, ...] = (
-    "pass",
+_PASSWORD_ASCII_KEYWORDS: tuple[str, ...] = (
+    "passphrase",
+    "password",
+    "passwd",
     "pwd",
     "secret",
     "token",
+)
+_PASSWORD_CJK_KEYWORDS: tuple[str, ...] = (
     "密码",
     "口令",
     "密钥",
     "秘钥",
 )
+_PASSWORD_NEEDLES: tuple[str, ...] = _PASSWORD_ASCII_KEYWORDS + _PASSWORD_CJK_KEYWORDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,12 +116,51 @@ class PemStreamState:
     stream_buffering: bool = True
 
 
+class _LazyPattern:
+    """Compile a regex pattern on first use so cold CLI error paths avoid upfront re.compile."""
+
+    __slots__ = ("_pattern", "_flags", "_compiled")
+
+    def __init__(self, pattern: str, flags: int = 0) -> None:
+        self._pattern = pattern
+        self._flags = flags
+        self._compiled: re.Pattern[str] | None = None
+
+    def _get(self) -> re.Pattern[str]:
+        compiled = self._compiled
+        if compiled is None:
+            compiled = re.compile(self._pattern, self._flags)
+            self._compiled = compiled
+        return compiled
+
+    def sub(self, repl: str | Callable[[re.Match[str]], str], string: str, count: int = 0) -> str:
+        return self._get().sub(repl, string, count=count)
+
+    def search(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> re.Match[str] | None:
+        return self._get().search(string, pos, endpos)
+
+    def match(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> re.Match[str] | None:
+        return self._get().match(string, pos, endpos)
+
+    def fullmatch(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> re.Match[str] | None:
+        return self._get().fullmatch(string, pos, endpos)
+
+    def finditer(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> Iterable[re.Match[str]]:
+        return self._get().finditer(string, pos, endpos)
+
+
+def _notify_degraded(code: str, detail: str) -> None:
+    from mindie_agent.core.platform import _notify_degraded as _platform_notify_degraded
+
+    _platform_notify_degraded(code, detail)
+
+
 @dataclass(frozen=True, slots=True)
 class _RegexRule:
     rule_id: str
     source: Literal["r2", "r4", "password", "cloud"]
     category: str
-    pattern: re.Pattern[str]
+    pattern: _LazyPattern
     replacement: str
     needles: tuple[str, ...]
     prefix_group: int | None = None
@@ -182,7 +223,7 @@ _STREAM_PENDING_KV_KEY = (
     r"|password|passwd|pwd|passphrase|secret|token|密码|口令|密钥|秘钥"
     r")"
 )
-_STREAM_PENDING_TAIL_RE = re.compile(
+_STREAM_PENDING_TAIL_RE = _LazyPattern(
     r"(?:"
     r"""\bauthorization["']?[ \t]*(?::[ \t]*(?:["']?[ \t]*(?:(?:bearer|basic)[ \t]+\S*|\S*))?)?"""
     r"""|\b(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))[ \t]+(?:\S+(?:[ \t]+\S*)?)?"""
@@ -209,6 +250,17 @@ _EMP_CTX_PREFIX_RE = re.compile(
     r"|(?:工号|员工号|员工)\s*[:=：]\s*)$"
 )
 _MAC_BOUNDARY_CHARS = frozenset("0123456789abcdefABCDEF:-")
+_UNICODE_WORD_CHAR_RE = re.compile(r"\w")
+
+
+def _validate_word_start(text: str, match: re.Match[str]) -> bool:
+    start = match.start()
+    if start == 0:
+        return True
+    prev = text[start - 1]
+    if prev.isascii():
+        return prev != "_" and not prev.isalnum()
+    return _UNICODE_WORD_CHAR_RE.match(prev) is None
 
 
 def _is_whitelisted_ip(ip_str: str) -> bool:
@@ -219,6 +271,8 @@ def _is_whitelisted_ip(ip_str: str) -> bool:
         return True
     if "." in cleaned:
         return False
+    import ipaddress
+
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
@@ -299,6 +353,8 @@ def _validate_ipv6_ula(text: str, match: re.Match[str]) -> bool:
     candidate = match.group(0)
     if "::" not in candidate and candidate.count(":") < 2:
         return False
+    import ipaddress
+
     try:
         addr = ipaddress.IPv6Address(candidate)
     except ValueError as exc:
@@ -316,15 +372,18 @@ def _validate_user_path_g2(text: str, match: re.Match[str]) -> bool:
     user = cast(str, match.group(2))
     if _REDACT_MARKER in user:
         return False
+    first = user[0]
     # A negated regex character class matching a path component is syntax.
-    if user == "[^" and text[match.end(2):].startswith(r"/\s"):
+    if first == "[" and user == "[^" and text[match.end(2):].startswith(r"/\s"):
         return False
+    if first not in "<{%$":
+        return True
     return not (
-        (user.startswith("<") and user.endswith(">"))
-        or (user.startswith("{") and user.endswith("}"))
+        (first == "<" and user.endswith(">"))
+        or (first == "{" and user.endswith("}"))
         or (user.startswith("${") and user.endswith("}"))
-        or (user.startswith("%") and user.endswith("%"))
-        or user.startswith("$")
+        or (first == "%" and user.endswith("%"))
+        or first == "$"
     )
 
 
@@ -440,7 +499,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_auth_bearer",
         "r2",
         "auth_header",
-        re.compile(r"""(?i)(Authorization["']?\s*:\s*["']?Bearer\s+)([A-Za-z0-9._~+/=-]{8,})"""),
+        _LazyPattern(r"""(?i)(Authorization["']?\s*:\s*["']?Bearer\s+)([A-Za-z0-9._~+/=-]{8,})"""),
         "[REDACTED:BEARER_TOKEN]",
         ("bearer",),
         prefix_group=1,
@@ -451,7 +510,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_auth_basic",
         "r2",
         "auth_header",
-        re.compile(r"""(?i)(Authorization["']?\s*:\s*["']?Basic\s+)([A-Za-z0-9+/=]{8,})"""),
+        _LazyPattern(r"""(?i)(Authorization["']?\s*:\s*["']?Basic\s+)([A-Za-z0-9+/=]{8,})"""),
         "[REDACTED:BASIC_AUTH]",
         ("basic",),
         prefix_group=1,
@@ -462,31 +521,34 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_github_pat",
         "r2",
         "vcs_token",
-        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+        _LazyPattern(r"gh[pousr]_[A-Za-z0-9]{20,}\b"),
         "[REDACTED:GITHUB_TOKEN]",
         ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_github_fine_pat",
         "r2",
         "vcs_token",
-        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+        _LazyPattern(r"github_pat_[A-Za-z0-9_]{22,}\b"),
         "[REDACTED:GITHUB_PAT]",
         ("github_pat_",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_gitlab_pat",
         "r2",
         "vcs_token",
-        re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"),
+        _LazyPattern(r"glpat-[A-Za-z0-9_-]{16,}\b"),
         "[REDACTED:GITLAB_PAT]",
         ("glpat-",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_gitcode_token",
         "r2",
         "vcs_token",
-        re.compile(r"\b(?:gitcode_pat_|gcpat_)[A-Za-z0-9_-]{16,}\b"),
+        _LazyPattern(r"\b(?:gitcode_pat_|gcpat_)[A-Za-z0-9_-]{16,}\b"),
         "[REDACTED:GITCODE_TOKEN]",
         ("gitcode_pat_", "gcpat_"),
     ),
@@ -494,7 +556,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_jwt_token",
         "r2",
         "jwt",
-        re.compile(
+        _LazyPattern(
             r"(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))"
             r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
         ),
@@ -505,7 +567,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_basic_auth_url",
         "r2",
         "url_credential",
-        re.compile(r"\b((?:https?|ftp|ssh|socks5h?)://)([^\s:@/]{1,64}:[^\s@/]{1,128})(@)"),
+        _LazyPattern(r"\b((?:https?|ftp|ssh|socks5h?)://)([^\s:@/]{1,64}:[^\s@/]{1,128})(@)"),
         "[REDACTED:URL_CREDS]",
         ("://",),
         prefix_group=1,
@@ -517,7 +579,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_cookie_header",
         "r2",
         "cookie",
-        re.compile(r"(?im)^((?:Set-)?Cookie\s*:\s*)([^\r\n]+)$"),
+        _LazyPattern(r"(?im)^((?:Set-)?Cookie\s*:\s*)([^\r\n]+)$"),
         "[REDACTED:COOKIE]",
         ("cookie",),
         prefix_group=1,
@@ -529,7 +591,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_cookie_json",
         "r2",
         "cookie",
-        re.compile(rf'(?i)("(?:Set-)?Cookie"\s*:\s*")({_DQ_RUN})(")'),
+        _LazyPattern(rf'(?i)("(?:Set-)?Cookie"\s*:\s*")({_DQ_RUN})(")'),
         "[REDACTED:COOKIE]",
         ("cookie",),
         prefix_group=1,
@@ -541,7 +603,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_x_api_key_header",
         "r2",
         "api_key",
-        re.compile(
+        _LazyPattern(
             r"""(?i)\b(X-(?:API|Auth|Access|Session)-?(?:Key|Token)["']?\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{8,})(["']?)"""
         ),
         "[REDACTED:API_KEY]",
@@ -555,7 +617,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_ssh_public_key",
         "r2",
         "ssh_key",
-        re.compile(r"\b(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{24,}(?:\s+\S+)?"),
+        _LazyPattern(r"\b(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{24,}(?:\s+\S+)?"),
         "[REDACTED:SSH_KEY]",
         ("ssh-rsa", "ssh-ed25519", "ssh-dss", "ecdsa-sha2-"),
     ),
@@ -563,7 +625,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_env_secret_assign",
         "r2",
         "env_credential",
-        re.compile(
+        _LazyPattern(
             r"""(?i)\b((?:GITHUB|GITLAB|GITCODE|HF|HUGGING_FACE(?:_HUB)?|OPENAI|ANTHROPIC|VLLM|"""
             r"""MINDIE|ASCEND|API|AUTH|ACCESS|REFRESH|SESSION|CLIENT|PRIVATE|SIGNING|WEBHOOK|"""
             r"""NPM|PYPI|DOCKER|REGISTRY|DATABASE|DB|REDIS|SMTP)_"""
@@ -581,47 +643,52 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_hf_token",
         "r2",
         "api_token",
-        re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+        _LazyPattern(r"hf_[A-Za-z0-9]{20,}\b"),
         "[REDACTED:HF_TOKEN]",
         ("hf_",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_pypi_token",
         "r2",
         "api_token",
-        re.compile(r"\bpypi-[A-Za-z0-9_-]{32,}\b"),
+        _LazyPattern(r"pypi-[A-Za-z0-9_-]{32,}\b"),
         "[REDACTED:PYPI_TOKEN]",
         ("pypi-",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_npm_token",
         "r2",
         "api_token",
-        re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+        _LazyPattern(r"npm_[A-Za-z0-9]{20,}\b"),
         "[REDACTED:NPM_TOKEN]",
         ("npm_",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_slack_token",
         "r2",
         "api_token",
-        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b"),
+        _LazyPattern(r"xox[baprs]-[0-9A-Za-z-]{16,}\b"),
         "[REDACTED:SLACK_TOKEN]",
         ("xox",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_openai_key",
         "r2",
         "api_key",
-        re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+        _LazyPattern(r"sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
         "[REDACTED:API_KEY]",
         ("sk-",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r2_db_conn_uri",
         "r2",
         "db_credential",
-        re.compile(
+        _LazyPattern(
             r"\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://)"
             r"([^\s:@/]+:[^\s@/]+)(@)"
         ),
@@ -636,7 +703,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_sshpass_flag",
         "r2",
         "ssh_credential",
-        re.compile(r"(?i)(sshpass\s+-p\s+[\"']?)([^\s\"']+)([\"']?)"),
+        _LazyPattern(r"(?i)(sshpass\s+-p\s+[\"']?)([^\s\"']+)([\"']?)"),
         "[REDACTED:SSH_PASSWORD]",
         ("sshpass",),
         prefix_group=1,
@@ -648,7 +715,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_curl_user_flag",
         "r2",
         "cli_credential",
-        re.compile(r"(?i)(curl\b[^\r\n]*?(?:-u|--user)\s+[\"']?)([^\s:\"'`]+:[^\s\"'`]+)([\"']?)"),
+        _LazyPattern(r"(?i)(curl\b[^\r\n]*?(?:-u|--user)\s+[\"']?)([^\s:\"'`]+:[^\s\"'`]+)([\"']?)"),
         "[REDACTED:CURL_CREDS]",
         ("curl",),
         prefix_group=1,
@@ -660,7 +727,7 @@ _R2_RULES: tuple[_RegexRule, ...] = (
         "r2_netrc_entry",
         "r2",
         "netrc_credential",
-        re.compile(r"(?im)^(\s*machine\s+\S+\s+login\s+\S+\s+password\s+)(\S+)"),
+        _LazyPattern(r"(?im)^(\s*machine\s+\S+\s+login\s+\S+\s+password\s+)(\S+)"),
         "[REDACTED:NETRC_PASSWORD]",
         ("machine",),
         prefix_group=1,
@@ -676,7 +743,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_aws_access_key",
         "cloud",
         "aws_key",
-        re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"),
+        _LazyPattern(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b"),
         "[REDACTED:AWS_ACCESS_KEY]",
         ("akia", "asia", "abia", "acca"),
     ),
@@ -684,7 +751,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_aws_secret_key",
         "cloud",
         "aws_secret",
-        re.compile(
+        _LazyPattern(
             r"""(?i)\b((?:aws_secret_access_key|aws_secret_key|aws_session_token)["']?\s*[:=]\s*["']?)"""
             r"""([A-Za-z0-9/+=]{32,})(["']?)"""
         ),
@@ -699,15 +766,16 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_huawei_ak_prefix",
         "cloud",
         "huawei_ak",
-        re.compile(r"\bHPUA[A-Z0-9]{16}\b"),
+        _LazyPattern(r"HPUA[A-Z0-9]{16}\b"),
         "[REDACTED:HUAWEI_AK]",
         ("hpua",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "cloud_huawei_ak",
         "cloud",
         "huawei_ak",
-        re.compile(
+        _LazyPattern(
             r"""(?ia)\b((?:hw(?:cloud)?|huaweicloud|obs|iam)[_-]?(?:ak|access[_-]?key(?:[_-]?id)?)["']?\s*[:=]\s*["']?)"""
             r"""([A-Z0-9]{16,32})(["']?)"""
         ),
@@ -723,7 +791,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_huawei_sk",
         "cloud",
         "huawei_sk",
-        re.compile(
+        _LazyPattern(
             r"""(?ia)\b((?:hw(?:cloud)?|huaweicloud|obs|iam)[_-]?(?:sk|secret[_-]?(?:access[_-]?)?key)["']?\s*[:=]\s*["']?)"""
             r"""([A-Za-z0-9+/=_-]{32,64})(["']?)"""
         ),
@@ -739,7 +807,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_aliyun_ak",
         "cloud",
         "aliyun_ak",
-        re.compile(r"\bLTAI[A-Za-z0-9]{12,26}\b", re.ASCII),
+        _LazyPattern(r"\bLTAI[A-Za-z0-9]{12,26}\b", re.ASCII),
         "[REDACTED:ALIYUN_AK]",
         ("ltai",),
     ),
@@ -747,7 +815,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_aliyun_sk",
         "cloud",
         "aliyun_sk",
-        re.compile(
+        _LazyPattern(
             r"""(?ia)\b((?:aliyun|alibaba|oss|ram)[_-]?(?:access[_-]?key[_-]?)?secret["']?\s*[:=]\s*["']?)"""
             r"""([A-Za-z0-9]{24,48})(["']?)"""
         ),
@@ -763,7 +831,7 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_gcp_sa_field",
         "cloud",
         "gcp_secret",
-        re.compile(rf'(?i)("(?:private_key_id|private_key|client_secret)"\s*:\s*")({_DQ}{{16,}})(")'),
+        _LazyPattern(rf'(?i)("(?:private_key_id|private_key|client_secret)"\s*:\s*")({_DQ}{{16,}})(")'),
         "[REDACTED:GCP_SECRET]",
         ("private_key_id", "private_key", "client_secret"),
         prefix_group=1,
@@ -775,9 +843,10 @@ _CLOUD_RULES: tuple[_RegexRule, ...] = (
         "cloud_gcp_api_key",
         "cloud",
         "gcp_api_key",
-        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        _LazyPattern(r"AIza[0-9A-Za-z_-]{35}\b"),
         "[REDACTED:GCP_API_KEY]",
         ("aiza",),
+        validator=_validate_word_start,
     ),
 )
 
@@ -788,7 +857,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_corp_email",
         "r4",
         "corp_email",
-        re.compile(
+        _LazyPattern(
             r"\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)*"
             r"(?:huawei\.com|hisilicon\.com|hicloud\.com|corp\.internal|intra\.net)\b",
             re.IGNORECASE | re.ASCII,
@@ -801,7 +870,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ssh_user_host",
         "r4",
         "ssh_target",
-        re.compile(
+        _LazyPattern(
             r"(\\[nrt]|\b)([a-z][a-z0-9._-]{1,31}@(?:(?:10(?:\.\d{1,3}){3}|(?:172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3})|remote_\d+))(?!\w|\.\w)",
             re.IGNORECASE | re.ASCII,
         ),
@@ -815,7 +884,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_remote_alias",
         "r4",
         "host_alias",
-        re.compile(r"\bremote_\d+\b", re.ASCII),
+        _LazyPattern(r"\bremote_\d+\b", re.ASCII),
         "[REDACTED:HOST_ALIAS]",
         ("remote_",),
     ),
@@ -823,7 +892,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_dts_ticket",
         "r4",
         "dts_ticket",
-        re.compile(r"\bDTS\d{12,}\b", re.ASCII),
+        _LazyPattern(r"\bDTS\d{12,}\b", re.ASCII),
         "[REDACTED:DTS_ID]",
         ("dts",),
     ),
@@ -831,7 +900,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_employee_id_ctx",
         "r4",
         "employee_id",
-        re.compile(r"\b([a-zA-Z]\d{8})\b", re.ASCII),
+        _LazyPattern(r"\b([a-zA-Z]\d{8})\b", re.ASCII),
         "[REDACTED:EMPLOYEE_ID]",
         ("author", "owner", "assignee", "creator", "reviewer", "user", "uid", "emp", "staff", "工号", "员工"),
         value_group=1,
@@ -842,7 +911,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4",
         "user_path",
         # Keep the literal prefix searchable and exclude the same Windows drive paths.
-        re.compile(r"""(/Users/)(?<![A-Za-z]:/Users/)(?!\[REDACTED:)([^/\\\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
+        _LazyPattern(r"""(/Users/)(?<![A-Za-z]:/Users/)(?!\[REDACTED:)([^/\\\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
         "[REDACTED:USER]",
         ("/users/",),
         prefix_group=1,
@@ -853,7 +922,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_linux_home_path",
         "r4",
         "user_path",
-        re.compile(r"""(/home/)(?!\[REDACTED:)([^/\\\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
+        _LazyPattern(r"""(/home/)(?!\[REDACTED:)([^/\\\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
         "[REDACTED:USER]",
         ("/home/",),
         prefix_group=1,
@@ -864,7 +933,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_win_user_path",
         "r4",
         "user_path",
-        re.compile(
+        _LazyPattern(
             r"""(?ia)([A-Z]:\\{1,2}Users\\{1,2})(?!\[REDACTED:)([^\\\s"'`:;,)\]}]+)(?=\\|$|[\s"'`:;,)\]}])"""
         ),
         "[REDACTED:USER]",
@@ -877,7 +946,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_win_user_path_fwd",
         "r4",
         "user_path",
-        re.compile(r"""(?ia)([A-Z]:/Users/)(?!\[REDACTED:)([^/\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
+        _LazyPattern(r"""(?ia)([A-Z]:/Users/)(?!\[REDACTED:)([^/\s"'`:;,)\]}]+)(?=/|$|[\s"'`:;,)\]}])"""),
         "[REDACTED:USER]",
         (":/users/",),
         prefix_group=1,
@@ -888,7 +957,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_hccl_rank_ip",
         "r4",
         "cluster_ip",
-        re.compile(
+        _LazyPattern(
             r'(?ia)((?:pod_ip|server_id|host_ip|master_addr|hccl_if_ip|rank_ip)"?\s*[:=]\s*"?)'
             r'((?:\d{1,3}\.){3}\d{1,3})("?)'
         ),
@@ -903,7 +972,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_rfc1918_10",
         "r4",
         "private_ip",
-        re.compile(
+        _LazyPattern(
             r"10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)",
             re.ASCII,
         ),
@@ -915,7 +984,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_rfc1918_172",
         "r4",
         "private_ip",
-        re.compile(
+        _LazyPattern(
             r"172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)",
             re.ASCII,
         ),
@@ -927,7 +996,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_rfc1918_192",
         "r4",
         "private_ip",
-        re.compile(
+        _LazyPattern(
             r"192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)",
             re.ASCII,
         ),
@@ -939,7 +1008,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_cgnat_100",
         "r4",
         "private_ip",
-        re.compile(
+        _LazyPattern(
             r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)",
             re.ASCII,
         ),
@@ -951,7 +1020,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ssh_hostname_cfg",
         "r4",
         "ssh_config",
-        re.compile(r"(?ima)^(\s*HostName\s+)(\S+)"),
+        _LazyPattern(r"(?ima)^(\s*HostName\s+)(\S+)"),
         "[REDACTED:SSH_HOST]",
         ("hostname",),
         prefix_group=1,
@@ -963,7 +1032,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ssh_identity_file",
         "r4",
         "ssh_config",
-        re.compile(r"(?ima)^(\s*IdentityFile\s+)(\S+)"),
+        _LazyPattern(r"(?ima)^(\s*IdentityFile\s+)(\S+)"),
         "[REDACTED:SSH_KEY_PATH]",
         ("identityfile",),
         prefix_group=1,
@@ -975,7 +1044,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ssh_proxyjump",
         "r4",
         "ssh_config",
-        re.compile(r"(?ima)^(\s*Proxy(?:Jump|Command)\s+)([^\r\n]+)$"),
+        _LazyPattern(r"(?ima)^(\s*Proxy(?:Jump|Command)\s+)([^\r\n]+)$"),
         "[REDACTED:SSH_PROXY]",
         ("proxyjump", "proxycommand"),
         prefix_group=1,
@@ -987,7 +1056,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_docker_registry_internal",
         "r4",
         "internal_registry",
-        re.compile(
+        _LazyPattern(
             r"(?i)\b(?:swr|harbor|registry)\.[a-z0-9.-]+\.(?:huawei\.com|myhuaweicloud\.com|internal|local)(?::\d+)?/[a-z0-9._/-]+"
         ),
         "[REDACTED:INTERNAL_REGISTRY]",
@@ -997,7 +1066,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_internal_domain",
         "r4",
         "internal_host",
-        re.compile(
+        _LazyPattern(
             r"(?ia)\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})*"
             r"\.(?:huawei\.com|hisilicon\.com|intra\.net|internal|local|corp|lan)"
             r"(?![\w-]|\.[a-z0-9-])"
@@ -1009,7 +1078,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_internal_container",
         "r4",
         "container_name",
-        re.compile(
+        _LazyPattern(
             rf"(?ia)\b(?:ascend|mindie|vllm|cann|npu)[_-](?:{'|'.join(_CONTAINER_ROLES)})"
             r"[_-][a-z0-9][a-z0-9._-]{2,}\b"
         ),
@@ -1022,7 +1091,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_k8s_pod_name",
         "r4",
         "pod_name",
-        re.compile(r"(?ia)\b(?:mindie|ascend|vllm|npu)-(?:worker|master|server|router|deploy)-[a-z0-9]{5,10}-[a-z0-9]{5}\b"),
+        _LazyPattern(r"(?ia)\b(?:mindie|ascend|vllm|npu)-(?:worker|master|server|router|deploy)-[a-z0-9]{5,10}-[a-z0-9]{5}\b"),
         "[REDACTED:POD_NAME]",
         ("-worker-", "-master-", "-server-", "-router-", "-deploy-"),
         extra_needles=("mindie-", "ascend-", "vllm-", "npu-"),
@@ -1031,7 +1100,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ascend_cluster_host",
         "r4",
         "internal_host",
-        re.compile(r"(?ia)\b(?:npu|atlas|ascend|a[235])[-_]?(?:node|host|srv|rack|blade|cluster)[-_]?\d{1,4}\b"),
+        _LazyPattern(r"(?ia)\b(?:a(?:tlas|scend|[235])|npu)[-_]?(?:node|host|srv|rack|blade|cluster)[-_]?\d{1,4}\b"),
         "[REDACTED:INTERNAL_HOST]",
         ("node", "host", "srv", "rack", "blade", "cluster"),
         extra_needles=("npu", "atlas", "ascend", *(f"a{generation}" for generation in (2, 3, 5))),
@@ -1040,7 +1109,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_internal_rack_id",
         "r4",
         "internal_host",
-        re.compile(r"(?ia)(?<![a-z0-9])rack[-_]?\d{1,4}(?![a-z0-9])"),
+        _LazyPattern(r"(?ia)(?<![a-z0-9])rack[-_]?\d{1,4}(?![a-z0-9])"),
         "[REDACTED:INTERNAL_HOST]",
         ("rack",),
     ),
@@ -1048,7 +1117,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_mac_address",
         "r4",
         "mac_address",
-        re.compile(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", re.ASCII),
+        _LazyPattern(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", re.ASCII),
         "[REDACTED:MAC_ADDR]",
         (":",),
         validator=_validate_mac_address,
@@ -1057,7 +1126,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ipv6_ula",
         "r4",
         "private_ipv6",
-        re.compile(r"(?i)\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{0,4}\b"),
+        _LazyPattern(r"(?i)\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{0,4}\b"),
         "[REDACTED:PRIVATE_IPV6]",
         ("fc", "fd", "fe8", "fe9", "fea", "feb"),
         extra_needles=(":",),
@@ -1067,7 +1136,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_ascend_device_sn",
         "r4",
         "device_sn",
-        re.compile(
+        _LazyPattern(
             r"""(?i)\b((?:device_?sn|board_?sn|chip_?sn|serial_?number)["']?\s*[:=]\s*["']?)([A-Z0-9]{12,32})(["']?)\b"""
         ),
         "[REDACTED:DEVICE_SN]",
@@ -1081,15 +1150,16 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         "r4_internal_git_ssh",
         "r4",
         "internal_git",
-        re.compile(r"\bgit@(?!(?:github\.com|gitlab\.com|gitcode\.com|gitee\.com)\b)[a-zA-Z0-9._-]+:[a-zA-Z0-9._/-]+"),
+        _LazyPattern(r"git@(?!(?:github\.com|gitlab\.com|gitcode\.com|gitee\.com)\b)[a-zA-Z0-9._-]+:[a-zA-Z0-9._/-]+"),
         "[REDACTED:INTERNAL_GIT]",
         ("git@",),
+        validator=_validate_word_start,
     ),
     _RegexRule(
         "r4_cn_phone_ctx",
         "r4",
         "phone",
-        re.compile(r"(?i)((?:phone|tel|mobile|手机|电话|联系方式)\s*[:=：]\s*)((?:\+?86[- ]?)?1[3-9]\d{9})\b"),
+        _LazyPattern(r"(?i)((?:phone|tel|mobile|手机|电话|联系方式)\s*[:=：]\s*)((?:\+?86[- ]?)?1[3-9]\d{9})\b"),
         "[REDACTED:PHONE]",
         ("phone", "tel", "mobile", "手机", "电话", "联系方式"),
         prefix_group=1,
@@ -1105,16 +1175,48 @@ _LINE_LOCAL_NEEDLES = all(
     for needle in (*rule.needles, *rule.extra_needles)
 ) and all("\n" not in needle for needle in _PASSWORD_NEEDLES)
 
-_PASSWORD_LINE_RE = re.compile(
-    r"(?i)"
-    r"""((?:(?P<phrase>passphrase)|password|passwd|pwd|secret|token|密码|口令|密钥|秘钥)["']?"""
-    r"[ \t]*(?:[:=：](?!=)|是|为)[ \t]*)"
-    r"(?:"
-    rf'"(?P<double>{_DQ_RUN})"'
-    rf"|'(?P<single>{_SQ_RUN})'"
-    r"""|(?P<bare>(?(phrase)(?!["'])(?:\[REDACTED:[A-Z0-9_]+\]|[^,;，；。)\]}\r\n])+|[^\s"'`,;，；。)\]}]+))"""
-    r")"
-)
+_PASSWORD_RE_CACHE: dict[
+    tuple[tuple[str, ...], tuple[str, ...]],
+    tuple[re.Pattern[str], bool],
+] = {}
+
+
+def _compile_password_re(
+    active_ascii: tuple[str, ...],
+    active_cjk: tuple[str, ...],
+) -> tuple[re.Pattern[str], bool]:
+    cache_key = (active_ascii, active_cjk)
+    cached = _PASSWORD_RE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    has_phrase = "passphrase" in active_ascii
+    parts: list[str] = []
+    if active_ascii:
+        ascii_terms = [
+            "(?P<phrase>passphrase)" if kw == "passphrase" else kw
+            for kw in active_ascii
+        ]
+        ascii_pat = ascii_terms[0] if len(ascii_terms) == 1 else f"(?:{'|'.join(ascii_terms)})"
+        parts.append(f"(?i:{ascii_pat})")
+    if active_cjk:
+        parts.extend(active_cjk)
+    kw_pat = parts[0] if len(parts) == 1 else f"(?:{'|'.join(parts)})"
+    bare_pat = (
+        r"""(?P<bare>(?(phrase)(?!["'])(?:\[REDACTED:[A-Z0-9_]+\]|[^,;，；。)\]}\r\n])+|[^\s"'`,;，；。)\]}]+))"""
+        if has_phrase
+        else r"""(?P<bare>[^\s"'`,;，；。)\]}]+)"""
+    )
+    pattern = (
+        f"""({kw_pat}["']?[ \\t]*(?:[:=：](?!=)|是|为)[ \\t]*)"""
+        r"(?:"
+        rf'"(?P<double>{_DQ_RUN})"'
+        rf"|'(?P<single>{_SQ_RUN})'"
+        f"|{bare_pat}"
+        r")"
+    )
+    compiled = (re.compile(pattern), has_phrase)
+    _PASSWORD_RE_CACHE[cache_key] = compiled
+    return compiled
 
 
 def _line_offsets(text: str) -> list[int]:
@@ -1364,33 +1466,53 @@ def _apply_rule(
     skip_python_names: bool = False,
 ) -> tuple[str, bool]:
     changed = False
-    offsets: list[int] | None = None
+    line_no = 1
+    line_start = 0
+    last_pos = 0
     python_names: set[tuple[int, int]] | None = None
+    line_anchored = rule.line_anchored
+    validator = rule.validator
+    value_group = rule.value_group
+    prefix_group = rule.prefix_group
+    suffix_group = rule.suffix_group
+    replacement = rule.replacement
+    rule_id = rule.rule_id
+    source = rule.source
+    category = rule.category
+    append_finding = findings.append
+    marker = _REDACT_MARKER
+    count_nl = text.count
+    rfind_nl = text.rfind
+    no_affix = prefix_group is None and suffix_group is None
 
     def _replace(match: re.Match[str]) -> str:
-        nonlocal changed, offsets, python_names
-        if rule.line_anchored and not at_line_start and match.start() == 0:
+        nonlocal changed, line_no, line_start, last_pos, python_names
+        if line_anchored and not at_line_start and match.start() == 0:
             return match.group(0)
-        if rule.validator is not None and not rule.validator(text, match):
+        if validator is not None and not validator(text, match):
             return match.group(0)
-        val = match.group(rule.value_group)
-        if _REDACT_MARKER in val:
+        val = match.group(value_group)
+        if marker in val:
             return match.group(0)
-        if offsets is None:
-            offsets = _line_offsets(text)
-        line, col = _pos_to_line_col(offsets, match.start(rule.value_group))
+        val_start = match.start(value_group)
+        nl = count_nl("\n", last_pos, val_start)
+        if nl:
+            line_no += nl
+            line_start = rfind_nl("\n", last_pos, val_start) + 1
+        last_pos = val_start
+        col = (val_start - line_start) + 1
         if skip_python_names:
             if python_names is None:
                 python_names = _python_name_positions(text)
-            if (line, col) in python_names:
+            if (line_no, col) in python_names:
                 return match.group(0)
-        findings.append(
-            RedactionFinding(rule.rule_id, rule.source, rule.category, line, col, len(val), rule.replacement, path)
-        )
+        append_finding(RedactionFinding(rule_id, source, category, line_no, col, len(val), replacement, path))
         changed = True
-        prefix = match.group(rule.prefix_group) if rule.prefix_group is not None else ""
-        suffix = match.group(rule.suffix_group) if rule.suffix_group is not None else ""
-        return f"{prefix}{rule.replacement}{suffix}"
+        if no_affix:
+            return replacement
+        prefix = match.group(prefix_group) if prefix_group is not None else ""
+        suffix = match.group(suffix_group) if suffix_group is not None else ""
+        return f"{prefix}{replacement}{suffix}"
 
     new_text = rule.pattern.sub(_replace, text)
     return new_text, changed
@@ -1405,19 +1527,24 @@ def _is_benign_code_rhs(
     line_end: int | None = None,
 ) -> bool:
     """Distinguish Python type annotations & identifier-copy expressions from unquoted secrets (REQ-011)."""
+    if "(" in val or ")" in val or "[" in val or "]" in val:
+        return True
+    if not val or not val[0].isascii():
+        return False
     val_low = val.lower()
     if val_low in _BENIGN_UNQUOTED_VALUES:
         return True
-    if "(" in val or ")" in val or "[" in val or "]" in val:
-        return True
-    eff_end = len(raw_line) if line_end is None else line_end
     if val_low in ("f", "b", "r", "rf", "fr"):
         # f-string / raw-string prefix matched as unquoted before quote; allow only if interpolated `{`
-        rest_line = raw_line[match.end("bare") : eff_end]
+        end_pos = match.end("bare")
+        if line_end is None:
+            nl = raw_line.find("\n", end_pos)
+            eff_end = len(raw_line) if nl == -1 else nl + 1
+        else:
+            eff_end = line_end
+        rest_line = raw_line[end_pos:eff_end]
         if rest_line[:1] in ("'", '"') and "{" in rest_line:
             return True
-    if not val[0].isascii():
-        return False
     if _PY_ATTR_EXPR_RE.match(val):
         return True
     if not _PY_IDENT_RE.match(val):
@@ -1427,7 +1554,8 @@ def _is_benign_code_rhs(
     lhs_scan = key_start
     while lhs_scan > line_start and (raw_line[lhs_scan - 1].isalnum() or raw_line[lhs_scan - 1] == "_"):
         lhs_scan -= 1
-    lhs_ident = raw_line[lhs_scan:key_start] + cast(str, match.group(1)).split(":")[0].split("=")[0].strip().strip("\"'")
+    prefix_text = cast(str, match.group(1))
+    lhs_ident = raw_line[lhs_scan:key_start] + prefix_text.split(":")[0].split("=")[0].strip().strip("\"'")
     if (
         val == lhs_ident
         or val_low == lhs_ident.lower()
@@ -1453,12 +1581,18 @@ def _is_benign_code_rhs(
     ):
         return True
     # Quoted dict key with unquoted snake_case variable value e.g. {"PRIVATE-TOKEN": auth_val}
-    if cast(str, match.group(1)).strip().endswith(":") and '"' in cast(str, match.group(1)) and "_" in val and val.islower():
+    sep_part = prefix_text.strip()
+    if sep_part.endswith(":") and '"' in prefix_text and "_" in val and val.islower():
         return True
     # Type annotation style `name: TypeName | None = ...` (only when colon-separated with no quotes)
-    sep_part = cast(str, match.group(1)).strip()
     if sep_part.endswith(":") and not sep_part.startswith(('"', "'")):
-        trailing = raw_line[match.end("bare") : eff_end].lstrip()
+        end_pos = match.end("bare")
+        if line_end is None:
+            nl = raw_line.find("\n", end_pos)
+            eff_end = len(raw_line) if nl == -1 else nl + 1
+        else:
+            eff_end = line_end
+        trailing = raw_line[end_pos:eff_end].lstrip()
         if (
             (trailing.startswith(("|", "=", ",", ")", "\n", "\r")) or trailing == "")
             and (val[0].isupper() or val_low in _BENIGN_UNQUOTED_VALUES)
@@ -1569,42 +1703,53 @@ def _redact_passwords(
     *,
     python_source: bool,
 ) -> str:
-    if not _has_any_needle(lower_text, _PASSWORD_NEEDLES):
+    active_ascii = tuple(kw for kw in _PASSWORD_ASCII_KEYWORDS if kw in lower_text)
+    active_cjk = tuple(kw for kw in _PASSWORD_CJK_KEYWORDS if kw in lower_text)
+    if not active_ascii and not active_cjk:
         return text
+    password_re, has_phrase = _compile_password_re(active_ascii, active_cjk)
 
     if not python_source and not _has_any_needle(text, _NON_LF_LINEBREAKS):
-        offsets: list[int] | None = None
+        line_no = 1
+        line_start = 0
+        last_pos = 0
+        append_finding = findings.append
+        marker = _REDACT_MARKER
+        count_nl = text.count
+        rfind_nl = text.rfind
+        pw_mask_fullmatch = _PASSWORD_MASK_RE.fullmatch
+        secret_fp_match = _SECRET_FILEPATH_VALUE_RE.match
+        check_tok_prefix = "token" in active_ascii
 
         def _replace_pw_fast(match: re.Match[str]) -> str:
-            nonlocal offsets
+            nonlocal line_no, line_start, last_pos
             prefix = cast(str, match.group(1))
             value_group = match.lastgroup
             assert value_group is not None
-            val = cast(str, match[value_group])
-            is_phrase = cast(str | None, match["phrase"]) is not None
-            if is_phrase and value_group == "bare":
-                val = val.rstrip()
-            if _PASSWORD_MASK_RE.fullmatch(val) if is_phrase else _REDACT_MARKER in val:
+            raw_val = cast(str, match[value_group])
+            is_phrase = has_phrase and (cast(str | None, match["phrase"]) is not None)
+            val = raw_val.rstrip() if (is_phrase and value_group == "bare") else raw_val
+            if pw_mask_fullmatch(val) if is_phrase else marker in val:
                 return match.group(0)
-            if offsets is None:
-                offsets = _line_offsets(text)
             val_start = match.start(value_group)
-            line_no, col_1 = _pos_to_line_col(offsets, val_start)
-            line_start = offsets[line_no - 1]
-            line_end = offsets[line_no] if line_no < len(offsets) else len(text)
-            key_start = match.start(1)
-            if key_start > line_start and text[key_start - 1] == "_":
-                lhs_ctx = text[max(line_start, key_start - 20) : key_start].lower()
-                if prefix.lower().startswith("token") and lhs_ctx.endswith(_BENIGN_TOKEN_PREFIXES):
-                    return match.group(0)
+            nl = count_nl("\n", last_pos, val_start)
+            if nl:
+                line_no += nl
+                line_start = rfind_nl("\n", last_pos, val_start) + 1
+            last_pos = val_start
+            col_1 = (val_start - line_start) + 1
+            if check_tok_prefix:
+                key_start = match.start(1)
+                if key_start > line_start and text[key_start - 1] == "_":
+                    lhs_ctx = text[max(line_start, key_start - 20) : key_start].lower()
+                    if prefix.lower().startswith("token") and lhs_ctx.endswith(_BENIGN_TOKEN_PREFIXES):
+                        return match.group(0)
             quoted = value_group != "bare"
-            if not quoted and not is_phrase and _is_benign_code_rhs(
-                text, match, val, line_start=line_start, line_end=line_end
-            ):
+            if not quoted and not is_phrase and _is_benign_code_rhs(text, match, val, line_start=line_start):
                 return match.group(0)
-            if quoted and not is_phrase and _SECRET_FILEPATH_VALUE_RE.match(val):
+            if quoted and not is_phrase and secret_fp_match(val):
                 return match.group(0)
-            findings.append(
+            append_finding(
                 RedactionFinding(
                     "password_assignment", "password", "password", line_no, col_1, len(val), "[REDACTED:PASSWORD]", path
                 )
@@ -1612,9 +1757,9 @@ def _redact_passwords(
             if quoted:
                 quote = text[val_start - 1]
                 return f"{prefix}{quote}[REDACTED:PASSWORD]{quote}"
-            return f"{prefix}[REDACTED:PASSWORD]{cast(str, match[value_group])[len(val):]}"
+            return f"{prefix}[REDACTED:PASSWORD]{raw_val[len(val):]}"
 
-        return _PASSWORD_LINE_RE.sub(_replace_pw_fast, text)
+        return password_re.sub(_replace_pw_fast, text)
 
     multiline_strings = None
     multiline_scanned = False
@@ -1630,10 +1775,9 @@ def _redact_passwords(
             prefix = cast(str, match.group(1))
             value_group = match.lastgroup
             assert value_group is not None
-            val = cast(str, match[value_group])
-            is_phrase = cast(str | None, match["phrase"]) is not None
-            if is_phrase and value_group == "bare":
-                val = val.rstrip()
+            raw_val = cast(str, match[value_group])
+            is_phrase = has_phrase and (cast(str | None, match["phrase"]) is not None)
+            val = raw_val.rstrip() if (is_phrase and value_group == "bare") else raw_val
             if (_PASSWORD_MASK_RE.fullmatch(val) if is_phrase else _REDACT_MARKER in val):
                 return match.group(0)
             if python_source and prefix.lower().startswith("token"):
@@ -1662,9 +1806,9 @@ def _redact_passwords(
             if quoted:
                 quote = _raw_line[val_start - 1]
                 return f"{prefix}{quote}[REDACTED:PASSWORD]{quote}"
-            return f"{prefix}[REDACTED:PASSWORD]{cast(str, match[value_group])[len(val):]}"
+            return f"{prefix}[REDACTED:PASSWORD]{raw_val[len(val):]}"
 
-        out_lines.append(_PASSWORD_LINE_RE.sub(_replace_pw, raw_line))
+        out_lines.append(password_re.sub(_replace_pw, raw_line))
     return "".join(out_lines)
 
 
@@ -1742,6 +1886,8 @@ def _resolve_gitleaks_binary(explicit_bin: Path | str | None) -> Path | None:
     if env_bin:
         candidate = Path(env_bin)
         return candidate if candidate.is_file() else None
+    from mindie_agent.core.platform import resolve_data_home, which_native
+
     name = "gitleaks.exe" if os.name == "nt" else "gitleaks"
     cached = resolve_data_home() / "bin" / name
     return cached if cached.is_file() else which_native("gitleaks")
@@ -1857,6 +2003,10 @@ def redact_outbound(
 
     if budget.is_expired():
         return _fail_all("gitleaks_deadline_expired")
+
+    import tempfile
+
+    from mindie_agent.core.process import ProcessSpec, run_owned
 
     scanner_env_unset = tuple(key for key in os.environ if key.upper().startswith("GITLEAKS_"))
     ver_out = run_owned(
@@ -1993,6 +2143,8 @@ def scan_source_files(
     max_python_source_bytes: int = _PYTHON_SOURCE_MAX_BYTES,
 ) -> tuple[RedactionFinding, ...]:
     """Scan repository source files within repo_root using the built-in local redaction engine."""
+    from mindie_agent.core.platform import is_subpath
+
     root = Path(repo_root).resolve()
     all_findings: list[RedactionFinding] = []
 
@@ -2128,6 +2280,8 @@ def is_ip_literal(value: str) -> bool:
     token = value.strip()
     if token.startswith("[") and token.endswith("]"):
         token = token[1:-1]
+    import ipaddress
+
     try:
         ipaddress.ip_address(token)
     except ValueError:
@@ -2161,11 +2315,11 @@ _PATH_BODY = (
     rf"{_PATH_SPACE}{_PATH_EXTENSION_WORD}|{_PATH_TAIL_WORD}(?:{_PATH_TAIL_SPACE}{_PATH_TAIL_WORD})*)"
 )
 FILE_URL_PATH_PATTERN = rf"\bfile://{_PATH_ROOT}?{_PATH_BODY}"
-_ABSOLUTE_PATH = re.compile(
+_ABSOLUTE_PATH = _LazyPattern(
     rf"""(?i)(?P<quote>["'\x60])(?:{_PATH_ROOT}|file://)(?:(?!(?P=quote))[^\x00\r\n])+(?P=quote)"""
     rf"|{FILE_URL_PATH_PATTERN}|(?<![\w./\\-])(?!(?<=[a-z0-9+.-]:)//){_PATH_ROOT}{_PATH_BODY}"
 )
-_ABSOLUTE_PATH_VALUE = re.compile(
+_ABSOLUTE_PATH_VALUE = _LazyPattern(
     rf"(?i)(?:{_PATH_ROOT}|file://)[^\s\x00]++(?:{_PATH_SPACE}[^\s\x00]++)*"
 )
 

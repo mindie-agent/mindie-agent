@@ -60,9 +60,11 @@ def _run_mindie_cli(args: list[str], *, env: dict[str, str] | None = None, timeo
 
 
 @pytest.mark.live_npu
-@pytest.mark.case_timeout(90)
-def test_live_e2e_sim_predict_explain_and_counterfactual_compare() -> None:
+@pytest.mark.case_timeout(85)
+def test_live_e2e_sim_predict_explain_and_counterfactual_compare(request: pytest.FixtureRequest) -> None:
     """E2E: clean-sheet sim predict --step, explain, and compare run cleanly on Ascend SKU & Python 3.11+."""
+    from tests.conftest import record_live_npu_case_evidence
+
     if not _is_live_npu_enabled():
         pytest.skip("Set MINDIE_LIVE_NPU=1 to run live E2E toolchain verification.")
     if not (_has_local_ascend_npu() or os.environ.get("MINDIE_LIVE_NPU_HOST", "").strip()):
@@ -117,10 +119,16 @@ def test_live_e2e_sim_predict_explain_and_counterfactual_compare() -> None:
     assert rc_c == 0, f"sim compare failed: rc={rc_c} stdout={out_c[:500]} stderr={err_c[:500]}"
     cmp_doc = json.loads(out_c)
     assert cmp_doc["outcome"] == "succeeded"
+    record_live_npu_case_evidence(
+        request,
+        execution_mode="eager",
+        backend="torch_npu",
+        cli_invoked=True,
+    )
 
 
 @pytest.mark.live_npu
-@pytest.mark.case_timeout(90)
+@pytest.mark.case_timeout(85)
 def test_live_e2e_remote_host_vs_container_and_hostqueue_leases(tmp_path: Path) -> None:
     """E2E: remote bare-host/container decoupling + live HostQueue compact status, compile slot & multi-port lease."""
     if not _is_live_npu_enabled():

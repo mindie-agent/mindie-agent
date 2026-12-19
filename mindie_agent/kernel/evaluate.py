@@ -12,17 +12,25 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import math
 import re
 import sqlite3
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
+from mindie_agent.contracts.factor_contrast import (
+    HostGapProvenance,
+    StepWorkloadSignature,
+    verify_step_workload_alignment,
+)
 from mindie_agent.contracts.kernel import (
     COLLECTIVE_CUT_CATEGORIES,
     CUT_JUSTIFICATIONS,
@@ -34,6 +42,7 @@ from mindie_agent.contracts.kernel import (
     BiuReport,
     BiuStart,
     BlockKernelDispatch,
+    BuildPurpose,
     CoDesignKind,
     CoDesignOrder,
     CollectiveCutCategory,
@@ -41,6 +50,7 @@ from mindie_agent.contracts.kernel import (
     DecoupledSiliconVerdict,
     DispatchRole,
     Envelope,
+    EvaluationScope,
     FusionCaptureGate,
     GateCode,
     KernelBackend,
@@ -60,9 +70,10 @@ from mindie_agent.contracts.kernel import (
     PromotionVerdict,
     QualityPair,
     Regime,
-    SanitizerReport,
     ScheduleCandidate,
     ScheduleStatus,
+    ServiceTraceComparisonBasis,
+    ServiceTraceDelta,
     SiliconCeilingVerdict,
     SiliconEfficiencyGate,
     SiliconTier,
@@ -78,8 +89,13 @@ from mindie_agent.contracts.kernel import (
     Verdict,
     require_sha256,
 )
+from mindie_agent.contracts.sanitizer import (
+    SanitizerCheckEvaluation,
+    SanitizerGateSummary,
+    SanitizerRequiredCheck,
+)
 from mindie_agent.core.sqlite import open_database, readonly_snapshot_policy
-from mindie_agent.kernel.target_kit.sanitizer_runner import parse_mssanitizer_output
+from mindie_agent.kernel.target_kit.overlay_stacker import verify_hit_receipt
 
 
 class RooflineScorecard(Protocol):
@@ -224,82 +240,82 @@ def evaluate_silicon(
     )
 
 
-def parse_sanitizer(
-    log: str, target: str, calls: int, rc: int | None, *, tool: str = "memcheck",
-) -> SanitizerReport:
-    """Require CANN's own per-call markers, unified hazard parsing, and independent call count."""
-    if not target or tool not in {"memcheck", "synccheck", "racecheck"} or type(calls) is not int or calls < 1:
-        raise ValueError("expected a named target, sanitizer and positive call count")
-    starts = ends = 0
-    pending_starts = 0
-    totals: list[int] = []
-    errors: list[int] = []
-    invalid = False
-    for line in map(str.strip, log.splitlines()):
-        if m := re.fullmatch(r"direct-elf kernel=(\S+) calls=(\d+)", line):
-            invalid |= m[1] != target
-            totals.append(int(m[2]))
-        elif m := re.fullmatch(r"\[mssanitizer\] Start (\w+) sanitizer on kernel (.+)", line):
-            invalid |= pending_starts != 0 or (m[1], m[2]) != (tool, target)
-            if (m[1], m[2]) == (tool, target):
-                starts += 1
-                pending_starts += 1
-        elif m := re.fullmatch(r"\[mssanitizer\] Sanitizer finished on kernel (.+?)\. (.+)", line):
-            invalid |= pending_starts != 1 or m[1] != target
-            if m[1] == target:
-                ends += 1
-                pending_starts = max(0, pending_starts - 1)
-                if m[2] == "No error detected.":
-                    errors.append(0)
-                elif count := re.fullmatch(r"(\d+) errors? detected\.", m[2]):
-                    errors.append(int(count[1]))
-                else:
-                    invalid = True
-        elif re.match(r"^\[mssanitizer\]\s+(?:ERROR|WARN|WARNING)\s*[:\]]", line, re.IGNORECASE):
-            # Parsed and surfaced as a hazard by parse_mssanitizer_output below.
+def evaluate_sanitizer_gate(
+    required_checks: Sequence[SanitizerRequiredCheck],
+    evaluations: Sequence[SanitizerCheckEvaluation],
+) -> SanitizerGateSummary:
+    """Evaluate typed sanitizer evidence against a frozen required check set (zero raw-log parsing)."""
+    frozen_required = tuple(required_checks)
+    seen_req: set[tuple[str, str, str, str, str]] = set()
+    for check in frozen_required:
+        if check.key in seen_req:
+            raise ValueError(f"duplicate required sanitizer check: {check.key}")
+        seen_req.add(check.key)
+
+    by_key: dict[tuple[str, str, str, str, str], SanitizerCheckEvaluation] = {}
+    failures: list[str] = []
+    has_fail = False
+    has_attr_unknown = False
+    has_tool_unavail = False
+    has_uncollected = False
+
+    for ev in evaluations:
+        key = ev.check.key
+        if key in by_key:
+            has_fail = True
+            failures.append(f"duplicate_sanitizer_report_for_check:{key}")
             continue
-        elif line.startswith(("[mssanitizer]", "direct-elf kernel=")):
-            # Unknown or truncated sanitizer output cannot certify the run.
-            invalid = True
+        by_key[key] = ev
+        if seen_req and key not in seen_req:
+            has_fail = True
+            failures.append(f"unexpected_sanitizer_check_not_in_required_set:{key}")
+        if ev.verdict is Verdict.PASS:
+            if not ev.reparsed_in_place:
+                has_fail = True
+                failures.append(f"sanitizer_report_not_reparsed_in_place:{key}")
+            if not ev.identity_verified:
+                has_fail = True
+                failures.append(f"sanitizer_identity_not_verified:{key}")
+        elif ev.verdict is Verdict.FAIL:
+            has_fail = True
+            detail = "; ".join(ev.reasons) if ev.reasons else "failed"
+            failures.append(f"sanitizer_check_failed:{key}:{detail}")
+        elif ev.verdict is Verdict.ATTRIBUTION_UNKNOWN:
+            has_attr_unknown = True
+            detail = "; ".join(ev.reasons) if ev.reasons else "attribution_unknown"
+            failures.append(f"sanitizer_attribution_unknown:{key}:{detail}")
+        elif ev.verdict is Verdict.TOOL_UNAVAILABLE:
+            has_tool_unavail = True
+            detail = "; ".join(ev.reasons) if ev.reasons else "tool_unavailable"
+            failures.append(f"sanitizer_tool_unavailable:{key}:{detail}")
+        elif ev.verdict is Verdict.UNCOLLECTED:
+            has_uncollected = True
+            detail = "; ".join(ev.reasons) if ev.reasons else "uncollected"
+            failures.append(f"sanitizer_uncollected:{key}:{detail}")
 
-    runner_rc = rc if type(rc) is int else -1
-    runner_report = parse_mssanitizer_output(
-        log,
-        tool=tool,
-        target_kernel=target,
-        min_expected_hits=calls,
-        exit_code=runner_rc,
-    )
-    actual = totals[0] if len(totals) == 1 else None
-    summary_errors = sum(errors) if errors and len(errors) == ends else None
-    hazard_count = runner_report.error_count + (
-        0 if runner_report.passed or runner_report.error_count > 0 else (
-            1 if any(r in {"silent_rc0_hazard_detected", "sanitizer_hazard_detected"} for r in runner_report.failure_reasons) else 0
-        )
-    )
-    if summary_errors is not None:
-        total: int | None = max(summary_errors, hazard_count)
-    elif hazard_count > 0:
-        total = hazard_count
+    missing = tuple(check for check in frozen_required if check.key not in by_key)
+    for miss in missing:
+        has_uncollected = True
+        failures.append(f"missing_required_sanitizer_check:{miss.key}")
+
+    if has_fail:
+        overall = Verdict.FAIL
+    elif has_attr_unknown:
+        overall = Verdict.ATTRIBUTION_UNKNOWN
+    elif has_tool_unavail:
+        overall = Verdict.TOOL_UNAVAILABLE
+    elif has_uncollected or not frozen_required:
+        overall = Verdict.UNCOLLECTED
     else:
-        total = None
+        overall = Verdict.PASS
 
-    success = (
-        not invalid
-        and runner_report.passed
-        and runner_report.error_count == 0
-        and hazard_count == 0
-        and type(rc) is int
-        and rc == 0
-        and total == 0
-        and pending_starts == 0
-        and starts == ends == actual == calls
-        and runner_report.verified_kernel_hits == calls
+    return SanitizerGateSummary(
+        verdict=overall,
+        required_checks=frozen_required,
+        evaluated_checks=tuple(evaluations),
+        missing_checks=missing,
+        failures=tuple(failures),
     )
-    verdict = Verdict.PASS if success else Verdict.FAIL
-    if rc is None:
-        verdict = Verdict.TOOL_UNAVAILABLE if not log else Verdict.UNCOLLECTED
-    return SanitizerReport(verdict, target, tool, actual, starts, ends, total, rc)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1795,6 +1811,13 @@ def _parse_universal_graph_replay(
                 f"ACLGraph dropped captured bucket(s) {dropped_buckets}"
             )
 
+    for forbidden_gap_key in ("manual_host_gap_us", "host_gap_override_us", "synthesized_host_gap_us"):
+        if replay_raw.get(forbidden_gap_key) is not None:
+            fail_reasons.append(
+                f"hand_filled_host_gap_rejected: manual override field {forbidden_gap_key!r} is forbidden; "
+                "host gap must derive from measured trace timestamps"
+            )
+
     base_gap_raw = replay_raw.get("baseline_host_gap_us")
     cand_gap_raw = replay_raw.get("candidate_host_gap_us")
     if (base_gap_raw is None) != (cand_gap_raw is None):
@@ -1804,6 +1827,29 @@ def _parse_universal_graph_replay(
     if base_gap_raw is not None and cand_gap_raw is not None:
         base_gap = _finite(base_gap_raw, "graph_replay.baseline_host_gap_us", allow_zero=True)
         cand_gap = _finite(cand_gap_raw, "graph_replay.candidate_host_gap_us", allow_zero=True)
+        raw_prov = replay_raw.get("host_gap_provenance")
+        if raw_prov is None:
+            fail_reasons.append(
+                "hand_filled_host_gap_rejected: graph_replay baseline_host_gap_us/candidate_host_gap_us "
+                "require measured trace timestamp provenance (host_gap_provenance); "
+                "hand-filled host-gap overrides are forbidden"
+            )
+        else:
+            try:
+                prov = (
+                    raw_prov
+                    if isinstance(raw_prov, HostGapProvenance)
+                    else HostGapProvenance.from_mapping(raw_prov)
+                )
+            except ValueError as exc:
+                fail_reasons.append(f"hand_filled_host_gap_rejected: {exc}")
+            else:
+                if not prov.matches_gaps(base_gap, cand_gap):
+                    fail_reasons.append(
+                        f"hand_filled_host_gap_rejected: supplied gaps ({base_gap:.3f}, {cand_gap:.3f} us) "
+                        f"disagree with measured trace provenance ({prov.baseline_host_gap_us:.3f}, "
+                        f"{prov.candidate_host_gap_us:.3f} us)"
+                    )
         host_gap_delta = cand_gap - base_gap
         dev_sav_raw = replay_raw.get("device_savings_us")
         base_dev_raw = replay_raw.get("baseline_device_us")
@@ -1993,6 +2039,931 @@ def _parse_universal_sublayer(
     )
 
 
+def _resolve_service_trace_csv(trace_path: Path | str) -> Path:
+    path = Path(trace_path)
+    if path.is_file():
+        return path
+    if path.is_dir():
+        for rel in (
+            Path("kernel_details.csv"),
+            Path("op_summary.csv"),
+            Path("ASCEND_PROFILER_OUTPUT") / "kernel_details.csv",
+            Path("ASCEND_PROFILER_OUTPUT") / "op_summary.csv",
+        ):
+            candidate = path / rel
+            if candidate.is_file():
+                return candidate
+        raise ValueError(f"trace directory missing kernel_details.csv or op_summary.csv: {path}")
+    raise ValueError(f"service trace path does not exist: {path}")
+
+
+def _parse_decimal_cell(raw: str | None) -> Decimal | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text.upper() == "N/A":
+        return None
+    try:
+        val = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid numeric CSV cell {raw!r}") from exc
+    if not val.is_finite():
+        raise ValueError(f"non-finite numeric CSV cell {raw!r}")
+    return val
+
+
+def _union_decimal_intervals(intervals: Sequence[tuple[Decimal, Decimal]]) -> Decimal:
+    ordered = sorted(intervals)
+    start, end = ordered[0]
+    total = Decimal(0)
+    for lo, hi in ordered[1:]:
+        if lo > end:
+            total += end - start
+            start = lo
+        if hi > end:
+            end = hi
+    return total + (end - start)
+
+
+_SERVICE_TRACE_STEP_COLS = ("Step ID", "Iteration ID", "Step", "step_id")
+_SERVICE_TRACE_DEVICE_COLS = ("Device_id", "Device ID", "device_id")
+_SERVICE_TRACE_RANK_COLS = ("Rank ID", "Rank", "rank_id", "Worker Rank")
+_SERVICE_TRACE_PHASE_COLS = ("Step Role", "Workload Role", "Role", "Step Phase", "Phase", "step_role", "step_phase")
+_SERVICE_TRACE_TOKENS_COLS = ("Effective Rows", "Active Rows", "Query Tokens", "Tokens", "effective_rows", "query_tokens")
+_SERVICE_TRACE_CTX_COLS = ("Ctx Lengths", "Context Lengths", "Context Length", "Ctx Length", "ctx_lengths", "ctx_len")
+_SERVICE_TRACE_CONCURRENCY_COLS = ("Concurrency", "Active Requests", "Batch Size", "Num Sequences", "concurrency")
+_SERVICE_TRACE_BUCKET_COLS = ("Graph Bucket", "ACLGraph Bucket", "Bucket", "graph_bucket")
+_SERVICE_TRACE_QUANT_COLS = ("Quant Recipe", "Quantization", "Quant", "quant_recipe")
+_SERVICE_TRACE_KV_LAYOUT_COLS = ("KV Layout", "KV Cache Layout", "KV Format", "kv_layout")
+_SERVICE_TRACE_KV_USAGE_COLS = (
+    "KV Usage",
+    "KV Usage Blocks",
+    "KV Blocks",
+    "KV Cache Usage",
+    "kv_usage_blocks",
+)
+_SERVICE_TRACE_MTP_COLS = ("MTP Accepted Tokens", "MTP Accepted", "Spec Accepted Tokens", "mtp_accepted_tokens")
+_WORKLOAD_DIM_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("role", _SERVICE_TRACE_PHASE_COLS),
+    ("ctx_lengths", _SERVICE_TRACE_CTX_COLS),
+    ("effective_rows", _SERVICE_TRACE_TOKENS_COLS),
+    ("concurrency", _SERVICE_TRACE_CONCURRENCY_COLS),
+    ("graph_bucket", _SERVICE_TRACE_BUCKET_COLS),
+    ("quant_recipe", _SERVICE_TRACE_QUANT_COLS),
+    ("kv_layout", _SERVICE_TRACE_KV_LAYOUT_COLS),
+    ("kv_usage", _SERVICE_TRACE_KV_USAGE_COLS),
+    ("mtp_accepted_tokens", _SERVICE_TRACE_MTP_COLS),
+)
+_INVALID_TRACE_META = frozenset({"", "N/A", "NULL", "-1"})
+
+
+def _normalize_workload_dim_value(dim_name: str, raw: str) -> str:
+    text = raw.strip()
+    if dim_name == "role":
+        norm = text.lower()
+        if norm not in ("prefill", "decode", "mixed"):
+            raise ValueError(
+                f"invalid workload role {raw!r}; expected one of ('prefill', 'decode', 'mixed')"
+            )
+        return norm
+    if dim_name == "ctx_lengths":
+        tokens = [tok.strip() for tok in re.split(r"[;,|\s]+", text) if tok.strip()]
+        if not tokens or any(not tok.isdecimal() for tok in tokens):
+            raise ValueError(f"invalid ctx_lengths distribution {raw!r}; expected non-negative integer(s)")
+        return ";".join(str(v) for v in sorted(int(tok) for tok in tokens))
+    if dim_name in ("effective_rows", "concurrency", "graph_bucket", "kv_usage", "mtp_accepted_tokens"):
+        if not text.isdecimal():
+            raise ValueError(f"invalid integer workload field {dim_name}={raw!r}")
+        return str(int(text))
+    return text.lower()
+
+
+def _first_present_col(cols: tuple[str, ...], candidates: tuple[str, ...]) -> str:
+    for col in candidates:
+        if col in cols:
+            return col
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedServiceTrace:
+    path: str
+    sha256: str
+    span_dec: Decimal
+    union_dec: Decimal
+    gap_dec: Decimal
+    first_start_us: float
+    last_end_us: float
+    launch_count: int
+    target_hits: int | None
+    step_count: int | None
+    devices: frozenset[str]
+    ranks: frozenset[str]
+    has_phase_col: bool
+    has_tokens_col: bool
+    phases: frozenset[str]
+    query_tokens: frozenset[str]
+    step_signatures: tuple[tuple[str | None, str | None], ...]
+    present_workload_dims: frozenset[str]
+    step_workload_dims: dict[str, tuple[str | None, ...]]
+    full_step_signatures: tuple[tuple[str | None, ...], ...]
+    step_meta_issues: tuple[str, ...]
+
+
+def _parse_service_trace_csv(
+    trace_path: Path | str,
+    *,
+    pattern: re.Pattern[str] | None = None,
+) -> _ParsedServiceTrace:
+    csv_path = _resolve_service_trace_csv(trace_path)
+    hasher = hashlib.sha256()
+    with csv_path.open("rb") as raw_fp:
+        while chunk := raw_fp.read(1 << 20):
+            hasher.update(chunk)
+    digest = hasher.hexdigest()
+
+    all_intervals: list[tuple[Decimal, Decimal]] = []
+    step_intervals: dict[str, list[tuple[Decimal, Decimal]]] = defaultdict(list)
+    dim_col_by_name: dict[str, str] = {}
+    step_dim_values: dict[str, dict[str, set[str]]] = {name: defaultdict(set) for name, _ in _WORKLOAD_DIM_SPECS}
+    step_dim_missing: dict[str, set[str]] = {name: set() for name, _ in _WORKLOAD_DIM_SPECS}
+    all_dim_values: dict[str, set[str]] = {name: set() for name, _ in _WORKLOAD_DIM_SPECS}
+    devices: set[str] = set()
+    ranks: set[str] = set()
+    launch_count = 0
+    hits = 0
+    step_col = ""
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fp:
+        reader = csv.DictReader(fp)
+        cols = tuple(reader.fieldnames or ())
+        if not cols:
+            raise ValueError(f"empty service trace CSV: {csv_path}")
+        name_col = "Name" if "Name" in cols else ("Op Name" if "Op Name" in cols else "")
+        type_col = "Type" if "Type" in cols else ("OP Type" if "OP Type" in cols else "")
+        dur_col = "Duration(us)" if "Duration(us)" in cols else ("Task Duration(us)" if "Task Duration(us)" in cols else "")
+        start_col = "Start Time(us)" if "Start Time(us)" in cols else ("Task Start Time(us)" if "Task Start Time(us)" in cols else "")
+        step_col = _first_present_col(cols, _SERVICE_TRACE_STEP_COLS)
+        device_col = _first_present_col(cols, _SERVICE_TRACE_DEVICE_COLS)
+        rank_col = _first_present_col(cols, _SERVICE_TRACE_RANK_COLS)
+        for dim_name, candidates in _WORKLOAD_DIM_SPECS:
+            found = _first_present_col(cols, candidates)
+            if found:
+                dim_col_by_name[dim_name] = found
+        if not dur_col or not (name_col or type_col):
+            raise ValueError(
+                f"unsupported Ascend trace CSV columns in {csv_path.name}; "
+                "expected Duration(us)/Task Duration(us) and Name/Op Name or Type/OP Type"
+            )
+        if not start_col:
+            raise ValueError(
+                f"service trace CSV {csv_path.name} is missing Start Time(us)/Task Start Time(us); "
+                "cannot compute step wall span or uncovered inter-kernel gap"
+            )
+        for row_num, row in enumerate(reader, start=2):
+            dur = _parse_decimal_cell(row.get(dur_col))
+            if dur is None or dur <= 0:
+                continue
+            k_name = (row.get(name_col) or "").strip() if name_col else ""
+            k_type = (row.get(type_col) or "").strip() if type_col else ""
+            if not k_name and not k_type:
+                continue
+            start = _parse_decimal_cell(row.get(start_col))
+            if start is None or start < 0:
+                raise ValueError(
+                    f"incomplete or negative start timestamp in {csv_path.name} row {row_num}; "
+                    "cannot fabricate zero uncovered gap"
+                )
+            interval = (start, start + dur)
+            all_intervals.append(interval)
+            raw_step = ""
+            if step_col:
+                raw_step = (row.get(step_col) or "").strip()
+                if raw_step.upper() in _INVALID_TRACE_META:
+                    raise ValueError(
+                        f"incomplete or invalid {step_col!r} value in {csv_path.name} row {row_num}; "
+                        "cannot establish matched step boundaries"
+                    )
+                step_intervals[raw_step].append(interval)
+            if device_col:
+                raw_dev = (row.get(device_col) or "").strip()
+                if raw_dev.upper() not in _INVALID_TRACE_META:
+                    devices.add(raw_dev)
+            if rank_col:
+                raw_rank = (row.get(rank_col) or "").strip()
+                if raw_rank.upper() not in _INVALID_TRACE_META:
+                    ranks.add(raw_rank)
+            for dim_name, col_name in dim_col_by_name.items():
+                raw_val = (row.get(col_name) or "").strip()
+                if raw_val.upper() not in _INVALID_TRACE_META:
+                    norm_val = _normalize_workload_dim_value(dim_name, raw_val)
+                    all_dim_values[dim_name].add(norm_val)
+                    if step_col:
+                        step_dim_values[dim_name][raw_step].add(norm_val)
+                elif step_col:
+                    step_dim_missing[dim_name].add(raw_step)
+            launch_count += 1
+            if pattern is not None and pattern.search(f"{k_type} {k_name}"):
+                hits += 1
+
+    if launch_count == 0 or not all_intervals:
+        raise ValueError(f"service trace CSV contains no positive-duration kernel records: {csv_path}")
+    if len(devices) > 1:
+        raise ValueError(
+            f"service trace CSV {csv_path.name} mixes multiple devices ({sorted(devices)}); "
+            "supply a single-device trace"
+        )
+    if len(ranks) > 1:
+        raise ValueError(
+            f"service trace CSV {csv_path.name} mixes multiple ranks ({sorted(ranks)}); "
+            "supply a single-rank trace"
+        )
+    first_start_us = float(min(lo for lo, _ in all_intervals))
+    last_end_us = float(max(hi for _, hi in all_intervals))
+    step_signatures_list: list[tuple[str | None, str | None]] = []
+    full_step_signatures_list: list[tuple[str | None, ...]] = []
+    step_dim_lists: dict[str, list[str | None]] = {name: [] for name, _ in _WORKLOAD_DIM_SPECS}
+    step_meta_issues_list: list[str] = []
+    if step_col:
+        n_steps = len(step_intervals)
+        total_span = Decimal(0)
+        total_union = Decimal(0)
+        total_gap = Decimal(0)
+        for step_id, ivs in step_intervals.items():
+            s_span = max(hi for _, hi in ivs) - min(lo for lo, _ in ivs)
+            s_union = _union_decimal_intervals(ivs)
+            s_gap = max(Decimal(0), s_span - s_union)
+            total_span += s_span
+            total_union += s_union
+            total_gap += s_gap
+            step_tuple: list[str | None] = []
+            for dim_name, _ in _WORKLOAD_DIM_SPECS:
+                dim_col_name = dim_col_by_name.get(dim_name)
+                resolved_val: str | None = None
+                if dim_col_name is not None:
+                    vals = step_dim_values[dim_name][step_id]
+                    if step_id in step_dim_missing[dim_name] or not vals:
+                        step_meta_issues_list.append(f"step {step_id!r} missing {dim_col_name!r}")
+                    elif len(vals) > 1:
+                        step_meta_issues_list.append(
+                            f"step {step_id!r} mixes conflicting {dim_col_name!r} {sorted(vals)}"
+                        )
+                        resolved_val = "<ambiguous>"
+                    else:
+                        resolved_val = next(iter(vals))
+                step_dim_lists[dim_name].append(resolved_val)
+                step_tuple.append(resolved_val)
+            step_signatures_list.append((step_tuple[0], step_tuple[2]))
+            full_step_signatures_list.append(tuple(step_tuple))
+        denom = Decimal(n_steps)
+        span_dec = total_span / denom
+        union_dec = total_union / denom
+        gap_dec = total_gap / denom
+        step_count: int | None = n_steps
+    else:
+        span_dec = max(hi for _, hi in all_intervals) - min(lo for lo, _ in all_intervals)
+        union_dec = _union_decimal_intervals(all_intervals)
+        gap_dec = max(Decimal(0), span_dec - union_dec)
+        step_count = None
+    return _ParsedServiceTrace(
+        path=str(csv_path),
+        sha256=digest,
+        span_dec=span_dec,
+        union_dec=union_dec,
+        gap_dec=gap_dec,
+        first_start_us=first_start_us,
+        last_end_us=last_end_us,
+        launch_count=launch_count,
+        target_hits=hits if pattern is not None else None,
+        step_count=step_count,
+        devices=frozenset(devices),
+        ranks=frozenset(ranks),
+        has_phase_col="role" in dim_col_by_name,
+        has_tokens_col="effective_rows" in dim_col_by_name,
+        phases=frozenset(all_dim_values["role"]),
+        query_tokens=frozenset(all_dim_values["effective_rows"]),
+        step_signatures=tuple(step_signatures_list),
+        present_workload_dims=frozenset(dim_col_by_name.keys()),
+        step_workload_dims={k: tuple(v) for k, v in step_dim_lists.items()},
+        full_step_signatures=tuple(full_step_signatures_list),
+        step_meta_issues=tuple(step_meta_issues_list),
+    )
+
+
+def _format_step_distribution(dist: Counter[tuple[str | None, str | None]]) -> str:
+    items = sorted(dist.items(), key=lambda kv: (kv[0][0] or "", kv[0][1] or ""))
+    return ", ".join(f"({p or '*'}, {t or '*'}):{cnt}" for (p, t), cnt in items)
+
+
+def _verify_candidate_execution_receipt(
+    receipt_path: Path,
+    *,
+    candidate_kernel_id: str,
+    candidate_artifact_sha256: str | None,
+    expected_run_id: str | None,
+    expected_overlay_sha256: str | None,
+    trace_ranks: frozenset[str],
+    expected_ranks: Sequence[int] | None = None,
+) -> tuple[bool, str | None, str | None, str | None, str | None, tuple[int, ...], tuple[int, ...]]:
+    """Verify a KernelHitTracker receipt for candidate runtime execution attribution.
+
+    Enforces real runtime-loaded SHA-256 attribution and multi-rank completeness:
+    CLI/plan expected SHA NEVER substitutes for a missing measured runtime-loaded SHA.
+
+    Returns ``(attributed, verified_path, verified_run_id, measured_loaded_sha,
+    failure_note, observed_ranks, missing_ranks)``.
+    """
+    required_rank_set: set[int] = set()
+    if expected_ranks is not None:
+        for r in expected_ranks:
+            if type(r) is not int or r < 0:
+                raise ValueError(f"expected_ranks entries must be non-negative integers, got {r!r}")
+            required_rank_set.add(r)
+    if trace_ranks:
+        for raw_rank in trace_ranks:
+            if not raw_rank.isdecimal():
+                return (
+                    False,
+                    None,
+                    None,
+                    None,
+                    f"candidate_hit_receipt_failed: non-integer trace rank {raw_rank!r}",
+                    (),
+                    tuple(sorted(required_rank_set)),
+                )
+            required_rank_set.add(int(raw_rank))
+
+    required_ranks = tuple(sorted(required_rank_set)) if required_rank_set else None
+    check = verify_hit_receipt(
+        receipt_path,
+        (candidate_kernel_id,),
+        min_hits=1,
+        expected_run_id=expected_run_id,
+        expected_overlay_sha256=expected_overlay_sha256,
+        expected_ranks=required_ranks,
+        require_runtime_exec=True,
+        expected_loaded_sha256=candidate_artifact_sha256,
+        require_loaded_sha256=True,
+    )
+    target_shas = check.per_kernel_loaded_sha256s.get(candidate_kernel_id, ())
+    if not check.passed or not check.run_id:
+        err = check.error or "hit receipt missing run_id"
+        measured_sha = target_shas[0] if len(target_shas) == 1 else None
+        return (
+            False,
+            None,
+            None,
+            measured_sha,
+            f"candidate_hit_receipt_failed: {err}",
+            check.observed_ranks,
+            check.missing_ranks,
+        )
+
+    if len(target_shas) == 0:
+        return (
+            False,
+            None,
+            None,
+            None,
+            f"candidate_hit_receipt_failed: receipt missing measured runtime-loaded artifact_sha256 "
+            f"for target kernel {candidate_kernel_id!r}; expected CLI/plan SHA or unrelated kernel SHA "
+            "cannot substitute for target dispatch measured runtime-loaded SHA",
+            check.observed_ranks,
+            check.missing_ranks,
+        )
+    if len(target_shas) > 1:
+        return (
+            False,
+            None,
+            None,
+            None,
+            f"candidate_hit_receipt_failed: conflicting measured loaded_artifact_sha256 values for "
+            f"target kernel {candidate_kernel_id!r} across receipts ({list(target_shas)})",
+            check.observed_ranks,
+            check.missing_ranks,
+        )
+    measured_sha = target_shas[0]
+    for rank in check.observed_ranks:
+        rank_target_shas = check.per_rank_kernel_loaded_sha256s.get(rank, {}).get(candidate_kernel_id, ())
+        if rank_target_shas != (measured_sha,):
+            return (
+                False,
+                None,
+                None,
+                None if not rank_target_shas else measured_sha,
+                f"candidate_hit_receipt_failed: target kernel {candidate_kernel_id!r} on rank {rank} "
+                f"measured loaded_artifact_sha256={list(rank_target_shas)} does not match {measured_sha}",
+                check.observed_ranks,
+                check.missing_ranks,
+            )
+    if candidate_artifact_sha256 is not None and candidate_artifact_sha256 != measured_sha:
+        return (
+            False,
+            None,
+            None,
+            measured_sha,
+            f"candidate_hit_receipt_failed: receipt measured loaded_artifact_sha256 ({measured_sha}) "
+            f"differs from expected candidate_artifact_sha256 ({candidate_artifact_sha256})",
+            check.observed_ranks,
+            check.missing_ranks,
+        )
+
+    return True, str(receipt_path), check.run_id, measured_sha, None, check.observed_ranks, check.missing_ranks
+
+
+def _coerce_schedule_records(
+    records: Sequence[StepWorkloadSignature | Mapping[str, object]],
+) -> tuple[StepWorkloadSignature, ...]:
+    out: list[StepWorkloadSignature] = []
+    for item in records:
+        if isinstance(item, StepWorkloadSignature):
+            out.append(item)
+        elif isinstance(item, Mapping):
+            out.append(StepWorkloadSignature.from_mapping(item))
+        else:
+            raise ValueError("schedule records must be StepWorkloadSignature instances or JSON objects")
+    return tuple(out)
+
+
+def extract_service_trace_delta(
+    baseline_trace_csv: Path | str,
+    candidate_trace_csv: Path | str,
+    *,
+    target_op_pattern: str | None = None,
+    baseline_steps: int | None = None,
+    candidate_steps: int | None = None,
+    candidate_hit_receipt: Path | str | None = None,
+    candidate_kernel_id: str | None = None,
+    candidate_artifact_sha256: str | None = None,
+    expected_run_id: str | None = None,
+    expected_overlay_sha256: str | None = None,
+    expected_ranks: Sequence[int] | None = None,
+    baseline_schedule_records: Sequence[StepWorkloadSignature | Mapping[str, object]] | None = None,
+    candidate_schedule_records: Sequence[StepWorkloadSignature | Mapping[str, object]] | None = None,
+    require_full_workload_alignment: bool = False,
+) -> ServiceTraceDelta:
+    """Extract per-step wall span, kernel union, uncovered inter-kernel gap, launch counts, and attribution.
+
+    Enforces:
+    - Real measured timestamps from CSV (never hand-filled host gaps).
+    - Complete 8-dimension step-level workload alignment (`role`, `ctx_lengths`, `effective_rows`,
+      `concurrency`, `graph_bucket`, `quant_recipe`, `kv_layout`, `kv_usage`, `mtp_accepted_tokens`),
+      supplementable via correlated schedule records (both missing is NEVER treated as equal when
+      `require_full_workload_alignment=True`).
+    - Regex `target_op_pattern` is strictly discovery-only; `service_execution_attributed=True`
+      requires a verified `KernelHitTracker` receipt carrying a real measured runtime-loaded SHA-256.
+      CLI/plan `candidate_artifact_sha256` NEVER substitutes for measured runtime-loaded SHA.
+    - Missing ranks in multi-rank evidence fail closed.
+    """
+    if (baseline_steps is None) != (candidate_steps is None):
+        raise ValueError("baseline_steps and candidate_steps must be supplied together")
+    if baseline_steps is not None and candidate_steps is not None:
+        if type(baseline_steps) is not int or baseline_steps < 1:
+            raise ValueError("baseline_steps must be a positive integer")
+        if type(candidate_steps) is not int or candidate_steps < 1:
+            raise ValueError("candidate_steps must be a positive integer")
+    if (baseline_schedule_records is None) != (candidate_schedule_records is None):
+        raise ValueError("baseline_schedule_records and candidate_schedule_records must be supplied together")
+    if candidate_artifact_sha256 is not None:
+        require_sha256(candidate_artifact_sha256)
+    if (expected_run_id is not None or expected_overlay_sha256 is not None) and candidate_hit_receipt is None:
+        raise ValueError("expected_run_id and expected_overlay_sha256 require candidate_hit_receipt")
+    if expected_ranks is not None and (
+        not expected_ranks or any(type(r) is not int or r < 0 for r in expected_ranks)
+    ):
+        raise ValueError("expected_ranks must be a nonempty sequence of non-negative integers")
+
+    compiled: re.Pattern[str] | None = None
+    cleaned_pattern: str | None = None
+    if target_op_pattern is not None:
+        if not isinstance(target_op_pattern, str) or not target_op_pattern.strip():
+            raise ValueError("target_op_pattern must be a nonempty regex string")
+        cleaned_pattern = target_op_pattern.strip()
+        try:
+            compiled = re.compile(cleaned_pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"invalid target_op_pattern regex {target_op_pattern!r}: {exc}") from exc
+
+    base = _parse_service_trace_csv(baseline_trace_csv, pattern=compiled)
+    cand = _parse_service_trace_csv(candidate_trace_csv, pattern=compiled)
+    if (base.step_count is None) != (cand.step_count is None):
+        raise ValueError(
+            "service trace schema mismatch: one CSV provides Step ID/Iteration ID boundaries "
+            "while the other does not"
+        )
+
+    mismatches: list[str] = []
+    if base.devices and cand.devices and base.devices != cand.devices:
+        mismatches.append(f"device_id_mismatch: baseline={sorted(base.devices)} vs candidate={sorted(cand.devices)}")
+    elif bool(base.devices) != bool(cand.devices):
+        mismatches.append("device_id_metadata_mismatch: Device_id present in only one trace")
+    if base.ranks and cand.ranks and base.ranks != cand.ranks:
+        mismatches.append(f"rank_identity_mismatch: baseline={sorted(base.ranks)} vs candidate={sorted(cand.ranks)}")
+    elif bool(base.ranks) != bool(cand.ranks):
+        mismatches.append("rank_metadata_mismatch: Rank ID present in only one trace")
+    if base.has_phase_col != cand.has_phase_col:
+        mismatches.append("step_phase_column_mismatch: Step Phase present in only one trace")
+    if base.has_tokens_col != cand.has_tokens_col:
+        mismatches.append("query_tokens_column_mismatch: Query Tokens present in only one trace")
+    if base.phases and cand.phases and base.phases != cand.phases:
+        mismatches.append(f"step phase mismatch (baseline={sorted(base.phases)} vs candidate={sorted(cand.phases)})")
+    if base.query_tokens and cand.query_tokens and base.query_tokens != cand.query_tokens:
+        mismatches.append(
+            f"query tokens mismatch (baseline={sorted(base.query_tokens)} vs candidate={sorted(cand.query_tokens)})"
+        )
+
+    verified_dims: list[str] = []
+    for dim_name, _ in _WORKLOAD_DIM_SPECS:
+        in_base = dim_name in base.present_workload_dims
+        in_cand = dim_name in cand.present_workload_dims
+        if in_base != in_cand:
+            if dim_name not in ("role", "effective_rows"):
+                mismatches.append(f"workload_{dim_name}_column_mismatch: present in only one trace")
+        elif in_base and in_cand:
+            verified_dims.append(dim_name)
+            if base.step_count is not None and cand.step_count is not None:
+                b_dim_dist = Counter(base.step_workload_dims[dim_name])
+                c_dim_dist = Counter(cand.step_workload_dims[dim_name])
+                if b_dim_dist != c_dim_dist:
+                    mismatches.append(
+                        f"step_workload_{dim_name}_mismatch: baseline={dict(b_dim_dist)} vs candidate={dict(c_dim_dist)}"
+                    )
+
+    if base.step_meta_issues:
+        mismatches.append(f"baseline_step_metadata_incomplete: {'; '.join(base.step_meta_issues)}")
+    if cand.step_meta_issues:
+        mismatches.append(f"candidate_step_metadata_incomplete: {'; '.join(cand.step_meta_issues)}")
+
+    sched_missing_ranks: tuple[int, ...] = ()
+    if baseline_schedule_records is not None and candidate_schedule_records is not None:
+        b_sched = _coerce_schedule_records(baseline_schedule_records)
+        c_sched = _coerce_schedule_records(candidate_schedule_records)
+        align_res = verify_step_workload_alignment(b_sched, c_sched, expected_ranks=expected_ranks)
+        sched_missing_ranks = align_res.missing_ranks
+        if not align_res.aligned:
+            mismatches.extend(align_res.mismatches)
+        else:
+            for dim_name, _ in _WORKLOAD_DIM_SPECS:
+                if dim_name not in verified_dims:
+                    verified_dims.append(dim_name)
+    elif require_full_workload_alignment:
+        missing_dims = [dim_name for dim_name, _ in _WORKLOAD_DIM_SPECS if dim_name not in verified_dims]
+        if missing_dims:
+            mismatches.append(
+                f"missing_workload_alignment_dimensions:{missing_dims} "
+                "(both traces missing a workload dimension is never treated as equal)"
+            )
+
+    eff_base_steps: int | None
+    eff_cand_steps: int | None
+    comparison_basis: ServiceTraceComparisonBasis
+    if base.step_count is not None and cand.step_count is not None:
+        if baseline_steps is not None and candidate_steps is not None and (
+            baseline_steps != base.step_count or candidate_steps != cand.step_count
+        ):
+            raise ValueError(
+                f"explicit step counts ({baseline_steps}, {candidate_steps}) contradict "
+                f"CSV step IDs ({base.step_count}, {cand.step_count})"
+            )
+        eff_base_steps = base.step_count
+        eff_cand_steps = cand.step_count
+        base_span_us = float(base.span_dec)
+        base_union_us = float(base.union_dec)
+        base_gap_us = float(base.gap_dec)
+        cand_span_us = float(cand.span_dec)
+        cand_union_us = float(cand.union_dec)
+        cand_gap_us = float(cand.gap_dec)
+        if eff_base_steps != eff_cand_steps:
+            mismatches.insert(0, f"step count mismatch (baseline={eff_base_steps} vs candidate={eff_cand_steps})")
+        base_dist = Counter(base.step_signatures)
+        cand_dist = Counter(cand.step_signatures)
+        if base_dist != cand_dist:
+            mismatches.append(
+                f"step_workload_distribution_mismatch: baseline=[{_format_step_distribution(base_dist)}] "
+                f"vs candidate=[{_format_step_distribution(cand_dist)}]"
+            )
+        elif Counter(base.full_step_signatures) != Counter(cand.full_step_signatures):
+            mismatches.append("step_workload_joint_distribution_mismatch")
+        window_matched = not mismatches
+        comparison_basis = "per_step_matched" if window_matched else "per_step_unmatched"
+    elif baseline_steps is not None and candidate_steps is not None:
+        eff_base_steps = baseline_steps
+        eff_cand_steps = candidate_steps
+        base_div = Decimal(baseline_steps)
+        cand_div = Decimal(candidate_steps)
+        base_span_us = float(base.span_dec / base_div)
+        base_union_us = float(base.union_dec / base_div)
+        base_gap_us = float(base.gap_dec / base_div)
+        cand_span_us = float(cand.span_dec / cand_div)
+        cand_union_us = float(cand.union_dec / cand_div)
+        cand_gap_us = float(cand.gap_dec / cand_div)
+        window_matched = False
+        if eff_base_steps != eff_cand_steps:
+            mismatches.insert(
+                0,
+                f"explicit step count mismatch (baseline={eff_base_steps} vs candidate={eff_cand_steps}); "
+                "raw multi-step spans include unequal inter-step idle gaps",
+            )
+            comparison_basis = "explicit_step_unmatched"
+        else:
+            mismatches.insert(
+                0,
+                "explicit_step_boundaries_unverified: raw traces lack Step ID/Iteration ID columns; "
+                "caller-supplied step counts normalize spans for diagnostics only and cannot certify "
+                "complete step boundaries or per-step workload multiplicity",
+            )
+            comparison_basis = "explicit_step_unverified"
+    else:
+        eff_base_steps = None
+        eff_cand_steps = None
+        base_span_us = float(base.span_dec)
+        base_union_us = float(base.union_dec)
+        base_gap_us = float(base.gap_dec)
+        cand_span_us = float(cand.span_dec)
+        cand_union_us = float(cand.union_dec)
+        cand_gap_us = float(cand.gap_dec)
+        mismatches.insert(
+            0,
+            "service traces lack Step ID/Iteration ID columns and explicit baseline_steps/candidate_steps; "
+            "matched step window is unverified",
+        )
+        window_matched = False
+        comparison_basis = "unverified_raw_window"
+
+    verified_receipt_path: str | None = None
+    verified_run_id: str | None = None
+    effective_artifact_sha: str | None = None
+    attr_note: str | None = None
+    obs_ranks: tuple[int, ...] = ()
+    miss_ranks: tuple[int, ...] = sched_missing_ranks
+    norm_expected_ranks: tuple[int, ...] = tuple(sorted(set(expected_ranks))) if expected_ranks is not None else ()
+    attribution_mode: Literal["verified_loaded_sha_receipt", "regex_discovery_only", "unattributed"] = "unattributed"
+
+    if candidate_hit_receipt is not None:
+        if not isinstance(candidate_kernel_id, str) or not candidate_kernel_id.strip():
+            raise ValueError("candidate_kernel_id is required when candidate_hit_receipt is supplied")
+        (
+            service_execution_attributed,
+            verified_receipt_path,
+            verified_run_id,
+            effective_artifact_sha,
+            attr_note,
+            obs_ranks,
+            rcpt_missing_ranks,
+        ) = _verify_candidate_execution_receipt(
+            Path(candidate_hit_receipt),
+            candidate_kernel_id=candidate_kernel_id.strip(),
+            candidate_artifact_sha256=candidate_artifact_sha256,
+            expected_run_id=expected_run_id,
+            expected_overlay_sha256=expected_overlay_sha256,
+            trace_ranks=cand.ranks,
+            expected_ranks=expected_ranks,
+        )
+        miss_ranks = tuple(sorted(set(miss_ranks) | set(rcpt_missing_ranks)))
+        if miss_ranks:
+            service_execution_attributed = False
+        if service_execution_attributed:
+            attribution_mode = "verified_loaded_sha_receipt"
+        elif cleaned_pattern is not None and cand.target_hits is not None and cand.target_hits > 0:
+            attribution_mode = "regex_discovery_only"
+    else:
+        # Regex target_op_pattern is strictly discovery-only; CLI expected SHA NEVER substitutes for measured SHA!
+        service_execution_attributed = False
+        if candidate_artifact_sha256 is not None:
+            attr_note = (
+                "candidate_hit_receipt_failed: expected candidate_artifact_sha256 supplied without "
+                "candidate_hit_receipt; CLI/plan expected SHA cannot substitute for measured runtime-loaded SHA"
+            )
+        elif cleaned_pattern is not None and cand.target_hits is not None and cand.target_hits > 0:
+            attribution_mode = "regex_discovery_only"
+            attr_note = (
+                "regex_discovery_only: target_op_pattern matched candidate trace without a verified "
+                "KernelHitTracker execution receipt carrying measured loaded_artifact_sha256"
+            )
+        if cand.ranks and all(r.isdecimal() for r in cand.ranks):
+            obs_ranks = tuple(sorted(int(r) for r in cand.ranks))
+        if norm_expected_ranks:
+            miss_ranks = tuple(sorted(set(miss_ranks) | {r for r in norm_expected_ranks if r not in obs_ranks}))
+
+    if miss_ranks and window_matched:
+        mismatches.append(f"missing_expected_ranks:{list(miss_ranks)}")
+        window_matched = False
+        if comparison_basis == "per_step_matched":
+            comparison_basis = "per_step_unmatched"
+
+    return ServiceTraceDelta(
+        baseline_trace_path=base.path,
+        candidate_trace_path=cand.path,
+        baseline_trace_sha256=base.sha256,
+        candidate_trace_sha256=cand.sha256,
+        baseline_span_us=base_span_us,
+        candidate_span_us=cand_span_us,
+        baseline_kernel_union_us=base_union_us,
+        candidate_kernel_union_us=cand_union_us,
+        baseline_host_gap_us=base_gap_us,
+        candidate_host_gap_us=cand_gap_us,
+        host_gap_delta_us=cand_gap_us - base_gap_us,
+        device_savings_us=base_union_us - cand_union_us,
+        net_wall_delta_us=cand_span_us - base_span_us,
+        launch_count_before=base.launch_count,
+        launch_count_after=cand.launch_count,
+        target_op_pattern=cleaned_pattern,
+        target_branch_hits=cand.target_hits,
+        baseline_steps=eff_base_steps,
+        candidate_steps=eff_cand_steps,
+        window_matched=window_matched,
+        comparison_basis=comparison_basis,
+        window_mismatch_reason="; ".join(mismatches) if mismatches else None,
+        baseline_target_branch_hits=base.target_hits,
+        candidate_artifact_sha256=effective_artifact_sha,
+        verified_execution_receipt_path=verified_receipt_path,
+        verified_execution_run_id=verified_run_id,
+        service_execution_attributed=service_execution_attributed,
+        execution_attribution_note=attr_note,
+        attribution_mode=attribution_mode,
+        host_gap_provenance_source="measured_trace_timestamps",
+        baseline_first_start_us=base.first_start_us,
+        baseline_last_end_us=base.last_end_us,
+        candidate_first_start_us=cand.first_start_us,
+        candidate_last_end_us=cand.last_end_us,
+        workload_dimensions_verified=tuple(verified_dims),
+        expected_ranks=norm_expected_ranks,
+        observed_ranks=obs_ranks,
+        missing_ranks=miss_ranks,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MultiRankServiceTraceDelta:
+    """Multi-rank service trace comparison that fails closed on any missing rank (never averages present ranks)."""
+
+    expected_ranks: tuple[int, ...]
+    observed_ranks: tuple[int, ...]
+    missing_ranks: tuple[int, ...]
+    per_rank_deltas: tuple[tuple[int, ServiceTraceDelta], ...]
+    worst_rank_baseline_span_us: float | None
+    worst_rank_candidate_span_us: float | None
+    worst_rank_net_wall_delta_us: float | None
+    all_ranks_present: bool
+    all_ranks_matched: bool
+    all_ranks_attributed: bool
+    problems: tuple[str, ...]
+
+    @property
+    def passed(self) -> bool:
+        return (
+            self.all_ranks_present
+            and self.all_ranks_matched
+            and self.all_ranks_attributed
+            and not self.problems
+        )
+
+
+def extract_multi_rank_service_trace_delta(
+    baseline_traces_by_rank: Mapping[int, Path | str],
+    candidate_traces_by_rank: Mapping[int, Path | str],
+    *,
+    expected_ranks: Sequence[int],
+    target_op_pattern: str | None = None,
+    candidate_hit_receipt: Path | str | None = None,
+    candidate_kernel_id: str | None = None,
+    candidate_artifact_sha256: str | None = None,
+    expected_run_id: str | None = None,
+    expected_overlay_sha256: str | None = None,
+    baseline_schedule_records: Sequence[StepWorkloadSignature | Mapping[str, object]] | None = None,
+    candidate_schedule_records: Sequence[StepWorkloadSignature | Mapping[str, object]] | None = None,
+    require_full_workload_alignment: bool = True,
+) -> MultiRankServiceTraceDelta:
+    """Compare multi-rank serving traces across every expected rank, failing closed if any rank is missing."""
+    if not expected_ranks or any(type(r) is not int or r < 0 for r in expected_ranks):
+        raise ValueError("expected_ranks must be a nonempty sequence of non-negative integers")
+    req_ranks = tuple(sorted(set(expected_ranks)))
+    problems: list[str] = []
+    missing_base = [r for r in req_ranks if r not in baseline_traces_by_rank]
+    missing_cand = [r for r in req_ranks if r not in candidate_traces_by_rank]
+    if missing_base:
+        problems.append(f"missing_rank_in_baseline_traces:{missing_base}")
+    if missing_cand:
+        problems.append(f"missing_rank_in_candidate_traces:{missing_cand}")
+
+    b_sched_by_rank: dict[int, list[StepWorkloadSignature]] = {}
+    c_sched_by_rank: dict[int, list[StepWorkloadSignature]] = {}
+    if baseline_schedule_records is not None or candidate_schedule_records is not None:
+        if baseline_schedule_records is None or candidate_schedule_records is None:
+            raise ValueError("baseline_schedule_records and candidate_schedule_records must be supplied together")
+        for row in _coerce_schedule_records(baseline_schedule_records):
+            b_sched_by_rank.setdefault(row.rank, []).append(row)
+        for row in _coerce_schedule_records(candidate_schedule_records):
+            c_sched_by_rank.setdefault(row.rank, []).append(row)
+
+    missing_trace_ranks: set[int] = set(missing_base) | set(missing_cand)
+    missing_rank_set: set[int] = set(missing_trace_ranks)
+    if baseline_schedule_records is not None and candidate_schedule_records is not None:
+        missing_b_sched = [r for r in req_ranks if r not in b_sched_by_rank]
+        missing_c_sched = [r for r in req_ranks if r not in c_sched_by_rank]
+        if missing_b_sched:
+            problems.append(f"missing_rank_in_baseline_schedule:{missing_b_sched}")
+            missing_rank_set.update(missing_b_sched)
+        if missing_c_sched:
+            problems.append(f"missing_rank_in_candidate_schedule:{missing_c_sched}")
+            missing_rank_set.update(missing_c_sched)
+
+    receipt_all_ranks_ok = True
+    if candidate_hit_receipt is not None:
+        if not isinstance(candidate_kernel_id, str) or not candidate_kernel_id.strip():
+            raise ValueError("candidate_kernel_id is required when candidate_hit_receipt is supplied")
+        (
+            receipt_ok,
+            _,
+            _,
+            _,
+            receipt_note,
+            _,
+            rcpt_missing_ranks,
+        ) = _verify_candidate_execution_receipt(
+            Path(candidate_hit_receipt),
+            candidate_kernel_id=candidate_kernel_id.strip(),
+            candidate_artifact_sha256=candidate_artifact_sha256,
+            expected_run_id=expected_run_id,
+            expected_overlay_sha256=expected_overlay_sha256,
+            trace_ranks=frozenset(),
+            expected_ranks=req_ranks,
+        )
+        missing_rank_set.update(rcpt_missing_ranks)
+        if not receipt_ok:
+            receipt_all_ranks_ok = False
+            problems.append(f"multi_rank_receipt:{receipt_note or 'unattributed'}")
+
+    per_rank: list[tuple[int, ServiceTraceDelta]] = []
+    observed_ranks: list[int] = []
+
+    for rank in req_ranks:
+        if rank in missing_trace_ranks:
+            continue
+        rank_b_sched: Sequence[StepWorkloadSignature] | None = None
+        rank_c_sched: Sequence[StepWorkloadSignature] | None = None
+        if baseline_schedule_records is not None and candidate_schedule_records is not None:
+            b_rows = b_sched_by_rank.get(rank)
+            c_rows = c_sched_by_rank.get(rank)
+            rank_b_sched = b_rows if b_rows is not None else ()
+            rank_c_sched = c_rows if c_rows is not None else ()
+        delta = extract_service_trace_delta(
+            baseline_traces_by_rank[rank],
+            candidate_traces_by_rank[rank],
+            target_op_pattern=target_op_pattern,
+            candidate_hit_receipt=candidate_hit_receipt,
+            candidate_kernel_id=candidate_kernel_id,
+            candidate_artifact_sha256=candidate_artifact_sha256,
+            expected_run_id=expected_run_id,
+            expected_overlay_sha256=expected_overlay_sha256,
+            expected_ranks=(rank,),
+            baseline_schedule_records=rank_b_sched,
+            candidate_schedule_records=rank_c_sched,
+            require_full_workload_alignment=require_full_workload_alignment,
+        )
+        per_rank.append((rank, delta))
+        observed_ranks.append(rank)
+        missing_rank_set.update(delta.missing_ranks)
+        if not delta.window_matched:
+            problems.append(f"rank{rank}:unmatched:{delta.window_mismatch_reason or delta.comparison_basis}")
+        if not delta.service_execution_attributed:
+            problems.append(f"rank{rank}:unattributed:{delta.execution_attribution_note or delta.attribution_mode}")
+        if delta.net_wall_delta_us > 0.0:
+            problems.append(f"rank{rank}:net_wall_regressed:+{delta.net_wall_delta_us:.3f}us")
+
+    missing_ranks = tuple(sorted(missing_rank_set))
+    if missing_ranks:
+        problems.append(f"missing_ranks_fail_closed:{list(missing_ranks)} (refusing to average present ranks)")
+
+    if per_rank and not missing_ranks:
+        worst_base = max(d.baseline_span_us for _, d in per_rank)
+        worst_cand = max(d.candidate_span_us for _, d in per_rank)
+        worst_delta: float | None = worst_cand - worst_base
+    else:
+        worst_base = None
+        worst_cand = None
+        worst_delta = None
+
+    all_ranks_present = not missing_ranks and tuple(sorted(observed_ranks)) == req_ranks
+    return MultiRankServiceTraceDelta(
+        expected_ranks=req_ranks,
+        observed_ranks=tuple(sorted(observed_ranks)),
+        missing_ranks=missing_ranks,
+        per_rank_deltas=tuple(per_rank),
+        worst_rank_baseline_span_us=worst_base,
+        worst_rank_candidate_span_us=worst_cand,
+        worst_rank_net_wall_delta_us=worst_delta,
+        all_ranks_present=all_ranks_present,
+        all_ranks_matched=all_ranks_present and bool(per_rank) and all(d.window_matched for _, d in per_rank),
+        all_ranks_attributed=(
+            all_ranks_present
+            and bool(per_rank)
+            and receipt_all_ranks_ok
+            and all(d.service_execution_attributed for _, d in per_rank)
+        ),
+        problems=tuple(dict.fromkeys(problems)),
+    )
+
+
 def evaluate_universal_bench(
     receipt_doc: Mapping[str, object],
     *,
@@ -2006,6 +2977,8 @@ def evaluate_universal_bench(
     max_graph_abs: float = DEFAULT_MAX_GRAPH_ABS,
     require_graph_replay: bool = True,
     require_cold_l2: bool = False,
+    service_trace_delta: ServiceTraceDelta | None = None,
+    require_service_trace: bool = False,
 ) -> UniversalKernelVerdict:
     """Evaluate a format-agnostic ``mindie-universal-bench/1`` receipt across any backend.
 
@@ -2021,6 +2994,10 @@ def evaluate_universal_bench(
         raise ValueError("receipt_doc must be a JSON object")
     if receipt_doc.get("schema") != UNIVERSAL_BENCH_SCHEMA:
         raise ValueError(f"unsupported universal bench schema; expected {UNIVERSAL_BENCH_SCHEMA!r}")
+    if service_trace_delta is not None and not isinstance(service_trace_delta, ServiceTraceDelta):
+        raise ValueError("service_trace_delta must be a ServiceTraceDelta instance")
+    if type(require_service_trace) is not bool:
+        raise ValueError("require_service_trace must be a boolean")
     req_speedup = _finite(min_speedup, "min_speedup")
     max_oe = _finite(max_order_effect_pct, "max_order_effect_pct", allow_zero=True)
     rel_tol_policy = _finite(max_rel_l2, "max_rel_l2", allow_zero=True)
@@ -2035,6 +3012,8 @@ def evaluate_universal_bench(
         raise ValueError("require_graph_replay and require_cold_l2 must be booleans")
     if req_speedup < 1.0:
         raise ValueError("min_speedup must be >= 1.0")
+
+    # Keep Gate-1 unit receipt immutable: never overwrite timing launches or graph_replay from Gate-2 traces.
     kernel_name = _require_nonempty_str(receipt_doc, "kernel_name")
     raw_region = receipt_doc.get("region")
     region = raw_region.strip() if isinstance(raw_region, str) and raw_region.strip() else kernel_name
@@ -2045,9 +3024,56 @@ def evaluate_universal_bench(
     if type(has_comm) is not bool:
         raise ValueError("has_comm must be a boolean")
 
+    raw_boundary = receipt_doc.get("measured_boundary")
+    if raw_boundary is not None:
+        if not isinstance(raw_boundary, str) or not raw_boundary.strip():
+            raise ValueError("measured_boundary must be a nonempty string when provided")
+        measured_boundary: str | None = raw_boundary.strip()
+    elif service_trace_delta is not None:
+        measured_boundary = "service_step_trace"
+    else:
+        measured_boundary = None
+
+    raw_policy_note = receipt_doc.get("numerical_policy_note")
+    if raw_policy_note is not None and (not isinstance(raw_policy_note, str) or not raw_policy_note.strip()):
+        raise ValueError("numerical_policy_note must be a nonempty string when provided")
+
     fail_reasons: list[str] = []
     uncollected_reasons: list[str] = []
     silicon_reasons: list[str] = []
+
+    # Artifact build purpose enforcement (hard cut): explicit 'release' purpose is MANDATORY;
+    # missing, empty, unknown, or diagnostic builds NEVER count toward release speedup or promotion.
+    raw_purpose = receipt_doc.get("build_purpose")
+    raw_purpose_alias = receipt_doc.get("purpose")
+    if raw_purpose is not None and raw_purpose_alias is not None and raw_purpose != raw_purpose_alias:
+        raise ValueError("conflicting build_purpose and purpose fields in universal bench receipt")
+    effective_raw_purpose = raw_purpose if raw_purpose is not None else raw_purpose_alias
+    if effective_raw_purpose is None:
+        fail_reasons.append(
+            "artifact build_purpose is missing (non-release); emit explicit build_purpose='release' before promotion"
+        )
+    elif not isinstance(effective_raw_purpose, str) or not effective_raw_purpose.strip():
+        fail_reasons.append(
+            "artifact build_purpose is empty or invalid (non-release); emit explicit build_purpose='release' before promotion"
+        )
+    else:
+        normalized_purpose = effective_raw_purpose.strip().lower()
+        if normalized_purpose == "unknown":
+            fail_reasons.append(
+                "artifact build_purpose is unknown; rebuild with explicit release purpose before promotion"
+            )
+        else:
+            parsed_purpose = BuildPurpose(normalized_purpose)
+            if parsed_purpose is not BuildPurpose.RELEASE:
+                fail_reasons.append(
+                    f"diagnostic build purpose {parsed_purpose.value!r} cannot count toward release speedup "
+                    "or enter serving promotion"
+                )
+    if receipt_doc.get("artifact_purpose_unknown") is True:
+        fail_reasons.append(
+            "artifact purpose is unknown (legacy build); rebuild with explicit release purpose before promotion"
+        )
 
     # Execution identity: require at least one validated artifact/source/kernel identity.
     has_identity = False
@@ -2139,6 +3165,112 @@ def evaluate_universal_bench(
     )
     fail_reasons.extend(replay_fails)
     uncollected_reasons.extend(replay_uncollected)
+
+    # Gate-2 service trace verification: strictly independent of Gate-1 timing/graph_replay evidence.
+    service_trace_fails: list[str] = []
+    service_trace_uncollected: list[str] = []
+    if service_trace_delta is not None:
+        actual_net_wall_delta = service_trace_delta.candidate_span_us - service_trace_delta.baseline_span_us
+        actual_device_savings = (
+            service_trace_delta.baseline_kernel_union_us - service_trace_delta.candidate_kernel_union_us
+        )
+        actual_base_gap = max(
+            0.0, service_trace_delta.baseline_span_us - service_trace_delta.baseline_kernel_union_us
+        )
+        actual_cand_gap = max(
+            0.0, service_trace_delta.candidate_span_us - service_trace_delta.candidate_kernel_union_us
+        )
+        actual_gap_delta = actual_cand_gap - actual_base_gap
+
+        if service_trace_delta.baseline_trace_sha256 == service_trace_delta.candidate_trace_sha256:
+            service_trace_fails.append(
+                "service_trace_identical_baseline_and_candidate: baseline and candidate traces have identical SHA-256"
+            )
+        if not service_trace_delta.window_matched:
+            mismatch_detail = (
+                service_trace_delta.window_mismatch_reason
+                or f"comparison_basis={service_trace_delta.comparison_basis}"
+            )
+            service_trace_uncollected.append(
+                f"service trace step window unmatched/unverified ({mismatch_detail}); "
+                "include complete Step ID/Iteration ID columns with matching per-step workload distributions in both traces"
+            )
+        if actual_net_wall_delta > 0.0:
+            launch_delta = service_trace_delta.launch_count_after - service_trace_delta.launch_count_before
+            launch_note = f", launch_delta={launch_delta:+d}" if launch_delta != 0 else ""
+            service_trace_fails.append(
+                f"service trace net wall span regressed ({service_trace_delta.baseline_span_us:.2f} -> "
+                f"{service_trace_delta.candidate_span_us:.2f} us, net_wall_delta={actual_net_wall_delta:+.2f} us, "
+                f"device_savings={actual_device_savings:+.2f} us, "
+                f"uncovered_gap_delta={actual_gap_delta:+.2f} us{launch_note})"
+            )
+        if actual_gap_delta > max(0.0, actual_device_savings):
+            service_trace_fails.append(
+                f"service trace uncovered inter-kernel gap expanded (+{actual_gap_delta:.2f} us) "
+                f"past device savings ({actual_device_savings:.2f} us) "
+                "(measured between first and last observed kernels; excludes outside-window host sync)"
+            )
+        if service_trace_delta.target_op_pattern is None or service_trace_delta.target_branch_hits is None:
+            service_trace_uncollected.append(
+                "service trace target_op_pattern uncollected; supply --target-op-pattern to verify candidate branch hits > 0"
+            )
+        elif service_trace_delta.target_branch_hits == 0:
+            service_trace_fails.append(
+                f"candidate service trace recorded 0 hits matching target_op_pattern "
+                f"{service_trace_delta.target_op_pattern!r}"
+            )
+        receipt_artifact_sha = receipt_doc.get("artifact_sha256")
+        if (
+            service_trace_delta.candidate_artifact_sha256 is not None
+            and isinstance(receipt_artifact_sha, str)
+            and service_trace_delta.candidate_artifact_sha256 != receipt_artifact_sha
+        ):
+            service_trace_fails.append(
+                "service_trace_artifact_sha256_mismatch: candidate service artifact SHA-256 "
+                f"({service_trace_delta.candidate_artifact_sha256}) differs from Gate-1 receipt "
+                f"artifact_sha256 ({receipt_artifact_sha})"
+            )
+        attr_note = service_trace_delta.execution_attribution_note
+        if service_trace_delta.missing_ranks:
+            service_trace_fails.append(
+                f"service_trace_missing_ranks: missing rank(s) {list(service_trace_delta.missing_ranks)} "
+                "(multi-rank attribution fails closed; never averages present ranks)"
+            )
+        if attr_note is not None and attr_note.startswith("candidate_hit_receipt_failed:"):
+            service_trace_fails.append(f"service_trace_unattributed_candidate_execution: {attr_note}")
+        elif not service_trace_delta.service_execution_attributed:
+            base_hits = service_trace_delta.baseline_target_branch_hits
+            if attr_note is not None and attr_note.startswith("regex_discovery_only:"):
+                detail = attr_note
+            elif service_trace_delta.target_op_pattern is not None and base_hits is not None:
+                detail = (
+                    f"target_op_pattern {service_trace_delta.target_op_pattern!r} matched {base_hits} baseline "
+                    f"launch(es) and {service_trace_delta.target_branch_hits} candidate launch(es)"
+                )
+            else:
+                detail = (
+                    f"baseline_target_branch_hits uncollected for {service_trace_delta.target_op_pattern!r}"
+                )
+            service_trace_uncollected.append(
+                f"service_trace_unattributed_candidate_execution: {detail} without a verified candidate "
+                "execution receipt carrying measured loaded_artifact_sha256"
+            )
+        fail_reasons.extend(service_trace_fails)
+        uncollected_reasons.extend(service_trace_uncollected)
+    elif require_service_trace:
+        uncollected_reasons.append(
+            "service trace verification required (--baseline-trace and --candidate-trace uncollected)"
+        )
+
+    if isinstance(raw_policy_note, str):
+        numerical_policy_note: str | None = raw_policy_note.strip()
+    elif parity_verdict is Verdict.PASS:
+        numerical_policy_note = (
+            f"unit-op numerical parity verified (rel_l2<={rel_tol_policy:g}, cosine>={float(min_cosine):g}); "
+            "separate from end-to-end serving task accuracy"
+        )
+    else:
+        numerical_policy_note = None
 
     # Optional 2D (context x batch) linearity check (accepts point list or LinearitySweepSummary mapping).
     linearity_gate: LinearityEnvelopeGate | None = None
@@ -2271,6 +3403,23 @@ def evaluate_universal_bench(
         promotion_verdict = PromotionVerdict.PASS
         promo_reasons = []
 
+    # Assign evaluation_scope and service_trace_verified AFTER all Gate-1 and Gate-2 guards complete.
+    if service_trace_delta is None:
+        service_trace_verified = False
+        evaluation_scope: EvaluationScope = "unit_op_only"
+    elif (
+        not service_trace_fails
+        and not service_trace_uncollected
+        and parity_verdict is Verdict.PASS
+        and graph_replay_verdict is Verdict.PASS
+        and promotion_verdict is PromotionVerdict.PASS
+    ):
+        service_trace_verified = True
+        evaluation_scope = "service_trace_verified"
+    else:
+        service_trace_verified = False
+        evaluation_scope = "service_trace_failed"
+
     # Determine Tier-B Silicon Ceiling Verdict (decoupled EVOLVE_HEADROOM for honest non-converged wins).
     if (
         physical_contradiction
@@ -2302,6 +3451,22 @@ def evaluate_universal_bench(
             f"vs {silicon_gate.required_pct:.0f}% {silicon_gate.tier} bar"
         )
 
+    requested_scopes: list[str] = ["unit_op"]
+    if service_trace_delta is not None or require_service_trace:
+        requested_scopes.append("service_trace")
+    achieved_scopes: list[str] = []
+    # Exclude pure service-trace reasons when determining whether unit_op scope itself passed.
+    unit_op_uncollected = [
+        r for r in uncollected_reasons
+        if r not in service_trace_uncollected and "service trace verification required" not in r
+    ]
+    unit_op_fails = [r for r in fail_reasons if r not in service_trace_fails]
+    unit_op_ok = not unit_op_fails and not unit_op_uncollected
+    if unit_op_ok:
+        achieved_scopes.append("unit_op")
+    if service_trace_verified:
+        achieved_scopes.append("service_trace")
+
     return UniversalKernelVerdict(
         schema=UNIVERSAL_BENCH_SCHEMA,
         kernel_name=kernel_name,
@@ -2327,4 +3492,12 @@ def evaluate_universal_bench(
         remaining_recoverable_pct=remaining_recoverable_pct,
         promotion_reasons=tuple(promo_reasons),
         silicon_reasons=tuple(silicon_reasons),
+        evaluation_scope=evaluation_scope,
+        service_trace_verified=service_trace_verified,
+        measured_boundary=measured_boundary,
+        numerical_policy_note=numerical_policy_note,
+        service_trace_delta=service_trace_delta,
+        requested_scope=tuple(requested_scopes),
+        achieved_scope=tuple(achieved_scopes),
+        sanitizer_verdict=Verdict.UNCOLLECTED,
     )

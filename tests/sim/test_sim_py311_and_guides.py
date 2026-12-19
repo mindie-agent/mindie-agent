@@ -54,22 +54,25 @@ def test_qwen4_sim_predict_step_works_on_python311(capsys: pytest.CaptureFixture
 def test_guides_document_host_override_sim_modeling_and_vllm_ascend_csrc(capsys: pytest.CaptureFixture[str]) -> None:
     expected = {
         "bootstrap": ("-host", "--host-only", "--container", "N >= 2 * C", "check checkpoint", "<= 600s", "--host-state-dir"),
-        "model": ("sim ceiling", "sim predict", "sim explain", "--opportunities", "OpPhysics", "FusionBoundaries", "FastTrack", "DeepFusionTrack", "sim compare", "sim reconcile", "ObservedVsFloor", "sim sweep", "--override-grid", "falsifiable"),
+        "model": ("sim ceiling", "sim predict", "sim explain", "--opportunities", "OpPhysics", "FusionBoundaries", "VerifiedOpportunities", "sim compare", "sim reconcile", "ObservedVsFloor", "sim sweep", "--override-grid", "falsifiable"),
         "profile": ("Continuous Re-Profiling Across Optimization Waves", "profiler compare"),
-        "stack": ("vllm-ascend/csrc", "torch.ops._C_ascend", "ASCEND_CUSTOM_OPP_PATH", "DeepFusionTrack"),
-        "replay": ("No local speedup -> STOP", "near_floor", "underutilized_pipe", "Diagnose high-leverage regressions before discarding"),
+        "stack": ("vllm-ascend/csrc", "torch.ops._C_ascend", "ASCEND_CUSTOM_OPP_PATH", "MegaKernel"),
+        "replay": ("No local speedup or numerical failure -> iterate or STOP", "near_floor", "underutilized_pipe", "Diagnose high-leverage regressions before discarding"),
         "verify": (
-            "Gate 2 — Fast SLO-Boundary Serving Probe", "Mid-campaign wave freeze", "Statistical non-inferiority",
+            "Gate 2 — Fast End-State SLO-Boundary Serving Probe", "Mid-campaign wave freeze", "Statistical non-inferiority",
             "repetition loops", "garbled/corrupt text", "N >= 2 * C",
             "exp journal frontier", "exp journal invalidate", "exp journal critic",
             "--achieved-ceiling-ratio", "--profile-wave",
         ),
     }
     for topic, markers in expected.items():
-        rc = guide_run(["show", topic, "--json"])
-        assert rc == 0
+        rc_json = guide_run(["show", topic, "--json"])
+        assert rc_json == 0
         payload = json.loads(capsys.readouterr().out)["payload"]
-        body = str(payload["content"])
+        assert payload["topic"] == topic
+        rc_text = guide_run(["show", topic])
+        assert rc_text == 0
+        body = capsys.readouterr().out
         for marker in markers:
             assert marker in body, f"Guide {topic!r} missing expected guidance {marker!r}"
 

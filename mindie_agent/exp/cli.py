@@ -71,14 +71,26 @@ from mindie_agent.core.platform import resolve_exp_ledger_path
 from mindie_agent.core.result import ToolResult, attach_receipt_warning
 from mindie_agent.core.task_target import resolve_task_target
 from mindie_agent.exp.api import (
-    DEFAULT_CEILING_CONVERGENCE_RATIO,
+    CRITIC_VERDICTS,
     EXP_RECORD_SCHEMA,
+    EXPERIMENT_CLASSES,
+    GOAL_MODES,
+    JOURNAL_EVIDENCE_SCOPES,
     JOURNAL_LAYERS,
+    JOURNAL_NODE_STATUSES,
+    JOURNAL_OWNER_ROLES,
+    JOURNAL_PROMOTION_STAGES,
+    JOURNAL_SERVING_EVIDENCE_SCOPES,
+    METRIC_DIRECTIONS,
+    VALID_BUILD_PURPOSE_TAGS,
     AbGateVerdict,
+    ExperimentClass,
     ExperimentFingerprint,
     ExperimentRecord,
     LoadedNativeLib,
+    PersistedBuildPurposeTag,
     SearchFrontier,
+    SpecializedSourceSet,
     TrialMeasurement,
 )
 from mindie_agent.exp.evaluator import (
@@ -88,6 +100,13 @@ from mindie_agent.exp.evaluator import (
     parse_pr_ab_trials,
     parse_run_status,
     validate_record_evidence_schema,
+)
+from mindie_agent.exp.factor_contrast import (
+    FactorContrastStore,
+    list_canonical_factors_payload,
+    load_canonical_factor_corpus,
+    parse_factor_contrast_spec_payload,
+    parse_serving_acceptance_spec_payload,
 )
 from mindie_agent.exp.journal import SearchJournal
 from mindie_agent.exp.ledger import (
@@ -225,11 +244,63 @@ def _journal_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentPa
             p.add_argument("--node", required=True, help="Unique node ID within the campaign")
             p.add_argument(
                 "--status",
-                choices=("open", "active", "supported", "pruned", "blocked", "reopened"),
+                choices=JOURNAL_NODE_STATUSES,
                 default="open" if action == "add" else None,
                 help="Node lifecycle status",
             )
             p.add_argument("--metric", type=float, default=None, help="Observed primary metric value")
+            p.add_argument(
+                "--metric-name",
+                dest="metric_name",
+                default=None,
+                help="Typed metric name (e.g. tpot_p50, throughput, kernel_speedup)",
+            )
+            p.add_argument(
+                "--metric-unit",
+                dest="metric_unit",
+                default=None,
+                help="Typed metric unit (e.g. ms, tok/s, x, us)",
+            )
+            p.add_argument(
+                "--metric-direction",
+                dest="metric_direction",
+                choices=METRIC_DIRECTIONS,
+                default=None,
+                help="Metric optimization direction (maximize or minimize)",
+            )
+            p.add_argument(
+                "--workload-tag",
+                dest="workload_tag",
+                default=None,
+                help="Workload or regime tag bounding metric comparability (e.g. c384_n2160_exact95)",
+            )
+            p.add_argument(
+                "--evidence-scope",
+                dest="evidence_scope",
+                choices=JOURNAL_EVIDENCE_SCOPES,
+                default=None,
+                help="Verification scope of this node's evidence",
+            )
+            p.add_argument(
+                "--promotion-stage",
+                dest="promotion_stage",
+                choices=JOURNAL_PROMOTION_STAGES,
+                default=None,
+                help="Decoupled promotion decision stage",
+            )
+            p.add_argument(
+                "--owner-role",
+                dest="owner_role",
+                choices=JOURNAL_OWNER_ROLES,
+                default=None,
+                help="Track owner role (fast_track, core_codesign, infra, unspecified)",
+            )
+            p.add_argument(
+                "--evidence-run-id",
+                dest="evidence_run_id",
+                default=None,
+                help="Exact experiment or benchmark run ID that produced the metric",
+            )
             p.add_argument(
                 "--premise",
                 action="append",
@@ -243,6 +314,14 @@ def _journal_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentPa
             p.add_argument("--layer", choices=JOURNAL_LAYERS, required=True, help="Stack layer targeted")
             p.add_argument("--hypothesis", required=True, help="Falsifiable optimization hypothesis")
             p.add_argument("--parent", default=None, help="Optional parent node ID in the search tree")
+        elif action == "update":
+            p.add_argument(
+                "--expected-journal-rev",
+                dest="expected_journal_rev",
+                type=int,
+                default=None,
+                help="Optimistic-concurrency journal revision; fails closed on stale revision",
+            )
         elif action == "invalidate":
             p.add_argument("--premise", required=True, help="Premise substring or key invalidated by evidence")
             p.add_argument("--reason", required=True, help="Observed empirical fact invalidating the premise")
@@ -250,14 +329,14 @@ def _journal_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentPa
             p.add_argument("--island", default=None, help="Filter by island label")
             p.add_argument(
                 "--status",
-                choices=("open", "active", "supported", "pruned", "blocked", "reopened"),
+                choices=JOURNAL_NODE_STATUSES,
                 default=None,
                 help="Filter by status",
             )
         elif action == "frontier":
             p.add_argument(
                 "--direction",
-                choices=("maximize", "minimize"),
+                choices=METRIC_DIRECTIONS,
                 default="maximize",
                 help="Primary metric optimization direction",
             )
@@ -265,13 +344,93 @@ def _journal_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentPa
                 "--ceiling-target-ratio",
                 dest="ceiling_target_ratio",
                 type=float,
-                default=DEFAULT_CEILING_CONVERGENCE_RATIO,
-                help="Hardware-ceiling fraction required before stop_converged clears (default: 0.65)",
+                default=None,
+                help=(
+                    "Tighten hardware-ceiling fraction required before stop_converged clears "
+                    "(defaults to persisted/Critic target or 0.65; cannot weaken without a fresh Critic)"
+                ),
+            )
+            p.add_argument(
+                "--primary-metric-name",
+                dest="primary_metric_name",
+                default=None,
+                help="Select island best_metric strictly from nodes matching this metric name",
+            )
+            p.add_argument(
+                "--primary-metric-unit",
+                dest="primary_metric_unit",
+                default=None,
+                help="Select island best_metric strictly from nodes matching this metric unit",
+            )
+            p.add_argument(
+                "--primary-workload-tag",
+                dest="primary_workload_tag",
+                default=None,
+                help="Select island best_metric strictly from nodes matching this workload tag",
+            )
+            p.add_argument(
+                "--primary-evidence-scope",
+                dest="primary_evidence_scope",
+                choices=JOURNAL_EVIDENCE_SCOPES,
+                default=None,
+                help="Select island best_metric strictly from nodes matching this evidence scope",
+            )
+            p.add_argument(
+                "--goal-mode",
+                dest="goal_mode",
+                choices=GOAL_MODES,
+                default=None,
+                help=(
+                    "Tighten stopping goal mode (defaults to persisted/Critic goal_mode or ceiling_ratio; "
+                    "cannot weaken without a fresh Critic review)"
+                ),
+            )
+            p.add_argument(
+                "--target-metric-name",
+                dest="target_metric_name",
+                default=None,
+                help="Tighten/verify explicit_target metric name (cannot weaken persisted Critic target)",
+            )
+            p.add_argument(
+                "--target-metric-unit",
+                dest="target_metric_unit",
+                default=None,
+                help="Tighten/verify explicit_target metric unit (cannot weaken persisted Critic target)",
+            )
+            p.add_argument(
+                "--target-metric-direction",
+                dest="target_metric_direction",
+                choices=METRIC_DIRECTIONS,
+                default=None,
+                help="Tighten/verify explicit_target metric direction (cannot weaken persisted Critic target)",
+            )
+            p.add_argument(
+                "--target-threshold",
+                dest="target_threshold",
+                type=float,
+                default=None,
+                help="Tighten explicit_target numeric threshold (cannot weaken persisted Critic target)",
+            )
+            p.add_argument(
+                "--target-workload-tag",
+                dest="target_workload_tag",
+                default=None,
+                help="Tighten/verify explicit_target workload tag (cannot weaken persisted Critic target)",
+            )
+            p.add_argument(
+                "--target-evidence-scope",
+                dest="target_evidence_scope",
+                choices=JOURNAL_SERVING_EVIDENCE_SCOPES,
+                default=None,
+                help=(
+                    "Tighten explicit_target required serving evidence scope "
+                    "(min_group_serving or full_target_serving; cannot weaken persisted Critic target)"
+                ),
             )
         elif action == "critic":
             p.add_argument(
                 "--verdict",
-                choices=("continue", "stop_converged", "stop_budget"),
+                choices=CRITIC_VERDICTS,
                 required=True,
                 help="Independent Critic stopping verdict",
             )
@@ -296,6 +455,118 @@ def _journal_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentPa
                 default=None,
                 help="Continuous re-profiling wave index audited by this Critic checkpoint (>= 1)",
             )
+            p.add_argument(
+                "--goal-mode",
+                dest="goal_mode",
+                choices=GOAL_MODES,
+                default="ceiling_ratio",
+                help="Campaign stopping goal mode audited by this Critic checkpoint (default: ceiling_ratio)",
+            )
+            p.add_argument(
+                "--ceiling-target-ratio",
+                dest="ceiling_target_ratio",
+                type=float,
+                default=None,
+                help="Hardware-ceiling convergence threshold persisted by this Critic checkpoint (default: 0.65)",
+            )
+            p.add_argument(
+                "--target-metric-name",
+                dest="target_metric_name",
+                default=None,
+                help="Structured explicit_target metric name audited by this Critic checkpoint",
+            )
+            p.add_argument(
+                "--target-metric-unit",
+                dest="target_metric_unit",
+                default=None,
+                help="Structured explicit_target metric unit audited by this Critic checkpoint",
+            )
+            p.add_argument(
+                "--target-metric-direction",
+                dest="target_metric_direction",
+                choices=METRIC_DIRECTIONS,
+                default=None,
+                help="Structured explicit_target optimization direction (maximize or minimize)",
+            )
+            p.add_argument(
+                "--target-threshold",
+                dest="target_threshold",
+                type=float,
+                default=None,
+                help="Structured explicit_target numeric threshold that serving evidence must clear",
+            )
+            p.add_argument(
+                "--target-workload-tag",
+                dest="target_workload_tag",
+                default=None,
+                help="Optional workload tag required for explicit_target serving evidence matching",
+            )
+            p.add_argument(
+                "--target-evidence-scope",
+                dest="target_evidence_scope",
+                choices=JOURNAL_SERVING_EVIDENCE_SCOPES,
+                default=None,
+                help="Optional serving evidence scope required for explicit_target (min_group_serving or full_target_serving)",
+            )
+            p.add_argument(
+                "--expected-journal-rev",
+                dest="expected_journal_rev",
+                type=int,
+                default=None,
+                help="Optimistic-concurrency journal revision read from frontier; rejects stale submissions",
+            )
+
+
+def _factor_contrast_parser(parser: argparse.ArgumentParser, common: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("factors", "List canonical single-factor ablation IDs and aliases from the Ascend corpus"),
+        ("record", "Record a single-factor F vs F-i contrast and atomically bind SearchJournal revision"),
+        ("list", "List recorded single-factor contrasts in a campaign"),
+        ("show", "Show one recorded single-factor contrast"),
+        ("serving-accept", "Evaluate and atomically bind a serving AB/BA + rollback acceptance gate"),
+    ):
+        p = actions.add_parser(action, parents=[common], help=help_text)
+        if action == "factors":
+            p.add_argument(
+                "--verify-corpus",
+                action="store_true",
+                help="Also read and verify 1:1 parity against the canonical l4-deepgemm-ascend corpus JSON",
+            )
+            continue
+        p.add_argument("--campaign", required=True, help="Campaign identifier")
+        if action in ("record", "serving-accept"):
+            _add_input_file(p)
+            p.add_argument(
+                "--spec-file",
+                default=None,
+                help="Path to JSON spec file or '-' (falls back to --input-file)",
+            )
+            p.add_argument("--node", default=None, help="Optional SearchJournal node ID to bind atomically")
+            p.add_argument(
+                "--idempotency-key",
+                dest="idempotency_key",
+                default=None,
+                help="Stable idempotency key preventing duplicate rows on retry",
+            )
+            p.add_argument(
+                "--expected-journal-rev",
+                dest="expected_journal_rev",
+                type=int,
+                default=None,
+                help="Required optimistic-concurrency journal revision guard (flag or spec JSON); fails closed if omitted or stale",
+            )
+            if action == "record":
+                p.add_argument("--contrast-id", dest="contrast_id", default=None, help="Optional contrast ID")
+            else:
+                p.add_argument(
+                    "--acceptance-id", dest="acceptance_id", default=None, help="Optional acceptance ID"
+                )
+        elif action == "list":
+            p.add_argument("--factor", default=None, help="Filter by canonical factor ID or registered alias")
+            p.add_argument("--node", default=None, help="Filter by bound SearchJournal node ID")
+        elif action == "show":
+            p.add_argument("--contrast-id", dest="contrast_id", required=True, help="Recorded contrast ID")
 
 
 def build_parser() -> AgentArgumentParser:
@@ -311,6 +582,13 @@ def build_parser() -> AgentArgumentParser:
     _task_parser(sub.add_parser("task", help="Coordinate optimization handoffs across host sessions"), common)
     _journal_parser(
         sub.add_parser("journal", help="Multi-island hypothesis journal, premise invalidation, and Critic gate"),
+        common,
+    )
+    _factor_contrast_parser(
+        sub.add_parser(
+            "factor-contrast",
+            help="Single-factor F vs F-i ablation contrasts, serving AB/BA rollback acceptance, and journal binding",
+        ),
         common,
     )
 
@@ -455,6 +733,20 @@ def build_parser() -> AgentArgumentParser:
     )
 
     p_rec.add_argument("--worker-load-receipt", help="Worker JSON receipt proving which ELF was loaded")
+    p_rec.add_argument(
+        "--build-purpose",
+        dest="build_purpose",
+        choices=sorted(VALID_BUILD_PURPOSE_TAGS),
+        default=None,
+        help="Build purpose tag (release vs diagnostic pipe_drop/debug_trace/sanitizer/cycle_trace)",
+    )
+    p_rec.add_argument(
+        "--experiment-class",
+        dest="experiment_class",
+        choices=EXPERIMENT_CLASSES,
+        default=None,
+        help="Experiment category (standard, config_only, pipe_drop_diagnostic, single_factor_contrast, serving_ab_rollback)",
+    )
 
     for verb, help_text in (
         ("list", "List committed campaign experiments"),
@@ -469,6 +761,52 @@ def build_parser() -> AgentArgumentParser:
             command.add_argument("--baseline", "--baseline-exp-id", dest="baseline", required=True)
         if verb in ("compare", "promote"):
             command.add_argument("--exp", "--exp-id", dest="exp_id", required=True)
+        if verb == "promote":
+            command.add_argument(
+                "--require-serving-acceptance",
+                dest="require_serving_acceptance",
+                action="store_true",
+                help="Require a verified serving AB/BA + rollback acceptance record bound to the current comparison identity",
+            )
+            command.add_argument(
+                "--promotion-scope",
+                dest="promotion_scope",
+                choices=("unit_op", "serving"),
+                default=None,
+                help="Explicit promotion scope separating unit_op selection from serving promotion",
+            )
+            command.add_argument(
+                "--baseline",
+                "--baseline-exp-id",
+                dest="baseline_exp_id",
+                default=None,
+                help="Expected baseline experiment ID bound to serving acceptance comparison",
+            )
+            command.add_argument(
+                "--launch-cmd-sha256",
+                dest="launch_cmd_sha256",
+                default=None,
+                help="Expected launch command SHA-256 bound to serving acceptance comparison",
+            )
+            command.add_argument(
+                "--workload-digest",
+                dest="workload_digest",
+                default=None,
+                help="Expected serving workload digest bound to serving acceptance comparison",
+            )
+            command.add_argument(
+                "--overlay-sha256",
+                dest="overlay_sha256",
+                default=None,
+                help="Expected overlay SHA-256 bound to serving acceptance comparison",
+            )
+            command.add_argument(
+                "--evidence-rev",
+                dest="evidence_rev",
+                type=int,
+                default=None,
+                help="Expected serving acceptance evidence revision",
+            )
 
     for verb in ("status", "campaign"):
         p_stat = sub.add_parser(
@@ -622,15 +960,20 @@ def _extract_fingerprint_from_evidence(
     counts = [raw.get(key, 0) for key in ("untracked_files", "submodules")]
     if any(type(count) is not int or count < 0 for count in counts):
         raise ValueError("Fingerprint file and submodule counts must be nonnegative integers")
+    raw_sss = raw.get("specialized_source_set")
+    parsed_sss = SpecializedSourceSet.from_mapping(raw_sss) if raw_sss is not None else None
     fingerprint = ExperimentFingerprint(
         source_digest=source, git_head=head, dirty=dirty, config_key=config,
         loaded_so_sha256=tuple(libraries[k] for k in sorted(libraries)),
         redacted_env=sanitize_runtime_env(dict(raw.get("redacted_env", ()))),
         untracked_files=counts[0], submodules=counts[1],
         target_knobs=normalize_conditions_tuple(raw.get("target_knobs")),
+        specialized_source_set=parsed_sss,
     )
     if repo_path:
-        observed = build_experiment_fingerprint(repo_path, config_key=config)
+        observed = build_experiment_fingerprint(
+            repo_path, config_key=config, specialized_source_set=parsed_sss,
+        )
         if observed.source_digest != fingerprint.source_digest or observed.git_head != fingerprint.git_head:
             raise ValueError("Repository source does not match the evidence fingerprint")
     return fingerprint
@@ -969,6 +1312,48 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
     parents = identifiers("parent_exp_ids")
     run_ids = identifiers("run_ids")
 
+    ev_purpose = identifier("build_purpose")
+    if args.build_purpose is not None and ev_purpose is not None and args.build_purpose != ev_purpose:
+        raise InputPayloadError(
+            f"--build-purpose {args.build_purpose!r} conflicts with evidence build_purpose {ev_purpose!r}"
+        )
+    raw_purpose = args.build_purpose or ev_purpose or "unknown"
+    resolved_purpose: PersistedBuildPurposeTag
+    if raw_purpose == "release":
+        resolved_purpose = "release"
+    elif raw_purpose == "debug_trace":
+        resolved_purpose = "debug_trace"
+    elif raw_purpose == "pipe_drop":
+        resolved_purpose = "pipe_drop"
+    elif raw_purpose == "sanitizer":
+        resolved_purpose = "sanitizer"
+    elif raw_purpose == "cycle_trace":
+        resolved_purpose = "cycle_trace"
+    elif raw_purpose == "unknown":
+        resolved_purpose = "unknown"
+    else:
+        raise InputPayloadError(f"Unsupported build_purpose: {raw_purpose!r}")
+
+    ev_class = identifier("experiment_class")
+    if args.experiment_class is not None and ev_class is not None and args.experiment_class != ev_class:
+        raise InputPayloadError(
+            f"--experiment-class {args.experiment_class!r} conflicts with evidence experiment_class {ev_class!r}"
+        )
+    raw_class = args.experiment_class or ev_class or "standard"
+    resolved_class: ExperimentClass
+    if raw_class == "standard":
+        resolved_class = "standard"
+    elif raw_class == "config_only":
+        resolved_class = "config_only"
+    elif raw_class == "pipe_drop_diagnostic":
+        resolved_class = "pipe_drop_diagnostic"
+    elif raw_class == "single_factor_contrast":
+        resolved_class = "single_factor_contrast"
+    elif raw_class == "serving_ab_rollback":
+        resolved_class = "serving_ab_rollback"
+    else:
+        raise InputPayloadError(f"Unsupported experiment_class: {raw_class!r}")
+
     receipt = ledger.record_experiment(
         args.campaign,
         exp_id=args.exp_id,
@@ -1017,6 +1402,8 @@ def _handle_record(args: argparse.Namespace, op_id: str) -> int:
         workload_id=identifier("workload_id"),
         target_knobs=evidence.get("target_knobs"),
         sim_headroom_ratio=evidence.get("sim_headroom_ratio"),
+        build_purpose=resolved_purpose,
+        experiment_class=resolved_class,
         evidence=tuple(intents),
     )
 
@@ -1269,7 +1656,17 @@ def _handle_lifecycle(args: argparse.Namespace, op_id: str) -> int:
     elif verb == "compare":
         payload = ledger.compare_experiments(args.campaign, args.baseline, args.exp_id)
     else:
-        payload = ledger.select_experiment(args.campaign, args.exp_id if verb == "promote" else None)
+        payload = ledger.select_experiment(
+            args.campaign,
+            args.exp_id if verb == "promote" else None,
+            require_serving_acceptance=bool(args.require_serving_acceptance) if verb == "promote" else False,
+            promotion_scope=args.promotion_scope if verb == "promote" else None,
+            expected_baseline_exp_id=args.baseline_exp_id if verb == "promote" else None,
+            expected_launch_command_sha256=args.launch_cmd_sha256 if verb == "promote" else None,
+            expected_workload_digest=args.workload_digest if verb == "promote" else None,
+            expected_overlay_sha256=args.overlay_sha256 if verb == "promote" else None,
+            expected_evidence_rev=args.evidence_rev if verb == "promote" else None,
+        )
     effect = EffectState.COMPLETED if verb in ("promote", "rollback") else EffectState.NOT_APPLIED
     return emit_tool_result(
         ToolResult(outcome=OutcomeState.SUCCEEDED, op_id=op_id, payload=payload, effect_state=effect),
@@ -1301,20 +1698,46 @@ def _render_frontier_text(frontier: SearchFrontier) -> str:
     layers_str = ", ".join(f"{layer}={count}" for layer, count in frontier.layer_explored_counts)
     lines = [
         f"campaign={frontier.campaign_id} nodes={frontier.total_nodes} "
-        f"islands={len(frontier.islands)} ready_to_stop={frontier.ready_to_stop}",
+        f"islands={len(frontier.islands)} rev={frontier.snapshot_journal_rev} "
+        f"goal_mode={frontier.goal_mode} ready_to_stop={frontier.ready_to_stop}",
         f"layers_explored: {layers_str}",
     ]
     if frontier.untouched_layers:
         lines.append(f"untouched_layers: {', '.join(frontier.untouched_layers)}")
+    if frontier.quarantined_node_ids:
+        lines.append(f"quarantined_nodes: {', '.join(frontier.quarantined_node_ids)}")
     if frontier.reopened_node_ids:
         lines.append(f"reopened_nodes: {', '.join(frontier.reopened_node_ids)}")
+    if frontier.active_node_ids:
+        lines.append(f"active_nodes: {', '.join(frontier.active_node_ids)}")
+    if frontier.open_core_codesign_node_ids:
+        lines.append(f"open_core_codesign_nodes: {', '.join(frontier.open_core_codesign_node_ids)}")
+    if frontier.interrupted_node_ids:
+        lines.append(f"interrupted_nodes: {', '.join(frontier.interrupted_node_ids)}")
     if frontier.single_island_tunnel_vision:
         lines.append(f"tunnel_vision_warning: recent_trials_concentrated_in={frontier.tunnel_vision_island}")
     for isl in frontier.islands:
-        best = f"{isl.best_metric} ({isl.best_node_id})" if isl.best_metric is not None else "-"
+        if isl.best_metric is not None:
+            unit_suffix = f" {isl.metric_unit}" if isl.metric_unit else ""
+            best = f"{isl.best_metric}{unit_suffix} ({isl.best_node_id})"
+        elif isl.mixed_metric_units:
+            best = f"incomparable({','.join(isl.mixed_metric_units)})"
+        elif isl.comparable_groups_count > 1:
+            best = f"incomparable({isl.comparable_groups_count}_groups)"
+        else:
+            best = "-"
+        extra_parts: list[str] = []
+        if isl.mixed_metric_units and isl.best_metric is not None:
+            extra_parts.append(f"mixed_units={','.join(isl.mixed_metric_units)}")
+        if isl.open_core_codesign_count > 0:
+            extra_parts.append(f"open_core_codesign={isl.open_core_codesign_count}")
+        if isl.highest_promotion_stage is not None:
+            extra_parts.append(f"promotion={isl.highest_promotion_stage}")
+        extra = f" {' '.join(extra_parts)}" if extra_parts else ""
         lines.append(
             f"  island={isl.island} total={isl.total} open={isl.open_count} active={isl.active_count} "
-            f"supported={isl.supported_count} pruned={isl.pruned_count} reopened={isl.reopened_count} best={best}"
+            f"supported={isl.supported_count} pruned={isl.pruned_count} reopened={isl.reopened_count} "
+            f"best={best}{extra}"
         )
     if frontier.latest_ceiling_ratio is not None or frontier.latest_profile_wave is not None:
         ratio_str = f"{frontier.latest_ceiling_ratio:.2f}x" if frontier.latest_ceiling_ratio is not None else "-"
@@ -1343,13 +1766,24 @@ def _render_journal_invalidated(receipt: Any) -> str:
 
 
 def _render_journal_list(data: Any) -> str:
-    return (
-        "\n".join(
-            f"{n.node_id} [{n.status}] island={n.island} layer={n.layer} metric={n.metric_value} :: {n.hypothesis}"
-            for n in data["nodes"]
+    lines: list[str] = []
+    for n in data["nodes"]:
+        metric_str = f"{n.metric_value}" if n.metric_value is not None else "None"
+        if n.metric_value is not None and n.metric_unit:
+            metric_str = f"{n.metric_value} {n.metric_unit}"
+        meta = ""
+        if n.evidence_scope:
+            meta += f" scope={n.evidence_scope}"
+        if n.promotion_stage:
+            meta += f" stage={n.promotion_stage}"
+        if n.quarantined_promotion_stage:
+            meta += f" quarantined_stage={n.quarantined_promotion_stage}"
+        if n.owner_role:
+            meta += f" role={n.owner_role}"
+        lines.append(
+            f"{n.node_id} [{n.status}] island={n.island} layer={n.layer} metric={metric_str}{meta} :: {n.hypothesis}"
         )
-        or "(empty)"
-    )
+    return "\n".join(lines) or "(empty)"
 
 
 def _render_journal_critic(critic: Any) -> str:
@@ -1358,7 +1792,10 @@ def _render_journal_critic(critic: Any) -> str:
         extra += f" ceiling={critic.achieved_ceiling_ratio:.2f}x"
     if critic.profile_wave is not None:
         extra += f" wave={critic.profile_wave}"
-    return f"critic={critic.review_id} verdict={critic.verdict} gaps={len(critic.gaps)}{extra}"
+    return (
+        f"critic={critic.review_id} verdict={critic.verdict} "
+        f"goal_mode={critic.goal_mode} gaps={len(critic.gaps)}{extra}"
+    )
 
 
 def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
@@ -1377,6 +1814,14 @@ def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
             metric_value=args.metric,
             prune_reason=args.prune_reason,
             note=args.note,
+            metric_name=args.metric_name,
+            metric_unit=args.metric_unit,
+            metric_direction=args.metric_direction,
+            workload_tag=args.workload_tag,
+            evidence_scope=args.evidence_scope,
+            promotion_stage=args.promotion_stage,
+            owner_role=args.owner_role,
+            evidence_run_id=args.evidence_run_id,
         )
         renderer: Any = _render_journal_added
     elif args.action == "update":
@@ -1387,6 +1832,15 @@ def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
             premises=args.premise or None,
             prune_reason=args.prune_reason,
             note=args.note,
+            metric_name=args.metric_name,
+            metric_unit=args.metric_unit,
+            metric_direction=args.metric_direction,
+            workload_tag=args.workload_tag,
+            evidence_scope=args.evidence_scope,
+            promotion_stage=args.promotion_stage,
+            owner_role=args.owner_role,
+            evidence_run_id=args.evidence_run_id,
+            expected_journal_rev=args.expected_journal_rev,
         )
         renderer = _render_journal_updated
     elif args.action == "invalidate":
@@ -1401,6 +1855,17 @@ def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
         payload = journal.frontier(
             direction=args.direction,
             ceiling_target_ratio=args.ceiling_target_ratio,
+            primary_metric_name=args.primary_metric_name,
+            primary_metric_unit=args.primary_metric_unit,
+            primary_workload_tag=args.primary_workload_tag,
+            primary_evidence_scope=args.primary_evidence_scope,
+            goal_mode=args.goal_mode,
+            target_metric_name=args.target_metric_name,
+            target_metric_unit=args.target_metric_unit,
+            target_metric_direction=args.target_metric_direction,
+            target_threshold=args.target_threshold,
+            target_workload_tag=args.target_workload_tag,
+            target_evidence_scope=args.target_evidence_scope,
         )
         renderer = _render_frontier_text
     elif args.action == "critic":
@@ -1410,6 +1875,15 @@ def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
             gaps=args.gap,
             achieved_ceiling_ratio=args.achieved_ceiling_ratio,
             profile_wave=args.profile_wave,
+            goal_mode=args.goal_mode,
+            ceiling_target_ratio=args.ceiling_target_ratio,
+            target_metric_name=args.target_metric_name,
+            target_metric_unit=args.target_metric_unit,
+            target_metric_direction=args.target_metric_direction,
+            target_threshold=args.target_threshold,
+            target_workload_tag=args.target_workload_tag,
+            target_evidence_scope=args.target_evidence_scope,
+            expected_journal_rev=args.expected_journal_rev,
         )
         renderer = _render_journal_critic
     else:
@@ -1423,6 +1897,218 @@ def _handle_journal(args: argparse.Namespace, op_id: str) -> int:
         effect_state=effect,
     )
     return emit_tool_result(res, as_json=args.as_json, data_home=ledger.data_home, text_renderer=renderer)
+
+
+def _handle_factor_contrast(args: argparse.Namespace, op_id: str) -> int:
+    if args.action == "factors":
+        if args.verify_corpus:
+            load_canonical_factor_corpus()
+        payload: Any = list_canonical_factors_payload()
+        return emit_tool_result(
+            ToolResult(
+                outcome=OutcomeState.SUCCEEDED,
+                op_id=op_id,
+                payload=payload,
+                exit_code=ExitCode.OK,
+                effect_state=EffectState.NOT_APPLIED,
+            ),
+            as_json=args.as_json,
+            text_renderer=lambda d: "\n".join(
+                f"{f['factor_id']} ({f['kind']}): {f['hypothesis']}" for f in d["factors"]
+            ),
+        )
+
+    ledger = _make_ledger(args)
+    store = FactorContrastStore(ledger, args.campaign)
+    if args.action == "list":
+        contrasts = store.list_contrasts(factor_id=args.factor, node_id=args.node)
+        return emit_tool_result(
+            ToolResult(
+                outcome=OutcomeState.SUCCEEDED,
+                op_id=op_id,
+                payload={"campaign_id": args.campaign, "contrasts": contrasts},
+                exit_code=ExitCode.OK,
+                effect_state=EffectState.NOT_APPLIED,
+            ),
+            as_json=args.as_json,
+            data_home=ledger.data_home,
+            text_renderer=lambda d: "\n".join(
+                f"{c.contrast_id} factor={c.factor_id} retained={c.ablation_retained} "
+                f"mechanism={c.mechanism_status} rev={c.bound_journal_rev}"
+                for c in d["contrasts"]
+            )
+            or "(empty)",
+        )
+    if args.action == "show":
+        contrast = store.get_contrast(args.contrast_id)
+        return emit_tool_result(
+            ToolResult(
+                outcome=OutcomeState.SUCCEEDED,
+                op_id=op_id,
+                payload=contrast,
+                exit_code=ExitCode.OK,
+                effect_state=EffectState.NOT_APPLIED,
+            ),
+            as_json=args.as_json,
+            data_home=ledger.data_home,
+            text_renderer=lambda c: (
+                f"{c.contrast_id} factor={c.factor_id} retained={c.ablation_retained} "
+                f"mechanism={c.mechanism_status} rev={c.bound_journal_rev}"
+            ),
+        )
+
+    source = _input_source(args.spec_file, args.input_file)
+    if not source:
+        raise InputPayloadError(
+            f"factor-contrast {args.action} requires --spec-file <path|-> or --input-file <path|->.",
+            error_code="MISSING_SPEC_FILE",
+        )
+    raw_doc = _json_object(_input_bytes(source), f"factor-contrast {args.action} spec")
+    spec_base_dir = Path(source).expanduser().resolve().parent if source != "-" else None
+
+    if args.action == "record":
+        spec = parse_factor_contrast_spec_payload(raw_doc, base_dir=spec_base_dir)
+        idem = args.idempotency_key or spec["idempotency_key"]
+        if not idem:
+            raise InputPayloadError(
+                "factor-contrast record requires --idempotency-key or 'idempotency_key' in spec JSON.",
+                error_code="MISSING_IDEMPOTENCY_KEY",
+            )
+        exp_rev = (
+            args.expected_journal_rev
+            if args.expected_journal_rev is not None
+            else spec["expected_journal_rev"]
+        )
+        if exp_rev is None:
+            raise InputPayloadError(
+                "factor-contrast record requires --expected-journal-rev or 'expected_journal_rev' in spec JSON.",
+                error_code="MISSING_EXPECTED_JOURNAL_REV",
+            )
+        node_id = args.node if args.node is not None else spec["node_id"]
+        contrast_id = args.contrast_id if args.contrast_id is not None else spec["contrast_id"]
+        receipt = store.record_and_bind_contrast(
+            factor_id=spec["factor_id"],
+            baseline_exp_id=spec["baseline_exp_id"],
+            candidate_exp_id=spec["candidate_exp_id"],
+            changed_parameters=spec["changed_parameters"],
+            idempotency_key=str(idem),
+            expected_journal_rev=exp_rev,
+            node_id=node_id,
+            contrast_id=contrast_id,
+            build_purpose=spec["build_purpose"],
+            trials=spec["trials"],
+            trials_evidence_path=spec["trials_evidence_path"],
+            baseline_op_pipe_ref=spec["baseline_op_pipe_ref"],
+            candidate_op_pipe_ref=spec["candidate_op_pipe_ref"],
+            workload_id=spec["workload_id"],
+            update_node_status=spec["update_node_status"],
+        )
+        return emit_tool_result(
+            ToolResult(
+                outcome=OutcomeState.SUCCEEDED,
+                op_id=op_id,
+                payload=receipt,
+                exit_code=ExitCode.OK,
+                effect_state=(
+                    EffectState.NOT_APPLIED if receipt.idempotent_replay else EffectState.COMPLETED
+                ),
+            ),
+            as_json=args.as_json,
+            data_home=ledger.data_home,
+            text_renderer=lambda r: (
+                f"contrast={r.contrast.contrast_id} factor={r.contrast.factor_id} "
+                f"retained={r.contrast.ablation_retained} mechanism={r.contrast.mechanism_status} "
+                f"journal_rev={r.journal_rev} replay={r.idempotent_replay}"
+            ),
+        )
+
+    if args.action == "serving-accept":
+        spec = parse_serving_acceptance_spec_payload(raw_doc, base_dir=spec_base_dir)
+        idem = args.idempotency_key or spec["idempotency_key"]
+        if not idem:
+            raise InputPayloadError(
+                "factor-contrast serving-accept requires --idempotency-key or 'idempotency_key' in spec JSON.",
+                error_code="MISSING_IDEMPOTENCY_KEY",
+            )
+        exp_rev = (
+            args.expected_journal_rev
+            if args.expected_journal_rev is not None
+            else spec["expected_journal_rev"]
+        )
+        if exp_rev is None:
+            raise InputPayloadError(
+                "factor-contrast serving-accept requires --expected-journal-rev or 'expected_journal_rev' in spec JSON.",
+                error_code="MISSING_EXPECTED_JOURNAL_REV",
+            )
+        node_id = args.node if args.node is not None else spec["node_id"]
+        acceptance_id = args.acceptance_id if args.acceptance_id is not None else spec["acceptance_id"]
+        s_receipt = store.record_and_bind_serving_acceptance(
+            baseline_exp_id=spec["baseline_exp_id"],
+            candidate_exp_id=spec["candidate_exp_id"],
+            launch_command_sha256=spec["launch_command_sha256"],
+            overlay_sha256=spec["overlay_sha256"],
+            weights_sha256=spec["weights_sha256"],
+            state_format=spec["state_format"],
+            request_stream_sha256=spec["request_stream_sha256"],
+            baseline_trials_path=spec["baseline_trials_path"],
+            candidate_trials_path=spec["candidate_trials_path"],
+            baseline_trace_paths=spec["baseline_trace_paths"],
+            candidate_trace_paths=spec["candidate_trace_paths"],
+            candidate_hit_receipt_paths=spec["candidate_hit_receipt_paths"],
+            candidate_kernel_id=spec["candidate_kernel_id"],
+            candidate_expected_sha256=spec["candidate_expected_sha256"],
+            baseline_expected_sha256=spec["baseline_expected_sha256"],
+            comparison_manifest=spec["comparison_manifest"],
+            comparison_id=spec["comparison_id"],
+            baseline_run_id=spec["baseline_run_id"],
+            candidate_run_id=spec["candidate_run_id"],
+            rollback_run_id=spec["rollback_run_id"],
+            baseline_overlay_sha256=spec["baseline_overlay_sha256"],
+            rollback_receipt_path=spec["rollback_receipt_path"],
+            expected_baseline_trials_sha256=spec["expected_baseline_trials_sha256"],
+            expected_candidate_trials_sha256=spec["expected_candidate_trials_sha256"],
+            expected_baseline_trace_sha256s=spec["expected_baseline_trace_sha256s"],
+            expected_candidate_trace_sha256s=spec["expected_candidate_trace_sha256s"],
+            expected_rollback_receipt_sha256=spec["expected_rollback_receipt_sha256"],
+            baseline_steps=spec["baseline_steps"],
+            candidate_steps=spec["candidate_steps"],
+            expected_ranks=spec["expected_ranks"],
+            local_speedup_x=spec["local_speedup_x"],
+            idempotency_key=str(idem),
+            expected_journal_rev=exp_rev,
+            node_id=node_id,
+            acceptance_id=acceptance_id,
+            build_purpose=spec["build_purpose"],
+            max_latency_regression_pct=spec["max_latency_regression_pct"],
+            max_tail_regression_pct=spec["max_tail_regression_pct"],
+            max_throughput_regression_pct=spec["max_throughput_regression_pct"],
+            max_error_rate_increase=spec["max_error_rate_increase"],
+            max_hbm_increase_bytes=spec["max_hbm_increase_bytes"],
+            max_quality_drop=spec["max_quality_drop"],
+            rollback_tolerance_pct=spec["rollback_tolerance_pct"],
+        )
+        accepted = s_receipt.acceptance.promotion_allowed
+        return emit_tool_result(
+            ToolResult(
+                outcome=OutcomeState.SUCCEEDED,
+                op_id=op_id,
+                payload=s_receipt,
+                is_error=False,
+                exit_code=ExitCode.OK if accepted else ExitCode.DOMAIN_GATE_3,
+                message=None if accepted else ", ".join(s_receipt.acceptance.problems) or s_receipt.acceptance.verdict,
+                effect_state=(
+                    EffectState.NOT_APPLIED if s_receipt.idempotent_replay else EffectState.COMPLETED
+                ),
+            ),
+            as_json=args.as_json,
+            data_home=ledger.data_home,
+            text_renderer=lambda r: (
+                f"acceptance={r.acceptance.acceptance_id} verdict={r.acceptance.verdict} "
+                f"promotion_allowed={r.acceptance.promotion_allowed} "
+                f"journal_rev={r.journal_rev} replay={r.idempotent_replay}"
+            ),
+        )
+    raise InputPayloadError(f"Unsupported factor-contrast action: {args.action!r}")
 
 
 def run_cli(argv: Sequence[str] | None = None, *, run_remote_plan: PlanPreviewRunner | None = None) -> int:
@@ -1484,6 +2170,8 @@ def run_cli(argv: Sequence[str] | None = None, *, run_remote_plan: PlanPreviewRu
             return _handle_task(args, op_id, run_remote_plan)
         if args.subcommand == "journal":
             return _handle_journal(args, op_id)
+        if args.subcommand == "factor-contrast":
+            return _handle_factor_contrast(args, op_id)
         handlers = {
             "init": _handle_init,
             "propose": _handle_propose,

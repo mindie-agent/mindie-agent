@@ -179,13 +179,15 @@ class ModelingExecution:
     @property
     def tasks(self) -> tuple[RecordedTask, ...]:
         """Exclude obligations that complete beyond the selected terminal."""
-        if not self.trace.terminal_ids:
-            return self.trace.tasks
-        span = self.trace.span_ns
-        return tuple(task for task in self.trace.tasks if task.end_ns <= span)
+        tasks, span = self.trace.tasks, self.trace.span_ns
+        if not self.trace.terminal_ids or all(task.end_ns <= span for task in tasks):
+            return tasks
+        return tuple(task for task in tasks if task.end_ns <= span)
 
 
 def _validate_grants(task: RecordedTask, resources: set[str]) -> None:
+    if not task.demand and not task.grants:
+        return
     demands = dict(task.demand)
     if len(demands) != len(task.demand) or not demands.keys() <= resources:
         raise ModelingError("modeling_invalid_demand_rows")

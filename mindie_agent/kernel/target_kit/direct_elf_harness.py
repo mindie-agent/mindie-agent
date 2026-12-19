@@ -20,36 +20,58 @@ import os
 import shutil
 import statistics
 import struct
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mindie_agent.contracts.kernel import (
+    CANONICAL_SKU_PROFILES,
     KERNEL_CODEC,
     UINT64_MAX,
+    BuildPurpose,
+    DeviceLoad,
+    Dispatch,
     FieldKind,
+    InvocationKey,
     LinearityPoint,
     ParameterABI,
+    SkuHardwareProfile,
+    Worker,
+    require_sha256,
     resolve_scaffold_sku,
 )
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 
+if TYPE_CHECKING:
+    from mindie_agent.kernel.attribution import ActiveLoadBuffer
+    from mindie_agent.kernel.target_kit.overlay_stacker import KernelHitTracker
+
 NATIVE_SOURCE_NAMES: tuple[str, ...] = (
+    "acl_graph_elf_launcher.hpp",
     "acl_graph_elf_launcher.cpp",
     "cycle_timer.hpp",
+    "sku_constants.hpp",
     "a5_tile_primitives.hpp",
     "schedule_skeletons.hpp",
+    "a5_tiling_meta.hpp",
+    "a5_cube_coroutine.hpp",
+    "a5_resident_scheduler.hpp",
+    "a5_epilogue_handoff.hpp",
+    "a5_comm_fusion.hpp",
 )
 
-DEFAULT_A5_L2_BYTES: int = 128 * 1024 * 1024
-DEFAULT_A5_HBM_PEAK_GBPS: float = 4000.0
-DEFAULT_A5_CUBE_PEAK_TFLOPS: float = 432.54
+_A5_PROFILE = CANONICAL_SKU_PROFILES["Ascend950DT_9582"]
+DEFAULT_A5_L2_BYTES: int = _A5_PROFILE.l2_bytes
+DEFAULT_A5_HBM_PEAK_GBPS: float = _A5_PROFILE.hbm_peak_gbps
+DEFAULT_A5_CUBE_PEAK_TFLOPS: float = _A5_PROFILE.cube_bf16_peak_tflops
 _MAX_COLD_RING_BYTES: int = 1536 * 1024 * 1024
 _MAX_COLD_RING_SLOTS: int = 16
 _OUTPUT_KEYS: frozenset[str] = frozenset({"out", "output", "outputs"})
+_MINDIE_ELF_ERR_RUNTIME_UNAVAILABLE: int = -2
 
 _UINT_STRUCT_FMTS: dict[int, str] = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}
 _SINT_STRUCT_FMTS: dict[int, str] = {1: "<b", 2: "<h", 4: "<i", 8: "<q"}
@@ -58,7 +80,7 @@ _FLOAT_STRUCT_FMTS: dict[int, str] = {2: "<e", 4: "<f", 8: "<d"}
 
 @dataclass(frozen=True, slots=True)
 class HardwareCeilingProfile:
-    """Calibrated per-SKU physical ceilings synchronized with sim/_data/primitives."""
+    """Calibrated per-SKU physical ceilings projected from `contracts/kernel.py` SSOT."""
 
     sku: str
     hbm_peak_gbps: float
@@ -69,42 +91,31 @@ class HardwareCeilingProfile:
     aiv_count: int
     ub_bytes: int
     l0c_bytes: int
+    l1_bytes: int = 0
+    l0a_bytes: int = 0
+    l0b_bytes: int = 0
+
+    @classmethod
+    def from_sku_profile(cls, prof: SkuHardwareProfile) -> HardwareCeilingProfile:
+        return cls(
+            sku=prof.sku,
+            hbm_peak_gbps=prof.hbm_peak_gbps,
+            l2_bytes=prof.l2_bytes,
+            cube_bf16_peak_tflops=prof.cube_bf16_peak_tflops,
+            cube_fp8_peak_tflops=prof.cube_fp8_peak_tflops,
+            aic_count=prof.aic_count,
+            aiv_count=prof.aiv_count,
+            ub_bytes=prof.ub_bytes,
+            l0c_bytes=prof.l0c_bytes,
+            l1_bytes=prof.l1_bytes,
+            l0a_bytes=prof.l0a_bytes,
+            l0b_bytes=prof.l0b_bytes,
+        )
 
 
 SKU_HARDWARE_CEILINGS: dict[str, HardwareCeilingProfile] = {
-    "Ascend950DT_9582": HardwareCeilingProfile(
-        sku="Ascend950DT_9582",
-        hbm_peak_gbps=4000.0,
-        l2_bytes=128 * 1024 * 1024,
-        cube_bf16_peak_tflops=432.54,
-        cube_fp8_peak_tflops=865.08,
-        aic_count=32,
-        aiv_count=64,
-        ub_bytes=248 * 1024,
-        l0c_bytes=256 * 1024,
-    ),
-    "Ascend910_9382": HardwareCeilingProfile(
-        sku="Ascend910_9382",
-        hbm_peak_gbps=1600.0,
-        l2_bytes=192 * 1024 * 1024,
-        cube_bf16_peak_tflops=353.89,
-        cube_fp8_peak_tflops=707.79,
-        aic_count=24,
-        aiv_count=48,
-        ub_bytes=192 * 1024,
-        l0c_bytes=128 * 1024,
-    ),
-    "Ascend910_9362": HardwareCeilingProfile(
-        sku="Ascend910_9362",
-        hbm_peak_gbps=1600.0,
-        l2_bytes=168 * 1024 * 1024,
-        cube_bf16_peak_tflops=270.34,
-        cube_fp8_peak_tflops=540.67,
-        aic_count=20,
-        aiv_count=40,
-        ub_bytes=192 * 1024,
-        l0c_bytes=128 * 1024,
-    ),
+    sku: HardwareCeilingProfile.from_sku_profile(prof)
+    for sku, prof in CANONICAL_SKU_PROFILES.items()
 }
 
 
@@ -387,21 +398,152 @@ def _resolve_abi(abi: ParameterABI | Path | str) -> ParameterABI:
             raise TypeError(f"abi must be ParameterABI or path to abi.json, got {type(abi).__name__}")
 
 
+def measure_elf_bytes_sha256(elf_path: Path | str) -> tuple[str, int]:
+    """Read actual ELF bytes from disk and return `(sha256_hex, size_bytes)`."""
+    resolved = Path(elf_path).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Direct-ELF binary not found: {resolved}")
+    hasher = hashlib.sha256()
+    size = 0
+    with resolved.open("rb") as fp:
+        while chunk := fp.read(1 << 20):
+            hasher.update(chunk)
+            size += len(chunk)
+    if size <= 0:
+        raise ValueError(f"Direct-ELF binary is empty: {resolved}")
+    digest = hasher.hexdigest()
+    require_sha256(digest)
+    return digest, size
+
+
+@dataclass(frozen=True, slots=True)
+class ElfLoadEvidence:
+    """Measured runtime Direct-ELF load evidence bound to actual loaded bytes and generations."""
+
+    elf_path: str
+    entry: str
+    loaded_elf_sha256: str
+    elf_size_bytes: int
+    abi_sha256: str
+    module_generation: int
+    function_generation: int
+    load_rc: int
+    lookup_rc: int
+    loaded_ns: int
+    unloaded_ns: int | None = None
+    worker: Worker | None = None
+
+    def __post_init__(self) -> None:
+        require_sha256(self.loaded_elf_sha256)
+        require_sha256(self.abi_sha256)
+        if type(self.elf_size_bytes) is not int or self.elf_size_bytes <= 0:
+            raise ValueError("elf_size_bytes must be a positive integer")
+
+    def to_device_load(
+        self,
+        worker: Worker | None = None,
+        *,
+        unloaded_ns: int | None = None,
+    ) -> DeviceLoad:
+        target_worker = worker if worker is not None else self.worker
+        if target_worker is None:
+            raise ValueError("worker is required to materialize DeviceLoad")
+        closed_ns = unloaded_ns if unloaded_ns is not None else self.unloaded_ns
+        if closed_ns is None:
+            raise ValueError("unloaded_ns is required to materialize a closed DeviceLoad")
+        return DeviceLoad(
+            worker=target_worker,
+            entry=self.entry,
+            device_sha256=self.loaded_elf_sha256,
+            abi_sha256=self.abi_sha256,
+            module_generation=self.module_generation,
+            function_generation=self.function_generation,
+            load_rc=self.load_rc,
+            lookup_rc=self.lookup_rc,
+            loaded_ns=self.loaded_ns,
+            unloaded_ns=closed_ns,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ElfSubmissionEvent:
+    """One measured device submission event propagating real loaded ELF SHA-256 and generations."""
+
+    entry: str
+    loaded_elf_sha256: str
+    abi_sha256: str
+    module_generation: int
+    function_generation: int
+    block_dim: int
+    start_ns: int
+    end_ns: int
+    in_graph_capture: bool = False
+    stream_id: int = 0
+    task_id: int = 0
+    invocation_key: InvocationKey | None = None
+
+    def __post_init__(self) -> None:
+        require_sha256(self.loaded_elf_sha256)
+        require_sha256(self.abi_sha256)
+        if type(self.end_ns) is not int or type(self.start_ns) is not int or self.end_ns <= self.start_ns:
+            raise ValueError("ElfSubmissionEvent requires start_ns < end_ns")
+
+    def to_dispatch(self, key: InvocationKey | None = None) -> Dispatch:
+        target_key = key if key is not None else self.invocation_key
+        if target_key is None:
+            raise ValueError("invocation_key is required to materialize Dispatch")
+        return Dispatch(
+            key=target_key,
+            module_generation=self.module_generation,
+            function_generation=self.function_generation,
+            stream_id=self.stream_id,
+            task_id=self.task_id,
+            start_ns=self.start_ns,
+            end_ns=self.end_ns,
+        )
+
+    def to_receipt_dict(self) -> dict[str, object]:
+        return {
+            "entry": self.entry,
+            "loaded_artifact_sha256": self.loaded_elf_sha256,
+            "abi_sha256": self.abi_sha256,
+            "module_generation": self.module_generation,
+            "function_generation": self.function_generation,
+            "block_dim": self.block_dim,
+            "start_ns": self.start_ns,
+            "end_ns": self.end_ns,
+            "in_graph_capture": self.in_graph_capture,
+            "stream_id": self.stream_id,
+            "task_id": self.task_id,
+        }
+
+
 class LoadedElfKernel:
     """Typed target-side Direct-ELF callable backed by libmindie_acl_elf and ParameterABI."""
 
     __slots__ = (
         "_abi",
+        "_active_load_buffer",
         "_block_dim",
         "_closed",
         "_elf_path",
+        "_elf_size_bytes",
         "_entry",
         "_func_handle",
         "_function_generation",
+        "_hit_tracker",
+        "_kernel_id",
         "_launcher_path",
         "_lib",
+        "_load_rc",
+        "_loaded_elf_sha256",
+        "_loaded_ns",
+        "_lookup_rc",
         "_module_generation",
+        "_submission_events",
+        "_unloaded_ns",
         "_use_torch_npu_queue",
+        "_worker",
     )
 
     def __init__(
@@ -417,6 +559,15 @@ class LoadedElfKernel:
         function_generation: int,
         block_dim: int,
         use_torch_npu_queue: bool,
+        loaded_elf_sha256: str | None = None,
+        elf_size_bytes: int | None = None,
+        load_rc: int = 0,
+        lookup_rc: int = 0,
+        loaded_ns: int | None = None,
+        worker: Worker | None = None,
+        kernel_id: str | None = None,
+        hit_tracker: KernelHitTracker | None = None,
+        active_load_buffer: ActiveLoadBuffer | None = None,
     ) -> None:
         self._elf_path = elf_path
         self._entry = entry
@@ -428,7 +579,37 @@ class LoadedElfKernel:
         self._function_generation = function_generation
         self._block_dim = block_dim
         self._use_torch_npu_queue = use_torch_npu_queue
+        if loaded_elf_sha256 is None or elf_size_bytes is None:
+            measured_sha, measured_size = measure_elf_bytes_sha256(elf_path)
+            self._loaded_elf_sha256 = measured_sha
+            self._elf_size_bytes = measured_size
+        else:
+            require_sha256(loaded_elf_sha256)
+            self._loaded_elf_sha256 = loaded_elf_sha256
+            self._elf_size_bytes = elf_size_bytes
+        self._load_rc = load_rc
+        self._lookup_rc = lookup_rc
+        self._loaded_ns = time.monotonic_ns() if loaded_ns is None else loaded_ns
+        self._unloaded_ns: int | None = None
+        self._worker = worker
+        self._kernel_id = kernel_id or entry
+        self._hit_tracker = hit_tracker
+        self._active_load_buffer = active_load_buffer
+        self._submission_events: list[ElfSubmissionEvent] = []
         self._closed = False
+        if self._active_load_buffer is not None and self._worker is not None:
+            self._active_load_buffer.record_load(
+                self._worker,
+                logical_entry=self._kernel_id,
+                physical_entry=self._entry,
+                device_sha256=self._loaded_elf_sha256,
+                abi_sha256=self._abi.digest,
+                module_generation=self._module_generation,
+                function_generation=self._function_generation,
+                load_rc=self._load_rc,
+                lookup_rc=self._lookup_rc,
+                loaded_ns=self._loaded_ns,
+            )
 
     @property
     def elf_path(self) -> Path:
@@ -459,6 +640,42 @@ class LoadedElfKernel:
         return self._function_generation
 
     @property
+    def loaded_elf_sha256(self) -> str:
+        return self._loaded_elf_sha256
+
+    @property
+    def elf_size_bytes(self) -> int:
+        return self._elf_size_bytes
+
+    @property
+    def loaded_ns(self) -> int:
+        return self._loaded_ns
+
+    @property
+    def unloaded_ns(self) -> int | None:
+        return self._unloaded_ns
+
+    @property
+    def submission_events(self) -> tuple[ElfSubmissionEvent, ...]:
+        return tuple(self._submission_events)
+
+    def load_evidence(self) -> ElfLoadEvidence:
+        return ElfLoadEvidence(
+            elf_path=str(self._elf_path),
+            entry=self._entry,
+            loaded_elf_sha256=self._loaded_elf_sha256,
+            elf_size_bytes=self._elf_size_bytes,
+            abi_sha256=self._abi.digest,
+            module_generation=self._module_generation,
+            function_generation=self._function_generation,
+            load_rc=self._load_rc,
+            lookup_rc=self._lookup_rc,
+            loaded_ns=self._loaded_ns,
+            unloaded_ns=self._unloaded_ns,
+            worker=self._worker,
+        )
+
+    @property
     def use_torch_npu_queue(self) -> bool:
         return self._use_torch_npu_queue
 
@@ -481,6 +698,50 @@ class LoadedElfKernel:
             bound[key] = val
         return pack_abi_args(self._abi, bound)
 
+    def _record_submission(
+        self,
+        *,
+        block_dim: int,
+        start_ns: int,
+        end_ns: int,
+        in_graph_capture: bool = False,
+        stream_id: int = 0,
+        task_id: int = 0,
+        invocation_key: InvocationKey | None = None,
+        shape: tuple[int, ...] = (),
+        bucket: int | None = None,
+    ) -> ElfSubmissionEvent:
+        event = ElfSubmissionEvent(
+            entry=self._entry,
+            loaded_elf_sha256=self._loaded_elf_sha256,
+            abi_sha256=self._abi.digest,
+            module_generation=self._module_generation,
+            function_generation=self._function_generation,
+            block_dim=block_dim,
+            start_ns=start_ns,
+            end_ns=max(start_ns + 1, end_ns),
+            in_graph_capture=in_graph_capture,
+            stream_id=stream_id,
+            task_id=task_id,
+            invocation_key=invocation_key,
+        )
+        self._submission_events.append(event)
+        if self._hit_tracker is not None:
+            self._hit_tracker.record(
+                self._kernel_id,
+                shape=shape,
+                backend="direct_elf",
+                phase="graph_capture" if in_graph_capture else "runtime_exec",
+                loaded_artifact_sha256=self._loaded_elf_sha256,
+                entry=self._entry,
+                abi_sha256=self._abi.digest,
+                module_generation=self._module_generation,
+                function_generation=self._function_generation,
+                bucket=bucket if bucket is not None else (invocation_key.bucket if invocation_key is not None else None),
+                submission_event=event.to_receipt_dict(),
+            )
+        return event
+
     def _dispatch_packed(
         self,
         packed: bytes,
@@ -490,6 +751,10 @@ class LoadedElfKernel:
         op_name: str | None,
         replicated_shards: int,
         shard_stride: int,
+        in_graph_capture: bool = False,
+        invocation_key: InvocationKey | None = None,
+        shape: tuple[int, ...] = (),
+        bucket: int | None = None,
     ) -> int:
         if self._closed:
             raise RuntimeError(f"cannot launch unloaded Direct-ELF kernel {self._entry!r}")
@@ -500,6 +765,7 @@ class LoadedElfKernel:
         if type(shard_stride) is not int or shard_stride < 0:
             raise ValueError(f"shard_stride must be a non-negative integer, got {shard_stride!r}")
 
+        start_ns = time.monotonic_ns()
         buf = ctypes.create_string_buffer(packed, len(packed))
         func_ptr = ctypes.c_void_p(self._func_handle)
         mod_gen = ctypes.c_uint64(self._module_generation)
@@ -523,11 +789,22 @@ class LoadedElfKernel:
                 rc = int(self._lib.mindie_elf_launch_checked(
                     func_ptr, mod_gen, block_dim, buf, len(packed), stream_ptr,
                 ))
+        end_ns = time.monotonic_ns()
         if rc != 0:
             raise RuntimeError(
                 f"Direct-ELF launch failed for entry {self._entry!r} "
                 f"(mod_gen={self._module_generation}, rc={rc})"
             )
+        self._record_submission(
+            block_dim=block_dim,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            in_graph_capture=in_graph_capture,
+            stream_id=0 if acl_stream is None else int(acl_stream),
+            invocation_key=invocation_key,
+            shape=shape,
+            bucket=bucket,
+        )
         return 0
 
     def launch(
@@ -538,6 +815,10 @@ class LoadedElfKernel:
         op_name: str | None = None,
         replicated_shards: int = 0,
         shard_stride: int = 0,
+        in_graph_capture: bool = False,
+        invocation_key: InvocationKey | None = None,
+        shape: tuple[int, ...] = (),
+        bucket: int | None = None,
         **kwargs: object,
     ) -> int:
         """Pack ABI arguments and dispatch the loaded Direct-ELF entry onto the active stream."""
@@ -549,6 +830,10 @@ class LoadedElfKernel:
             op_name=op_name,
             replicated_shards=replicated_shards,
             shard_stride=shard_stride,
+            in_graph_capture=in_graph_capture,
+            invocation_key=invocation_key,
+            shape=shape,
+            bucket=bucket,
         )
 
     def __call__(self, *args: object, **kwargs: object) -> None:
@@ -569,11 +854,14 @@ class LoadedElfKernel:
             return 0
         self._closed = True
         rc = int(self._lib.mindie_elf_unload(ctypes.c_uint64(self._module_generation)))
+        self._unloaded_ns = max(self._loaded_ns + 1, time.monotonic_ns())
         if rc != 0:
             raise RuntimeError(
                 f"mindie_elf_unload failed for entry {self._entry!r} "
                 f"(mod_gen={self._module_generation}, rc={rc})"
             )
+        if self._active_load_buffer is not None and self._worker is not None:
+            self._active_load_buffer.record_unload(self._worker, self._module_generation, self._unloaded_ns)
         return 0
 
     def __enter__(self) -> LoadedElfKernel:
@@ -592,6 +880,14 @@ def _bind_launcher_ctypes(lib: ctypes.CDLL, *, require_torch_npu_queue: bool) ->
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_MindieElfLoadReceipt),
     )
     lib.mindie_elf_load_entry.restype = ctypes.c_int32
+    lib.mindie_elf_load_from_data.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_MindieElfLoadReceipt),
+    )
+    lib.mindie_elf_load_from_data.restype = ctypes.c_int32
     lib.mindie_elf_launch_checked.argtypes = (
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
     )
@@ -632,6 +928,10 @@ def load_direct_elf_kernel(
     enable_torch_npu_queue: bool = True,
     compiler: str = "g++",
     timeout_s: float = 60.0,
+    worker: Worker | None = None,
+    kernel_id: str | None = None,
+    hit_tracker: KernelHitTracker | None = None,
+    active_load_buffer: ActiveLoadBuffer | None = None,
 ) -> LoadedElfKernel:
     """Load a linked Direct-ELF entry into a typed, context-managed Python callable."""
     resolved_elf = Path(elf_path).resolve()
@@ -664,13 +964,46 @@ def load_direct_elf_kernel(
             "AscendCL runtime (libascendcl.so with Direct-ELF symbols) is unavailable in this process"
         )
 
+    elf_bytes = resolved_elf.read_bytes()
+    if not elf_bytes:
+        raise ValueError(f"Direct-ELF binary is empty: {resolved_elf}")
+    measured_elf_sha256 = hashlib.sha256(elf_bytes).hexdigest()
+    measured_elf_size = len(elf_bytes)
+    elf_buf = ctypes.create_string_buffer(elf_bytes, measured_elf_size)
+    entry_bytes = entry.strip().encode("utf-8")
+    abi_bytes = abi_obj.digest.encode("ascii")
+
+    loaded_ns = time.monotonic_ns()
     receipt = _MindieElfLoadReceipt()
-    rc = int(lib.mindie_elf_load_entry(
-        str(resolved_elf).encode("utf-8"),
-        entry.strip().encode("utf-8"),
-        abi_obj.digest.encode("ascii"),
+    rc = int(lib.mindie_elf_load_from_data(
+        ctypes.cast(elf_buf, ctypes.c_void_p),
+        measured_elf_size,
+        entry_bytes,
+        abi_bytes,
         ctypes.byref(receipt),
     ))
+    if rc == _MINDIE_ELF_ERR_RUNTIME_UNAVAILABLE and int(receipt.load_rc) == _MINDIE_ELF_ERR_RUNTIME_UNAVAILABLE:
+        receipt = _MindieElfLoadReceipt()
+        rc = int(lib.mindie_elf_load_entry(
+            str(resolved_elf).encode("utf-8"),
+            entry_bytes,
+            abi_bytes,
+            ctypes.byref(receipt),
+        ))
+        if rc == 0 and receipt.func_handle:
+            try:
+                post_sha, post_size = measure_elf_bytes_sha256(resolved_elf)
+            except BaseException:
+                lib.mindie_elf_unload(ctypes.c_uint64(int(receipt.module_generation)))
+                raise
+            if post_sha != measured_elf_sha256 or post_size != measured_elf_size:
+                lib.mindie_elf_unload(ctypes.c_uint64(int(receipt.module_generation)))
+                raise RuntimeError(
+                    f"Direct-ELF TOCTOU detected while loading {resolved_elf}: "
+                    f"pre-load sha256={measured_elf_sha256} ({measured_elf_size}B) != "
+                    f"post-load sha256={post_sha} ({post_size}B); "
+                    f"unloaded generation {int(receipt.module_generation)}"
+                )
     if rc != 0 or not receipt.func_handle:
         raise RuntimeError(
             f"failed to load Direct-ELF entry {entry!r} from {resolved_elf}: "
@@ -688,6 +1021,15 @@ def load_direct_elf_kernel(
         function_generation=int(receipt.function_generation),
         block_dim=block_dim,
         use_torch_npu_queue=enable_torch_npu_queue,
+        loaded_elf_sha256=measured_elf_sha256,
+        elf_size_bytes=measured_elf_size,
+        load_rc=int(receipt.load_rc),
+        lookup_rc=int(receipt.lookup_rc),
+        loaded_ns=loaded_ns,
+        worker=worker,
+        kernel_id=kernel_id,
+        hit_tracker=hit_tracker,
+        active_load_buffer=active_load_buffer,
     )
 
 
@@ -1172,6 +1514,7 @@ class UniversalBenchConfig:
     backend: str = "direct_elf"
     region: str = ""
     max_abs_tol: float | None = None
+    build_purpose: str | None = None
 
     @classmethod
     def for_sku(cls, sku: str, **kwargs: Any) -> UniversalBenchConfig:
@@ -1211,6 +1554,10 @@ class UniversalBenchConfig:
             raise ValueError("cube_peak_tflops must be positive and finite")
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("name must be a non-empty string")
+        if self.build_purpose is not None:
+            if not isinstance(self.build_purpose, str) or not self.build_purpose.strip():
+                raise ValueError("build_purpose must be a non-empty BuildPurpose string when provided")
+            BuildPurpose(self.build_purpose.strip().lower())
 
 
 @dataclass(frozen=True, slots=True)
@@ -1281,9 +1628,16 @@ class UniversalBenchReceipt:
     checked_outputs: int = 0
     graph_replay_checks: int | None = None
     graph_replay_nonfinite: int = 0
+    build_purpose: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         data: dict[str, object] = asdict(self)
+        if self.build_purpose is not None:
+            if not isinstance(self.build_purpose, str) or not self.build_purpose.strip():
+                raise ValueError("UniversalBenchReceipt.build_purpose must be a non-empty BuildPurpose string")
+            data["build_purpose"] = BuildPurpose(self.build_purpose.strip().lower()).value
+        else:
+            data.pop("build_purpose", None)
         data["kernel_name"] = self.name
         data["region"] = self.region or self.name
         data["backend"] = self.backend
@@ -1390,12 +1744,23 @@ def _serialize_structured_section(obj: Any, label: str) -> dict[str, object]:
                 raise TypeError(f"{label} must be a mapping, dataclass, or expose to_dict()") from exc
 
 
+def _parse_build_purpose_value(raw: object, label: str) -> BuildPurpose:
+    match raw:
+        case BuildPurpose():
+            return raw
+        case str() if raw.strip():
+            return BuildPurpose(raw.strip().lower())
+        case _:
+            raise ValueError(f"{label} must be a non-empty BuildPurpose value")
+
+
 def compose_universal_receipt(
     bench_receipt: UniversalBenchReceipt | Mapping[str, object],
     *,
     linearity: object | None = None,
     quality_k3: object | None = None,
     physics: Mapping[str, object] | None = None,
+    build_purpose: BuildPurpose | str | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Compose a unified mindie-universal-bench/1 JSON payload ready for evaluate_universal_bench()."""
@@ -1406,6 +1771,36 @@ def compose_universal_receipt(
             doc = dict(bench_receipt)
         case _:
             raise TypeError(f"bench_receipt must be UniversalBenchReceipt or Mapping, got {type(bench_receipt).__name__}")
+
+    raw_doc_purpose = doc.get("build_purpose")
+    raw_doc_alias = doc.get("purpose")
+    if raw_doc_purpose is not None and raw_doc_alias is not None and raw_doc_purpose != raw_doc_alias:
+        raise ValueError("conflicting build_purpose and purpose fields in bench_receipt")
+    existing_raw_purpose = raw_doc_purpose if raw_doc_purpose is not None else raw_doc_alias
+
+    resolved_purpose = (
+        _parse_build_purpose_value(build_purpose, "build_purpose")
+        if build_purpose is not None
+        else None
+    )
+    existing_purpose = (
+        _parse_build_purpose_value(existing_raw_purpose, "bench_receipt build_purpose")
+        if existing_raw_purpose is not None
+        else None
+    )
+
+    if resolved_purpose is not None and existing_purpose is not None and resolved_purpose != existing_purpose:
+        raise ValueError(
+            f"conflicting build_purpose={resolved_purpose.value!r} and "
+            f"bench_receipt build_purpose={existing_purpose.value!r}"
+        )
+    final_purpose = resolved_purpose or existing_purpose
+    if final_purpose is None:
+        raise ValueError(
+            "compose_universal_receipt requires an explicit build_purpose "
+            "(missing or empty purpose is forbidden; pass build_purpose='release' or diagnostic tag)"
+        )
+    doc["build_purpose"] = final_purpose.value
 
     if linearity is not None:
         doc["linearity"] = _serialize_linearity_points(linearity)
@@ -1432,6 +1827,14 @@ def compose_universal_receipt(
         for key, val in extra.items():
             if key == "schema" and val != doc.get("schema"):
                 raise ValueError(f"extra cannot override schema from {doc.get('schema')!r} to {val!r}")
+            if key in {"build_purpose", "purpose"}:
+                extra_purpose = _parse_build_purpose_value(val, f"extra[{key!r}]")
+                if extra_purpose != final_purpose:
+                    raise ValueError(
+                        f"extra[{key!r}]={extra_purpose.value!r} conflicts with "
+                        f"build_purpose={final_purpose.value!r}"
+                    )
+                continue
             doc[key] = val
 
     return doc
@@ -1581,31 +1984,52 @@ def run_universal_abba_bench(
     name: str = "kernel_bench",
     backend: str = "direct_elf",
     region: str = "",
+    build_purpose: BuildPurpose | str | None = None,
     config: UniversalBenchConfig | None = None,
 ) -> UniversalBenchReceipt:
     """Format-agnostic Ascend NPU AB/BA benchmark (Direct-ELF, .so, Triton, TileLang, aclnn)."""
-    cfg = config if config is not None else UniversalBenchConfig(
-        l_star_us=l_star_us,
-        compulsory_hbm_bytes=compulsory_hbm_bytes,
-        total_flops=total_flops,
-        blocks=blocks,
-        replays_per_block=replays_per_block,
-        use_npu_graph=use_npu_graph,
-        cold_l2=cold_l2,
-        poison_outputs=poison_outputs,
-        check_parity=check_parity,
-        rel_l2_tol=rel_l2_tol,
-        cosine_tol=cosine_tol,
-        max_abs_tol=max_abs_tol,
-        hbm_peak_gbps=hbm_peak_gbps,
-        cube_peak_tflops=cube_peak_tflops,
-        l2_bytes=l2_bytes,
-        warmup_iters=warmup_iters,
-        graph_replay_checks=graph_replay_checks,
-        name=name,
-        backend=backend,
-        region=region,
-    )
+    norm_purpose: str | None = None
+    if build_purpose is not None:
+        if isinstance(build_purpose, BuildPurpose):
+            norm_purpose = build_purpose.value
+        elif isinstance(build_purpose, str) and build_purpose.strip():
+            norm_purpose = BuildPurpose(build_purpose.strip().lower()).value
+        else:
+            raise ValueError("build_purpose must be a non-empty BuildPurpose value")
+    if config is not None:
+        if norm_purpose is not None:
+            if config.build_purpose is not None and config.build_purpose != norm_purpose:
+                raise ValueError(
+                    f"conflicting build_purpose={norm_purpose!r} and "
+                    f"config.build_purpose={config.build_purpose!r}"
+                )
+            cfg = replace(config, build_purpose=norm_purpose)
+        else:
+            cfg = config
+    else:
+        cfg = UniversalBenchConfig(
+            l_star_us=l_star_us,
+            compulsory_hbm_bytes=compulsory_hbm_bytes,
+            total_flops=total_flops,
+            blocks=blocks,
+            replays_per_block=replays_per_block,
+            use_npu_graph=use_npu_graph,
+            cold_l2=cold_l2,
+            poison_outputs=poison_outputs,
+            check_parity=check_parity,
+            rel_l2_tol=rel_l2_tol,
+            cosine_tol=cosine_tol,
+            max_abs_tol=max_abs_tol,
+            hbm_peak_gbps=hbm_peak_gbps,
+            cube_peak_tflops=cube_peak_tflops,
+            l2_bytes=l2_bytes,
+            warmup_iters=warmup_iters,
+            graph_replay_checks=graph_replay_checks,
+            name=name,
+            backend=backend,
+            region=region,
+            build_purpose=norm_purpose,
+        )
     torch_mod, _torch_npu = _require_npu_runtime()
     device_idx = int(torch_mod.npu.current_device())
     device_name = str(torch_mod.npu.get_device_name(device_idx))
@@ -2116,4 +2540,5 @@ def run_universal_abba_bench(
         checked_outputs=len(cand_outputs),
         graph_replay_checks=cfg.graph_replay_checks if graph_replay_checked else None,
         graph_replay_nonfinite=graph_replay_nonfinite,
+        build_purpose=cfg.build_purpose,
     )

@@ -31,8 +31,10 @@ from mindie_agent.integrations.kernel_bridge import read_bundle, verify_bundle, 
 @pytest.mark.skipif(
     os.environ.get("MINDIE_LIVE_NPU") != "1", reason="Set MINDIE_LIVE_NPU=1 on an authorized Direct-ELF target",
 )
-@pytest.mark.case_timeout(90)
-def test_direct_elf_mix_aba_replay_and_device_attribution(tmp_path: Path):
+@pytest.mark.case_timeout(89)
+def test_direct_elf_mix_aba_replay_and_device_attribution(request: pytest.FixtureRequest, tmp_path: Path):
+    from tests.conftest import record_live_npu_case_evidence
+
     visible = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
     assert visible.isdecimal(), "one leased die must be visible"
     kit = Path(os.environ.get("MINDIE_LIVE_KERNEL_RUNTIME", "/workspace/megakernel_ws/shared_assets/runtime"))
@@ -93,4 +95,11 @@ def test_direct_elf_mix_aba_replay_and_device_attribution(tmp_path: Path):
         verified = ExperimentLedger(ledger.db_path).verify_experiment("mix", "probe")
     assert verified.device_elf_verified and verified.device == report
     assert not verified.verified and "no_verified_measurement_artifact" in verified.problems
+    record_live_npu_case_evidence(
+        request,
+        execution_mode="graph",
+        backend="direct_elf",
+        graph_captured=True,
+        cli_invoked=False,
+    )
     print(f"cold A/B/A {outcome['elapsed_s']:.2f}s, {outcome['elf_bytes']} B each, 36 tasks, 30 replays")

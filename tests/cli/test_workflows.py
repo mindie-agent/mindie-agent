@@ -128,6 +128,7 @@ def _seed_supported_experiment(
         generalization_ok=True,
         ablation_retained=ablation_retained,
         evidence=(pr_ab_artifact(pr_ab_path, exp_id, trials),),
+        build_purpose="release",
     )
     assert rec.record.gate_verdict.verdict == "supported"
     assert rec.record.gate_verdict.distill_ready is True

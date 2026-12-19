@@ -1238,6 +1238,33 @@ def record_trace_event(
         return False
 
 
+_MAX_TRIAGE_SUMMARY_CHARS = 256
+_RAW_DEVICE_DUMP_SUMMARY_RE = re.compile(
+    r"(?:Begin\s+to\s+dump\s+callback\s+exception|"
+    r"exception\s+info\s+dump\s+args\s+data|"
+    r"AICORE_ERR_OCCUR_OST|"
+    r"The\s+extend\s+info:\s*errcode\s*:|"
+    r"\b(?:ifu|ccu|biu|mte|cube|vec|sc|su|l1)\s+error\s+info\s*:|"
+    r"\baicore_error_code\s*[:=])",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_triage_summary(text: str | None) -> str | None:
+    """Enforce Plan §1 boundary #2: keep only a bounded redacted summary (zero raw device dump payloads)."""
+    if text is None:
+        return None
+    cleaned = text.replace("\x00", " ").replace("\r", " ").replace("\n", " ").strip()
+    if not cleaned:
+        return None
+    if _RAW_DEVICE_DUMP_SUMMARY_RE.search(cleaned):
+        return "[REDACTED:RAW_DEVICE_DUMP]"
+    redacted = redact_diagnostic_text(cleaned).strip()
+    if len(redacted) > _MAX_TRIAGE_SUMMARY_CHARS:
+        return redacted[: _MAX_TRIAGE_SUMMARY_CHARS - 3] + "..."
+    return redacted
+
+
 def record_triage_event(
     *,
     status: str,
@@ -1256,29 +1283,31 @@ def record_triage_event(
     diagnostics_root: Path | str | None = None,
     slot_max_bytes: int = SLOT_MAX_BYTES,
 ) -> tuple[str | None, str | None]:
-    """Best-effort redacted `dbg triage` event capture into the local diagnostics ring buffer.
+    """Best-effort sanitized-ID + redacted-summary `dbg triage` handoff to the diagnostics ring.
 
-    Reuses the canonical `mindie.diag.event/2` fixed-slot ring (`logs/debugger/slot-0..3.jsonl`)
-    with `reportable=False` (user workload fault, never auto-reported upstream).
+    Enforces boundary #2: writes ONLY a sanitized 32-hex incident ID plus bounded redacted
+    summary metadata (`reportable=False`, `evidence=None`) — never raw business/device dumps.
     Returns `(incident_id, None)` on confirmed write or `(None, warning)` on local write failure.
     """
     resolved_id = incident_id if is_valid_hex32(incident_id) else new_hex32()
     try:
         reason_code = root_cause_code or root_cause_category or f"triage_{status}"
         inc_status: IncidentStatus = "error" if status in ("diagnosed", "error") else "ok"
+        sanitized_summary = _sanitize_triage_summary(top_event_summary)
+        sanitized_next = _sanitize_triage_summary(next_action)
         raw_attrs = (
-            ("triage_status", status),
-            ("root_cause_category", root_cause_category),
-            ("root_cause_code", root_cause_code),
+            ("triage_status", _sanitize_triage_summary(status)),
+            ("root_cause_category", _sanitize_triage_summary(root_cause_category)),
+            ("root_cause_code", _sanitize_triage_summary(root_cause_code)),
             ("root_cause_rank", root_cause_rank),
-            ("root_cause_timestamp", root_cause_timestamp),
-            ("domain", domain),
+            ("root_cause_timestamp", _sanitize_triage_summary(root_cause_timestamp)),
+            ("domain", _sanitize_triage_summary(domain)),
             ("files_scanned", files_scanned),
             ("bytes_scanned", bytes_scanned),
             ("executed_remotely", executed_remotely),
             ("top_events_count", top_events_count),
-            ("top_event_summary", top_event_summary),
-            ("next_action", next_action),
+            ("top_event_summary", sanitized_summary),
+            ("next_action", sanitized_next),
         )
 
         recorder = get_recorder(

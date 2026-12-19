@@ -33,9 +33,7 @@ import os
 import shlex
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from ctypes import CDLL
 from dataclasses import asdict, dataclass, replace
-from math import inf
 from pathlib import Path
 from sys import float_info
 from time import monotonic
@@ -75,8 +73,8 @@ from mindie_agent.sim.ir.sla_ramp import (
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.modeling.report_builder import build_modeling_report, record_plan_execution
 from mindie_agent.sim.prediction.runtime.accel_build import build_accel
-from mindie_agent.sim.prediction.runtime.accel_loader import _check_library
-from mindie_agent.sim.prediction.runtime.accel_tables import Arena
+from mindie_agent.sim.prediction.runtime.accel_loader import probe_native_step
+from mindie_agent.sim.prediction.runtime.accel_sync import resolve_mode
 from mindie_agent.sim.prediction.runtime.engine import ACTIVE_DEADLINE_MONO
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.common import ModelingError
@@ -164,9 +162,6 @@ def _freeze_external(report: _Record) -> FrozenJsonMapping:
     return result
 
 
-_NATIVE_PROBE_STEP_LIMIT = 8
-
-
 @dataclass(frozen=True, slots=True)
 class NativeExecutionReadiness:
     c11_available: bool
@@ -188,26 +183,20 @@ def _probe_native_readiness() -> NativeExecutionReadiness:
     reasons: list[str] = []
     available = verified = abi_ready = False
     try:
-        status = build_accel(check_only=True)
-        match status:
-            case {"ok": True, "library_ready": True, "cache_path": str(path)} if path:
-                available = True
-                library = CDLL(path)
-                _check_library(library, status)
-                arena = Arena(library)
-                try:
-                    arena.configure((1.0,), (1,), (0,))
-                    arena.submit(((1, 0, 0, 1, 0, 0.0, 0.0, 0.0, ((0, 1.0, inf, ()),)),))
-                    elapsed, _, steps, completed, _ = arena.run(0.0, inf, inf, _NATIVE_PROBE_STEP_LIMIT)
-                    verified = elapsed == 1.0 and steps > 0 and completed == 1
-                finally:
-                    arena.close()
-                if not verified:
-                    reasons.append("native_step_unverified")
-            case {"ok": bool(), "library_ready": False, "reason": str(reason)} if reason:
-                reasons.append(reason)
-            case _:
-                raise ModelingError("invalid_native_accel_probe_status")
+        if resolve_mode() == "python":
+            reasons.append("c11_disabled_by_env")
+        else:
+            status = build_accel(check_only=True)
+            match status:
+                case {"ok": True, "library_ready": True, "cache_path": str(path)} if path:
+                    available = True
+                    verified = probe_native_step(path, status)
+                    if not verified:
+                        reasons.append("native_step_unverified")
+                case {"ok": bool(), "library_ready": False, "reason": str(reason)} if reason:
+                    reasons.append(reason)
+                case _:
+                    raise ModelingError("invalid_native_accel_probe_status")
     except TimeoutError:
         raise
     except (OSError, RuntimeError, MemoryError) as error:

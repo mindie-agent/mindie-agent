@@ -13,13 +13,48 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
+
+
+@contextmanager
+def _warmed_core_pair() -> Iterator[None]:
+    """Keep cold-start samples on two warmed cores so Linux `ondemand` cpufreq stays at peak frequency."""
+    if not sys.platform.startswith("linux"):
+        yield
+        return
+    orig_affinity = os.sched_getaffinity(0)
+    if len(orig_affinity) < 2:
+        yield
+        return
+    ordered = sorted(orig_affinity)
+    start = (os.getpid() * 2) % len(ordered)
+    c1, c2 = ordered[start], ordered[(start + 1) % len(ordered)]
+
+    def _ramp(cpu: int) -> None:
+        os.sched_setaffinity(0, {cpu})
+        until = time.perf_counter() + 0.08
+        while time.perf_counter() < until:
+            pass
+
+    try:
+        helper = threading.Thread(target=_ramp, args=(c2,))
+        helper.start()
+        _ramp(c1)
+        helper.join()
+        os.sched_setaffinity(0, {c1, c2})
+        yield
+    finally:
+        os.sched_setaffinity(0, orig_affinity)
 
 
 def check_in_fresh_python(source: str) -> None:
@@ -71,17 +106,18 @@ def cold_commands(
 def _run_cold_commands() -> None:
     commands, timeout_s, unset_pythonpath, cwd = json.load(sys.stdin)
     rows = []
-    for argv in commands:
-        spec = ProcessSpec(
-            tuple(argv), Deadline.from_timeout(timeout_s), cwd=Path(cwd),
-            env_unset=("PYTHONPATH",) if unset_pythonpath else (),
-        )
-        started = time.perf_counter_ns()
-        proc = run_owned(spec)
-        ended = time.perf_counter_ns()
-        assert proc.exit_code is not None and not proc.timed_out and not proc.cancelled, (proc.exit_code, proc.stderr)
-        assert not proc.stdout_truncated and not proc.stderr_truncated
-        rows.append((started, ended, proc.exit_code, proc.stdout.decode(), proc.stderr.decode()))
+    with _warmed_core_pair():
+        for argv in commands:
+            spec = ProcessSpec(
+                tuple(argv), Deadline.from_timeout(timeout_s), cwd=Path(cwd),
+                env_unset=("PYTHONPATH",) if unset_pythonpath else (),
+            )
+            started = time.perf_counter_ns()
+            proc = run_owned(spec)
+            ended = time.perf_counter_ns()
+            assert proc.exit_code is not None and not proc.timed_out and not proc.cancelled, (proc.exit_code, proc.stderr)
+            assert not proc.stdout_truncated and not proc.stderr_truncated
+            rows.append((started, ended, proc.exit_code, proc.stdout.decode(), proc.stderr.decode()))
     print(json.dumps(rows))
 
 

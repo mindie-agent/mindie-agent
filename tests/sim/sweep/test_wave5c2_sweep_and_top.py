@@ -94,3 +94,60 @@ def test_sweep_screen_projects_one_canonical_receipt() -> None:
     finally:
         sys.setprofile(previous_profile)
         rows.close()
+
+
+def test_build_topologies_pd_ep_factorization_never_emits_invalid_placement() -> None:
+    from mindie_agent.sim.catalog.loading import load_model
+    from mindie_agent.sim.schema.parallel import ParallelSpec
+    from mindie_agent.sim.sweep.pd import (
+        PREFILL_PCP_MIN_PROMPT_TOKENS,
+        _build_topologies,
+        _PinnedAxes,
+    )
+    from mindie_agent.sim.sweep.resize import ep_layout_valid
+
+    model_spec = load_model("qwen3-30b-a3b")
+    assert model_spec.num_experts > 0
+
+    # Verify the concrete failing tuples are rejected by the shared placement validator.
+    for invalid in (
+        ParallelSpec(dp=3, tp=1, ep=2, pp=1, pcp=2, cp=1),
+        ParallelSpec(dp=3, tp=2, ep=3, pp=1, pcp=1, cp=1),
+        ParallelSpec(dp=3, tp=1, ep=6, pp=1, pcp=4, cp=1),
+    ):
+        assert invalid.expert_placement_error().present
+        assert not ep_layout_valid(invalid)
+
+    # Sweep all 8-die PD splits (1P+7D .. 7P+1D) and colocated sizes with wide-prefill PCP enabled.
+    for max_dies in range(1, 9):
+        for role in ("colocated", "pd_prefill", "pd_decode"):
+            for paired_stage in (False, True):
+                topos = _build_topologies(
+                    role=role,
+                    max_dies=max_dies,
+                    is_moe=True,
+                    layers=model_spec.layers,
+                    prompt_tokens=PREFILL_PCP_MIN_PROMPT_TOKENS,
+                    pinned=_PinnedAxes(),
+                    model_spec=model_spec,
+                    paired_stage=paired_stage,
+                )
+                for topo in topos:
+                    assert not topo.expert_placement_error().present, f"invalid placement emitted: {topo}"
+                    topo.validate_expert_placement()
+
+    # Specifically verify dp=3, tp=1, pcp=2 under max_dies=6 (e.g. 6P+2D on 8 dies):
+    # ep=2 must never be emitted while valid ep in {1, 3, 6} remain available.
+    prefill_6 = _build_topologies(
+        role="pd_prefill",
+        max_dies=6,
+        is_moe=True,
+        layers=model_spec.layers,
+        prompt_tokens=PREFILL_PCP_MIN_PROMPT_TOKENS,
+        pinned=_PinnedAxes(),
+        model_spec=model_spec,
+        paired_stage=True,
+    )
+    dp3_pcp2_eps = {t.ep for t in prefill_6 if t.dp == 3 and t.tp == 1 and t.pp == 1 and t.pcp == 2}
+    assert 2 not in dp3_pcp2_eps
+    assert {1, 3, 6}.issubset(dp3_pcp2_eps)

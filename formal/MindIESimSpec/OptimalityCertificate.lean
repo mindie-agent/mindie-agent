@@ -140,10 +140,10 @@ private theorem mix_lower_bound (weights : List Nat) (mu : Int) (mix : SiteMix)
   | nil => simp [mixWork, dot]
   | cons term rest ih =>
       have first := Int.mul_le_mul_of_nonneg_left (modeBound term (List.mem_cons_self ..))
-        (Int.ofNat_nonneg term.1)
+        (Int.natCast_nonneg term.1)
       have others := ih (fun other member => modeBound other (List.mem_cons_of_mem _ member))
       simpa only [mixWork, List.foldr_cons, dot_add, dot_scale, List.map_cons, List.sum_cons,
-        Int.ofNat_add, Int.ofNat_mul, Int.add_mul] using Int.add_le_add first others
+        Int.natCast_add, Int.natCast_mul, Int.add_mul] using Int.add_le_add first others
 
 private theorem schedule_lower_bound (prog : ResourceChoiceProgram) (weights : List Nat)
     {units : Nat} {mixes : List SiteMix} {sites : List (List (List Nat))}
@@ -166,7 +166,7 @@ private theorem schedule_lower_bound (prog : ResourceChoiceProgram) (weights : L
             exact of_decide_eq_true (Bool.and_eq_true_iff.mp valid).2)
           rw [mass] at first
           have others := ih mus checked.2
-          simp only [scheduleWork, List.foldr_cons, dot_add, List.sum_cons, Int.ofNat_add]
+          simp only [scheduleWork, List.foldr_cons, dot_add, List.sum_cons, Int.natCast_add]
           rw [← Int.add_left_comm mu, Int.mul_add]
           exact Int.add_le_add first others
 
@@ -175,13 +175,13 @@ theorem farkas_dual_le_any_feasible_schedule {prog : ResourceChoiceProgram} {cer
     (feasible : FeasibleSchedule prog units wallNs mixes) : cert.lowerBoundNs ≤ wallNs := by
   rcases feasible with ⟨positive, choices, fits⟩
   simp only [checkFarkasDual, Bool.and_eq_true, decide_eq_true_eq] at checked
-  have dual := Int.mul_le_mul_of_nonneg_left checked.2 (Int.ofNat_nonneg units)
+  have dual := Int.mul_le_mul_of_nonneg_left checked.2 (Int.natCast_nonneg units)
   have schedule := schedule_lower_bound prog cert.lambdaNum choices cert.muNum checked.1.2
   have capacity := dot_le_capacity cert.lambdaNum (scheduleWork prog units mixes) _ fits
   have weights := Nat.mul_le_mul_right (units * wallNs) checked.1.1.2
   have bound := Int.le_trans dual (Int.le_trans schedule (Int.ofNat_le.mpr (Nat.le_trans capacity weights)))
   have scaled : units * cert.scaleD * cert.lowerBoundNs ≤ units * cert.scaleD * wallNs := by
-    exact Int.ofNat_le.mp (by simpa only [Int.ofNat_mul, Int.mul_assoc, Int.mul_left_comm, Int.mul_comm] using bound)
+    exact Int.ofNat_le.mp (by simpa only [Int.natCast_mul, Int.mul_assoc, Int.mul_left_comm, Int.mul_comm] using bound)
   exact Nat.le_of_mul_le_mul_left scaled (Nat.mul_pos positive checked.1.1.1.1.1)
 
 theorem epoch_bilinear_pair_cap {bitsA bitsB countA countB capacityBits : Nat}
@@ -193,7 +193,7 @@ theorem epoch_bilinear_pair_cap {bitsA bitsB countA countB capacityBits : Nat}
     Nat.pow_le_pow_left fits 2
   have nonnegative : (0 : Int) ≤ ((left : Int) - (right : Int)) * ((left : Int) - (right : Int)) := by
     rw [← Int.natAbs_mul_self']
-    exact Int.ofNat_nonneg _
+    exact Int.natCast_nonneg _
   have products : 4 * (left : Int) * (right : Int) ≤ ((left : Int) + (right : Int)) ^ 2 := by
     simp only [Int.pow_succ, Int.pow_zero, Int.one_mul, Int.sub_mul, Int.mul_sub,
       Int.add_mul, Int.mul_add] at nonnegative ⊢

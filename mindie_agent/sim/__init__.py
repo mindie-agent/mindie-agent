@@ -27,7 +27,7 @@ from importlib.abc import Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeVar, Unpack
 
 _TargetT = TypeVar("_TargetT")
 _ReqT = TypeVar("_ReqT")
@@ -106,7 +106,7 @@ if TYPE_CHECKING:
         resolve_step as resolve_step,
     )
     from .resolve.deployment import Deployment
-    from .schema.json_wire import JsonTree
+    from .schema.json_wire import JsonTree, PlainJsonValue
     from .schema.runtime_contracts import Case
     from .schema.step import StepRequest
     from .schema.workload import IterationPlan
@@ -162,6 +162,8 @@ if TYPE_CHECKING:
     from .spec import (
         from_launch as from_launch,
     )
+    from .study import _CandidateInput, _StudyOptions
+    from .study import study as study
 
 
 __version__ = "0.9.20"
@@ -189,12 +191,13 @@ def _admit_prediction(
 
 
 _EXPLAIN_MODULE = "mindie_agent.sim.explain"
+_STUDY_MODULE = "mindie_agent.sim.study"
 _SWEEP_MODULE = "mindie_agent.sim.sweep"
 _EXECUTION_MODULE = "mindie_agent.sim.prediction.execution"
 _DRIVER_MODULE = "mindie_agent.sim.frontend.driver"
 _SOLVE_MODULE = "mindie_agent.sim.solve"
 _HOOKED_MODULES: frozenset[str] = frozenset({
-    _EXPLAIN_MODULE, _SWEEP_MODULE, _EXECUTION_MODULE, _DRIVER_MODULE, _SOLVE_MODULE,
+    _EXPLAIN_MODULE, _SWEEP_MODULE, _STUDY_MODULE, _EXECUTION_MODULE, _DRIVER_MODULE, _SOLVE_MODULE,
 })
 
 
@@ -213,6 +216,9 @@ class _ExplainSubpackage(ModuleType):
         fmt: RenderFormat = "text",
         backend: StepBackend | None = None,
         kv_pool_num_blocks: int | None = None,
+        include_opportunities: bool = False,
+        max_opportunity_trials: int = 16,
+        jobs: int | str | None = None,
     ) -> ExplainReport:
         from .agent.api import explain as run_explain
 
@@ -226,7 +232,22 @@ class _ExplainSubpackage(ModuleType):
             fmt=fmt,
             backend=backend,
             kv_pool_num_blocks=kv_pool_num_blocks,
+            include_opportunities=include_opportunities,
+            max_opportunity_trials=max_opportunity_trials,
+            jobs=jobs,
         )
+
+
+class _StudyModule(ModuleType):
+    """Keep both the module and the public function available in either import order."""
+
+    def __call__(
+        self, candidates: Sequence[_CandidateInput], probes: Sequence[Mapping[str, JsonTree]],
+        **options: Unpack[_StudyOptions],
+    ) -> dict[str, PlainJsonValue]:
+        from .study import study as run_study
+
+        return run_study(candidates, probes, **options)
 
 
 class _SweepSubpackage(ModuleType):
@@ -384,6 +405,8 @@ class _SimLazyLoader(Loader):
     def create_module(self, spec: ModuleSpec) -> ModuleType:
         if self._fullname == _EXPLAIN_MODULE:
             return _ExplainSubpackage(spec.name)
+        if self._fullname == _STUDY_MODULE:
+            return _StudyModule(spec.name)
         if self._fullname == _SWEEP_MODULE:
             return _SweepSubpackage(spec.name)
         if self._fullname == _EXECUTION_MODULE:
@@ -724,9 +747,9 @@ def _load_export(name: str) -> _Export:
 
             export = parse_case
         case "study":
-            from .study import study
+            import mindie_agent.sim.study as loaded_study
 
-            export = study
+            export = loaded_study
         case "call_costs":
             from .prediction.call_builders import call_costs
 

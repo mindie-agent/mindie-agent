@@ -139,6 +139,9 @@ _WHICH_LOCK = threading.Lock()
 _DEGRADED_HOOK: Callable[[str, str], None] | None = None
 _WHICH_CACHE: dict[tuple[str, tuple[str, ...], str, str, str, tuple[Path, int, int] | None], Path | None] = {}
 _WHICH_CACHE_MAX = 256
+_DEFAULT_WSL_INTEROP_PATH = _WSL_INTEROP_PATH
+_DEFAULT_PROC_VERSION_PATH = _PROC_VERSION_PATH
+_LINUX_WSL_PROC_CACHE: bool | None = None
 
 
 def register_platform_degraded_hook(cb: Callable[[str, str], None] | None) -> None:
@@ -227,12 +230,23 @@ def _is_wsl_environment(
     interop_path: Path | None = None,
     proc_version_path: Path | None = None,
 ) -> bool:
+    global _LINUX_WSL_PROC_CACHE
     if os.environ.get("WSL_DISTRO_NAME"):
         return True
     eff_interop = _WSL_INTEROP_PATH if interop_path is None else interop_path
     eff_version = _PROC_VERSION_PATH if proc_version_path is None else proc_version_path
+    use_cache = (
+        interop_path is None
+        and proc_version_path is None
+        and eff_interop == _DEFAULT_WSL_INTEROP_PATH
+        and eff_version == _DEFAULT_PROC_VERSION_PATH
+    )
+    if use_cache and _LINUX_WSL_PROC_CACHE is not None:
+        return _LINUX_WSL_PROC_CACHE
     try:
         if eff_interop.exists():
+            if use_cache:
+                _LINUX_WSL_PROC_CACHE = True
             return True
     except TimeoutError:
         raise
@@ -246,7 +260,10 @@ def _is_wsl_environment(
     except OSError as exc:
         _notify_degraded("wsl_proc_version_read_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
-    return "microsoft" in version_text
+    result = "microsoft" in version_text
+    if use_cache:
+        _LINUX_WSL_PROC_CACHE = result
+    return result
 
 
 def current_platform(

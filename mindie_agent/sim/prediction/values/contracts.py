@@ -64,6 +64,7 @@ class ValueOperation(StrEnum):
     TENSOR_COPY = "tensor_copy"
     SIGMOID = "sigmoid"
     ALLREDUCE = "allreduce"
+    ALLGATHER = "allgather"
     COPY = "copy"
     O_PROJECTION = "o_projection"
     TENSOR_MATERIALIZATION = "tensor_materialization"

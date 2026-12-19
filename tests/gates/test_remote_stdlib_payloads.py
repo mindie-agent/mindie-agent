@@ -44,6 +44,8 @@ ALLOWED_STDLIB_ROOTS: frozenset[str] = frozenset(
         "base64",
         "builtins",
         "collections",
+        "concurrent",
+        "configparser",
         "dataclasses",
         "datetime",
         "errno",
@@ -63,6 +65,7 @@ ALLOWED_STDLIB_ROOTS: frozenset[str] = frozenset(
         "resource",
         "shlex",
         "shutil",
+        "socket",
         "stat",
         "struct",
         "subprocess",
@@ -70,6 +73,7 @@ ALLOWED_STDLIB_ROOTS: frozenset[str] = frozenset(
         "tempfile",
         "time",
         "types",
+        "urllib",
         "zlib",
     }
 )
@@ -267,12 +271,20 @@ def test_remote_env_payload_executes_under_python_is_with_host_probe_and_rt18_fi
 
     proc, data = _run_python_isolated_no_site(
         build_remote_env_script(),
-        {"check_shm": True, "shm_dir": str(shm_dir), "stale_after_sec": 900},
+        {
+            "check_shm": True,
+            "shm_dir": str(shm_dir),
+            "stale_after_sec": 900,
+            "collect_stack": True,
+            "check_network_probe": True,
+        },
         cwd=tmp_path,
         env_overrides={
             "ASCEND_TOOLKIT_HOME": str(cann_home),
             "ASCEND_LAUNCH_BLOCKING": "1",
             "HCCL_SOCKET_IFNAME": "eth0",
+            "MINDIE_OFFLINE": "1",
+            "PIP_INDEX_URL": "https://user:pip-secret-must-not-leak@mirror.example.org/simple",
             "VLLM_API_KEY": "sk-must-not-leak-vllm",
             "ASCEND_TOKEN": "tok-must-not-leak-ascend",
             "HCCL_SECRET": "sec-must-not-leak-hccl",
@@ -289,8 +301,16 @@ def test_remote_env_payload_executes_under_python_is_with_host_probe_and_rt18_fi
     # RT-18: Zero secrets or non-allowlisted vars may leave the remote host.
     for forbidden_key in ("VLLM_API_KEY", "ASCEND_TOKEN", "HCCL_SECRET", "HF_TOKEN", "UNRELATED_ENV_KEY"):
         assert forbidden_key not in data["env"], f"Leaked forbidden key: {forbidden_key}"
-    for forbidden_val in ("sk-must-not-leak-vllm", "tok-must-not-leak-ascend", "sec-must-not-leak-hccl", "hf-must-not-leak"):
+    for forbidden_val in (
+        "sk-must-not-leak-vllm",
+        "tok-must-not-leak-ascend",
+        "sec-must-not-leak-hccl",
+        "hf-must-not-leak",
+        "pip-secret-must-not-leak",
+    ):
         assert forbidden_val.encode("utf-8") not in proc.stdout
+    assert data["stack_inventory"]["pip_index_url"] == "https://mirror.example.org/simple"
+    assert data["network_probe"]["offline"] is True
 
     # 1-RTT HostEnvProbe payload present
     probe = data.get("host_probe")

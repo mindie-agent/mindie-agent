@@ -324,13 +324,14 @@ def test_allgather_and_alltoall_wire_and_hbm_conservation() -> None:
 
     assert ag_s.mc2_modes == ()
     ag_by_sym = {h.symbol: h for h in ag_s.hotspots if h.work_class == WorkClass.TRANSPORT}
-    assert set(ag_by_sym) == {"HcclAllGather", "HcclReduceScatter"}
+    assert set(ag_by_sym) == {"HcclAllGather", "HcclReduceScatter", "HcclLaunchAicpuKernel"}
+    assert ag_by_sym["HcclLaunchAicpuKernel"].hccl_bytes == 0
     per_die_hidden, per_die_logits = 4 * 2 * _H, 4 * 4 * _EXPERTS
     assert ag_by_sym["HcclAllGather"].hccl_bytes == 2 * (per_die_hidden + per_die_logits)
     assert ag_by_sym["HcclAllGather"].dram_read_bytes == ag_by_sym["HcclAllGather"].dram_write_bytes == 2 * (per_die_hidden + per_die_logits)
     assert ag_by_sym["HcclReduceScatter"].hccl_bytes == 2 * per_die_hidden
-    assert ag_by_sym["HcclReduceScatter"].dram_read_bytes == 2 * 3 * per_die_hidden
-    assert ag_by_sym["HcclReduceScatter"].dram_write_bytes == 2 * 2 * per_die_hidden
+    assert ag_by_sym["HcclReduceScatter"].dram_read_bytes == 2 * 2 * per_die_hidden
+    assert ag_by_sym["HcclReduceScatter"].dram_write_bytes == 2 * per_die_hidden
 
 
 def test_xfail_mc2_hccl_bytes_double_counts_tx_plus_rx() -> None:

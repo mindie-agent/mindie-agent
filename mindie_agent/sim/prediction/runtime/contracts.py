@@ -284,6 +284,7 @@ class EngineObserver(Protocol):
 
     def on_obs_batch(self, records: tuple[MsimObsRecord, ...]) -> None:
         """Consume an optional packed observation batch."""
+        return None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

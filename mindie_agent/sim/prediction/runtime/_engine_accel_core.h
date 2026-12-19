@@ -197,7 +197,7 @@ typedef struct {
 typedef msim_obs msim_obs_t;
 typedef struct { double start, end; } msim_obs_clock;
 typedef struct { msim_obs rec; msim_obs_clock clock; } msim_obs_pending;
-enum { MSIM_OBS_OFF, MSIM_OBS_ARCHETYPE_REP, MSIM_OBS_ALL };
+enum { MSIM_OBS_OFF, MSIM_OBS_ARCHETYPE_REP, MSIM_OBS_ALL, MSIM_OBS_RESOURCE_STREAM };
 enum {
     MSIM_SYNC_NONE, MSIM_SYNC_HARD_EVENT_SET_WAIT_FLAG, MSIM_SYNC_FFTS_CROSS_CORE,
     MSIM_SYNC_STARS_EVENT_SYNC, MSIM_SYNC_NOTIFY_RECORD_WAIT, MSIM_SYNC_AICPU_TO_DEVICE,

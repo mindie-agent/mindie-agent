@@ -41,6 +41,21 @@ from mindie_agent.core.consent import (
     read_consent,
     write_consent,
 )
+from mindie_agent.core.elf64 import (
+    ASCEND_META_PREFIX,
+    DEVICE_ELF_MACHINE,
+    HOST_ELF_MACHINES,
+    MAX_ELF_BYTES,
+    ElfInfo,
+    ElfKind,
+    ElfProgramSegment,
+    ElfSection,
+    ElfSymbol,
+    classify_elf64_target,
+    parse_elf64,
+    parse_elf64_symbols,
+    peek_elf64_header,
+)
 from mindie_agent.core.host_spec import (
     CapacityLimits,
     HostSpec,
@@ -328,4 +343,18 @@ __all__ = (
     "evaluate_consent",
     "read_consent",
     "write_consent",
+    # 15. core/elf64.py
+    "ASCEND_META_PREFIX",
+    "DEVICE_ELF_MACHINE",
+    "HOST_ELF_MACHINES",
+    "MAX_ELF_BYTES",
+    "ElfInfo",
+    "ElfKind",
+    "ElfProgramSegment",
+    "ElfSection",
+    "ElfSymbol",
+    "classify_elf64_target",
+    "parse_elf64",
+    "parse_elf64_symbols",
+    "peek_elf64_header",
 )

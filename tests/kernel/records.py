@@ -28,6 +28,7 @@ from mindie_agent.contracts.kernel import (
     BuildArtifact,
     BuildManifest,
     BuildMode,
+    BuildPurpose,
     CapturedTask,
     DeviceLoad,
     DevicePlan,
@@ -116,7 +117,14 @@ def elf(
 
 
 def artifact(tag: int = 11) -> BuildArtifact:
-    return BuildArtifact(digest(f"build-{tag}".encode()), digest(elf(tag)), ("probe",), ABI, BuildMode.RELEASE)
+    return BuildArtifact(
+        digest(f"build-{tag}".encode()),
+        digest(elf(tag)),
+        ("probe",),
+        ABI,
+        BuildMode.RELEASE,
+        purpose=BuildPurpose.RELEASE,
+    )
 
 
 @dataclass(frozen=True, slots=True)

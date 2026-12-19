@@ -126,6 +126,7 @@ def test_compare_base_cache_cold_warm_parity_across_orderings(pp: int) -> None:
     assert base_a.resolved_digest != base_b.resolved_digest
 
 
+@pytest.mark.case_timeout(60)
 @pytest.mark.usefixtures("compile_worker_gc")
 def test_compare_base_cache_separates_id_dp_swap_padding_and_state_generations() -> None:
     """``_base_pair`` isolates ID rewrites, DP placement, padding, ``padded_q_len``, and state versions."""

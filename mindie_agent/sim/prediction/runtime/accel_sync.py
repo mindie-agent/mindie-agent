@@ -328,8 +328,27 @@ def drain_output(backend: _EpochBackend, engine: NativeRuntime) -> int:
     return extra
 
 
+def accel_read_only() -> bool:
+    """Allow prebuilt libraries but forbid cache writes, even for explicit C."""
+    return os.environ.get("MINDIE_SIM_ACCEL_READ_ONLY") == "1"
+
+
+def auto_build_allowed() -> bool:
+    """Implicit compilation is reserved for actual work in writable runs."""
+    return (not accel_read_only() and "PYTEST_CURRENT_TEST" not in os.environ
+            and os.environ.get("MINDIE_SIM_NO_AUTO_BUILD") != "1")
+
+
+def accel_disabled() -> bool:
+    """Return the global opt-out, including explicit per-engine requests."""
+    value = os.environ.get("MINDIE_SIM_DISABLE_ACCEL")
+    return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def resolve_mode(requested: Slot[str] = EMPTY_SLOT) -> Literal["python", "c", "auto"]:
     """Resolve ``python`` / ``c`` / ``auto`` from the argument or environment."""
+    if accel_disabled():
+        return "python"
     value = requested.value if requested.present else None
     for source in ("MINDIE_SIM_ACCEL", "MINDIE_SIM_ENGINE_BACKEND"):
         if value is not None:

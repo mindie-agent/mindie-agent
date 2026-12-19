@@ -126,7 +126,8 @@ def test_tp_capture_bucket_matches_both_collective_launch_ports(
     for _, kernels in plan.kernels_by_rank:
         by_id = {k.occurrence_key[-1]: k for k in kernels}
         assert by_id["embedding"].output_ports[0].logical_shape[0] == bucket
-        reductions = [k for k in kernels if k.abi_binding.device_kernel_expansion == ("hcom_allReduce_",)]
+        expected_expansion = ("hcom_allReduce_AicpuKernel",) if sku == _A5 else ("hcom_allReduce_",)
+        reductions = [k for k in kernels if k.abi_binding.device_kernel_expansion == expected_expansion]
         if tp == 1:
             assert not reductions
             continue

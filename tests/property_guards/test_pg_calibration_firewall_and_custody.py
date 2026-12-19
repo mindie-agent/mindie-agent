@@ -91,7 +91,8 @@ def test_partial_fit_retains_execution_evidence_and_its_original_owner(sku):
         for mode in modes:
             slot = Slot.of(mode)
             assert result.mode_status(slot) == prior.mode_status(slot)
-            assert result.modes[mode]["evidence_id"] == prior.evidence_id
+            expected_evidence = prior.modes[mode].get("evidence_id", prior.evidence_id)
+            assert result.modes[mode]["evidence_id"] == expected_evidence
             for metric in prior.execution_metrics:
                 assert result.band(metric, mode=slot) == prior.band(metric, mode=slot)
                 label = f"{key}.{mode}.{metric}"

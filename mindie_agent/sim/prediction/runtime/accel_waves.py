@@ -59,10 +59,16 @@ def run_native_periodic_waves(
             return EMPTY_SLOT
         library = backend.library
         if not library.present:
-            entry = accel_loader.load_prebuilt_accel()
-            if not entry.present:
-                return EMPTY_SLOT
-            library = Slot.of(entry.value[1])
+            # A packed wave may be the first native work in a cold Python API run.
+            if packed.struct.n_waves * len(packed.active_cores) >= backend.min_tasks:
+                if not backend.ensure_library():
+                    return EMPTY_SLOT
+                library = backend.library
+            else:
+                entry = accel_loader.load_prebuilt_accel()
+                if not entry.present:
+                    return EMPTY_SLOT
+                library = Slot.of(entry.value[1])
         if not backend.wave_arena.present:
             backend.wave_arena = Slot.of(Arena(library.value))
         return _run_native_periodic_waves(engine, packed, backend, max_steps, break_t)

@@ -46,8 +46,13 @@ from mindie_agent.sim.prediction.ssa_builder import (
     infer_quant_outputs,
     quant_output_contract,
 )
-from mindie_agent.sim.resolve.contracts import MoeMechanismPolicy
-from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.resolve.contracts import (
+    MoeMechanismPolicy,
+    QuantRequest,
+    has_checkpoint_quantization,
+)
+from mindie_agent.sim.resolve.scenario import detect_checkpoint_quant_mismatch
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.model_types import LayerPlan, QuantSpec
 from mindie_agent.sim.schema.tensors import TensorValue
 from mindie_agent.sim.spec.overrides import is_set
@@ -78,6 +83,27 @@ FfnQuantCategory = Literal[
 _FLOAT_QUANT_FORMATS: frozenset[str] = frozenset({
     DTypeCode.BF16, DtypeAlias.BFLOAT16, DTypeCode.FP16, DtypeAlias.FLOAT16, DTypeCode.FP32, DtypeAlias.FLOAT32, DtypeAlias.FLOAT,
 })
+
+
+def _guard_checkpoint_quant_mismatch(rctx: ReplicaBuildContext) -> None:
+    if not is_set(rctx.scenario.spec.opt.quant) or is_set(rctx.scenario.spec.opt.quant_spec):
+        return
+    source_model = rctx.scenario.model_spec
+    if not (
+        source_model.quant.present
+        and (
+            has_checkpoint_quantization(source_model)
+            or any(k == QuantSource.CHECKPOINT for k, _ in source_model.quant.value.source)
+        )
+    ):
+        return
+    raw_opt = rctx.scenario.spec.opt.quant
+    mismatch = detect_checkpoint_quant_mismatch(
+        QuantRequest.from_options(rctx.scenario.spec.opt), source_model.quant.value, raw_opt,
+    )
+    if mismatch.present:
+        raise ModelingError(f"quant_checkpoint_mismatch:{mismatch.value.reason}")
+
 
 @dataclass(frozen=True, slots=True)
 class LinearQuantPlan:
@@ -242,10 +268,12 @@ def resolve_linear_quant_plan(
     explicit_qspec = is_set(opt_qspec)
     if is_set(opt_qspec):
         return _plan_from_qspec(opt_qspec, plan, eff_cat, act_dtype=rctx.act_dtype, moe_policy=moe_policy, static_act=static_act)
+    _guard_checkpoint_quant_mismatch(rctx)
     if explicit_opt and opt_method in _FLOAT_QUANT_FORMATS and not explicit_qspec:
         return plan_from_token(opt_method, act_dtype=rctx.act_dtype, supports_fp8_block_quant=fp8_block)
     if rctx.model.quant.present and any(k == QuantSource.CHECKPOINT for k, _ in rctx.model.quant.value.source):
-        return _plan_from_qspec(rctx.model.quant.value, plan, eff_cat, act_dtype=rctx.act_dtype, moe_policy=moe_policy, static_act=static_act)
+        ckpt_qspec = rctx.model.quant.value
+        return _plan_from_qspec(ckpt_qspec, plan, eff_cat, act_dtype=rctx.act_dtype, moe_policy=moe_policy, static_act=static_act)
     if explicit_opt and opt_method not in {QuantPreset.UNSET, QuantPreset.NONE, QuantPreset.AUTO}:
         curated = match_curated_quant_spec(rctx.model.name, opt_method, Projection.FFN, hw_family=pref_hw)
         if curated.present:
@@ -327,6 +355,7 @@ def resolve_ffn_quant_plan(
     opt_method = rctx.scenario.quant.quant_method.strip().lower()
     explicit_opt = is_set(rctx.scenario.spec.opt.quant)
     has_ckpt = rctx.model.quant.present and any(k == QuantSource.CHECKPOINT for k, _ in rctx.model.quant.value.source)
+    _guard_checkpoint_quant_mismatch(rctx)
     if opt_method in {QuantPreset.W8A16, QuantPreset.W4A16} and not is_set(rctx.scenario.spec.opt.quant_spec) and not has_ckpt:
         w_dt = DTypeCode.INT4 if opt_method == QuantPreset.W4A16 else DTypeCode.INT8
         wb: tuple[int, int] | tuple[()] = (1, 128) if opt_method == QuantPreset.W4A16 else ()

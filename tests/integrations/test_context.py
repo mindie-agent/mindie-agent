@@ -106,7 +106,7 @@ def test_launch_script_expands_shell_values_and_preserves_runtime_settings(tmp_p
     assert receipt.spec_digest == spec.spec_digest
 
 
-@pytest.mark.parametrize(("arch", "mode"), [("A2", "AIV"), ("A3", "AIV"), ("A5", "CCU_SCHED")])
+@pytest.mark.parametrize(("arch", "mode"), [("A2", "AIV"), ("A3", "AIV"), ("A5", "AI_CPU")])
 def test_default_hccl_expansion_mode_matches_hardware_family(arch: str, mode: str) -> None:
     assert default_hccl_expansion_mode(arch) == mode
     assert default_hccl_expansion_mode(f" {arch.lower()} ") == mode

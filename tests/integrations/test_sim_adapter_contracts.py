@@ -19,10 +19,13 @@ from __future__ import annotations
 import json
 
 import pytest
-from mindie_agent.core.outcome import PreconditionError
-from mindie_agent.integrations.api import CatalogModelConfig, ProfilerHardware
+from mindie_agent.core.outcome import ExitCode, MindieCoreError, OutcomeState, PreconditionError
+from mindie_agent.integrations.api import CatalogModelConfig, IntegrationOutcome, ProfilerHardware
 from mindie_agent.integrations.profiler_adapter import describe_hardware, detect_visible_npu_count
 from mindie_agent.integrations.sim_adapter import (
+    _decode_worker_document,
+    _sim_worker_acceleration_env,
+    _sim_worker_error,
     list_sim_catalog_model_identities,
     load_catalog_config,
     validate_deployment_mode,
@@ -30,6 +33,46 @@ from mindie_agent.integrations.sim_adapter import (
 from mindie_agent.sim.model_catalog import load_model
 
 pytestmark = pytest.mark.tier0
+
+
+def test_placed_sim_retains_real_worker_diagnostics_only_for_matching_failures(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from mindie_agent.sim.cli import main
+
+    code = main(["predict", "--json", "--model", "missing-model-for-test", "--hardware", "a3",
+                 "--num-devices", "4", "--step", "--bs", "8", "--ctx", "4096", "--stdout-only"])
+    raw = json.loads(capsys.readouterr().out)
+    assert code == ExitCode.USAGE_ERROR and raw["payload"] is None
+    outcome = IntegrationOutcome(OutcomeState.FAILED, code, raw)
+    assert _decode_worker_document("predict", outcome) is None
+    error = _sim_worker_error(outcome)
+    assert isinstance(error, MindieCoreError) and error.error_code == "INVALID_ARGUMENTS"
+    assert str(error) == raw["message"] and "missing-model-for-test" in str(error)
+    assert error.remediation == raw["remediation"]
+    for change in ({"is_error": False}, {"outcome": "succeeded"}, {"exit_code": 1}, {"exit_code": "2"}):
+        rejected = _sim_worker_error(IntegrationOutcome(OutcomeState.FAILED, code, {**raw, **change}))
+        assert isinstance(rejected, MindieCoreError) and rejected.error_code == "SIM_EXECUTION_FAILED"
+    transport = _sim_worker_error(IntegrationOutcome(OutcomeState.FAILED, code, raw, error_code="TRANSPORT"))
+    assert isinstance(transport, MindieCoreError) and transport.error_code == "TRANSPORT"
+
+
+def test_sim_worker_receives_explicit_backend_policy_without_host_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MINDIE_SIM_ACCEL", raising=False)
+    monkeypatch.delenv("MINDIE_SIM_DISABLE_ACCEL", raising=False)
+    monkeypatch.setenv("MINDIE_SIM_ENGINE_BACKEND", "native")
+    monkeypatch.setenv("MINDIE_SIM_NO_AUTO_BUILD", "1")
+    monkeypatch.setenv("MINDIE_SIM_ACCEL_READ_ONLY", "1")
+    monkeypatch.setenv("MINDIE_SIM_ACCEL_EPOCH", "0")
+    monkeypatch.setenv("MINDIE_SIM_CC", "/coordinator/cc")
+    assert dict(_sim_worker_acceleration_env()) == {
+        "MINDIE_SIM_ACCEL": "c", "MINDIE_SIM_NO_AUTO_BUILD": "1",
+        "MINDIE_SIM_ACCEL_READ_ONLY": "1", "MINDIE_SIM_ACCEL_EPOCH": "0",
+    }
+    monkeypatch.setenv("MINDIE_SIM_DISABLE_ACCEL", "yes")
+    disabled = dict(_sim_worker_acceleration_env())
+    assert disabled["MINDIE_SIM_ACCEL"] == "python"
+    assert disabled["MINDIE_SIM_DISABLE_ACCEL"] == "1"
 
 
 @pytest.mark.case_timeout(45)
@@ -47,6 +90,7 @@ def test_sim_catalog_config_and_advisor_agree_on_declared_geometry(model: str, l
 
 def test_sim_catalog_identity_resolves_a_declared_alias() -> None:
     identity = next(row for row in list_sim_catalog_model_identities() if row["key"] == "qwen3-32b")
+    assert isinstance(identity["key"], str) and isinstance(identity["aliases"], tuple)
     alias = next(alias for alias in identity["aliases"] if alias != identity["key"])
     assert load_catalog_config(alias) == load_catalog_config(identity["key"])
     assert load_catalog_config("a-model-not-in-the-bundled-catalog") is None

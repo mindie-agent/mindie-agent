@@ -138,7 +138,7 @@ _RECURRENT_ATTN_KINDS: Final[frozenset[str]] = frozenset({"gdn", "kda", "mamba"}
 _TOKEN_KV_ATTN_KINDS: Final[frozenset[str]] = frozenset({"gqa", "mha", "mla"})
 _A5_ONLY_COMPOSITE_QUANTS: Final[frozenset[str]] = frozenset({
     "mxfp8_mxfp4", "fp8_dynamic", "fp8_dynamic+mxfp4_experts", "mxfp4_routed_only",
-    "w8a8_mxfp8", "w4a8_mxfp", "w4a8_mxfp4", "w4a4_mxfp4",
+    "w8a8_mxfp8", "mxfp8_w8a8", "w4a8_mxfp", "w4a8_mxfp4", "w4a4_mxfp4",
 })
 _CACHE_DTYPE_BYTES_ALIASES: Final[Mapping[str, str]] = MappingProxyType({
     "c8": "int8",
@@ -157,11 +157,14 @@ _QUANT_PROTOCOL_SPECS: Final[Mapping[str, tuple[str, str, str, float, float]]] =
     "w8a8": ("int8", "int8", "int8", 1.0, 1.0),
     "w8a8_dynamic": ("int8", "int8", "int8", 1.0, 1.0),
     "w8a8_static": ("int8", "int8", "int8", 1.0, 1.0),
+    "w8a8c8": ("int8", "int8", "int8", 1.0, 1.0),
     "w8a16": ("int8", "bf16", "int8", 1.0, 1.0),
     "w4a8": ("int4", "int8", "int4", 0.5, 0.5),
     "w4a8_dynamic": ("int4", "int8", "int4", 0.5, 0.5),
+    "w4a8c8": ("int4", "int8", "int4", 0.5, 0.5),
     "w4a16": ("int4", "bf16", "int4", 0.5, 0.5),
     "w4a4": ("int4", "int4", "int4", 0.5, 0.5),
+    "w4a4_dynamic": ("int4", "int4", "int4", 0.5, 0.5),
     "int8": ("int8", "int8", "int8", 1.0, 1.0),
     "int4": ("int4", "bf16", "int4", 0.5, 0.5),
     "fp8": ("fp8_e4m3", "fp8_e4m3", "fp8_e4m3", 1.0, 1.0),
@@ -173,6 +176,7 @@ _QUANT_PROTOCOL_SPECS: Final[Mapping[str, tuple[str, str, str, float, float]]] =
     "mxfp4": ("mxfp4", "mxfp4", "mxfp4", 0.5, 0.5),
     "mxfp8_mxfp4": ("fp8_e4m3", "fp8_e4m3", "mxfp4", 1.0, 0.5),
     "w8a8_mxfp8": ("fp8_e4m3", "fp8_e4m3", "fp8_e4m3", 1.0, 1.0),
+    "mxfp8_w8a8": ("fp8_e4m3", "fp8_e4m3", "fp8_e4m3", 1.0, 1.0),
     "w4a8_mxfp": ("fp8_e4m3", "fp8_e4m3", "mxfp4", 1.0, 0.5),
     "w4a8_mxfp4": ("fp8_e4m3", "fp8_e4m3", "mxfp4", 1.0, 0.5),
     "w4a4_mxfp4": ("mxfp4", "fp4_e2m1", "mxfp4", 0.5, 0.5),

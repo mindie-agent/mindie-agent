@@ -73,7 +73,7 @@ from mindie_agent.sim.solve import (
     SolveMode,
     solve_deployment_typed,
 )
-from mindie_agent.sim.spec.diagnostics import invalid_value_error
+from mindie_agent.sim.spec.diagnostics import SimDiagnosticError, invalid_value_error
 from mindie_agent.sim.spec.validation import AdmissionTier
 
 from .inputs import (
@@ -101,8 +101,40 @@ class _CalibrationPhase(StrEnum):
 
 
 class _CoverageStatus(StrEnum):
+    COMPLETE = "complete"
     DEADLINE_EXCEEDED = "deadline_exceeded"
+    RSS_CAPPED = "rss_capped"
+    BUDGET_EXHAUSTED = "budget_exhausted"
     PARTIAL_BUDGET_EXCEEDED = "partial_budget_exceeded"
+    PARTIAL_COVERAGE = "partial_coverage"
+
+
+class _OutcomeStatus(StrEnum):
+    BUDGET_INCOMPLETE = "budget_incomplete"
+
+
+class _CellStatus(StrEnum):
+    FEASIBLE = "feasible"
+    PARTIAL = "partial"
+    INFEASIBLE = "infeasible"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    MODELING_ERROR = "modeling_error"
+
+
+class _RecommendationStatus(StrEnum):
+    RESOLVED = "resolved"
+    PARTIAL_UNCONVERGED = "partial_unconverged"
+    NO_FEASIBLE = "no_feasible"
+
+
+_MODELING_ERROR_PREFIX: Final[str] = "modeling_error:"
+_SKU_ISOLATABLE_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset({
+    "SIM_RESOLVE_QUANT_ISA_UNSUPPORTED",
+    "SIM_RESOLVE_KV_DTYPE_ISA_UNSUPPORTED",
+    "SIM_RESOLVE_INDEXER_DTYPE_ISA_UNSUPPORTED",
+    "SIM_RESOLVE_STACK_ARCH_UNSUPPORTED",
+    "SIM_RESOLVE_HCCL_MODE_UNSUPPORTED",
+})
 
 
 CEILING_VALID_MODES: Final[tuple[str, ...]] = (*tuple(mode.value for mode in Mode), _CeilingSelection.COMPARE.value)
@@ -743,6 +775,44 @@ class _CeilingPoint:
     pd_analysis: Slot[_PdAnalysis]
     repro_cmd: str
     is_pareto_optimal: bool = False
+    budget_exhausted: bool = False
+    partial: bool = False
+    error_code: Slot[str] = EMPTY_SLOT
+    coverage_status: str = _CoverageStatus.COMPLETE.value
+    pending_winner_materialization: int = 0
+
+    @property
+    def is_partial(self) -> bool:
+        return self.partial or self.budget_exhausted
+
+    @property
+    def cell_status(self) -> _CellStatus:
+        if self.feasible:
+            return _CellStatus.PARTIAL if self.is_partial else _CellStatus.FEASIBLE
+        if self.is_partial or (
+            self.infeasible_reason.present and self.infeasible_reason.value == SimDomainError.BUDGET_EXHAUSTED.value
+        ):
+            return _CellStatus.BUDGET_EXHAUSTED
+        if self.infeasible_reason.present and self.infeasible_reason.value.startswith(_MODELING_ERROR_PREFIX):
+            return _CellStatus.MODELING_ERROR
+        return _CellStatus.INFEASIBLE
+
+    @property
+    def resolved_domain_outcome(self) -> str:
+        status = self.cell_status
+        if status in {_CellStatus.PARTIAL, _CellStatus.BUDGET_EXHAUSTED}:
+            return DomainOutcome.PARTIAL.value
+        if status is _CellStatus.FEASIBLE:
+            return DomainOutcome.OK.value
+        if status is _CellStatus.MODELING_ERROR:
+            return _CellStatus.MODELING_ERROR.value
+        return DomainOutcome.INFEASIBLE.value
+
+    @property
+    def partial_reason(self) -> str:
+        if self.pending_winner_materialization and self.coverage_status == _CoverageStatus.COMPLETE.value:
+            return "pending_winner_materialization"
+        return self.coverage_status
 
     @property
     def goodput(self) -> Metric[float]:
@@ -760,7 +830,11 @@ class _CeilingPoint:
     def to_wire(self) -> PlainJsonObject:
         return {
             **self.identity_wire(), "winner_mode": self.winner_mode, **self.cell.scenario.to_wire(),
-            "feasible": self.feasible, "infeasible_reason": _nullable(self.infeasible_reason),
+            "status": self.cell_status.value, "feasible": self.feasible,
+            "partial": self.is_partial, "domain_outcome": self.resolved_domain_outcome,
+            "error_code": _nullable(self.error_code), "coverage_status": self.coverage_status,
+            "pending_winner_materialization": self.pending_winner_materialization,
+            "budget_exhausted": self.budget_exhausted, "infeasible_reason": _nullable(self.infeasible_reason),
             "provenance": self.overlay.provenance, "calibration_overlay": self.overlay.to_wire(),
             "parallel": self.parallel.to_wire(), "metrics": self.metrics.to_wire(),
             "memory": self.memory.to_wire(), "efficiency_4d": self.efficiency.to_wire(),
@@ -807,12 +881,75 @@ def _project_cell_point(
     roof = solved.bottleneck_roofline.map(lambda item: replace(item, top_families=item.top_families[:_HIGHLIGHT_LIMIT]))
     # Link capacity is a placement constraint. It is distinct from measured KV transfer demand.
     pd = Slot.of(_PdAnalysis(cell.scenario.ttft_slo_ms)) if cell.deployment_mode != Mode.COLOCATED.value else EMPTY_SLOT
+    coverage_status = solved.coverage_receipt.status
+    cell_partial = (
+        solved.domain_outcome == DomainOutcome.PARTIAL.value
+        or (outcome.present and outcome.value.status == _OutcomeStatus.BUDGET_INCOMPLETE.value)
+        or (not solved.feasible and recommendation.limiting_constraint == SimDomainError.BUDGET_EXHAUSTED.value)
+    )
+    cell_budget_exhausted = (
+        coverage_status in {
+            _CoverageStatus.DEADLINE_EXCEEDED.value,
+            _CoverageStatus.BUDGET_EXHAUSTED.value,
+        }
+        or (outcome.present and outcome.value.status == _OutcomeStatus.BUDGET_INCOMPLETE.value)
+        or (not solved.feasible and recommendation.limiting_constraint == SimDomainError.BUDGET_EXHAUSTED.value)
+        or (solved.publication_status.present and solved.publication_status.value == _CoverageStatus.DEADLINE_EXCEEDED.value)
+    )
+    infeasible_reason: Slot[str] = (
+        EMPTY_SLOT
+        if solved.feasible
+        else Slot.of(
+            SimDomainError.BUDGET_EXHAUSTED.value if cell_partial else recommendation.limiting_constraint
+        )
+    )
+    cell_error_code = (
+        solved.error_code
+        if solved.error_code.present
+        else (Slot.of(SimDomainError.BUDGET_EXHAUSTED.value) if cell_partial else EMPTY_SLOT)
+    )
     return _CeilingPoint(
         cell, recommendation.winner_mode.value_or(cell.deployment_mode), solved.feasible,
-        EMPTY_SLOT if solved.feasible else Slot.of(recommendation.limiting_constraint),
+        infeasible_reason,
         calibration.overlay, parallel, _Metrics(ttft, tpot, output_tps, cluster, prefill_tps, input_tps, batch),
         _CellMemory(solved.capacity_ledger.representative, solved.capacity_ledger.feasible), _Efficiency(roof),
-        pd, solved.repro_cmd,
+        pd, solved.repro_cmd, budget_exhausted=cell_budget_exhausted, partial=cell_partial,
+        error_code=cell_error_code, coverage_status=coverage_status,
+        pending_winner_materialization=solved.pending_winner_materialization,
+    )
+
+
+def _modeling_error_cell_point(
+    cell: _CeilingCell, calibration: _Calibration, exc: ModelingError,
+) -> _CeilingPoint:
+    """Record a single-cell ``ModelingError`` without dropping sibling grid cells."""
+    unobserved_f: Metric[float] = Metric.unobserved()
+    unobserved_i: Metric[int] = Metric.unobserved()
+    metrics = _Metrics(
+        unobserved_f, unobserved_f, unobserved_f, unobserved_f, unobserved_f, unobserved_f, unobserved_i,
+    )
+    pd = Slot.of(_PdAnalysis(cell.scenario.ttft_slo_ms)) if cell.deployment_mode != Mode.COLOCATED.value else EMPTY_SLOT
+    return _CeilingPoint(
+        cell, cell.deployment_mode, False, Slot.of(f"{_MODELING_ERROR_PREFIX}{exc}"),
+        calibration.overlay, _Parallel(), metrics, _CellMemory(EMPTY_SLOT, False),
+        _Efficiency(EMPTY_SLOT), pd, "",
+    )
+
+
+def _diagnostic_error_cell_point(
+    cell: _CeilingCell, calibration: _Calibration, exc: SimDiagnosticError,
+) -> _CeilingPoint:
+    """Record a SKU-specific ``SimDiagnosticError`` on one cell without dropping sibling SKUs."""
+    unobserved_f: Metric[float] = Metric.unobserved()
+    unobserved_i: Metric[int] = Metric.unobserved()
+    metrics = _Metrics(
+        unobserved_f, unobserved_f, unobserved_f, unobserved_f, unobserved_f, unobserved_f, unobserved_i,
+    )
+    pd = Slot.of(_PdAnalysis(cell.scenario.ttft_slo_ms)) if cell.deployment_mode != Mode.COLOCATED.value else EMPTY_SLOT
+    return _CeilingPoint(
+        cell, cell.deployment_mode, False, Slot.of(f"{_MODELING_ERROR_PREFIX}{exc.code}:{exc.reason}"),
+        calibration.overlay, _Parallel(), metrics, _CellMemory(EMPTY_SLOT, False),
+        _Efficiency(EMPTY_SLOT), pd, "", error_code=Slot.of(exc.code),
     )
 
 
@@ -857,9 +994,22 @@ def enrich_pd_vs_colocated_analysis(
         baseline = base.metrics.goodput_output_tps_per_die
         paired = point.metrics.goodput_output_tps_per_die
         ratio = _ratio(paired, baseline) if point.feasible and base.feasible else Metric.not_applicable()
-        recommended = point.feasible and (
-            not base.feasible or (paired.status == baseline.status == Presence.PRESENT.value and paired.value > baseline.value)
-        )
+        base_status = base.cell_status
+        pd_status = point.cell_status
+        if pd_status is not _CellStatus.FEASIBLE:
+            # Unresolved or infeasible PD candidate (partial, budget_exhausted, modeling_error, infeasible):
+            # never emit a definitive PD recommendation.
+            recommended = False
+        elif base_status is _CellStatus.INFEASIBLE:
+            recommended = True
+        elif base_status is _CellStatus.FEASIBLE:
+            recommended = (
+                paired.status == baseline.status == Presence.PRESENT.value
+                and paired.value > baseline.value
+            )
+        else:
+            # Unresolved baseline (modeling_error, budget_exhausted, or partial): never recommend PD.
+            recommended = False
         highlight = _PdComparison(point.cell, baseline, paired, ratio, recommended, pd.headroom, pd.transfer_bound)
         highlights.append(highlight)
         enriched[index] = replace(point, pd_analysis=Slot.of(replace(pd, comparison=Slot.of(highlight))))
@@ -955,6 +1105,15 @@ def compute_sku_comparison_matrix(points: Sequence[_CeilingPoint]) -> tuple[_Sku
     return tuple(matrix)
 
 
+def _point_recommendation_wire(point: _CeilingPoint) -> PlainJsonObject:
+    return {
+        **point.identity_wire(), "parallel": point.parallel.to_wire(),
+        "ttft_ms": _measured(point.metrics.ttft_ms), "tpot_ms": _measured(point.metrics.tpot_ms),
+        "goodput_output_tps_per_die": _measured(point.metrics.goodput_output_tps_per_die),
+        "repro_cmd": point.repro_cmd,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class _AgentBrief:
     model: str
@@ -963,25 +1122,55 @@ class _AgentBrief:
     total_cells: int
     best: Slot[_CeilingPoint]
     frontier_count: int
+    partial_incumbent: Slot[_CeilingPoint] = EMPTY_SLOT
+    completed_cells: int = 0
+    partial_cells: int = 0
+    is_partial: bool = False
+    coverage_status: str = _CoverageStatus.COMPLETE.value
+    error_code: Slot[str] = EMPTY_SLOT
 
     def to_wire(self, pd_rows: list[PlainJsonValue], sku_rows: list[PlainJsonValue]) -> PlainJsonObject:
         recommendation: PlainJsonValue = None
+        incumbent_wire: PlainJsonValue = None
         efficiency: PlainJsonValue = None
         if self.best.present:
             top = self.best.value
-            recommendation = {
-                **top.identity_wire(), "parallel": top.parallel.to_wire(),
-                "ttft_ms": _measured(top.metrics.ttft_ms), "tpot_ms": _measured(top.metrics.tpot_ms),
-                "goodput_output_tps_per_die": _measured(top.metrics.goodput_output_tps_per_die),
-                "repro_cmd": top.repro_cmd,
-            }
+            recommendation = _point_recommendation_wire(top)
             efficiency = top.efficiency.highlight_wire()
+            rec_status = _RecommendationStatus.RESOLVED.value
+        elif self.partial_incumbent.present:
+            inc = self.partial_incumbent.value
+            incumbent_wire = {
+                **_point_recommendation_wire(inc),
+                "status": inc.cell_status.value,
+                "partial": inc.is_partial,
+                "domain_outcome": inc.resolved_domain_outcome,
+                "coverage_status": inc.coverage_status,
+                "partial_reason": inc.partial_reason,
+                "pending_winner_materialization": inc.pending_winner_materialization,
+                "error_code": _nullable(inc.error_code),
+            }
+            efficiency = inc.efficiency.highlight_wire()
+            rec_status = _RecommendationStatus.PARTIAL_UNCONVERGED.value
+        else:
+            rec_status = (
+                _RecommendationStatus.PARTIAL_UNCONVERGED.value
+                if self.is_partial
+                else _RecommendationStatus.NO_FEASIBLE.value
+            )
         pd_items = pd_rows[:_HIGHLIGHT_LIMIT]
         sku_items = sku_rows[:_HIGHLIGHT_LIMIT]
         brief: PlainJsonObject = {
             "schema": CEILING_BRIEF_SCHEMA, "model": self.model, "provenance": self.provenance,
-            "feasible_cells": self.feasible_cells, "total_cells": self.total_cells,
-            "best_recommendation": recommendation, "efficiency_4d": efficiency,
+            "domain_outcome": DomainOutcome.PARTIAL.value if self.is_partial else DomainOutcome.OK.value,
+            "partial": self.is_partial,
+            "recommendation_status": rec_status,
+            "coverage_status": self.coverage_status,
+            "error_code": _nullable(self.error_code),
+            "feasible_cells": self.feasible_cells, "completed_cells": self.completed_cells,
+            "partial_cells": self.partial_cells, "total_cells": self.total_cells,
+            "best_recommendation": recommendation, "partial_incumbent": incumbent_wire,
+            "efficiency_4d": efficiency,
             "pareto_frontier_count": self.frontier_count,
             "pd_vs_colocated_highlights": pd_items, "sku_comparison_highlights": sku_items,
         }
@@ -1000,17 +1189,19 @@ class _AgentBrief:
 
 @dataclass(frozen=True, slots=True)
 class _CeilingCoverageReceipt:
-    """Coverage of the requested grid when the time budget expires."""
+    """Coverage of the requested grid when search coverage is partial or time-bounded."""
 
     total_cells: int
     completed_cells: int
     budget_s: Slot[float]
     elapsed_s: float
+    status: str = _CoverageStatus.PARTIAL_BUDGET_EXCEEDED.value
+    budget_exceeded: bool = True
 
     def to_wire(self) -> PlainJsonObject:
         return {
-            "status": _CoverageStatus.PARTIAL_BUDGET_EXCEEDED.value,
-            "budget_exceeded": True, "budget_s": _nullable(self.budget_s), "elapsed_s": self.elapsed_s,
+            "status": self.status,
+            "budget_exceeded": self.budget_exceeded, "budget_s": _nullable(self.budget_s), "elapsed_s": self.elapsed_s,
             "total_cells": self.total_cells, "completed_cells": self.completed_cells,
         }
 
@@ -1031,6 +1222,26 @@ class _CeilingReport:
     partial_coverage: Slot[_CeilingCoverageReceipt]
     stdout_only: bool
 
+    @property
+    def partial_cells(self) -> int:
+        return sum(1 for point in self.points if point.cell_status is _CellStatus.PARTIAL)
+
+    @property
+    def has_partial_cells(self) -> bool:
+        return any(point.is_partial for point in self.points)
+
+    @property
+    def infeasible_cells(self) -> int:
+        return sum(1 for point in self.points if point.cell_status is _CellStatus.INFEASIBLE)
+
+    @property
+    def errored_cells(self) -> int:
+        return sum(1 for point in self.points if point.cell_status is _CellStatus.MODELING_ERROR)
+
+    @property
+    def budget_exhausted_cells(self) -> int:
+        return sum(1 for point in self.points if point.cell_status is _CellStatus.BUDGET_EXHAUSTED)
+
     def to_wire(self) -> PlainJsonObject:
         pd_rows: list[PlainJsonValue] = [row.to_wire() for row in self.pd_comparisons]
         sku_rows: list[PlainJsonValue] = [row.to_wire() for row in self.sku_comparisons]
@@ -1039,16 +1250,26 @@ class _CeilingReport:
             "solve_mode": self.solve_mode, "skus": list(self.skus), "provenance": self.brief.provenance,
             "calibration_overlay": self.overlay.to_wire(), "total_cells": self.total_cells,
             "completed_cells": len(self.points), "feasible_cells": self.brief.feasible_cells,
+            "partial_cells": self.partial_cells,
+            "infeasible_cells": self.infeasible_cells, "errored_cells": self.errored_cells,
+            "budget_exhausted_cells": self.budget_exhausted_cells,
             "points": [point.to_wire() for point in self.points],
             "pareto_frontier": [group.to_wire(self.points) for group in self.frontier],
             "pd_vs_colocated": pd_rows, "sku_comparison_matrix": sku_rows,
             "agent_brief": self.brief.to_wire(pd_rows, sku_rows),
         }
         if self.partial_coverage.present:
+            cov = self.partial_coverage.value
             payload.update(
-                budget_exceeded=True, domain_outcome=DomainOutcome.PARTIAL.value,
+                budget_exceeded=cov.budget_exceeded, domain_outcome=DomainOutcome.PARTIAL.value,
                 error_code=SimDomainError.BUDGET_EXHAUSTED.value,
-                coverage_receipt=self.partial_coverage.value.to_wire(),
+                coverage_receipt=cov.to_wire(),
+            )
+        elif self.has_partial_cells:
+            payload.update(
+                budget_exceeded=any(point.budget_exhausted for point in self.points),
+                domain_outcome=DomainOutcome.PARTIAL.value,
+                error_code=SimDomainError.BUDGET_EXHAUSTED.value,
             )
         if self.stdout_only:
             payload["artifact_availability"] = "not_published_stdout_only"
@@ -1072,8 +1293,41 @@ def _summarize(
         provenance = "user-calibrated-bundle"
     feasible = [point for point in marked if point.feasible]
     top = min(feasible, key=_CeilingPoint.sort_key, default=None)
+    partial_cells = sum(1 for point in marked if point.cell_status is _CellStatus.PARTIAL)
+    has_partial_cells = any(point.is_partial for point in marked)
+    grid_is_partial = partial_coverage.present or has_partial_cells
+    if top is None:
+        resolved_best: Slot[_CeilingPoint] = EMPTY_SLOT
+        partial_incumbent: Slot[_CeilingPoint] = EMPTY_SLOT
+    elif grid_is_partial or top.is_partial:
+        resolved_best = EMPTY_SLOT
+        partial_incumbent = Slot.of(top)
+    else:
+        resolved_best = Slot.of(top)
+        partial_incumbent = EMPTY_SLOT
+    if partial_coverage.present and partial_coverage.value.budget_exceeded:
+        brief_coverage_status = partial_coverage.value.status
+    elif top is not None and top.is_partial:
+        brief_coverage_status = top.partial_reason
+    elif partial_coverage.present:
+        brief_coverage_status = partial_coverage.value.status
+    elif has_partial_cells:
+        brief_coverage_status = next(point.partial_reason for point in marked if point.is_partial)
+    else:
+        brief_coverage_status = _CoverageStatus.COMPLETE.value
+    brief_error_code: Slot[str] = (
+        (
+            top.error_code
+            if top is not None and top.error_code.present
+            else Slot.of(SimDomainError.BUDGET_EXHAUSTED.value)
+        )
+        if grid_is_partial
+        else EMPTY_SLOT
+    )
     brief = _AgentBrief(
-        model, provenance, len(feasible), total_cells, _optional(top), sum(len(group.indices) for group in frontier),
+        model, provenance, len(feasible), total_cells, resolved_best, sum(len(group.indices) for group in frontier),
+        partial_incumbent=partial_incumbent, completed_cells=len(marked), partial_cells=partial_cells,
+        is_partial=grid_is_partial, coverage_status=brief_coverage_status, error_code=brief_error_code,
     )
     return _CeilingReport(
         model, requested_mode, solve_mode, tuple(skus), overlay, total_cells, marked, frontier, pd, matrix, brief,
@@ -1081,13 +1335,37 @@ def _summarize(
     )
 
 
+def _render_md_cell_status(point: _CeilingPoint) -> str:
+    status = point.cell_status
+    if status is _CellStatus.FEASIBLE:
+        return "YES"
+    if status is _CellStatus.PARTIAL:
+        return f"PARTIAL ({point.partial_reason})"
+    if status is _CellStatus.BUDGET_EXHAUSTED:
+        return SimDomainError.BUDGET_EXHAUSTED.value
+    if status is _CellStatus.MODELING_ERROR:
+        return f"ERROR ({point.infeasible_reason.value})"
+    return f"INFEASIBLE ({point.infeasible_reason.value})"
+
+
 def _render_ceiling_output(report: _CeilingReport, *, fmt: RenderFormat) -> str:
     prov = report.brief.provenance
-    badge = f"[SKU:{','.join(report.skus)} | {prov} | feasible={report.brief.feasible_cells}/{len(report.points)}]"
+    badge_parts = [f"SKU:{','.join(report.skus)}", prov, f"feasible={report.brief.feasible_cells}/{len(report.points)}"]
+    if report.partial_cells:
+        badge_parts.append(f"partial={report.partial_cells}")
+    if report.infeasible_cells:
+        badge_parts.append(f"infeasible={report.infeasible_cells}")
+    if report.errored_cells:
+        badge_parts.append(f"errored={report.errored_cells}")
+    if report.budget_exhausted_cells:
+        badge_parts.append(f"budget_exhausted={report.budget_exhausted_cells}")
+    badge = f"[{' | '.join(badge_parts)}]"
     lines = [badge]
     if report.partial_coverage.present:
         coverage = report.partial_coverage.value
         lines.append(f"{SimDomainError.BUDGET_EXHAUSTED.value} | completed {coverage.completed_cells}/{coverage.total_cells}")
+    elif report.has_partial_cells:
+        lines.append(f"{SimDomainError.BUDGET_EXHAUSTED.value} | completed {len(report.points)}/{report.total_cells}")
     if fmt == OutputFormat.MARKDOWN.value:
         lines.extend([
             "",
@@ -1103,7 +1381,7 @@ def _render_ceiling_output(report: _CeilingReport, *, fmt: RenderFormat) -> str:
             lines.append(
                 f"| {cell.sku} | {cell.num_devices} | {cell.deployment_mode} | "
                 f"{cell.scenario.prompt_tokens}:{cell.scenario.output_tokens} | "
-                f"{'YES' if point.feasible else point.infeasible_reason.value} | "
+                f"{_render_md_cell_status(point)} | "
                 f"{_fmt_num(metrics.ttft_ms)} | {_fmt_num(metrics.tpot_ms)} | "
                 f"{_fmt_num(metrics.goodput_output_tps_per_die)} | "
                 f"{_fmt_num(efficiency.cube_mfu, 3)} | {_fmt_num(efficiency.mbu, 3)} | "
@@ -1156,12 +1434,24 @@ def _render_ceiling_output(report: _CeilingReport, *, fmt: RenderFormat) -> str:
             f"ctx={cell.scenario.prompt_tokens}:{cell.scenario.output_tokens}"
         )
         star = " [PARETO]" if point.is_pareto_optimal else ""
-        if point.feasible:
+        status = point.cell_status
+        if status is _CellStatus.FEASIBLE:
             lines.append(
                 f"{prefix} ttft={_fmt_num(metrics.ttft_ms)}ms tpot={_fmt_num(metrics.tpot_ms)}ms "
                 f"out={_fmt_num(metrics.goodput_output_tps_per_die)}tok/s/die "
                 f"mfu={_fmt_num(efficiency.cube_mfu, 3)} mbu={_fmt_num(efficiency.mbu, 3)}{star}"
             )
+        elif status is _CellStatus.PARTIAL:
+            lines.append(
+                f"{prefix} PARTIAL ({point.partial_reason}) "
+                f"ttft={_fmt_num(metrics.ttft_ms)}ms tpot={_fmt_num(metrics.tpot_ms)}ms "
+                f"out={_fmt_num(metrics.goodput_output_tps_per_die)}tok/s/die "
+                f"mfu={_fmt_num(efficiency.cube_mfu, 3)} mbu={_fmt_num(efficiency.mbu, 3)}{star}"
+            )
+        elif status is _CellStatus.BUDGET_EXHAUSTED:
+            lines.append(f"{prefix} {SimDomainError.BUDGET_EXHAUSTED.value} (search budget expired before convergence)")
+        elif status is _CellStatus.MODELING_ERROR:
+            lines.append(f"{prefix} MODELING_ERROR ({point.infeasible_reason.value})")
         else:
             lines.append(f"{prefix} INFEASIBLE ({point.infeasible_reason.value})")
     if len(lines) > ONE_SCREEN_MAX_LINES:
@@ -1297,7 +1587,19 @@ def _evaluate_cell(
         max_sequences_per_dp=_nullable(request.max_sequences), mode=request.solve_mode, budget_s=remaining,
         primitive_table=_nullable(calibration.table), admission_mode=_resolve_admission_mode(request.tier),
     )
-    return _project_cell_point(cell, calibration, solved), solved.coverage_receipt.status == _CoverageStatus.DEADLINE_EXCEEDED.value
+    point = _project_cell_point(cell, calibration, solved)
+    return point, point.budget_exhausted
+
+
+def _finalize_ceiling_outcome(report: _CeilingReport, *, fmt: RenderFormat) -> CeilingEvaluationOutcome:
+    payload = report.to_wire()
+    rendered = format_json_document(payload) if fmt == OutputFormat.JSON.value else _render_ceiling_output(report, fmt=fmt)
+    if report.partial_coverage.present or report.has_partial_cells:
+        return CeilingEvaluationOutcome(
+            payload=payload, rendered=rendered, exit_code=ExitCode.DOMAIN_GATE_3,
+            domain_error_code=SimDomainError.BUDGET_EXHAUSTED.value,
+        )
+    return CeilingEvaluationOutcome(payload=payload, rendered=rendered)
 
 
 def run_ceiling_command(args: SimCliArgs) -> CeilingEvaluationOutcome:
@@ -1311,6 +1613,9 @@ def run_ceiling_command(args: SimCliArgs) -> CeilingEvaluationOutcome:
     started = time.monotonic()
     budget_exceeded = False
     points: list[_CeilingPoint] = []
+    cell_errors: list[tuple[_CeilingCell, ModelingError | SimDiagnosticError]] = []
+    multi_cell = len(request.cells) > 1
+    multi_sku = len(request.skus) > 1
     for cell in request.cells:
         remaining = None
         if args.budget_s is not None:
@@ -1325,39 +1630,62 @@ def run_ceiling_command(args: SimCliArgs) -> CeilingEvaluationOutcome:
                 raise
             budget_exceeded = True
             break
+        except SimDiagnosticError as exc:
+            if exc.code not in _SKU_ISOLATABLE_DIAGNOSTIC_CODES or not multi_sku:
+                raise
+            cell_errors.append((cell, exc))
+            points.append(_diagnostic_error_cell_point(cell, cal_by_sku[cell.sku], exc))
+            continue
         except ModelingError as exc:
-            raise invalid_value_error(
-                "model", request.model.label, reason=f"Ceiling solve failed for {cell.sku}/{cell.deployment_mode}: {exc}",
-                suggested_fix="Verify model ID/config, SKU, and options.", code="SIM_CEILING_SOLVE_FAILED",
-            ) from exc
+            if not multi_cell:
+                raise invalid_value_error(
+                    "model", request.model.label, reason=f"Ceiling solve failed for {cell.sku}/{cell.deployment_mode}: {exc}",
+                    suggested_fix="Verify model ID/config, SKU, and options.", code="SIM_CEILING_SOLVE_FAILED",
+                ) from exc
+            cell_errors.append((cell, exc))
+            points.append(_modeling_error_cell_point(cell, cal_by_sku[cell.sku], exc))
+            continue
         points.append(point)
         if expired:
             budget_exceeded = True
             break
+    if cell_errors and len(cell_errors) == len(request.cells):
+        first_cell, first_exc = cell_errors[0]
+        if isinstance(first_exc, SimDiagnosticError):
+            raise first_exc
+        raise invalid_value_error(
+            "model", request.model.label,
+            reason=(
+                f"Ceiling solve failed for all {len(request.cells)} cells "
+                f"(first: {first_cell.sku}/{first_cell.deployment_mode}: {first_exc})"
+            ),
+            suggested_fix="Verify model ID/config, SKU, and options.", code="SIM_CEILING_SOLVE_FAILED",
+        ) from first_exc
 
+    any_partial = budget_exceeded or any(point.is_partial for point in points)
     partial_coverage: Slot[_CeilingCoverageReceipt] = EMPTY_SLOT
-    if budget_exceeded:
+    if any_partial:
+        partial_status = (
+            _CoverageStatus.PARTIAL_BUDGET_EXCEEDED.value
+            if budget_exceeded
+            else _CoverageStatus.PARTIAL_COVERAGE.value
+        )
         partial_coverage = Slot.of(_CeilingCoverageReceipt(
             len(request.cells), len(points), _optional(args.budget_s), time.monotonic() - started,
+            status=partial_status, budget_exceeded=budget_exceeded,
         ))
     report = _summarize(
         model=request.model.label, requested_mode=request.requested_mode, solve_mode=request.solve_mode,
         skus=request.skus, calibrations=tuple(cal_by_sku.values()), total_cells=len(request.cells),
         points=points, partial_coverage=partial_coverage, stdout_only=args.stdout_only,
     )
-    payload = report.to_wire()
+    outcome = _finalize_ceiling_outcome(report, fmt=fmt)
     if args.agent_brief_out is not None and not args.stdout_only:
         atomic_write_text(
             Path(args.agent_brief_out).expanduser(),
-            json.dumps(payload["agent_brief"], indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n",
+            json.dumps(outcome.payload["agent_brief"], indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n",
         )
-    rendered = format_json_document(payload) if fmt == OutputFormat.JSON.value else _render_ceiling_output(report, fmt=fmt)
-    if report.partial_coverage.present:
-        return CeilingEvaluationOutcome(
-            payload=payload, rendered=rendered, exit_code=ExitCode.DOMAIN_GATE_3,
-            domain_error_code=SimDomainError.BUDGET_EXHAUSTED.value,
-        )
-    return CeilingEvaluationOutcome(payload=payload, rendered=rendered)
+    return outcome
 
 
 __all__ = [

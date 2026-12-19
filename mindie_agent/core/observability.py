@@ -21,20 +21,20 @@
 from __future__ import annotations
 
 import io
-import logging
 import os
 import sys
 import threading
 import time
-import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from mindie_agent.core.outcome import EffectState, OutcomeState
-from mindie_agent.core.result import DegradedReason
+
+if TYPE_CHECKING:
+    from mindie_agent.core.result import DegradedReason
 
 __all__ = (
     "DiagnosticSink",
@@ -59,8 +59,6 @@ __all__ = (
     "start_span",
     "trace_operation",
 )
-
-_LOGGER = logging.getLogger(__name__)
 
 DiagnosticSink = Callable[[str, str, tuple[tuple[str, str], ...]], None]
 
@@ -207,13 +205,13 @@ class OpTraceCollector:
         component: str = "",
         fallback_used: str = "",
     ) -> None:
-        if isinstance(code, DegradedReason):
-            token_code = code.code
-            token_detail = f"{code.fallback_used}:{code.original_error}" if code.fallback_used else code.original_error
-        else:
-            token_code = str(code)
+        if isinstance(code, str):
+            token_code = code
             parts = [p for p in (component, fallback_used, detail) if p]
             token_detail = ":".join(parts)
+        else:
+            token_code = code.code
+            token_detail = f"{code.fallback_used}:{code.original_error}" if code.fallback_used else code.original_error
         with self._lock:
             self.degraded_reasons.append((token_code, token_detail))
 
@@ -292,7 +290,7 @@ _SPAN_OUTCOME_OVERRIDE: ContextVar[list[OutcomeState] | None] = ContextVar(
 
 def generate_op_id() -> str:
     """Generate a compact, collision-resistant operation identifier."""
-    return f"op_{uuid.uuid4().hex[:16]}"
+    return f"op_{os.urandom(8).hex()}"
 
 
 def _exception_attribute(exc: BaseException, name: str) -> object:
@@ -397,7 +395,9 @@ def emit_event(event_kind: str, op_id: str, fields: Sequence[tuple[str, str]] = 
     try:
         sink(event_kind, op_id, normalized)
     except Exception as exc:
-        _LOGGER.warning("diagnostic_sink_failed: %s", type(exc).__name__)
+        import logging
+
+        logging.getLogger(__name__).warning("diagnostic_sink_failed: %s", type(exc).__name__)
         return
 
 
@@ -408,7 +408,9 @@ def _flush_trace_snapshot(snapshot: OpTraceSnapshot) -> None:
     try:
         sink(snapshot)
     except Exception as exc:
-        _LOGGER.warning("trace_sink_failed: %s", type(exc).__name__)
+        import logging
+
+        logging.getLogger(__name__).warning("trace_sink_failed: %s", type(exc).__name__)
         return
 
 

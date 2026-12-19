@@ -47,8 +47,12 @@ from mindie_agent.sim.agent import (
     SweepResult,
     compare,
     explain,
-    predict,
     reconcile,
+)
+from mindie_agent.sim.agent.api import (
+    predict_comparison_baseline,
+    predict_service_summary,
+    predict_step_summary,
 )
 from mindie_agent.sim.backends.ascend import profile as ascend_profile
 from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
@@ -67,7 +71,6 @@ from mindie_agent.sim.model_catalog import (
     MODEL_ALIASES,
     load_model,
 )
-from mindie_agent.sim.prediction.runtime.accel_loader import cached_library_ready
 from mindie_agent.sim.primitives import load_primitives
 from mindie_agent.sim.reconciliation.ruler import require_reconciliation_runtime
 from mindie_agent.sim.resolve.contracts import AscendProfileFields
@@ -82,6 +85,7 @@ from mindie_agent.sim.spec.diagnostics import invalid_value_error
 from mindie_agent.sim.spec.override_codec import apply_spec_overrides, parse_graph_mode
 from mindie_agent.sim.spec.overrides import resolve_or
 from mindie_agent.sim.spec.validation import CANONICAL_QUANT_PRESETS
+from mindie_agent.sim.sweep.engine import c11_backend_active
 from mindie_agent.sim.sweep.mapreduce import (
     BoundedMapPool,
     MapResult,
@@ -194,14 +198,13 @@ def run_predict(args: SimCliArgs) -> CliCommandOutput:
     spec, receipt = build_spec_and_receipt(args)
     fmt = _render_fmt(args)
     if args.service:
-        svc_pred = predict(spec, mode="service", kv_pool_num_blocks=args.kv_pool_num_blocks)
+        svc_pred = predict_service_summary(spec, kv_pool_num_blocks=args.kv_pool_num_blocks)
         payload, rendered = render_service_prediction(svc_pred, fmt=fmt, receipt=receipt)
         return CliCommandOutput(command="predict", payload=payload, rendered=rendered)
     request = build_step_request(args, spec)
-    step_pred = predict(
+    step_pred = predict_step_summary(
         spec,
         request=request,
-        mode="step",
         kv_pool_num_blocks=args.kv_pool_num_blocks,
     )
     payload, rendered = render_step_prediction(step_pred, fmt=fmt, receipt=receipt)
@@ -214,10 +217,9 @@ def run_compare(args: SimCliArgs) -> CliCommandOutput:
     request = build_step_request(args, spec)
     interventions = parse_interventions(args)
     fmt = _render_fmt(args)
-    baseline = predict(
+    baseline = predict_comparison_baseline(
         spec,
         request=request,
-        mode="step",
         kv_pool_num_blocks=args.kv_pool_num_blocks,
     )
     comparison = compare(
@@ -453,14 +455,13 @@ class _SweepProgress(dfx_progress.SimHeartbeatEmitter):
 def _eval_sweep_task(task: _SweepTask) -> SweepPoint:
     try:
         if task.mode is SweepMode.SERVICE:
-            pred: StepPrediction | ServicePrediction = predict(
-                task.spec, mode="service", kv_pool_num_blocks=task.kv_pool_num_blocks,
+            pred: StepPrediction | ServicePrediction = predict_service_summary(
+                task.spec, kv_pool_num_blocks=task.kv_pool_num_blocks,
             )
         else:
-            pred = predict(
+            pred = predict_step_summary(
                 task.spec,
                 request=task.request,
-                mode="step",
                 kv_pool_num_blocks=task.kv_pool_num_blocks,
             )
     except (ModelingError, ValueError, RuntimeError, LookupError, ArithmeticError) as exc:
@@ -473,8 +474,6 @@ def _completed_point(label: str, pred: StepPrediction | ServicePrediction) -> Sw
     if isinstance(pred, ServicePrediction):
         fits = fits and all(step is None or step.memory.fits_hbm for step in (pred.prefill_step, pred.decode_step))
         pred = replace(pred, prefill_step=None, decode_step=None)
-    else:
-        pred = pred.summary()
     if not fits:
         return SweepPoint(label, pred.spec_digest, _PointStatus.INFEASIBLE_MEMORY.value, pred, "hbm_capacity_exceeded")
     return SweepPoint(label, pred.spec_digest, _PointStatus.OK.value, pred)
@@ -575,7 +574,7 @@ def run_sweep(args: SimCliArgs) -> CliCommandOutput:
             suggested_fix="Provide a positive --budget-s value.",
             code="SIM_CLI_INVALID_BUDGET",
         )
-    c11_active = cached_library_ready()
+    c11_active = c11_backend_active()
     try:
         workers = resolve_parallel_workers(
             args.jobs,

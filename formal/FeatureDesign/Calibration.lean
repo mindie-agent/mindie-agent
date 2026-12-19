@@ -120,7 +120,8 @@ theorem p23_segment_mono {m c : Rates} (rates : SlowerRates m c) (w : Work)
   have hc := rates.link
   have hh : ns (amount w 1) (min (m.getD 1 0) a) ≤ ns (amount w 1) (min (c.getD 1 0) b) :=
     charge_mono (Nat.le_refl _) (by omega) (by omega)
-  omega
+  exact Nat.max_le.mpr ⟨Nat.le_trans (Nat.add_le_add hh delay) (Nat.le_max_left ..),
+    Nat.le_trans wall (Nat.le_max_right ..)⟩
 
 theorem p24_dispatch_mono {a b x y : Nat} (h : a ≤ b) (delay : x ≤ y) :
     a ≤ a+x ∧ a+x ≤ b+y := ⟨by omega, Nat.add_le_add h delay⟩
@@ -233,7 +234,7 @@ theorem cross_regime_hull (hard mid sameShapeTail outerTail : Nat)
   omega
 
 theorem no_false_pruning (q : Demand) (split capacity oldTail newTail oldGap newGap : Bool)
-    (tokens : Rat) (o : CalibrationOverlay) (work : Nat → Work) (r : Rates)
+    (tokens : Tails.Rat) (o : CalibrationOverlay) (work : Nat → Work) (r : Rates)
     (cost : Nat → Nat) (p d : Tree) :
     let passes := fun f => capacity && fits q split tokens (p.run f cost) (d.run f cost)
     verdict (passes (empirical o work r 0)) newTail newGap = 0 ↔

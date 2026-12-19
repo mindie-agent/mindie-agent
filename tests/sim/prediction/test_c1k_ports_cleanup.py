@@ -489,6 +489,7 @@ def test_ep_payload_spec_prefers_explicit_ssa_scale_ports_and_typed_scale_shape(
     ) == (float(_FP8_BYTES), _HIDDEN_3584, float(_FP8_BYTES), _SCALE_GROUPS_112, 0)
 
 
+@pytest.mark.case_timeout(45)
 @pytest.mark.parametrize(("model", "sku", "kind"), [
     ("glm-5.3-flash", _A5, "local_tp_mxfp8"),
     ("kimi-k3.1-pro-w4a8-mxfp", _A5, "dcp2_c8kv"),

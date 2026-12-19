@@ -91,6 +91,8 @@ def _service(
     solo = 0
     if isinstance(task.origin, LeafStageSpec) and task.origin.stage_role is not StageRole.RANK_READY_SKEW:
         solo = floor(min(task.latency_ms, task.origin.latency_ms) * NS_PER_MS)
+    if not task.demand:
+        return solo, solo
     read_ns = 0
     caps, placements = dict(task.caps), dict(task.placement)
     for row, demand in task.demand:
@@ -148,8 +150,13 @@ def _intrinsic_costs(inputs: BoundInputs, keys: frozenset[OccurrenceKey]) -> dic
                     cost.issue_ns = max(cost.issue_ns, floor(amount * NS_PER_MS / resources[name].rate))
             continue
         solo, reads = _service(cost, task, resources, buses)
-        solo += max((p[1] for p in parents if p[0] == key), default=0)
-        reads += max((p[2] for p in parents if p[0] == key), default=0)
+        prior_solo = prior_reads = 0
+        for parent, prior, with_reads in parents:
+            if parent == key:
+                prior_solo = max(prior_solo, prior)
+                prior_reads = max(prior_reads, with_reads)
+        solo += prior_solo
+        reads += prior_reads
         chains[task.sequence] = key, solo, reads
         cost.solo_ns = max(cost.solo_ns, solo)
         cost.with_reads_ns = max(cost.with_reads_ns, reads)

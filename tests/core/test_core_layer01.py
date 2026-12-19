@@ -200,6 +200,21 @@ FROZEN_API_EXPORTS: dict[str, set[str]] = {
         "read_consent",
         "write_consent",
     },
+    "elf64": {
+        "ASCEND_META_PREFIX",
+        "DEVICE_ELF_MACHINE",
+        "HOST_ELF_MACHINES",
+        "MAX_ELF_BYTES",
+        "ElfInfo",
+        "ElfKind",
+        "ElfProgramSegment",
+        "ElfSection",
+        "ElfSymbol",
+        "classify_elf64_target",
+        "parse_elf64",
+        "parse_elf64_symbols",
+        "peek_elf64_header",
+    },
 }
 
 
@@ -1068,7 +1083,7 @@ def test_core_api_ast_frozen_export_completeness() -> None:
                     all_values = set(ast.literal_eval(node.value))
     expected_union = set().union(*FROZEN_API_EXPORTS.values())
     assert all_values == expected_union
-    assert len(expected_union) == 131
+    assert len(expected_union) == 144
     for forbidden_lazy in ("cli_kit", "net", "dfx_trace"):
         assert forbidden_lazy not in imported_by_mod
 

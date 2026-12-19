@@ -90,12 +90,22 @@ def test_standard_vocab_lookup_mask_and_sum(
             assert "embedding.mask" not in names
             assert "embedding_allreduce" not in names
             continue
-        assert names[start:start + 3] == ["embedding", "embedding.mask", "embedding_allreduce"]
-        assert names.count("embedding.mask") == 1
-        masked, reduction = kernels[start + 1:start + 3]
+        if sku == _A5:
+            assert names[start:start + 4] == [
+                "embedding", "embedding.mask", "embedding_allreduce.aicpu_comm", "embedding_allreduce",
+            ]
+            assert names.count("embedding.mask") == 1
+            masked, aicpu_launch, reduction = kernels[start + 1:start + 4]
+            assert aicpu_launch.abi_binding.device_kernel_expansion == ("HcclLaunchAicpuKernel",)
+            expected_allreduce = ("hcom_allReduce_AicpuKernel",)
+        else:
+            assert names[start:start + 3] == ["embedding", "embedding.mask", "embedding_allreduce"]
+            assert names.count("embedding.mask") == 1
+            masked, reduction = kernels[start + 1:start + 3]
+            expected_allreduce = ("hcom_allReduce_",)
         assert masked.abi_binding.aclnn_symbol == symbols.InplaceMaskedFillScalar
         assert masked.abi_binding.device_kernel_expansion == ("MaskedFill",)
-        assert reduction.abi_binding.device_kernel_expansion == ("hcom_allReduce_",)
+        assert reduction.abi_binding.device_kernel_expansion == expected_allreduce
         assert masked.data_deps == ("embedding",)
         assert reduction.data_deps == ("embedding.mask",)
         payload, mask, scalar = masked.input_ports

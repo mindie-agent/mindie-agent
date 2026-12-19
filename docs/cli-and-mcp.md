@@ -146,17 +146,17 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 | `mindie remote` | `auth (setup\|status\|forget)`、`probe`、`artifact (manifest\|pull\|push)`、`validate`、`read`、`write`、`edit`、`apply-patch`、`glob`、`grep`、`ls`、`bash`、`job`（支持 `--host-only` / `--container <name>`） | SSH 免密配置、流式大文件产物传输及全套远端文件/命令/后台作业原语（支持显式切换裸宿主机或指定容器） |
 | `mindie host` | `add \| list \| show \| remove \| set-default \| auth \| mesh \| migrate` | 管理远端昇腾机器清单（`machines.json`）、建立多机并行 SSH 互通网格、迁移旧版配置 |
 | `mindie probe` | `[alias]`、`--all`、`--refresh`、`--timeout`、`--json` | 并发探测集群 NPU 型号（A2 / A3 双 Die / A5）、HBM 余量与驱动状态 |
-| `mindie container` | `list \| create \| bind \| inspect \| remove`（`--framework vllm-ascend\|mindie\|mindie-sd\|xllm\|generic`、`--mount/-v`、`--no-bind`、`--device-ids`、`--shm-size`） | 一键列出、创建（默认 `--privileged` 并自动挂载昇腾驱动/固件/工具链）、复用或绑定昇腾开发容器（`--no-bind` 保持默认路由不变） |
-| `mindie lease` | `acquire \| status [--all] \| list \| heartbeat \| release \| run [--service-port auto[:N] --wait S] \| compile \| gang \| reclaim`（`--host-state-dir`） | 通过无守护进程设备租约队列（`HostQueue`）申请单机 NPU（伙伴防碎片选卡 + 多端口独占分配 `--service-port auto[:N]`）、零卡编译槽位或多机 Gang 协同租约；`status` 默认仅返活跃/排队租约（`--all` 查看历史）；实行三级健康准入策略（`OK > Warning > Alarm` 优先排序准入，`Critical/Fault/Error/Offline` 强制拒收）并拦截非正 TTL |
+| `mindie container` | `list \| create \| bind \| unbind \| inspect \| remove`（`--framework vllm-ascend\|mindie\|mindie-sd\|xllm\|generic`、`--mount/-v`、`--no-bind`、`--device-ids`、`--shm-size`） | 一键列出、创建（默认 `--privileged` 并自动挂载昇腾驱动/固件/工具链）、复用、绑定或解绑昇腾开发容器（`--no-bind` 保持默认路由不变） |
+| `mindie lease` | `acquire \| status [--all] \| list [--host H] [--all\|--include-expired\|--active-only] \| heartbeat \| renew \| release \| run [--service-port auto[:N] --wait S] \| compile \| gang \| reclaim`（`--host-state-dir`） | 通过无守护进程设备租约队列（`HostQueue`）申请单机 NPU（伙伴防碎片选卡 + 多端口独占分配 `--service-port auto[:N]`）、零卡编译槽位或多机 Gang 协同租约；`status` 与 `list` 默认隐藏已释放/已过期历史（`--all` 查看完整历史，`list --include-expired` 附带已过期项且均准确标为 `expired`）；实行三级健康准入策略（`OK > Warning > Alarm` 优先排序准入，`Critical/Fault/Error/Offline` 强制拒收）并拦截非正 TTL |
 
 ### 3. 四级工程知识库、预检与零上下文故障诊断
 
 | 命令（含短别名） | 子动作与核心参数 | 用途说明 |
 | --- | --- | --- |
 | `mindie kb`<br/>*(别名 `knowledge`)* | `query \| explain \| distill \| sync \| publish \| redact \| lint \| publication-check \| doctor \| index` | 本地检索、精读、经验提炼入库、离线语料同步、双重脱敏扫描与社区 PR 发布 |
-| `mindie check` | `checkpoint \| env \| preflight`（`--json`、`--schema`） | **零 NPU 占用**上线前预检：8 字节 `safetensors` 头极速扫描（断片、HBM 预算、MoE 假量化、32B 对齐）与环境变量/`/dev/shm/hccl*` 检查 |
-| `mindie dbg`<br/>*(别名 `debug`, `debugger`)* | `decode-code \| triage \| slim-moe \| compare-traces \| watch` | 秒级解码 CANN/RTS 错误码、远端原地单遍 `O(1)` 内存流式分诊 `plog`、MoE 模型裁剪与精度追踪对比 |
-| `mindie diag`<br/>*(别名 `diagnostics`)* | `status \| bundle \| report \| prune \| trace \| slow` | 查看本地故障环与发件箱状态、导出 `<= 1 MiB` 脱敏离线诊断包、显式上报问题或查看慢操作瀑布流 |
+| `mindie check` | `checkpoint \| env \| comm \| fabric \| preflight`（`--json`、`--schema`） | **零 NPU 占用**上线前预检：8 字节 `safetensors` 头极速扫描（断片、HBM 预算、MoE 假量化、32B 对齐）、环境变量/`/dev/shm/hccl*`、通信与 Ascend 950 物理互联检查 |
+| `mindie dbg`<br/>*(别名 `debug`, `debugger`)* | `decode-code \| triage \| exception \| sanitize \| slim-moe \| precision \| compare-traces \| aclgraph \| capsule \| memory \| watchpoint \| watch` | 秒级解码 CANN/RTS 错误码、远端原地单遍 `O(1)` 内存流式分诊 `plog`、`507015`/`507035` 设备故障 PC 符号化（`exception`）、超时隔离 `mssanitizer`/`npu-check` 规范报告采集（`sanitize`）、MoE 模型裁剪、精度与存储别名对比、ACLGraph 捕获/回放审查与 Safe Capsule 封装 |
+| `mindie diag`<br/>*(别名 `diagnostics`)* | `status \| outbox \| bundle \| report \| prune \| trace \| slow` | 查看本地故障环与发件箱状态、导出 `<= 1 MiB` 脱敏离线诊断包、显式上报问题或查看慢操作瀑布流 |
 | `mindie dfx` | `status` | 实时查看长时间运行的仿真或剖析任务心跳、阶段进度与卡顿诊断 |
 
 ### 4. 因果性能仿真、原地流式剖析与实验编排
@@ -164,9 +164,9 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 | 领域 | 命令（含短别名） | 子动作与核心参数 | 用途说明 |
 | --- | --- | --- | --- |
 | **Simulator** | `mindie sim` | `explain \| predict \| compare \| reconcile \| sweep \| catalog \| calibrate \| ceiling \| formula-score` | 纯 CPU **单图主权因果性能仿真**（51 份架构 JSON + 90 条权重档案 + 5 类工作负载画像）：统一 `--from-script`（`from_launch()`）、`--format text\|md\|json`、`--out` 原子写入、`--json`、`--stdout-only`、`--schema`、结构化 `SimDiagnosticError`、有序 Trace 对账与无状态多 SKU/PD 帕累托 `ceiling` 求解 |
-| **MegaKernel** | `mindie kernel` | `scaffold \| init \| check \| build \| diagnose \| sanitize \| verify \| overlay` | 模型与真实 Trace 驱动的 MegaKernel 工单生成、洁净室算子模板初始化、Direct-ELF/共享库/5-PIPE 消融构建、设备故障 PC 符号化与 BIU 诊断、超时隔离 `mssanitizer` 检查、通用/ELF 晋级门禁与零侵入符号链接 Overlay 组合校验 |
-| **Profiler** | `mindie profiler`（`prof`） | `capture \| analyze \| compare \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| export-raw \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | 受控 `msprof` / `torch_npu` 稳态采集、**远端原地只读流式剖析**（`sql` 强制单条只读 `SELECT/WITH/EXPLAIN/VALUES` 且越限报错）、全量 56 模型 `export-sim-case`、P15/P18 与 L0 算子微基准及免头文件算子 ABI 查询 |
-| **Experiment** | `mindie exp` | `init \| task \| journal \| propose \| screen-import \| gate \| record \| status \| export \| verify \| promote-to-kb` | 科学优化实验账本：多岛屿假设搜索树（`journal` 含前提证伪自动重开与 Critic 收尾评审）、源码指纹去重、仿真预筛导入、四阶段 AB/BA 统计门禁与一键升格知识库 |
+| **MegaKernel** | `mindie kernel` | `scaffold \| init \| tile-solve \| check \| build \| jit \| comm-fusion \| verify \| overlay` | 模型与真实 Trace 驱动的 MegaKernel 工单生成、洁净室算子模板初始化（含 `TileLang` GEMM 模板）、纯 Python AISS 风格 SRAM/同步/Split-K 分块求解（`tile-solve`）、显式规范 SKU 与 `purpose` 隔离的 Direct-ELF/共享库/5-PIPE 消融构建与离线编译日志诊断（`build --explain-log`）、同进程 `A -> B -> A` 变体热切换会话与能力探测（`jit`）、双 Die `UBMEM`/`URMA`/`HCOMM` 能力探测、`U(s,r)` 路由守恒与槽/信用状态机协议及交叠实测（`comm-fusion`）、通用/ELF 晋级门禁（支持 `--sanitizer-report` / `--require-sanitizer` 跨镜像校验）与零侵入符号链接 Overlay 组合校验 |
+| **Profiler** | `mindie profiler`（`prof`） | `capture \| analyze \| compare \| reconcile \| inventory \| export-sim-case \| doctor \| correlate \| comm \| advisor \| sql \| kernels \| op-pipe \| export-raw \| build-shim \| inspect-op \| inspect-op-abi \| fabric-probe \| aclgraph \| version \| bench` | 受控 `msprof` / `torch_npu` 稳态采集、**远端原地只读流式剖析**（含 `op-pipe` 算子管线 BIU/`.npu-rep`/24B&32B 周期环/有符号 5-PIPE 消融剖析与隔离采集，`sql` 强制单条只读 `SELECT/WITH/EXPLAIN/VALUES` 且越限报错）、全量 56 模型 `export-sim-case`、P15/P18 与 L0 算子微基准及免头文件算子 ABI 查询 |
+| **Experiment** | `mindie exp` | `init \| task (plan\|add\|next\|claim\|renew\|requeue\|submit\|list\|recover) \| journal (add\|update\|list\|invalidate\|frontier\|critic) \| factor-contrast (factors\|record\|list\|show\|serving-accept) \| propose \| screen-import \| gate \| record \| list \| evaluate \| compare \| promote \| rollback \| status \| campaign \| export \| verify \| promote-to-kb` | 科学优化实验账本：多岛屿假设搜索树（`journal` 支持强类型指标单位/方向/负载分组、`compile_only`/三决策与 `fast_track`/`core_codesign` 角色追踪、前提证伪自动重开与带 `--expected-journal-rev` 防并发改写的 Critic 收尾评审）、三类实验严格隔离（`record` 显式区分 `--build-purpose` 与 `--experiment-class`，`pipe_drop`/`debug_trace` 诊断禁止晋级；`factor-contrast` 提供 `factors`/`record`/`list`/`show`/`serving-accept` 五个叶子命令，以 `--expected-journal-rev` 同事务绑定单因子 `F` vs `F-i` 对照与服务级 AB/BA+回滚验收，并在 `promote` 上以 `--promotion-scope unit_op\|serving`、`--require-serving-acceptance`、`--baseline`/`--baseline-exp-id`、`--launch-cmd-sha256`、`--workload-digest`、`--overlay-sha256` 与 `--evidence-rev` 强绑定当前比较身份）、可重算同源 JIT 源码指纹、仿真预筛导入、四阶段 AB/BA 统计门禁与一键升格知识库 |
 | **Workflow** | `mindie workflow`（`wf`） | `calibrate-stack` 与 `status \| list \| inspect \| resume \| reconcile \| abort` | 基于 SQLite 持久化的断点可恢复硬件栈标定流水线（`calibrate-stack`），支持阶段断点续跑、对账、SHA-256 封签与协作中止；原独立采集与部署规划已解耦为原子原语（`profiler`、`check checkpoint`、`sim ceiling`） |
 
 > **`mindie sim` 9 个规范子命令**：`explain`（双向 `Spec -> Policy -> Op -> Kernel -> Bottleneck` 因果归因，`--spec-field` / `--kernel-id` / `--bottleneck` / `--against-trace`）、`predict`（`--step` 单步预测默认或 `--service` 服务级 TTFT/TPOT/吞吐预测）、`compare`（受控反事实 `--arm` / `--combine` / `--interventions` 对比）、`reconcile`（预测内核与实测 `--trace` CSV/JSON 或 `--case`/`--capture`/`--kernel-csv` 四层对账）、`sweep`（`--tp-grid`..`--graph-capture-grid`、`--override-grid`、`--mode step|service`、`--rank-by`、`--budget-s`、`--allow-slow-local`，完整保留 OOM 与失败记录）、`catalog`（`[name]`、`--models`、`--hardware`、`--presets`、`--quant`、`--search`）、`calibrate`（`--sku`、`--bundle`、`--fit`、`--campaign-id`）、`ceiling`（无状态多 SKU / 混部与 PD 分离 Pareto 上限求解、4D 效率拆解与 `< 8 KB` `agent_brief`）与 `formula-score`（单内核资源下界、标定投影与实测门槛）。`mindie doctor` 与 `mindie diag status` 均以纯只读方式读取 GitHub CLI `hosts.yml`（零 `gh` 子进程、零磁盘写入）。
@@ -178,26 +178,92 @@ Linux 下，远端连接可跨 MCP 请求复用。结束一个请求不会关闭
 ```bash
 mindie-agent kernel scaffold --model-config "$model" --sku A5 \
   --trace "$kernel_csv" --out "$orders" --force --json
-mindie-agent kernel init --motif mix_1c2v_gemm_epilogue --sku A5 --out "$starter" --force --json
-mindie-agent kernel build --source "$starter/kernel.asc" --syntax-only --json
-mindie-agent kernel build --source "$starter/kernel.asc" --kind shared --output "$out" --ablate-all --json
-mindie-agent kernel diagnose --fault-log "$plog" --binary "$bin" --json
-mindie-agent kernel sanitize --tool memcheck --target-kernel "$kernel" --min-hits 1 --timeout 120 --json -- python3 "$bench"
-mindie-agent kernel verify --universal-bench "$bench_json" --min-speedup 1.15 --tier deepseek_strict --min-overlap 0.35 --json
+# Direct-ELF 与 TileLang 起始工程必须输出到不同目录，避免后者覆盖前者
+mindie-agent kernel init --motif mix_1c2v_gemm_epilogue --sku Ascend950DT_9582 --out "$elf_starter" --force --json
+mindie-agent kernel init --motif mix_1c2v_gemm_epilogue --backend tilelang --sku Ascend950DT_9582 --out "$tilelang_starter" --force --json
+mindie-agent kernel tile-solve --problem "$problem" --top-k 4 --emit-resource-plan "$out" --json
+mindie-agent kernel build --source "$elf_starter/kernel.asc" --sku Ascend950DT_9582 --syntax-only --json
+mindie-agent kernel build --explain-log "$compile_log" --json
+mindie-agent kernel build --kind shared --source "$elf_starter/kernel.asc" --output "$out" --sku Ascend950DT_9582 --debug-trace --json
+# --ablate-all 仅适用于实现全部 5 个 MINDIE_IF_PIPE_* 钩子的 Direct-ELF 源码（标量 MIX 起始模板会显式拒绝）
+mindie-agent kernel build --kind elf --source "$five_pipe_src" --entry "$entry" --abi "$abi" --output "$out" --sku Ascend950DT_9582 --ablate-all --json
+mindie-agent kernel jit --plan "$plan_file" --dry-run --json
+mindie-agent kernel jit --plan "$plan_file" --launcher-so "$LAUNCHER_SO" --json
+mindie-agent kernel jit --plan "$plan_file" --no-graph-capture --json
+mindie-agent kernel jit --probe-capabilities --json
+mindie-agent kernel comm-fusion --probe-capabilities --offline --sku Ascend950DT_9582 --json
+mindie-agent kernel comm-fusion --plan "$plan_file" --dry-run --json
+mindie-agent kernel comm-fusion --verify-overlap "$TRACE" --json
+mindie-agent kernel comm-fusion --bench-2die --backend HCOMM --low-bit-dtype int8 --num-chunks 4 --chunk-rows 64 --hidden-dim 256 --ffn-dim 512 --credit-depth 2 --warmup 2 --iters 5 --out "$out/comm_fusion_bench.json" --json
+mindie-agent profiler op-pipe --ablation-json "$ABLATION" --json
+mindie-agent profiler op-pipe --biu-db "$BIU_DB" --expected-lane 0:aic --expected-lane 0:aiv0 --window-ns 1000:2000 --json
+mindie-agent profiler op-pipe --npu-rep "$rep" --run-id "$run_id" --expected-sku Ascend950DT_9582 --json
+mindie-agent profiler op-pipe --cycle-ring "$CYCLE_RING" --cycle-format timer_24b --cycle-meta "$CYCLE_META" --json
+mindie-agent profiler op-pipe --collect npu-compute --lease-file lease.json --output-dir "$out/op_pipe_collect" --run-id "$run_id" --expected-sku Ascend950DT_9582 --json -- python3 "$bench"
+mindie-agent dbg exception --fault-log "$plog" --binary "$bin" --product Ascend950DT_9582 --json
+mindie-agent dbg sanitize --backend mssanitizer --tool memcheck --execution-mode direct_elf \
+  --sku Ascend950DT_9582 --variant candidate --entry "$entry" --target-kernel "$entry" \
+  --case-id default --worker-id "$WORKER_ID" --run-id "$run_id" --binary "$bin" \
+  --artifact-sha256 "$artifact_sha" --release-artifact-sha256 "$release_artifact_sha" \
+  --source-sha256 "$source_sha" --headers-sha256 "$headers_sha" \
+  --gen-params-sha256 "$gen_params_sha" --abi-sha256 "$abi_sha" \
+  --toolchain "$toolchain" --numeric-layout-policy "$layout_policy" \
+  --min-hits 1 --expected-calls 1 --timeout 120 \
+  --log-dir "$out/sanitizer_logs" --report-out "$out/sanitizer_report.json" --json -- python3 "$bench"
+mindie-agent kernel verify --universal-bench "$bench_json" \
+  --min-speedup 1.15 --tier deepseek_strict --min-overlap 0.35 \
+  --sanitizer-report "$out/sanitizer_report.json" \
+  --require-sanitizer-check "candidate:kernel_main:mssanitizer:memcheck:default" --json
 mindie-agent kernel verify --bundle "$bundle" --bench-mode steady \
   --timings "$timings" --physics "$bundle/physics.json" --json
 mindie-agent kernel overlay --base-package "$base_pkg" --layer "moe:ops/moe.py=$patch" --out "$overlay_dir" --force --json
 mindie-agent kernel overlay --verify-receipt "$receipt" --require-kernel "$kernel_id" --min-hits 1 --run-id "$run_id" --expect-rank 0 --json
+mindie-agent exp factor-contrast factors --verify-corpus --json
+mindie-agent exp factor-contrast record --campaign "$campaign" --spec-file "$spec" --node "$node" --idempotency-key "$idem" --expected-journal-rev 1 --json
+mindie-agent exp factor-contrast list --campaign "$campaign" --json
+mindie-agent exp factor-contrast show --campaign "$campaign" --contrast-id "$contrast_id" --json
+mindie-agent exp factor-contrast serving-accept --campaign "$campaign" --spec-file "$spec" --node "$node" --idempotency-key "$idem" --expected-journal-rev 1 --json
+mindie-agent exp record --campaign "$campaign" --exp-id "$exp_id" --evidence-file "$evidence" --build-purpose release --experiment-class single_factor_contrast --json
+mindie-agent exp promote --campaign "$campaign" --exp-id "$exp_id" --promotion-scope serving --require-serving-acceptance --baseline-exp-id "$baseline_exp_id" --launch-cmd-sha256 "$launch_sha" --workload-digest "$workload_digest" --overlay-sha256 "$overlay_sha" --evidence-rev 1 --json
 ```
 
-**8 个 `mindie kernel` 子命令与目标侧套件（`target_kit` / `native`）**：
-- `scaffold`：按模型配置（可选 `--quant-desc`、`--trace`、`--phase decode|prefill`、`--tokens`、`--context`、`--force`）离线生成逐层 $L^*$、`sim Proj`、候选调度与可回收热点排序；可选 `Ascend950DT_9582`、`Ascend910_9362`、`Ascend910_9382` 或 `A5`/`A3` 别名。Decode 默认 96 路、每路 4096 缓存 token，Prefill 用 `--phase prefill --tokens 12288 --context 0`，受模型最大上下文上限约束。
-- `init`：按 4 类通用算子范式（`mix_1c2v_gemm_epilogue`、`paged_gather_attn`、`stateful_recurrence`、`triton_vector_fusion`）生成可直接编译验证的洁净室起始工程（含 `.asc`/Triton 源码、`build.sh`、`bench.py` 与 `ParameterABI`）。
-- `check` / `build`：`check` 校验 `ParameterABI`、静态资源计划与已链接的 `ET_EXEC` 设备 ELF；`build` 支持 `<2s` 语法预检（`--syntax-only`）、`bisheng -fPIC -shared` 共享库（`--kind shared`）、Direct-ELF（`--kind elf`，支持 `--lease-host` + `--checkout` 远端编译槽）及 5-PIPE 硬件消融矩阵（`--ablate mte2|cube|fixpipe|vec|mte3` / `--ablate-all`）。
-- `diagnose` / `sanitize`：`diagnose` 支持 `507015`/`507035` 设备故障 PC 符号化还原至 `.asc:line`（`--fault-log` + `--binary`）、5-PIPE 消融优化建议（`--ablation-json`）与 `msprof --instr-profiling=on` `biu_perf.db` 解析（`--biu-db`）；`sanitize` 在超时隔离进程组中运行 `mssanitizer`（`memcheck|synccheck|racecheck`），强制要求 `verified_kernel_hits >= --min-hits` 且原始日志零错误/告警，并自动符号化告警 PC。
-- `verify`：同时支持格式无关的通用基准回执（`--universal-bench`，适用 Triton/TileLang/`.so`/aclnn/Direct-ELF 的 `mindie-universal-bench/1`，支持 `--capture-operations` 联动 `ACLGraphCaptureGuard` 捕获隐患检查以及 `graph_replay` 中的 ACLGraph 捕获覆盖率/桶集与 Host 调度空洞回归门禁）与 Direct-ELF 交付目录（`--bundle` + `--bench-mode profile|steady|flush` + 独立 AB/BA `--timings` + `--physics`）。
+**9 个 `mindie kernel` 子命令、配套调试/管线命令与目标侧套件（`target_kit` / `native`）**：
+- `scaffold`：按模型配置（可选 `--quant-desc`、`--trace`、`--phase decode|prefill`、`--tokens`、`--context`、`--sequences`、`--state-dtype`、`--state-writes-per-step`、`--role main|draft`、`--runtime-spec`、`--force`）离线生成逐层 $L^*$、`sim Proj`、候选调度（相近方案标为 `candidate` 保留对照而非误删）与按非重叠墙钟占用排序的热点报告（独立给出 `step_wall_span_us`、`kernel_union_us`、`uncovered_gap_us` 及仅在边界严格匹配时扣减 $L^*$ 的可回收估计）；可选 `Ascend950DT_9582`、`Ascend910_9362`、`Ascend910_9382` 或 `A5`/`A3` 别名。Decode 默认 96 路、每路 4096 缓存 token，投机/多 token 场景应同时显式指定 `--tokens`、`--sequences` 与 `--state-writes-per-step`。
+- `init`：按 9 类通用算子范式与正交 `(motif, backend, sku)` 能力表生成可直接编译验证的洁净室起始工程（支持 `--backend direct_elf|tilelang|triton|...`）：`mix_1c2v_gemm_epilogue`（分组缩放 GEMM+epilogue，默认 `direct_elf` 生成 `.asc`/`build.sh`/`verify_ref.py`/`ParameterABI`，在 `Ascend950DT_9582` 上亦支持 `--backend tilelang` 生成最小 `TileLang` GEMM `.py`/`verify_ref.py`/`bench.py` 且控制面零新增依赖）、`paged_gather_attn`（ABI v2 分页 QK+在线 softmax+Split-KV+设备侧固定/动态 tiling metadata 与按核独占 OR 状态归约）、`stateful_recurrence`（ABI v2 多候选投机状态+卷积历史回滚+影子写集整批提交与按核 OR 状态归约）、`triton_vector_fusion`（Triton `.py` 与 `bench.py`）、`a5_regbase_vector`（A5 `dav-3510` RegBase `.asc`、`build.sh` 与 `ParameterABI`），以及 4 类通用 Direct-ELF / RegBase 模板 `fused_transform`（RMSNorm+RoPE+分组量化）、`multi_stream_residual`（标准残差与非对称 mHC 混合+别名防重叠检查）、`moe_route_permute`（MoE 路由/容量/重排/逆重排）与 `streaming_topk`（跨块全序平局决胜流式 Top-K，均在全 3 款规范 SKU 上支持 `--backend direct_elf`）。
+- `tile-solve`：纯 Python 离线 AISS 风格分块求解器（`--problem` JSON、`--top-k`、`--emit-resource-plan`），基于唯一硬件 SKU 真源（`contracts/kernel.py`）对稠密 GEMM（严禁与 Attention Split-KV 混淆）执行 64 位 `byte_range` 校验、低比特按打包轴向上取整、跨 `L1`/`L0A`/`L0B`/`L0C`/`UB` 五级半开存活区间容量检查、核间/核内隔离同步生命周期检查与 Split-K 预算校验，并在 Top-K 中保留多数据流代表与编译后资源复核接口。
+- `check` / `build`：`check` 校验 `ParameterABI`、静态资源计划与已链接的 `ET_EXEC` 设备 ELF；`build` 强制要求显式规范 SKU（`--sku Ascend950DT_9582|Ascend910_9362|Ascend910_9382` 或同目录 motif 清单校验，严禁静默将 A3 编译为 A5）、携带产物用途（`--purpose release|debug_trace|pipe_drop|sanitizer|cycle_trace` 及 `--debug-trace` 快捷开关，自动注入 `-DMINDIE_DEBUG_TRACE=1` 并严格拦截非 `release` 产物进入晋级或线上选择，配套有界 `MDBG` 调试轨迹解析器）并将传递包含头文件纳入 `build_key`；支持 `<2s` 语法预检（`--syntax-only`，自动附带 A5 RegBase/Direct-ELF 编译错误修复建议并拒绝将 `.py` DSL 喂给 `bisheng`）、只读离线编译日志诊断（`--explain-log`）、`bisheng -fPIC -shared` 共享库（`--kind shared`）、Direct-ELF（`--kind elf`，支持 `--lease-host` + `--checkout` 远端编译槽）及 5-PIPE 硬件消融矩阵（`--ablate mte2|cube|fixpipe|vec|mte3` / `--ablate-all`）。
+- 配套诊断、Sanitizer 与管线剖析：默认只读的设备故障 PC 符号化与版本化寄存器解码归属 `mindie dbg exception`（`--fault-log` + `--binary`，支持 fat `.so`、`--expected-sha256`、`--product`/`--sku`、`--tool-version` 与 `--tool-exit-code`，严禁将 A3 强绑 910B Stars 寄存器，缺失 DWARF 时显式 `symbolization_incomplete` 绝不伪造行号）；`mindie dbg triage` 仅向控制面诊断环写入脱敏事件 ID 与有界脱敏摘要，`mindie diag bundle` 严格拒绝原始业务/设备异常转储文件；超时隔离 `mssanitizer` / `npu-check` 采集归属 `mindie dbg sanitize`（输出规范 `mindie.sanitizer-run-report/2` 报告，零静默降级、区分三层越界边界与 `rc=0` 同步配对错误、强制重解析原始日志并校验 `verified_kernel_hits >= --min-hits`，支持 `--expected-calls` 与 `--worker-id` 独立冻结调用次数与 worker 身份）；5-PIPE 消融剖析、BIU DB（`biu_perf.db`）、版本化 `.npu-rep`（带 `--run-id` / `--expected-sku` / `--expected-binary-sha256` / `--provenance` 防陈旧错用校验与严格 PMU 多维关联）、24B/32B 周期环解码（`--cycle-ring` + `--cycle-meta`）以及带租约的主动 `npu-compute` 采集（`--collect npu-compute --lease-file ... -- <cmd>`）归属 `mindie profiler op-pipe`。
+- `jit`：在目标机单 worker 进程内运行有界 `A -> B -> A` 变体热切换会话（`--plan` / `--launcher-so` / `--dry-run` / `--no-graph-capture` / `--benchmark-samples` / `--timeout`，或只读 `--probe-capabilities` 探测 `aclmdlRICaptureGetInfo` 与 `aclmdlRIDestroyRegisterCallback` 能力；默认执行 ACLGraph 捕获，`--no-graph-capture` 仅限 eager 诊断），严格采用唯一物理符号 `<entry>_v_<variant_digest>`、四层缓存、双驻留显存峰值检查、隔离影子副本校验、step 边界 CAS 发布、异步排空后卸载及严格分桶的冷启动 / 热命中 / 新 tile 编译耗时拆解；服务侧 overlay 在 worker 内直接复用同一套 `mindie_agent.kernel.target_kit.jit_runtime` API。
+- `comm-fusion`：双 Die 通算融合协议入口，按精确规范 SKU 与真实运行时独立探测 `UBMEM` / `URMA` / `HCOMM` 能力（`--probe-capabilities` / `--offline`），离线校验逐 token 逐目标 rank 去重线量 `U(s,r)`、启动前互验 `send_counts == transpose(recv_counts)` 与每方向每 peer 槽/信用状态机（`--plan` + `--dry-run`），按统一设备时钟核算因果交集 `|union(comm) ∩ union(compute)|`（`--verify-overlap`），并在 2-Die 硬件上依次实测 BF16 同步基线 → BF16 交叠 → 独立低比特切入（`--bench-2die` + `--low-bit-dtype int8|fp8|none` + `--credit-depth`）。
+- `verify`：同时支持格式无关的通用基准回执（`--universal-bench`，适用 Triton/TileLang/`.so`/aclnn/Direct-ELF 的 `mindie-universal-bench/1`，支持 `--capture-operations` 联动 `ACLGraphCaptureGuard` 捕获隐患检查，并支持 `--baseline-trace` / `--candidate-trace` / `--baseline-steps` / `--candidate-steps` / `--target-op-pattern` / `--candidate-hit-receipt` / `--require-service-trace` 从步级工作负载多重集匹配的真实前后服务 trace 独立核验候选二进制执行归因与核间空洞变化，不篡改 Gate-1 回执并显式区分 `unit_op_only`、`service_trace_verified` 与 `service_trace_failed`）与 Direct-ELF 交付目录（`--bundle` + `--bench-mode profile|steady|flush` + 独立 AB/BA `--timings` + `--physics`）；两种路径均统一接受 `--sanitizer-report` / `--require-sanitizer` / `--require-sanitizer-check` 进行跨镜像身份绑定校验。
 - `overlay`：基于只读原始包构建零侵入符号链接影子目录（`--base-package` + 多个 `--layer LAYER_ID:REL_PATH=SRC` + 按层开关环境变量与 SHA-256 清单），并用 `--verify-receipt` 校验 `KernelHitTracker` 多卡防陈旧命中回执（`--run-id`、`--overlay-sha256`、`--expect-rank`）。
-- 目标侧内置套件位于 `mindie_agent.kernel.target_kit`（`stride_diagnostic`、`capture_replay`、`direct_elf_harness`、`linearity_sweeper`、`stateful_verify`、`sanitizer_runner`、`overlay_stacker`、`distributed_bench`）与洁净室原生头文件 `mindie_agent/kernel/native/`（`a5_tile_primitives.hpp`、`schedule_skeletons.hpp`、`cycle_timer.hpp`、`acl_graph_elf_launcher.cpp`），其中 `acl_graph_elf_launcher.cpp` 通过 `at_npu::native::OpCommand::RunOpApiV2` 排队以保持 PyTorch/`torch_npu` 异步队列与 ACLGraph 捕获安全。
+- 目标侧内置套件位于 `mindie_agent.kernel.target_kit`（`stride_diagnostic`、`capture_replay`、`direct_elf_harness`、`hw_probe`、`jit_runtime`、`linearity_sweeper`、`stateful_verify`、`overlay_stacker`、`distributed_bench`、`comm_fusion_bench`）与洁净室原生头文件 `mindie_agent/kernel/native/`（`sku_constants.hpp`、`a5_tile_primitives.hpp`、`a5_tiling_meta.hpp`、`a5_cube_coroutine.hpp`、`a5_resident_scheduler.hpp`、`a5_epilogue_handoff.hpp`、`a5_comm_fusion.hpp`、`schedule_skeletons.hpp`、`cycle_timer.hpp`、`acl_graph_elf_launcher.hpp`、`acl_graph_elf_launcher.cpp`），其中 `hw_probe` 独立提供 `npu-compute`/`msprof`/`npu-smi` 硬件计数器读取与 5-PIPE 消融/硬件路径验证（与 `profiler/` 严格隔离），`sku_constants.hpp` 由 `contracts/kernel.py` 单一硬件真源自动生成并受 CI 防漂移门禁校验，`a5_comm_fusion.hpp` 提供零专有 CANN 头文件的双 Die 槽/信用/消息键状态机原语，`acl_graph_elf_launcher.cpp` 通过 `at_npu::native::OpCommand::RunOpApiV2` 排队并采用显式 `not_capturing | pinned | pin_failed` 状态回滚与销毁回调延迟回收队列以保持 PyTorch/`torch_npu` 异步队列与 ACLGraph 捕获热切换安全。
+
+#### 关键命令完整参数索引（按命令作用域）
+
+下表与实时 `argparse` 解析器保持 1:1 机械对齐（每个命令均同时支持全局 `--json`、`--schema` 与 `--help`）：
+
+| 命令路径 | 完整参数集合（命令作用域） |
+| --- | --- |
+| `mindie kernel scaffold` | `--model-config`、`--quant-desc`、`--no-quant-desc`、`--sku`、`--out`、`--force`、`--overwrite`、`--role`、`--phase`、`--tokens`、`--context`、`--sequences`、`--state-dtype`、`--state-writes-per-step`、`--runtime-spec`、`--trace` |
+| `mindie kernel init` | `--motif`、`--sku`、`--backend`、`--out`、`--force`、`--overwrite` |
+| `mindie kernel tile-solve` | `--problem`、`--top-k`、`--emit-resource-plan` |
+| `mindie kernel check` | `--elf`、`--entry`、`--abi`、`--resources` |
+| `mindie kernel build` | `--source`、`--explain-log`、`--kind`、`--entry`、`--abi`、`--sdk`、`--output`、`--mode`、`--sku`、`--purpose`、`--debug-trace`、`--define`、`--include`、`--flag`、`--ablate`、`--ablate-all`、`--syntax-only`、`--lease-host`、`--checkout` |
+| `mindie kernel jit` | `--plan`、`--probe-capabilities`、`--out`、`--launcher-so`、`--benchmark-samples`、`--dry-run`、`--no-graph-capture`、`--timeout` |
+| `mindie kernel comm-fusion` | `--probe-capabilities`、`--offline`、`--plan`、`--dry-run`、`--verify-overlap`、`--bench-2die`、`--sku`、`--backend`、`--low-bit-dtype`、`--num-chunks`、`--chunk-rows`、`--hidden-dim`、`--ffn-dim`、`--credit-depth`、`--warmup`、`--iters`、`--timeout`、`--out` |
+| `mindie kernel verify` | `--bundle`、`--universal-bench`、`--min-speedup`、`--baseline-trace`、`--candidate-trace`、`--target-op-pattern`、`--baseline-steps`、`--candidate-steps`、`--candidate-hit-receipt`、`--artifact-sha256`、`--service-run-id`、`--service-overlay-sha256`、`--require-service-trace`、`--bench-mode`、`--timings`、`--physics`、`--tier`、`--min-overlap`、`--quality`、`--capture-operations`、`--sanitizer-report`、`--require-sanitizer`、`--require-sanitizer-check` |
+| `mindie kernel overlay` | `--base-package`、`--layer`、`--out`、`--force`、`--overwrite`、`--verify-receipt`、`--require-kernel`、`--min-hits`、`--run-id`、`--overlay-sha256`、`--expect-rank` |
+| `mindie dbg exception` | `--fault-log`、`--binary`、`--pc-start`、`--core-type`、`--entry`、`--expected-sha256`、`--product`、`--sku`、`--tool-version`、`--tool-exit-code`、`--symbolizer`、`--objdump`、`--timeout` |
+| `mindie dbg sanitize` | `--backend`、`--tool`、`--target-kernel`、`--min-hits`、`--expected-calls`、`--timeout`、`--binary`、`--cwd`、`--log-dir`、`--report-out`、`--execution-mode`、`--sku`、`--variant`、`--entry`、`--artifact-sha256`、`--release-artifact-sha256`、`--source-sha256`、`--headers-sha256`、`--gen-params-sha256`、`--abi-sha256`、`--toolchain`、`--numeric-layout-policy`、`--instrumentation-flag`、`--case-id`、`--worker-id`、`--run-id`、`--backend-kind`、`--env`、`--sanitizer-bin`、`--symbolizer-bin`、`--objdump-bin` |
+| `mindie profiler op-pipe` | `--biu-db`、`--profile-dir`、`--biu-timeline`、`--npu-rep`、`--run-id`、`--expected-sku`、`--expected-artifact-sha256`、`--expected-binary-sha256`、`--provenance`、`--binary`、`--ablation-json`、`--cycle-ring`、`--cycle-format`、`--cycle-meta`、`--expected-lane`、`--window-ns`、`--hwts-freq-mhz`、`--device`、`--overlap`、`--pmu-join-key`、`--max-rows`、`--collect`、`--set`、`--section`、`--output-dir`、`--lease-file`、`--lease-json`、`--devices`、`--allowed-phy-ids`、`--fence-token`、`--timeout-s`、`--output`、`--summary-only`、`--full-report`、`--target` |
+| `mindie exp factor-contrast factors` | `--ledger`、`--db`、`--progress`、`--data-home`、`--verify-corpus` |
+| `mindie exp factor-contrast record` | `--ledger`、`--db`、`--progress`、`--data-home`、`--campaign`、`--input-file`、`--spec-file`、`--node`、`--idempotency-key`、`--expected-journal-rev`、`--contrast-id` |
+| `mindie exp factor-contrast list` | `--ledger`、`--db`、`--progress`、`--data-home`、`--campaign`、`--factor`、`--node` |
+| `mindie exp factor-contrast show` | `--ledger`、`--db`、`--progress`、`--data-home`、`--campaign`、`--contrast-id` |
+| `mindie exp factor-contrast serving-accept` | `--ledger`、`--db`、`--progress`、`--data-home`、`--campaign`、`--input-file`、`--spec-file`、`--node`、`--idempotency-key`、`--expected-journal-rev`、`--acceptance-id` |
+| `mindie exp record` | `--ledger`、`--db`、`--progress`、`--data-home`、`--input-file`、`--campaign`、`--exp-id`、`--evidence-file`、`--pr-ab-file`、`--compare-file`、`--loaded-so`、`--native-lib`、`--repo`、`--require-loaded-so`、`--worker-load-receipt`、`--build-purpose`、`--experiment-class` |
+| `mindie exp promote` | `--ledger`、`--db`、`--progress`、`--data-home`、`--campaign`、`--exp`、`--exp-id`、`--require-serving-acceptance`、`--promotion-scope`、`--baseline`、`--baseline-exp-id`、`--launch-cmd-sha256`、`--workload-digest`、`--overlay-sha256`、`--evidence-rev` |
 
 `scaffold_plan.json` 列出逐层收缩运算、读写字节、标定信息、假设和三种候选调度。可并行分派 `tracks/*_brief.md`。交付目录的清单模式固定配置、负载、层号和候选标识。预测假设单 Die 无切分、冷权重和均衡路由。实测前按真实路由和缓存归属核对各项。共享资产只提供引用。
 

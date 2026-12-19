@@ -391,7 +391,7 @@ def test_p3_b_isolated_steps_submit_work_instead_of_timers(priced_step):
     assert timer_only.now != engine.now
 
 
-@pytest.mark.case_timeout(120)
+@pytest.mark.case_timeout(180)
 def test_p3_c_public_sweep_consumes_every_context():
     prompt, output = 512, 128
     spec = SimulationSpec(

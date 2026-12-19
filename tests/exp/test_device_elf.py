@@ -72,6 +72,7 @@ def _record(ledger: ExperimentLedger, folder: Path, *, same_source=False, omit=(
         oracle_passed=True, compile_ok=True, generalization_ok=True, baseline_source_digest=baseline,
         workload_id="decode", evidence=(EvidenceIntent(ref, raw), *evidence),
         require_device_elf=device_required, require_loaded_so=host_required,
+        build_purpose="release",
     )
 
 

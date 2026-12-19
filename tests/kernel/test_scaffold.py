@@ -24,19 +24,27 @@ from mindie_agent.cli.main import main
 from mindie_agent.contracts.kernel import (
     ABLATION_PIPES,
     CANONICAL_SKUS,
+    RUNTIME_SPEC_SCHEMA,
     SCAFFOLD_SKUS,
     GateCode,
     Regime,
+    ResolvedRuntimeSpec,
     ScheduleStatus,
     StrategyKind,
     resolve_scaffold_sku,
     resolve_sku_profile,
 )
 from mindie_agent.core.outcome import ExitCode
-from mindie_agent.integrations.kernel_bridge import silicon_peaks
+from mindie_agent.integrations.kernel_bridge import load_runtime_spec, silicon_peaks
 from mindie_agent.kernel.evaluate import ONE_SIDED_OVERLAP_CEILING, evaluate_schedules
-from mindie_agent.kernel.model_config import Attention, FeedForward, RegionKind, inspect_model
-from mindie_agent.kernel.region_math import Workload
+from mindie_agent.kernel.model_config import (
+    Attention,
+    FeedForward,
+    RegionKind,
+    WeightType,
+    inspect_model,
+)
+from mindie_agent.kernel.region_math import Workload, parse_state_dtype
 from mindie_agent.kernel.scaffold import (
     SCAFFOLD_OWNERSHIP_MANIFEST,
     analyze_trace_hotspots,
@@ -207,7 +215,13 @@ def test_qwen4_cli_outputs_complete_independent_work_orders(tmp_path, capsys, mx
     assert receipt["plan"] == str(out / "scaffold_plan.json")
     plan = json.loads(Path(receipt["plan"]).read_bytes())
     assert plan["schema"] == "mindie-kernel-scaffold/1" and plan["model"] == model
-    assert plan["workload"] == {"phase": "decode", "tokens": 96, "context": 4096}
+    assert plan["workload"] == {
+        "phase": "decode", "tokens": 96, "context": 4096,
+        "sequences_override": None, "state_dtype_override": None, "state_writes_per_step": 1,
+    }
+    assert plan["runtime_spec"]["schema"] == RUNTIME_SPEC_SCHEMA
+    assert plan["runtime_spec"]["quant_desc_loaded"] is True
+    assert plan["assumption_mismatch_warnings"] == []
     assert plan["checkpoint"] == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (config, quant)}
     tracks = {t["region"]: t for t in plan["tracks"]}
     assert set(tracks) == {"moe", "gdn", "qsa"}
@@ -357,10 +371,16 @@ def test_causal_gqa_and_dense_math_and_short_context_defaults(tmp_path):
     }))
     peaks = silicon_peaks(A5)
     result = scaffold(config, peaks, tmp_path / "decode")
-    assert json.loads(Path(result.plan).read_bytes())["workload"] == {"phase": "decode", "context": 15, "tokens": 96}
+    assert json.loads(Path(result.plan).read_bytes())["workload"] == {
+        "phase": "decode", "context": 15, "tokens": 96,
+        "sequences_override": None, "state_dtype_override": None, "state_writes_per_step": 1,
+    }
     prefill = scaffold(config, peaks, tmp_path / "prefill", phase="prefill", context=4)
     plan = json.loads(Path(prefill.plan).read_bytes())
-    assert plan["workload"] == {"phase": "prefill", "context": 4, "tokens": 12}
+    assert plan["workload"] == {
+        "phase": "prefill", "context": 4, "tokens": 12,
+        "sequences_override": None, "state_dtype_override": None, "state_writes_per_step": 1,
+    }
     dense, attn = plan["tracks"]
     assert dense["total_flops"] == 2 * 12 * 3 * 32 * 64
     assert dense["compulsory_hbm_bytes"] == 2 * (3 * 32 * 64 + 2 * 12 * 32)
@@ -569,7 +589,10 @@ def test_batch_cli_binds_quant_to_its_checkpoint_and_publishes_atomically(tmp_pa
         path = out / index["models"][name]
         assert path == Path(receipt["plan"])
         plan = json.loads(path.read_bytes())
-        assert plan["model"] == name and plan["workload"] == {"phase": "prefill", "tokens": 4096, "context": 0}
+        assert plan["model"] == name and plan["workload"] == {
+            "phase": "prefill", "tokens": 4096, "context": 0,
+            "sequences_override": None, "state_dtype_override": None, "state_writes_per_step": 1,
+        }
         assert ("quant_model_description.json" in plan["checkpoint"]) == (name == "example-mxfp")
         assert all(Path(p).is_file() for p in receipt["briefs"])
 
@@ -649,9 +672,13 @@ def test_trace_driven_hotspot_discovery_with_packaged_fixtures_and_unmodeled_tra
     assert hotspots_by_id["moe_routing_quant_glue"]["dsl_tier"] == "tilelang_or_triton"
     assert hotspots_by_id["collectives"]["dsl_tier"] == "direct_elf_c_api"
     assert hotspots_by_id["gdn"]["dsl_tier"] == "tilelang_or_triton"
-    # High-recoverable unmodeled tracks rank ahead of saturated config tracks.
-    assert hotspots_by_id["residual_hc_norm"]["rank"] < hotspots_by_id["moe"]["rank"]
-    assert hotspots_by_id["moe_routing_quant_glue"]["rank"] < hotspots_by_id["moe"]["rank"]
+    # Primary ranking is by critical-path total_us (busy pipes are NEVER suppressed by 1 - peak_pipe_util).
+    assert hotspots_by_id["moe"]["rank"] == 1
+    assert hotspots_by_id["residual_hc_norm"]["rank"] == 2
+    assert hotspots_by_id["collectives"]["rank"] == 3
+    assert hotspots_by_id["moe_routing_quant_glue"]["rank"] == 4
+    assert hotspots_by_id["qsa"]["rank"] == 5
+    assert hotspots_by_id["gdn"]["rank"] == 6
 
     hc_brief = (out / "tracks" / "residual_hc_norm_brief.md").read_text()
     assert "TextGatedResidual" in hc_brief and "Phase 0" in hc_brief and "5-PIPE ablation" in hc_brief
@@ -773,7 +800,8 @@ def test_canonical_sku_registry_and_trace_attribution_and_telemetry_honesty(tmp_
             trace_path=attn_csv,
         )
 
-    # P1-14: Separate kernel_time_share_pct vs wall_occupancy_pct, require 100% timestamps, remove 0.90 clamp.
+    # P1-14 + P0.2: Separate kernel_time_share_pct vs wall_occupancy_pct, require 100% timestamps,
+    # keep peak_pipe_util as a diagnostic clue without suppressing recoverable_us_est via (1 - pipe_util).
     concurrent_csv = tmp_path / "concurrent.csv"
     concurrent_csv.write_text(
         "Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio\n"
@@ -782,17 +810,25 @@ def test_canonical_sku_registry_and_trace_attribution_and_telemetry_honesty(tmp_
         encoding="utf-8",
     )
     conc = analyze_trace_hotspots(concurrent_csv)
-    assert conc.timestamp_coverage_complete is True and conc.step_wall_us == pytest.approx(100.0)
+    assert conc.timestamp_coverage_complete is True
+    assert conc.step_wall_us == pytest.approx(100.0)
+    assert conc.kernel_union_us == pytest.approx(100.0)
+    assert conc.step_wall_span_us == pytest.approx(100.0)
+    assert conc.uncovered_gap_us == pytest.approx(0.0)
     by_fam = {h.family: h for h in conc.hotspots}
     assert by_fam["collectives"].kernel_time_share_pct == pytest.approx(50.0)
+    assert by_fam["collectives"].wall_union_us == pytest.approx(100.0)
     assert by_fam["collectives"].wall_occupancy_pct == pytest.approx(100.0)
-    assert by_fam["collectives"].recoverable_us_est == pytest.approx(0.0)
-    assert by_fam["collectives"].recoverable_basis == "observed_pipe_headroom"
+    assert by_fam["collectives"].peak_pipe_util == pytest.approx(1.0)
+    assert by_fam["collectives"].recoverable_us_est is None
+    assert by_fam["collectives"].recoverable_basis == "wall_union_occupancy"
     assert by_fam["moe_gemm"].kernel_time_share_pct == pytest.approx(50.0)
+    assert by_fam["moe_gemm"].wall_union_us == pytest.approx(100.0)
     assert by_fam["moe_gemm"].wall_occupancy_pct == pytest.approx(100.0)
-    assert by_fam["moe_gemm"].recoverable_us_est == pytest.approx(4.0)
+    assert by_fam["moe_gemm"].peak_pipe_util == pytest.approx(0.96)
+    assert by_fam["moe_gemm"].recoverable_us_est is None
 
-    # Missing timestamps on any row -> step_wall_us=None, wall_occupancy_pct=None; missing pipe cols -> heuristic_priority_only.
+    # Missing timestamps on any row -> step_wall_us/kernel_union_us/step_wall_span_us/uncovered_gap_us=None.
     partial_ts_csv = tmp_path / "partial_ts.csv"
     partial_ts_csv.write_text(
         "Name,Type,Start Time(us),Duration(us)\n"
@@ -801,6 +837,460 @@ def test_canonical_sku_registry_and_trace_attribution_and_telemetry_honesty(tmp_
         encoding="utf-8",
     )
     partial = analyze_trace_hotspots(partial_ts_csv)
-    assert partial.timestamp_coverage_complete is False and partial.step_wall_us is None
-    assert all(h.wall_occupancy_pct is None for h in partial.hotspots)
-    assert all(h.recoverable_basis == "heuristic_priority_only" for h in partial.hotspots)
+    assert partial.timestamp_coverage_complete is False
+    assert partial.step_wall_us is None and partial.kernel_union_us is None
+    assert partial.step_wall_span_us is None and partial.uncovered_gap_us is None
+    assert all(h.wall_union_us is None and h.wall_occupancy_pct is None for h in partial.hotspots)
+    assert all(h.recoverable_us_est is None for h in partial.hotspots)
+    assert all(h.recoverable_basis == "total_summed_kernel_us" for h in partial.hotspots)
+
+
+def test_p01_workload_c32_k3_bf16_1r4w_runtime_spec_and_no_quant_warnings(tmp_path: Path, capsys) -> None:
+    """P0.1: Decoupled sequences, BF16 state override, 1R4W speculative commits, and --no-quant-desc warnings."""
+    arch = inspect_model(_config("qwen4-35b-a3b"), _qwen4_quant(mxfp=True))
+    peaks = silicon_peaks(A5)
+
+    # Naive decode(tokens=128) assumes 128 independent FP32 sequences (1R+1W): 536,870,912 B.
+    naive_plan = build_plan("qwen4-naive", arch, peaks, Workload("decode", 128, 4096), {})
+    naive_gdn = next(t for t in naive_plan.tracks if t.kind is RegionKind.GDN)
+    naive_state = next(w for w in naive_gdn.terms if w.component == "recurrent_state")
+    assert naive_state.dtype == WeightType.FP32
+    assert naive_state.read_bytes == 268_435_456
+    assert naive_state.write_bytes == 268_435_456
+    assert naive_state.read_bytes + naive_state.write_bytes == 536_870_912
+
+    # Exact C32 x K3 (32 sequences x 4 query rows = 128 tokens), BF16 state override, 1R + 4W commits: 167,772,160 B.
+    spec_work = Workload(
+        "decode",
+        128,
+        4096,
+        sequences_override=32,
+        state_dtype_override=parse_state_dtype("torch.bfloat16"),
+        state_writes_per_step=4,
+    )
+    assert spec_work.sequences == 32 and spec_work.max_queries_per_sequence == 4
+    exact_plan = build_plan("qwen4-c32k3", arch, peaks, spec_work, {}, quant_desc_loaded=True)
+    exact_gdn = next(t for t in exact_plan.tracks if t.kind is RegionKind.GDN)
+    exact_state = next(w for w in exact_gdn.terms if w.component == "recurrent_state")
+    assert exact_state.dtype == WeightType.BF16
+    assert exact_state.read_bytes == 33_554_432
+    assert exact_state.write_bytes == 134_217_728
+    assert exact_state.read_bytes + exact_state.write_bytes == 167_772_160
+    assert exact_state.flops == 6 * 128 * 32 * 128 * 128
+    assert exact_plan.runtime_spec == ResolvedRuntimeSpec(
+        phase="decode",
+        tokens=128,
+        context=4096,
+        num_sequences=32,
+        state_dtype_override="BF16",
+        state_writes_per_step=4,
+        quant_desc_loaded=True,
+    )
+
+    # Ragged sequences_override (10 tokens across 4 sequences = two 3-token + two 2-token sequences) drops 0 tokens.
+    ragged = Workload("decode", 10, 100, sequences_override=4)
+    assert ragged.sequences == 4 and ragged.max_queries_per_sequence == 3
+    ragged_plan = build_plan("qwen4-ragged", arch, peaks, ragged, {})
+    ragged_qsa = next(t for t in ragged_plan.tracks if t.kind is RegionKind.QSA)
+    kv_term = next(w for w in ragged_qsa.terms if w.component == "kv_cache")
+    assert kv_term.write_bytes == 10 * 2 * (256 + 8 + 256)
+
+    # Invalid Workload overrides fail closed.
+    for bad_kwargs in (
+        {"sequences_override": 0},
+        {"sequences_override": 129},
+        {"sequences_override": True},
+        {"state_dtype_override": WeightType.INT4},
+        {"state_writes_per_step": 0},
+    ):
+        with pytest.raises(ValueError):
+            Workload("decode", 128, 4096, **bad_kwargs)
+
+    # CLI flags (--sequences, --state-dtype, --state-writes-per-step) and --no-quant-desc mismatch warnings.
+    ckpt = tmp_path / "hybrid_ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_bytes((CONFIGS / "qwen4-35b-a3b.json").read_bytes())
+    (ckpt / "quant_model_description.json").write_text(json.dumps(_qwen4_quant(mxfp=True)), encoding="utf-8")
+
+    out_auto = tmp_path / "orders_auto"
+    assert main([
+        "kernel", "scaffold", "--model-config", str(ckpt), "--sku", "A5",
+        "--tokens", "128", "--context", "4096",
+        "--sequences", "32", "--state-dtype", "bf16", "--state-writes-per-step", "4",
+        "--out", str(out_auto), "--json",
+    ]) == ExitCode.OK
+    auto_plan = json.loads(Path(json.loads(capsys.readouterr().out)["payload"]["plan"]).read_bytes())
+    assert auto_plan["runtime_spec"]["quant_desc_loaded"] is True
+    assert auto_plan["assumption_mismatch_warnings"] == []
+    gdn_json = next(t for t in auto_plan["tracks"] if t["region"] == "gdn")
+    gdn_state_json = next(w for w in gdn_json["terms"] if w["component"] == "recurrent_state")
+    assert gdn_state_json["read_bytes"] + gdn_state_json["write_bytes"] == 167_772_160
+
+    out_no_quant = tmp_path / "orders_no_quant"
+    assert main([
+        "kernel", "scaffold", "--model-config", str(ckpt), "--sku", "A5",
+        "--no-quant-desc", "--out", str(out_no_quant), "--json",
+    ]) == ExitCode.OK
+    nq_plan = json.loads(Path(json.loads(capsys.readouterr().out)["payload"]["plan"]).read_bytes())
+    assert nq_plan["runtime_spec"]["quant_desc_loaded"] is False
+    assert nq_plan["assumption_mismatch_warnings"]
+    assert any("--no-quant-desc" in w and "native" in w for w in nq_plan["assumption_mismatch_warnings"])
+    assert "Assumption mismatch warnings" in (out_no_quant / "tracks" / "moe_brief.md").read_text(encoding="utf-8")
+
+    # --runtime-spec JSON drives phase, tokens, sequences, state overrides, kv override, and sharding warnings.
+    spec_file = tmp_path / "runtime_spec.json"
+    spec_file.write_text(json.dumps({
+        "schema": RUNTIME_SPEC_SCHEMA,
+        "phase": "decode",
+        "tokens": 128,
+        "context": 4096,
+        "num_sequences": 32,
+        "state_dtype_override": "BF16",
+        "state_writes_per_step": 4,
+        "kv_cache_dtype_override": "BF16",
+        "quant_desc_loaded": True,
+        "tp": 2,
+        "dp": 1,
+        "ep": 4,
+    }), encoding="utf-8")
+    loaded = load_runtime_spec(spec_file)
+    assert loaded.num_sequences == 32 and loaded.tp == 2 and loaded.ep == 4
+    out_spec = tmp_path / "orders_spec"
+    assert main([
+        "kernel", "scaffold", "--model-config", str(ckpt), "--sku", "A5",
+        "--runtime-spec", str(spec_file), "--out", str(out_spec), "--json",
+    ]) == ExitCode.OK
+    spec_plan = json.loads(Path(json.loads(capsys.readouterr().out)["payload"]["plan"]).read_bytes())
+    assert spec_plan["workload"]["sequences_override"] == 32
+    assert spec_plan["workload"]["state_dtype_override"] == "BF16"
+    assert spec_plan["workload"]["state_writes_per_step"] == 4
+    assert spec_plan["runtime_spec"]["role"] == "main"
+    assert next(t for t in spec_plan["tracks"] if t["region"] == "qsa")["kv_dtype"] == "BF16"
+    assert any("tp=2" in w and "ep=4" in w for w in spec_plan["assumption_mismatch_warnings"])
+
+    # P1-4: Combined checkpoint (qwen4-35b-a3b embeds mtp_num_hidden_layers=1 / mtp section) MUST reject --role draft
+    # instead of silently relabeling main-model tracks as draft!
+    assert main([
+        "kernel", "scaffold", "--model-config", str(ckpt), "--sku", "A5",
+        "--role", "draft", "--tokens", "32", "--context", "4096",
+        "--out", str(tmp_path / "orders_combined_draft_rejected"), "--json",
+    ]) == ExitCode.USAGE_ERROR
+    comb_err = json.loads(capsys.readouterr().out)
+    assert comb_err["error_code"] == "KERNEL_INVALID_INPUT"
+    assert "combined checkpoint" in comb_err["message"]
+
+    # P1-4 (Exact Astra repro): combined checkpoint with num_hidden_layers=4, num_nextn_predict_layers=1,
+    # len(layer_types)=5 MUST raise ValueError for --role draft (both direct API and CLI), while --role main succeeds.
+    combined_ckpt = tmp_path / "combined_mtp_ckpt"
+    combined_ckpt.mkdir()
+    combined_cfg = {
+        "model_type": "qwen3_5_moe",
+        "hidden_size": 2048,
+        "num_hidden_layers": 4,
+        "num_nextn_predict_layers": 1,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention", "full_attention"],
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "intermediate_size": 4096,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64,
+        "linear_conv_kernel_dim": 4,
+        "max_position_embeddings": 32768,
+        "torch_dtype": "bfloat16",
+    }
+    (combined_ckpt / "config.json").write_text(json.dumps(combined_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="combined checkpoint"):
+        scaffold(combined_ckpt, peaks, tmp_path / "combined_draft_api", role="draft", tokens=32, context=4096)
+    draft_spec_file = tmp_path / "draft_runtime_spec.json"
+    draft_spec_file.write_text(json.dumps({
+        "schema": RUNTIME_SPEC_SCHEMA,
+        "role": "draft",
+        "phase": "decode",
+        "tokens": 32,
+        "context": 4096,
+    }), encoding="utf-8")
+    assert main([
+        "kernel", "scaffold", "--model-config", str(combined_ckpt), "--sku", "A5",
+        "--runtime-spec", str(draft_spec_file),
+        "--out", str(tmp_path / "combined_draft_spec_rejected"), "--json",
+    ]) == ExitCode.USAGE_ERROR
+    assert "combined checkpoint" in json.loads(capsys.readouterr().out)["message"]
+    assert main([
+        "kernel", "scaffold", "--model-config", str(combined_ckpt), "--sku", "A5",
+        "--role", "main", "--tokens", "32", "--context", "4096",
+        "--out", str(tmp_path / "combined_main_ok"), "--json",
+    ]) == ExitCode.OK
+    assert json.loads(capsys.readouterr().out)["outcome"] == "succeeded"
+
+    # P1-4: Dedicated standalone draft checkpoint (no embedded main+MTP split) succeeds with --role draft
+    # and propagates role="draft" into runtime_spec and emitted physics templates!
+    draft_ckpt = tmp_path / "dedicated_draft_ckpt"
+    draft_ckpt.mkdir()
+    draft_cfg = {
+        "model_type": "llama",
+        "hidden_size": 2048,
+        "num_hidden_layers": 1,
+        "layer_types": ["full_attention"],
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "intermediate_size": 4096,
+        "max_position_embeddings": 32768,
+        "torch_dtype": "bfloat16",
+    }
+    (draft_ckpt / "config.json").write_text(json.dumps(draft_cfg), encoding="utf-8")
+    out_draft = tmp_path / "orders_draft"
+    assert main([
+        "kernel", "scaffold", "--model-config", str(draft_ckpt), "--sku", "A5",
+        "--role", "draft", "--tokens", "32", "--context", "4096",
+        "--out", str(out_draft), "--json",
+    ]) == ExitCode.OK
+    draft_plan = json.loads(Path(json.loads(capsys.readouterr().out)["payload"]["plan"]).read_bytes())
+    assert draft_plan["runtime_spec"]["role"] == "draft"
+    draft_phys = json.loads((out_draft / "tracks" / "full_attention_physics.template.json").read_text(encoding="utf-8"))
+    assert draft_phys["regions"][0]["role"] == "draft"
+
+    # P1-4: Contradictory explicit flags alongside --runtime-spec fail loudly instead of silently overwriting!
+    for conflicting_args in (
+        ["--tokens", "96"],
+        ["--sequences", "16"],
+        ["--role", "draft"],
+        ["--state-dtype", "fp32"],
+        ["--state-writes-per-step", "1"],
+    ):
+        assert main([
+            "kernel", "scaffold", "--model-config", str(ckpt), "--sku", "A5",
+            "--runtime-spec", str(spec_file), *conflicting_args,
+            "--out", str(tmp_path / f"conflict_{conflicting_args[0].lstrip('-')}"), "--json",
+        ]) == ExitCode.USAGE_ERROR
+        err_doc = json.loads(capsys.readouterr().out)
+        assert err_doc["error_code"] == "KERNEL_INVALID_INPUT"
+        assert "contradict --runtime-spec" in err_doc["message"]
+
+    # P1-4: Omitting --tokens while passing --sequences 32 --state-writes-per-step 4 emits explicit mismatch warning.
+    out_omit_tok = tmp_path / "orders_omit_tok"
+    assert main([
+        "kernel", "scaffold", "--model-config", str(ckpt), "--sku", "A5",
+        "--sequences", "32", "--state-dtype", "bf16", "--state-writes-per-step", "4",
+        "--out", str(out_omit_tok), "--json",
+    ]) == ExitCode.OK
+    omit_plan = json.loads(Path(json.loads(capsys.readouterr().out)["payload"]["plan"]).read_bytes())
+    assert any("--tokens was omitted" in w and "128" in w for w in omit_plan["assumption_mismatch_warnings"])
+
+
+def test_p02_busy_mte2_attention_rank_exact_wall_span_matched_boundary_and_candidate_schedules(tmp_path: Path) -> None:
+    """P0.2: Honest ranking (no 1-pipe_util suppression), exact span/union/gap, matched L*, and CANDIDATE schedules."""
+    # 1. Busy MTE2 (0.85) attention hotspot MUST rank ahead of smaller low-pipe op; exact span/union/gap with epoch ts.
+    # Kernel A (attention): [epoch + 0.0, epoch + 1500.0] (1500 us)
+    # Kernel B (attention): [epoch + 1200.0, epoch + 2200.0] (1000 us, overlaps 300 us with A -> union 2200 us)
+    # Host gap: 800 us idle between 2200.0 and 3000.0
+    # Kernel C (glue):      [epoch + 3000.0, epoch + 4200.0] (1200 us, low pipe 0.15)
+    # Kernel D (tail):      [epoch + 4200.0, epoch + 4210.0] (10 us tiny catch-all)
+    # Exact totals: sum = 3710.0, kernel_union = 2200 + 1210 = 3410.0, wall_span = 4210.0, uncovered_gap = 800.0.
+    base = 1792733126717667
+    trace_csv = tmp_path / "gap_and_busy_attn.csv"
+    trace_csv.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio,aiv_vec_ratio\n"
+        f"aclnnBlockSparseAttention_0,BlockSparseAttention,MIX_AIC,{base}.100\t,1500.000,0.85,0.10\n"
+        f"aclnnBlockSparseAttention_1,BlockSparseAttention,MIX_AIC,{base + 1200}.100\t,1000.000,0.85,0.10\n"
+        f"aclnnMoeInitRoutingV3,MoeInitRoutingV3,AI_VECTOR_CORE,{base + 3000}.100\t,1200.000,0.0,0.15\n"
+        f"aclnnCast,Cast,AI_VECTOR_CORE,{base + 4200}.100\t,10.000,0.0,0.05\n",
+        encoding="utf-8",
+    )
+    summary = analyze_trace_hotspots(trace_csv)
+    assert summary.timestamp_coverage_complete is True
+    assert summary.total_kernel_us == pytest.approx(3710.0)
+    assert summary.kernel_union_us == pytest.approx(3410.0)
+    assert summary.step_wall_us == pytest.approx(3410.0)
+    assert summary.step_wall_span_us == pytest.approx(4210.0)
+    assert summary.uncovered_gap_us == pytest.approx(800.0)
+
+    # Attention (2200 us union / 2500 us sum, MTE2=0.85) ranks #1 ahead of glue (1200 us); tiny tail ranks last.
+    assert [h.family for h in summary.hotspots] == ["attention", "moe_routing_quant_glue", "other_vector_memory"]
+    assert summary.hotspots[0].peak_pipe_util == pytest.approx(0.85)
+    assert summary.hotspots[0].total_us == pytest.approx(2500.0)
+    assert summary.hotspots[0].wall_union_us == pytest.approx(2200.0)
+    assert summary.hotspots[0].recoverable_us_est is None
+    assert summary.hotspots[0].recoverable_basis == "wall_union_occupancy"
+
+    # P1-3: Two simultaneous 100 us kernels (sum=200, union=100) MUST NOT outrank one serialized 150 us stage!
+    overlap_rank_csv = tmp_path / "overlap_rank.csv"
+    overlap_rank_csv.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us)\n"
+        "aclnnBlockSparseAttention_0,BlockSparseAttention,MIX_AIC,0.0,100.0\n"
+        "aclnnBlockSparseAttention_1,BlockSparseAttention,MIX_AIC,0.0,100.0\n"
+        "aclnnGroupedMatmul_0,GroupedMatmul,MIX_AIC,100.0,150.0\n",
+        encoding="utf-8",
+    )
+    overlap_rank = analyze_trace_hotspots(overlap_rank_csv)
+    assert [h.family for h in overlap_rank.hotspots] == ["moe_gemm", "attention"]
+    assert overlap_rank.hotspots[0].wall_union_us == pytest.approx(150.0)
+    assert overlap_rank.hotspots[0].total_us == pytest.approx(150.0)
+    assert overlap_rank.hotspots[1].wall_union_us == pytest.approx(100.0)
+    assert overlap_rank.hotspots[1].total_us == pytest.approx(200.0)
+
+    # 2. P1-3: NEVER subtract a full composite QSA region floor (projections + indexer + attention) from attention-only ops!
+    arch = inspect_model(_config("qwen4-35b-a3b"), _qwen4_quant(mxfp=True))
+    peaks = silicon_peaks(A5)
+    work = Workload("decode", 128, 4096, sequences_override=32, state_dtype_override=WeightType.BF16, state_writes_per_step=4)
+    qsa_10_csv = tmp_path / "qsa_10_layers.csv"
+    rows_10 = ["Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx in range(10):
+        rows_10.append(f"aclnnBlockSparseAttention_l{idx},BlockSparseAttention,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_10_csv.write_text("\n".join(rows_10) + "\n", encoding="utf-8")
+
+    plan_partial = build_plan("qwen4-partial", arch, peaks, work, {}, trace_path=qsa_10_csv, quant_desc_loaded=True)
+    qsa_track = next(t for t in plan_partial.tracks if t.region == "qsa")
+    assert plan_partial.trace is not None
+    qsa_partial_hot = plan_partial.trace.hotspots[0]
+    assert qsa_partial_hot.matched_config_region == "qsa"
+    assert qsa_partial_hot.matched_boundary_l_star_us is None
+    assert qsa_partial_hot.headroom_us_est is None
+    assert qsa_partial_hot.recoverable_us_est is None
+    assert qsa_partial_hot.recoverable_basis == "wall_union_occupancy"
+    assert qsa_partial_hot.boundary_coverage_note is not None
+    assert "projections" in qsa_partial_hot.boundary_coverage_note or "layer_identity_mismatch" in qsa_partial_hot.boundary_coverage_note
+    assert qsa_track.trace_recoverable_us_est is None
+
+    # Even with exact QSA layer IDs and explicit Step ID, attention-only ops STILL miss projections & indexer!
+    qsa_attn_exact_layers = tmp_path / "qsa_attn_exact_layers.csv"
+    rows_exact_attn = ["Step ID,Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx, layer_id in enumerate(qsa_track.layer_ids):
+        rows_exact_attn.append(f"1,aclnnBlockSparseAttention_l{layer_id},BlockSparseAttention,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_attn_exact_layers.write_text("\n".join(rows_exact_attn) + "\n", encoding="utf-8")
+    plan_attn_only = build_plan("qwen4-attn-only", arch, peaks, work, {}, trace_path=qsa_attn_exact_layers, quant_desc_loaded=True)
+    assert plan_attn_only.trace is not None
+    attn_only_hot = plan_attn_only.trace.hotspots[0]
+    assert attn_only_hot.matched_boundary_l_star_us is None
+    assert attn_only_hot.recoverable_us_est is None
+    assert attn_only_hot.boundary_coverage_note is not None
+    assert "projections" in attn_only_hot.boundary_coverage_note and "indexer" in attn_only_hot.boundary_coverage_note
+
+    # P1-3 (Exact Astra repro): 10 identical qsa_full_region_megakernel launches WITHOUT layer suffixes OR Step ID
+    # MUST leave matched_boundary_l_star_us, headroom_us_est, and recoverable_us_est as None (unknown)!
+    qsa_unlabeled_csv = tmp_path / "qsa_full_no_layer_no_step.csv"
+    rows_unlabeled = ["Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx in range(len(qsa_track.layer_ids)):
+        rows_unlabeled.append(f"qsa_full_region_megakernel,QsaFullRegionMegakernel,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_unlabeled_csv.write_text("\n".join(rows_unlabeled) + "\n", encoding="utf-8")
+    plan_unlabeled = build_plan("qwen4-unlabeled", arch, peaks, work, {}, trace_path=qsa_unlabeled_csv, quant_desc_loaded=True)
+    assert plan_unlabeled.trace is not None
+    unlabeled_hot = plan_unlabeled.trace.hotspots[0]
+    assert unlabeled_hot.matched_boundary_l_star_us is None
+    assert unlabeled_hot.headroom_us_est is None
+    assert unlabeled_hot.recoverable_us_est is None
+    assert unlabeled_hot.recoverable_basis == "wall_union_occupancy"
+    assert unlabeled_hot.boundary_coverage_note is not None
+    assert "unverified_step_geometry" in unlabeled_hot.boundary_coverage_note
+    assert "missing_layer_identity" in unlabeled_hot.boundary_coverage_note
+    assert next(t for t in plan_unlabeled.tracks if t.region == "qsa").trace_recoverable_us_est is None
+
+    # P1-3: Even WITH Step ID=1, 10 unlabeled launches without layer suffixes MUST NOT subtract 10-layer L*!
+    qsa_unlabeled_step_csv = tmp_path / "qsa_full_no_layer_with_step.csv"
+    rows_unlabeled_step = ["Step ID,Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx in range(len(qsa_track.layer_ids)):
+        rows_unlabeled_step.append(f"1,qsa_full_region_megakernel,QsaFullRegionMegakernel,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_unlabeled_step_csv.write_text("\n".join(rows_unlabeled_step) + "\n", encoding="utf-8")
+    plan_unlabeled_step = build_plan("qwen4-unlabeled-step", arch, peaks, work, {}, trace_path=qsa_unlabeled_step_csv, quant_desc_loaded=True)
+    assert plan_unlabeled_step.trace is not None
+    unlabeled_step_hot = plan_unlabeled_step.trace.hotspots[0]
+    assert unlabeled_step_hot.matched_boundary_l_star_us is None
+    assert unlabeled_step_hot.recoverable_us_est is None
+    assert unlabeled_step_hot.boundary_coverage_note is not None
+    assert "missing_layer_identity" in unlabeled_step_hot.boundary_coverage_note
+
+    # P1-3: Per-layer names WITHOUT Step ID column MUST NOT silently default to 1 step and subtract L*!
+    qsa_nostep_csv = tmp_path / "qsa_full_per_layer_no_step.csv"
+    rows_nostep = ["Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx, layer_id in enumerate(qsa_track.layer_ids):
+        rows_nostep.append(f"qsa_full_region_megakernel_l{layer_id},QsaFullRegionMegakernel,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_nostep_csv.write_text("\n".join(rows_nostep) + "\n", encoding="utf-8")
+    plan_nostep = build_plan("qwen4-nostep", arch, peaks, work, {}, trace_path=qsa_nostep_csv, quant_desc_loaded=True)
+    assert plan_nostep.trace is not None
+    nostep_hot = plan_nostep.trace.hotspots[0]
+    assert nostep_hot.matched_boundary_l_star_us is None
+    assert nostep_hot.recoverable_us_est is None
+    assert nostep_hot.boundary_coverage_note is not None
+    assert "unverified_step_geometry" in nostep_hot.boundary_coverage_note
+
+    # P1-3: Mismatched trace Query Tokens against modeled workload (64 vs 128) MUST NOT subtract L*!
+    qsa_wrong_tok_csv = tmp_path / "qsa_full_wrong_tokens.csv"
+    rows_wrong_tok = ["Step ID,Step Phase,Query Tokens,Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx, layer_id in enumerate(qsa_track.layer_ids):
+        rows_wrong_tok.append(f"1,decode,64,qsa_full_region_megakernel_l{layer_id},QsaFullRegionMegakernel,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_wrong_tok_csv.write_text("\n".join(rows_wrong_tok) + "\n", encoding="utf-8")
+    plan_wrong_tok = build_plan("qwen4-wrong-tok", arch, peaks, work, {}, trace_path=qsa_wrong_tok_csv, quant_desc_loaded=True)
+    assert plan_wrong_tok.trace is not None
+    wrong_tok_hot = plan_wrong_tok.trace.hotspots[0]
+    assert wrong_tok_hot.matched_boundary_l_star_us is None
+    assert wrong_tok_hot.recoverable_us_est is None
+    assert wrong_tok_hot.boundary_coverage_note is not None
+    assert "workload_tokens_mismatch" in wrong_tok_hot.boundary_coverage_note
+
+    # Full-region QSA megakernel WITH explicit Step ID=1, per-layer names matching all modeled QSA layers,
+    # and quant_desc_loaded=True DOES match boundary L* cleanly!
+    qsa_full_csv = tmp_path / "qsa_full_region.csv"
+    rows_full = ["Step ID,Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio"]
+    for idx, layer_id in enumerate(qsa_track.layer_ids):
+        rows_full.append(f"1,qsa_full_region_megakernel_l{layer_id},QsaFullRegionMegakernel,MIX_AIC,{idx * 300.0},250.0,0.85")
+    qsa_full_csv.write_text("\n".join(rows_full) + "\n", encoding="utf-8")
+    plan_quant = build_plan("qwen4-quant", arch, peaks, work, {}, trace_path=qsa_full_csv, quant_desc_loaded=True)
+    qsa_full_track = next(t for t in plan_quant.tracks if t.region == "qsa")
+    assert plan_quant.trace is not None
+    qsa_hot = plan_quant.trace.hotspots[0]
+    assert qsa_hot.matched_config_region == "qsa"
+    assert qsa_hot.matched_boundary_l_star_us == pytest.approx(qsa_full_track.l_star_us * 10)
+    assert qsa_hot.headroom_us_est == pytest.approx(2500.0 - qsa_full_track.l_star_us * 10)
+    assert qsa_hot.recoverable_us_est == pytest.approx(2500.0 - qsa_full_track.l_star_us * 10)
+    assert qsa_hot.recoverable_basis == "matched_boundary_headroom"
+    assert qsa_full_track.trace_recoverable_us_est == pytest.approx(2500.0 - qsa_full_track.l_star_us * 10)
+
+    # Without quant_desc_loaded, matched_boundary_l_star_us stays None (never subtract unverified/native L*!).
+    plan_no_quant = build_plan("qwen4-noq", arch, peaks, work, {}, trace_path=qsa_full_csv, quant_desc_loaded=False)
+    assert plan_no_quant.trace is not None
+    assert plan_no_quant.trace.hotspots[0].matched_boundary_l_star_us is None
+    assert plan_no_quant.trace.hotspots[0].headroom_us_est is None
+    assert plan_no_quant.trace.hotspots[0].recoverable_us_est is None
+    assert plan_no_quant.trace.hotspots[0].recoverable_basis == "wall_union_occupancy"
+
+    # With mismatched call count (1 row vs 10 QSA layers), never conflate family sum with single-layer L*!
+    qsa_1_csv = tmp_path / "qsa_1_row.csv"
+    qsa_1_csv.write_text(
+        "Name,Type,Accelerator Core,Start Time(us),Duration(us),aic_mte2_ratio\n"
+        "qsa_full_region_megakernel,QsaFullRegionMegakernel,MIX_AIC,0.0,2500.0,0.85\n",
+        encoding="utf-8",
+    )
+    plan_mismatch = build_plan("qwen4-mismatch", arch, peaks, work, {}, trace_path=qsa_1_csv, quant_desc_loaded=True)
+    assert plan_mismatch.trace is not None
+    assert plan_mismatch.trace.hotspots[0].matched_boundary_l_star_us is None
+    assert plan_mismatch.trace.hotspots[0].recoverable_us_est is None
+    assert plan_mismatch.trace.hotspots[0].recoverable_basis == "wall_union_occupancy"
+
+    # 3. Near-tied QSA schedules (< 5% / < 1 us spread) become CANDIDATE with discriminating_probe, NOT REJECTED.
+    selected = [s for s in qsa_track.schedules if s.status is ScheduleStatus.SELECTED]
+    candidates = [s for s in qsa_track.schedules if s.status is ScheduleStatus.CANDIDATE]
+    rejected = [s for s in qsa_track.schedules if s.status is ScheduleStatus.REJECTED]
+    assert len(selected) == 1
+    assert len(candidates) >= 2 and len(rejected) == 0
+    assert all("discriminating_probe" in s.reason for s in candidates)
+    assert evaluate_schedules(qsa_track.schedules).code is GateCode.PASS
+
+    # 4. Genuinely dominated schedule (>= 10% AND >= 1.0 us slower) IS marked REJECTED.
+    from mindie_agent.kernel.scaffold import _schedules
+
+    dom_shape = FeedForward(RegionKind.DENSE, width=128, experts=0, top_k=0, shared_width=0, routed_hidden=128, shared_gate=False, gated=True)
+    dom_sched = _schedules(dom_shape, Workload("decode", 1, 0), peaks, floor=10.0, read=50.0, cube=50.0, write=10.0)
+    assert any(s.status is ScheduleStatus.SELECTED for s in dom_sched)
+    assert any(s.status is ScheduleStatus.REJECTED for s in dom_sched)
+
+    # 5. Shared CAMPAIGN_PROCEDURE.md reconciles Phase-1 saturation with co-design/byte-reduction kickoff rules.
+    out_dir = tmp_path / "orders_proc"
+    scaffold(CONFIGS / "qwen4-35b-a3b.json", peaks, out_dir, trace_path=trace_csv)
+    proc_text = (out_dir / "tracks" / "CAMPAIGN_PROCEDURE.md").read_text(encoding="utf-8")
+    assert "MUST NOT block co-design, layout, or byte-reduction prototypes" in proc_text
+    assert "NEVER block MegaKernel kickoff on static scaffold overlap < 15%" in proc_text
+    ranking_md = (out_dir / "tracks" / "hotspot_ranking.md").read_text(encoding="utf-8")
+    assert "uncovered inter-kernel gap" in ranking_md and "wall span" in ranking_md and "Wall Union µs" in ranking_md

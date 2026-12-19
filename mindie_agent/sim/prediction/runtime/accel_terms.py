@@ -37,6 +37,7 @@ from .accel_abi import MsimWavePlan as MsimWavePlan
 from .accel_runtime import NativeRuntime
 from .accel_tables import Arena
 from .contracts import EngineObserver, MsimObsRecord
+from .execution_trace import ExecutionRecorder
 
 if TYPE_CHECKING:
     from _ctypes import CFuncPtr, _CData, _Pointer
@@ -86,6 +87,7 @@ def _captures_obs_batch(observer: EngineObserver) -> bool:
 DEFAULT_OBS_BUFFER_CAP = 4096
 MAX_OBS_BYTES = 16 * 1024 * 1024
 CAPTURE_MODES = {"off": 0, "archetype_rep": 1, "all_occurrences": 2}
+_RESOURCE_STREAM = 3  # MSIM_OBS_RESOURCE_STREAM, reserved for ExecutionRecorder.
 WAVE_DEFAULT_MAX_STEPS = 50_000_000
 WAVE_MAX_RESOURCES = 65536
 WAVE_MAX_UNITS = 128
@@ -517,11 +519,17 @@ def prepare_obs_bridge(backend: NativeObservationBackend, engine: NativeRuntime)
         if arena.obs_buffer.present:
             arena.set_obs_buffer(EMPTY_SLOT)
         backend.obs_configuration = EMPTY_SLOT
-    elif not arena.obs_buffer.present or backend.obs_configuration != Slot.of(configuration):
+        return
+    recording = isinstance(engine._wave_recorder.value, ExecutionRecorder)
+    if recording:
+        configuration = ("execution_trace", configuration[1])
+    if not arena.obs_buffer.present or backend.obs_configuration != Slot.of(configuration):
         mode, byte_budget = configuration
-        byte_budget = max(0, byte_budget - backend.obs_emitted_count * ctypes.sizeof(_OBS_TYPE))
+        if not recording:
+            byte_budget = max(0, byte_budget - backend.obs_emitted_count * ctypes.sizeof(_OBS_TYPE))
         cells = min(DEFAULT_OBS_BUFFER_CAP, max(1, byte_budget // ctypes.sizeof(_OBS_TYPE)))
-        arena.set_obs_buffer(Slot.of((_OBS_TYPE * cells)()), mode=CAPTURE_MODES[mode], byte_budget=byte_budget)
+        native_mode = _RESOURCE_STREAM if recording else CAPTURE_MODES[mode]
+        arena.set_obs_buffer(Slot.of((_OBS_TYPE * cells)()), mode=native_mode, byte_budget=byte_budget)
         backend.obs_configuration = Slot.of(configuration)
 
 

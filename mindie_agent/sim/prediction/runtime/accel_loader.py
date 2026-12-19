@@ -53,11 +53,12 @@ from .accel_abi import (
 _LOG = logging.getLogger(__name__)
 ABI_PROBE_CELLS = 16
 ABI_PROBE_RC = 0
+_NATIVE_PROBE_STEP_LIMIT = 8
 AUX_ABI_PROBE_CELLS = 7
 AUX_ABI_WAVE_START = 4
 AUX_ABI_WAVE_END = 6
 AUX_ABI_MATRIX_CELL = 6
-EXPECTED_ACCEL_CAPABILITIES = 7
+EXPECTED_ACCEL_CAPABILITIES = 15
 MAX_LOADED_LIBRARIES = 8
 _Attached = tuple[JsonObject, ctypes.CDLL]
 _FrozenAttached = tuple[FrozenJsonMapping, ctypes.CDLL]
@@ -236,17 +237,29 @@ def load_prebuilt_accel() -> Slot[_Attached]:
         return EMPTY_SLOT
 
 
-def cached_library_ready() -> bool:
-    """True when the current kernel generation is already built on disk."""
-    status: JsonObject = accel_build.build_accel(check_only=True)
-    return bool(status.get("library_ready"))
-
-
 def toolchain_or_cache_ready() -> bool:
     """True when a validated library is cached or a local C compiler exists."""
     with _ATTACH_LOCK:
         status = _inspect_prebuilt(attach_cache_key())
     return bool(status.get("library_ready") or status.get("toolchain_ready"))
+
+
+def probe_native_step(path: str, status: JsonObject) -> bool:
+    """Verify one task against a discovered library without building or pruning."""
+    from math import inf
+
+    from .accel_tables import Arena
+
+    library = ctypes.CDLL(path)
+    _check_library(library, status)
+    arena = Arena(library)
+    try:
+        arena.configure((1.0,), (1,), (0,))
+        arena.submit(((1, 0, 0, 1, 0, 0.0, 0.0, 0.0, ((0, 1.0, inf, ()),)),))
+        now, _, steps, completed, _ = arena.run(0.0, inf, inf, _NATIVE_PROBE_STEP_LIMIT)
+        return now == 1.0 and steps > 0 and completed == 1
+    finally:
+        arena.close()
 
 
 def load_accel_cdll(status: Slot[JsonObject] = EMPTY_SLOT, *, read_only: bool = False) -> _Attached:

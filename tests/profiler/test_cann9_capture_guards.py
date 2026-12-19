@@ -645,6 +645,14 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
         "    int st = 0; assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);\n"
         "    char mark = 0; assert(read(pfd[0], &mark, 1) == 1 && mark == '3');\n"
         "    close(pfd[0]);\n"
+        "  } else if (strcmp(argv[1], \"steady_gate_u32_wrap\") == 0) {\n"
+        "    set_dev(0);\n"
+        "    shm->header.min_warmup_steps = 0xFFFFFFFFU;\n"
+        "    shm->header.steady_window_steps = 2U;\n"
+        "    shm->header.desired_phase = PHASE_ARMED;\n"
+        "    shm->header.generation = 2ULL;\n"
+        "    for (int i = 0; i < 5; ++i) { usleep(500); mindie_capture_mark_step(); }\n"
+        "    assert(shm->slots[0].total_steps >= 5ULL && shm->slots[0].worker_state == 1U);\n"
         "  }\n"
         "  return 0;\n}\n",
         encoding="utf-8",
@@ -698,6 +706,7 @@ def test_compiled_shim_standby_zero_sync_stream_match_eager_dev_and_lazy_slot(tm
         ("mspti_acl_finalize", PHASE_ARMED, GEAR_FAST_MSPTI),
         ("mspti_l0_and_partial_rollback", PHASE_ARMED, GEAR_L0_MSPTI),
         ("mspti_fini_disarm", PHASE_ARMED, GEAR_FAST_MSPTI),
+        ("steady_gate_u32_wrap", PHASE_ARMED, GEAR_FAST_MSPTI),
     ):
         out_m = tmp_path / f"out_{mode}"
         out_m.mkdir(parents=True, exist_ok=True)

@@ -40,6 +40,11 @@ Every automated test (`tests/conftest.py`), host-surface verifier (`scripts/veri
 5. **Local RAM Circuit-Breaker**: Parallel live verification scales worker counts to host memory (`<= 6` workers on `<= 16 GiB`, `<= 10` on `<= 32 GiB`, `<= 16` on `64 GiB+`) and pauses new spawns whenever free RAM drops below `1.5 GiB`.
 6. **Unconditional `finally:` Cleanup**: Remote `/tmp/mindie-qa-<run>-*` directories, temporary leases, and local scratch roots are cleaned up automatically on exit unless `--keep-temp` is passed for debugging.
 
+### Execution Placement & Mandatory Parallel Shardability
+
+- **Strict Execution Placement**: Run all NPU-unrelated static CI gates, builds, and offline `pytest` suites on the allocated remote CPU worker/farm rather than falling back to a local workstation; route Ascend A5 (`Ascend950DT`) `live_npu` tests strictly to leased A5 silicon and Ascend A3 (`Ascend910C`) `live_npu` tests strictly to leased A3 silicon.
+- **Mandatory Parallel Shardability**: Every new or updated test must shard cleanly under `pytest-xdist` (`-n auto` / `-n 64`) and decompose live hardware checks into independent `< 90 s` batches; monolithic serial runs and shared mutable `/tmp` paths, SQLite databases, fixed ports, or process-global state across workers are prohibited.
+
 ---
 
 ## 2. Isolated Multi-Platform & Nine-Host Surface Verification

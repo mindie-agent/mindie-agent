@@ -13,13 +13,14 @@
 from __future__ import annotations
 
 import csv
+import gc
 import json
 from pathlib import Path
 
 import pytest
 from mindie_agent.cli.main import main as root_cli_main
 from mindie_agent.sim.__main__ import main as sim_module_main
-from mindie_agent.sim.cli import SIM_SUBCOMMANDS
+from mindie_agent.sim.cli import SIM_SUBCOMMANDS, SimCliArgs, _main
 from mindie_agent.sim.cli import main as sim_cli_main
 
 pytestmark = pytest.mark.tier1
@@ -65,6 +66,25 @@ def test_catalog_models_hardware_and_entry_lookup(tmp_path: Path, capsys: pytest
     assert envelope["outcome"] == "succeeded"
     assert envelope["payload"]["sku"] == "Ascend950DT_9582"
     assert envelope["payload"]["architecture"] == "A5"
+
+
+def test_graph_collection_policy_is_confined_to_the_standalone_cli() -> None:
+    from mindie_agent.sim.sweep.mapreduce import _WORKER_GC_THRESHOLDS
+
+    argv = ["predict", "--model", "qwen3-32b", "--hardware", "a5", "--layers", "2", "--step"]
+    previous = gc.get_threshold()
+    observed = []
+
+    def inspect_policy(_args: SimCliArgs) -> None:
+        observed.append(gc.get_threshold())
+        raise InterruptedError("preflight interrupted")
+
+    for standalone in (True, False):
+        with pytest.raises(InterruptedError, match="preflight interrupted"):
+            _main(argv, standalone=standalone, preflight=inspect_policy)
+        assert gc.get_threshold() == previous
+    expected = _WORKER_GC_THRESHOLDS if gc.isenabled() and previous[0] else previous
+    assert observed == [expected, previous]
 
 
 def test_predict_step_and_service_formats_and_badge(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

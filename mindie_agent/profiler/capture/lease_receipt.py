@@ -43,6 +43,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -333,6 +334,17 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
         field_name="allowed_phy_ids",
         allow_ranges=False,
     )
+    if raw.get("devices") is not None:
+        declared_devices = parse_phy_id_list(
+            raw.get("devices"),
+            field_name="devices",
+            allow_ranges=False,
+        )
+        if declared_devices != allowed_phy_ids:
+            raise LeaseReceiptError(
+                f"lease_receipt_conflict: devices ({list(declared_devices)}) "
+                f"does not match allowed_phy_ids ({list(allowed_phy_ids)})"
+            )
     visible_str = _resolve_visible_devices(raw, allowed_phy_ids)
     gang = _parse_gang_params(raw, len(allowed_phy_ids))
 
@@ -345,9 +357,22 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
                 f"lease_receipt_invalid: local_rank={local_rank} out of range"
             )
 
-    host_raw = raw.get("host_alias") or raw.get("host")
-    host = str(host_raw).strip() if isinstance(host_raw, str) and host_raw.strip() else None
+    raw_host_alias = raw.get("host_alias")
+    host_alias = (
+        raw_host_alias.strip() if isinstance(raw_host_alias, str) and raw_host_alias.strip() else None
+    )
+    raw_host_val = raw.get("host")
+    host_val = raw_host_val.strip() if isinstance(raw_host_val, str) and raw_host_val.strip() else None
+    host = host_alias or host_val
     container = _container_name(raw.get("container"))
+    raw_mode = raw.get("mode")
+    if raw_mode is not None and (not isinstance(raw_mode, str) or not raw_mode.strip()):
+        raise LeaseReceiptError("lease_receipt_invalid: mode must be a non-empty string when present")
+    mode = raw_mode.strip() if isinstance(raw_mode, str) else None
+    raw_fault_iso = raw.get("fault_isolated")
+    if raw_fault_iso is not None and type(raw_fault_iso) is not bool:
+        raise LeaseReceiptError("lease_receipt_invalid: fault_isolated must be a boolean when present")
+    fault_isolated: bool | None = raw_fault_iso if type(raw_fault_iso) is bool else None
     if gang["nnodes"] > 1:
         nodes = raw.get("nodes")
         if not isinstance(nodes, list) or len(nodes) != gang["nnodes"]:
@@ -385,12 +410,15 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
         "lease_id": lease_id,
         "owner": raw.get("owner"),
         "state": raw.get("state"),
+        "mode": mode,
+        "fault_isolated": fault_isolated,
         "expires_at": raw.get("expires_at"),
         "resources_released": raw.get("resources_released"),
         "receipt_unconfirmed": raw.get("receipt_unconfirmed"),
         "fence_token": fence_token,
         "coordination_epoch": coordination_epoch,
         "allowed_phy_ids": list(allowed_phy_ids),
+        "devices": list(allowed_phy_ids),
         "ascend_rt_visible_devices": visible_str,
         "ASCEND_RT_VISIBLE_DEVICES": visible_str,
         "nnodes": gang["nnodes"],
@@ -400,6 +428,8 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
         "master_port": gang["master_port"],
         "local_rank": local_rank,
         "host": host,
+        "host_alias": host_alias,
+        "raw_host": host_val,
         "container": container,
         "has_gang": gang["has_gang"],
         "env": env,
@@ -412,6 +442,121 @@ def parse_lease_receipt(raw: Mapping[str, Any]) -> dict[str, Any]:
         overlay["NNODES"] = str(gang["nnodes"])
         overlay["NODE_RANK"] = str(gang["node_rank"])
     return overlay
+
+
+_LOCAL_HOST_ALIASES: frozenset[str] = frozenset({"local", "localhost", "127.0.0.1"})
+
+
+def validate_lease_target_binding(
+    overlay: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    local_hostname: str | None = None,
+) -> None:
+    """Bind a lease receipt strictly to the executing host, container, and coordination epoch."""
+    active_env = os.environ if env is None else env
+
+    receipt_hosts: set[str] = set()
+    for h_key in ("host", "host_alias", "raw_host"):
+        h_val = overlay.get(h_key)
+        if isinstance(h_val, str) and h_val.strip():
+            receipt_hosts.add(h_val.strip())
+    if not receipt_hosts:
+        raise LeaseReceiptError(
+            "active hardware collection rejected: lease receipt missing executing target host"
+        )
+
+    hostname = (local_hostname if local_hostname is not None else socket.gethostname()).strip()
+    short_hostname = hostname.split(".", 1)[0] if hostname else ""
+    local_names = {n for n in (*_LOCAL_HOST_ALIASES, hostname, short_hostname) if n}
+
+    env_hosts: list[str] = []
+    env_host_container: str | None = None
+    for env_key in ("MINDIE_TARGET_HOST", "MINDIE_HOST_ALIAS", "MINDIE_HOST_ID"):
+        raw_val = active_env[env_key].strip() if env_key in active_env else ""
+        if not raw_val:
+            continue
+        if "/" in raw_val:
+            h_part, _, c_part = raw_val.partition("/")
+            if h_part.strip():
+                env_hosts.append(h_part.strip())
+            if c_part.strip() and env_host_container is None:
+                env_host_container = c_part.strip()
+        else:
+            env_hosts.append(raw_val)
+
+    unique_env_hosts = set(env_hosts)
+    if len(unique_env_hosts) > 1:
+        raise LeaseReceiptError(
+            f"active hardware collection rejected: conflicting executing host env identities {sorted(unique_env_hosts)!r}"
+        )
+    if unique_env_hosts:
+        target_host = next(iter(unique_env_hosts))
+        if target_host in _LOCAL_HOST_ALIASES:
+            if not (receipt_hosts & local_names):
+                raise LeaseReceiptError(
+                    f"active hardware collection rejected: lease host {sorted(receipt_hosts)!r} "
+                    f"does not match executing local host {hostname!r}"
+                )
+        elif target_host not in receipt_hosts:
+            raise LeaseReceiptError(
+                f"active hardware collection rejected: lease host {sorted(receipt_hosts)!r} "
+                f"does not match executing host {target_host!r}"
+            )
+    else:
+        if not (receipt_hosts & local_names):
+            raise LeaseReceiptError(
+                f"active hardware collection rejected: lease host {sorted(receipt_hosts)!r} "
+                f"does not match executing local host {hostname!r}"
+            )
+
+    exec_containers: list[str] = []
+    if env_host_container is not None:
+        exec_containers.append(env_host_container)
+    for c_key in ("MINDIE_TARGET_CONTAINER", "MINDIE_CONTAINER_NAME", "MINDIE_CONTAINER"):
+        c_val = active_env[c_key].strip() if c_key in active_env else ""
+        if c_val:
+            exec_containers.append(c_val)
+    unique_exec_containers = set(exec_containers)
+    if len(unique_exec_containers) > 1:
+        raise LeaseReceiptError(
+            f"active hardware collection rejected: conflicting executing container env identities "
+            f"{sorted(unique_exec_containers)!r}"
+        )
+    exec_container = next(iter(unique_exec_containers)) if unique_exec_containers else None
+
+    raw_receipt_container = overlay.get("container")
+    receipt_container = (
+        raw_receipt_container.strip()
+        if isinstance(raw_receipt_container, str) and raw_receipt_container.strip()
+        else None
+    )
+    if receipt_container is not None:
+        if exec_container is not None:
+            if receipt_container != exec_container:
+                raise LeaseReceiptError(
+                    f"active hardware collection rejected: lease container {receipt_container!r} "
+                    f"does not match executing container {exec_container!r}"
+                )
+        elif receipt_container not in {n for n in (hostname, short_hostname) if n}:
+            raise LeaseReceiptError(
+                f"active hardware collection rejected: lease container {receipt_container!r} "
+                f"does not match executing container environment (hostname={hostname!r})"
+            )
+
+    raw_epoch = overlay.get("coordination_epoch")
+    receipt_epoch = str(raw_epoch).strip() if raw_epoch is not None else ""
+    if not receipt_epoch:
+        raise LeaseReceiptError(
+            "active hardware collection rejected: lease receipt missing coordination_epoch"
+        )
+    for ep_key in ("MINDIE_COORDINATION_EPOCH", "MINDIE_LIVE_FAULT_COORD_EPOCH"):
+        outer_epoch = active_env[ep_key].strip() if ep_key in active_env else ""
+        if outer_epoch and outer_epoch != receipt_epoch:
+            raise LeaseReceiptError(
+                f"active hardware collection rejected: lease coordination_epoch {receipt_epoch!r} "
+                f"conflicts with outer {ep_key}={outer_epoch!r}"
+            )
 
 
 def load_lease_json(text: str) -> dict[str, Any]:
@@ -1041,4 +1186,5 @@ __all__ = [
     "parse_phy_id_list",
     "resolve_lease_overlay",
     "scoped_lease_env",
+    "validate_lease_target_binding",
 ]

@@ -76,9 +76,14 @@ from mindie_agent.kernel.target_kit.stateful_verify import (
     run_npu_stateful_fork_test,
 )
 from mindie_agent.kernel.target_kit.stride_diagnostic import (
+    LayoutTradeoffAdvice,
     NpuStrideProbeConfig,
     NpuStrideProbeResult,
+    _assemble_stride_probe_result,
     _build_cli_parser,
+    _invoke_custom_consumer,
+    _validate_custom_consumer_contract,
+    classify_stride_layout_recommendation,
     probe_npu_stride_bandwidth,
 )
 
@@ -93,12 +98,46 @@ def _balanced_cold_blocks(baseline_us: float, candidate_us: float, count: int = 
 
 def test_packaged_native_sources_present_and_clean_room() -> None:
     assert target_kit_dir().is_dir()
+    assert "acl_graph_elf_launcher.hpp" in NATIVE_SOURCE_NAMES
     sources = packaged_native_sources()
     assert tuple(p.name for p in sources) == NATIVE_SOURCE_NAMES
     for path in sources:
         text = path.read_text(encoding="utf-8")
         assert "Mulan PSL v2" in text
         assert "acl/acl.h" not in text and "acl_rt.h" not in text and "kernel_operator.h" not in text
+
+
+@pytest.mark.skipif(
+    shutil.which("g++") is None and shutil.which("clang++") is None,
+    reason="no C++ compiler available on host",
+)
+def test_r51_packaged_native_sources_compile_in_isolated_export_dir(tmp_path: Path) -> None:
+    """R51: Copying ONLY packaged_native_sources() into an isolated dir must compile acl_graph_elf_launcher.cpp."""
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    assert compiler is not None
+    isolated = tmp_path / "exported_native"
+    isolated.mkdir()
+    for src in packaged_native_sources():
+        shutil.copy2(src, isolated / src.name)
+    assert (isolated / "acl_graph_elf_launcher.hpp").is_file()
+    assert (isolated / "acl_graph_elf_launcher.cpp").is_file()
+    out_obj = tmp_path / "acl_graph_elf_launcher.o"
+    res = run_owned(ProcessSpec(
+        (
+            compiler,
+            "-std=c++17",
+            "-fPIC",
+            "-c",
+            str(isolated / "acl_graph_elf_launcher.cpp"),
+            "-I",
+            str(isolated),
+            "-o",
+            str(out_obj),
+        ),
+        Deadline.from_timeout(30),
+    ))
+    assert res.exit_code == 0, res.stderr
+    assert out_obj.is_file() and out_obj.stat().st_size > 0
 
 
 @pytest.mark.skipif(
@@ -322,6 +361,7 @@ def test_calibrated_hardware_ceilings_and_paired_receipt_composition() -> None:
         graph_replay_passed=True,
         eager_vs_graph_rel_l2=0.0,
         eager_vs_graph_cosine=1.0,
+        build_purpose="release",
     )
     grid = build_2d_grid((4096, 16384), (32, 64))
     sweep = run_linearity_sweep(
@@ -331,11 +371,26 @@ def test_calibrated_hardware_ceilings_and_paired_receipt_composition() -> None:
     )
     assert len(sweep.to_universal_points()) == 4
     composed = compose_universal_receipt(receipt, linearity=sweep)
+    assert composed["build_purpose"] == "release"
     verdict = evaluate_universal_bench(composed)
     assert verdict.promotion_verdict is PromotionVerdict.PASS
     assert verdict.speedup_x == pytest.approx(sp_med)
     assert verdict.order_effect_pct == pytest.approx(oe_pct)
     assert verdict.linearity is not None and verdict.linearity.code is GateCode.PASS
+
+    # R22: Omitting build_purpose from receipt & compose_universal_receipt MUST fail closed.
+    no_purpose_receipt = replace(receipt, build_purpose=None)
+    assert "build_purpose" not in no_purpose_receipt.to_dict()
+    assert evaluate_universal_bench(no_purpose_receipt.to_dict()).promotion_verdict is PromotionVerdict.FAIL
+    with pytest.raises(ValueError, match="explicit build_purpose"):
+        compose_universal_receipt(no_purpose_receipt, linearity=sweep)
+    with pytest.raises(ValueError, match="non-empty BuildPurpose"):
+        compose_universal_receipt(no_purpose_receipt, linearity=sweep, build_purpose="")
+    with pytest.raises(ValueError, match="conflicts with"):
+        compose_universal_receipt(receipt, linearity=sweep, extra={"build_purpose": "debug_trace"})
+    composed_with_kwarg = compose_universal_receipt(no_purpose_receipt, linearity=sweep, build_purpose="release")
+    assert composed_with_kwarg["build_purpose"] == "release"
+    assert evaluate_universal_bench(composed_with_kwarg).promotion_verdict is PromotionVerdict.PASS
 
     # Deterministic-but-wrong graph replay must fail UniversalBenchReceipt.to_dict() & evaluate_universal_bench (P0-03).
     bad_graph_receipt = replace(
@@ -410,6 +465,53 @@ def test_linearity_sweeper_and_three_way_stride_diagnostic() -> None:
     assert diag.code is GateCode.STRIDE_LAYOUT
     assert diag.codesign_order is not None and diag.codesign_order.kind is CoDesignKind.FRAMEWORK_LAYOUT
 
+    # Phase-aware runtime copy separation: high pre-contiguous gain erased by runtime repack copy.
+    adv_persistent = classify_stride_layout_recommendation(
+        180.0, 120.0, runtime_copy_us=190.0, phase="decode"
+    )
+    assert isinstance(adv_persistent, LayoutTradeoffAdvice)
+    assert adv_persistent.pre_contiguous_speedup_x == pytest.approx(1.5)
+    assert adv_persistent.runtime_copy_speedup_x == pytest.approx(180.0 / 190.0)
+    assert adv_persistent.recommendation == "change_persistent_allocator_or_write_end"
+    assert "Do NOT insert per-layer runtime repack" in adv_persistent.rationale
+
+    # Phase-aware layout insensitivity in mixed/prefill phase emits explicit cross-phase warning.
+    adv_mixed = classify_stride_layout_recommendation(
+        108.0, 100.0, runtime_copy_us=120.0, phase="mixed"
+    )
+    assert adv_mixed.recommendation == "attack_core_algorithm_or_reuse"
+    assert adv_mixed.phase_note == (
+        "layout_insensitive_in_phase:mixed; verify other phases (e.g. decode) separately "
+        "and attack core algorithm/reuse"
+    )
+
+    adv_decode_insens = classify_stride_layout_recommendation(105.0, 100.0, phase="decode")
+    assert adv_decode_insens.phase_note.startswith("layout_insensitive_in_phase:decode;")
+    assert "prefill/mixed" in adv_decode_insens.phase_note
+
+    # Marginal pre-contiguous (1.16x) with regressive runtime repack (0.93x): explicitly blocks runtime repack.
+    adv_v10 = classify_stride_layout_recommendation(
+        116.0, 100.0, runtime_copy_us=116.0 / 0.93, phase="mixed"
+    )
+    assert adv_v10.pre_contiguous_speedup_x == pytest.approx(1.16)
+    assert adv_v10.runtime_copy_speedup_x == pytest.approx(0.93)
+    assert adv_v10.recommendation == "avoid_runtime_repack_prefer_persistent_or_core"
+
+    # Viable runtime repack when both pre-contiguous >= 1.25x and runtime_copy >= 1.05x.
+    adv_viable = classify_stride_layout_recommendation(
+        200.0, 100.0, runtime_copy_us=150.0, phase="decode"
+    )
+    assert adv_viable.recommendation == "runtime_repack_viable"
+
+    # Missing repack arm with high pre-contiguous gain prompts measuring runtime_copy_us.
+    adv_norepack = classify_stride_layout_recommendation(160.0, 100.0, phase="prefill")
+    assert adv_norepack.recommendation == "pre_contiguous_beneficial_verify_repack"
+
+    with pytest.raises(ValueError, match="invalid phase"):
+        classify_stride_layout_recommendation(100.0, 80.0, phase="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive finite"):
+        classify_stride_layout_recommendation(0.0, 80.0)
+
 
 def test_target_kit_offline_contracts_and_lazy_torch_npu_isolation(tmp_path: Path) -> None:
     """Offline control-plane imports and validation must remain 100% torch/torch_npu-free."""
@@ -422,17 +524,145 @@ def test_target_kit_offline_contracts_and_lazy_torch_npu_isolation(tmp_path: Pat
     )
     assert cfg.iters == 30 and cfg.warmup == 5 and cfg.flush_l2 is True
     assert cfg.use_npu_graph is False and cfg.measure_fused_gather is False
+    assert cfg.phase == "unspecified" and cfg.include_repack_arm is True
     with pytest.raises(ValueError, match="selected_blocks"):
         NpuStrideProbeConfig(64, 128, 1, 256, 65, "bf16")
     with pytest.raises(ValueError, match="unsupported dtype"):
         NpuStrideProbeConfig(64, 128, 1, 256, 32, "int42")
+    with pytest.raises(ValueError, match="invalid phase"):
+        NpuStrideProbeConfig(64, 128, 1, 256, 32, "bf16", phase="invalid")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="consumer_fn must be callable"):
+        probe_npu_stride_bandwidth(cfg, consumer_fn="not_callable")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="repack_scope"):
+        NpuStrideProbeConfig(64, 128, 1, 256, 32, "bf16", repack_scope="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bytes_transferred"):
+        probe_npu_stride_bandwidth(cfg, bytes_transferred=0)
+    with pytest.raises(TypeError, match="indices"):
+        probe_npu_stride_bandwidth(cfg, consumer_fn=lambda k, v: (k, v), indices=(0, 1))
+    with pytest.raises(ValueError, match="selected_blocks"):
+        probe_npu_stride_bandwidth(
+            cfg,
+            consumer_fn=lambda k, v: (k, v),
+            include_repack_arm=True,
+            repack_scope="selected_blocks",
+        )
+
+    # P1-10: Custom consumer contract passes indices and suppresses fictitious bandwidth/L* when bytes_transferred=None.
+    received_calls: list[tuple[object, object, object]] = []
+
+    def _three_arg_consumer(k_view: object, v_view: object, block_indices: object) -> tuple[object, object, object]:
+        received_calls.append((k_view, v_view, block_indices))
+        return (k_view, v_view, block_indices)
+
+    assert (
+        _validate_custom_consumer_contract(
+            _three_arg_consumer,
+            indices_provided=True,
+            include_repack_arm=True,
+            repack_scope="selected_blocks",
+        )
+        is True
+    )
+    assert (
+        _validate_custom_consumer_contract(
+            lambda k, v: (k, v),
+            indices_provided=False,
+            include_repack_arm=True,
+            repack_scope="full_pool",
+        )
+        is False
+    )
+    sentinel_indices = (3, 11, 19)
+    _invoke_custom_consumer(_three_arg_consumer, "k_real", "v_real", sentinel_indices, accepts_indices=True)
+    assert received_calls == [("k_real", "v_real", sentinel_indices)]
+
+    # Changing selected_count alone must NEVER fabricate bandwidth or L* for a custom consumer without bytes_transferred.
+    custom_small_idx = _assemble_stride_probe_result(
+        region="qsa_kv",
+        eff_phase="decode",
+        consumer_mode="custom_consumer",
+        execution_mode="eager",
+        flush_l2=True,
+        real_us=180.0,
+        swiz_us=90.0,
+        contig_us=60.0,
+        runtime_copy_us=195.0,
+        real_layout_stride=131_072,
+        swizzled_layout_stride=131_584,
+        contiguous_layout_stride=65_536,
+        selected_count=16,
+        plane_bytes=65_536,
+        eff_hbm_gbps=4000.0,
+        sim_l_star_us=None,
+        bytes_transferred=None,
+        repack_scope="selected_blocks",
+    )
+    custom_large_idx = _assemble_stride_probe_result(
+        region="qsa_kv",
+        eff_phase="decode",
+        consumer_mode="custom_consumer",
+        execution_mode="eager",
+        flush_l2=True,
+        real_us=180.0,
+        swiz_us=90.0,
+        contig_us=60.0,
+        runtime_copy_us=195.0,
+        real_layout_stride=131_072,
+        swizzled_layout_stride=131_584,
+        contiguous_layout_stride=65_536,
+        selected_count=512,
+        plane_bytes=65_536,
+        eff_hbm_gbps=4000.0,
+        sim_l_star_us=None,
+        bytes_transferred=None,
+        repack_scope="selected_blocks",
+    )
+    for res_custom in (custom_small_idx, custom_large_idx):
+        assert res_custom.bytes_moved is None
+        assert res_custom.real_bandwidth_gbps is None
+        assert res_custom.swizzled_bandwidth_gbps is None
+        assert res_custom.contiguous_bandwidth_gbps is None
+        assert res_custom.l_star_us is None
+        assert res_custom.diagnostic is None
+        assert res_custom.gather_count is None
+        assert res_custom.repack_scope == "selected_blocks"
+        assert res_custom.recommendation == "change_persistent_allocator_or_write_end"
+
+    # Explicit bytes_transferred enables exact bandwidth + L* + StrideDiagnosticReport for custom consumer.
+    custom_explicit_bytes = _assemble_stride_probe_result(
+        region="qsa_kv",
+        eff_phase="decode",
+        consumer_mode="custom_consumer",
+        execution_mode="eager",
+        flush_l2=True,
+        real_us=180.0,
+        swiz_us=90.0,
+        contig_us=60.0,
+        runtime_copy_us=195.0,
+        real_layout_stride=131_072,
+        swizzled_layout_stride=131_584,
+        contiguous_layout_stride=65_536,
+        selected_count=16,
+        plane_bytes=65_536,
+        eff_hbm_gbps=4000.0,
+        sim_l_star_us=None,
+        bytes_transferred=120_000_000,
+        repack_scope="selected_blocks",
+    )
+    assert custom_explicit_bytes.bytes_moved == 120_000_000
+    assert custom_explicit_bytes.real_bandwidth_gbps == pytest.approx(120_000_000 / 180_000.0)
+    assert custom_explicit_bytes.l_star_us == pytest.approx(120_000_000 / 4_000_000.0)
+    assert custom_explicit_bytes.diagnostic is not None
+    assert custom_explicit_bytes.diagnostic.code is GateCode.STRIDE_LAYOUT
 
     cli_args = _build_cli_parser().parse_args([
         "--num-blocks", "4096", "--block-size", "128", "--head-dim", "256", "--selected", "512",
-        "--no-flush-l2", "--use-npu-graph", "--measure-fused-gather", "--sku", "A5", "--json",
+        "--no-flush-l2", "--use-npu-graph", "--measure-fused-gather",
+        "--phase", "decode", "--no-repack-arm", "--repack-scope", "full_pool", "--sku", "A5", "--json",
     ])
     assert cli_args.num_blocks == 4096 and cli_args.selected_blocks == 512 and cli_args.as_json is True
     assert cli_args.no_flush_l2 is True and cli_args.use_npu_graph is True and cli_args.measure_fused_gather is True
+    assert cli_args.phase == "decode" and cli_args.no_repack_arm is True and cli_args.repack_scope == "full_pool"
     assert cli_args.sku == "A5"
 
     diag = run_three_way_stride_diagnostic(StrideBenchmarkInputs("qsa_kv", 180.0, 42.0, 33.55))
@@ -515,6 +745,7 @@ def test_target_kit_offline_contracts_and_lazy_torch_npu_isolation(tmp_path: Pat
         graph_replay_passed=True,
         eager_vs_graph_rel_l2=0.0,
         eager_vs_graph_cosine=1.0,
+        build_purpose="release",
     )
     receipt_json = json.loads(json.dumps(receipt.to_dict()))
     assert receipt_json["schema"] == "mindie-universal-bench/1" and receipt_json["passed"] is True
@@ -554,21 +785,26 @@ def test_target_kit_offline_contracts_and_lazy_torch_npu_isolation(tmp_path: Pat
 
 @pytest.mark.live_npu
 @pytest.mark.skipif(os.environ.get("MINDIE_LIVE_NPU") != "1", reason="requires MINDIE_LIVE_NPU=1 on leased Ascend NPU")
-def test_live_npu_target_kit_harnesses(tmp_path: Path) -> None:
+def test_live_npu_target_kit_harnesses(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     """Fast live Ascend NPU positive and negative verification of all 4 target_kit harnesses (<90s)."""
     import torch
     import torch_npu  # noqa: F401
 
     assert torch.npu.is_available()
 
-    # 1. Matched-gather 3-way stride probe (eager cold + eager warm + optional fused gather, P1-16).
+    # 1. Matched-gather 3-way stride probe with phase tagging + runtime copy separation + custom consumer_fn.
     stride_res = probe_npu_stride_bandwidth(
         NpuStrideProbeConfig(
             num_blocks=512, block_size=128, num_kv_heads=1, head_dim=256, selected_blocks=128, dtype="bf16",
             iters=8, warmup=3, flush_l2=True, use_npu_graph=False, measure_fused_gather=True,
+            phase="decode", include_repack_arm=True,
         ),
     )
     assert stride_res.real_stride_us > 0 and stride_res.contiguous_us > 0
+    assert stride_res.pre_contiguous_us == stride_res.contiguous_us
+    assert stride_res.runtime_copy_us is not None and stride_res.runtime_copy_us > 0
+    assert stride_res.phase == "decode" and stride_res.consumer_mode == "synthetic_index_select"
+    assert stride_res.recommendation != ""
     assert stride_res.real_layout_stride == 131_072
     assert stride_res.swizzled_layout_stride == 131_584
     assert stride_res.contiguous_layout_stride == 65_536
@@ -576,13 +812,53 @@ def test_live_npu_target_kit_harnesses(tmp_path: Path) -> None:
     assert stride_res.fused_swizzled_us is not None and stride_res.fused_swizzled_us > 0
     assert stride_res.fused_bytes_moved == 2 * 128 * 131_584
 
+    custom_idx = torch.arange(0, 64, device="npu", dtype=torch.int64)
+    custom_out = torch.empty((64, 128, 256), device="npu", dtype=torch.bfloat16)
+    seen_custom_index_counts: list[int] = []
+
+    def _custom_kv_consumer(
+        k_cache: torch.Tensor, v_cache: torch.Tensor, block_indices: torch.Tensor
+    ) -> torch.Tensor:
+        seen_custom_index_counts.append(int(block_indices.numel()))
+        torch.index_select(k_cache, 0, block_indices, out=custom_out)
+        return custom_out.add_(v_cache.index_select(0, block_indices))
+
     warm_eager_stride = probe_npu_stride_bandwidth(
         NpuStrideProbeConfig(
             num_blocks=256, block_size=128, num_kv_heads=1, head_dim=256, selected_blocks=64, dtype="bf16",
-            iters=6, warmup=2, flush_l2=False, use_npu_graph=False,
+            iters=6, warmup=2, flush_l2=False, use_npu_graph=False, phase="mixed", include_repack_arm=True,
+            repack_scope="selected_blocks",
         ),
+        consumer_fn=_custom_kv_consumer,
+        indices=custom_idx,
     )
     assert warm_eager_stride.execution_mode == "eager" and warm_eager_stride.flush_l2 is False
+    assert warm_eager_stride.consumer_mode == "custom_consumer" and warm_eager_stride.phase == "mixed"
+    assert warm_eager_stride.repack_scope == "selected_blocks"
+    assert warm_eager_stride.runtime_copy_us is not None and warm_eager_stride.runtime_copy_us > 0
+    assert seen_custom_index_counts and all(c == 64 for c in seen_custom_index_counts)
+    assert warm_eager_stride.bytes_moved is None
+    assert warm_eager_stride.real_bandwidth_gbps is None
+    assert warm_eager_stride.swizzled_bandwidth_gbps is None
+    assert warm_eager_stride.contiguous_bandwidth_gbps is None
+    assert warm_eager_stride.l_star_us is None
+    assert warm_eager_stride.diagnostic is None
+
+    explicit_custom_bytes = 3 * 64 * 128 * 256 * 2
+    warm_explicit_stride = probe_npu_stride_bandwidth(
+        NpuStrideProbeConfig(
+            num_blocks=256, block_size=128, num_kv_heads=1, head_dim=256, selected_blocks=64, dtype="bf16",
+            iters=4, warmup=2, flush_l2=False, use_npu_graph=False, phase="mixed", include_repack_arm=True,
+            repack_scope="selected_blocks",
+        ),
+        consumer_fn=_custom_kv_consumer,
+        indices=custom_idx,
+        bytes_transferred=explicit_custom_bytes,
+    )
+    assert warm_explicit_stride.bytes_moved == explicit_custom_bytes
+    assert warm_explicit_stride.real_bandwidth_gbps is not None and warm_explicit_stride.real_bandwidth_gbps > 0
+    assert warm_explicit_stride.l_star_us is not None and warm_explicit_stride.l_star_us > 0
+    assert warm_explicit_stride.diagnostic is not None
 
     # 2. Interleaved KV [4096, 2, 128, 256] negative control: layout-preserving clone & speedup ~ 1.0x (P0-05, P0-06).
     gen = torch.Generator(device="cpu")
@@ -874,3 +1150,351 @@ def test_live_npu_target_kit_harnesses(tmp_path: Path) -> None:
     # 9. Real torch_npu queue launcher build on NPU host.
     tq_built = compile_native_launcher(tmp_path / "tq_lib", enable_torch_npu_queue=True)
     assert tq_built.library_path.is_file()
+
+    from tests.conftest import record_live_npu_case_evidence
+
+    record_live_npu_case_evidence(request, execution_mode="eager", backend="torch_npu")
+
+
+@pytest.mark.tier1
+def test_r2_36_overlay_opt_in_serving_worker_jit_lifecycle_subprocess(tmp_path: Path) -> None:
+    """R2-36: Opt-in serving-worker JIT lifecycle hook in overlay_stacker (subprocess + adapter)."""
+    import hashlib
+    import subprocess
+
+    from mindie_agent.contracts.jit import (
+        ActiveSelectionKey,
+        JitCandidateSpec,
+        derive_physical_symbol,
+    )
+    from mindie_agent.contracts.kernel import Role, Worker
+    from mindie_agent.kernel.target_kit.jit_runtime import (
+        ControlledElfBackend,
+        JitRuntime,
+        ShadowValidationCase,
+        get_worker_jit_runtime,
+        register_worker_jit_runtime,
+    )
+    from mindie_agent.kernel.target_kit.overlay_stacker import (
+        KernelHitTracker,
+        OverlayLayerSpec,
+        OverlayWorkerJitAdapter,
+        build_symlink_overlay,
+        verify_hit_receipt,
+    )
+
+    from kernel.records import ABI, digest, elf
+
+    repo_root = Path(__file__).resolve().parents[2]
+    base_pkg = tmp_path / "target_pkg"
+    base_pkg.mkdir()
+    (base_pkg / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    patch_file = tmp_path / "patched_init.py"
+    patch_file.write_text("VALUE = 2\n", encoding="utf-8")
+
+    # 1. Default overlay (enable_jit_runtime=False) keeps JIT runtime strictly opted out!
+    overlay_off = tmp_path / "overlay_off"
+    build_symlink_overlay(
+        base_pkg,
+        (OverlayLayerSpec("l0", "target_pkg", tmp_path, {"__init__.py": patch_file}),),
+        overlay_off,
+    )
+    env_off = dict(os.environ)
+    env_off["PYTHONPATH"] = f"{overlay_off}{os.pathsep}{repo_root}"
+    env_off.pop("MINDIE_OVERLAY_ENABLE_JIT_RUNTIME", None)
+    off_out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys, sitecustomize; "
+                "print(json.dumps({"
+                "'enabled': sitecustomize.MINDIE_OVERLAY_JIT_RUNTIME_ENABLED, "
+                "'rt_is_none': sitecustomize.get_overlay_jit_runtime() is None, "
+                "'jit_imported': 'mindie_agent.kernel.target_kit.jit_runtime' in sys.modules"
+                "}))"
+            ),
+        ],
+        env=env_off,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    off_doc = json.loads(off_out.stdout.strip().splitlines()[-1])
+    assert off_doc == {"enabled": False, "rt_is_none": True, "jit_imported": False}
+
+    # 1b. Env-var opt-in (MINDIE_OVERLAY_ENABLE_JIT_RUNTIME=1) activates the hook on a default overlay!
+    env_optin = dict(env_off)
+    env_optin["MINDIE_OVERLAY_ENABLE_JIT_RUNTIME"] = "1"
+    env_optin["MINDIE_JIT_WORKER_ID"] = "env-optin-worker"
+    env_optin["MINDIE_JIT_CACHE_DIR"] = str(tmp_path / "env_optin_cache")
+    optin_out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sitecustomize; "
+                "wid = sitecustomize.MINDIE_OVERLAY_JIT_WORKER_ID; "
+                "rt = sitecustomize.get_overlay_jit_runtime(); "
+                "ok_shutdown = sitecustomize.shutdown_worker_jit_runtime(); "
+                "print(json.dumps({"
+                "'enabled': sitecustomize.MINDIE_OVERLAY_JIT_RUNTIME_ENABLED, "
+                "'wid': wid, "
+                "'rt_present': rt is not None, "
+                "'shutdown_ok': ok_shutdown, "
+                "'after_none': sitecustomize.get_overlay_jit_runtime() is None"
+                "}))"
+            ),
+        ],
+        env=env_optin,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    optin_doc = json.loads(optin_out.stdout.strip().splitlines()[-1])
+    assert optin_doc == {
+        "enabled": True,
+        "wid": "env-optin-worker",
+        "rt_present": True,
+        "shutdown_ok": True,
+        "after_none": True,
+    }
+
+    # 2. Opt-in overlay (enable_jit_runtime=True) in a real subprocess proves:
+    #    startup registration -> duplicate registration rejection -> validated activation & request
+    #    dispatch lookup + reconciled hit receipt -> clean shutdown unregistration & re-registration!
+    overlay_on = tmp_path / "overlay_on"
+    comp = build_symlink_overlay(
+        base_pkg,
+        (OverlayLayerSpec("l0", "target_pkg", tmp_path, {"__init__.py": patch_file}),),
+        overlay_on,
+        enable_jit_runtime=True,
+    )
+    receipt_path = tmp_path / "jit_worker_receipt.json"
+    cache_dir = tmp_path / "jit_cache"
+    src_file = tmp_path / "kernel.asc"
+    src_file.write_text("// r2-36 jit kernel\n", encoding="utf-8")
+    abi_file = tmp_path / "abi.json"
+    abi_file.write_text('{"abi":"v1"}\n', encoding="utf-8")
+
+    sym = derive_physical_symbol("jit_fused_op", "r236_tpl", (("BM", "64"),), is_mix=True)
+    raw_elf = elf(41, metadata=sym.metadata_section_names)
+    elf_file = tmp_path / "cand_r236.elf"
+    elf_file.write_bytes(raw_elf)
+    elf_sha = hashlib.sha256(raw_elf).hexdigest()
+
+    worker_script = f"""
+import json
+from pathlib import Path
+import sitecustomize
+from mindie_agent.contracts.jit import (
+    ActiveSelectionKey,
+    JitCandidateSpec,
+    derive_physical_symbol,
+)
+from mindie_agent.contracts.kernel import Role
+from mindie_agent.kernel.target_kit.jit_runtime import (
+    ShadowValidationCase,
+    get_worker_jit_runtime,
+    register_worker_jit_runtime,
+)
+from kernel.records import ABI, digest
+
+wid = sitecustomize.MINDIE_OVERLAY_JIT_WORKER_ID
+assert sitecustomize.MINDIE_OVERLAY_JIT_RUNTIME_ENABLED is True
+assert wid == "srv-worker-r0"
+rt = sitecustomize.get_overlay_jit_runtime()
+assert rt is not None
+assert get_worker_jit_runtime(wid) is rt
+
+# Duplicate registration for the same worker_id MUST fail closed!
+dup_rejected = False
+try:
+    sitecustomize.start_worker_jit_runtime(worker_id=wid, runtime=rt)
+except RuntimeError:
+    dup_rejected = True
+assert dup_rejected is True
+
+dup_reg_rejected = False
+try:
+    register_worker_jit_runtime(wid, rt)
+except RuntimeError:
+    dup_reg_rejected = True
+assert dup_reg_rejected is True
+
+sym = derive_physical_symbol("jit_fused_op", "r236_tpl", (("BM", "64"),), is_mix=True)
+cand = JitCandidateSpec(
+    candidate_id="cand-r236",
+    logical_entry="jit_fused_op",
+    template_id="r236_tpl",
+    specialization_params=(("BM", "64"),),
+    source_path={str(src_file)!r},
+    abi_path={str(abi_file)!r},
+    sku="Ascend950DT_9582",
+    purpose="release",
+    is_mix=True,
+    estimated_hbm_bytes=1 << 20,
+    workspace_bytes=4096,
+)
+raw_elf = Path({str(elf_file)!r}).read_bytes()
+handle = rt.prepare(
+    cand,
+    elf_bytes=raw_elf,
+    abi=ABI,
+    build_key=digest(b"bk-r236"),
+    current_used_hbm_bytes=1 << 20,
+    graph_pool_bytes=1 << 20,
+    shadow_state_bytes=1 << 18,
+    capture_temp_bytes=1 << 18,
+)
+report = rt.validate(
+    handle,
+    (
+        ShadowValidationCase("c0", (1.0, 2.0, 3.0), (3.0, 5.0, 7.0)),
+        ShadowValidationCase("c1", (4.0, 5.0, 6.0), (9.0, 11.0, 13.0)),
+    ),
+)
+assert report.passed is True
+sel_key = ActiveSelectionKey(wid, "overlay_default", Role.MAIN, "decode", 64, 0)
+rt.activate(handle, expected_epoch=0, selection_key=sel_key, effective_step=1)
+
+# Request dispatch through sitecustomize lookup hook records reconciled runtime hit!
+outputs, _outcome, sel = sitecustomize.dispatch_overlay_jit_step(
+    step=1,
+    inputs=(1.0, 2.0, 3.0),
+    kernel_id="jit_fused_op",
+    selection_key=sel_key,
+)
+assert list(outputs) == [3.0, 5.0, 7.0]
+assert sel.physical_entry == sym.physical_entry
+assert sel.artifact_sha256 == {elf_sha!r}
+sitecustomize.flush_kernel_hits()
+
+# Clean shutdown drains generations and unregisters worker runtime!
+unreg_ok = sitecustomize.shutdown_worker_jit_runtime(wid)
+assert unreg_ok is True
+assert get_worker_jit_runtime(wid) is None
+assert sitecustomize.get_overlay_jit_runtime(wid) is None
+assert all(rc == 0 for _, rc in rt.live_refcounts())
+
+# After clean shutdown, re-registration succeeds cleanly (and atexit cleans it up).
+tok2, rt2 = sitecustomize.start_worker_jit_runtime(worker_id=wid, cache_dir={str(cache_dir / "re")!r})
+assert get_worker_jit_runtime(wid) is rt2
+assert tok2.registration_generation > 1
+print(json.dumps({{"ok": True, "physical_entry": sel.physical_entry, "outputs": list(outputs)}}))
+"""
+    env_on = dict(os.environ)
+    env_on["PYTHONPATH"] = f"{overlay_on}{os.pathsep}{repo_root}{os.pathsep}{repo_root / 'tests'}"
+    env_on["MINDIE_JIT_WORKER_ID"] = "srv-worker-r0"
+    env_on["MINDIE_JIT_CACHE_DIR"] = str(cache_dir)
+    env_on["MINDIE_KERNEL_RECEIPT_PATH"] = str(receipt_path)
+    env_on["MINDIE_KERNEL_RUN_ID"] = "r2-36-run"
+    env_on["MINDIE_WORKER_RANK"] = "0"
+    env_on.pop("MINDIE_OVERLAY_ENABLE_JIT_RUNTIME", None)
+    sub_res = subprocess.run(
+        [sys.executable, "-c", worker_script],
+        env=env_on,
+        capture_output=True,
+        text=True,
+    )
+    assert sub_res.returncode == 0, f"stdout={sub_res.stdout}\nstderr={sub_res.stderr}"
+    sub_doc = json.loads(sub_res.stdout.strip().splitlines()[-1])
+    assert sub_doc == {"ok": True, "physical_entry": sym.physical_entry, "outputs": [3.0, 5.0, 7.0]}
+
+    # Verify the flushed hit receipt from the opt-in JIT worker passes strict R2-08 verification!
+    rcpt_ver = verify_hit_receipt(
+        receipt_path,
+        required_kernels=("jit_fused_op",),
+        expected_run_id="r2-36-run",
+        expected_overlay_sha256=comp.overlay_sha256,
+        expected_ranks=(0,),
+        expected_loaded_sha256=elf_sha,
+        expected_entry=sym.physical_entry,
+        require_loaded_sha256=True,
+    )
+    assert rcpt_ver.passed is True, rcpt_ver.error
+
+    # 3. Direct OverlayWorkerJitAdapter lifecycle (in-process): startup -> dup reject -> dispatch -> shutdown.
+    wid_direct = f"adapter-worker-{os.getpid()}"
+    sel_key_direct = ActiveSelectionKey(wid_direct, "overlay_default", Role.MAIN, "decode", 64, 0)
+    rt_direct = JitRuntime(
+        worker=Worker("r2-36-adapter", "r0", wid_direct, 0, "ctx0", 0),
+        sku="Ascend950DT_9582",
+        cache_root=tmp_path / "adapter_cache",
+        hbm_budget_bytes=32 << 20,
+        backend=ControlledElfBackend(),
+        default_selection_key=sel_key_direct,
+    )
+    tracker = KernelHitTracker(register_atexit=False, run_id="r2-36-adapter", worker_rank=0)
+    adapter = OverlayWorkerJitAdapter(
+        worker_id=wid_direct,
+        runtime=rt_direct,
+        hit_tracker=tracker,
+        register_atexit=False,
+    )
+    try:
+        adapter.startup()
+        assert adapter.is_active is True
+        assert adapter.lookup_runtime() is rt_direct
+        assert get_worker_jit_runtime(wid_direct) is rt_direct
+        with pytest.raises(RuntimeError):
+            register_worker_jit_runtime(wid_direct, rt_direct)
+
+        cand_d = JitCandidateSpec(
+            candidate_id="cand-r236-direct",
+            logical_entry="jit_fused_op",
+            template_id="r236_tpl",
+            specialization_params=(("BM", "64"),),
+            source_path=str(src_file),
+            abi_path=str(abi_file),
+            sku="Ascend950DT_9582",
+            purpose="release",
+            is_mix=True,
+            estimated_hbm_bytes=1 << 20,
+            workspace_bytes=4096,
+        )
+        h_d = rt_direct.prepare(
+            cand_d,
+            elf_bytes=raw_elf,
+            abi=ABI,
+            build_key=digest(b"bk-r236-direct"),
+            current_used_hbm_bytes=1 << 20,
+            graph_pool_bytes=1 << 20,
+            shadow_state_bytes=1 << 18,
+            capture_temp_bytes=1 << 18,
+        )
+        assert rt_direct.validate(
+            h_d,
+            (
+                ShadowValidationCase("c0", (1.0, 2.0), (3.0, 5.0)),
+                ShadowValidationCase("c1", (3.0, 4.0), (7.0, 9.0)),
+            ),
+        ).passed
+        adapter.activate_validated(h_d, expected_epoch=0, selection_key=sel_key_direct, effective_step=1)
+        disp = adapter.dispatch_step(
+            step=1,
+            inputs=(2.0, 3.0),
+            kernel_id="jit_fused_op",
+            selection_key=sel_key_direct,
+        )
+        assert disp.outputs == (5.0, 7.0)
+        assert disp.artifact_sha256 == elf_sha
+        assert disp.physical_entry == sym.physical_entry
+
+        adapter_rcpt = tracker.write_receipt(tmp_path / "adapter_receipt.json")
+        adapter_ver = verify_hit_receipt(
+            adapter_rcpt,
+            required_kernels=("jit_fused_op",),
+            expected_run_id="r2-36-adapter",
+            expected_ranks=(0,),
+            expected_loaded_sha256=elf_sha,
+            expected_entry=sym.physical_entry,
+            require_loaded_sha256=True,
+        )
+        assert adapter_ver.passed is True, adapter_ver.error
+    finally:
+        assert adapter.shutdown() is True
+    assert adapter.is_active is False
+    assert adapter.lookup_runtime() is None
+    assert get_worker_jit_runtime(wid_direct) is None
+    assert all(rc == 0 for _, rc in rt_direct.live_refcounts())

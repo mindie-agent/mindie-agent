@@ -56,7 +56,7 @@ from mindie_agent.sim.ir.op_enums import (
 )
 from mindie_agent.sim.ir.physical_plan import KernelVariant, PhysicalKernelOp, PhysicalPort
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.common import align_up, dtype_bytes
+from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 
 _FP32_RECORD_BYTES: Final = 4
 _BF16_BYTES: Final = 2
@@ -378,7 +378,7 @@ class GdnVectorRates:
             hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv").value_or(0.0) / _FP32_RECORD_BYTES,
         )
         if hw.primitive_binding.mode != PrimitiveMode.DISABLED.value and min(rates.alu, rates.sfu, rates.reduce, rates.cast) <= 0:
-            raise ValueError("gdn_requires_p07_p08_p09_vector_rates")
+            raise ModelingError("gdn_requires_p07_p08_p09_vector_rates")
         return rates
 
     def caps(

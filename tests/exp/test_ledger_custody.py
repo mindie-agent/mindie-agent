@@ -88,6 +88,7 @@ def evidence_payload(fp: ExperimentFingerprint, trials: tuple[TrialMeasurement, 
         "fingerprint": asdict(fp), "hypothesis": "Improve decode throughput", "run_status": "completed",
         "compile_ok": True, "oracle_passed": True, "generalization_ok": True,
         "baseline_source_digest": BASELINE, "workload_id": WORKLOAD,
+        "build_purpose": "release",
         "run_ids": [row.candidate_run_id for row in trials], "trials": [asdict(row) for row in trials],
     }
 
@@ -116,6 +117,7 @@ def test_exact_sign_test_uses_independent_block_order_statistic(count, order_sta
     result = evaluate_ab_gate(
         trials[::-1], source_digest=fp.source_digest, baseline_source_digest=BASELINE,
         candidate_id="A", config_key=fp.config_key, workload_id=WORKLOAD, metric_name="throughput_tok_s",
+        build_purpose="release",
     )
     assert result.confidence_level == 0.95
     assert result.independent_block_count == count
@@ -143,7 +145,7 @@ def test_winner_gate_requires_a_lower_bound_strictly_above_unity(
     gate = evaluate_ab_gate(
         trials, source_digest=fp.source_digest, baseline_source_digest=BASELINE,
         candidate_id="A", config_key=fp.config_key, workload_id=WORKLOAD,
-        metric_name="throughput_tok_s",
+        metric_name="throughput_tok_s", build_purpose="release",
     )
     assert gate.gate_reached == 4
     assert gate.independent_block_count == 8

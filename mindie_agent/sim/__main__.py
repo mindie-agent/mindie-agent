@@ -11,9 +11,9 @@
 """Clean-sheet Sim module CLI entrypoint (``python3 -m mindie_agent.sim``)."""
 from __future__ import annotations
 
-from mindie_agent.sim.cli import main
+from mindie_agent.sim.cli import _main, main
 
 __all__ = ["main"]
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_main(standalone=True))

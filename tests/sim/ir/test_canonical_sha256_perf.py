@@ -57,6 +57,18 @@ def test_repeated_record_chunks_preserve_canonical_wire() -> None:
     assert canonical_sha256(changed) != canonical_sha256(repeated)
 
 
+def test_ranked_tuples_stream_in_canonical_order_across_cache_batches() -> None:
+    abi = _abi()
+    rows = tuple(replace(abi, aclnn_symbol=f"op{i}") for i in range(bindings._RECORD_BATCH_SIZE + 1))
+    payload = ((0, rows), (1, (abi, rows[-1], rows[0])), (), ("昇腾", 'quoted"'))
+    chunks: list[bytes] = []
+    bindings._CanonicalHashWriter().write(payload, chunks.append)
+    expected = encode_json(canonical_json_value(payload)).encode("utf-8")
+    assert b"".join(chunks) == expected
+    assert max(map(len, chunks)) < len(expected) // len(rows) * 2
+    assert canonical_sha256(payload) == sha256(expected).hexdigest()
+
+
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class _ExternalRecord:
     rows: list[int]

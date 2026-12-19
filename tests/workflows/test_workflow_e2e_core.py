@@ -601,16 +601,15 @@ def test_e2e_packaging_wheel_includes_swarm_skill_excludes_agents_and_workflows_
     assert "skills/mindie-workflows/SKILL.md" not in force_include
     assert "skills/mindie-optimize/SKILL.md" not in force_include
 
-    from hatchling.builders.wheel import WheelBuilder
+    tmpl_text = (REPO_ROOT / "plugins" / "templates" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+    assert "{{check,sim,profiler,kernel,exp}}" in tmpl_text
+    assert "guide show workflows" not in tmpl_text
+    assert "mindie-swarm" in tmpl_text
 
-    builder = WheelBuilder(str(REPO_ROOT))
+    hatchling_wheel = pytest.importorskip("hatchling.builders.wheel")
+    builder = hatchling_wheel.WheelBuilder(str(REPO_ROOT))
     dist_paths = {item.distribution_path for item in builder.recurse_included_files()}
     assert "mindie_agent/install/_bundled/skills/mindie-swarm/SKILL.md" in dist_paths
     assert "mindie_agent/_guides/workflows.md" not in dist_paths
     agents_hits = [p for p in dist_paths if Path(p).name == "AGENTS.md"]
     assert agents_hits == [], f"AGENTS.md leaked into wheel recurse files: {agents_hits}"
-
-    tmpl_text = (REPO_ROOT / "plugins" / "templates" / "SKILL.md.tmpl").read_text(encoding="utf-8")
-    assert "{{check,sim,profiler,kernel,exp}}" in tmpl_text
-    assert "guide show workflows" not in tmpl_text
-    assert "mindie-swarm" in tmpl_text

@@ -226,10 +226,11 @@ def test_dspark_swa2048_fused_kv_bank_no_sp_single_norm_and_32_attnres(hw, quant
         for kernel in draft_kernels
         for symbol in kernel.abi_binding.device_kernel_expansion
     )
+    expected_allreduce = "hcom_allReduce_AicpuKernel" if hw == _A5 else "hcom_allReduce_"
     draft_body_allreduces = [
         kernel for kernel in draft_kernels
         if ".s0.l" in kernel.occurrence_key[-1]
-        and "hcom_allReduce_" in kernel.abi_binding.device_kernel_expansion
+        and expected_allreduce in kernel.abi_binding.device_kernel_expansion
     ]
     assert len(draft_body_allreduces) == _SWA_DRAFT_TP_ALLREDUCE_COUNT
 

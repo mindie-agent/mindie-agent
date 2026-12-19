@@ -21,8 +21,38 @@ importing any heavy modules at package import time.
 
 from __future__ import annotations
 
+import os
+import sys
+
 
 def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if (
+        len(args) == 1
+        and args[0] in ("--version", "-V", "version")
+        and os.environ.get("MINDIE_OUTPUT_FORMAT", "").strip().lower() != "json"
+    ):
+        from io import TextIOWrapper
+
+        import mindie_agent
+
+        os.environ.setdefault("PYTHONUTF8", "1")
+        for name, stream in (("stdin", sys.stdin), ("stdout", sys.stdout), ("stderr", sys.stderr)):
+            if isinstance(stream, TextIOWrapper):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except TimeoutError:
+                    raise
+                except (AttributeError, OSError, ValueError) as exc:
+                    import warnings
+
+                    warnings.warn(
+                        f"stdio_reconfigure_failed ({name}): {type(exc).__name__}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+        sys.stdout.write(f"mindie-agent {mindie_agent.__version__}\n")
+        return 0
     from mindie_agent.cli.main import main as dispatch
 
     return dispatch(argv)

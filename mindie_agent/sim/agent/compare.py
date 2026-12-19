@@ -63,13 +63,16 @@ from mindie_agent.sim.ir.decision_contracts import CandidateDecision
 from mindie_agent.sim.ir.leaf_specs import MoeDispatchKernelSpec
 from mindie_agent.sim.ir.modeling_contracts import Bottleneck, GapBreakdown
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.modeling.contracts import ModelingExecution
+from mindie_agent.sim.modeling.report_builder import record_plan_execution
 from mindie_agent.sim.resolve import ResolvedStep
 
 from .evaluator import (
     EvaluatedCounterfactualPlan,
     compile_base_and_record,
     compile_three_layer_intervention,
+    flatten_interventions,
     replay_counterfactual_plan,
 )
 from .intervene import (
@@ -402,12 +405,25 @@ def baseline_context_from_step(
 ) -> BaselineContext:
     """Evaluate a baseline ``ResolvedStep`` on the real frontend+Engine into ``BaselineContext``."""
     compiled = admit_and_compile_step(step, kv_pool_num_blocks=kv_pool_num_blocks, evaluate=True)
+    return _baseline_context(compiled)
+
+
+def _baseline_context(compiled: FrontendCompiledStep) -> BaselineContext:
+    step = compiled.build_result.step
     return BaselineContext(
         step=build_compared_step_from_compiled("baseline", compiled),
         spec_digest=step.spec_digest, resolved_digest=step.resolved_digest,
         realized_execution_sha256=compiled.realized_execution_sha256,
         required_devices=step.scenario.hardware.num_devices,
         admission_tier=step.scenario.admission_tier, payload=step,
+    )
+
+
+def needs_baseline_recording(interventions: Sequence[InterventionSpec]) -> bool:
+    """Only work-preserving, plan-only arms screen the original execution."""
+    return any(
+        arm.preserves_workload and all(atom.layer != "config" for atom in flatten_interventions(arm))
+        for arm in interventions
     )
 
 
@@ -419,9 +435,13 @@ class FrontendCounterfactualEvaluator:
         *,
         kv_pool_num_blocks: int | None = None,
         target_ns: int | None = None,
+        published_plan: Slot[EvaluatedCounterfactualPlan] = EMPTY_SLOT,
     ) -> None:
         self._kv_pool_num_blocks = kv_pool_num_blocks
         self._target_ns = target_ns
+        self._published_plan = published_plan
+        self._published_execution: Slot[ModelingExecution] = EMPTY_SLOT
+        self._recording_error: Slot[tuple[ResolvedStep, str]] = EMPTY_SLOT
         self._base_cache: dict[str, tuple[FrontendCompiledStep, ModelingExecution]] = {}
         self.prepare_calls: list[str] = []
         self.replay_calls: list[str] = []
@@ -445,12 +465,34 @@ class FrontendCounterfactualEvaluator:
         self._base_cache[cache_key] = pair
         return pair
 
+    def recorded_baseline(self, step: ResolvedStep) -> BaselineContext:
+        """Use the screening receipt as the baseline, retaining per-arm preparation errors."""
+        try:
+            compiled, _ = self._base_pair(step)
+        except ModelingError as exc:
+            # A plan without a complete modeling trace can still have a valid
+            # ordinary prediction and independent configuration candidates.
+            self._recording_error = Slot.of((step, str(exc)))
+            return baseline_context_from_step(step, kv_pool_num_blocks=self._kv_pool_num_blocks)
+        return _baseline_context(compiled)
+
+    def _source(self, step: ResolvedStep) -> tuple[EvaluatedCounterfactualPlan, ModelingExecution]:
+        if self._recording_error.present and self._recording_error.value[0] is step:
+            raise ModelingError(self._recording_error.value[1])
+        if self._published_plan.present and self._published_plan.value.step is step:
+            plan = self._published_plan.value
+            if not self._published_execution.present:
+                _, execution = record_plan_execution(plan.physical_plan, plan.scope)
+                self._published_execution = Slot.of(execution)
+            return plan, self._published_execution.value
+        compiled, execution = self._base_pair(step)
+        return EvaluatedCounterfactualPlan.from_compiled(compiled), execution
+
     def prepare(self, baseline: BaselineContext, intervention: InterventionSpec) -> PreparedArm:
         if not isinstance(baseline.payload, ResolvedStep):
             raise ModelingError("counterfactual_baseline_resolved_step_required")
         self.prepare_calls.append(intervention.arm_id)
         base_step = baseline.payload
-        base_compiled, base_exec = self._base_pair(base_step)
         (
             fits_hbm,
             oom_reason,
@@ -465,9 +507,8 @@ class FrontendCounterfactualEvaluator:
             payload,
         ) = compile_three_layer_intervention(
             base_step,
-            base_compiled,
-            base_exec,
             intervention,
+            record_baseline=self._source,
             kv_pool_num_blocks=self._kv_pool_num_blocks,
             target_ns=self._target_ns,
         )
@@ -492,14 +533,14 @@ class FrontendCounterfactualEvaluator:
         if not isinstance(prepared.payload, EvaluatedCounterfactualPlan):
             raise ModelingError("counterfactual_prepared_compiled_step_required")
         self.replay_calls.append(prepared.arm_id)
-        evaluated, span_ns = replay_counterfactual_plan(prepared.payload)
-        step = evaluated.build_result.step
+        span_ns = replay_counterfactual_plan(prepared.payload)
+        step = prepared.payload.step
         return ArmEvaluationResult(
             arm_id=prepared.arm_id,
             span_ns=span_ns,
-            spec_digest=prepared.payload.spec_digest,
-            resolved_digest=prepared.payload.resolved_digest,
-            realized_execution_sha256=evaluated.realized_execution_sha256,
+            spec_digest=step.spec_digest,
+            resolved_digest=step.resolved_digest,
+            realized_execution_sha256=prepared.payload.realized_execution_sha256,
             table_sha256=step.table_sha256,
             effective_table_sha256=step.effective_table_sha256,
             admission_tier=COUNTERFACTUAL_ADMISSION_TIER,
@@ -541,9 +582,14 @@ def compare(
     evaluator: CounterfactualEvaluator | None = None,
     screens: Sequence[CandidateDecision] = (),
     kv_pool_num_blocks: int | None = None,
+    published_plan: Slot[EvaluatedCounterfactualPlan] = EMPTY_SLOT,
 ) -> ModelingComparison:
     """Compare counterfactual interventions with hard/conditional pruning and SHA dedup."""
-    if isinstance(baseline, ResolvedStep):
+    frontend = None
+    if isinstance(baseline, ResolvedStep) and evaluator is None and needs_baseline_recording(interventions):
+        frontend = FrontendCounterfactualEvaluator(kv_pool_num_blocks=kv_pool_num_blocks)
+        ctx = frontend.recorded_baseline(baseline)
+    elif isinstance(baseline, ResolvedStep):
         ctx = baseline_context_from_step(baseline, kv_pool_num_blocks=kv_pool_num_blocks)
     elif isinstance(baseline, BaselineContext):
         ctx = baseline
@@ -555,12 +601,16 @@ def compare(
     active_evaluator: CounterfactualEvaluator
     if evaluator is not None:
         active_evaluator = evaluator
+    elif frontend is not None:
+        frontend._target_ns = target_ns
+        active_evaluator = frontend
     else:
         if not isinstance(ctx.payload, ResolvedStep):
             raise ModelingError("comparison_evaluator_or_resolved_step_required")
         active_evaluator = FrontendCounterfactualEvaluator(
             kv_pool_num_blocks=kv_pool_num_blocks,
             target_ns=target_ns,
+            published_plan=published_plan,
         )
 
     seen_arm_ids: set[str] = {base_step.name}

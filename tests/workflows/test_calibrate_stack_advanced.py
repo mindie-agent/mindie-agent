@@ -38,6 +38,7 @@ import ast
 import builtins
 import csv
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -788,7 +789,12 @@ def test_standard_profile_defaults_to_5_stages_mindie_llm_stack_and_honest_cpu_s
     insp = CampaignKernel(state_dir=state_cpu_s4).inspect("camp_cpu_s4", unit_id="s4_one_layer_dense_gqa")
     assert [u["unit_id"] for u in insp["units"]] == ["s4_one_layer_dense_gqa"]
     assert insp["units"][0]["state"] == UnitState.FAILED_TERMINAL.value
-    assert insp["units"][0]["attempts"][-1]["error_code"] == "TORCH_NPU_UNAVAILABLE"
+    expected_s4_error = (
+        "ONE_LAYER_CAPTURE_RUNNER_REQUIRED"
+        if importlib.util.find_spec("torch_npu") is not None
+        else "TORCH_NPU_UNAVAILABLE"
+    )
+    assert insp["units"][0]["attempts"][-1]["error_code"] == expected_s4_error
     assert any(a["kind"] == "one_layer_probe_plan" for a in insp["units"][0]["artifacts"])
     # Bundle still upgrades S1-S3 via Stage 5 cleanly and records Stage 4 FAILED honestly
     loaded_cpu_s4 = calibrate_stack.load_calibration_bundle(out_cpu_s4, target_sku="Ascend910_9392")

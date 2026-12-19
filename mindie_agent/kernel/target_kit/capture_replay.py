@@ -15,10 +15,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
+import pickle
 import sys
+import zipfile
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -30,6 +34,9 @@ from mindie_agent.contracts.kernel import require_sha256
 CAPTURE_MANIFEST_SCHEMA: str = "mindie-capture-manifest/1"
 HBM_TRAFFIC_MISPREDICTION_RATIO: float = 1.25
 RoutingRegime = Literal["uniform", "moderately_skewed", "highly_concentrated"]
+CapturePhase = Literal["decode", "prefill", "mixed"]
+
+_VALID_CAPTURE_PHASES: frozenset[str] = frozenset({"decode", "prefill", "mixed"})
 
 _TENSOR_TAG_KEY: str = "__mindie_captured_tensor__"
 _OPAQUE_TAG_KEY: str = "__mindie_captured_opaque__"
@@ -37,6 +44,22 @@ _ADAPTER_TAG_KEY: str = "__mindie_captured_adapter__"
 _DEFAULT_LOGITS_CHUNK_POSITIONS: int = 128
 _SAFE_PRIMITIVE_TYPES: tuple[type[object], ...] = (bool, int, float, str, bytes)
 _SHA256_CHUNK_BYTES: int = 1 << 20
+_DTYPE_ELEMENT_SIZES: dict[str, int] = {
+    "torch.float32": 4,
+    "torch.float16": 2,
+    "torch.bfloat16": 2,
+    "torch.float64": 8,
+    "torch.int8": 1,
+    "torch.uint8": 1,
+    "torch.int16": 2,
+    "torch.int32": 4,
+    "torch.int64": 8,
+    "torch.bool": 1,
+    "torch.complex64": 8,
+    "torch.complex128": 16,
+    "torch.float8_e4m3fn": 1,
+    "torch.float8_e5m2": 1,
+}
 
 
 @runtime_checkable
@@ -183,6 +206,50 @@ class TensorMeta:
         )
 
 
+def _is_usable_metadata_value(value: Any) -> bool:
+    """Return True iff value is a concrete, non-null, non-empty metadata value."""
+    if value is None:
+        return False
+    val_type = type(value)
+    if val_type is bool or val_type is int:
+        return True
+    if val_type is float:
+        return math.isfinite(value)
+    if val_type is str:
+        return bool(value.strip())
+    if val_type is bytes:
+        return len(value) > 0
+    if isinstance(value, (tuple, list)):
+        return len(value) > 0 and all(_is_usable_metadata_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return len(value) > 0 and all(_is_usable_metadata_value(item) for item in value.values())
+    return False
+
+
+def _collect_manifest_metadata_map(
+    raw_map: Mapping[str, Any],
+    prefix: str,
+    usable_out: list[str],
+    unusable_out: list[str],
+) -> None:
+    """Partition mapping metadata entries into usable non-null/non-empty keys vs unusable keys."""
+    for key in sorted(raw_map.keys(), key=str):
+        child = f"{prefix}.{key}" if prefix else str(key)
+        val = raw_map[key]
+        if isinstance(val, Mapping):
+            if not val:
+                if child not in unusable_out:
+                    unusable_out.append(child)
+            else:
+                _collect_manifest_metadata_map(val, child, usable_out, unusable_out)
+        elif _is_usable_metadata_value(val):
+            if child not in usable_out:
+                usable_out.append(child)
+        else:
+            if child not in unusable_out:
+                unusable_out.append(child)
+
+
 @dataclass(frozen=True, slots=True)
 class CapturedCallRecord:
     """Immutable manifest entry for a single captured module forward invocation."""
@@ -194,6 +261,12 @@ class CapturedCallRecord:
     outputs: tuple[TensorMeta, ...]
     payload_file: str | None
     payload_sha256: str | None
+    phase: CapturePhase | None = None
+    metadata_keys: tuple[str, ...] = ()
+    opaque_fields: tuple[str, ...] = ()
+    capture_group_id: str | None = None
+    step_id: int | str | None = None
+    unusable_metadata_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not _is_int(self.call_index) or self.call_index < 0:
@@ -214,9 +287,40 @@ class CapturedCallRecord:
                 raise ValueError(f"invalid payload_file: {self.payload_file!r}")
             assert self.payload_sha256 is not None
             require_sha256(self.payload_sha256)
+        if self.phase is not None and (type(self.phase) is not str or self.phase not in _VALID_CAPTURE_PHASES):
+            raise ValueError(
+                f"invalid capture phase {self.phase!r}; expected one of {sorted(_VALID_CAPTURE_PHASES)}"
+            )
+        if not isinstance(self.metadata_keys, tuple) or not all(
+            type(k) is str and bool(k.strip()) for k in self.metadata_keys
+        ):
+            raise ValueError("metadata_keys must be a tuple of non-empty strings")
+        if not isinstance(self.opaque_fields, tuple) or not all(
+            type(k) is str and bool(k.strip()) for k in self.opaque_fields
+        ):
+            raise ValueError("opaque_fields must be a tuple of non-empty strings")
+        if self.capture_group_id is not None and (
+            type(self.capture_group_id) is not str or not self.capture_group_id.strip()
+        ):
+            raise ValueError(
+                f"capture_group_id must be a non-empty string when provided, got {self.capture_group_id!r}"
+            )
+        if self.step_id is not None:
+            if type(self.step_id) is int:
+                if self.step_id < 0:
+                    raise ValueError(f"step_id must be a non-negative int, got {self.step_id!r}")
+            elif type(self.step_id) is str:
+                if not self.step_id.strip():
+                    raise ValueError(f"step_id must be a non-empty string, got {self.step_id!r}")
+            else:
+                raise ValueError(f"step_id must be int or str when provided, got {self.step_id!r}")
+        if not isinstance(self.unusable_metadata_keys, tuple) or not all(
+            type(k) is str and bool(k.strip()) for k in self.unusable_metadata_keys
+        ):
+            raise ValueError("unusable_metadata_keys must be a tuple of non-empty strings")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "call_index": self.call_index,
             "module_name": self.module_name,
             "inputs": [m.to_dict() for m in self.inputs],
@@ -225,6 +329,19 @@ class CapturedCallRecord:
             "payload_file": self.payload_file,
             "payload_sha256": self.payload_sha256,
         }
+        if self.phase is not None:
+            out["phase"] = self.phase
+        if self.metadata_keys:
+            out["metadata_keys"] = list(self.metadata_keys)
+        if self.opaque_fields:
+            out["opaque_fields"] = list(self.opaque_fields)
+        if self.capture_group_id is not None:
+            out["capture_group_id"] = self.capture_group_id
+        if self.step_id is not None:
+            out["step_id"] = self.step_id
+        if self.unusable_metadata_keys:
+            out["unusable_metadata_keys"] = list(self.unusable_metadata_keys)
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CapturedCallRecord:
@@ -242,6 +359,41 @@ class CapturedCallRecord:
         missing = [k for k in required if k not in raw]
         if missing:
             raise ValueError(f"CapturedCallRecord missing required keys: {missing}")
+        meta_keys: list[str] = []
+        unusable_meta_keys: list[str] = []
+        if "metadata_keys" in raw and raw["metadata_keys"] is not None:
+            raw_meta_keys = raw["metadata_keys"]
+            if not isinstance(raw_meta_keys, (list, tuple)):
+                raise ValueError("CapturedCallRecord 'metadata_keys' must be a sequence of strings")
+            meta_keys.extend(raw_meta_keys)
+        if "unusable_metadata_keys" in raw and raw["unusable_metadata_keys"] is not None:
+            raw_unusable = raw["unusable_metadata_keys"]
+            if not isinstance(raw_unusable, (list, tuple)):
+                raise ValueError("CapturedCallRecord 'unusable_metadata_keys' must be a sequence of strings")
+            for item in raw_unusable:
+                if item not in unusable_meta_keys:
+                    unusable_meta_keys.append(item)
+        if "metadata" in raw and raw["metadata"] is not None:
+            raw_meta_map = raw["metadata"]
+            if not isinstance(raw_meta_map, Mapping):
+                raise ValueError("CapturedCallRecord 'metadata' must be a mapping")
+            _collect_manifest_metadata_map(raw_meta_map, "", meta_keys, unusable_meta_keys)
+        if unusable_meta_keys:
+            unusable_set = set(unusable_meta_keys)
+            meta_keys = [k for k in meta_keys if k not in unusable_set]
+        opaque_raw: Any = None
+        if "opaque_fields" in raw and raw["opaque_fields"] is not None:
+            opaque_raw = raw["opaque_fields"]
+        elif "opaque_inputs" in raw and raw["opaque_inputs"] is not None:
+            opaque_raw = raw["opaque_inputs"]
+        opaque_fields: tuple[str, ...] = ()
+        if opaque_raw is not None:
+            if not isinstance(opaque_raw, (list, tuple)):
+                raise ValueError("CapturedCallRecord 'opaque_fields' must be a sequence of strings")
+            opaque_fields = tuple(opaque_raw)
+        phase_val = raw.get("phase")
+        group_id_val = raw.get("capture_group_id")
+        step_id_val = raw.get("step_id")
         return cls(
             call_index=raw["call_index"],
             module_name=raw["module_name"],
@@ -250,6 +402,12 @@ class CapturedCallRecord:
             outputs=tuple(TensorMeta.from_dict(item) for item in raw["outputs"]),
             payload_file=raw["payload_file"],
             payload_sha256=raw["payload_sha256"],
+            phase=phase_val,
+            metadata_keys=tuple(meta_keys),
+            opaque_fields=opaque_fields,
+            capture_group_id=group_id_val,
+            step_id=step_id_val,
+            unusable_metadata_keys=tuple(unusable_meta_keys),
         )
 
 
@@ -262,6 +420,9 @@ class CaptureManifest:
     module_class: str
     calls: tuple[CapturedCallRecord, ...]
     manifest_path: str | None = None
+    captured_phases: tuple[CapturePhase, ...] = ()
+    metadata_keys: tuple[str, ...] = ()
+    unusable_metadata_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.schema_version != CAPTURE_MANIFEST_SCHEMA:
@@ -275,14 +436,35 @@ class CaptureManifest:
             raise ValueError(f"manifest module_class must be a non-empty string, got {self.module_class!r}")
         if not isinstance(self.calls, tuple) or not all(isinstance(c, CapturedCallRecord) for c in self.calls):
             raise ValueError("manifest calls must be a tuple of CapturedCallRecord")
+        if not isinstance(self.captured_phases, tuple) or not all(
+            type(p) is str and p in _VALID_CAPTURE_PHASES for p in self.captured_phases
+        ):
+            raise ValueError(
+                f"manifest captured_phases must contain only {sorted(_VALID_CAPTURE_PHASES)}"
+            )
+        if not isinstance(self.metadata_keys, tuple) or not all(
+            type(k) is str and bool(k.strip()) for k in self.metadata_keys
+        ):
+            raise ValueError("manifest metadata_keys must be a tuple of non-empty strings")
+        if not isinstance(self.unusable_metadata_keys, tuple) or not all(
+            type(k) is str and bool(k.strip()) for k in self.unusable_metadata_keys
+        ):
+            raise ValueError("manifest unusable_metadata_keys must be a tuple of non-empty strings")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "schema_version": self.schema_version,
             "name": self.name,
             "module_class": self.module_class,
             "calls": [c.to_dict() for c in self.calls],
         }
+        if self.captured_phases:
+            out["captured_phases"] = list(self.captured_phases)
+        if self.metadata_keys:
+            out["metadata_keys"] = list(self.metadata_keys)
+        if self.unusable_metadata_keys:
+            out["unusable_metadata_keys"] = list(self.unusable_metadata_keys)
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any], *, manifest_path: Path | None = None) -> CaptureManifest:
@@ -294,12 +476,45 @@ class CaptureManifest:
             raise ValueError(f"capture manifest missing required keys: {missing}")
         if not isinstance(raw["calls"], list):
             raise ValueError("capture manifest 'calls' must be a list")
+        phases_raw: list[Any] = []
+        if "captured_phases" in raw and raw["captured_phases"] is not None:
+            if not isinstance(raw["captured_phases"], (list, tuple)):
+                raise ValueError("capture manifest 'captured_phases' must be a sequence")
+            phases_raw.extend(raw["captured_phases"])
+        elif "phases" in raw and raw["phases"] is not None:
+            if not isinstance(raw["phases"], (list, tuple)):
+                raise ValueError("capture manifest 'phases' must be a sequence")
+            phases_raw.extend(raw["phases"])
+        elif "phase" in raw and raw["phase"] is not None:
+            phases_raw.append(raw["phase"])
+        meta_keys: list[str] = []
+        unusable_meta_keys: list[str] = []
+        if "metadata_keys" in raw and raw["metadata_keys"] is not None:
+            if not isinstance(raw["metadata_keys"], (list, tuple)):
+                raise ValueError("capture manifest 'metadata_keys' must be a sequence")
+            meta_keys.extend(raw["metadata_keys"])
+        if "unusable_metadata_keys" in raw and raw["unusable_metadata_keys"] is not None:
+            if not isinstance(raw["unusable_metadata_keys"], (list, tuple)):
+                raise ValueError("capture manifest 'unusable_metadata_keys' must be a sequence")
+            for item in raw["unusable_metadata_keys"]:
+                if item not in unusable_meta_keys:
+                    unusable_meta_keys.append(item)
+        if "metadata" in raw and raw["metadata"] is not None:
+            if not isinstance(raw["metadata"], Mapping):
+                raise ValueError("capture manifest 'metadata' must be a mapping")
+            _collect_manifest_metadata_map(raw["metadata"], "", meta_keys, unusable_meta_keys)
+        if unusable_meta_keys:
+            unusable_set = set(unusable_meta_keys)
+            meta_keys = [k for k in meta_keys if k not in unusable_set]
         return cls(
             schema_version=raw["schema_version"],
             name=raw["name"],
             module_class=raw["module_class"],
             calls=tuple(CapturedCallRecord.from_dict(item) for item in raw["calls"]),
             manifest_path=str(manifest_path) if manifest_path is not None else None,
+            captured_phases=tuple(phases_raw),
+            metadata_keys=tuple(meta_keys),
+            unusable_metadata_keys=tuple(unusable_meta_keys),
         )
 
 
@@ -451,6 +666,83 @@ def _extract_tensor_metas(
         for idx, item in enumerate(obj):
             child_name = f"{prefix}_{idx}" if prefix == "arg" else f"{prefix}[{idx}]"
             _extract_tensor_metas(item, child_name, out, adapters=adapters)
+
+
+def _extract_metadata_and_opaque(
+    obj: Any,
+    prefix: str,
+    metadata_out: list[str],
+    opaque_out: list[str],
+    *,
+    adapters: Sequence[CaptureAdapter] = (),
+    unusable_metadata_out: list[str] | None = None,
+) -> None:
+    """Record usable non-null/non-empty metadata keys, unusable keys, and opaque field paths."""
+    if _is_torch_tensor(obj):
+        return
+    adapter = _match_adapter(obj, adapters)
+    if adapter is not None:
+        adapted = adapter.to_payload(obj)
+        if not isinstance(adapted, Mapping):
+            raise TypeError(
+                f"CaptureAdapter {_adapter_type_id(adapter)}.to_payload() must return a Mapping, "
+                f"got {type(adapted).__name__}"
+            )
+        _extract_metadata_and_opaque(
+            adapted,
+            prefix,
+            metadata_out,
+            opaque_out,
+            adapters=adapters,
+            unusable_metadata_out=unusable_metadata_out,
+        )
+        return
+    if isinstance(obj, Mapping):
+        if not obj:
+            if prefix and prefix != "arg" and unusable_metadata_out is not None and prefix not in unusable_metadata_out:
+                unusable_metadata_out.append(prefix)
+            return
+        for key in sorted(obj.keys(), key=str):
+            child_name = f"{prefix}.{key}" if prefix else str(key)
+            _extract_metadata_and_opaque(
+                obj[key],
+                child_name,
+                metadata_out,
+                opaque_out,
+                adapters=adapters,
+                unusable_metadata_out=unusable_metadata_out,
+            )
+        return
+    if isinstance(obj, (tuple, list)):
+        if prefix and prefix != "arg" and all(item is None or type(item) in _SAFE_PRIMITIVE_TYPES for item in obj):
+            if _is_usable_metadata_value(obj):
+                if prefix not in metadata_out:
+                    metadata_out.append(prefix)
+            elif unusable_metadata_out is not None and prefix not in unusable_metadata_out:
+                unusable_metadata_out.append(prefix)
+            return
+        for idx, item in enumerate(obj):
+            child_name = f"{prefix}_{idx}" if prefix == "arg" else f"{prefix}[{idx}]"
+            _extract_metadata_and_opaque(
+                item,
+                child_name,
+                metadata_out,
+                opaque_out,
+                adapters=adapters,
+                unusable_metadata_out=unusable_metadata_out,
+            )
+        return
+    if obj is None or type(obj) in _SAFE_PRIMITIVE_TYPES:
+        if prefix and prefix != "arg":
+            if _is_usable_metadata_value(obj):
+                if prefix not in metadata_out:
+                    metadata_out.append(prefix)
+            elif unusable_metadata_out is not None and prefix not in unusable_metadata_out:
+                unusable_metadata_out.append(prefix)
+        return
+    label = prefix or f"{type(obj).__module__}.{type(obj).__qualname__}"
+    if label not in opaque_out:
+        opaque_out.append(label)
 
 
 class _StorageCaptureTable:
@@ -883,6 +1175,9 @@ def capture_module_calls(
     save_tensors: bool = True,
     name: str = "target",
     adapters: Sequence[CaptureAdapter] = (),
+    phase: CapturePhase | None = None,
+    capture_group_id: str | None = None,
+    step_id: int | str | None = None,
 ) -> Iterator[list[CapturedCallRecord]]:
     """Attach paired pre/post forward hooks to capture pre-mutation inputs, storage aliases, and post-forward outputs."""
     if not _is_int(max_calls) or max_calls < 1:
@@ -891,6 +1186,19 @@ def capture_module_calls(
         raise ValueError(f"save_tensors must be a bool, got {save_tensors!r}")
     if type(name) is not str or not name.strip():
         raise ValueError(f"name must be a non-empty string, got {name!r}")
+    if phase is not None and (type(phase) is not str or phase not in _VALID_CAPTURE_PHASES):
+        raise ValueError(f"invalid capture phase {phase!r}; expected one of {sorted(_VALID_CAPTURE_PHASES)}")
+    if capture_group_id is not None and (type(capture_group_id) is not str or not capture_group_id.strip()):
+        raise ValueError(f"capture_group_id must be a non-empty string when provided, got {capture_group_id!r}")
+    if step_id is not None:
+        if type(step_id) is int:
+            if step_id < 0:
+                raise ValueError(f"step_id must be a non-negative int, got {step_id!r}")
+        elif type(step_id) is str:
+            if not step_id.strip():
+                raise ValueError(f"step_id must be a non-empty string, got {step_id!r}")
+        else:
+            raise ValueError(f"step_id must be int or str when provided, got {step_id!r}")
     validated_adapters = _validate_adapters(adapters)
 
     try:
@@ -915,7 +1223,7 @@ def capture_module_calls(
     target_dir.mkdir(parents=True, exist_ok=True)
     records: list[CapturedCallRecord] = []
     pending_inputs: list[
-        tuple[list[TensorMeta], list[TensorMeta], Any, Any, list[Any] | None]
+        tuple[list[TensorMeta], list[TensorMeta], list[str], list[str], list[str], Any, Any, list[Any] | None]
     ] = []
     module_class = f"{type(module).__module__}.{type(module).__qualname__}"
 
@@ -924,9 +1232,29 @@ def capture_module_calls(
             return
         input_metas: list[TensorMeta] = []
         kwargs_metas: list[TensorMeta] = []
+        metadata_keys: list[str] = []
+        unusable_metadata_keys: list[str] = []
+        opaque_fields: list[str] = []
         _extract_tensor_metas(args, "arg", input_metas, adapters=validated_adapters)
+        _extract_metadata_and_opaque(
+            args,
+            "arg",
+            metadata_keys,
+            opaque_fields,
+            adapters=validated_adapters,
+            unusable_metadata_out=unusable_metadata_keys,
+        )
         if kwargs:
-            _extract_tensor_metas(dict(kwargs), "", kwargs_metas, adapters=validated_adapters)
+            kwargs_dict = dict(kwargs)
+            _extract_tensor_metas(kwargs_dict, "", kwargs_metas, adapters=validated_adapters)
+            _extract_metadata_and_opaque(
+                kwargs_dict,
+                "",
+                metadata_keys,
+                opaque_fields,
+                adapters=validated_adapters,
+                unusable_metadata_out=unusable_metadata_keys,
+            )
 
         args_snap: Any = None
         kwargs_snap: Any = None
@@ -937,12 +1265,32 @@ def capture_module_calls(
             kwargs_snap = _snapshot_for_payload(dict(kwargs), in_table, validated_adapters)
             in_storages = in_table.storages
 
-        pending_inputs.append((input_metas, kwargs_metas, args_snap, kwargs_snap, in_storages))
+        pending_inputs.append(
+            (
+                input_metas,
+                kwargs_metas,
+                metadata_keys,
+                unusable_metadata_keys,
+                opaque_fields,
+                args_snap,
+                kwargs_snap,
+                in_storages,
+            )
+        )
 
     def _capture_post(output: Any) -> None:
         if not pending_inputs:
             return
-        input_metas, kwargs_metas, args_snap, kwargs_snap, in_storages = pending_inputs.pop()
+        (
+            input_metas,
+            kwargs_metas,
+            metadata_keys,
+            unusable_metadata_keys,
+            opaque_fields,
+            args_snap,
+            kwargs_snap,
+            in_storages,
+        ) = pending_inputs.pop()
         if len(records) >= max_calls:
             return
         call_index = len(records)
@@ -981,6 +1329,12 @@ def capture_module_calls(
                 outputs=tuple(output_metas),
                 payload_file=payload_file,
                 payload_sha256=payload_sha256,
+                phase=phase,
+                metadata_keys=tuple(metadata_keys),
+                opaque_fields=tuple(opaque_fields),
+                capture_group_id=capture_group_id,
+                step_id=step_id,
+                unusable_metadata_keys=tuple(unusable_metadata_keys),
             )
         )
 
@@ -1029,6 +1383,7 @@ def capture_module_calls(
             module_class=module_class,
             calls=tuple(records),
             manifest_path=str(target_dir / "manifest.json"),
+            captured_phases=(phase,) if phase is not None else (),
         )
         _atomic_write_json(target_dir / "manifest.json", manifest.to_dict())
 
@@ -1318,6 +1673,1200 @@ def replay_captured_call(
 
 
 # ---------------------------------------------------------------------------
+# 1b. Subgraph Capture Completeness Contract & Preset Archetype Factories
+# ---------------------------------------------------------------------------
+
+
+def _validate_unique_nonempty_names(values: Sequence[str], label: str) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise TypeError(f"{label} must be a sequence of strings, got {type(values).__name__}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        if type(item) is not str or not item.strip():
+            raise ValueError(f"{label} entries must be non-empty strings, got {item!r}")
+        cleaned = item.strip()
+        if cleaned in seen:
+            raise ValueError(f"duplicate entry {cleaned!r} in {label}")
+        seen.add(cleaned)
+        out.append(cleaned)
+    return tuple(out)
+
+
+def _validate_capture_phases(values: Sequence[str], label: str) -> tuple[CapturePhase, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise TypeError(f"{label} must be a sequence of capture phases, got {type(values).__name__}")
+    out: list[CapturePhase] = []
+    seen: set[str] = set()
+    for item in values:
+        if type(item) is not str or item not in _VALID_CAPTURE_PHASES:
+            raise ValueError(
+                f"invalid phase {item!r} in {label}; expected one of {sorted(_VALID_CAPTURE_PHASES)}"
+            )
+        if item not in seen:
+            seen.add(item)
+            if item == "decode":
+                out.append("decode")
+            elif item == "prefill":
+                out.append("prefill")
+            else:
+                out.append("mixed")
+    return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class SubgraphCaptureContract:
+    """Declarative completeness contract for end-to-end replayable subgraph captures."""
+
+    name: str
+    required_inputs: tuple[str, ...]
+    required_metadata: tuple[str, ...] = ()
+    expected_phases: tuple[CapturePhase, ...] = ("decode",)
+    allow_opaque_required: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not str or not self.name.strip():
+            raise ValueError(f"SubgraphCaptureContract.name must be a non-empty string, got {self.name!r}")
+        if not isinstance(self.required_inputs, tuple):
+            raise ValueError("SubgraphCaptureContract.required_inputs must be a tuple of strings")
+        _validate_unique_nonempty_names(self.required_inputs, "required_inputs")
+        if not isinstance(self.required_metadata, tuple):
+            raise ValueError("SubgraphCaptureContract.required_metadata must be a tuple of strings")
+        _validate_unique_nonempty_names(self.required_metadata, "required_metadata")
+        if not isinstance(self.expected_phases, tuple):
+            raise ValueError("SubgraphCaptureContract.expected_phases must be a tuple of phases")
+        _validate_capture_phases(self.expected_phases, "expected_phases")
+        if type(self.allow_opaque_required) is not bool:
+            raise ValueError(
+                f"SubgraphCaptureContract.allow_opaque_required must be a bool, got {self.allow_opaque_required!r}"
+            )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "required_inputs": list(self.required_inputs),
+            "required_metadata": list(self.required_metadata),
+            "expected_phases": list(self.expected_phases),
+            "allow_opaque_required": self.allow_opaque_required,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> SubgraphCaptureContract:
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"SubgraphCaptureContract payload must be a mapping, got {type(raw).__name__}")
+        if "name" not in raw or "required_inputs" not in raw:
+            raise ValueError("SubgraphCaptureContract missing required keys: name, required_inputs")
+        return cls(
+            name=raw["name"],
+            required_inputs=_validate_unique_nonempty_names(raw["required_inputs"], "required_inputs"),
+            required_metadata=_validate_unique_nonempty_names(
+                raw.get("required_metadata", ()), "required_metadata"
+            ),
+            expected_phases=_validate_capture_phases(raw.get("expected_phases", ("decode",)), "expected_phases"),
+            allow_opaque_required=raw.get("allow_opaque_required", False),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureCompletenessReport:
+    """Explicit completeness and replay-readiness audit of a capture manifest against a contract."""
+
+    contract_name: str
+    complete: bool
+    present_inputs: tuple[str, ...]
+    missing_inputs: tuple[str, ...]
+    missing_metadata: tuple[str, ...]
+    covered_phases: tuple[str, ...]
+    missing_phases: tuple[str, ...]
+    opaque_blockers: tuple[str, ...]
+    remediation: tuple[str, ...]
+    inventory_complete: bool = False
+    replay_ready: bool = False
+    replayable_phases: tuple[str, ...] = ()
+    unreplayable_phases: tuple[str, ...] = ()
+    payload_blockers: tuple[str, ...] = ()
+    replayable_call_indices: tuple[int, ...] = ()
+    payload_schema_verified: bool = False
+    torch_restore_verified: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "contract_name": self.contract_name,
+            "complete": self.complete,
+            "inventory_complete": self.inventory_complete,
+            "replay_ready": self.replay_ready,
+            "payload_schema_verified": self.payload_schema_verified,
+            "torch_restore_verified": self.torch_restore_verified,
+            "present_inputs": list(self.present_inputs),
+            "missing_inputs": list(self.missing_inputs),
+            "missing_metadata": list(self.missing_metadata),
+            "covered_phases": list(self.covered_phases),
+            "missing_phases": list(self.missing_phases),
+            "replayable_phases": list(self.replayable_phases),
+            "unreplayable_phases": list(self.unreplayable_phases),
+            "opaque_blockers": list(self.opaque_blockers),
+            "payload_blockers": list(self.payload_blockers),
+            "replayable_call_indices": list(self.replayable_call_indices),
+            "remediation": list(self.remediation),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _OfflineStorageDescriptor:
+    nbytes: int
+    device: str
+    dtype: str
+
+
+@dataclass(frozen=True, slots=True)
+class _OfflineStorageTensor:
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    dtype: str
+    device: str
+    nbytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _PayloadTensorSpec:
+    name: str
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    dtype: str
+    storage_offset: int
+    is_contiguous: bool
+    numel: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CallPayloadCheck:
+    replayable: bool
+    blockers: tuple[str, ...]
+    schema_verified: bool
+    torch_verified: bool
+
+
+class _PayloadCheckError(ValueError):
+    """Structured failure raised during capture payload archive/schema validation."""
+
+
+def _rebuild_offline_u8_storage(
+    storage: object,
+    storage_offset: object,
+    size: object,
+    stride: object,
+    *_extra: object,
+) -> _OfflineStorageTensor:
+    if not isinstance(storage, _OfflineStorageDescriptor):
+        raise pickle.UnpicklingError(f"expected storage descriptor, got {type(storage).__name__}")
+    if not _is_int(storage_offset) or storage_offset != 0:
+        raise pickle.UnpicklingError(f"captured storage tensor must have storage_offset=0, got {storage_offset!r}")
+    if not isinstance(size, (tuple, list)) or len(size) != 1 or not _is_int(size[0]) or size[0] < 0:
+        raise pickle.UnpicklingError(f"captured storage tensor must be 1D uint8, got size={size!r}")
+    if not isinstance(stride, (tuple, list)) or len(stride) != 1 or stride[0] != 1:
+        raise pickle.UnpicklingError(f"captured storage tensor must have unit stride, got stride={stride!r}")
+    nbytes = int(size[0])
+    if nbytes > storage.nbytes:
+        raise pickle.UnpicklingError(
+            f"captured storage tensor size {nbytes} exceeds archive storage bytes {storage.nbytes}"
+        )
+    return _OfflineStorageTensor(
+        shape=(nbytes,),
+        stride=(1,),
+        dtype=storage.dtype,
+        device=storage.device,
+        nbytes=nbytes,
+    )
+
+
+_ALLOWED_OFFLINE_GLOBALS: dict[tuple[str, str], object] = {
+    ("collections", "OrderedDict"): OrderedDict,
+    ("torch", "ByteStorage"): "torch.ByteStorage",
+    ("torch", "UntypedStorage"): "torch.UntypedStorage",
+    ("torch", "Size"): tuple,
+    ("torch", "uint8"): "torch.uint8",
+    ("torch.storage", "UntypedStorage"): "torch.UntypedStorage",
+    ("torch.storage", "TypedStorage"): "torch.storage.TypedStorage",
+    ("torch._utils", "_rebuild_tensor"): _rebuild_offline_u8_storage,
+    ("torch._utils", "_rebuild_tensor_v2"): _rebuild_offline_u8_storage,
+    ("torch._utils", "_rebuild_tensor_v3"): _rebuild_offline_u8_storage,
+}
+
+
+class _RestrictedTorchCaptureUnpickler(pickle.Unpickler):
+    """Restricted stdlib unpickler for PyTorch ZIP capture payloads (zero arbitrary execution)."""
+
+    def __init__(self, stream: io.BytesIO, zf: zipfile.ZipFile, prefix: str) -> None:
+        super().__init__(stream)
+        self._prefix = prefix
+        self._member_sizes = {info.filename: info.file_size for info in zf.infolist()}
+
+    def find_class(self, module: str, name: str) -> Any:
+        allowed = _ALLOWED_OFFLINE_GLOBALS.get((module, name))
+        if allowed is None:
+            raise pickle.UnpicklingError(f"disallowed global {module}.{name} in capture payload")
+        return allowed
+
+    def persistent_load(self, pid: Any) -> _OfflineStorageDescriptor:
+        if not isinstance(pid, tuple) or len(pid) < 5 or pid[0] != "storage":
+            raise pickle.UnpicklingError(f"unsupported persistent_id in capture payload: {pid!r}")
+        storage_type, key, location, size = pid[1], pid[2], pid[3], pid[4]
+        if storage_type not in ("torch.ByteStorage", "torch.UntypedStorage"):
+            raise pickle.UnpicklingError(
+                f"captured backing storage must be uint8 ByteStorage/UntypedStorage, got {storage_type!r}"
+            )
+        if type(key) is not str or not key or "/" in key or "\\" in key or ".." in key:
+            raise pickle.UnpicklingError(f"unsafe storage key in capture payload: {key!r}")
+        if location != "cpu":
+            raise pickle.UnpicklingError(f"captured backing storage must reside on cpu, got {location!r}")
+        if not _is_int(size) or size < 0:
+            raise pickle.UnpicklingError(f"invalid storage size in capture payload: {size!r}")
+        member_name = f"{self._prefix}data/{key}"
+        member_size = self._member_sizes.get(member_name)
+        if member_size is None:
+            raise pickle.UnpicklingError(f"missing storage blob {member_name!r} in capture archive")
+        if member_size < size:
+            raise pickle.UnpicklingError(
+                f"truncated storage blob {member_name!r}: expected >= {size} bytes, got {member_size}"
+            )
+        return _OfflineStorageDescriptor(nbytes=int(size), device="cpu", dtype="torch.uint8")
+
+
+def _load_captured_payload_zip_offline(payload_path: Path) -> Mapping[str, Any]:
+    """Decode and structure-check a PyTorch ZIP .pt capture archive without importing torch."""
+    try:
+        zf_ctx = zipfile.ZipFile(payload_path, "r")
+    except TimeoutError:
+        raise
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise _PayloadCheckError(f"not a valid PyTorch zip archive: {exc}") from exc
+    with zf_ctx as zf:
+        data_pkl_members = [
+            name
+            for name in zf.namelist()
+            if (name == "data.pkl" or (name.endswith("/data.pkl") and name.count("/") == 1))
+            and ".." not in Path(name).parts
+        ]
+        if len(data_pkl_members) != 1:
+            raise _PayloadCheckError(
+                f"PyTorch zip archive must contain exactly one top-level data.pkl member, found {data_pkl_members!r}"
+            )
+        data_pkl_name = data_pkl_members[0]
+        prefix = data_pkl_name[: -len("data.pkl")]
+        try:
+            pkl_bytes = zf.read(data_pkl_name)
+        except TimeoutError:
+            raise
+        except (zipfile.BadZipFile, OSError, KeyError) as exc:
+            raise _PayloadCheckError(f"unable to read {data_pkl_name}: {exc}") from exc
+        try:
+            payload = _RestrictedTorchCaptureUnpickler(io.BytesIO(pkl_bytes), zf, prefix).load()
+        except (
+            pickle.UnpicklingError,
+            EOFError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+        ) as exc:
+            raise _PayloadCheckError(f"failed safe deserialization of {data_pkl_name}: {exc}") from exc
+    if type(payload) is not dict:
+        raise _PayloadCheckError(f"expected dict root in capture payload, got {type(payload).__name__}")
+    return payload
+
+
+def _validate_offline_storage_list(raw_storages: Any, label: str) -> list[int]:
+    if type(raw_storages) is not list:
+        raise _PayloadCheckError(f"captured payload {label!r} must be a list of 1D uint8 CPU storages")
+    nbytes_list: list[int] = []
+    for idx, item in enumerate(raw_storages):
+        if not isinstance(item, _OfflineStorageTensor):
+            raise _PayloadCheckError(f"captured payload {label}[{idx}] must be a 1D uint8 CPU tensor")
+        if item.dtype != "torch.uint8" or item.device != "cpu" or len(item.shape) != 1:
+            raise _PayloadCheckError(
+                f"captured payload {label}[{idx}] must be 1D CPU uint8, "
+                f"got shape={item.shape} dtype={item.dtype} device={item.device}"
+            )
+        nbytes_list.append(item.nbytes)
+    return nbytes_list
+
+
+def _validate_offline_payload_node(
+    node: Any,
+    storage_nbytes: Sequence[int],
+    path: str,
+    *,
+    call_index: int,
+    adapters_by_type: Mapping[str, CaptureAdapter],
+) -> None:
+    node_type = type(node)
+    if node is None or node_type in _SAFE_PRIMITIVE_TYPES:
+        return
+    if node_type is tuple or node_type is list:
+        for idx, item in enumerate(node):
+            _validate_offline_payload_node(
+                item,
+                storage_nbytes,
+                f"{path}[{idx}]",
+                call_index=call_index,
+                adapters_by_type=adapters_by_type,
+            )
+        return
+    if node_type is not dict:
+        raise _PayloadCheckError(f"disallowed object type {node_type.__name__} at {path}")
+
+    if _TENSOR_TAG_KEY in node:
+        if node[_TENSOR_TAG_KEY] is not True:
+            raise _PayloadCheckError(f"malformed tensor tag at {path}")
+        required = ("storage_id", "storage_offset", "shape", "stride", "dtype", "device", "is_contiguous")
+        missing = [k for k in required if k not in node]
+        if missing:
+            raise _PayloadCheckError(f"captured tensor entry at {path} missing keys: {missing}")
+        sid = node["storage_id"]
+        if sid is not None and (not _is_int(sid) or not 0 <= sid < len(storage_nbytes)):
+            raise _PayloadCheckError(f"invalid storage_id {sid!r} at {path} (num_storages={len(storage_nbytes)})")
+        offset = node["storage_offset"]
+        if not _is_int(offset) or offset < 0:
+            raise _PayloadCheckError(f"invalid storage_offset {offset!r} at {path}")
+        shape = node["shape"]
+        stride = node["stride"]
+        if type(shape) not in (list, tuple) or type(stride) not in (list, tuple):
+            raise _PayloadCheckError(f"invalid shape/stride container at {path}")
+        if len(shape) != len(stride) or not all(_is_int(d) and d >= 0 for d in shape) or not all(
+            _is_int(s) and s >= 0 for s in stride
+        ):
+            raise _PayloadCheckError(f"invalid shape={shape!r} or stride={stride!r} at {path}")
+        dtype_str = node["dtype"]
+        if type(dtype_str) is not str or dtype_str not in _DTYPE_ELEMENT_SIZES:
+            raise _PayloadCheckError(f"unsupported tensor dtype {dtype_str!r} at {path}")
+        if type(node["device"]) is not str or not node["device"].strip():
+            raise _PayloadCheckError(f"invalid device {node['device']!r} at {path}")
+        if type(node["is_contiguous"]) is not bool:
+            raise _PayloadCheckError(f"invalid is_contiguous {node['is_contiguous']!r} at {path}")
+        elem_size = _DTYPE_ELEMENT_SIZES[dtype_str]
+        numel = math.prod(shape) if shape else 1
+        if sid is None:
+            if numel > 0:
+                raise _PayloadCheckError(f"non-empty tensor at {path} has storage_id=None")
+            return
+        if numel > 0:
+            max_elem = offset + sum((sz - 1) * st for sz, st in zip(shape, stride, strict=True))
+            required_bytes = (max_elem + 1) * elem_size
+        else:
+            required_bytes = offset * elem_size
+        if required_bytes > storage_nbytes[sid]:
+            raise _PayloadCheckError(
+                f"tensor view at {path} requires {required_bytes} bytes > backing storage {storage_nbytes[sid]} bytes"
+            )
+        return
+
+    if _ADAPTER_TAG_KEY in node:
+        if node[_ADAPTER_TAG_KEY] is not True:
+            raise _PayloadCheckError(f"malformed adapter tag at {path}")
+        adapter_type = node.get("adapter_type")
+        if type(adapter_type) is not str or not adapter_type.strip():
+            raise _PayloadCheckError(f"adapter entry at {path} missing valid adapter_type")
+        if type(node.get("object_type")) is not str or not node["object_type"].strip():
+            raise _PayloadCheckError(f"adapter entry at {path} missing valid object_type")
+        if type(node.get("payload")) is not dict:
+            raise _PayloadCheckError(f"adapter entry at {path} payload must be a dict")
+        if adapter_type not in adapters_by_type:
+            raise _PayloadCheckError(f"missing_capture_adapter:{adapter_type}")
+        _validate_offline_payload_node(
+            node["payload"],
+            storage_nbytes,
+            f"{path}.payload",
+            call_index=call_index,
+            adapters_by_type=adapters_by_type,
+        )
+        return
+
+    if _OPAQUE_TAG_KEY in node:
+        opaque_type = node.get("type")
+        if node[_OPAQUE_TAG_KEY] is not True or type(opaque_type) is not str or not opaque_type.strip():
+            raise _PayloadCheckError(f"malformed opaque entry at {path}")
+        raise _PayloadCheckError(f"unrestorable_opaque_fields:call[{call_index}]:{path}({opaque_type})")
+
+    for key, value in node.items():
+        if key is not None and type(key) not in _SAFE_PRIMITIVE_TYPES:
+            raise _PayloadCheckError(f"disallowed mapping key type {type(key).__name__} at {path}")
+        _validate_offline_payload_node(
+            value,
+            storage_nbytes,
+            f"{path}.{key}",
+            call_index=call_index,
+            adapters_by_type=adapters_by_type,
+        )
+
+
+def _extract_payload_tensor_specs(node: Any, prefix: str, out: list[_PayloadTensorSpec]) -> None:
+    if isinstance(node, Mapping):
+        if node.get(_TENSOR_TAG_KEY) is True:
+            shape = tuple(int(d) for d in node["shape"])
+            stride = tuple(int(s) for s in node["stride"])
+            numel = math.prod(shape) if shape else 1
+            out.append(
+                _PayloadTensorSpec(
+                    name=prefix,
+                    shape=shape,
+                    stride=stride,
+                    dtype=str(node["dtype"]),
+                    storage_offset=int(node["storage_offset"]),
+                    is_contiguous=bool(node["is_contiguous"]),
+                    numel=numel,
+                )
+            )
+            return
+        if node.get(_ADAPTER_TAG_KEY) is True:
+            _extract_payload_tensor_specs(node["payload"], prefix, out)
+            return
+        if node.get(_OPAQUE_TAG_KEY) is True:
+            return
+        for key in sorted(node.keys(), key=str):
+            child_name = f"{prefix}.{key}" if prefix else str(key)
+            _extract_payload_tensor_specs(node[key], child_name, out)
+        return
+    if isinstance(node, (tuple, list)):
+        for idx, item in enumerate(node):
+            child_name = f"{prefix}_{idx}" if prefix == "arg" else f"{prefix}[{idx}]"
+            _extract_payload_tensor_specs(item, child_name, out)
+
+
+def _extract_payload_metadata_keys(
+    node: Any,
+    prefix: str,
+    usable_out: list[str],
+    unusable_out: list[str],
+) -> None:
+    if isinstance(node, Mapping):
+        if node.get(_TENSOR_TAG_KEY) is True or node.get(_OPAQUE_TAG_KEY) is True:
+            return
+        if node.get(_ADAPTER_TAG_KEY) is True:
+            _extract_payload_metadata_keys(node["payload"], prefix, usable_out, unusable_out)
+            return
+        if not node:
+            if prefix and prefix != "arg" and prefix not in unusable_out:
+                unusable_out.append(prefix)
+            return
+        for key in sorted(node.keys(), key=str):
+            child_name = f"{prefix}.{key}" if prefix else str(key)
+            _extract_payload_metadata_keys(node[key], child_name, usable_out, unusable_out)
+        return
+    if isinstance(node, (tuple, list)):
+        if prefix and prefix != "arg" and all(item is None or type(item) in _SAFE_PRIMITIVE_TYPES for item in node):
+            if _is_usable_metadata_value(node):
+                if prefix not in usable_out:
+                    usable_out.append(prefix)
+            elif prefix not in unusable_out:
+                unusable_out.append(prefix)
+            return
+        for idx, item in enumerate(node):
+            child_name = f"{prefix}_{idx}" if prefix == "arg" else f"{prefix}[{idx}]"
+            _extract_payload_metadata_keys(item, child_name, usable_out, unusable_out)
+        return
+    if (node is None or type(node) in _SAFE_PRIMITIVE_TYPES) and prefix and prefix != "arg":
+        if _is_usable_metadata_value(node):
+            if prefix not in usable_out:
+                usable_out.append(prefix)
+        elif prefix not in unusable_out:
+            unusable_out.append(prefix)
+
+
+def _check_tensor_meta_list_match(
+    expected_metas: Sequence[TensorMeta],
+    observed_specs: Sequence[_PayloadTensorSpec],
+    section: str,
+) -> None:
+    if len(expected_metas) != len(observed_specs):
+        raise _PayloadCheckError(
+            f"payload {section} tensor count mismatch: manifest={len(expected_metas)}, payload={len(observed_specs)}"
+        )
+    for expected, observed in zip(expected_metas, observed_specs, strict=True):
+        if (
+            expected.name != observed.name
+            or expected.shape != observed.shape
+            or expected.stride != observed.stride
+            or expected.dtype != observed.dtype
+            or expected.storage_offset != observed.storage_offset
+            or expected.is_contiguous != observed.is_contiguous
+        ):
+            raise _PayloadCheckError(
+                f"payload {section} tensor mismatch for {expected.name!r}: "
+                f"manifest=(shape={expected.shape}, stride={expected.stride}, dtype={expected.dtype}, "
+                f"offset={expected.storage_offset}, contig={expected.is_contiguous}), "
+                f"payload=(name={observed.name!r}, shape={observed.shape}, stride={observed.stride}, "
+                f"dtype={observed.dtype}, offset={observed.storage_offset}, contig={observed.is_contiguous})"
+            )
+
+
+def _validate_offline_payload_for_call(
+    payload: Mapping[str, Any],
+    call: CapturedCallRecord,
+    *,
+    adapters_by_type: Mapping[str, CaptureAdapter],
+) -> None:
+    required = (
+        "schema_version",
+        "call_index",
+        "module_name",
+        "storages",
+        "output_storages",
+        "args",
+        "kwargs",
+        "outputs",
+    )
+    missing = [k for k in required if k not in payload]
+    if missing:
+        raise _PayloadCheckError(f"missing required payload keys: {missing}")
+    if payload["schema_version"] != CAPTURE_MANIFEST_SCHEMA:
+        raise _PayloadCheckError(f"unsupported schema_version {payload['schema_version']!r}")
+    if payload["call_index"] != call.call_index:
+        raise _PayloadCheckError(
+            f"payload call_index {payload['call_index']!r} != manifest call_index {call.call_index}"
+        )
+    if payload["module_name"] != call.module_name:
+        raise _PayloadCheckError(
+            f"payload module_name {payload['module_name']!r} != manifest module_name {call.module_name!r}"
+        )
+
+    in_storage_nbytes = _validate_offline_storage_list(payload["storages"], "storages")
+    out_storage_nbytes = _validate_offline_storage_list(payload["output_storages"], "output_storages")
+    if type(payload["args"]) not in (tuple, list):
+        raise _PayloadCheckError("captured payload 'args' must be a tuple or list")
+    if type(payload["kwargs"]) is not dict or not all(type(k) is str for k in payload["kwargs"]):
+        raise _PayloadCheckError("captured payload 'kwargs' must be a str-keyed dict")
+
+    _validate_offline_payload_node(
+        payload["args"],
+        in_storage_nbytes,
+        "args",
+        call_index=call.call_index,
+        adapters_by_type=adapters_by_type,
+    )
+    _validate_offline_payload_node(
+        payload["kwargs"],
+        in_storage_nbytes,
+        "kwargs",
+        call_index=call.call_index,
+        adapters_by_type=adapters_by_type,
+    )
+    _validate_offline_payload_node(
+        payload["outputs"],
+        out_storage_nbytes,
+        "outputs",
+        call_index=call.call_index,
+        adapters_by_type=adapters_by_type,
+    )
+
+    in_specs: list[_PayloadTensorSpec] = []
+    kw_specs: list[_PayloadTensorSpec] = []
+    out_specs: list[_PayloadTensorSpec] = []
+    _extract_payload_tensor_specs(payload["args"], "arg", in_specs)
+    _extract_payload_tensor_specs(payload["kwargs"], "", kw_specs)
+    _extract_payload_tensor_specs(payload["outputs"], "out", out_specs)
+    _check_tensor_meta_list_match(call.inputs, in_specs, "inputs")
+    _check_tensor_meta_list_match(call.kwargs_meta, kw_specs, "kwargs_meta")
+    _check_tensor_meta_list_match(call.outputs, out_specs, "outputs")
+
+    usable_meta: list[str] = []
+    unusable_meta: list[str] = []
+    _extract_payload_metadata_keys(payload["args"], "arg", usable_meta, unusable_meta)
+    _extract_payload_metadata_keys(payload["kwargs"], "", usable_meta, unusable_meta)
+    nonempty_tensor_names = {spec.name for spec in (*in_specs, *kw_specs) if spec.numel > 0}
+    usable_set = set(usable_meta) | nonempty_tensor_names
+    unusable_set = set(unusable_meta)
+    for key in call.metadata_keys:
+        if key in unusable_set:
+            raise _PayloadCheckError(f"metadata key {key!r} is null/empty inside payload")
+        if key not in usable_set:
+            raise _PayloadCheckError(f"metadata key {key!r} declared in manifest is absent from payload")
+
+
+def _dry_run_torch_payload_restore(
+    torch_mod: Any,
+    payload_path: Path,
+    *,
+    adapters_by_type: Mapping[str, CaptureAdapter],
+) -> None:
+    try:
+        raw_payload = torch_mod.load(payload_path, map_location="cpu", weights_only=True)
+        payload = _validate_captured_payload(torch_mod, raw_payload, payload_path)
+        in_storages = payload["storages"]
+        storage_cache: dict[int, Any] = {}
+        _restore_payload_tree(
+            torch_mod,
+            payload["args"],
+            in_storages,
+            "cpu",
+            storage_cache=storage_cache,
+            adapters_by_type=adapters_by_type,
+        )
+        _restore_payload_tree(
+            torch_mod,
+            payload["kwargs"],
+            in_storages,
+            "cpu",
+            storage_cache=storage_cache,
+            adapters_by_type=adapters_by_type,
+        )
+        _restore_payload_tree(
+            torch_mod,
+            payload["outputs"],
+            payload["output_storages"],
+            "cpu",
+            storage_cache={},
+            adapters_by_type=adapters_by_type,
+        )
+    except TimeoutError:
+        raise
+    except (pickle.UnpicklingError, RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
+        raise _PayloadCheckError(f"torch weights_only restore failed: {exc}") from exc
+
+
+def _name_matches_requirement(observed: str, requirement: str) -> bool:
+    clean_obs = observed.strip()
+    clean_req = requirement.strip()
+    return clean_obs == clean_req or clean_obs.endswith(f".{clean_req}")
+
+
+def _resolve_manifest_for_completeness(
+    manifest_or_path: CaptureManifest | Mapping[str, Any] | Path | str,
+    *,
+    verify_sha256: bool = True,
+) -> CaptureManifest:
+    match manifest_or_path:
+        case CaptureManifest():
+            return manifest_or_path
+        case Mapping():
+            return CaptureManifest.from_dict(manifest_or_path)
+        case Path() | str():
+            path = Path(manifest_or_path)
+            if path.is_dir():
+                preferred = path / "manifest.json"
+                alt = path / "capture_manifest.json"
+                path = preferred if preferred.is_file() else alt
+            return load_captured_manifest(path, verify_sha256=verify_sha256)
+        case _:
+            raise TypeError(
+                "manifest_or_path must be a CaptureManifest, mapping, Path, or str, "
+                f"got {type(manifest_or_path).__name__}"
+            )
+
+
+def _check_call_payload_replayable(
+    call: CapturedCallRecord,
+    manifest_dir: Path | None,
+    *,
+    verify_sha256: bool,
+    adapters_by_type: Mapping[str, CaptureAdapter],
+    verify_torch_load: bool,
+) -> _CallPayloadCheck:
+    blockers: list[str] = []
+    if call.opaque_fields:
+        blockers.append(f"unrestorable_opaque_fields:call[{call.call_index}]:{','.join(call.opaque_fields)}")
+    if call.payload_file is None or call.payload_sha256 is None:
+        blockers.append(f"call[{call.call_index}] has payload_file=None (captured with save_tensors=False)")
+        if not verify_sha256:
+            blockers.append("sha256_verification_disabled")
+        return _CallPayloadCheck(False, tuple(blockers), False, False)
+    if manifest_dir is None:
+        blockers.append(
+            f"call[{call.call_index}] payload {call.payload_file!r} cannot be verified on disk without "
+            "manifest_path or manifest_dir"
+        )
+        if not verify_sha256:
+            blockers.append("sha256_verification_disabled")
+        return _CallPayloadCheck(False, tuple(blockers), False, False)
+    payload_rel = Path(call.payload_file)
+    if payload_rel.is_absolute() or ".." in payload_rel.parts:
+        raise ValueError(f"unsafe payload_file path in manifest: {call.payload_file!r}")
+    payload_path = (manifest_dir / payload_rel).resolve()
+    if not payload_path.is_relative_to(manifest_dir):
+        raise ValueError(f"payload_file escapes manifest directory: {call.payload_file!r}")
+    if not payload_path.is_file():
+        blockers.append(f"call[{call.call_index}] payload file missing on disk: {call.payload_file!r}")
+        if not verify_sha256:
+            blockers.append("sha256_verification_disabled")
+        return _CallPayloadCheck(False, tuple(blockers), False, False)
+    if not verify_sha256:
+        blockers.append("sha256_verification_disabled")
+    else:
+        actual_sha256 = _sha256_file_bytes(payload_path)
+        if actual_sha256 != call.payload_sha256:
+            raise ValueError(
+                f"SHA-256 mismatch for {call.payload_file}: "
+                f"expected {call.payload_sha256}, got {actual_sha256}"
+            )
+
+    schema_verified = False
+    torch_verified = False
+    try:
+        offline_payload = _load_captured_payload_zip_offline(payload_path)
+        _validate_offline_payload_for_call(offline_payload, call, adapters_by_type=adapters_by_type)
+        schema_verified = True
+    except _PayloadCheckError as exc:
+        err_msg = str(exc)
+        if err_msg.startswith(("unrestorable_opaque_fields:", "missing_capture_adapter:")):
+            blockers.append(err_msg)
+        else:
+            blockers.append(f"invalid_payload_format:{call.payload_file}: {err_msg}")
+
+    if schema_verified:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None and verify_torch_load:
+            try:
+                import torch as imported_torch
+
+                torch_mod = imported_torch
+            except ImportError:
+                blockers.append("torch_unavailable_for_payload_deserialization")
+        if torch_mod is not None:
+            try:
+                _dry_run_torch_payload_restore(torch_mod, payload_path, adapters_by_type=adapters_by_type)
+                torch_verified = True
+            except _PayloadCheckError as exc:
+                blockers.append(f"invalid_payload_format:{call.payload_file}: {exc}")
+
+    return _CallPayloadCheck(
+        replayable=not blockers and schema_verified,
+        blockers=tuple(blockers),
+        schema_verified=schema_verified,
+        torch_verified=torch_verified,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluatedCallGroup:
+    phase: str | None
+    call_indices: tuple[int, ...]
+    present_inputs: tuple[str, ...]
+    missing_inputs: tuple[str, ...]
+    missing_metadata: tuple[str, ...]
+    opaque_blockers: tuple[str, ...]
+    payload_blockers: tuple[str, ...]
+    inventory_ok: bool
+    replay_ready: bool
+    payload_schema_verified: bool
+    torch_restore_verified: bool
+
+
+def _evaluate_call_group(
+    group_calls: Sequence[tuple[int, CapturedCallRecord]],
+    manifest: CaptureManifest,
+    contract: SubgraphCaptureContract,
+    call_payload_status: Mapping[int, _CallPayloadCheck],
+    eff_phase: str | None,
+) -> _EvaluatedCallGroup:
+    tensor_names: list[str] = []
+    meta_names: list[str] = list(manifest.metadata_keys)
+    opaque_names: list[str] = []
+    call_indices: list[int] = []
+    payload_blockers: list[str] = []
+    all_schema_verified = bool(group_calls)
+    all_torch_verified = bool(group_calls)
+
+    for rec_pos, call in group_calls:
+        call_indices.append(call.call_index)
+        check = call_payload_status[rec_pos]
+        if not check.schema_verified:
+            all_schema_verified = False
+        if not check.torch_verified:
+            all_torch_verified = False
+        for payload_err in check.blockers:
+            if payload_err not in payload_blockers:
+                payload_blockers.append(payload_err)
+        for tensor_meta in (*call.inputs, *call.kwargs_meta):
+            if tensor_meta.name not in tensor_names:
+                tensor_names.append(tensor_meta.name)
+            if tensor_meta.numel > 0 and tensor_meta.name not in meta_names:
+                meta_names.append(tensor_meta.name)
+        for key in call.metadata_keys:
+            if key not in meta_names:
+                meta_names.append(key)
+        for opaque in call.opaque_fields:
+            if opaque not in opaque_names:
+                opaque_names.append(opaque)
+
+    present_inputs: list[str] = []
+    missing_inputs: list[str] = []
+    missing_metadata: list[str] = []
+    opaque_blockers: list[str] = []
+
+    def _find_opaque_match(req: str) -> str | None:
+        for item in opaque_names:
+            if _name_matches_requirement(item, req):
+                return item
+        return None
+
+    for req in contract.required_inputs:
+        if any(_name_matches_requirement(obs, req) for obs in tensor_names):
+            present_inputs.append(req)
+        else:
+            opaque_hit = _find_opaque_match(req)
+            if opaque_hit is not None and contract.allow_opaque_required:
+                present_inputs.append(req)
+            else:
+                missing_inputs.append(req)
+                if opaque_hit is not None and opaque_hit not in opaque_blockers:
+                    opaque_blockers.append(opaque_hit)
+
+    for req in contract.required_metadata:
+        if any(_name_matches_requirement(obs, req) for obs in meta_names):
+            continue
+        opaque_hit = _find_opaque_match(req)
+        if opaque_hit is not None and contract.allow_opaque_required:
+            continue
+        missing_metadata.append(req)
+        if opaque_hit is not None and opaque_hit not in opaque_blockers:
+            opaque_blockers.append(opaque_hit)
+
+    if not contract.allow_opaque_required and opaque_names:
+        for item in opaque_names:
+            if item not in opaque_blockers:
+                opaque_blockers.append(item)
+
+    inventory_ok = not missing_inputs and not missing_metadata and not opaque_blockers
+    replay_ready = inventory_ok and not payload_blockers and all_schema_verified
+    return _EvaluatedCallGroup(
+        phase=eff_phase,
+        call_indices=tuple(call_indices),
+        present_inputs=tuple(present_inputs),
+        missing_inputs=tuple(missing_inputs),
+        missing_metadata=tuple(missing_metadata),
+        opaque_blockers=tuple(opaque_blockers),
+        payload_blockers=tuple(payload_blockers),
+        inventory_ok=inventory_ok,
+        replay_ready=replay_ready,
+        payload_schema_verified=all_schema_verified,
+        torch_restore_verified=all_torch_verified,
+    )
+
+
+def _group_rank_key(group: _EvaluatedCallGroup) -> tuple[int, int, int, int, int, int]:
+    return (
+        0 if group.replay_ready else 1,
+        0 if group.inventory_ok else 1,
+        len(group.missing_inputs),
+        len(group.missing_metadata),
+        len(group.opaque_blockers),
+        len(group.payload_blockers),
+    )
+
+
+def verify_capture_completeness(
+    manifest_or_path: CaptureManifest | Mapping[str, Any] | Path | str,
+    contract: SubgraphCaptureContract,
+    *,
+    captured_phases: Sequence[str] = (),
+    require_payloads: bool = True,
+    verify_sha256: bool = True,
+    manifest_dir: Path | str | None = None,
+    adapters: Sequence[CaptureAdapter] = (),
+    verify_torch_load: bool = False,
+) -> CaptureCompletenessReport:
+    """Audit a capture manifest per phase and linked call group for inventory completeness and replay readiness."""
+    if not isinstance(contract, SubgraphCaptureContract):
+        raise TypeError(f"contract must be a SubgraphCaptureContract, got {type(contract).__name__}")
+    if type(require_payloads) is not bool:
+        raise TypeError(f"require_payloads must be a bool, got {require_payloads!r}")
+    if type(verify_sha256) is not bool:
+        raise TypeError(f"verify_sha256 must be a bool, got {verify_sha256!r}")
+    if type(verify_torch_load) is not bool:
+        raise TypeError(f"verify_torch_load must be a bool, got {verify_torch_load!r}")
+
+    validated_adapters = _validate_adapters(adapters)
+    adapters_by_type = {_adapter_type_id(adapter): adapter for adapter in validated_adapters}
+
+    manifest = _resolve_manifest_for_completeness(manifest_or_path, verify_sha256=verify_sha256)
+    _validate_capture_phases(captured_phases, "captured_phases")
+
+    resolved_dir: Path | None = None
+    if manifest.manifest_path is not None:
+        resolved_dir = Path(manifest.manifest_path).resolve().parent
+    elif manifest_dir is not None:
+        resolved_dir = Path(manifest_dir).resolve()
+
+    call_payload_status: dict[int, _CallPayloadCheck] = {}
+    for rec_pos, call in enumerate(manifest.calls):
+        call_payload_status[rec_pos] = _check_call_payload_replayable(
+            call,
+            resolved_dir,
+            verify_sha256=verify_sha256,
+            adapters_by_type=adapters_by_type,
+            verify_torch_load=verify_torch_load,
+        )
+
+    def _effective_call_phase(call: CapturedCallRecord) -> str | None:
+        # Phase coverage comes strictly from the authoritative phase recorded on each call at capture time.
+        # Never allow caller-supplied captured_phases/--phase or manifest-level tags to relabel untagged records.
+        return call.phase
+
+    def _call_group_key(call: CapturedCallRecord, eff_phase: str | None) -> tuple[str, str | None, str]:
+        if call.capture_group_id is not None:
+            return ("group", eff_phase, call.capture_group_id)
+        if call.step_id is not None:
+            return ("step", eff_phase, str(call.step_id))
+        return ("call", eff_phase, str(call.call_index))
+
+    grouped_calls: dict[tuple[str, str | None, str], list[tuple[int, CapturedCallRecord]]] = {}
+    for rec_pos, call in enumerate(manifest.calls):
+        eff_phase = _effective_call_phase(call)
+        gkey = _call_group_key(call, eff_phase)
+        if gkey not in grouped_calls:
+            grouped_calls[gkey] = []
+        grouped_calls[gkey].append((rec_pos, call))
+
+    evaluated_groups: list[_EvaluatedCallGroup] = []
+    groups_by_phase: dict[str | None, list[_EvaluatedCallGroup]] = {}
+    for (_kind, eff_phase, _gid), members in grouped_calls.items():
+        ev = _evaluate_call_group(members, manifest, contract, call_payload_status, eff_phase)
+        evaluated_groups.append(ev)
+        if eff_phase not in groups_by_phase:
+            groups_by_phase[eff_phase] = []
+        groups_by_phase[eff_phase].append(ev)
+
+    observed_phase_set = {p for p in groups_by_phase if p is not None}
+    covered_phases = tuple(
+        [p for p in contract.expected_phases if p in observed_phase_set]
+        + sorted(p for p in observed_phase_set if p not in contract.expected_phases)
+    )
+    missing_phases = tuple(p for p in contract.expected_phases if p not in observed_phase_set)
+
+    replayable_phase_set: set[str] = set()
+    inventory_phase_set: set[str] = set()
+    replayable_call_indices: list[int] = []
+    selected_ready_groups: list[_EvaluatedCallGroup] = []
+    for phase_name, phase_groups in groups_by_phase.items():
+        if phase_name is None:
+            continue
+        if any(g.inventory_ok for g in phase_groups):
+            inventory_phase_set.add(phase_name)
+        ready_groups = [g for g in phase_groups if g.replay_ready]
+        if ready_groups:
+            replayable_phase_set.add(phase_name)
+            selected_ready_groups.append(ready_groups[0])
+            for idx in ready_groups[0].call_indices:
+                if idx not in replayable_call_indices:
+                    replayable_call_indices.append(idx)
+
+    replayable_phases = tuple(
+        [p for p in contract.expected_phases if p in replayable_phase_set]
+        + sorted(p for p in replayable_phase_set if p not in contract.expected_phases)
+    )
+    unreplayable_phases = tuple(p for p in contract.expected_phases if p not in replayable_phase_set)
+
+    # Report gaps per required phase without falsely unioning tensors across unrelated calls or phases.
+    best_groups: list[_EvaluatedCallGroup] = []
+    if contract.expected_phases:
+        for req_phase in contract.expected_phases:
+            if req_phase in groups_by_phase:
+                best_groups.append(min(groups_by_phase[req_phase], key=_group_rank_key))
+        if not best_groups and evaluated_groups:
+            best_groups.append(min(evaluated_groups, key=_group_rank_key))
+    elif evaluated_groups:
+        best_groups.append(min(evaluated_groups, key=_group_rank_key))
+
+    if not best_groups:
+        present_inputs: tuple[str, ...] = ()
+        missing_inputs: tuple[str, ...] = contract.required_inputs
+        missing_metadata: tuple[str, ...] = contract.required_metadata
+        opaque_blockers: tuple[str, ...] = ()
+        payload_blockers: tuple[str, ...] = ("sha256_verification_disabled",) if not verify_sha256 else ()
+    else:
+        missing_input_set = {req for g in best_groups for req in g.missing_inputs}
+        missing_meta_set = {req for g in best_groups for req in g.missing_metadata}
+        present_inputs = tuple(req for req in contract.required_inputs if req not in missing_input_set)
+        missing_inputs = tuple(req for req in contract.required_inputs if req in missing_input_set)
+        missing_metadata = tuple(req for req in contract.required_metadata if req in missing_meta_set)
+
+        opaque_acc: list[str] = []
+        payload_acc: list[str] = []
+        for g in best_groups:
+            for item in g.opaque_blockers:
+                if item not in opaque_acc:
+                    opaque_acc.append(item)
+            for err in g.payload_blockers:
+                if err not in payload_acc:
+                    payload_acc.append(err)
+        if not verify_sha256 and "sha256_verification_disabled" not in payload_acc:
+            payload_acc.append("sha256_verification_disabled")
+        opaque_blockers = tuple(opaque_acc)
+        payload_blockers = tuple(payload_acc)
+
+    if contract.expected_phases:
+        inventory_complete = len(manifest.calls) > 0 and all(
+            p in inventory_phase_set for p in contract.expected_phases
+        )
+        replay_ready = (
+            verify_sha256
+            and len(manifest.calls) > 0
+            and all(p in replayable_phase_set for p in contract.expected_phases)
+        )
+    else:
+        inventory_complete = len(manifest.calls) > 0 and any(g.inventory_ok for g in evaluated_groups)
+        replay_ready = verify_sha256 and len(manifest.calls) > 0 and any(g.replay_ready for g in evaluated_groups)
+        if replay_ready and not replayable_call_indices:
+            first_ready = next(g for g in evaluated_groups if g.replay_ready)
+            selected_ready_groups.append(first_ready)
+            replayable_call_indices.extend(first_ready.call_indices)
+
+    payload_schema_verified = (
+        replay_ready
+        and bool(selected_ready_groups)
+        and all(g.payload_schema_verified for g in selected_ready_groups)
+    )
+    torch_restore_verified = (
+        payload_schema_verified
+        and bool(selected_ready_groups)
+        and all(g.torch_restore_verified for g in selected_ready_groups)
+    )
+
+    complete = replay_ready if require_payloads else inventory_complete
+
+    remediation: list[str] = []
+    if not manifest.calls:
+        remediation.append(
+            f"Capture manifest {manifest.name!r} contains 0 recorded calls; capture live invocations "
+            "via capture_module_calls() before claiming subgraph replayability."
+        )
+    if missing_inputs:
+        remediation.append(
+            f"Capture missing required input tensor(s) for contract '{contract.name}': "
+            f"{', '.join(missing_inputs)}. Hook the full subgraph boundary within one invocation or "
+            "explicitly linked capture_group_id/step_id per phase so downstream workers can replay end-to-end."
+        )
+    if missing_metadata:
+        remediation.append(
+            f"Capture missing required usable metadata/tiling field(s) for contract '{contract.name}': "
+            f"{', '.join(missing_metadata)}. Expose non-null, non-empty values as explicit tensors/kwargs "
+            "or serialize via CaptureAdapter."
+        )
+    if opaque_blockers or any(err.startswith("unrestorable_opaque_fields:") for err in payload_blockers):
+        opaque_desc = ", ".join(opaque_blockers) if opaque_blockers else "; ".join(
+            err for err in payload_blockers if err.startswith("unrestorable_opaque_fields:")
+        )
+        remediation.append(
+            f"Replace opaque capture field(s) ({opaque_desc}) with a CaptureAdapter "
+            "so nested engine tensors and tiling metadata are serialized and replayable."
+        )
+    if missing_phases:
+        remediation.append(
+            f"Capture missing workload phase(s) ({', '.join(missing_phases)}) with "
+            "capture_module_calls(..., phase=...) before assuming cross-phase coverage."
+        )
+    if require_payloads and not replay_ready and payload_blockers:
+        remediation.append(
+            "Re-capture with save_tensors=True, keep SHA-256 verification enabled, and preserve valid "
+            f"PyTorch capture .pt archives alongside manifest.json ({'; '.join(payload_blockers)})."
+        )
+
+    return CaptureCompletenessReport(
+        contract_name=contract.name,
+        complete=complete,
+        present_inputs=present_inputs,
+        missing_inputs=missing_inputs,
+        missing_metadata=missing_metadata,
+        covered_phases=covered_phases,
+        missing_phases=missing_phases,
+        opaque_blockers=opaque_blockers,
+        remediation=tuple(remediation),
+        inventory_complete=inventory_complete,
+        replay_ready=replay_ready,
+        replayable_phases=replayable_phases,
+        unreplayable_phases=unreplayable_phases,
+        payload_blockers=payload_blockers,
+        replayable_call_indices=tuple(replayable_call_indices),
+        payload_schema_verified=payload_schema_verified,
+        torch_restore_verified=torch_restore_verified,
+    )
+
+
+def _merge_contract_names(base: tuple[str, ...], extra: Sequence[str], label: str) -> tuple[str, ...]:
+    extra_validated = _validate_unique_nonempty_names(extra, label)
+    merged = list(base)
+    for item in extra_validated:
+        if item not in merged:
+            merged.append(item)
+    return tuple(merged)
+
+
+def indexed_sparse_attention_contract(
+    *,
+    expected_phases: Sequence[str] = ("decode", "prefill"),
+    extra_inputs: Sequence[str] = (),
+    extra_metadata: Sequence[str] = (),
+    allow_opaque_required: bool = False,
+) -> SubgraphCaptureContract:
+    """Generic subgraph capture contract covering upstream indexing/scoring + downstream paged attention."""
+    return SubgraphCaptureContract(
+        name="indexed_sparse_attention",
+        required_inputs=_merge_contract_names(
+            ("q", "k", "v", "page_table", "index_q", "index_k_compressed", "index_scales"),
+            extra_inputs,
+            "extra_inputs",
+        ),
+        required_metadata=_merge_contract_names(
+            ("seq_lens", "block_size", "topk"),
+            extra_metadata,
+            "extra_metadata",
+        ),
+        expected_phases=_validate_capture_phases(expected_phases, "expected_phases"),
+        allow_opaque_required=allow_opaque_required,
+    )
+
+
+def grouped_moe_contract(
+    *,
+    expected_phases: Sequence[str] = ("decode", "prefill"),
+    extra_inputs: Sequence[str] = (),
+    extra_metadata: Sequence[str] = (),
+    allow_opaque_required: bool = False,
+) -> SubgraphCaptureContract:
+    """Generic subgraph capture contract covering MoE routing, dispatch/group indices, and grouped GEMM weights."""
+    return SubgraphCaptureContract(
+        name="grouped_moe",
+        required_inputs=_merge_contract_names(
+            ("hidden_states", "router_logits", "topk_ids", "topk_weights", "gate_up_weight", "down_weight"),
+            extra_inputs,
+            "extra_inputs",
+        ),
+        required_metadata=_merge_contract_names(
+            ("num_experts", "top_k", "group_list"),
+            extra_metadata,
+            "extra_metadata",
+        ),
+        expected_phases=_validate_capture_phases(expected_phases, "expected_phases"),
+        allow_opaque_required=allow_opaque_required,
+    )
+
+
+def stateful_recurrence_contract(
+    *,
+    expected_phases: Sequence[str] = ("decode", "prefill"),
+    extra_inputs: Sequence[str] = (),
+    extra_metadata: Sequence[str] = (),
+    allow_opaque_required: bool = False,
+) -> SubgraphCaptureContract:
+    """Generic subgraph capture contract covering stateful recurrence, conv history, and speculative accept metadata."""
+    return SubgraphCaptureContract(
+        name="stateful_recurrence",
+        required_inputs=_merge_contract_names(
+            ("q", "k", "v", "state_pool", "conv_state", "slot_ids", "decay"),
+            extra_inputs,
+            "extra_inputs",
+        ),
+        required_metadata=_merge_contract_names(
+            ("accept_lens", "seq_lens", "num_candidates"),
+            extra_metadata,
+            "extra_metadata",
+        ),
+        expected_phases=_validate_capture_phases(expected_phases, "expected_phases"),
+        allow_opaque_required=allow_opaque_required,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 2. Real MoE Routing Histogram & Concentration Analyzer
 # ---------------------------------------------------------------------------
 
@@ -1466,7 +3015,7 @@ def analyze_routing_histogram(
     total_assignments = num_tokens * resolved_k
     active_experts = sum(1 for c in counts if c > 0)
 
-    # Exact expectation under uniform without-replacement top-k selection per token: E * (1 - (1 - k/E)^T),
+    # Exact expectation under uniform without-replacement top-k selection per token is E * (1 - (1 - k/E)^T),
     # alongside the deterministic scaffold ceiling min(E, T * k).
     p_not_picked = 1.0 - (resolved_k / float(num_experts))
     uniform_expected = float(num_experts) * (1.0 - (p_not_picked**num_tokens))
@@ -2288,6 +3837,19 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_manifest = sub.add_parser("manifest", help="Inspect and SHA-256 verify a capture manifest.json")
     p_manifest.add_argument("path", type=Path, help="Path to manifest.json or capture directory")
     p_manifest.add_argument("--no-verify", action="store_true", help="Skip SHA-256 verification of .pt payloads")
+    p_manifest.add_argument(
+        "--contract",
+        choices=("indexed_sparse_attention", "grouped_moe", "stateful_recurrence"),
+        default=None,
+        help="Optional preset subgraph completeness contract to verify against this manifest",
+    )
+    p_manifest.add_argument(
+        "--phase",
+        action="append",
+        choices=("decode", "prefill", "mixed"),
+        default=None,
+        help="Optional captured phase tag(s) to supply when auditing a contract",
+    )
     p_manifest.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_hist = sub.add_parser("histogram", help="Analyze MoE top-k routing skew from a .json or .pt file")
@@ -2349,8 +3911,25 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "manifest":
         manifest = load_captured_manifest(args.path, verify_sha256=not args.no_verify)
+        completeness_report: CaptureCompletenessReport | None = None
+        if args.contract is not None:
+            preset_factories = {
+                "indexed_sparse_attention": indexed_sparse_attention_contract,
+                "grouped_moe": grouped_moe_contract,
+                "stateful_recurrence": stateful_recurrence_contract,
+            }
+            contract = preset_factories[args.contract]()
+            completeness_report = verify_capture_completeness(
+                manifest,
+                contract,
+                captured_phases=tuple(args.phase) if args.phase is not None else (),
+                verify_sha256=not args.no_verify,
+            )
         if args.as_json:
-            print(json.dumps(manifest.to_dict(), indent=2, sort_keys=True))
+            payload = manifest.to_dict()
+            if completeness_report is not None:
+                payload["completeness"] = completeness_report.to_dict()
+            print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print(
                 f"manifest={manifest.name} class={manifest.module_class} "
@@ -2359,7 +3938,17 @@ def main(argv: list[str] | None = None) -> int:
             for call in manifest.calls:
                 shapes = ", ".join(f"{m.name}:shape={m.shape}:stride={m.stride}:contig={m.is_contiguous}" for m in call.inputs)
                 print(f"  call[{call.call_index}] inputs=[{shapes}] payload={call.payload_file}")
-        return 0
+            if completeness_report is not None:
+                print(
+                    f"completeness contract={completeness_report.contract_name} "
+                    f"complete={completeness_report.complete} "
+                    f"inventory_complete={completeness_report.inventory_complete} "
+                    f"replay_ready={completeness_report.replay_ready} "
+                    f"missing_inputs={list(completeness_report.missing_inputs)} "
+                    f"missing_metadata={list(completeness_report.missing_metadata)} "
+                    f"missing_phases={list(completeness_report.missing_phases)}"
+                )
+        return 0 if (completeness_report is None or completeness_report.complete) else 1
 
     if args.command == "histogram":
         raw_ids = _load_artifact_data(args.path, key=args.key)
@@ -2446,21 +4035,28 @@ __all__ = (
     "CAPTURE_MANIFEST_SCHEMA",
     "HBM_TRAFFIC_MISPREDICTION_RATIO",
     "CaptureAdapter",
+    "CaptureCompletenessReport",
     "CaptureManifest",
+    "CapturePhase",
     "CapturedCallRecord",
     "LogitsK3Report",
     "PrefillVsDecodeK3Report",
     "ReplayParityReport",
     "RoutingHistogramReport",
     "RoutingRegime",
+    "SubgraphCaptureContract",
     "TensorMeta",
     "analyze_routing_histogram",
     "capture_module_calls",
     "compare_logits_k3",
     "evaluate_prefill_vs_decode_k3_kl",
+    "grouped_moe_contract",
+    "indexed_sparse_attention_contract",
     "load_captured_manifest",
     "main",
     "replay_captured_call",
+    "stateful_recurrence_contract",
+    "verify_capture_completeness",
 )
 
 

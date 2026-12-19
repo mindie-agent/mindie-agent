@@ -18,7 +18,7 @@ private theorem sublist_sum_le {path nodes : List Nat} (sub : path.Sublist nodes
   induction sub with
   | slnil => exact Nat.le_refl _
   | cons value _ ih => simpa using Nat.le_trans ih (Nat.le_add_left _ value)
-  | cons₂ value _ ih => simpa using Nat.add_le_add_left ih value
+  | cons_cons value _ ih => simpa using Nat.add_le_add_left ih value
 
 theorem physical_ideal_le_predicted {paths : List (List Nat)} {nodes : List Nat}
     (valid : ∀ path ∈ paths, path.Sublist nodes) (predicted : Nat)

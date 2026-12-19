@@ -198,6 +198,13 @@ static void msim_emit_link_service(msim_ctx *c, const msim_link *l,
     uint64_t seq = c->task[l->task].seq;
     int32_t n = unit_len(c, l), u;
     double prev = 0.0;
+    /* A modeling interval is keyed by task, physical resource and both clocks.
+     * Its exact demand is the link grant before distribution across owners. */
+    if (c->obs_mode == MSIM_OBS_RESOURCE_STREAM) {
+        if (used > 0.0)
+            msim_emit_obs_service(c, now, next_time, seq, (uint32_t)l->res, 0, used);
+        return;
+    }
     if (c->obs_mode == MSIM_OBS_ARCHETYPE_REP) {
         msim_emit_obs_service(c, now, next_time, seq, (uint32_t)l->res,
                               (uint32_t)unit_at(c, l, 0), used);
@@ -341,7 +348,7 @@ MSIM_EXPORT int32_t msim_configure_obs(void *ctx, msim_obs *buf, uint32_t cap,
     msim_ctx *c = (msim_ctx *)ctx;
     msim_obs_clock *clocks = NULL;
     if (!ctx_ok(c)) return MSIM_E_STATE;
-    if (mode > MSIM_OBS_ALL || cap > MSIM_OBS_MAX_RECORDS
+    if (mode > MSIM_OBS_RESOURCE_STREAM || cap > MSIM_OBS_MAX_RECORDS
         || byte_budget / sizeof(msim_obs) > MSIM_OBS_MAX_RECORDS
         || (mode != MSIM_OBS_OFF && (buf == NULL || cap == 0))) return MSIM_E_RANGE;
     if (mode != MSIM_OBS_OFF) {
@@ -388,6 +395,10 @@ MSIM_EXPORT uint32_t msim_drain_obs(void *ctx, uint32_t *out_overflow)
     if (out_overflow != NULL)
         *out_overflow = c->obs_overflow > UINT32_MAX ? UINT32_MAX : (uint32_t)c->obs_overflow;
     c->obs_count = c->obs_overflow = 0;
+    /* Recycle drained storage only for the lossless execution stream. Pending
+     * records still count toward the bound. Diagnostic budgets are cumulative. */
+    if (c->obs_mode == MSIM_OBS_RESOURCE_STREAM)
+        c->obs_emitted = c->obs_pending_count - c->obs_cursor;
     return n;
 }
 

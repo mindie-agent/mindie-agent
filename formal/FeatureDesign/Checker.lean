@@ -606,7 +606,7 @@ def optimal (runs : List Run) (edges : List Edge) (residual pp cap peak wire : N
     let x := run.x
     let y := run.y
     List.replicate run.count (max (x.weight+x.cache) (y.weight+y.cache), max x.scratch y.scratch)
-  let slots := cells.enum.map fun (i,weight,scratch) =>
+  let slots := cells.zipIdx.map fun ((weight,scratch),i) =>
     (⟨weight, scratch, boundary edges i residual, 0⟩ : Position)
   let infinity := 1 + cells.length * (residual + (edges.map Edge.bytes).sum)
   let lower := minimumWire slots pp (peak-1) infinity
@@ -902,7 +902,7 @@ theorem frontier_merge (groups : List (List Row)) (valid : ValidRatios groups.fl
 def covered (axes : List (Nat × List Nat)) (rows : List Row) (base : List (Nat × Nat)) : Bool :=
   axes.all (fun (k,vs) => !vs.isEmpty && vs.eraseDups == vs && vs.head? == base.lookup k) &&
   rows.length == axes.foldl (fun n axis => n*axis.2.length) 1 &&
-  rows.enum.all fun (i,x) =>
+  rows.zipIdx.all fun (x,i) =>
     let digit := axes.foldr (fun (k,vs) (j,ok) =>
       (j/vs.length, ok && x.settings.lookup k == vs[j%vs.length]?)) (i,true)
     digit.2 && x.edits == (x.settings.filter fun p =>

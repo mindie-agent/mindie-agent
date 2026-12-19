@@ -1211,6 +1211,8 @@ def _probe_remote_arch(api):
         proc = subprocess.run([npu_smi, "info"], capture_output=True, text=True, timeout=5, check=False)
         if proc.returncode == 0:
             info_out = proc.stdout
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     arch = api.parse_npu_smi_chip_family(info_out)
@@ -1221,6 +1223,8 @@ def _probe_remote_arch(api):
         proc = subprocess.run([npu_smi, "info", "-t", "board", "-i", "0"], capture_output=True, text=True, timeout=5, check=False)
         if proc.returncode == 0:
             board_out = proc.stdout
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     return api.parse_npu_smi_chip_family(info_out, board_output=board_out)

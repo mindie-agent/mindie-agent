@@ -13,8 +13,13 @@ from dataclasses import replace
 import pytest
 from mindie_agent.sim.catalog import load_model
 from mindie_agent.sim.catalog.checkpoint_reader import (
+    TAG_ALIASES,
+    TAG_SPEC_TABLE,
+    ModelSlimQuantTag,
+    _pick_category_majority_tag,
     checkpoint_obligation_ledger,
     deserialize_curated_entry,
+    normalize_quant_tag_strict,
     read_modelslim_description_mapping,
     serialize_curated_entry,
 )
@@ -26,7 +31,21 @@ from mindie_agent.sim.catalog.quant import parse_quant_recipe, resolve_auto_va_q
 from mindie_agent.sim.ir import SourceObligationEntry, StepBoundary, derive_source_obligation_ledger
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.checkpoint import AuxiliaryParamObligation
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import JsonNull
+
+
+def test_canonical_tags_preserve_aliases_and_layer_majorities() -> None:
+    for tag in TAG_SPEC_TABLE:
+        assert normalize_quant_tag_strict(tag) is ModelSlimQuantTag(tag)
+    for raw, canonical in TAG_ALIASES.items():
+        expected = ModelSlimQuantTag(canonical)
+        assert normalize_quant_tag_strict(raw) is expected
+        assert normalize_quant_tag_strict(f" {raw.lower().replace('_', '-')} ") is expected
+        assert _pick_category_majority_tag([raw] * 4) == expected
+    assert _pick_category_majority_tag(["INT8", "W8A8", "FLOAT", "BF16"]) == "W8A8"
+    with pytest.raises(ModelingError, match="unknown_checkpoint_quant_tag"):
+        _pick_category_majority_tag(["unsupported"] * 4)
 
 
 def test_inv_plan_identity_tracks_layer_indexed_bias() -> None:
