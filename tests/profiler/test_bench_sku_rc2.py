@@ -30,7 +30,7 @@ from tests.profiler.live_npu_bench_support import (
     seal_raw_bench_plan,
 )
 
-A5_SKUS = ("Ascend950DT_9581", "Ascend950DT_9582", "Ascend950PR_9579", "Ascend950PR_958b")
+A5_SKUS = ("Ascend950DT_9572", "Ascend950DT_9581", "Ascend950DT_9582", "Ascend950PR_9579", "Ascend950PR_958b")
 
 
 def _protocol(context):

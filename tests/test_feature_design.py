@@ -1351,6 +1351,7 @@ def test_entire_descriptor_inventory_by_silicon(sku: str) -> None:
         (SKUS[1], 64, 20, 40, 1600, 196),
         (SKUS[2], 64, 24, 48, 1600, 196),
         (SKUS[3], 96, 32, 64, 4000, 56),
+        ("Ascend950DT_9572", 96, 28, 56, 4000, 56),
         (SKUS[4], 128, 28, 56, 1600, 56),
         ("Ascend950PR_958b", 112, 32, 64, 1600, 56),
     ],

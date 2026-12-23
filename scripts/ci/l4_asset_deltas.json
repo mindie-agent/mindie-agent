@@ -1,6 +1,17 @@
 {
   "deltas": [
     {
+      "destination_path": "mindie_agent/profiler/data/ascend_hardware_presets.json",
+      "old_sha256": "9f741ba77c03571d981ded1394404fb0799889b8c5c34fbfe347603e2a049d22",
+      "new_sha256": "bebee872abe211bbe1369fa7d80b3cc638ac2372951d991b50ec3abfbe1b1b72",
+      "byte_length": 12875,
+      "source_commit": "c0c3e2f39372354441c436827caa09a149dc4df6",
+      "source_sha256": "bebee872abe211bbe1369fa7d80b3cc638ac2372951d991b50ec3abfbe1b1b72",
+      "reason": "Align 9572 profiler export, core counts and L2 with the Sim device profile",
+      "approval": "Ascend950DT_9572 CANN 9.2.1 calibration, camp-0bed85da656b",
+      "expected_production_test": "tests/profiler/test_bench_sku_rc2.py"
+    },
+    {
       "approval": "L4 §1.3 and Appendix A",
       "byte_length": 687442,
       "destination_path": "mindie_agent/profiler/data/ascend_op_abi_registry.json",
@@ -10,6 +21,17 @@
       "reason": "Apply the reviewed registry update and remove fp16 from vector_pack_indices.supported_dtypes.",
       "source_commit": "6cc28fcacbf70c7b9e1df4d7e3a125ee9e12a82b",
       "source_sha256": "4bb9e001b3d4d09b68689f40e7c60459521895be39a41b254b2ed66b88d9017d"
+    },
+    {
+      "destination_path": "mindie_agent/profiler/data/bench_profiles.json",
+      "old_sha256": "2aaff979632c3bc464feb61805e4ca3cb052ed7b5e2e05c0b083a6b345dc00a5",
+      "new_sha256": "ce59720f136637c2366d8c35483cfeffcb1c740e59b5f21f55e6acefbc0f042e",
+      "byte_length": 11273,
+      "source_commit": "c0c3e2f39372354441c436827caa09a149dc4df6",
+      "source_sha256": "ce59720f136637c2366d8c35483cfeffcb1c740e59b5f21f55e6acefbc0f042e",
+      "reason": "Align 9572 profiler export, core counts and L2 with the Sim device profile",
+      "approval": "Ascend950DT_9572 CANN 9.2.1 calibration, camp-0bed85da656b",
+      "expected_production_test": "tests/profiler/test_bench_sku_rc2.py"
     },
     {
       "approval": "Ascend/MindIE-Agent#4",
@@ -201,24 +223,24 @@
     {
       "destination_path": "mindie_agent/sim/_data/primitives/manifest.json",
       "old_sha256": "0e8d06d7fecb3b0a6dce6eb300e48912eac587b8f0a8fcaca3195f169fdf7bb9",
-      "new_sha256": "0322cab7687483366baecfc16e3b1d9d7e0e23eaa06094ef1c0ba52638e89d3e",
-      "byte_length": 5926,
-      "source_commit": "f150631d43ddcb8d91833e008e1e64b1c5545975",
-      "source_sha256": "0322cab7687483366baecfc16e3b1d9d7e0e23eaa06094ef1c0ba52638e89d3e",
-      "reason": "Phase 1A same-SKU Device Event bands for P01, P15 and P18 with full untrimmed CV and raw capture digests",
-      "approval": "APE-2 Phase 1A L0 calibration",
-      "expected_production_test": "tests/sim/primitives/test_phase1a_l0.py"
+      "new_sha256": "8266f45ad37a13fb876492d93e22a972d08a5c5525a7be443113bb217a675b71",
+      "byte_length": 6739,
+      "source_commit": "c0c3e2f39372354441c436827caa09a149dc4df6",
+      "source_sha256": "8266f45ad37a13fb876492d93e22a972d08a5c5525a7be443113bb217a675b71",
+      "reason": "Register 9572 nominal geometry and its independent primitive table",
+      "approval": "Ascend950DT_9572 CANN 9.2.1 calibration, camp-0bed85da656b",
+      "expected_production_test": "tests/sim/test_9572.py"
     },
     {
       "destination_path": "mindie_agent/sim/_data/profiles/ascend.json",
       "old_sha256": "1038514132299c03041e4b5cef6dee406d95754e38a7b99381f894f889bea352",
-      "new_sha256": "204a5dbc600eb7e902564067888f56cfb2b33868807925268fbbf4c38133eae8",
-      "byte_length": 553933,
-      "source_commit": "bb43fe12d36acf34fe3d71fb08eee86313c1ed3c",
-      "source_sha256": "204a5dbc600eb7e902564067888f56cfb2b33868807925268fbbf4c38133eae8",
-      "reason": "Document CCU selector RTT versus fabric hop and preserve the scope of measured P18 collectives",
-      "approval": "Campaign III - primitives",
-      "expected_production_test": "tests/sim/prediction/operators/test_c3_m5b_hccl_fabric.py"
+      "new_sha256": "66dcb63e5e9d67916240b98a2d0a4b4e1d50ce1cf25635cb9184931d88497e23",
+      "byte_length": 599259,
+      "source_commit": "c0c3e2f39372354441c436827caa09a149dc4df6",
+      "source_sha256": "66dcb63e5e9d67916240b98a2d0a4b4e1d50ce1cf25635cb9184931d88497e23",
+      "reason": "Register 9572 nominal geometry and its independent primitive table",
+      "approval": "Ascend950DT_9572 CANN 9.2.1 calibration, camp-0bed85da656b",
+      "expected_production_test": "tests/sim/test_9572.py"
     },
     {
       "approval": "P1.5-IR-W3a feature and ABI shard",

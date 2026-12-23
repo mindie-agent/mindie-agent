@@ -94,6 +94,8 @@ _DEFAULT_HIST_TRUNK_35 = 16384
 _DEFAULT_TLA_THREADS_35 = 2048
 _DEFAULT_CATLASS_THREADS_35 = 1024
 _DEFAULT_WARP_SIZE = 32
+_ARCH35_WARP_SCHEDULERS = 4
+_MHZ_TO_HZ = 1_000_000.0
 _DEFAULT_EVENT_IDS = 8
 _DEFAULT_BARRIER_AIV = 8
 _DEFAULT_BARRIER_AIC = 9
@@ -125,6 +127,7 @@ SKU_DEFAULT_FILES = {
     "Ascend910_9362": "arch22_a3_9362.json",
     "Ascend910_9382": "arch22_a3_9382.json",
     "Ascend950PR_9579": "arch35_a5_950pr.json",
+    "Ascend950DT_9572": "arch35_a5_950dt_9572.json",
     "Ascend950DT_9582": "arch35_a5_950dt.json",
 }
 
@@ -174,7 +177,7 @@ def summarize_samples_with_reason(
     if not clean:
         return {"certified_upper_capacity": nom, "bound_kind": bound_kind}, "missing_samples"
     n = len(clean)
-    mean_v = sum(clean) / n
+    mean_v = math.fsum(clean) / n
     cv_pct = (
         (_PERCENT_SCALE * statistics.stdev(clean) / mean_v)
         if (n >= _MIN_STDEV_SAMPLES and mean_v > 0.0)
@@ -182,7 +185,7 @@ def summarize_samples_with_reason(
     )
     trim_k = int(math.floor(n * _TRIM_FRACTION))
     trimmed = clean[trim_k : n - trim_k] if n - _MIN_STDEV_SAMPLES * trim_k >= _MIN_STDEV_SAMPLES else clean
-    t_mean = sum(trimmed) / len(trimmed)
+    t_mean = math.fsum(trimmed) / len(trimmed)
     t_cv = (
         (_PERCENT_SCALE * statistics.stdev(trimmed) / t_mean)
         if (len(trimmed) >= _MIN_STDEV_SAMPLES and t_mean > 0.0)
@@ -253,6 +256,7 @@ def summarize_samples(
 
 class SkuHardwareSpec(TypedDict):
     sku: str
+    cube_k_by_mode: dict[str, int]
     arch_preset: str
     aic_count: int
     nominal_clock_mhz: int
@@ -333,6 +337,7 @@ def load_sku_hardware_spec(sku: str, *, profile: Slot[ResolvedSkuProfile] = EMPT
     return {
         "sku": sku,
         "arch_preset": str(die.compute_arch.preset or _ARCH_PRESET_22),
+        "cube_k_by_mode": {wave.native_mode: wave.cube_k.value for wave in dp.subtile_wave if wave.cube_k.present},
         "aic_count": int(dp.aic_count),
         "nominal_clock_mhz": round(dp.require_clock_hz() / 1_000_000),
         "aiv_count": int(dp.aiv_count),
@@ -531,6 +536,8 @@ def _build_p06_mmad_modes(
         any_p06 = any_p06 or (ms == "calibrated")
         entry: JsonObject = {
             "status": ms, "tile_m": tm, "tile_n": tn, "tile_k": tk, "m_iss": miss,
+            # FP32 issues a narrower K than its storage tile. Use the resolved device geometry.
+            "cube_k": spec["cube_k_by_mode"][m_name],
             "cube_only_rate": b.value if ms == "calibrated" else _clean_band(b.value),
         }
         if m_name in {"mxfp8", "mxfp4"}:
@@ -748,7 +755,13 @@ def _assemble_primitive_cells(
     )
     p["P06_mmad"] = make_cell_fn(
         "P06_mmad", {"rate": "flops_per_s_per_aic", "latency": "ns"},
-        {"pipe_m_barrier_fractal_threshold": _DEFAULT_PIPE_M_FRACTAL_THRESH, **conflict_meta}, {},
+        {
+            "pipe_m_barrier_fractal_threshold": _DEFAULT_PIPE_M_FRACTAL_THRESH,
+            "mode_coverage": {
+                "unsupported_modes": ["int4"] if is_arch35 else ["fp8_e4m3", "fp8_e5m2", "hifloat8", "mxfp8", "mxfp4"],
+            },
+            **conflict_meta,
+        }, {},
         {"pipe_m_barrier_ns": band_fn("P06_mmad", "pipe_m_barrier_ns", p06r.get('pipe_m_barrier_ns', JsonNull.NULL), Slot.of(0.0), kind="latency_lower", allow_meas=allow)},
         status_override=Slot.of('calibrated' if any_p06 else 'unmeasured'), modes=p06_modes,
     )
@@ -760,7 +773,21 @@ def _assemble_primitive_cells(
         conflict_meta=conflict_meta, band_fn=band_fn, make_cell_fn=make_cell_fn,
     )
     vec_cap = max(1.0, spec["vector_ops_per_s"] / aiv)
-    p["P11_simt"] = make_cell_fn("P11_simt", {"rate": "ops_per_s_per_aiv", "latency": "ns"}, {"supported": is_arch35, "simt_ub_carveout_bytes": spec["simt_ub_carveout_bytes"], "tla_max_threads": _DEFAULT_TLA_THREADS_35 if is_arch35 else 0, "catlass_max_threads": _DEFAULT_CATLASS_THREADS_35 if is_arch35 else 0, "warp_size": _DEFAULT_WARP_SIZE}, {}, {"simt_ops_per_s_per_aiv": _bound_only(Slot.of(vec_cap if is_arch35 else 0.0)), "syncthreads_ns": _bound_only(Slot.of(0.0), "latency_lower"), "simt_launch_ns": _bound_only(Slot.of(0.0), "latency_lower")}, status_override=Slot.of('unmeasured' if is_arch35 else 'unsupported'))
+    simt_bands = {
+        "simt_ops_per_s_per_aiv": _bound_only(Slot.of(vec_cap if is_arch35 else 0.0)),
+        "syncthreads_ns": _bound_only(Slot.of(0.0), "latency_lower"),
+        "simt_launch_ns": _bound_only(Slot.of(0.0), "latency_lower"),
+    }
+    if is_arch35:
+        warp_cap = spec["nominal_clock_mhz"] * _MHZ_TO_HZ * _ARCH35_WARP_SCHEDULERS
+        simt_bands["simt_warp_instructions_per_s_per_aiv"] = _bound_only(Slot.of(warp_cap))
+    p["P11_simt"] = make_cell_fn(
+        "P11_simt", {"rate": "ops_per_s_per_aiv", "latency": "ns"},
+        {"supported": is_arch35, "simt_ub_carveout_bytes": spec["simt_ub_carveout_bytes"],
+         "tla_max_threads": _DEFAULT_TLA_THREADS_35 if is_arch35 else 0,
+         "catlass_max_threads": _DEFAULT_CATLASS_THREADS_35 if is_arch35 else 0, "warp_size": _DEFAULT_WARP_SIZE},
+        {}, simt_bands, status_override=Slot.of("unmeasured" if is_arch35 else "unsupported"),
+    )
     p["P12_intracore_flag"] = make_cell_fn(
         "P12_intracore_flag", {"latency": "ns"},
         {"event_ids": _DEFAULT_EVENT_IDS, "unit_flag_requires_single_l0c_stage": True, **conflict_meta},
@@ -785,7 +812,8 @@ def _assemble_primitive_cells(
     p14_extra: dict[str, Slot[JsonObject]] = (
         {"mutex_xpipe_handoff_ns": band_fn("P14_mutex_block_mmad", "mutex_xpipe_handoff_ns", p14r.get('mutex_xpipe_handoff_ns', JsonNull.NULL), Slot.of(0.0), kind="latency_lower", allow_meas=allow)}
         if is_arch35 and p14r.get("mutex_xpipe_handoff_ns") and p14r.get("mutex_xpipe_handoff_ns") is not JsonNull.NULL else (
-            {} if is_arch35 else {"mutex_overhead_ns": _bound_only(Slot.of(0.0), "latency_lower")}
+            {"mutex_xpipe_handoff_ns": _bound_only(Slot.of(0.0), "latency_lower")}
+            if is_arch35 else {"mutex_overhead_ns": _bound_only(Slot.of(0.0), "latency_lower")}
         )
     )
     p14_status: Slot[CellStatus] = EMPTY_SLOT

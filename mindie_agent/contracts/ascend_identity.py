@@ -57,6 +57,7 @@ _OBSERVED_SOCS = {
     "910_9391": "Ascend910_9391",
     "910_9392": "Ascend910_9392",
     "950dt": "Ascend950DT",
+    "950dt_9572": "Ascend950DT_9572",
     "950dt_9581": "Ascend950DT_9581",
     "950dt_9582": "Ascend950DT_9582",
     "950pr": "Ascend950PR",
@@ -76,6 +77,7 @@ _SKU_ALIASES = {
     **dict.fromkeys(
         ("a5", "950", "950dt", "950dt_a5", "910_9599", "950dt-96g"), "Ascend950DT_9582"
     ),
+    "9572": "Ascend950DT_9572",
     "950dt-144g": "Ascend950DT_9581",
     **dict.fromkeys(("950pr", "950pr_a5"), "Ascend950PR_9579"),
 }
@@ -126,7 +128,7 @@ def ascend_sku_aliases(value: str) -> tuple[str, ...]:
 def detect_chip_family(value: str, *, has_dual_die: bool = False) -> ChipFamily:
     """Classify a hardware token, using dual-die evidence for generic 910 names."""
     stem = _stem(value)
-    if stem.startswith(("a5", "950", "910_95")) or stem == "9599":
+    if stem.startswith(("a5", "950", "910_95")) or stem in {"9572", "9599"}:
         return "A5"
     if stem.startswith(("a3", "800i-a3", "910_93", "910c")):
         return "A3"

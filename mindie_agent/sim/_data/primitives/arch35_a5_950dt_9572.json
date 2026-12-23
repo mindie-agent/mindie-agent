@@ -1,0 +1,1272 @@
+{
+  "arch_preset": "npu_arch_3510",
+  "cann_version": "9.2.1",
+  "envelope_sha256": "bf3dc85fb97870129996149f74213800a8e2bf9dcad1dfc66f5fa25cfc3eb284",
+  "primitives": {
+    "P01_datacopy": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "hbm_read_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 4000000000000.0,
+          "cv_pct": 0.7024,
+          "n_samples": 24,
+          "p05": 3651161205383.24,
+          "p50": 3697483743845.1733,
+          "p95": 3729183094870.3833,
+          "p99": 3731137471204.908,
+          "trimmed_cv_pct": 0.5174,
+          "trimmed_mean": 3691960207987.128
+        },
+        "hbm_rw_alpha": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "hbm_write_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 4000000000000.0,
+          "cv_pct": 0.4018,
+          "n_samples": 24,
+          "p05": 3550972999500.749,
+          "p50": 3568545982495.118,
+          "p95": 3592530284850.811,
+          "p99": 3601329096800.198,
+          "trimmed_cv_pct": 0.2835,
+          "trimmed_mean": 3569366533229.501
+        },
+        "mte2_aic_hit_bytes_per_s_per_core": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 165000000000.0,
+          "cv_pct": 0.0052,
+          "n_samples": 24,
+          "p05": 164955216087.35834,
+          "p50": 164971175106.38647,
+          "p95": 164981535379.19824,
+          "p99": 164985172415.90594,
+          "trimmed_cv_pct": 0.0036,
+          "trimmed_mean": 164969791891.86884
+        },
+        "mte2_aiv_hit_bytes_per_s_per_core": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 165000000000.0,
+          "cv_pct": 0.0218,
+          "n_samples": 24,
+          "p05": 81874477309.84654,
+          "p50": 81899479398.06363,
+          "p95": 81928771829.54355,
+          "p99": 81953343263.60573,
+          "trimmed_cv_pct": 0.0092,
+          "trimmed_mean": 81897655023.81393
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "burst_turn_penalty": [],
+        "hbm_burst_granule_bytes": 256,
+        "hbm_scatter_row_open_bytes": 2048,
+        "l2_cache_ctl_supported": true,
+        "measurement_scope": "AIV streaming IO, 448 MiB cold working set per direction. P05 shares the hot read run.",
+        "sector_bytes": 32
+      },
+      "status": "calibrated",
+      "units": {
+        "alpha": "dimensionless",
+        "penalty": "bytes",
+        "rate": "bytes_per_s"
+      }
+    },
+    "P02_load_data": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "l1_to_l0a_bytes_per_s_per_aic": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 422400000000.0,
+          "cv_pct": 0.0362,
+          "n_samples": 24,
+          "p05": 412228472728.2656,
+          "p50": 412399345319.5615,
+          "p95": 412599514549.4324,
+          "p99": 412808926122.75543,
+          "trimmed_cv_pct": 0.0159,
+          "trimmed_mean": 412396435782.10236
+        },
+        "l1_to_l0a_transpose_bytes_per_s_per_aic": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 422400000000.0,
+          "cv_pct": 0.0306,
+          "n_samples": 24,
+          "p05": 412249324078.53845,
+          "p50": 412393557039.145,
+          "p95": 412606552683.5327,
+          "p99": 412763773469.198,
+          "trimmed_cv_pct": 0.0177,
+          "trimmed_mean": 412398054712.06244
+        },
+        "l1_to_l0b_bytes_per_s_per_aic": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 422400000000.0,
+          "cv_pct": 0.0392,
+          "n_samples": 24,
+          "p05": 412069843088.2982,
+          "p50": 412331575876.07947,
+          "p95": 412581163163.5339,
+          "p99": 412601707791.62976,
+          "trimmed_cv_pct": 0.0309,
+          "trimmed_mean": 412339597100.5729
+        },
+        "l1_to_l0b_transpose_bytes_per_s_per_aic": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 422400000000.0,
+          "cv_pct": 0.0286,
+          "n_samples": 24,
+          "p05": 412197923558.3936,
+          "p50": 412355177174.653,
+          "p95": 412497861485.5089,
+          "p99": 412600465579.71375,
+          "trimmed_cv_pct": 0.0132,
+          "trimmed_mean": 412341112563.09515
+        },
+        "setup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "fractal_bytes": 512,
+        "mx_scale_supported": true,
+        "transpose_factor": 1.0
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "bytes_per_s_per_aic"
+      }
+    },
+    "P03_fixpipe": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "fixpipe_in_bytes_per_s_per_aic": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 422400000000.0,
+          "cv_pct": 0.0231,
+          "n_samples": 24,
+          "p05": 242172362193.26025,
+          "p50": 242191537450.36902,
+          "p95": 242306000194.6441,
+          "p99": 242323126841.91907,
+          "trimmed_cv_pct": 0.0197,
+          "trimmed_mean": 242217877698.5136
+        },
+        "fixpipe_out_bytes_per_s_per_aic": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 211200000000.0,
+          "cv_pct": 0.0231,
+          "n_samples": 24,
+          "p05": 121086181096.6297,
+          "p50": 121095768725.18399,
+          "p95": 121153000097.32205,
+          "p99": 121161563420.95953,
+          "trimmed_cv_pct": 0.0197,
+          "trimmed_mean": 121108938849.2568
+        },
+        "setup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "has_l0c_to_l1": true,
+        "has_l0c_to_ub": true,
+        "ub_split_n_align_elems": 32
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "bytes_per_s_per_aic"
+      }
+    },
+    "P04_mte3_store": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "atomic_contention_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "atomic_rmw_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 4000000000000.0
+        },
+        "mte3_store_bytes_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 132000000000.0,
+          "cv_pct": 0.8101,
+          "n_samples": 24,
+          "p05": 79402022174.28899,
+          "p50": 80129713677.36707,
+          "p95": 81421151442.60722,
+          "p99": 81639781671.08691,
+          "trimmed_cv_pct": 0.6136,
+          "trimmed_mean": 80259362404.62088
+        },
+        "setup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "has_ub_to_l1": true
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "bytes_per_s"
+      }
+    },
+    "P05_l2_residency_reuse": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "l2_die_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 11827200000000.0,
+          "cv_pct": 0.0218,
+          "n_samples": 24,
+          "p05": 4584970729351.406,
+          "p50": 4586370846291.5625,
+          "p95": 4588011222454.44,
+          "p99": 4589387222761.922,
+          "trimmed_cv_pct": 0.0092,
+          "trimmed_mean": 4586268681333.58
+        },
+        "l2_effective_fraction": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 1.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "buffer_units_l2": 1,
+        "cache_disable_supported": true,
+        "granule_bytes": 128,
+        "l2_bytes": 134217728,
+        "l2_line_bytes": 512,
+        "l2_sector_bytes": 128,
+        "ws_sweep_bytes_per_s": {}
+      },
+      "status": "calibrated",
+      "units": {
+        "capacity": "bytes",
+        "fraction": "dimensionless",
+        "rate": "bytes_per_s"
+      }
+    },
+    "P06_mmad": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "pipe_m_barrier_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {
+        "bf16": {
+          "cube_k": 16,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 13516800000000.0,
+            "cv_pct": 0.0062,
+            "n_samples": 24,
+            "p05": 13507913459598.3,
+            "p50": 13509346236471.3,
+            "p95": 13510543428554.049,
+            "p99": 13510859994933.791,
+            "trimmed_cv_pct": 0.0046,
+            "trimmed_mean": 13509271845575.15
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 16,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "fp16": {
+          "cube_k": 16,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 13516800000000.0,
+            "cv_pct": 0.0076,
+            "n_samples": 24,
+            "p05": 13507124512522.016,
+            "p50": 13508881766819.15,
+            "p95": 13510525388396.877,
+            "p99": 13510635197836.807,
+            "trimmed_cv_pct": 0.0049,
+            "trimmed_mean": 13508999671149.184
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 16,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "fp32": {
+          "cube_k": 1,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 844800000000.0,
+            "cv_pct": 0.0127,
+            "n_samples": 24,
+            "p05": 844218353860.913,
+            "p50": 844268107337.707,
+            "p95": 844385239082.0859,
+            "p99": 844664543603.9089,
+            "trimmed_cv_pct": 0.0043,
+            "trimmed_mean": 844278750993.158
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 8,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "fp8_e4m3": {
+          "cube_k": 32,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 27033600000000.0,
+            "cv_pct": 0.0088,
+            "n_samples": 24,
+            "p05": 27020032333965.12,
+            "p50": 27024252776444.55,
+            "p95": 27026809164326.418,
+            "p99": 27028663563705.59,
+            "trimmed_cv_pct": 0.0059,
+            "trimmed_mean": 27024102740508.426
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 32,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "fp8_e5m2": {
+          "cube_k": 32,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 27033600000000.0,
+            "cv_pct": 0.0184,
+            "n_samples": 24,
+            "p05": 27018934516788.773,
+            "p50": 27028762572890.4,
+            "p95": 27032442312211.062,
+            "p99": 27032694895831.29,
+            "trimmed_cv_pct": 0.0144,
+            "trimmed_mean": 27027343525037.824
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 32,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "hf32": {
+          "cube_k": 8,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 6758400000000.0,
+            "cv_pct": 0.0059,
+            "n_samples": 24,
+            "p05": 6754366759387.7705,
+            "p50": 6755117143509.484,
+            "p95": 6755353825886.046,
+            "p99": 6756100361712.946,
+            "trimmed_cv_pct": 0.0031,
+            "trimmed_mean": 6755014168855.667
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 8,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "hifloat8": {
+          "cube_k": 32,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 27033600000000.0
+          },
+          "m_iss": 16,
+          "status": "unmeasured",
+          "tile_k": 32,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "int8": {
+          "cube_k": 32,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 27033600000000.0,
+            "cv_pct": 0.0051,
+            "n_samples": 24,
+            "p05": 27019847282409.2,
+            "p50": 27020859576053.3,
+            "p95": 27021928150217.32,
+            "p99": 27025748944246.06,
+            "trimmed_cv_pct": 0.0015,
+            "trimmed_mean": 27020950376910.184
+          },
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "m_iss": 16,
+          "status": "calibrated",
+          "tile_k": 32,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "mxfp4": {
+          "cube_k": 64,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 54067200000000.0
+          },
+          "m_iss": 16,
+          "scale_group": 32,
+          "status": "unmeasured",
+          "tile_k": 64,
+          "tile_m": 16,
+          "tile_n": 16
+        },
+        "mxfp8": {
+          "cube_k": 32,
+          "cube_only_rate": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 27033600000000.0
+          },
+          "m_iss": 16,
+          "scale_group": 32,
+          "status": "unmeasured",
+          "tile_k": 32,
+          "tile_m": 16,
+          "tile_n": 16
+        }
+      },
+      "parameters": {
+        "mode_coverage": {
+          "unsupported_modes": [
+            "int4"
+          ]
+        },
+        "pipe_m_barrier_fractal_threshold": 10
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "flops_per_s_per_aic"
+      }
+    },
+    "P07_vec_alu": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "raw_latency_cycles": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "vec_alu_ops_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 211200000000.0,
+          "cv_pct": 0.0245,
+          "n_samples": 24,
+          "p05": 46585032731.62648,
+          "p50": 46600896711.61365,
+          "p95": 46616648371.45472,
+          "p99": 46617495110.41028,
+          "trimmed_cv_pct": 0.0186,
+          "trimmed_mean": 46599925262.90251
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "bf16_lanes": 128,
+        "fp32_lanes": 64,
+        "vector_width_bytes": 256
+      },
+      "status": "calibrated",
+      "units": {
+        "rate": "ops_per_s_per_aiv"
+      }
+    },
+    "P08_vec_sfu": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "raw_latency_cycles": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "vec_sfu_ops_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 105600000000.0,
+          "cv_pct": 0.0224,
+          "n_samples": 24,
+          "p05": 44580025210.4074,
+          "p50": 44595980168.41542,
+          "p95": 44611892614.17544,
+          "p99": 44615305884.97055,
+          "trimmed_cv_pct": 0.0163,
+          "trimmed_mean": 44596032891.95677
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "bf16_lanes": 128,
+        "fp32_lanes": 64,
+        "vector_width_bytes": 256
+      },
+      "status": "calibrated",
+      "units": {
+        "rate": "ops_per_s_per_aiv"
+      }
+    },
+    "P09_vec_reduce_cast": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "cast_bytes_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 422400000000.0,
+          "cv_pct": 0.0236,
+          "n_samples": 24,
+          "p05": 270328450266.83545,
+          "p50": 270419798317.80426,
+          "p95": 270532268728.68427,
+          "p99": 270562069792.13257,
+          "trimmed_cv_pct": 0.0161,
+          "trimmed_mean": 270413192417.43402
+        },
+        "vec_reduce_ops_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 105600000000.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "measurement_scope": "FP32 to FP16 cast, source bytes per second per AIV.",
+        "mx_dynamic_quant_supported": true,
+        "mx_scale_group": 32
+      },
+      "status": "calibrated",
+      "units": {
+        "cast_rate": "bytes_per_s_per_aiv",
+        "rate": "ops_per_s_per_aiv"
+      }
+    },
+    "P10_sort_topk": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "sort_elems_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 105600000000.0,
+          "cv_pct": 0.0082,
+          "n_samples": 24,
+          "p05": 2699617631.346177,
+          "p50": 2699833513.605095,
+          "p95": 2700313428.138675,
+          "p99": 2700368217.340729,
+          "trimmed_cv_pct": 0.006,
+          "trimmed_mean": 2699839681.483552
+        }
+      },
+      "modes": {
+        "masked_hist256": {
+          "sort_elems_per_s_per_aiv": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 105600000000.0
+          },
+          "status": "unmeasured"
+        },
+        "sort32_mrgsort4": {
+          "sort_elems_per_s_per_aiv": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 105600000000.0
+          },
+          "status": "unmeasured"
+        }
+      },
+      "parameters": {
+        "histogram_trunk_elems": 16384,
+        "masked_hist256_supported": true,
+        "sort_algorithm": "sort32_mrgsort4",
+        "supported_sortall_lengths": [
+          64,
+          128,
+          256,
+          512,
+          1024,
+          2048
+        ],
+        "work_unit": "elem_passes_per_s"
+      },
+      "status": "calibrated",
+      "units": {
+        "rate": "elem_passes_per_s_per_aiv"
+      }
+    },
+    "P11_simt": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "simt_launch_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "simt_ops_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 105600000000.0
+        },
+        "simt_warp_instructions_per_s_per_aiv": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 6600000000.0,
+          "cv_pct": 0.0649,
+          "n_samples": 24,
+          "p05": 4186593761.325,
+          "p50": 4190694109.85,
+          "p95": 4193218140.2665,
+          "p99": 4194145890.8773,
+          "trimmed_cv_pct": 0.0367,
+          "trimmed_mean": 4190548044.5195
+        },
+        "syncthreads_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.189,
+          "n_samples": 24,
+          "p05": 7.322044,
+          "p50": 7.333537,
+          "p95": 7.353925,
+          "p99": 7.378084,
+          "trimmed_cv_pct": 0.0941,
+          "trimmed_mean": 7.333471
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "catlass_max_threads": 1024,
+        "measurement_scope": "FP32 FMA warp instructions on one AIV with 32 active warps.",
+        "simt_ub_carveout_bytes": 32768,
+        "supported": true,
+        "tla_max_threads": 2048,
+        "warp_size": 32
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "ops_per_s_per_aiv"
+      }
+    },
+    "P12_intracore_flag": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "flag_m_fix_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0134,
+          "n_samples": 24,
+          "p05": 1.212198,
+          "p50": 1.212313,
+          "p95": 1.212603,
+          "p99": 1.21285,
+          "trimmed_cv_pct": 0.0076,
+          "trimmed_mean": 1.212332
+        },
+        "flag_mte2_v_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0674,
+          "n_samples": 24,
+          "p05": 2.53849,
+          "p50": 2.540329,
+          "p95": 2.542858,
+          "p99": 2.545453,
+          "trimmed_cv_pct": 0.0385,
+          "trimmed_mean": 2.540276
+        },
+        "flag_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "flag_v_mte3_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "pipe_v_barrier_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "unitflag_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "event_ids": 8,
+        "unit_flag_requires_single_l0c_stage": true
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns"
+      }
+    },
+    "P13_crosscore_sync": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "mode0_aic_barrier_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "mode0_aiv_barrier_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0421,
+          "n_samples": 24,
+          "p05": 136.624414,
+          "p50": 136.695515,
+          "p95": 136.803696,
+          "p99": 136.832152,
+          "trimmed_cv_pct": 0.0298,
+          "trimmed_mean": 136.700626
+        },
+        "mode1_subblock_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "mode2_paired_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0642,
+          "n_samples": 24,
+          "p05": 68.185917,
+          "p50": 68.221401,
+          "p95": 68.282362,
+          "p99": 68.350708,
+          "trimmed_cv_pct": 0.0415,
+          "trimmed_mean": 68.224965
+        },
+        "mode4_intra_block_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "aic_inter_block_barrier_id": 9,
+        "aiv_inter_block_barrier_id": 8,
+        "ffts_max_flag_id": 7,
+        "intra_subblock_barrier_id": 10,
+        "mode4_supported": true,
+        "reverse_depth": 15
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns"
+      }
+    },
+    "P14_mutex_block_mmad": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "mutex_overhead_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0208,
+          "n_samples": 24,
+          "p05": 2.461914,
+          "p50": 2.462629,
+          "p95": 2.463315,
+          "p99": 2.463545,
+          "trimmed_cv_pct": 0.0165,
+          "trimmed_mean": 2.462631
+        },
+        "mutex_xpipe_handoff_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.061,
+          "n_samples": 24,
+          "p05": 2.461973,
+          "p50": 2.462541,
+          "p95": 2.464605,
+          "p99": 2.468038,
+          "trimmed_cv_pct": 0.0189,
+          "trimmed_mean": 2.462612
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "max_mutex_ids": 28,
+        "measurement_scope": "Uncontended intra-AIV locks on MTE2 and alternating MTE2/MTE3.",
+        "unit_flag_requires_single_l0c_stage": true
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns"
+      }
+    },
+    "P15_rts_stars": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "aic_first_issue_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "aiv_first_issue_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "host_submit_burst_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 2.0325,
+          "n_samples": 24,
+          "p05": 1477.433594,
+          "p50": 1532.421875,
+          "p95": 1573.179688,
+          "p99": 1592.969531,
+          "trimmed_cv_pct": 1.3213,
+          "trimmed_mean": 1531.527344
+        },
+        "host_submit_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.7781,
+          "n_samples": 24,
+          "p05": 3304.03125,
+          "p50": 3344.726562,
+          "p95": 3375.535156,
+          "p99": 3381.857031,
+          "trimmed_cv_pct": 0.6315,
+          "trimmed_mean": 3340.878906
+        },
+        "issue_interval_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.2862,
+          "n_samples": 24,
+          "p05": 678.839746,
+          "p50": 681.267578,
+          "p95": 684.623828,
+          "p99": 686.080879,
+          "trimmed_cv_pct": 0.2041,
+          "trimmed_mean": 681.59873
+        },
+        "npugraph_issue_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.7206,
+          "n_samples": 24,
+          "p05": 1861.905518,
+          "p50": 1890.178223,
+          "p95": 1905.836182,
+          "p99": 1911.015918,
+          "trimmed_cv_pct": 0.4293,
+          "trimmed_mean": 1890.629639
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "aclgraph_replay_issue_ns": 271.391439,
+        "issue_interval_includes_min_kernel": true,
+        "issue_interval_owner": "aiv",
+        "lanes": 1,
+        "measurement_scope": "32 prequeued FP32[32] adds. NPUGraph host submissions in bursts of 64.",
+        "queue_depth": 64,
+        "queue_scope": "die",
+        "replay_evidence": {
+          "basis": "8 replays x (512 - 128) tasks",
+          "device_task_slope": {
+            "bound_kind": "latency_lower",
+            "certified_upper_capacity": 0.0,
+            "cv_pct": 0.1611,
+            "n_samples": 24,
+            "p05": 270.93291,
+            "p50": 271.391439,
+            "p95": 271.823145,
+            "p99": 272.635999,
+            "trimmed_cv_pct": 0.1002,
+            "trimmed_mean": 271.378548
+          },
+          "source_sha256": "c0115086ad5f04b94fbbaaeb79f98eec1c5c37dd1aefb049c34a14ea22d2f9a2"
+        }
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns"
+      }
+    },
+    "P16_multistream_core_control": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "set_limit_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0183,
+          "n_samples": 24,
+          "p05": 38.291016,
+          "p50": 38.300781,
+          "p95": 38.314697,
+          "p99": 38.31543,
+          "trimmed_cv_pct": 0.0137,
+          "trimmed_mean": 38.30127
+        },
+        "stream_event_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.4109,
+          "n_samples": 24,
+          "p05": 102.963525,
+          "p50": 103.736084,
+          "p95": 104.398437,
+          "p99": 104.477651,
+          "trimmed_cv_pct": 0.2804,
+          "trimmed_mean": 103.743994
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "measurement_scope": "Prequeued same-stream record, wait and reset. Host resource limits alternate 28/56 vector cores.",
+        "modes": [
+          "disjoint",
+          "shared_cap"
+        ]
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns"
+      }
+    },
+    "P17_aicpu_metadata_launch": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "aicpu_base_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.2041,
+          "n_samples": 24,
+          "p05": 15704.944156,
+          "p50": 15749.265767,
+          "p95": 15800.824839,
+          "p99": 15802.626963,
+          "trimmed_cv_pct": 0.1665,
+          "trimmed_mean": 15752.605341
+        },
+        "eager_d2h_sync_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "gm_pub_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "host_select_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "aclgraph_cacheable": true,
+        "measurement_scope": "Captured FP32 aclnnSvd(4x4) device slope. Graph dump verified KERNEL_AICPU. Includes SVD work."
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns"
+      }
+    },
+    "P18_hccl_collective_band": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "link_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 56000000000.0
+        },
+        "startup_blocked_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {
+        "d2d_intra_node": {
+          "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+          "link_bytes_per_s": {
+            "bound_kind": "rate_upper",
+            "certified_upper_capacity": 56000000000.0,
+            "cv_pct": 0.0,
+            "n_samples": 1,
+            "p05": 46903858171.8083,
+            "p50": 46903858171.8083,
+            "p95": 46903858171.8083,
+            "p99": 46903858171.8083,
+            "trimmed_cv_pct": 0.0,
+            "trimmed_mean": 46903858171.8083
+          },
+          "startup_ns": {
+            "bound_kind": "latency_lower",
+            "certified_upper_capacity": 0.0,
+            "cv_pct": 0.0,
+            "n_samples": 1,
+            "p05": 13624.126364,
+            "p50": 13624.126364,
+            "p95": 13624.126364,
+            "p99": 13624.126364,
+            "trimmed_cv_pct": 0.0,
+            "trimmed_mean": 13624.126364
+          },
+          "status": "calibrated"
+        }
+      },
+      "parameters": {
+        "measurement_scope": "Two-rank BF16 AllGather over UB. 24 times per size, one linear fit on six medians (1 to 32 MiB). Sub-MiB regime excluded.",
+        "payload_bytes_per_frame": 480,
+        "short_final_frame_policy": "exact_plus_header",
+        "wire_bytes_per_frame": 512
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "bytes_per_s"
+      }
+    },
+    "P19_direct_peer_window": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "peer_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 56000000000.0,
+          "cv_pct": 0.0226,
+          "n_samples": 24,
+          "p05": 50192246791.60906,
+          "p50": 50199970896.20523,
+          "p95": 50202219535.56033,
+          "p99": 50202337411.92403,
+          "trimmed_cv_pct": 0.005,
+          "trimmed_mean": 50199303582.23894
+        },
+        "status_sync_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.0203,
+          "n_samples": 24,
+          "p05": 2069.294231,
+          "p50": 2070.152899,
+          "p95": 2070.665476,
+          "p99": 2071.019064,
+          "trimmed_cv_pct": 0.0116,
+          "trimmed_mean": 2070.135681
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "measurement_scope": "UB pair. 32 AIVs pushing 32 MiB 8 times, separate 32-byte round trip for 1024 rounds.",
+        "token_payload_bytes_per_frame": 480,
+        "token_wire_bytes_per_frame": 512,
+        "transport": "a5_ub_shmem_mte"
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "bytes_per_s"
+      }
+    },
+    "P20_host_dma_sync": {
+      "evidence_id": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "metrics": {
+        "eager_d2h_sync_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0,
+          "cv_pct": 0.4287,
+          "n_samples": 24,
+          "p05": 11698.039062,
+          "p50": 11767.304688,
+          "p95": 11855.171875,
+          "p99": 11880.150781,
+          "trimmed_cv_pct": 0.3102,
+          "trimmed_mean": 11767.847656
+        },
+        "host_d2h_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 64000000000.0,
+          "cv_pct": 0.0173,
+          "n_samples": 24,
+          "p05": 50295567312.5597,
+          "p50": 50315730535.47696,
+          "p95": 50318335422.127464,
+          "p99": 50321522967.230934,
+          "trimmed_cv_pct": 0.0145,
+          "trimmed_mean": 50312575406.12551
+        },
+        "host_h2d_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 64000000000.0,
+          "cv_pct": 0.3746,
+          "n_samples": 24,
+          "p05": 49845592220.37271,
+          "p50": 50312351151.215,
+          "p95": 50313389875.86362,
+          "p99": 50313444016.55492,
+          "trimmed_cv_pct": 0.3212,
+          "trimmed_mean": 50246159267.13078
+        },
+        "host_rc_d2h_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 400000000000.0
+        },
+        "host_rc_h2d_bytes_per_s": {
+          "bound_kind": "rate_upper",
+          "certified_upper_capacity": 400000000000.0
+        },
+        "pageable_d2h_startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "pageable_dma_startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "pageable_h2d_startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "pinned_d2h_startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "pinned_dma_startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        },
+        "pinned_h2d_startup_ns": {
+          "bound_kind": "latency_lower",
+          "certified_upper_capacity": 0.0
+        }
+      },
+      "modes": {},
+      "parameters": {
+        "contention_scope": "root_complex",
+        "measurement_scope": "Pinned 64 MiB transfers and synchronous four-byte D2H on one device."
+      },
+      "status": "calibrated",
+      "units": {
+        "latency": "ns",
+        "rate": "bytes_per_s"
+      }
+    }
+  },
+  "provenance": {
+    "calibrated": true,
+    "campaign_id": "camp-0bed85da656b",
+    "capture_uri": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+    "collected_utc": "2026-12-22T09:22:43Z",
+    "driver_version": "25.6.rc3.1",
+    "endpoint_alias": "ep-1d8559e275df",
+    "env_fingerprint_id": "6665f3d54b3391c08e7aafe80d1048f29eae700d7f7f35d78675a1c821a74ad7",
+    "fit_capture_uris": [
+      "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1"
+    ],
+    "fitted_cells": [
+      "P01_datacopy",
+      "P02_load_data",
+      "P03_fixpipe",
+      "P04_mte3_store",
+      "P05_l2_residency_reuse",
+      "P06_mmad",
+      "P07_vec_alu",
+      "P08_vec_sfu",
+      "P09_vec_reduce_cast",
+      "P10_sort_topk",
+      "P11_simt",
+      "P12_intracore_flag",
+      "P13_crosscore_sync",
+      "P14_mutex_block_mmad",
+      "P15_rts_stars",
+      "P16_multistream_core_control",
+      "P17_aicpu_metadata_launch",
+      "P18_hccl_collective_band",
+      "P19_direct_peer_window",
+      "P20_host_dma_sync"
+    ],
+    "fitted_metrics": [
+      "P01_datacopy.hbm_read_bytes_per_s",
+      "P01_datacopy.hbm_write_bytes_per_s",
+      "P01_datacopy.mte2_aic_hit_bytes_per_s_per_core",
+      "P01_datacopy.mte2_aiv_hit_bytes_per_s_per_core",
+      "P02_load_data.l1_to_l0a_bytes_per_s_per_aic",
+      "P02_load_data.l1_to_l0a_transpose_bytes_per_s_per_aic",
+      "P02_load_data.l1_to_l0b_bytes_per_s_per_aic",
+      "P02_load_data.l1_to_l0b_transpose_bytes_per_s_per_aic",
+      "P03_fixpipe.fixpipe_in_bytes_per_s_per_aic",
+      "P03_fixpipe.fixpipe_out_bytes_per_s_per_aic",
+      "P04_mte3_store.mte3_store_bytes_per_s_per_aiv",
+      "P05_l2_residency_reuse.l2_die_bytes_per_s",
+      "P06_mmad.bf16.cube_only_rate",
+      "P06_mmad.fp16.cube_only_rate",
+      "P06_mmad.fp32.cube_only_rate",
+      "P06_mmad.fp8_e4m3.cube_only_rate",
+      "P06_mmad.fp8_e5m2.cube_only_rate",
+      "P06_mmad.hf32.cube_only_rate",
+      "P06_mmad.int8.cube_only_rate",
+      "P07_vec_alu.vec_alu_ops_per_s_per_aiv",
+      "P08_vec_sfu.vec_sfu_ops_per_s_per_aiv",
+      "P09_vec_reduce_cast.cast_bytes_per_s_per_aiv",
+      "P10_sort_topk.sort_elems_per_s_per_aiv",
+      "P11_simt.simt_warp_instructions_per_s_per_aiv",
+      "P11_simt.syncthreads_ns",
+      "P12_intracore_flag.flag_m_fix_ns",
+      "P12_intracore_flag.flag_mte2_v_ns",
+      "P13_crosscore_sync.mode0_aiv_barrier_ns",
+      "P13_crosscore_sync.mode2_paired_ns",
+      "P14_mutex_block_mmad.mutex_overhead_ns",
+      "P14_mutex_block_mmad.mutex_xpipe_handoff_ns",
+      "P15_rts_stars.host_submit_burst_ns",
+      "P15_rts_stars.host_submit_ns",
+      "P15_rts_stars.issue_interval_ns",
+      "P15_rts_stars.npugraph_issue_ns",
+      "P16_multistream_core_control.set_limit_ns",
+      "P16_multistream_core_control.stream_event_ns",
+      "P17_aicpu_metadata_launch.aicpu_base_ns",
+      "P18_hccl_collective_band.d2d_intra_node.link_bytes_per_s",
+      "P18_hccl_collective_band.d2d_intra_node.startup_ns",
+      "P19_direct_peer_window.peer_bytes_per_s",
+      "P19_direct_peer_window.status_sync_ns",
+      "P20_host_dma_sync.eager_d2h_sync_ns",
+      "P20_host_dma_sync.host_d2h_bytes_per_s",
+      "P20_host_dma_sync.host_h2d_bytes_per_s"
+    ],
+    "ini_sha256": "bde43d58d2f2472ac48b6698d2e048190854e795b65e5f6e6914a1eff85697a4",
+    "packaged_prior_bands": [],
+    "packaged_prior_unavailable_reason": "primitive_table_sku_unknown_or_ambiguous:Ascend950DT_9572",
+    "probe_sha256": "6665f3d54b3391c08e7aafe80d1048f29eae700d7f7f35d78675a1c821a74ad7",
+    "sample_file_sha256": [
+      "3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1"
+    ],
+    "silicon_fingerprint": {
+      "aic_count": 28,
+      "aiv_count": 56,
+      "calibration_clock_mhz": 1650,
+      "hbm_gib": 96,
+      "l0a_bytes": 65536,
+      "l0b_bytes": 65536,
+      "l0c_bytes": 262144,
+      "l1_bytes": 524288,
+      "l2_bytes": 134217728,
+      "ub_bytes": 253952
+    }
+  },
+  "schema_version": "mindie-l0-primitives/1",
+  "sku": "Ascend950DT_9572"
+}

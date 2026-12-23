@@ -22,6 +22,8 @@ from math import ceil, floor, lcm
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast, get_args
 
+from mindie_agent.contracts.ascend_identity import resolve_ascend_sku
+
 from .calibration import CalibrationOverlay, OverlaySource, resolve_overlay
 
 Compute = Literal[
@@ -187,6 +189,11 @@ def _verified(sku: str) -> tuple[str, _Table, _Primitives]:
     names = [s for s in tables if s.partition("_")[0] == sku]
     if len(names) == 1:
         sku = names[0]
+    elif len(names) > 1:
+        # A family name may select only the default declared by the shared SKU registry.
+        resolved = resolve_ascend_sku(sku)
+        if resolved is not None and resolved[0] in names:
+            sku = resolved[0]
     matches = [t for t in tables.values() if sku in t["compatible_skus"]]
     if len(matches) != 1:
         raise ValueError(f"expected an unambiguous primitive SKU, got {sku!r}")

@@ -124,6 +124,24 @@
       "unmeasured_primitive_count": 2,
       "unsupported_primitive_count": 2
     },
+    "Ascend950DT_9572": {
+      "arch_preset": "npu_arch_3510",
+      "calibrated": true,
+      "calibrated_primitive_count": 20,
+      "cann_version": "9.2.1",
+      "capture_uri": "capture://ep-1d8559e275df/camp-0bed85da656b/3fde3f88dc3c22eabcbb19eb03ca95e9336c398d26c7b1bd33171c66e5d56bc1",
+      "compatible_skus": [
+        "Ascend950DT_9572"
+      ],
+      "envelope_sha256": "bf3dc85fb97870129996149f74213800a8e2bf9dcad1dfc66f5fa25cfc3eb284",
+      "file": "arch35_a5_950dt_9572.json",
+      "ini_sha256": "bde43d58d2f2472ac48b6698d2e048190854e795b65e5f6e6914a1eff85697a4",
+      "sha256": "1fef176e93b0023d9528a6b3e27537647aaaaf903f4f64a3aabeb31d543b2bca",
+      "sku": "Ascend950DT_9572",
+      "total_primitives": 20,
+      "unmeasured_primitive_count": 0,
+      "unsupported_primitive_count": 0
+    },
     "Ascend950DT_9582": {
       "arch_preset": "npu_arch_3510",
       "calibrated": true,

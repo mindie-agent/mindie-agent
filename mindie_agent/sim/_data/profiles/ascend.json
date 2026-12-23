@@ -16098,5 +16098,1332 @@
       }
     },
     "num_nics": 1
+  },
+  "Ascend950DT_9572": {
+    "device": {
+      "memory_bytes": 103079215104,
+      "compute_peaks": {
+        "fp8_e4m3": 756940800000000.0,
+        "fp8_e5m2": 756940800000000.0,
+        "int8": 756940800000000.0,
+        "bf16": 378470400000000.0,
+        "fp16": 378470400000000.0,
+        "fp32": 23654400000000.0,
+        "hf32": 189235200000000.0,
+        "hifloat8": 756940800000000.0,
+        "mxfp8": 756940800000000.0,
+        "fp4_e2m1": 1513881600000000.0,
+        "mxfp4": 1513881600000000.0
+      },
+      "rates": {
+        "hbm": 4000000000000.0,
+        "vector": 5913600000000.0,
+        "mte1": 11827200000000.0,
+        "mte2_aic": 4620000000000.0,
+        "mte2_aiv": 9240000000000.0,
+        "fixpipe": 5913600000000.0,
+        "mte3": 7392000000000.0,
+        "reg_data_writes": 184800000000.0,
+        "reg_ub_accesses": 184800000000.0,
+        "reg_ub_stores": 92400000000.0,
+        "reg_alu_lanes": 11827200000000.0,
+        "reg_special_lanes": 5913600000000.0,
+        "reg_reduce_lanes": 5913600000000.0,
+        "reg_shuffle_lanes": 5913600000000.0,
+        "l2": 11827200000000.0
+      },
+      "service_modes": {
+        "mte1_l1_ub": {
+          "resource": "mte1",
+          "rate": 5913600000000.0
+        },
+        "ub_copy": {
+          "resource": "vector",
+          "rate": 23654400000000.0
+        },
+        "reg_issue_slots": {
+          "resource": "vector",
+          "rate": 184800000000.0
+        },
+        "mte1_l0a": {
+          "resource": "mte1",
+          "rate": 11827200000000.0
+        },
+        "mte1_l0b": {
+          "resource": "mte1",
+          "rate": 11827200000000.0
+        },
+        "mte2_aic_l2": {
+          "resource": "mte2_aic",
+          "rate": 4620000000000.0
+        },
+        "mte2_aic_dram": {
+          "resource": "mte2_aic",
+          "rate": 2639000000000.0
+        },
+        "mte2_aiv_l2": {
+          "resource": "mte2_aiv",
+          "rate": 9240000000000.0
+        },
+        "mte2_aiv_dram": {
+          "resource": "mte2_aiv",
+          "rate": 3326400000000.0
+        },
+        "hbm_atomic_rmw": {
+          "resource": "hbm",
+          "rate": 4000000000000.0
+        },
+        "mte1_l0b_transpose": {
+          "resource": "mte1",
+          "rate": 11827200000000.0
+        },
+        "mte3_ub_l1": {
+          "resource": "mte3",
+          "rate": 11827200000000.0
+        },
+        "mte3_ub_gm": {
+          "resource": "mte3",
+          "rate": 7392000000000.0
+        }
+      },
+      "buffers": {
+        "l1": 524288,
+        "l0a": 65536,
+        "l0b": 65536,
+        "l0c": 262144,
+        "ub": 253952,
+        "l2": 134217728
+      },
+      "compute_units": 28,
+      "launch_us": 0,
+      "resource_units": {
+        "vector": 56,
+        "mte1": 28,
+        "mte2_aic": 28,
+        "mte2_aiv": 56,
+        "fixpipe": 28,
+        "mte3": 56,
+        "reg_data_writes": 56,
+        "reg_ub_accesses": 56,
+        "reg_ub_stores": 56,
+        "reg_alu_lanes": 56,
+        "reg_special_lanes": 56,
+        "reg_reduce_lanes": 56,
+        "reg_shuffle_lanes": 56,
+        "l2": 1
+      },
+      "buffer_units": {
+        "l1": 28,
+        "l0a": 28,
+        "l0b": 28,
+        "l0c": 28,
+        "ub": 56,
+        "l2": 1
+      },
+      "compute_arch": {
+        "preset": "npu_arch_3510",
+        "instruction_services": {
+          "pipe_v_lanes": {
+            "unit": "lanes",
+            "owner_axis": "vector",
+            "per_owner_rate": 105600000000.0,
+            "provenance": {
+              "kind": "ascend_a5_reg_pipe_v_lane",
+              "architecture": "A5/arch3510",
+              "source": "asc-devkit reg_vector_compute_interface_theoretical_perf_summary.md",
+              "sha256": "5bcad7b9043fbbed",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc",
+              "scope": "A5 REG PIPE_V/AIV shared lane port: 64 lanes/cycle/AIV at 1.65GHz; op weights encode Duplicate64, Sub32, Abs64, Mins64, Reduce64",
+              "excludes": [
+                "A2/A3 table rows",
+                "independent per-op capacity",
+                "instruction issue"
+              ]
+            }
+          },
+          "pipe_v_issue": {
+            "unit": "instructions",
+            "owner_axis": "vector",
+            "per_owner_rate": 3300000000.0,
+            "provenance": {
+              "kind": "ascend_a5_reg_pipe_v_issue",
+              "architecture": "A5/arch3510",
+              "source": "asc-devkit reg_vector_compute_interface_instruction_single_dual_issue_summary.md",
+              "sha256": "ef02731ce5e726fd",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc",
+              "scope": "A5 REG PIPE_V/AIV shared issue: VBR/VSUB/VABS/VMINS dual-issue 2/cycle; source PIPE_V barriers order the four calls",
+              "excludes": [
+                "barrier latency",
+                "reduce instruction issue",
+                "independent per-op capacity"
+              ]
+            }
+          },
+          "ub_read_bytes": {
+            "unit": "bytes",
+            "owner_axis": "vector",
+            "per_owner_rate": 422400000000.0,
+            "provenance": {
+              "kind": "ascend_a5_ub_read_port",
+              "architecture": "A5/arch3510",
+              "source": "asc-devkit reg_vector_compute_interface_theoretical_perf_summary.md table1",
+              "sha256": "5bcad7b9043fbbed",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc",
+              "scope": "A5 UB b32 aligned LoadAlign 64 elements/cycle/AIV =256B/cycle/AIV at1.65GHz; shared read port across opcodes",
+              "excludes": [
+                "scalar GetValue issue",
+                "bank conflicts",
+                "A2/A3 rows"
+              ]
+            }
+          },
+          "ub_write_bytes": {
+            "unit": "bytes",
+            "owner_axis": "vector",
+            "per_owner_rate": 422400000000.0,
+            "provenance": {
+              "kind": "ascend_a5_ub_write_port",
+              "architecture": "A5/arch3510",
+              "source": "asc-devkit reg_vector_compute_interface_theoretical_perf_summary.md table2",
+              "sha256": "5bcad7b9043fbbed",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc",
+              "scope": "A5 UB b32 aligned StoreAlign 64 elements/cycle/AIV =256B/cycle/AIV at1.65GHz; shared write port across opcodes",
+              "excludes": [
+                "BF16 UB-to-GM scalar_store_issue",
+                "scalar SetValue issue",
+                "A2/A3 rows"
+              ]
+            }
+          },
+          "pipe_s_issue": {
+            "unit": "calls",
+            "owner_axis": "vector",
+            "clock_hz": 1650000000.0,
+            "cycles_per_unit": 1.0,
+            "provenance": {
+              "kind": "ascend_a5_pipe_s_issue",
+              "architecture": "A5/arch3510",
+              "source": "asc-devkit api_pipeline_type_summary.md:166 PIPE_S; vector_instruction_theoretical_perf_summary.md:59 table4 GetSFFValue CPI1",
+              "sha256": "f823bb9954a04c00",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc",
+              "scope": "A5 AIV PIPE_S shared scalar issue: one instruction per cycle at independent declared 1.65GHz clock; GetSFFValue U64->I64 uses this resource",
+              "excludes": [
+                "generic scalar ALU",
+                "UB scalar GetValue/SetValue",
+                "barrier/V_S latency"
+              ]
+            }
+          },
+          "get_sff_value_u64_i64": {
+            "unit": "calls",
+            "owner_axis": "vector",
+            "resource": "pipe_s_issue",
+            "clock_hz": 1650000000.0,
+            "cycles_per_unit": 1.0,
+            "provenance": {
+              "kind": "ascend_a5_typed_pipe_s_op",
+              "architecture": "A5/arch3510",
+              "source": "moe_distribute_combine_v2_a5_mte.h:982 ScalarGetSFFValue<0>(flagCompMask); vector_instruction_theoretical_perf_summary.md:59 table4 GetSFFValue U64->I64 CPI1; api_pipeline_type_summary.md:166 PIPE_S",
+              "sha256": "133aef717fce163e06f942c82ffb162e5cc0fe8d8e9c56fcbaaccd13afd63429",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc",
+              "scope": "exact A5 typed op; per active receive AIV owner; shares pipe_s_issue with other PIPE_S ops; 17 calls=10.303ns and 30 calls=18.182ns at1.65GHz before contention",
+              "excludes": [
+                "generic scalar_alu_issue price",
+                "non-PIPE_S scalar ops",
+                "A2/A3 tables"
+              ]
+            }
+          },
+          "gm_hbm_cacheline_128b": {
+            "unit": "cachelines",
+            "owner_axis": "vector",
+            "per_owner_rate": 558035714.2857143,
+            "provenance": {
+              "kind": "ascend_a5_hbm_128b_cacheline_transaction",
+              "architecture": "A5/arch3510",
+              "source": "128 B lines with Ascend950DT_9582 nominal HBM bandwidth distributed over 56 AIVs",
+              "sha256": "b5b8c28b0bec5b8f462b7e0dc58769c577abb264207e3265eb01487e93d0fbca",
+              "revision": "Ascend950DT_9581/9582 arch3510 profile + retained scalar-dma review 20261112",
+              "mode": "peak HBM 128B line throughput, equal per-AIV share; not scalar issue or response latency",
+              "scope": "Peak HBM throughput shared across 56 AIVs at 128 B per line; requires an independently supplied count of line transactions. Atomic RMW counts both read and write lines.",
+              "excludes": [
+                "scalar_gm_access call price",
+                "scalar_alu_issue price",
+                "GetSFFValue/PIPE_S 1.65GHz",
+                "BF16 scalar_store_issue queue",
+                "dependent pointer-chase response latency",
+                "queue depth/MLP/outstanding requests",
+                "L1/L2 hit rate or latency",
+                "A2/A3 rows"
+              ]
+            }
+          }
+        },
+        "representations": {
+          "fp4_e2m1": {
+            "bits": 4,
+            "roles": [
+              "storage",
+              "transfer",
+              "operand"
+            ],
+            "alignment_bytes": 1,
+            "provenance": {
+              "kind": "payload_format",
+              "architecture": "npu_arch_3510",
+              "basis": "MXFP4 E2M1 MmadMx operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          },
+          "mxfp4": {
+            "bits": 4,
+            "roles": [
+              "storage",
+              "transfer",
+              "operand"
+            ],
+            "alignment_bytes": 1,
+            "provenance": {
+              "kind": "payload_format",
+              "architecture": "npu_arch_3510",
+              "basis": "MXFP4 E2M1 MmadMx operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          },
+          "hifloat8": {
+            "bits": 8,
+            "roles": [
+              "storage",
+              "transfer",
+              "operand"
+            ],
+            "alignment_bytes": 1,
+            "provenance": {
+              "kind": "payload_format",
+              "architecture": "npu_arch_3510",
+              "basis": "HiFloat8 Mmad operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          },
+          "mxfp8": {
+            "bits": 8,
+            "roles": [
+              "storage",
+              "transfer",
+              "operand"
+            ],
+            "alignment_bytes": 1,
+            "provenance": {
+              "kind": "payload_format",
+              "architecture": "npu_arch_3510",
+              "basis": "MXFP8 MmadMx operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          }
+        },
+        "native_compute": {
+          "fp4_e2m1_x_fp4_e2m1_acc_fp32": {
+            "kind": "matrix",
+            "unit": "cube",
+            "operands": [
+              "fp4_e2m1"
+            ],
+            "accumulators": [
+              "fp32"
+            ],
+            "provenance": {
+              "kind": "native_matrix_mode",
+              "architecture": "npu_arch_3510",
+              "basis": "MXFP4 E2M1 MmadMx operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          },
+          "hifloat8_x_hifloat8_acc_fp32": {
+            "kind": "matrix",
+            "unit": "cube",
+            "operands": [
+              "hifloat8"
+            ],
+            "accumulators": [
+              "fp32"
+            ],
+            "provenance": {
+              "kind": "native_matrix_mode",
+              "architecture": "npu_arch_3510",
+              "basis": "HiFloat8 Mmad operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          },
+          "mxfp8_x_mxfp8_acc_fp32": {
+            "kind": "matrix",
+            "unit": "cube",
+            "operands": [
+              "mxfp8"
+            ],
+            "accumulators": [
+              "fp32"
+            ],
+            "provenance": {
+              "kind": "native_matrix_mode",
+              "architecture": "npu_arch_3510",
+              "basis": "MXFP8 MmadMx operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          },
+          "mxfp4_x_mxfp4_acc_fp32": {
+            "kind": "matrix",
+            "unit": "cube",
+            "operands": [
+              "mxfp4"
+            ],
+            "accumulators": [
+              "fp32"
+            ],
+            "provenance": {
+              "kind": "native_matrix_mode",
+              "architecture": "npu_arch_3510",
+              "basis": "MXFP4 E2M1 MmadMx operand",
+              "source": "asc-devkit/docs/zh/api/appendix/cube_instruction_theoretical_perf_summary.md",
+              "revision": "56500ea0dc219380f50f4a17ce73ef5264f830fc"
+            }
+          }
+        },
+        "clock_hz": 1650000000.0
+      },
+      "kernel_invocations": {
+        "vector": {
+          "startup_ms": 0.0,
+          "minimum_ms": 0.000877,
+          "provenance": {
+            "basis": "stream_saturated_event_median",
+            "boundary": "device_kernel_completion",
+            "source": "a5_live_silicon_benchmarks.json",
+            "scope": "Extrapolated from Ascend950DT_9582. RTS inclusive AIV completion minimum; not additive startup"
+          }
+        },
+        "cube": {
+          "startup_ms": 0.0,
+          "minimum_ms": 0.001237,
+          "provenance": {
+            "basis": "stream_saturated_event_median",
+            "boundary": "device_kernel_completion",
+            "source": "a5_live_silicon_benchmarks.json",
+            "scope": "Extrapolated from Ascend950DT_9582. RTS inclusive AIC completion minimum; not additive startup"
+          }
+        },
+        "empty_aic": {
+          "startup_ms": 0,
+          "minimum_ms": 0.000439,
+          "provenance": {
+            "basis": "conservative_empty_task_envelope",
+            "declared_on": "2026-10-30",
+            "boundary": "device_kernel_completion",
+            "observed_scope": "empty_aic, AI_CORE, BlockDim1, minimum across 500 calls on Ascend950DT_9582",
+            "observed_us": 0.439,
+            "source": "data/verification/a5-microbench-boundary-review-20261030.json",
+            "scope": "Extrapolated from Ascend950DT_9582. inclusive conservative completion envelope; no inference of useful-work setup or block-count dependence",
+            "excludes": [
+              "32MiB_weight_matmul_latency",
+              "host_submission",
+              "6_to_7us_matrix_residual",
+              "additive_startup"
+            ]
+          }
+        },
+        "norm": {
+          "startup_ms": 0.0,
+          "minimum_ms": 0.001387,
+          "provenance": {
+            "basis": "stream_saturated_event_median",
+            "boundary": "device_kernel_completion",
+            "source": "a5_live_silicon_benchmarks.json",
+            "scope": "Extrapolated from Ascend950DT_9582. RTS tiny norm inclusive completion minimum; not additive startup"
+          }
+        },
+        "mix": {
+          "minimum_ms": 0.001237,
+          "provenance": {
+            "basis": "max(cube.minimum_ms, vector.minimum_ms)",
+            "boundary": "device_kernel_completion",
+            "scope": "Extrapolated from Ascend950DT_9582. Inclusive coupled AIC and AIV completion floor"
+          }
+        }
+      },
+      "work_units": {
+        "scalar_store_issue": "stores"
+      },
+      "physical_mechanisms": {
+        "memory_hierarchy": {
+          "l2_capacity_bytes": 134217728,
+          "l2_effective_fraction": 1.0,
+          "cache_line_bytes": 128,
+          "write_allocate": true,
+          "provenance": {
+            "basis": "Nominal capacity from 9572 INI, inherited effective fraction",
+            "arch": "DAV_3510",
+            "clock_hz": 1650000000.0,
+            "l2_capacity_bytes": 134217728,
+            "l2_effective_fraction": 1.0,
+            "calibrated": false,
+            "source_sku": "Ascend950DT_9582"
+          }
+        },
+        "matrix": {
+          "base_tiles": [
+            [
+              128,
+              128
+            ],
+            [
+              128,
+              256
+            ],
+            [
+              256,
+              128
+            ],
+            [
+              256,
+              256
+            ]
+          ],
+          "refill_k_tiles": [
+            64,
+            128,
+            256
+          ],
+          "micro_tiles_by_dtype": {
+            "bf16": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                16
+              ]
+            ],
+            "fp16": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                16
+              ]
+            ],
+            "fp32": [
+              [
+                128,
+                128,
+                64
+              ],
+              [
+                64,
+                64,
+                64
+              ],
+              [
+                16,
+                16,
+                8
+              ]
+            ],
+            "int8": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                32
+              ]
+            ],
+            "fp8": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                32
+              ]
+            ],
+            "hf32": [
+              [
+                128,
+                128,
+                64
+              ],
+              [
+                64,
+                64,
+                64
+              ],
+              [
+                16,
+                16,
+                8
+              ]
+            ],
+            "fp4_e2m1": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                64
+              ]
+            ],
+            "mxfp4": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                64
+              ]
+            ],
+            "hifloat8": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                32
+              ]
+            ],
+            "mxfp8": [
+              [
+                128,
+                128,
+                128
+              ],
+              [
+                64,
+                64,
+                128
+              ],
+              [
+                16,
+                16,
+                32
+              ]
+            ]
+          },
+          "input_slots": 2,
+          "compute_slots": 2,
+          "split_k_candidates": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32
+          ],
+          "min_k_per_split": 64,
+          "swizzle_windows": [
+            [
+              1,
+              1
+            ],
+            [
+              2,
+              8
+            ],
+            [
+              4,
+              8
+            ]
+          ],
+          "supported_output_paths": [
+            "gm",
+            "l0c_to_ub",
+            "onchip_reduce"
+          ]
+        },
+        "attention": {
+          "query_tile": 128,
+          "page_block": 128,
+          "decode_max_q": 8,
+          "fia_min_keys_per_split": 1024,
+          "max_fia_kv_splits": 16,
+          "score_bytes": 4,
+          "online_softmax_exp_class": "special_lane"
+        },
+        "indexer": {
+          "query_tile": 64,
+          "heap_comparison_multiplier": 1,
+          "fused_score_topk": true,
+          "score_hbm_write_bytes": 0
+        },
+        "vector": {
+          "min_tile_bytes": 4096,
+          "double_buffer_slots": 2,
+          "norm_minimum_ms": 0.001387,
+          "vector_minimum_ms": 0.000877
+        },
+        "collective": {
+          "peer_effective_bytes_per_s": 47500000000.0,
+          "peer_peak_bytes_per_s": 56000000000.0,
+          "alpha_us": 2.25,
+          "hierarchical_inter_node_bytes_per_s": 50000000000.0,
+          "hierarchical_inter_node_alpha_us": 5.0
+        }
+      },
+      "root_complex_id": "rc0",
+      "simt_ub_carveout_bytes": 32768,
+      "subtile_wave": [
+        {
+          "native_mode": "bf16",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 16,
+          "independently_issuable_m": 16,
+          "owner_groups": 1
+        },
+        {
+          "native_mode": "fp16",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 16,
+          "independently_issuable_m": 16,
+          "owner_groups": 1
+        },
+        {
+          "native_mode": "fp8",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 32,
+          "independently_issuable_m": 16,
+          "owner_groups": 1
+        },
+        {
+          "native_mode": "int8",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 32,
+          "independently_issuable_m": 16,
+          "owner_groups": 1
+        },
+        {
+          "native_mode": "fp32",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 8,
+          "independently_issuable_m": 16,
+          "owner_groups": 1,
+          "cube_k": 1
+        },
+        {
+          "native_mode": "hf32",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 8,
+          "independently_issuable_m": 16,
+          "owner_groups": 1,
+          "cube_k": 8
+        },
+        {
+          "native_mode": "fp4_e2m1",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 64,
+          "independently_issuable_m": 16,
+          "owner_groups": 1,
+          "cube_k": 64
+        },
+        {
+          "native_mode": "mxfp4",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 64,
+          "independently_issuable_m": 16,
+          "owner_groups": 1,
+          "cube_k": 64
+        },
+        {
+          "native_mode": "hifloat8",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 32,
+          "independently_issuable_m": 16,
+          "owner_groups": 1,
+          "cube_k": 32
+        },
+        {
+          "native_mode": "mxfp8",
+          "tile_m": 16,
+          "tile_n": 16,
+          "tile_k": 32,
+          "independently_issuable_m": 16,
+          "owner_groups": 1,
+          "cube_k": 32
+        }
+      ],
+      "dispatch_sync": {
+        "stars": {
+          "queue_scope": "die",
+          "queue_depth": 64,
+          "lanes": 1,
+          "issue_interval_us": 0.0,
+          "first_issue_us": 0.0,
+          "release_policy": "descriptor_ready",
+          "evidence_id": "pending_raw_dispatch_trace"
+        },
+        "host_submit_service": "host",
+        "d2h_channel": "d2h",
+        "split_host_service": "host"
+      },
+      "hbm_rw_alpha": 1.297963,
+      "hbm_read_bytes_per_s": 4000000000000.0,
+      "hbm_write_bytes_per_s": 4000000000000.0,
+      "memory_access": {
+        "sector_bytes": 32,
+        "burst_turn_penalty": [],
+        "l2_line_bytes": 512,
+        "l2_sector_bytes": 128,
+        "hbm_burst_granule_bytes": 256,
+        "hbm_scatter_row_open_bytes": 2048
+      },
+      "aicpu_count": 7
+    },
+    "architecture": "A5",
+    "dies_per_package": 1,
+    "assumptions": {
+      "profile": "Ascend950DT_9572 observed geometry. The separate primitive table identifies measured metrics.",
+      "vector_issue": "one FP32 lane operation per cycle unless explicitly overridden",
+      "matrix_precision": "arch3510 ordinary FP32 MMAD has 16x16x1 parallelism; HF32 has 16x16x8. Both use storage k0=8. The caller declares inherited CTRL.HF32; nominal clock is 1.65 GHz.",
+      "launch_us": "host submission is undeclared, so launch_us=0 is the device-path baseline, not a measured host launch; runtime.submission.kernel_launch_ms or an explicit device.launch_us can declare host submission; an empty-task duration is not used as a host parameter",
+      "memory_path": "HBM ceiling, DRAM services, read/write penalty and L2 effective fraction inherited from Ascend950DT_9582.",
+      "onchip_transfer": "AIC MTE1 LoadData2DV2 uses the same 256 B/cycle port for ordinary operands and transposed L0B. AIV MTE3 has 128 B/cycle UB-to-L1 and 80 B/cycle UB-to-GM service. UB-to-UB copies use PIPE_V at 256 B/cycle per AIV.",
+      "register_capacity": "Pinned arch3510 Reg tables: at most two issue slots, two data-register writes, two UB accesses and one UB store per cycle. Single-issue calls occupy both slots. ALU/special lane capacity assumes ideal dual issue; reduce/shuffle single issue. Active masked lanes impose capacity bounds only; masked instruction service, dependency latency, compiler pairing and predicate-write ports remain uncharacterized. This is not a cycle-accurate instruction schedule.",
+      "kernel_invocations": "Device completion floors extrapolated from Ascend950DT_9582.",
+      "transfer_channels": "Only the UB topology was observed. Link and host transfer parameters inherited from Ascend950DT_9582."
+    },
+    "transfer_channels": {
+      "d2d_intra_package": {
+        "channel": "d2d_intra_package",
+        "protocol": "NONE_SINGLE_DIE",
+        "uni_peak_bw_gbps": null,
+        "bi_peak_bw_gbps": null,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": null,
+        "derived_bi_bw_gbps": null,
+        "bandwidth_provenance": "declared_peak",
+        "effective_uni_bw_gbps": null,
+        "effective_bi_bw_gbps": null,
+        "pageable_uni_bw_gbps": null,
+        "alpha_us": 0.0,
+        "transport_mode": "unavailable_single_die",
+        "channel_semantics": "none",
+        "notes": null,
+        "scope": "package"
+      },
+      "d2d_intra_node": {
+        "channel": "d2d_intra_node",
+        "protocol": "UB_DIRECT_K8_MESH",
+        "uni_peak_bw_gbps": 56.0,
+        "bi_peak_bw_gbps": 103.6,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": 47.5,
+        "derived_bi_bw_gbps": 95.0,
+        "bandwidth_provenance": "derived",
+        "effective_uni_bw_gbps": 47.5,
+        "effective_bi_bw_gbps": 95.0,
+        "pageable_uni_bw_gbps": null,
+        "alpha_us": 2.25,
+        "transport_mode": "direct_fabric",
+        "channel_semantics": "per_pair",
+        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair). Alpha is the nominal fabric hop. Keep the CCU_SCHED selector RTT separate from physical propagation. A P18 complete-collective measurement applies only to its captured operation, rank count and mode.",
+        "bw_utilization": 0.8482142857142857,
+        "scope": "node",
+        "rail_id": "ub_r0",
+        "protocol_bands": [
+          {
+            "collective": "all",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 0,
+            "payload_max_exclusive": 65537,
+            "algorithm": "mesh",
+            "protocol": "ub_mesh_small",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 4096,
+            "wire_bytes_per_frame": 4096,
+            "credit_bytes": 65536,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "all",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 65537,
+            "payload_max_exclusive": 2097152,
+            "algorithm": "mesh",
+            "protocol": "ub_mesh_mid",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 65536,
+            "wire_bytes_per_frame": 65536,
+            "credit_bytes": 524288,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "all",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 2097152,
+            "payload_max_exclusive": null,
+            "algorithm": "mesh",
+            "protocol": "ub_mesh_large",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 262144,
+            "wire_bytes_per_frame": 262144,
+            "credit_bytes": 2097152,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "alltoall",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 0,
+            "payload_max_exclusive": 65537,
+            "algorithm": "direct_mesh",
+            "protocol": "ub_mesh_small",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 4096,
+            "wire_bytes_per_frame": 4096,
+            "credit_bytes": 65536,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "alltoall",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 65537,
+            "payload_max_exclusive": 2097152,
+            "algorithm": "direct_mesh",
+            "protocol": "ub_mesh_mid",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 65536,
+            "wire_bytes_per_frame": 65536,
+            "credit_bytes": 524288,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "alltoall",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 2097152,
+            "payload_max_exclusive": null,
+            "algorithm": "direct_mesh",
+            "protocol": "ub_mesh_large",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 262144,
+            "wire_bytes_per_frame": 262144,
+            "credit_bytes": 2097152,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "alltoallv",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 0,
+            "payload_max_exclusive": 65537,
+            "algorithm": "direct_mesh",
+            "protocol": "ub_mesh_small",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 4096,
+            "wire_bytes_per_frame": 4096,
+            "credit_bytes": 65536,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "alltoallv",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 65537,
+            "payload_max_exclusive": 2097152,
+            "algorithm": "direct_mesh",
+            "protocol": "ub_mesh_mid",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 65536,
+            "wire_bytes_per_frame": 65536,
+            "credit_bytes": 524288,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          },
+          {
+            "collective": "alltoallv",
+            "stack_id": "default",
+            "topology_scope": "node",
+            "group_min": 2,
+            "group_max": 64,
+            "expansion_mode": "concurrent",
+            "payload_min_inclusive": 2097152,
+            "payload_max_exclusive": null,
+            "algorithm": "direct_mesh",
+            "protocol": "ub_mesh_large",
+            "startup_scope": "hop",
+            "startup_us": 2.25,
+            "payload_bytes_per_frame": 262144,
+            "wire_bytes_per_frame": 262144,
+            "credit_bytes": 2097152,
+            "evidence_id": "a5-cann93/ub_mesh_k8"
+          }
+        ],
+        "mesh_contention_factor": 0.87,
+        "mesh_contention_min_ranks": 4,
+        "device_startup_base_us": 10.5,
+        "device_startup_p2p_us": 9.5,
+        "device_startup_per_log2w_us": 2.0,
+        "device_startup_log2w_min_ranks": 4,
+        "node_peak_bw_gbps": 392.0,
+        "node_effective_uni_bw_gbps": 332.5,
+        "peer_links": 7
+      },
+      "d2d_inter_node": {
+        "channel": "d2d_inter_node",
+        "protocol": "RoCEv2_400G",
+        "uni_peak_bw_gbps": 50.0,
+        "bi_peak_bw_gbps": 90.0,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": null,
+        "derived_bi_bw_gbps": null,
+        "bandwidth_provenance": "declared_peak",
+        "effective_uni_bw_gbps": 50.0,
+        "effective_bi_bw_gbps": 90.0,
+        "pageable_uni_bw_gbps": null,
+        "alpha_us": 5.0,
+        "transport_mode": "roce_rdma",
+        "channel_semantics": "switched",
+        "notes": null,
+        "scope": "cross_node",
+        "rail_id": "roce_r0",
+        "switch_id": "tor_sw0",
+        "protocol_bands": [
+          {
+            "collective": "all",
+            "stack_id": "default",
+            "topology_scope": "cross_node",
+            "group_min": 2,
+            "group_max": 8192,
+            "expansion_mode": "ring",
+            "payload_min_inclusive": 0,
+            "payload_max_exclusive": 65537,
+            "algorithm": "ring",
+            "protocol": "roce_small",
+            "startup_scope": "hop",
+            "startup_us": 5.0,
+            "payload_bytes_per_frame": 4096,
+            "wire_bytes_per_frame": 4096,
+            "credit_bytes": 65536,
+            "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#roce"
+          },
+          {
+            "collective": "all",
+            "stack_id": "default",
+            "topology_scope": "cross_node",
+            "group_min": 2,
+            "group_max": 8192,
+            "expansion_mode": "ring",
+            "payload_min_inclusive": 65537,
+            "payload_max_exclusive": 2097152,
+            "algorithm": "ring",
+            "protocol": "roce_mid",
+            "startup_scope": "hop",
+            "startup_us": 5.0,
+            "payload_bytes_per_frame": 65536,
+            "wire_bytes_per_frame": 65536,
+            "credit_bytes": 524288,
+            "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#roce"
+          },
+          {
+            "collective": "all",
+            "stack_id": "default",
+            "topology_scope": "cross_node",
+            "group_min": 2,
+            "group_max": 8192,
+            "expansion_mode": "ring",
+            "payload_min_inclusive": 2097152,
+            "payload_max_exclusive": null,
+            "algorithm": "ring",
+            "protocol": "roce_large",
+            "startup_scope": "hop",
+            "startup_us": 5.0,
+            "payload_bytes_per_frame": 262144,
+            "wire_bytes_per_frame": 262144,
+            "credit_bytes": 2097152,
+            "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#roce"
+          }
+        ]
+      },
+      "h2d": {
+        "channel": "h2d",
+        "protocol": "PCIe_Gen5x16",
+        "uni_peak_bw_gbps": 64.0,
+        "bi_peak_bw_gbps": 128.0,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": 46.7,
+        "derived_bi_bw_gbps": null,
+        "bandwidth_provenance": "derived",
+        "effective_uni_bw_gbps": 46.7,
+        "effective_bi_bw_gbps": null,
+        "pageable_uni_bw_gbps": 20.0,
+        "alpha_us": 20.6,
+        "transport_mode": "pcie_dma",
+        "channel_semantics": "direct",
+        "notes": "Vol. 8 \u00a77.1, 9582 P20 pinned large-payload DMA.",
+        "scope": "host",
+        "root_complex_id": "rc0",
+        "node_peak_bw_gbps": 400.0,
+        "solo_effective_uni_bw_gbps": 46.7
+      },
+      "d2h": {
+        "channel": "d2h",
+        "protocol": "PCIe_Gen5x16",
+        "uni_peak_bw_gbps": 64.0,
+        "bi_peak_bw_gbps": 128.0,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": 48.4,
+        "derived_bi_bw_gbps": null,
+        "bandwidth_provenance": "derived",
+        "effective_uni_bw_gbps": 48.4,
+        "effective_bi_bw_gbps": null,
+        "pageable_uni_bw_gbps": 20.0,
+        "alpha_us": 20.8,
+        "transport_mode": "pcie_dma",
+        "channel_semantics": "direct",
+        "notes": "Vol. 8 \u00a77.1, 9582 P20 pinned large-payload DMA.",
+        "scope": "host",
+        "root_complex_id": "rc0",
+        "node_peak_bw_gbps": 400.0,
+        "solo_effective_uni_bw_gbps": 48.4
+      },
+      "rh2d": {
+        "channel": "rh2d",
+        "protocol": "RemoteHost_to_NPU",
+        "uni_peak_bw_gbps": 50.0,
+        "bi_peak_bw_gbps": 80.0,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": null,
+        "derived_bi_bw_gbps": null,
+        "bandwidth_provenance": "declared_peak",
+        "effective_uni_bw_gbps": 50.0,
+        "effective_bi_bw_gbps": 80.0,
+        "pageable_uni_bw_gbps": null,
+        "alpha_us": 6.5,
+        "transport_mode": "auto",
+        "channel_semantics": "switched",
+        "notes": "Supports direct_rdma (RNIC->RoCE->NPU) or host_staged (Network->LocalHost->PCIe H2D)",
+        "scope": "cross_node"
+      },
+      "rd2h": {
+        "channel": "rd2h",
+        "protocol": "NPU_to_RemoteHost",
+        "uni_peak_bw_gbps": 50.0,
+        "bi_peak_bw_gbps": 80.0,
+        "calibrated_uni_bw_gbps": null,
+        "calibrated_bi_bw_gbps": null,
+        "derived_uni_bw_gbps": null,
+        "derived_bi_bw_gbps": null,
+        "bandwidth_provenance": "declared_peak",
+        "effective_uni_bw_gbps": 50.0,
+        "effective_bi_bw_gbps": 80.0,
+        "pageable_uni_bw_gbps": null,
+        "alpha_us": 6.5,
+        "transport_mode": "auto",
+        "channel_semantics": "switched",
+        "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
+        "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "UB_SUPERPOD",
+        "uni_peak_bw_gbps": 800.0,
+        "effective_uni_bw_gbps": 680.0,
+        "bandwidth_provenance": "derived",
+        "alpha_us": 4.5,
+        "transport_mode": "ub_optical",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "ub_pod_r0",
+        "switch_id": "ub_pod_sw0",
+        "domain_max_ranks": 8192
+      }
+    },
+    "source": {
+      "revision": "d141b68",
+      "module": "mindie_sim/sku_profile.py",
+      "declaration": {
+        "arch_family": "A5",
+        "short_soc_version": "Ascend950",
+        "npu_arch": "3510",
+        "dies_per_package": 1,
+        "aic_count_per_die": 28,
+        "aiv_count_per_die": 56,
+        "configured_clock_mhz": 1650.0,
+        "platform_config_hbm_mib": 98304.0,
+        "l2_capacity_mib": 128.0,
+        "hbm_peak_bw_gbps": 4000.0,
+        "vec_execution_bytes_per_cycle_per_aiv": 256,
+        "vector_fp32_lane_ops_per_s_per_die": 5913600000000.0,
+        "vector_fp32_fma_tflops_per_die": 11.8272,
+        "vector_fp16_lane_ops_per_s_per_die": 11827200000000.0,
+        "vector_fp16_fma_tflops_per_die": 23.6544,
+        "cann_fused_mul_add_fp32_tflops_per_die": 11.8272,
+        "cann_fused_mul_add_fp16_tflops_per_die": 23.6544,
+        "cann_ini_nominal_version": "9.2.1",
+        "aicpu_count_per_die": 7
+      },
+      "onchip_rates": "data/observations/sources/arch3510-physical-services/manifest.json",
+      "pipeline": {
+        "status": "nominal_analytical_not_measured",
+        "clock_hz": 1650000000.0,
+        "fields": {
+          "vector": {
+            "rate_ops_per_s": 5913600000000.0,
+            "units": 56,
+            "ops_per_cycle_per_aiv": 64,
+            "vec_execution_bytes_per_cycle_per_aiv": 256,
+            "vector_fp32_lane_ops_per_s_per_die": 5913600000000.0,
+            "vector_fp32_fma_tflops_per_die": 11.8272,
+            "vector_fp16_lane_ops_per_s_per_die": 11827200000000.0,
+            "vector_fp16_fma_tflops_per_die": 23.6544,
+            "cann_fused_mul_add_fp32_tflops_per_die": 11.8272,
+            "cann_fused_mul_add_fp16_tflops_per_die": 23.6544,
+            "basis": "64 FP32 single-instruction lane-ops/cycle * AIV * clock (official CANN npu_arch_3510 256 B/cycle / 4 B FP32); FP32 FMA or FP16/BF16 128-lane rate (reg_alu_lanes) is 2x (128 ops/cycle/AIV), and FP16/BF16 FMA peak is 4x (256 FLOPs/cycle/AIV)"
+          },
+          "hbm_atomic_rmw": {
+            "rate_bytes_per_s": 4000000000000.0,
+            "basis": "One logical byte requires a read and a write. The slower directional HBM port bounds the payload."
+          },
+          "mte1_l0b_transpose": {
+            "rate_bytes_per_s": 11827200000000.0,
+            "basis": "Arch35 L0B transpose and ordinary LoadData share the physical L0B port (P02)."
+          }
+        }
+      },
+      "hbm_rw_alpha_provenance": {
+        "calibrated": false,
+        "source_sku": "Ascend950DT_9582",
+        "basis": "Inherited DT controller estimate"
+      },
+      "calibration": {
+        "calibrated": false,
+        "rate_provenance": "declared_nominal",
+        "source_sku": "Ascend950DT_9572",
+        "anchor_sku": "Ascend950DT_9582"
+      },
+      "soc_probe": {
+        "soc_name": "Ascend950DT_9572",
+        "cann_version": "9.2.1",
+        "driver_version": "25.6.rc3.1",
+        "ini_sha256": "bde43d58d2f2472ac48b6698d2e048190854e795b65e5f6e6914a1eff85697a4",
+        "probe_sha256": "6665f3d54b3391c08e7aafe80d1048f29eae700d7f7f35d78675a1c821a74ad7",
+        "template_sku": "Ascend950DT_9582",
+        "packaging_assumption": "one compute die per single-chip NPU, one rank per NPU"
+      }
+    },
+    "num_nics": 1,
+    "ranks_per_node": 8,
+    "physical_ranks_per_node": 8
   }
 }

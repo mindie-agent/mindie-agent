@@ -67,12 +67,14 @@ from mindie_agent.sim.spec.types import (
 SKU_A2: Final[str] = "Ascend910B4"
 SKU_A3_9362: Final[str] = "Ascend910_9362"
 SKU_A3_9382: Final[str] = "Ascend910_9382"
+SKU_A5_DT_9572: Final[str] = "Ascend950DT_9572"
 SKU_A5_DT: Final[str] = "Ascend950DT_9582"
 SKU_A5_PR: Final[str] = "Ascend950PR_9579"
 
 MANIFEST_SKUS: Final[tuple[tuple[str, str], ...]] = (
     (SKU_A3_9362, "A3"),
     (SKU_A3_9382, "A3"),
+    (SKU_A5_DT_9572, "A5"),
     (SKU_A5_DT, "A5"),
     (SKU_A5_PR, "A5"),
     (SKU_A2, "A2"),

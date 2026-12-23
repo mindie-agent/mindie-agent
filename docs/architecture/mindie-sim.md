@@ -57,6 +57,10 @@ flowchart LR
 - **主机侧 PCIe / Root Complex 卸载建模**：针对权重预取、KV 池化卸载与 `Engram` 词表访存，`prediction/offload/policy.py` 独立追踪单 Die 主机 DMA 速率与共享 `RootComplexKey` 总线带宽上限，区分双工 `H2D` / `D2H` 物理峰值与校准服务速率。
 - **Engram 与 PLE 表的驻留位置**由 `opt.engram_cpu_offload` 统一决定。显式 `true` 将表和配套尺度放在主机内存，`false` 将它们放在设备 HBM。门控和投影始终保留在设备上。省略时，Sim 对 BF16 表和主机 FP8 表沿用主机查表，对设备 INT8 和 MXFP8 表沿用设备查表。`predict` 和 `sweep` 用同一策略核算每卡权重及 HBM 余量。
 
+使用 `Ascend950DT_9572` 指定 28 个 AIC、56 个 AIV、7 个 AI CPU、96 GiB HBM 和 128 MiB L2 的设备。通用别名 `950dt` 仍指向 `Ascend950DT_9582`。`_data/profiles/ascend.json` 保存标称规格，部分带宽和时延假设沿用 9582。`_data/primitives/manifest.json` 将 9572 单独映射到 `arch35_a5_950dt_9572.json`。查看 `provenance.fitted_metrics` 可核对通过校验的实测指标。20 类原语均有通过校验的指标。覆盖范围按类别统计，具体精度模式和消息规模需分别核对。P15 区分预排队的小算子和图内任务。P17 采用图内 4×4 FP32 SVD 作为 AI CPU 开销的代理。P18 使用同机双卡 BF16 AllGather 的 1 至 32 MiB 样本拟合，小消息不在适用范围内。八卡 AllToAll 单独测量，未参与拟合。
+
+在仓库根目录运行 `python3 -m pytest -q tests/sim/test_9572.py`，即可用 `tests/sim/fixtures/ascend950dt_9572/` 中的脱敏样本复算 43 个直接测量指标和 2 个通信拟合参数。双卡 AllGather 采用每个消息尺寸 24 轮计时的中位数拟合。独立验证使用 1.5、3、6、12、24 MiB 五个尺寸，仅验证该通信路径。
+
 ### 2.2 四级物理互联与精确分片集合通信
 
 分布式通信建模覆盖昇腾集群完整的四级物理拓扑：封装内双 Die 互联（`SIO`）、节点内高速互联（`HCCS` / `HCCS_SW` / PCIe）、超节点直连网络（`SuperPoD` / UB-Direct）以及跨机 RDMA 网络（`RoCE`）：

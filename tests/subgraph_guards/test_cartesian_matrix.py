@@ -37,6 +37,7 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 from mindie_agent.sim.model_catalog import CONFIG_DIR, load_model
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
+from mindie_agent.sim.primitives.loader import load_manifest
 from mindie_agent.sim.primitives.tilelang import load_tilelang_calibration
 from mindie_agent.sim.resolve import STACK_PROFILE_RULES, TRAIT_IMPLEMENTATION_RULES
 from mindie_agent.sim.schema.common import ModelingError, UnsupportedDcpError
@@ -212,7 +213,8 @@ def _assert_memory_invariants(case: sim.Case, *, is_dit: bool) -> Memory:
 # ---------------------------------------------------------------------------
 @pytest.mark.case_timeout(20)
 def test_cartesian_registry_completeness_abi_and_tilelang_overlay() -> None:
-    assert len(ALL_SKUS) == 5
+    assert len(ALL_SKUS) == len(SKU_TO_ARCH)
+    assert set(SKU_TO_ARCH) == set(load_manifest()["tables"])
     assert len(ascend_profiles()) >= 6
     assert len(ALL_MODELS) >= 46
     assert len(CURATED_CHECKPOINTS) >= 71

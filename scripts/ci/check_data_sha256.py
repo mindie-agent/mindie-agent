@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSET_ROOTS = ("mindie_agent/sim/", "mindie_agent/profiler/")
-BASELINE_ASSET_COUNT = 79
+BASELINE_ASSET_COUNT = 80
 _MISMATCH_PATH_RE = re.compile(r"(?:asset seal mismatch at|Delta base digest mismatch at)\s+(\S+)")
 
 
