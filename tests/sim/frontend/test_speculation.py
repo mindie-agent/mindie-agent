@@ -76,6 +76,8 @@ from mindie_agent.sim.schema.model_types import (
 )
 from mindie_agent.sim.schema.workload import SYNTHETIC_EAGLE3_GQA_PROVENANCE
 from mindie_agent.sim.spec.types import ExpertOverrides
+from tests.profiler.live_npu_bench_support import require_live_npu, visible_live_phy_ids
+from tests.sim._support.modes import live_npu_enabled
 
 
 def _collect_nodes(
@@ -1083,3 +1085,119 @@ def test_w2g_glm52_mtp1_captured_accept_and_a5_dsv32_fp8_spec3_qsfa() -> None:
     ops0 = dsv32_comp.physical_plan.kernels_by_rank[0][1]
     assert sum(1 for op in ops0 if op.abi_binding.aclnn_symbol == "aclnnKvQuantSparseFlashAttentionVllm") == 7
     assert sum(1 for op in ops0 if op.abi_binding.aclnn_symbol == "aclnnFusedInferAttentionScore") == 0
+
+
+@pytest.mark.parametrize(("anchor", "width"), [(Slot.empty(), 6), (Slot.of(True), 5), (Slot.of(False), 6)])
+def test_shared_kv_dspark_query_width(anchor: Slot[bool], width: int) -> None:
+    """Query rows follow anchor sampling while KV context consumes all verified positions."""
+    spec = sim.SimulationSpec(
+        model="deepseek-v4.1-flash",
+        hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
+        parallel=sim.ParallelSpec(tp=1, dp=8, ep=8),
+        speculation=sim.SpeculationSpec(method="dspark", proposal_tokens=5),
+        workload=sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=16),
+        admission_tier="counterfactual_hypothesis",
+    )
+    sc = sim.resolve_scenario(spec)
+    aux = sc.model_spec.auxiliary.value
+    draft = replace(aux.dspark.value, sample_from_anchor=anchor)
+    assert draft.uses_block_vocab_embedding
+    sc = replace(sc, model_spec=replace(sc.model_spec, auxiliary=Slot.of(replace(aux, dspark=Slot.of(draft)))))
+    step, ctx = _build_replica_ctx(sc, sim.VerifyRequest(bs=2, ctx=1024, proposal_tokens=5, accepted_tokens=3))
+    assert step.verify_width == 6
+    builder = LogicalGraphBuilder(prefix="", layer_idx=-1, role="decode", stage=0, requests=ctx.request_ids)
+    logits = builder.matmul(
+        builder.input("h", (ctx.logit_rows, sc.model_spec.hidden_size), DTypeCode.BF16),
+        weight_shape=(sc.model_spec.vocab_size, sc.model_spec.hidden_size), transpose_b=True, name="lm_head",
+    )
+    nodes = {n.op_id: n for n in emit_speculative_accept_and_draft(ctx, logits, ExplainAccumulator())}
+    assert nodes["draft0.s0.l0.q_a"].logical_inputs[0].shape[0] == len(ctx.views) * width
+    assert nodes["draft0.l0.context_kv_norm"].logical_inputs[0].shape[0] == len(ctx.views) * 6
+    expected_head_rows = len(ctx.views) * (5 if anchor.value_or(False) else 1)
+    assert nodes["draft0.lm_head"].logical_inputs[0].shape[0] == expected_head_rows
+    for pos in range(5):
+        assert nodes[f"draft0.markov_gemm_{pos}"].logical_inputs[0].shape[0] == len(ctx.views)
+    base_rows = [node.logical_outputs[0].shape[0] for name, node in nodes.items() if name.startswith("draft0.markov_base_")]
+    assert base_rows == ([len(ctx.views)] * 5 if anchor.value_or(False) else [])
+
+
+@pytest.mark.parametrize("layers", [2, 4])
+def test_shared_mx_dspark_physical_contracts(layers: int) -> None:
+    """Exercise the verify and block passes with independent query and context widths."""
+    spec = sim.SimulationSpec(
+        model="deepseek-v4.1-flash",
+        hardware=sim.HardwareTarget(sku="Ascend950DT_9582", num_devices=8),
+        parallel=sim.ParallelSpec(tp=1, dp=8, ep=8),
+        speculation=sim.SpeculationSpec(method="dspark", proposal_tokens=5, acceptance_length=4),
+        opt=sim.OptimizationSpec(quant="mxfp8_mxfp4", kv_cache_dtype="fp8_e4m3",
+                                 fused_mc2=3, graph_capture="full_decode_only",
+                                 cudagraph_capture_sizes=(2, 10, 12), engram_cpu_offload=True),
+        expert=ExpertOverrides(layers=layers),
+        workload=sim.WorkloadSpec(block_size=128, max_model_len=8192, max_num_seqs=16),
+        admission_tier="counterfactual_hypothesis",
+    )
+    sc = sim.resolve_scenario(spec)
+    aux = sc.model_spec.auxiliary.value
+    draft = replace(aux.dspark.value, sample_from_anchor=Slot.of(True), kv_dtype="fp8_e4m3")
+    sc = replace(sc, model_spec=replace(sc.model_spec, auxiliary=Slot.of(replace(aux, dspark=Slot.of(draft)))))
+    step = sim.resolve_step(sc, sim.VerifyRequest(bs=2, ctx=1024, proposal_tokens=5, accepted_tokens=3))
+    compiled = sim.compile_step(step)
+    compiled.physical_plan.validate_executable_abis()
+    for _, kernels in compiled.physical_plan.kernels_by_rank:
+        ops = {k.occurrence_key[-1]: k for k in kernels}
+        names = list(ops)
+        assert names.index("s0.l0.unpack") < names.index("s0.l1.engram_apply") < names.index("s0.l1.attention.hc_mix")
+        assert sum(k.abi_binding.aclnn_symbol == "aclnnMegaMoe" for k in kernels) == layers + 3
+        for prefix, depth, rows, top_k, experts in (("s0", layers, 12, 6, 384), ("draft0.s0", 3, 10, 3, 128)):
+            for index in range(depth):
+                base = f"{prefix}.l{index}"
+                moe = ops[f"{base}.unpack"]
+                assert (moe.spec.tokens, moe.spec.top_k, moe.spec.fused_mc2_mode) == (rows, top_k, 3)
+                route = moe.spec.routing.value
+                assert (route.num_logical_experts, route.global_routed_tokens) == (experts, rows * 8 * top_k)
+                weights = {p.port_name: p.dtype for p in moe.input_ports}
+                for suffix in ("1", "2"):
+                    assert weights["weight" + suffix] == DTypeCode.FP4_E2M1
+                    assert weights["shared_weight" + suffix] == DTypeCode.FP8_E4M3
+                assert f"{base}.join" not in ops and f"{base}.o_proj" not in ops
+                assert f"{base}.wo_a" in ops and f"{base}.wo_b" in ops
+                assert ops[f"{base}.attn"].spec.query_tokens == rows
+                assert ops[f"{base}.attn"].spec.kv_dtype == DTypeCode.FP8_E4M3
+        for i in range(5):
+            for role, symbol in (("nan", "aclnnNeTensor"), ("mask", "aclnnInplaceMaskedFillScalar"),
+                                 ("argmax", "aclnnArgMax")):
+                assert ops[f"draft0.markov_{role}_{i}"].abi_binding.aclnn_symbol == symbol
+        for name in ("context_features", "context_wkv_proj"):
+            assert ops[f"draft0.{name}"].abi_binding.aclnn_symbol == "aclnnQuantMatmulV5"
+    for _, nodes in compiled.verified_program.graph.nodes_by_rank:
+        graph = {n.op_id: n for n in nodes}
+        for name in ("context_features", "context_wkv_proj"):
+            # RMSNorm may fuse with dynamic MX quantization.
+            projection = graph[f"draft0.{name}"]
+            quant = graph[projection.data_deps[0]]
+            assert any(o.shape[0] == 12 and o.dtype == DTypeCode.FP8_E4M3 for o in quant.logical_outputs)
+            assert any(o.dtype == DTypeCode.FP8_E8M0 for o in quant.logical_outputs)
+        for i in range(1, 5):
+            assert f"draft0.markov_argmax_{i - 1}" in graph[f"draft0.markov_lookup_{i}"].data_deps
+        states = [(a.input_state.state_id.value, a.input_state.version, a.output_state.version)
+                  for node in nodes if node.op_id.startswith("draft0.") for a in node.state_aliases]
+        assert states == [(f"draft.s0.l{i}.local_window_kv", v, v + 1) for v in range(2) for i in range(3)]
+
+
+@pytest.mark.live_npu
+@pytest.mark.case_timeout(60)
+@pytest.mark.skipif(not live_npu_enabled(), reason="requires an assigned live NPU")
+def test_live_block_markov_sampling_depends_on_previous_token() -> None:
+    """A NaN must not win the first position or influence the next lookup."""
+    visible_live_phy_ids()
+    torch, _ = require_live_npu()
+    device = torch.device("npu", torch.npu.current_device())
+    scores = torch.tensor([[float("nan"), 2, 1], [1, 0, 2]], dtype=torch.bfloat16, device=device)
+    bias = torch.tensor([[0, 0, 0], [0, 0, 3], [3, 0, 0]], dtype=torch.bfloat16, device=device)
+    token = torch.zeros(2, device=device, dtype=torch.int64)
+    selected = []
+    for position in range(2):
+        logits = (scores if position == 0 else torch.zeros_like(scores)) + bias.index_select(0, token)
+        token = logits.masked_fill(torch.ne(logits, logits), torch.finfo(logits.dtype).min).argmax(dim=-1)
+        selected.append(token)
+    assert torch.stack(selected, dim=1).cpu().tolist() == [[1, 2], [2, 0]]

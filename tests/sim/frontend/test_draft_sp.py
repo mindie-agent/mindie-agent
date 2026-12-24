@@ -12,9 +12,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import mindie_agent.sim as sim
 import pytest
 from mindie_agent.sim.ir.logical_graph import LogicalModelGraph
+from mindie_agent.sim.ir.total_values import Slot
 
 pytestmark = pytest.mark.tier0
 
@@ -127,3 +130,22 @@ def test_mtp_megamoe_shared_members_follow_sp_local_rows(batch: int) -> None:
         for name in ("gate_up", "swiglu", "down"):
             member = members[f"draft0.s0.l0.shared.{name}"]
             assert member.logical_inputs[0].shape[0] == member.logical_outputs[0].shape[0] == local_rows
+
+
+def test_dspark_anchor_keeps_padded_tp_embedding_collective_consistent() -> None:
+    """A seven-position DSpark query uses the eight-row capture bucket on TP4."""
+    spec = _dspark()
+    spec = replace(spec, speculation=replace(spec.speculation, proposal_tokens=7))
+    sc = sim.resolve_scenario(spec, enforce_production_admission=False)
+    aux = sc.model_spec.auxiliary.value
+    draft = replace(aux.dspark.value, sample_from_anchor=Slot.of(True))
+    aux = replace(aux, dspark=Slot.of(draft))
+    sc = replace(sc, model_spec=replace(sc.model_spec, auxiliary=Slot.of(aux)))
+    compiled = sim.compile_step(sim.resolve_step(sc, sim.DecodeRequest(bs=1, ctx=512)))
+    assert compiled.physical_plan is not None and compiled.verified_program is not None
+    compiled.physical_plan.validate_executable_abis()
+    assert compiled.physical_plan.verify_work_conservation().value.is_clean
+    ops = {n.op_id: n for n in compiled.verified_program.graph.nodes_by_rank[0][1]}
+    assert ops["draft0.embedding"].logical_outputs[0].shape == (8, 5120)
+    assert ops["draft0.embedding_allreduce"].logical_outputs[0].shape == (8, 5120)
+    assert ops["draft0.s0.l0.attention.sp_gather_trim"].logical_outputs[0].shape == (7, 5120)

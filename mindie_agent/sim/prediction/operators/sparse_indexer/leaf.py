@@ -113,6 +113,7 @@ from .index_traffic import (
     _FLOPS_PER_TERAFLOP,
     _INDEX_BYTES,
     _MERGE_BUFFERS,
+    _QLI_SCORE_BYTES,
     _SCORE_INDEX_BYTES,
     _SCORE_PORT_NAMES,
     _SORT32_WIDTH,
@@ -141,6 +142,7 @@ from .index_traffic import (
 )
 from .lightning import (
     ARCH35_V1_RADIX_PASSES,
+    DSL_RADIX_PASSES,
     TRITON_POOL_SCORE,
     _arch22_lightning,
     _arch35_lightning,
@@ -174,6 +176,17 @@ ARCH22_TOPK_LIMIT = V1_TOPK_LIMIT
 LIGHTNING_ABI = cann_symbols.LightningIndexer
 QLI_V2_ABI = cann_symbols.QuantLightningIndexerV2
 _LI_HEAD_WIDTH = 128
+_DSL_MX_HEADS = 32
+_DSL_WEIGHTED_RELU_OPS = 3  # One max and a multiply-add per head.
+# Packaged 32-head QLI uses an M192 query tile. This is independent
+# of the proposal count. QSLI gathers a separate candidate list per query.
+_DSL_QLI_QUERY_ROWS = 6
+_DSL_QLI_PANEL = 256
+_DSL_QSLI_PANEL = 512
+_DSL_QSLI_STAGING_DEPTH = 4
+_DSL_CANDIDATE_ROWS = 8
+_DSL_RADIX_TRUNK = 16384
+_DSL_MX_GROUP = 32
 _QLI_ARCH22_REDUCTION_HEADS = 64
 SLOT_INDEX_BYTES = 8
 
@@ -784,6 +797,79 @@ def bind_quant_indexer_reduction(
     return replace(spec, quant_v2_reduction=Slot.of(reduction))
 
 
+def _packed_candidate_score(
+    op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, arch: DieMicroarchSpec, scan: _Scan,
+    *, filtered: bool,
+) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta, tuple[tuple[ComputePrecision, float], ...]]:
+    """Packed QliFusedKernel / QsliFusedKernel: BF16 handoff and uint16 radix keys."""
+    die, sector = op.occurrence_key[2], arch.l2_sector_bytes
+    heads, width = spec.index_heads, spec.index_dim
+    panel = _DSL_QSLI_PANEL if filtered else _DSL_QLI_PANEL
+    group = 1 if filtered else _DSL_QLI_QUERY_ROWS
+    candidate_k = next((p.logical_shape[-1] for p in op.output_ports if p.port_name == "candidate_block_indices"), 0)
+    cells = key_rows = block_scores = selection = 0
+    for queries, end in scan.spans:
+        for start in range(0, queries, group):
+            count = min(group, queries - start)
+            rows = 0
+            # Dense QLI shares a K panel across the query tile. Sparse lists
+            # can differ for every query, even within one verify request.
+            for offset in range(count):
+                visible = end - queries + start + offset + 1 if spec.causal else end
+                rows = min(spec.scanned_rows, max(0, visible) // spec.compress_ratio)
+                selection += _radix_topk_ops(rows, spec.topk_items, _DSL_RADIX_TRUNK, radix_passes=DSL_RADIX_PASSES)
+                if candidate_k:
+                    blocks = _ceil_div(rows, _DSL_CANDIDATE_ROWS)
+                    block_scores += blocks
+                    selection += _radix_topk_ops(blocks, candidate_k, _DSL_RADIX_TRUNK, radix_passes=DSL_RADIX_PASSES)
+            key_rows += rows
+            cells += count * align_up(rows, panel)
+    packed = _payload_bytes(width, spec.cache_dtype)
+    scale = _ceil_div(width, _DSL_MX_GROUP)
+    key_bytes = key_rows * (packed + scale)
+    # Explicit exponent ports are already present. Do not add inline scales again.
+    reads = tuple(access for port in op.input_ports
+                  if port.port_name not in {"folded_cache", "k", "k_descale"} and not port.onchip_ub_resident
+                  for access in _access(die, "read", port.physical_bytes, sector,
+                                        cube=port.port_name in {"q", "index_scales"},
+                                        operand_port=Slot.of(PortName(port.port_name))))
+    ring = 0
+    if filtered:
+        reads += _access(die, "read", key_bytes, sector, operand_port=_operand_port(op.input_ports, "folded_cache"))
+        ring = min(key_bytes, arch.aic_count * _DSL_QSLI_STAGING_DEPTH * panel * (packed + scale))
+        hit = key_bytes if ring + sum(a.aligned_bytes for a in reads) <= _l2_residency_bytes(arch) else 0
+        reads += _access(die, "write", key_bytes, sector, hit=hit)
+        reads += _access(die, "read", key_bytes, sector, hit=hit, cube=True)
+    else:
+        for name, size in (("k", packed), ("k_descale", scale)):
+            reads += _access(die, "read", key_rows * size, sector, cube=True, operand_port=_operand_port(op.input_ports, name))
+    # The cube and vector exchange double-buffered QK panels. The two
+    # selectors start after the GM score stores, including block maxima.
+    precision = _precision(spec.query_dtype)
+    score_bytes = (scan.pairs + block_scores) * _QLI_SCORE_BYTES
+    score_stride = align_up(scan.largest, panel)
+    if candidate_k:
+        score_stride += score_stride // _DSL_CANDIDATE_ROWS
+    workspace = arch.aic_count * group * score_stride * _QLI_SCORE_BYTES
+    reduction = cells * heads * _DSL_WEIGHTED_RELU_OPS + (scan.pairs - block_scores if candidate_k else 0)
+    score = LeafStageSpec(
+        "packed_score", ResourceWorkTerms(
+            aic_flops=((precision, 2 * cells * heads * width),),
+            fixpipe_bytes=_bytes(cells, heads, DTypeCode.BF16),
+            mte1_bytes=(spec.query_tokens * heads + key_rows) * (packed + scale),
+            aiv_ops_by_dtype=(("bf16", reduction),),
+        ), hbm_accesses=(*reads, *_access(die, "write", score_bytes, sector)),
+    )
+    writes = tuple(access for port in op.output_ports if not port.onchip_ub_resident
+                   for access in _access(die, "write", port.physical_bytes, sector,
+                                         operand_port=Slot.of(PortName(port.port_name))))
+    select = LeafStageSpec("packed_radix_select", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", selection),)),
+                           hbm_accesses=(*_access(die, "read", score_bytes, sector), *writes))
+    return (score, select), MemoryFootprintDelta(workspace_peak_bytes=ring + workspace), (
+        (precision, 2 * scan.pairs * heads * width),
+    )
+
+
 def _score(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHardwareEnv,
            arch: DieMicroarchSpec) -> tuple[tuple[LeafStageSpec, ...], MemoryFootprintDelta,
                                             tuple[tuple[ComputePrecision, float], ...]]:
@@ -803,6 +889,12 @@ def _score(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHard
         QLI_V2_ABI, cann_symbols.CANN_QUANT_LIGHTNING_INDEXER_V2_ARCH35,
         cann_symbols.LightningIndexerV2, "VllmAscendQuantLightningIndexerV2", "bf16_lightning_indexer_v2",
     }
+    # A packed MX query with just the index result dispatches to QLI V2.
+    # Candidate producers have additional outputs and need the block-selection kernel.
+    if (implementation == PACKAGED_QUANT_LIGHTNING_INDEXER and arch.has_l0c_to_ub
+            and spec.query_dtype == spec.cache_dtype == DTypeCode.MXFP4
+            and tuple(port.port_name for port in op.output_ports) == ("sparse_indices",)):
+        v2 = True
     native = (fused and not msa and spec.topk_items > 0 and _SHARDED not in flags
               and (v2 or implementation == LIGHTNING_ABI) and arch.has_l0c_to_ub)
     if ((spec.quant_v2_reduction.present and arch.has_l0c_to_ub)
@@ -830,6 +922,13 @@ def _score(op: PhysicalKernelOp, spec: SparseIndexerKernelSpec, hw: ResolvedHard
     scan = _scan(spec, _SHARDED in flags, l2_bytes, key_row, sector, arch.aiv_count, 0 if streaming else sort_tile)
     if native:
         return _arch35_lightning(op, spec, hw, arch, scan, v2=v2)
+    if (arch.has_l0c_to_ub and fused and _SHARDED not in flags and spec.index_heads == _DSL_MX_HEADS
+            and spec.index_dim == _LI_HEAD_WIDTH and spec.query_dtype == spec.cache_dtype == DTypeCode.MXFP4
+            and spec.layout_key == "PA_BBND" and not spec.return_values):
+        filtered = implementation == PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER
+        if filtered or (implementation == PACKAGED_QUANT_LIGHTNING_INDEXER
+                        and any(p.port_name == "candidate_block_indices" for p in op.output_ports)):
+            return _packed_candidate_score(op, spec, arch, scan, filtered=filtered)
     heads = spec.index_heads
     head_tiles = align_up(heads, 16)
     k_tile = 64 if precision in {"mxfp4", "fp4_e2m1", "int4"} else 32 if query_row == spec.index_dim else 16

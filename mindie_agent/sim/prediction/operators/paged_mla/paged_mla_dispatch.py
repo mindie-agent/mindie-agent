@@ -479,7 +479,18 @@ def _cache_rows(spec: AttentionKernelSpec, mla: MlaParams, op: PhysicalKernelOp)
         row = ceil(mla.kv_lora_rank * dtype_bytes(dtype))
         return _CacheRows(row, row, scale_bytes, resident=resident)
     if abi in _MIXED_SPARSE:
-        if "mqsmla_dsl_544_320" in op.abi_binding.active_feature_flags:
+        # The packed cache writer exposes the complete FP4 row, including
+        # BF16 scales, even when the external wrapper has a CANN ABI name.
+        packed_pair = (
+            spec.paged.present and spec.paged.value.is_mqsmla_packed and dtype in _FP8
+            and spec.kv_layout == "PA_BBND" and mla.kv_lora_rank == _MLA_LATENT_HEAD_DIM
+            and any(port.dtype in _FP8 and port.logical_shape == (spec.query_tokens, mla.kv_lora_rank)
+                    for port in op.input_ports)
+            and any(port.dtype == DTypeCode.UINT8
+                    and port.logical_shape == (spec.query_tokens, _MQSMLA_DSL_CMP_SLOT_BYTES)
+                    for port in op.input_ports)
+        )
+        if packed_pair or "mqsmla_dsl_544_320" in op.abi_binding.active_feature_flags:
             return _CacheRows(
                 _MQSMLA_DSL_ORI_SLOT_BYTES, _MQSMLA_DSL_CMP_SLOT_BYTES, scale_bytes, mla.kv_lora_rank,
                 resident=resident, primary_dequant_width=mla.kv_lora_rank, secondary_dequant_width=mla.kv_lora_rank,
@@ -1390,7 +1401,10 @@ def _paged_placement(launch: _PagedLaunch, operands: _PagedOperands) -> _PagedPl
         copy_bps *= schedule.kv_lanes / used_aics
     if copy_bps:
         caps += (PipeCapTerm(gather_pipe, copy_bps / 1_000, rate_scope="chip_total"),)
-    local_flash = abi in _SPARSE_FLASH | _DENSE_FLASH
+    local_flash = abi in _SPARSE_FLASH | _DENSE_FLASH or (
+        launch.arch35 and mixed and cache.secondary == _MQSMLA_DSL_CMP_SLOT_BYTES
+        and schedule is not None and not work.is_split_g
+    )
     use_mode4 = launch.arch35 and (local_flash or is_qsfa or mixed or is_smla)
     mode4_band = hw.primitive_band("P13_crosscore_sync", "mode4_intra_block_ns") if use_mode4 else None
     if mode4_band is not None and mode4_band.found:
@@ -1632,7 +1646,14 @@ def _publish_cache(
     inputs_live = sum(bank.aligned for bank in work.banks) + operands.q_bytes
     elem_int = ceil(dtype_bytes(precision))
     kv_pub_bytes = ceil(work.total_real_keys * work.qk_width * dtype_bytes(precision))
-    if launch.mx and placement.schedule:
+    if launch.mixed and placement.local_flash:
+        # MqsmlaKernel._vec0_body publishes dequantized KV to a three-slot
+        # cross-core L1 ring. QK and PV consume the same slot before reuse.
+        publish_kv_stages = (LeafStageSpec(
+            "publish_kv", ResourceWorkTerms(mte3_bytes=kv_pub_bytes),
+            placement=(PipePlacement("mte3", active_aivs),), latency_ms=handoff,
+        ),)
+    elif launch.mx and placement.schedule:
         publish_kv_stages = (LeafStageSpec(
             "publish_kv", ResourceWorkTerms(mte3_bytes=kv_pub_bytes * _div_up(spec.num_q_heads, _ARCH35_QSFA_M_TILE)),
             placement=(PipePlacement("mte3", active_aivs),), latency_ms=handoff,

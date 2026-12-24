@@ -1286,9 +1286,14 @@ def emit_mqsmla_dual_bank_cache(
     win_dtype = DTypeCode.FP8_E4M3 if use_a5_mqsmla_dsl else (qprof.act_dtype if (qprof.is_turboquant and not is_a5) else qprof.kv_dtype)
     cmp_dtype = DTypeCode.INT4 if qprof.is_turboquant else (DTypeCode.FP4_E2M1 if use_a5_mqsmla_dsl else qprof.kv_dtype)
 
-    win_state_id = StateHandleId(f"{ctx.prefix}.local_window_kv")
-    builder.declare_state(win_state_id, "local_window_kv", initial_version=0, native_layer_id=Slot.of(ctx.layer_idx))
-    win_pool = BufferName(f"{ctx.prefix}.mqsmla_window_pool")
+    if ctx.draft_window_version.present:
+        win_state_id = StateHandleId(f"draft.s{ctx.stage}.l{ctx.layer_idx}.local_window_kv")
+        win_pool = BufferName(f"draft.l{ctx.layer_idx}.mqsmla_window_pool")
+    else:
+        win_state_id = StateHandleId(f"{ctx.prefix}.local_window_kv")
+        win_pool = BufferName(f"{ctx.prefix}.mqsmla_window_pool")
+    builder.declare_state(win_state_id, "local_window_kv", initial_version=ctx.draft_window_version.value_or(0),
+                          native_layer_id=Slot.of(ctx.layer_idx))
     win_alias = builder.advance_state_alias(win_state_id, alias_kind="paged_slot_scatter", backing_pool_id=Slot.of(win_pool))
     win_write = make_paged_kv_geom(seq_lens=rctx.q_lens, num_blocks=rctx.kv_pool_num_blocks, block_size=rctx.block_size, head_dim=kv_lora, dtype=win_dtype, pool_id=win_pool, access_mode="write")
     win_rep = CacheRepresentation(region="window", dtype=win_dtype, group_size=Slot.of(_MQSMLA_WINDOW_GROUP) if win_dtype == DTypeCode.FP8_E4M3 else EMPTY_SLOT, packed_elements=Slot.of(1), scale_dtype=Slot.of(DTypeCode.BF16) if win_dtype == DTypeCode.FP8_E4M3 else EMPTY_SLOT)

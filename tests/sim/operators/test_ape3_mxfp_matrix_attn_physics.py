@@ -20,6 +20,8 @@ from math import ceil, prod
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import (
+    PACKAGED_QUANT_LIGHTNING_INDEXER,
+    PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER,
     SCATTER_PA_KV_CACHE,
     SHARDED_QUANT_INDEXER_ABI,
     SHARDED_QUANT_INDEXER_CANN_ALIAS,
@@ -1060,6 +1062,64 @@ def test_triton_pool_score_address_width_and_required_ports() -> None:
             _run(SPARSE_INDEXER_LEAF, replace(bound, output_ports=()))
 
 
+@pytest.mark.tier0
+@pytest.mark.parametrize("route", ["plain", "producer", "filtered"])
+def test_packed_indexer_routes_preserve_pairs_and_candidate_traffic(route: str) -> None:
+    rows, queries, heads = 16384, 6, 32
+    spec = SparseIndexerKernelSpec(
+        variant="lightning_indexer_fused_topk", batch_size=1, query_tokens=queries, scanned_rows=rows,
+        index_heads=heads, index_dim=128, query_dtype=D.MXFP4, cache_dtype=D.MXFP4, page_size=128,
+        topk_items=512, request_spans=((queries, rows + queries),), fused_topk=True, layout_key="PA_BBND",
+        head_weight_dtype=D.FP32,
+    )
+    inputs = (_tensor("q", (queries * heads, 128), D.FP4_E2M1),
+              _tensor("index_scales", (queries * heads, 4), D.FP8_E8M0), _tensor("w", (queries, heads), D.FP32))
+    outputs = (_tensor("sparse_indices", (queries, 512), D.INT32),)
+    candidate = (_tensor("candidate_block_indices", (queries, 1, 2048), D.INT32),
+                 _tensor("candidate_block_length", (queries, 1), D.INT32))
+    if route == "filtered":
+        impl = PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER
+        inputs += (_tensor("folded_cache", (2049, 1, 544), D.UINT8), *candidate)
+    else:
+        impl = PACKAGED_QUANT_LIGHTNING_INDEXER
+        inputs += (_tensor("k", (rows + queries, 128), D.FP4_E2M1), _tensor("k_descale", (rows + queries, 4), D.FP8_E8M0))
+        if route == "producer":
+            outputs += candidate
+    op = _op(SPARSE_INDEXER_LEAF, spec, impl, impl, inputs, outputs)
+    program, _ = _run(SPARSE_INDEXER_LEAF, op)
+    _check_traffic(program)
+    assert program.useful_flops.value == ((D.MXFP4, 2 * queries * rows * heads * 128),)
+    if route == "plain":
+        assert _stage(program, "quant_score_select").work.total_aic_flops > 0
+        return
+    assert _stage(program, "packed_score").work.fixpipe_bytes == queries * rows * heads * 2
+    assert _stage(program, "packed_radix_select").work.total_aiv_ops > 0
+    assert _logical(program, "candidate_block_indices") == queries * 2048 * 4
+    assert _logical(program, "candidate_block_length") == queries * 4
+    assert _logical(program, "index_scales") == queries * heads * 4
+    if route == "producer":
+        assert _logical(program, "k") == rows * 64
+        assert _logical(program, "k_descale") == rows * 4
+    else:
+        assert _logical(program, "folded_cache") == queries * rows * 68
+
+
+@pytest.mark.live_npu
+@pytest.mark.case_timeout(60)
+@pytest.mark.skipif(not live_npu_enabled(), reason="requires an assigned live NPU")
+def test_live_candidate_gathers_preserve_distinct_query_lists() -> None:
+    """Check the per-query gather and shared eight-row blocks on device."""
+    visible_live_phy_ids()
+    torch, _ = require_live_npu()
+    device = torch.device("npu", torch.npu.current_device())
+    blocks = torch.tensor([[3, 0], [1, 3]], dtype=torch.int32, device=device)
+    slots = (blocks.unsqueeze(-1) * 8 + torch.arange(8, dtype=torch.int32, device=device)).flatten(1)
+    cache = torch.arange(32, device=device, dtype=torch.float32).view(4, 8)
+    gathered = cache.flatten().index_select(0, slots.flatten()).view(2, 16)
+    assert torch.equal(gathered[0, :8], gathered[1, 8:])
+    assert gathered.sum(dim=1).cpu().tolist() == [248, 312]
+
+
 def _mx_index(
     length: int, heads: int = 64, queries: int = 1, topk: int = 512, *, paged: bool = True, page: int = 128,
 ) -> LeafExecutionProgram:
@@ -1207,6 +1267,55 @@ def test_gbsa_ragged_wave_prices_the_busiest_owner_and_publishes_each_pv() -> No
     assert next(c.max_rate for c in qk.caps if c.pipe == TransferPipe.AIC.value) * active == pytest.approx(expected_lanes)
     assert pv.work.fixpipe_bytes == 4 * 16 * 128 * 4
     assert _stage(program, "update_output").work.total_aiv_ops == (2 + 2 * 2) * 16 * 128
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize("packed", [True, False])
+def test_mixed_mla_cache_planes_and_cross_core_publication(packed: bool) -> None:
+    queries = 64
+    params = PagedAttentionParams(
+        ori_bank_tokens=128, cmp_bank_tokens=512, cmp_ratio=2, selected_tokens=Slot.of(512),
+        is_mqsmla_packed=True, page_counts=(5,) * queries,
+    )
+    spec = AttentionKernelSpec(
+        variant="mqsmla_v41", num_q_heads=64, sequences=((1, 640),) * queries, query_tokens=queries,
+        kv_dtype=D.FP8_E4M3, kv_layout="PA_BBND", mla=Slot.of(MlaParams(512)), paged=Slot.of(params),
+    )
+    inputs = (
+        _tensor("query", (queries, 64, 512)), _tensor("ori_kv", (queries, 512), D.FP8_E4M3),
+        _tensor("cmp_kv", (queries, 320 if packed else 608), D.UINT8),
+        _tensor("sparse_indices", (queries, 512), D.INT32),
+    )
+    op = _op(PAGED_MLA_LEAF, spec, "cann_mixed_quant_sparse_flash_mla", symbols.MixedQuantSparseFlashMla, inputs)
+    program, _ = _run(PAGED_MLA_LEAF, op)
+    _check_traffic(program)
+    assert _logical(program, "ori_kv") == queries * 128 * (544 if packed else 608)
+    assert _logical(program, "cmp_kv") == queries * 512 * (320 if packed else 608)
+    assert program.useful_flops.value == ((D.BF16, 2 * queries * 640 * 64 * (512 + 512)),)
+    if packed:
+        assert program.memory_delta.workspace_peak_bytes == 0
+        assert sum(s.work.mte3_bytes * n for s, n in program.stage_runs() if s.stage_id == "publish_kv") == queries * 640 * 512 * 2
+    else:
+        assert program.memory_delta.workspace_peak_bytes > 0
+
+
+@pytest.mark.live_npu
+@pytest.mark.case_timeout(60)
+@pytest.mark.skipif(not live_npu_enabled(), reason="requires an assigned live NPU")
+def test_live_mixed_mla_cache_planes_keep_separate_storage_strides() -> None:
+    """Gather the same logical slots from distinct packed cache planes."""
+    visible_live_phy_ids()
+    torch, _ = require_live_npu()
+    device = torch.device("npu", torch.npu.current_device())
+    ids = torch.tensor([3, 0, 2], dtype=torch.int32, device=device)
+    for payload, scale in ((512, 32), (256, 64)):
+        data = torch.zeros((4, payload), dtype=torch.uint8, device=device)
+        scales = torch.ones((4, scale), dtype=torch.uint8, device=device)
+        cache = torch.cat((data, scales), dim=1)
+        slots = cache.index_select(0, ids)
+        assert slots.stride(0) == payload + scale
+        assert slots.numel() * slots.element_size() == 3 * (payload + scale)
+        assert slots.cpu().sum().item() == 3 * scale
 
 
 def _compressed_attention(

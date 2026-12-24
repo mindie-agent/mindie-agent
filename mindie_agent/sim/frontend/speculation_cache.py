@@ -44,6 +44,7 @@ from mindie_agent.sim.ir.logical_graph import (
     StateHandleId,
 )
 from mindie_agent.sim.ir.op_contracts import (
+    CacheRepresentation,
     KvPortGeometry,
     OpPortContract,
     OpQuantContract,
@@ -84,6 +85,13 @@ from mindie_agent.sim.schema.model_types import (
 from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 from mindie_agent.sim.spec.overrides import is_set
 
+from .attn_mla_cache import (
+    _MQSMLA_WINDOW_GROUP,
+    _specialize_mqsmla_store_node,
+    resolve_mla_quant_profile,
+    specialize_quant_act_node,
+    specialize_quant_gemm_node,
+)
 from .attn_mla_indexer import build_mla_prolog_port_geometries
 from .common import (
     ReplicaBuildContext,
@@ -316,6 +324,53 @@ def advance_mla_cache(
     return builder.advance_state_alias(sid, alias_kind="paged_slot_scatter", backing_pool_id=Slot.of(pool))
 
 
+def shared_mx_block(ctx: ReplicaBuildContext, draft: DraftSpec, layer: LayerPlan) -> bool:
+    """Use the shared checkpoint only for a declared, anchor-sampled MX block."""
+    return (
+        draft.kind == DraftKind.DSPARK and draft.uses_shared_compressed_context_kv
+        and draft.sample_from_anchor.value_or(False) and not draft.independent_context and not draft.weight_category
+        and layer.uses_latent_mqa and layer.o_groups > 0 and layer.o_lora_rank > 0
+        and ctx.model.quant.present and ctx.scenario.stack_policy_bundle.quant_cache.supports_a5_mxfp_composite
+        and resolve_mla_quant_profile(ctx, layer).is_mxfp8
+        and draft.kv_dtype == DTypeCode.FP8_E4M3 and ctx.kv_dtype == DTypeCode.FP8_E4M3
+    )
+
+
+def _context_linear(
+    em: DraftPassEmitter, ctx: ReplicaBuildContext, draft: DraftSpec, value: TensorValue,
+    width: int, capture: Slot[PhysicalCaptureDeclaration], name: str, *,
+    dependencies: tuple[NodeId, ...] = (), materialized: bool = False,
+) -> TensorValue:
+    """Both block-context projections consume the same checkpoint format as the query."""
+    b = em.builder
+    mx = bool(draft.layer_plans) and shared_mx_block(ctx, draft, draft.layer_plans[0])
+    x = value
+    if mx:
+        x = b.dynamic_mx_quant(value, name=f"{name}_mx_quant").payload
+        for dep in dependencies:
+            b.add_control_dep(x, dep)
+        em.flush(customize=lambda n: replace(specialize_quant_act_node(n), capture=capture), stamp_rows=False)
+    y = b.matmul(
+        x, weight_shape=(width, value.layout.shape[-1]), transpose_b=True, name=name, capture=capture,
+        control_deps=() if mx else dependencies,
+        weight_dtype=Slot.of(x.dtype) if mx else EMPTY_SLOT,
+        compute_dtype=Slot.of(x.dtype) if mx else EMPTY_SLOT,
+        output_dtype=Slot.of(value.dtype) if mx else EMPTY_SLOT,
+    )
+
+    def specialize(n: SsaOpSpec) -> SsaOpSpec:
+        if mx:
+            n = specialize_quant_gemm_node(n, resolve_mla_quant_profile(ctx, draft.layer_plans[0]), activation=x)
+        if materialized:
+            n = replace(n, execution=replace(n.execution, lowering=replace(
+                n.execution.lowering, context_projection_mode=Slot.of("draft_shared"),
+            )))
+        return n
+
+    em.flush(customize=specialize, stamp_rows=False)
+    return y
+
+
 def _emit_shared_compressed_context(
     em: DraftPassEmitter, ctx: ReplicaBuildContext, draft: DraftSpec, plan: SpeculativeExecutionPlan,
     hidden: TensorValue, lengths: tuple[int, ...], versions: list[int],
@@ -325,11 +380,9 @@ def _emit_shared_compressed_context(
     b = em.builder
     rows, hidden_width = hidden.layout.shape
     width = draft.kv_lora_rank or draft.kv_width
-    projected = b.matmul(
-        hidden, weight_shape=(len(draft.layer_plans) * width, hidden_width), transpose_b=True,
-        name="context_wkv_proj", capture=capture,
+    projected = _context_linear(
+        em, ctx, draft, hidden, len(draft.layer_plans) * width, capture, "context_wkv_proj",
     )
-    em.flush(stamp_rows=False)
     ready: tuple[NodeId, ...] = ()
     for idx, layer in enumerate(draft.layer_plans):
         if layer.kv_lora_rank and layer.kv_lora_rank != width:
@@ -388,14 +441,10 @@ def emit_context_bank(
         em.flush(customize=lambda n: bind_auxiliary_caller(n, ctx, sequence_parallel=False), stamp_rows=False)
     else:
         features = b.input(f"{call_id}_target_features", (feat_rows, in_width), draft_dtype)
-    projected = b.matmul(features, weight_shape=(d_hidden, in_width), transpose_b=True,
-                         control_deps=(prev_dep,), name="context_features", capture=feat_cap)
-    if materialized.present:
-        em.flush(customize=lambda n: replace(
-            n, execution=replace(n.execution, lowering=replace(
-                n.execution.lowering, context_projection_mode=Slot.of("draft_shared"),
-            )),
-        ), stamp_rows=False)
+    projected = _context_linear(
+        em, ctx, draft, features, d_hidden, feat_cap, "context_features",
+        dependencies=(prev_dep,), materialized=materialized.present,
+    )
     main_norm = b.norm(projected, kind="rmsnorm", capture=feat_cap, eps=eps, has_weight=True, name="main_norm").normed
     em.flush(stamp_rows=False)
     if draft.uses_shared_compressed_context_kv:
@@ -714,6 +763,21 @@ def emit_draft_mla_kv_store(
             em, kv_c, draft_dtype=draft_dtype, draft_tokens=draft_tokens, kv_lora=kv_lora, cap_decl=cap_decl,
         )
         row_bytes, output_dtype = Slot.of(packed_row_bytes), Slot.of(DTypeCode.INT8)
+    if is_win_cmp and kv_dt == DTypeCode.FP8_E4M3 and supports_a5_dyn:
+        rep = CacheRepresentation(
+            region="window", dtype=kv_dt, group_size=Slot.of(_MQSMLA_WINDOW_GROUP),
+            packed_elements=Slot.of(1), scale_dtype=Slot.of(DTypeCode.BF16),
+        )
+        kv_stored = b.cache_store(
+            store_in, kind="cache_store", cache_format=Slot.of(rep), cache_kind=Slot.of(store_cache_kind),
+            kv_plane_count=Slot.of(1), kv_layout="PA_BBND", output_dtype=Slot.of(kv_dt),
+            port_geometries=(PortFourLayerGeometry(store_port, "inout", kv_w_geom),),
+            state_aliases=(kv_alias,), name=name, capture=cap_decl, control_deps=control_deps,
+        )
+        em.flush(customize=lambda n: _specialize_mqsmla_store_node(
+            n, store_dtype=kv_dt, rows=draft_tokens, kv_lora=kv_lora, act_dtype=draft_dtype, is_a5=True,
+        ), native_layer=kv_alias.input_state.native_layer_id)
+        return kv_stored, None
     kv_stored = b.cache_store(
         store_in, kind="cache_store", cache_kind=Slot.of(store_cache_kind), kv_plane_count=Slot.of(1),
         kv_layout="PA_BBND", extra_inputs=kv_extra, row_bytes=row_bytes, output_dtype=output_dtype,

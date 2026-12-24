@@ -733,6 +733,12 @@ def _build_replica_graph(
         nodes.extend(ple_nodes)
         is_mhc = bool(plan.hyper_connections and plan.hc_mult > 1 and plan.hc_lowrank == 0)
         is_tgr = bool(plan.hyper_connections and plan.hc_lowrank > 0)
+        # Replicated latent-MQA mHC consumes the Engram-updated residual
+        # at the layer entrance, before the attention Pre mix.
+        engram_before_attention = is_mhc and plan.uses_latent_mqa and plan.engram
+        if engram_before_attention:
+            eng_nodes, hidden = _emit_layer_engram_ops(lctx, hidden, explain)
+            nodes.extend(eng_nodes)
         residual_in = hidden
         attn_in = hidden
         attn_hc_aux: tuple[TensorValue, TensorValue] | None = None
@@ -770,8 +776,9 @@ def _build_replica_graph(
         if is_mhc and attn_hc_aux is not None:
             hp_nodes, after_attn = _emit_mhc_post(lctx, attn_out, residual_in, attn_hc_aux, block="attention")
             nodes.extend(hp_nodes)
-            eng_nodes, after_attn = _emit_layer_engram_ops(lctx, after_attn, explain)
-            nodes.extend(eng_nodes)
+            if not engram_before_attention:
+                eng_nodes, after_attn = _emit_layer_engram_ops(lctx, after_attn, explain)
+                nodes.extend(eng_nodes)
             fpre_nodes, ffn_in, ffn_hc_aux = _emit_mhc_pre(lctx, after_attn, block="ffn")
             nodes.extend(fpre_nodes)
             ffn_lctx = lctx

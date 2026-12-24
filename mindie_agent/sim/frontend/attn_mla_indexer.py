@@ -30,6 +30,7 @@ from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import (
     PACKAGED_QUANT_LIGHTNING_INDEXER,
     PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER,
 )
+from mindie_agent.sim.catalog.cache import candidate_valid_rows
 from mindie_agent.sim.catalog.context_parallel import dcp_indexer_sharded
 from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
 from mindie_agent.sim.ir.bindings import BufferName, DTypeCode, NodeId, PortName
@@ -1312,6 +1313,13 @@ def _mx_indexer(
     if plan.candidate_filter:
         if plan.candidate_source_layer_id != owner or plan.candidate_block_size != MX_FOLD_ROWS:
             raise ModelingError("mx_index_filter_candidate_owner_or_block_mismatch")
+        if plan.candidate_topk_blocks <= 0:
+            raise ModelingError("mx_index_filter_requires_candidate_blocks")
+        # Runtime candidate lengths can be smaller than the declared capacity.
+        # Bound the scan only. The folded cache still addresses the full history.
+        spec = replace(spec, scanned_rows=candidate_valid_rows(
+            spec.scanned_rows, blocks=plan.candidate_topk_blocks, block_size=plan.candidate_block_size,
+        ))
         symbol = PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER
         native = cann_symbols.QuantSparseLightningIndexer
         start = owner if stage == ctx.stage else sum(rctx.scenario.parallel.pp_layer_partition[:ctx.stage])

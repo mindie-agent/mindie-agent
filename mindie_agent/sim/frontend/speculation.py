@@ -122,6 +122,7 @@ from .attn_gqa import (
     _AttnLinearQuant,
     _build_attn_quant_contract,
 )
+from .attn_mla import build_mla_attention_layer
 from .attn_mla_indexer import emit_mtp_keypool
 from .common import (
     ExplainAccumulator,
@@ -167,6 +168,7 @@ from .speculation_cache import (
     emit_draft_mla_kv_store,
     emit_draft_mla_prolog_native,
     resolve_draft_gqa_kv_quant,
+    shared_mx_block,
     store_fused_gqa_rows,
 )
 from .speculation_verify import (
@@ -255,7 +257,7 @@ def _draft_projection_quant(
 def _uses_quantized_draft_moe(
     ctx: ReplicaBuildContext, draft: DraftSpec, layer: LayerPlan,
 ) -> bool:
-    if draft.kind != DraftKind.MTP or draft.independent_context or not ctx.model.quant.present:
+    if (draft.kind != DraftKind.MTP and not shared_mx_block(ctx, draft, layer)) or draft.independent_context or not ctx.model.quant.present:
         return False
     if not layer.uses_moe:
         return False
@@ -445,7 +447,12 @@ def _emit_draft_feature_head(
                 model=replace(ctx.model, hidden_size=d_hidden, vocab_size=draft.vocab_size or ctx.model.vocab_size),
                 act_dtype=draft_dtype,
                 active_tokens=draft_tokens,
-                padded_tokens=draft_tokens,
+                # TP embedding and its all-reduce must agree on captured rows.
+                padded_tokens=(
+                    cap_decl.value.graph_physical_query_rows.value_or(draft_tokens)
+                    if tp > 1 and cap_decl.present and draft.sample_from_anchor.value_or(False)
+                    else draft_tokens
+                ),
                 capture_intent=plan.draft_capture_intent,
                 capture_decl=cap_decl,
             )
@@ -1695,6 +1702,68 @@ def _draft_vocab_exchange(
     return replace(result, output="output", layout=TensorLayout.contiguous(shape))
 
 
+def _draft_argmax(
+    b: LogicalGraphBuilder, scores: TensorValue, name: str, cap_decl: Slot[PhysicalCaptureDeclaration],
+    prop_shape: tuple[int, int], out_dtype: DTypeCode,
+) -> TensorValue:
+    """Reduce each vocabulary row to the winning token ID."""
+    prop_rows, out_vocab = prop_shape
+    tree = ReductionTreeSpec(
+        (-1,), ReductionOrderKind.FIXED_TILE_TREE, out_vocab, out_dtype,
+        RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW,
+    )
+    selected = b.vector_ssa(
+        (VectorTermBinding("argmax", "reduce", "max", ("self",), prop_shape, out_dtype,
+                           result_dtype=Slot.of(DTypeCode.INT64), reduction=Slot.of(tree)),),
+        ((PortName("self"), scores),), independent_rows=prop_rows,
+        output_bindings=((PortName("argmax"), PortName("out")),),
+        native_call=Slot.of(NativeCallDeclaration(
+            abi_id=Slot.of(cann_symbols.ArgMax), native_kinds=("ArgMax",),
+            inputs=(TensorGeometry(PortName("self"), Slot.of(out_dtype), Slot.of(prop_shape)),),
+            outputs=(TensorGeometry(PortName("out"), Slot.of(DTypeCode.INT64), Slot.of((prop_rows,))),),
+        )),
+        name=name, capture=cap_decl,
+    )
+    return selected
+
+
+def _mask_invalid_markov_scores(
+    b: LogicalGraphBuilder, scores: TensorValue, m_idx: int, cap_decl: Slot[PhysicalCaptureDeclaration],
+    prop_shape: tuple[int, int], out_dtype: DTypeCode,
+) -> TensorValue:
+    """Guard greedy sampling against NaNs before the next Markov lookup."""
+    mask = b.vector_ssa(
+        (VectorTermBinding("invalid", "compare", "ne", ("x1", "x2"), prop_shape, out_dtype,
+                           result_dtype=Slot.of(DTypeCode.BOOL)),),
+        ((PortName("x1"), scores), (PortName("x2"), scores)),
+        output_bindings=((PortName("invalid"), PortName("out")),),
+        native_call=Slot.of(NativeCallDeclaration(
+            abi_id=Slot.of(cann_symbols.NeTensor), native_kinds=("NotEqual",),
+            inputs=tuple(TensorGeometry(PortName(key), Slot.of(out_dtype), Slot.of(prop_shape))
+                         for key in ("x1", "x2")),
+            outputs=(TensorGeometry(PortName("out"), Slot.of(DTypeCode.BOOL), Slot.of(prop_shape)),),
+        )),
+        name=f"markov_nan_{m_idx}", capture=cap_decl,
+    )
+    # Canonical SSA excludes non-finite literals. Use the lowest
+    # finite value of the score dtype for the mask cost model.
+    floor = float.fromhex({
+        DTypeCode.BF16: "-0x1.fep127", DTypeCode.FP16: "-0x1.ffcp15", DTypeCode.FP32: "-0x1.fffffep127",
+    }[out_dtype])
+    clean = b.vector_ssa(
+        (VectorTermBinding("clean", "select", "where", ("mask", floor, "self"), prop_shape, out_dtype),),
+        ((PortName("self"), scores), (PortName("mask"), mask)),
+        native_call=Slot.of(NativeCallDeclaration(
+            abi_id=Slot.of(cann_symbols.InplaceMaskedFillScalar), native_kinds=("MaskedFill",),
+            inputs=(TensorGeometry(PortName("self"), Slot.of(out_dtype), Slot.of(prop_shape)),
+                    TensorGeometry(PortName("mask"), Slot.of(DTypeCode.BOOL), Slot.of(prop_shape))),
+            outputs=(TensorGeometry(PortName("output"), Slot.of(out_dtype), Slot.of(prop_shape)),),
+        )),
+        name=f"markov_mask_{m_idx}", capture=cap_decl,
+    )
+    return clean
+
+
 def _emit_draft_proposals_head(
     ctx: ReplicaBuildContext, draft: DraftSpec, plan: SpeculativeExecutionPlan, *,
     call_id: str, step_count: int, draft_tokens: int, prop_rows: int, d_hidden: int,
@@ -1711,8 +1780,15 @@ def _emit_draft_proposals_head(
     b = LogicalGraphBuilder(prefix=call_id, layer_idx=-1, role="draft", stage=ctx.stage, requests=ctx.request_ids, replica=ctx.replica, capture_intent=Slot.of(plan.draft_capture_intent))
     em = DraftPassEmitter(b, stage=ctx.stage, requests=ctx.request_ids, layer_idx=-1)
     h_in = b.input("hidden", prev_val.layout.shape, draft_dtype, producer=NodeId(prev_val.producer) if prev_val.producer else None, port=PortName(str(prev_val.output)))
-    # Final RMSNorm reads every draft row. Only the following selection
-    # and LM head use the smaller proposal extent.
+    # A uniform anchor-sampled DSpark block computes all K base logits
+    # together. The serial Markov updates still have one row per request.
+    block_logits = (
+        has_markov and draft.uses_shared_compressed_context_kv and draft.sample_from_anchor.value_or(False)
+        and not publish_ready and plan.proposal_tokens > 1 and prop_rows > 0
+        and draft_tokens == prop_rows * plan.proposal_tokens
+        and all((v.draft_proposal_tokens or plan.proposal_tokens) == plan.proposal_tokens for v in ctx.views)
+    )
+    head_rows = draft_tokens if block_logits else prop_rows
     norm_capture = build_draft_capture_declaration(
         ctx.step, h_in.layout.shape[0], -1, draft_enforce_eager=plan.draft_enforce_eager,
     )
@@ -1720,9 +1796,10 @@ def _emit_draft_proposals_head(
         h_in, kind="rmsnorm", capture=norm_capture, eps=Slot.of(ctx.model.norm_eps),
         has_weight=True, name="final_norm",
     ).normed
+    head_capture = norm_capture if block_logits else cap_decl
     head_in = (
-        b.materialize_view(b.narrow(normed, axis=0, start=0, length=prop_rows), name="select_hidden")
-        if normed.layout.shape[0] > prop_rows
+        b.materialize_view(b.narrow(normed, axis=0, start=0, length=head_rows), name="select_hidden")
+        if normed.layout.shape[0] > head_rows
         else normed
     )
     em.flush()
@@ -1733,13 +1810,13 @@ def _emit_draft_proposals_head(
     )
     fg, tp, shards = lm.fg_factor, lm.output_gather_tp_size, lm.shard_world_size
     cols = vocab_parallel_rows(draft_vocab, shards) if shards > 1 else draft_vocab
-    aligned_rows, padded = prop_rows, False
+    aligned_rows, padded = head_rows, False
     if fg > 1:
-        head_in, padded = _pad_draft_vocab_rows(em, ctx, plan, head_in, cap_decl)
+        head_in, padded = _pad_draft_vocab_rows(em, ctx, plan, head_in, head_capture)
         aligned_rows = head_in.layout.shape[0]
         head_in = _draft_vocab_exchange(
             b, head_in, rows=aligned_rows, group_size=fg, stride=lm.stride,
-            kind="allgather", name="hidden_gather", capture=cap_decl,
+            kind="allgather", name="hidden_gather", capture=head_capture,
         )
         em.flush()
     final_logits = "draft_logits" if expands_vocab or has_markov else "proposals"
@@ -1747,24 +1824,24 @@ def _emit_draft_proposals_head(
     result_name = "aligned_logits" if aligned else final_logits
     logits = b.matmul(
         head_in, weight_shape=(cols, d_hidden), transpose_b=True,
-        name="lm_head" if shards > 1 or expands_vocab or has_markov else "proposals", capture=cap_decl,
+        name="lm_head" if shards > 1 or expands_vocab or has_markov else "proposals", capture=head_capture,
     )
     if fg > 1:
         em.flush()
         logits = _draft_vocab_exchange(
             b, logits, rows=aligned_rows, group_size=fg, stride=lm.stride, kind="alltoall",
-            name="vocab_exchange" if tp > 1 else result_name, capture=cap_decl,
+            name="vocab_exchange" if tp > 1 else result_name, capture=head_capture,
         )
     if tp > 1:
         em.flush()
         logits = b.collective(
-            logits, kind="allgather", axis="tp", group_size=tp, dim=1, name=result_name, capture=cap_decl,
+            logits, kind="allgather", axis="tp", group_size=tp, dim=1, name=result_name, capture=head_capture,
         )
 
     if aligned:
         em.flush()
-        if aligned_rows != prop_rows:
-            logits = b.narrow(logits, axis=0, start=0, length=prop_rows)
+        if aligned_rows != head_rows:
+            logits = b.narrow(logits, axis=0, start=0, length=head_rows)
         if cols * shards != draft_vocab:
             logits = b.narrow(logits, axis=1, start=0, length=draft_vocab)
         logits = b.materialize_view(logits, name=final_logits)
@@ -1785,37 +1862,45 @@ def _emit_draft_proposals_head(
         cur_logits = logits
         markov_steps = max(1, plan.proposal_tokens)
         for m_idx in range(markov_steps):
+            base_logits = cur_logits
+            if block_logits:
+                packed = b.reshape(logits, (prop_rows, markov_steps, draft_vocab))
+                position = b.narrow(packed, axis=1, start=m_idx, length=1)
+                base_logits = b.materialize_view(
+                    b.reshape(position, prop_shape), name=f"markov_base_{m_idx}",
+                )
             mk_emb = b.native_vector(((PortName("x"), b.input(f"markov_tok_{m_idx}", (prop_rows, draft.markov_rank), draft_dtype)),), family=make_op_family("embedding"), extra_deps=(NodeId(cur_logits.producer),), name=f"markov_lookup_{m_idx}", capture=cap_decl)[0]
             mk_delta = b.matmul(mk_emb, weight_shape=(draft_vocab, draft.markov_rank), transpose_b=True, name=f"markov_gemm_{m_idx}", capture=cap_decl)
             em.flush()
             is_last = m_idx + 1 == markov_steps
             cur_logits = b.vector_ssa(
                 (VectorTermBinding("sum_out", "binary", "add", ("base", "delta"), (prop_rows, draft_vocab), draft_dtype),),
-                ((PortName("base"), cur_logits), (PortName("delta"), mk_delta)),
+                ((PortName("base"), base_logits), (PortName("delta"), mk_delta)),
                 family=make_op_family("add"), name="proposals" if is_last else f"markov_bias_{m_idx}", capture=cap_decl,
             )
             em.flush(customize=_prop_customizer if is_last else None)
+            if block_logits:
+                # K parallel base logits feed a serial chain of K greedy choices.
+                # Published logits retain the block ABI. Each next lookup waits
+                # for the chosen token, including the NaN guard on the score row.
+                scores = cur_logits
+                if is_last:
+                    scores = b.input(
+                        "scores", prop_shape, out_dtype, producer=NodeId(f"{call_id}.proposals"),
+                        port=PortName("proposals"),
+                    )
+                clean = _mask_invalid_markov_scores(b, scores, m_idx, cap_decl, prop_shape, out_dtype)
+                cur_logits = _draft_argmax(b, clean, f"markov_argmax_{m_idx}", cap_decl, prop_shape, out_dtype)
+                if is_last:
+                    b.mark_component_exit(cur_logits)
+                em.flush()
+
 
     if plan.uses_autoregressive_head:
         scores = b.input(
             "scores", prop_shape, out_dtype, producer=NodeId(f"{call_id}.proposals"), port=PortName("proposals"),
         )
-        tree = ReductionTreeSpec(
-            (-1,), ReductionOrderKind.FIXED_TILE_TREE, out_vocab, out_dtype,
-            RoundingMode.RNE, SaturationMode.IEEE_OVERFLOW,
-        )
-        selected = b.vector_ssa(
-            (VectorTermBinding("argmax", "reduce", "max", ("self",), prop_shape, out_dtype,
-                               result_dtype=Slot.of(DTypeCode.INT64), reduction=Slot.of(tree)),),
-            ((PortName("self"), scores),), independent_rows=prop_rows,
-            output_bindings=((PortName("argmax"), PortName("out")),),
-            native_call=Slot.of(NativeCallDeclaration(
-                abi_id=Slot.of(cann_symbols.ArgMax), native_kinds=("ArgMax",),
-                inputs=(TensorGeometry(PortName("self"), Slot.of(out_dtype), Slot.of(prop_shape)),),
-                outputs=(TensorGeometry(PortName("out"), Slot.of(DTypeCode.INT64), Slot.of((prop_rows,))),),
-            )),
-            name="sample", capture=cap_decl,
-        )
+        selected = _draft_argmax(b, scores, "sample", cap_decl, prop_shape, out_dtype)
         b.mark_component_exit(selected)
         em.flush()
     explain.add_node(f"op:{call_id}.proposals", "logical_op", f"{plan.archetype.upper()} draft proposals head", (("draft_steps", str(step_count)), ("draft_tokens", str(draft_tokens)), ("proposal_rows", str(prop_rows)), ("expands_vocab", str(expands_vocab)), ("draft_enforce_eager", str(plan.draft_enforce_eager))))
@@ -1973,6 +2058,10 @@ def _draft_call_context(
             if step == 0:
                 return view.q_len
             return int(view.samples and view.next_draft_proposal_tokens.value_or(plan.proposal_tokens) > 0)
+        if plan.uses_parallel_block and ctx.model.auxiliary.present and ctx.model.auxiliary.value.dspark.present:
+            draft = ctx.model.auxiliary.value.dspark.value
+            if draft.sample_from_anchor.value_or(False) and draft.kind == DraftKind.DSPARK:
+                return view.draft_proposal_tokens or plan.proposal_tokens
         return view.verify_query_len if step == 0 or multi_module else 1
 
     peers = {
@@ -2038,10 +2127,10 @@ def _emit_draft_steps(
             q_lens = (1,) * len(bootstrap)
             raw_ctxs = tuple(v.context + v.q_len + step_idx - 1 for v in bootstrap)
         elif is_parallel:
-            extra_anchor = 1 if (
-                draft.uses_block_vocab_embedding
-                or not draft.sample_from_anchor.value_or(True)
-            ) else 0
+            # Preserve legacy layouts when the checkpoint omits the flag.
+            # DSpark can sample position zero even with a shared context KV bank.
+            sample_anchor = draft.sample_from_anchor.value_or(not draft.uses_block_vocab_embedding)
+            extra_anchor = 1 if draft.kind == DraftKind.DFLASH or not sample_anchor else 0
             q_lens, raw_ctxs = tuple((v.draft_proposal_tokens or sp.proposal_tokens) + extra_anchor for v in ctx.views), tuple(v.context for v in ctx.views)
         else:
             q_lens = tuple(v.verify_query_len if (step_idx == 0 or multi_mod) else 1 for v in ctx.views)
@@ -2073,7 +2162,17 @@ def _emit_draft_steps(
             if decoder.present:
                 l_in = decoder.value.shard(em, l_in)
             ver = layer_vers[d_layer_idx]
-            if d_plan.uses_mla:
+            if (shared_mx_block(call_ctx, draft, d_plan) and not block_sp.present and not preparing
+                    and not d_plan.indexer and not d_plan.compress_ratio and not plan.draft_enforce_eager):
+                # The block shares the compressed window populated by the context writer.
+                # Keep the physical projection/cache/RoPE contracts of the latent-MQA layer.
+                attn_ctx = LayerBuildContext(
+                    replace(call_ctx, capture_decl=layer_cap), d_layer_idx, d_plan, ctx.stage, prefix,
+                    draft_window_version=Slot.of(ver),
+                )
+                attn_nodes, attn_out = build_mla_attention_layer(attn_ctx, l_in, explain)
+                em.extend(attn_nodes)
+            elif d_plan.uses_mla:
                 attn_out = _emit_draft_mla_block(
                     em, ctx, d_plan, draft, plan, l_in, d_layer_idx=d_layer_idx, state_ver=ver,
                     q_lens=q_lens, seq_lens=seq_lens, draft_tokens=draft_tokens, d_hidden=d_hidden,

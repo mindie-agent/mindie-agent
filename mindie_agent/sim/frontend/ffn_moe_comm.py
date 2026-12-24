@@ -497,7 +497,14 @@ def _resolve_megamoe_decision(
         shared_q_ok = (
             True if shared_qplan is None
             else (
-                (supports_mx and shared_qplan.is_mx and shared_qplan.tag == routed_weight_tag)
+                (supports_mx and shared_qplan.is_mx and (
+                    shared_qplan.tag == routed_weight_tag
+                    or (
+                        routed_weight_tag == QuantPreset.MXFP4 and shared_qplan.tag == QuantPreset.MXFP8
+                        and plan.uses_latent_mqa and plan.hyper_connections
+                        and shared_qplan.quant_act_dtype == DTypeCode.FP8_E4M3
+                    )
+                ))
                 or (moe_policy.supports_megamoe_int8_l3 and shared_qplan.weight_dtype == DTypeCode.INT8 and shared_qplan.act_quant_kind != ActivationQuant.NONE.value)
             )
         )

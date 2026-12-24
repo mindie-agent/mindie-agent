@@ -153,7 +153,18 @@ def compile_rank(
             lay, abi_n = op.quant.weight_layout.value, replace(abi_n, logical_attrs=replace(abi_n.logical_attrs, program_kind=_ES))
         q_bind = _pi.occurrence_quant(op, layer_b, model, draft=d_op, layer=ly)
         if node.semantic_kind == "mc2_protocol":
-            nq = bind_mc2_call_logical(query, op, by_id, model, runtime.parallel)
+            # A draft can have more layers or a different expert bank than
+            # its verifier. Bind the dispatch buffers in the caller's scope.
+            dispatch_model = model
+            if d_op is not None and d_op.layer_plans:
+                dispatch_model = replace(
+                    model, layers=d_op.layers, layer_plans=d_op.layer_plans,
+                    hidden_size=d_op.hidden_size or model.hidden_size,
+                    num_experts=d_op.num_experts, top_k=d_op.top_k,
+                    num_shared_experts=d_op.num_shared_experts,
+                    moe_intermediate_size=d_op.expert_intermediate_size or model.moe_intermediate_size,
+                )
+            nq = bind_mc2_call_logical(query, op, by_id, dispatch_model, runtime.parallel)
             if nq is not None and nq is not query:
                 query = nq
                 if not _t.is_ep_combine_op(op):

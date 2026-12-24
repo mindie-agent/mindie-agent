@@ -263,6 +263,7 @@ class LayerBuildContext:
     pre_attn_tgr_emitted: bool = False
     attention_input_normalized: bool = False
     attention_post: Slot[Callable[[TensorValue], tuple[tuple[LogicalOpNode, ...], TensorValue]]] = EMPTY_SLOT
+    draft_window_version: Slot[int] = EMPTY_SLOT
 
 
 @dataclass(frozen=True, slots=True)

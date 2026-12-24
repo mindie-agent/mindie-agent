@@ -71,6 +71,34 @@ def test_fp8_index_keeps_exponent_scale_format_and_byte_storage() -> None:
     assert all(op.quant.scale_format.value == "fp8_e8m0" for op in quantizers)
 
 
+@pytest.mark.parametrize("context", [4096, 131072])
+def test_mx_sparse_indexer_limits_scoring_but_preserves_history(context: int) -> None:
+    spec = SimulationSpec(
+        model=_DEEPSEEK,
+        hardware=HardwareTarget(sku=_A5, num_devices=8),
+        parallel=ParallelSpec(dp=8, tp=1, ep=8, pp=1),
+        opt=OptimizationSpec(quant="fp8", graph_capture=_CAPTURE_MODE),
+        workload=WorkloadSpec(prompt_tokens=context, output_tokens=32, concurrency=8),
+        admission_tier="structural_probe",
+    )
+    scenario = resolve_scenario(spec, enforce_production_admission=False)
+    built = build_logical_graph(resolve_step(scenario, DecodeRequest(bs=8, ctx=context)))
+    nodes = {node.op_id: node for node in built.nodes_by_rank[0][1]}
+    plans = built.deployment.contract.model.layer_plans
+    source = nodes["s0.l20.indexer"].execution.kernels.value.sparse_indexer.value
+    assert source.scanned_rows == context + 1
+    for layer in (24, 28, 32, 36):
+        plan = plans[layer]
+        node = nodes[f"s0.l{layer}.indexer"]
+        scan = node.execution.kernels.value.sparse_indexer.value
+        limit = plan.candidate_topk_blocks * plan.candidate_block_size
+        assert scan.request_spans == source.request_spans
+        assert scan.scanned_rows == min(source.scanned_rows, limit)
+        assert scan.visible_pairs() == scan.query_tokens * min(context + 1, limit)
+        assert scan.topk_items == plan.index_topk
+        assert node.port_geometries == nodes["s0.l20.indexer"].port_geometries
+
+
 # Full 40L 8-rank v4.1 FP8 decode compiles all 40 layers (index_source_layer_ids reaches L36)
 # and verifies L0/L2/L24 bindings + L24 leaf lowering, while end-to-end replay runs on a 4L
 # prefix so A5 FP8 128x128 K-group pipelines stay well inside A3 -n 64 timeout budgets.
